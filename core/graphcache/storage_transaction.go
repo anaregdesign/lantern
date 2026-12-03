@@ -44,7 +44,8 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 			return nil
 		}
 	}
-	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeAppendsPreservingCausalFloors[S]()})
+	keys, floorReads := tx.stage.storageFloorReads(keys)
+	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: floorReads})
 }
 
 func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
@@ -94,9 +95,24 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 		}
 	}
 	vertex := tx.vertex.stage
+	keys, floorReads := tx.edge.storageFloorReads(keys)
 	return vertex.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{
-		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: EdgeAppendsPreservingCausalFloors[S](),
+		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: floorReads,
 	})
+}
+
+func (s *stagedEdgeAdd[S, T]) storageFloorReads(keys StorageKeys[S]) (StorageKeys[S], AppliedEdgeRemovals[S]) {
+	if s.floorReads.causal == nil {
+		return keys, EdgeAppendsPreservingCausalFloors[S]()
+	}
+	edges := make([]EdgeKey[S], 0, len(keys.Edges))
+	for _, key := range keys.Edges {
+		if s.floorReads.causal[key].applied {
+			edges = append(edges, key)
+		}
+	}
+	keys.Edges = edges
+	return keys, s.floorReads
 }
 
 // StorageVerticesPublished acknowledges only Vertex writes owned by this

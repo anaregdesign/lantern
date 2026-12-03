@@ -95,6 +95,7 @@ type DB struct {
 	// The private replay range owns no selector slot and never becomes active.
 	vertexFloorReplay    uint64
 	vertexFloorReplayPin *ReadView
+	edgeFloorReplay      uint64
 }
 
 type generationReadPins struct {

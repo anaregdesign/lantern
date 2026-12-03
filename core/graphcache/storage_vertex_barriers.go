@@ -392,8 +392,22 @@ func (old tombstoneEntry) matchesFloor(floor graphstore.Floor) bool {
 func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil || c.storage == nil || c.storage.graphSnapshotReplay {
+	if ctx.Err() != nil || c.storage == nil {
 		return ctx.Err()
+	}
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	if c.storage.graphSnapshotReplay {
+		if replay := c.storage.edgeFloorReplay; replay != nil {
+			if err := replay.Validate(ctx); err != nil {
+				return c.onlineStorageError(ctx, err)
+			}
+		}
+		return nil
+	}
+	if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 {
+		return graphstore.ErrGenerationChanged
 	}
 	var dense *cache.Cache[S, T]
 	if c.storage.omitsPermanentIsolatedVertices {
@@ -409,11 +423,30 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 		}
 	}
 	var overlay *graphstore.VertexFloorReplayOverlay[S, T]
+	var edgeReplay *graphstore.EdgeFloorReplayOverlay[S, T]
 	defer func() {
 		if overlay != nil && c.storage.vertexFloorReplay != overlay {
 			overlay.Close()
 		}
+		if edgeReplay != nil && c.storage.edgeFloorReplay != edgeReplay {
+			edgeReplay.Close()
+		}
 	}()
+	if witness := c.appliedEdgeTombstoneWitness(); witness.Certified() {
+		var err error
+		edgeReplay, err = c.storage.rows.BeginEdgeFloorReplay(ctx, c.storage.db, witness)
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		for key, retirement := range c.storage.contributionEdgeRetirements {
+			before, after := retirement.before, retirement.after
+			if err := edgeReplay.Replace(ctx, graphstore.EdgeKey[S](key),
+				graphstore.EdgeCausalFloors{Barrier: before.barrier, Tombstone: before.tombstone.floor()},
+				graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}); err != nil {
+				return c.onlineStorageError(ctx, err)
+			}
+		}
+	}
 	if c.SupportsMutationStaging() && c.durableVertexTombstones.active {
 		var err error
 		settledBarriers := c.storage.readsSettledVertexBarriers()
@@ -462,6 +495,7 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 			c.vertexBarrierEdits = nil
 		}
 	}
+	c.storage.edgeFloorReplay = edgeReplay
 	c.storage.graphSnapshotReplay = true
 	return nil
 }

@@ -2,6 +2,8 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,9 +12,11 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -289,6 +293,55 @@ func TestPublicationObservationSeparatesQueuedDuplicateAndPrefixDrain(t *testing
 	}
 	if log.Len() != 3 || svc.LocalSeq(origin) != 3 {
 		t.Fatal("measurement changed dedup or contiguous publication")
+	}
+}
+
+func TestPublicationObservationUsesNativeAdmissionAndPartialRelease(t *testing.T) {
+	ctx := t.Context()
+	rt, srv := openTarpTestRuntime(t, t.TempDir(), 16)
+	metrics := &testPublicationObserver{}
+	srv.WithHotPathMetrics(metrics)
+	peer := hlc.NodeID{2}
+	staleProjection := func() {
+		srv.origins.mu.Lock()
+		defer srv.origins.mu.Unlock()
+		srv.origins.m[peer] = originRow{seq: ^uint64(0), hlc: hlc.Timestamp{WallNs: 1, NodeID: peer}}
+	}
+	first, second, third := observationMutation(peer, 1), observationMutation(peer, 2), observationMutation(peer, 3)
+	third.GetOp().GetPutVertex().GetVertex().Key = "refused-tail"
+	staleProjection()
+	for _, m := range []*pb.Mutation{third, third, first} {
+		if err := srv.ApplyMutation(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleProjection()
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refused tail")}
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if slices.Contains(keys.Vertices, "refused-tail") {
+			return refused
+		}
+		return stage(ctx, gen, snap, batch, keys, writer)
+	}
+	err := srv.ApplyMutation(ctx, second)
+	rt.tarp.stage = stage
+	if !errors.Is(err, refused) {
+		t.Fatalf("partial drain = %v, want tail refusal", err)
+	}
+	staleProjection()
+	if err := srv.ApplyMutation(ctx, third); err != nil {
+		t.Fatal(err)
+	}
+	want := []publicationApplySample{
+		{"new_sequence", "queued", true, 0, 1},
+		{"pending_duplicate", "pending_duplicate", true, 0, 1},
+		{"new_sequence", "committed", true, 1, 1},
+		{"new_sequence", "rejected", true, 1, 1},
+		{"pending_duplicate", "committed", true, 1, 0},
+	}
+	if !slices.Equal(metrics.applies, want) {
+		t.Fatalf("native Apply samples = %+v, want %+v", metrics.applies, want)
 	}
 }
 

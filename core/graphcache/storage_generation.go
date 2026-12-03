@@ -119,11 +119,8 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 			return err
 		}
 	}
-	for k, ts := range c.edgeCausalBarriers {
-		if chunk.Err() != nil {
-			return chunk.Err()
-		}
-		chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: k.Tail, Head: k.Head}, graphstore.Floor{HLC: ts}))
+	if err := c.writeStorageGenerationEdgeBarriers(ctx, rows, chunk); err != nil {
+		return err
 	}
 	if err := c.visitVertexTombstonesLocked(ctx, source, func(k S, t tombstoneEntry) error {
 		if err := chunk.Err(); err != nil {
@@ -136,14 +133,8 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	}); err != nil {
 		return err
 	}
-	for _, entry := range c.edgeTombstoneDeadlines.entries {
-		if chunk.Err() != nil {
-			return chunk.Err()
-		}
-		if entry.deadline.After(now) {
-			key := graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: entry.key.Tail, Head: entry.key.Head}
-			chunk.Check(rows.PutFloor(chunk, g, key, graphstore.Floor{HLC: entry.value, Expiration: entry.deadline}))
-		}
+	if err := c.writeStorageGenerationEdgeTombstones(ctx, rows, chunk, now); err != nil {
+		return err
 	}
 	if err := c.visitContributionTombstonesLocked(ctx, source, func(key EdgeContributionKey[S], floor tombstoneEntry) error {
 		if floor.expiration.After(now) {

@@ -16,6 +16,11 @@ type remotePublicationCut struct {
 	committed uint64
 }
 
+type remotePublicationResult struct {
+	delivery string
+	released uint64
+}
+
 type pendingOriginProof struct {
 	previous originRow
 	err      error
@@ -31,8 +36,7 @@ func (s *Executor) provePendingOrigin(ctx context.Context, m *pb.Mutation) *pend
 		return proof
 	}
 	id := hlc.NodeID(m.GetOrigin())
-	previous, count := s.origins.rowAndCount(id)
-	if id == (hlc.NodeID{}) || !nextContiguousOriginSeq(m.GetSeq(), previous, previous.seq != 0) {
+	if id == (hlc.NodeID{}) {
 		proof.err = connect.NewError(connect.CodeDataLoss, errors.New("refused WAL Origin differs from the published position"))
 		return proof
 	}
@@ -42,8 +46,13 @@ func (s *Executor) provePendingOrigin(ctx context.Context, m *pb.Mutation) *pend
 		return proof
 	}
 	defer cut.close()
-	if _, err := cut.origin(ctx, id, previous, count); err != nil {
+	previous, err := cut.origin(ctx, id)
+	if err != nil {
 		proof.err = err
+		return proof
+	}
+	if !nextContiguousOriginSeq(m.GetSeq(), previous, previous.seq != 0) {
+		proof.err = connect.NewError(connect.CodeDataLoss, errors.New("refused WAL Origin differs from the published position"))
 		return proof
 	}
 	proof.previous = previous
@@ -61,6 +70,45 @@ func (s *Executor) originPendingWithProof(id hlc.NodeID) *pendingMutation {
 		}
 	}
 	return nil
+}
+
+// A definite, applied peer owner can be checked for overlap without the
+// serving Origin projection. Index only the exact queued WAL owner.
+func (s *Executor) rememberPendingGraphOwner(pending *pendingMutation) {
+	proof := pending.originProof
+	if proof == nil || proof.err != nil || !pending.applied || pending.released ||
+		pending.receipt != nil || pending.localReceipt != nil {
+		return
+	}
+	m := pending.mutation
+	if len(m.GetOrigin()) != len(hlc.NodeID{}) {
+		return
+	}
+	id, seq := hlc.NodeID(m.GetOrigin()), m.GetSeq()
+	if id == (hlc.NodeID{}) || s.pendingMutations[id][seq] != pending ||
+		!nextContiguousOriginSeq(seq, proof.previous, proof.previous.seq != 0) {
+		return
+	}
+	wal, err := graphEffectMutation(pending.walOp)
+	if err != nil || !bytes.Equal(wal.GetOrigin(), id[:]) || wal.GetSeq() != seq ||
+		hlcFromProto(wal.GetHlc()) != hlcFromProto(m.GetHlc()) {
+		return
+	}
+	if owner := s.pendingGraphOwners[id]; owner != nil && owner != pending {
+		return
+	}
+	if s.pendingGraphOwners == nil {
+		s.pendingGraphOwners = make(map[hlc.NodeID]*pendingMutation)
+	}
+	s.pendingGraphOwners[id] = pending
+}
+
+func (s *Executor) provedPeerGraphOwner(id hlc.NodeID) *pendingMutation {
+	owner := s.pendingGraphOwners[id]
+	if owner == nil || owner.released || s.pendingMutations[id][owner.mutation.GetSeq()] != owner {
+		return nil
+	}
+	return owner
 }
 
 // graphFirstResumeProofs accounts for the entire fault independently of the
@@ -111,11 +159,18 @@ func (s *Executor) verifyPendingOriginBeforeRepair(ctx context.Context, pending 
 	if pending.originProof == nil {
 		return nil
 	}
-	current := s.provePendingOrigin(ctx, pending.mutation)
-	if current.err != nil {
-		return current.err
+	m := pending.mutation
+	var previous originRow
+	if admitted := s.replicationCutMu.admittedOrigin; admitted.owns(m.GetOrigin(), m.GetSeq()) {
+		previous = admitted.previous
+	} else {
+		current := s.provePendingOrigin(ctx, m)
+		if current.err != nil {
+			return current.err
+		}
+		previous = current.previous
 	}
-	if pending.originProof.err == nil && pending.originProof.previous != current.previous {
+	if pending.originProof.err == nil && pending.originProof.previous != previous {
 		return connect.NewError(connect.CodeDataLoss, errors.New("durable Origin repair preimage differs from its refused WAL cut"))
 	}
 	return nil
@@ -162,12 +217,22 @@ func (s *Executor) checkRemotePublicationAtCut(ctx context.Context, m *pb.Mutati
 	return cut, err
 }
 
-// The durable row witnesses healthy admission. The existing mirror proves
-// publication visibility and distinguishes a new origin from a missing row.
-// A graph-first append fault keeps its original in-process repair position.
+// Healthy admission proves the exact durable row or its absence against
+// the acknowledged cut. A graph-first fault keeps its original repair row.
 func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.NodeID) (uint64, error) {
 	if s.runtime == nil || s.runtime.tarp == nil {
 		return s.origins.LocalSeq(origin), nil
+	}
+	if s.receiptCommitFaulted && !s.snapshotInstallFaulted {
+		var seq uint64
+		handled, err := s.runtime.tarp.uncertainOrigins.read(func(cut tarpPublishedOriginCut) error {
+			row, err := cut.origin(ctx, origin)
+			seq = row.seq
+			return err
+		})
+		if handled {
+			return seq, err
+		}
 	}
 	if err := s.storageFault(); err != nil {
 		return 0, graphReadError(err)
@@ -180,38 +245,28 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 			}
 			return proof.previous.seq, proof.err
 		}
+		if _, covered := s.graphFirstResumeProofs(); !covered {
+			return s.origins.LocalSeq(origin), nil
+		}
 	}
 	if s.snapshotInstallFaulted {
 		var seq uint64
-		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut, prior bool) error {
-			if prior {
-				manifest, err := cut.manifest(ctx)
-				if err != nil {
-					return err
-				}
-				row, err := cut.readOrigin(ctx, origin, manifest)
-				seq = row.seq
-				return err
-			}
-			expected, count := s.origins.rowAndCount(origin)
-			var err error
-			seq, err = cut.origin(ctx, origin, expected, count)
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut) error {
+			row, err := cut.origin(ctx, origin)
+			seq = row.seq
 			return err
 		})
 		if handled {
 			return seq, err
 		}
 	}
-	expected, count := s.origins.rowAndCount(origin)
-	if s.publicationFaultCount != 0 {
-		return expected.seq, nil
-	}
 	cut, err := s.pinPublishedOrigins(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer cut.close()
-	return cut.origin(ctx, origin, expected, count)
+	row, err := cut.origin(ctx, origin)
+	return row.seq, err
 }
 
 // One opportunistic read proof; a miss adds no queued reader and inspects no

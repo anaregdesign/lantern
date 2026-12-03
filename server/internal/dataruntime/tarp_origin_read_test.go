@@ -1,14 +1,18 @@
 package dataruntime
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"maps"
+	"path/filepath"
 	"testing"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
 )
@@ -88,6 +92,288 @@ func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 				t.Fatalf("Snapshot admitted an unproved Origin cut: %v, %v", finish != nil, err)
 			}
 		})
+	}
+}
+
+func TestTarpGraphFirstLocalRefusalKeepsItsAdmittedOriginPoint(t *testing.T) {
+	ctx := t.Context()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	node := rt.NodeID()
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+		t.Fatal(err)
+	}
+	var admitted *tarpOriginWALAttempt
+	var previous originRow
+	writeOrigin := func(row originRow) {
+		t.Helper()
+		if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(tarpOriginKey(gen, node), encodeTarpOrigin(row.seq, row.hlc))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	func() {
+		s.replicationCutMu.Lock()
+		defer s.replicationCutMu.Unlock()
+		if s.stagedLocalVertexGraphLocked() != nil {
+			t.Fatal("fixture requires the local Vertex graph-first path")
+		}
+		if err := s.prepareLocalMutationLocked(); err != nil {
+			t.Fatal(err)
+		}
+		admitted = s.replicationCutMu.admittedOrigin
+		if !admitted.owns(node[:], 2) || admitted.prior.view == nil {
+			t.Fatal("ordinary local writer did not own its Origin cut before graph application")
+		}
+		previous = admitted.previous
+		vertex := &pb.Vertex{Key: "applied-before-refusal"}
+		items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: vertex.GetKey(), Value: vertex}}
+		stamp := s.clock.Now()
+		outcomes, err := s.putVertexBatchAtCut(items, stamp, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := s.newLocalMutationLocked(replicatedPutVerticesMutation([]*pb.Vertex{vertex}, outcomes), stamp)
+		effect, err := newGraphPutEffectEnvelope(m, acceptedPutOutcomes(outcomes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refused graph-first WAL")}
+		stage := rt.tarp.stage
+		rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			return refused
+		}
+		walErr := s.appendPreparedLocalMutationLocked(effect)
+		rt.tarp.stage = stage
+		var definite *mutationlog.DefiniteWALAbort
+		if !errors.Is(walErr, refused) || !errors.As(walErr, &definite) {
+			t.Fatalf("native graph-first WAL = %v, want definite refusal", walErr)
+		}
+		// Force any attempt to reconstruct the refused position from
+		// current storage to fail, after the definite WAL outcome.
+		changed := previous
+		changed.hlc.Logical++
+		writeOrigin(changed)
+		_ = s.retainLocalGraphPublicationLocked(m, effect, nil, walErr)
+		pending := s.pendingLocalMutation
+		if pending == nil || !pending.applied || !pending.faulted || pending.originProof == nil ||
+			pending.originProof.err != nil || pending.originProof.previous != previous {
+			t.Fatalf("definite refusal lost its admitted preimage: %+v", pending)
+		}
+		if admitted.prior.view != nil || rt.tarp.uncertainOrigins.prior.view != nil {
+			t.Fatal("definite refusal retained a historical pin")
+		}
+		if _, ok := rt.graph.GetVertex(vertex.GetKey()); !ok {
+			t.Fatal("fixture did not apply its graph-first effect")
+		}
+	}()
+	if s.replicationCutMu.admittedOrigin != nil {
+		t.Fatal("publication handoff retained its Origin attempt")
+	}
+	writeOrigin(previous)
+	var repair *tarpOriginWALAttempt
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		current := s.replicationCutMu.admittedOrigin
+		if !current.owns(node[:], 2) || current.prior.view == nil || current.previous != previous ||
+			(repair != nil && repair != current) {
+			t.Fatal("local repair did not use one admitted prior through its original WAL")
+		}
+		repair = current
+		return stage(ctx, gen, snap, batch, keys, writer)
+	}
+	func() {
+		s.replicationCutMu.Lock()
+		defer s.replicationCutMu.Unlock()
+		if err := s.prepareLocalMutationLocked(); err != nil {
+			t.Fatal(err)
+		}
+		admitted = s.replicationCutMu.admittedOrigin
+	}()
+	rt.tarp.stage = stage
+	if s.pendingLocalMutation != nil || s.LocalSeq(node) != 2 || repair == nil ||
+		repair.prior.view != nil || repair == admitted || admitted.prior.view != nil {
+		t.Fatal("retry did not finish the original effect and close the unused next cut")
+	}
+}
+
+func TestTarpReceiptPeerReleasesEachAdmittedOriginCut(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	sourceConfig := baselineRuntimeTestConfig(filepath.Join(dir, "source.db"))
+	sourceConfig.NodeID = hlc.NodeID{0x39}
+	source, primary, _ := newActivatedReceiptServiceWithConfig(t, sourceConfig)
+	for i, key := range []string{"first-receipt", "second-receipt"} {
+		if _, err := primary.PutVertices(ctx, &pb.PutVerticesRequest{
+			Vertices: []*pb.Vertex{{Key: key, Value: &pb.Vertex_Nil{Nil: true}}},
+			IfAbsent: true, ReceiptContext: publicReceiptContext(t, source, byte(0x62+i), 1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var received []*pb.Mutation
+	if err := source.log.VisitRetained(func(entry mutationlog.Entry) error {
+		mutation, ok := graphMutationFromLog(entry.Op)
+		if !ok || mutation.GetOp().GetReplicatedReceiptVertexPut() == nil {
+			return errors.New("missing Receipt Vertex Put relay frame")
+		}
+		received = append(received, mutation)
+		return nil
+	}); err != nil || len(received) != 2 {
+		t.Fatalf("source produced %d Receipt mutations: %v", len(received), err)
+	}
+
+	targetConfig := sourceConfig
+	targetConfig.Path = filepath.Join(dir, "target.db")
+	targetConfig.NodeID = hlc.NodeID{0x42}
+	target, replica, _ := newActivatedReceiptServiceWithConfig(t, targetConfig)
+	if err := replica.ApplyMutation(ctx, received[1]); err != nil || replica.replicationCutMu.admittedOrigin != nil {
+		t.Fatalf("buffered Receipt gap retained a cut: %v", err)
+	}
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refused second Receipt")}
+	original := target.tarp.stage
+	defer func() { target.tarp.stage = original }()
+	wantPrior := originRow{seq: 1, hlc: hlcFromProto(received[0].GetHlc())}
+	var attempts []*tarpOriginWALAttempt
+	var retry bool
+	target.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		attempt := replica.replicationCutMu.admittedOrigin
+		if attempt == nil || attempt.origin != sourceConfig.NodeID || attempt.prior.view == nil ||
+			(attempt.next == 1 && attempt.previous != (originRow{})) ||
+			(attempt.next == 2 && attempt.previous != wantPrior) {
+			t.Fatal("Receipt WAL used an Origin cut other than its own admitted preimage")
+		}
+		if len(attempts) == 0 || attempts[len(attempts)-1] != attempt {
+			attempts = append(attempts, attempt)
+		}
+		if attempt.next == 2 && !retry {
+			return refused
+		}
+		return original(ctx, gen, snap, batch, keys, writer)
+	}
+	if err := replica.ApplyMutation(ctx, received[0]); !errors.Is(err, refused) || len(attempts) != 2 {
+		t.Fatalf("two-entry Receipt drain = %v, attempts = %d", err, len(attempts))
+	}
+	if attempts[0].prior.view != nil || attempts[1].prior.view != nil || replica.replicationCutMu.admittedOrigin != nil {
+		t.Fatal("the Receipt drain kept an Origin pin after release or definite refusal")
+	}
+	if seq, err := replica.CommittedOriginSequence(ctx, sourceConfig.NodeID); err != nil || seq != 1 {
+		t.Fatalf("first Receipt Origin sequence after tail refusal = %d, %v", seq, err)
+	}
+	retry = true
+	if err := replica.ApplyMutation(ctx, received[1]); err != nil || len(attempts) != 3 || attempts[2].prior.view != nil ||
+		replica.replicationCutMu.admittedOrigin != nil || replica.pendingCount != 0 {
+		t.Fatalf("Receipt retry did not release its exact preimage: %v", err)
+	}
+	if seq, err := replica.CommittedOriginSequence(ctx, sourceConfig.NodeID); err != nil || seq != 2 {
+		t.Fatalf("repaired Receipt Origin sequence = %d, %v", seq, err)
+	}
+}
+
+func TestTarpGraphFirstUncertainWriteTransfersThePreGraphOriginView(t *testing.T) {
+	ctx := t.Context()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	node := rt.NodeID()
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		s.replicationCutMu.Lock()
+		defer s.replicationCutMu.Unlock()
+		if err := s.prepareLocalMutationLocked(); err != nil {
+			t.Fatal(err)
+		}
+		attempt := s.replicationCutMu.admittedOrigin
+		view := attempt.prior.view
+		changed := attempt.previous
+		changed.hlc.Logical++
+		if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(tarpOriginKey(gen, node), encodeTarpOrigin(changed.seq, changed.hlc))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		vertex := &pb.Vertex{Key: "unreleased"}
+		items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: vertex.GetKey(), Value: vertex}}
+		_, err := s.putLocalVerticesLocked(ctx, items, []*pb.Vertex{vertex}, s.clock.Now(), false, nil)
+		if !errors.Is(err, mutationlog.ErrWALIndeterminate) || !s.receiptCommitFaulted {
+			t.Fatalf("unprovable WAL after graph apply = %v", err)
+		}
+		if attempt.prior.view != nil || rt.tarp.uncertainOrigins.prior.view != view {
+			t.Fatal("uncertain graph-first WAL retained a different Origin cut")
+		}
+	}()
+	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(node[:])] != 2 {
+		t.Fatalf("uncertain graph-first Origin cursor = %v, %v", cursor, err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rt.tarp.uncertainOrigins.prior.view != nil {
+		t.Fatal("shutdown retained the uncertain pre-graph Origin cut")
+	}
+}
+
+func TestTarpGraphFirstPeerDrainsWithOneAdmittedOriginPerEntry(t *testing.T) {
+	ctx := t.Context()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	peer := hlc.NodeID{0xa2}
+	first, second := observationMutation(peer, 1), observationMutation(peer, 2)
+	first.GetOp().GetPutVertex().GetVertex().Key = "peer-first"
+	second.GetOp().GetPutVertex().GetVertex().Key = "peer-second"
+	if err := s.ApplyMutation(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if s.replicationCutMu.admittedOrigin != nil {
+		t.Fatal("a queued gap retained an Origin cut")
+	}
+	wantPrior := originRow{seq: 1, hlc: hlcFromProto(first.GetHlc())}
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refused second peer WAL")}
+	originalStage := rt.tarp.stage
+	defer func() { rt.tarp.stage = originalStage }()
+	var attempts []*tarpOriginWALAttempt
+	var retry bool
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		attempt := s.replicationCutMu.admittedOrigin
+		if attempt == nil || attempt.prior.view == nil || !attempt.owns(peer[:], attempt.next) {
+			t.Fatal("peer WAL used no operation-owned preimage")
+		}
+		if len(attempts) == 0 || attempts[len(attempts)-1] != attempt {
+			attempts = append(attempts, attempt)
+		}
+		prior, err := attempt.prior.origin(ctx, peer)
+		if err != nil || prior != attempt.previous || prior.seq+1 != attempt.next {
+			t.Fatalf("WAL entry %d preimage = %+v, %v", attempt.next, prior, err)
+		}
+		if err := originalStage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		if attempt.next == 2 && !retry {
+			return refused
+		}
+		return nil
+	}
+	if err := s.ApplyMutation(ctx, first); !errors.Is(err, refused) {
+		t.Fatalf("peer drain = %v, want second WAL refusal", err)
+	}
+	if len(attempts) != 2 || attempts[0].previous != (originRow{}) || attempts[1].previous != wantPrior ||
+		attempts[0].prior.view != nil || attempts[1].prior.view != nil || s.replicationCutMu.admittedOrigin != nil {
+		t.Fatalf("peer drain did not settle two independent Origin attempts: %+v", attempts)
+	}
+	pending := s.pendingMutations[peer][2]
+	if pending == nil || pending.originProof == nil || pending.originProof.previous != wantPrior || !pending.applied {
+		t.Fatalf("peer retry has no admitted preimage: %+v", pending)
+	}
+	retry = true
+	if err := s.ApplyMutation(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 3 || attempts[2].previous != wantPrior || attempts[2].prior.view != nil || len(s.pendingMutations[peer]) != 0 {
+		t.Fatalf("peer retry did not release its verified cut: %+v", attempts)
+	}
+	if seq, err := s.CommittedOriginSequence(ctx, peer); err != nil || seq != 2 {
+		t.Fatalf("repaired peer Origin sequence = %d, %v", seq, err)
 	}
 }
 
@@ -256,6 +542,9 @@ func TestTarpResumeCursorUsesCurrentCutForCoveredGraphWALFaults(t *testing.T) {
 	s.markPublicationFault(unknown)
 	s.replicationCutMu.Unlock()
 	check()
+	if seq, err := s.CommittedOriginSequence(ctx, unrelated); err != nil || seq != 3 {
+		t.Fatalf("unaccounted fault peer sequence = %d, %v", seq, err)
+	}
 	s.replicationCutMu.Lock()
 	s.clearPublicationFault(unknown)
 	s.replicationCutMu.Unlock()
@@ -318,5 +607,74 @@ func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
 	}
 	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[key] != 4 {
 		t.Fatalf("repaired local resume cursor = %v, %v", cursor, err)
+	}
+}
+
+func TestReceiptBaselineOriginCutSeparatesDriftFromCorruption(t *testing.T) {
+	runtime, executor := openTarpReceiptTestRuntime(t, t.TempDir(), baselineRuntimeTestConfig(""), true)
+	ctx := t.Context()
+	put := func(key string) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := func(candidate []OriginState) receiptBaselineOriginObservation {
+		t.Helper()
+		var observed receiptBaselineOriginObservation
+		if err := executor.withExclusiveCommittedView(func() error {
+			cut, err := executor.pinPublishedOrigins(ctx)
+			if err != nil {
+				return err
+			}
+			defer cut.close()
+			observed, err = executor.verifyReceiptBaselineOrigins(ctx, cut, nil, candidate)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return observed
+	}
+	confirm := func(observed receiptBaselineOriginObservation, candidate []OriginState) error {
+		return executor.withExclusiveCommittedView(func() error {
+			cut, err := executor.pinPublishedOrigins(ctx)
+			if err != nil {
+				return err
+			}
+			defer cut.close()
+			_, err = executor.verifyReceiptBaselineOrigins(ctx, cut, &observed, candidate)
+			return err
+		})
+	}
+
+	put("initial")
+	initial := executor.OriginStates()
+	observed := pin(initial)
+	if err := runtime.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		batch.Put(append(tarpServiceKey(gen, 0xf0), 'x'), []byte("unrelated service row"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := confirm(observed, initial); err != nil {
+		t.Fatalf("unrelated durable revision changed the Origin observation: %v", err)
+	}
+
+	put("later")
+	if err := confirm(observed, initial); !errors.Is(err, errReceiptBaselineInstallDrift) {
+		t.Fatalf("new committed Origin row = %v, want retryable drift", err)
+	}
+	latest := executor.OriginStates()
+	observed = pin(latest)
+	if err := runtime.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		row := latest[0]
+		row.LastHLC.Logical++
+		batch.Put(tarpOriginKey(gen, row.Origin), encodeTarpOrigin(row.LastSeq, row.LastHLC))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := confirm(observed, latest); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("valid-encoded but unacknowledged Origin row = %v, want data loss", err)
 	}
 }

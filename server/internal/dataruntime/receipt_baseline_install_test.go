@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -798,12 +799,34 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				if runtime.receipt.generation != oldEndpoint || runtime.receipt.committedBaseline != ([32]byte{}) {
 					t.Fatal("pre-publication crash exposed the new serving identity")
 				}
+				if runtime.tarp.uncertainOrigins.prior.view == nil || !primary.origins.Record(image.origin, 1, image.cutoff) {
+					t.Fatal("interrupted Receipt selector retained no prior origin cut")
+				}
+				if cursor, err := primary.SubscribeResumeCursor(); err != nil || len(cursor) != 0 {
+					t.Fatalf("interrupted Receipt baseline resume cursor = %v, %v", cursor, err)
+				}
+				if seq, err := primary.CommittedOriginSequence(t.Context(), image.origin); err != nil || seq != 0 {
+					t.Fatalf("interrupted Receipt baseline Origin sequence = %d, %v", seq, err)
+				}
 			} else {
 				if _, ok := runtime.graph.GetVertex("baseline-searchable"); !ok {
 					t.Fatal("post-publication crash lost installed graph")
 				}
 				if runtime.receipt.generation == oldEndpoint || runtime.receipt.committedBaseline == ([32]byte{}) {
 					t.Fatal("post-publication fault lost the selected receipt identity")
+				}
+				if runtime.tarp.uncertainOrigins.prior.view != nil {
+					t.Fatal("a published Receipt baseline retained its prior Origin pin")
+				}
+				primary.origins.mu.Lock()
+				delete(primary.origins.m, image.origin)
+				primary.origins.mu.Unlock()
+				want := map[string]uint64{fmt.Sprintf("%x", image.origin[:]): 2}
+				if cursor, err := primary.SubscribeResumeCursor(); err != nil || !maps.Equal(cursor, want) {
+					t.Fatalf("published Receipt baseline resume cursor = %v, %v, want %v", cursor, err, want)
+				}
+				if seq, err := primary.CommittedOriginSequence(t.Context(), image.origin); err != nil || seq != 1 {
+					t.Fatalf("published Receipt baseline Origin sequence = %d, %v", seq, err)
 				}
 			}
 			assertReceiptBaselinePublicationFault(t, primary)
@@ -922,6 +945,54 @@ func TestInstallReceiptBaselineRetiredStateSurvivesProcessExit(t *testing.T) {
 	}
 }
 
+func TestInstallReceiptBaselinePublishesCertifiedLocalOrigin(t *testing.T) {
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	image := newReceiptBaselineTestImage(t, config)
+	local := OriginState{
+		Origin:  config.NodeID,
+		LastSeq: 5,
+		LastHLC: hlc.Timestamp{WallNs: image.cutoff.WallNs - 1, NodeID: config.NodeID},
+	}
+	image.capture.Origins = append([]OriginState{local}, image.capture.Origins...)
+	build := image.codec.build
+	image.codec.build = func() (*ReceiptBaselineCandidate, error) {
+		candidate, err := build()
+		if candidate != nil {
+			candidate.Origins = image.capture.Origins
+		}
+		return candidate, err
+	}
+	config.BaselineCodec = image.codec
+	rt, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+	phantom := hlc.NodeID{0x86}
+	primary.origins.mu.Lock()
+	primary.origins.m[config.NodeID] = originRow{seq: ^uint64(0), hlc: local.LastHLC}
+	primary.origins.m[phantom] = originRow{seq: 1, hlc: hlc.Timestamp{WallNs: 1, NodeID: phantom}}
+	primary.origins.mu.Unlock()
+	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
+	if got := primary.LocalSeq(config.NodeID); got != 5 {
+		t.Fatalf("selected Receipt local sequence = %d, want 5", got)
+	}
+	if got := primary.origins.LocalSeq(phantom); got != 0 {
+		t.Fatalf("selected Receipt projection kept an uncertified row at %d", got)
+	}
+	primary.origins.mu.Lock()
+	primary.origins.m[config.NodeID] = originRow{seq: ^uint64(0), hlc: local.LastHLC}
+	primary.origins.mu.Unlock()
+	if _, err := primary.PutVertices(t.Context(), &pb.PutVerticesRequest{
+		Vertices:       []*pb.Vertex{{Key: "after-baseline", Value: &pb.Vertex_Nil{Nil: true}}},
+		IfAbsent:       true,
+		ReceiptContext: publicReceiptContext(t, rt, 0x45, 1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := primary.CommittedOriginSequence(t.Context(), config.NodeID); err != nil || got != 6 {
+		t.Fatalf("Receipt publication local sequence = %d, %v, want 6", got, err)
+	}
+}
+
 func TestInstallReceiptBaselineRejectsPolicyAndOriginRegressionBeforeMarker(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "graph.db")
 	config := baselineRuntimeTestConfig(path)
@@ -944,16 +1015,18 @@ func TestInstallReceiptBaselineRejectsPolicyAndOriginRegressionBeforeMarker(t *t
 		t.Fatal("policy rejection committed a marker")
 	}
 
-	newer := image.cutoff
-	newer.WallNs++
-	if !runtime.origins.Record(image.origin, 1, image.cutoff) ||
-		!runtime.origins.Record(image.origin, 2, newer) {
-		t.Fatal("failed to seed newer local origin state")
+	for _, seq := range []uint64{1, 2} {
+		m := observationMutation(image.origin, seq)
+		m.Hlc.WallNs = config.Now.UnixNano() + int64(seq)
+		if err := primary.ApplyMutation(t.Context(), m); err != nil {
+			t.Fatalf("seed durable Origin at %d: %v", seq, err)
+		}
 	}
-	if err := primary.InstallReceiptBaseline(context.Background(), image.capture); err == nil {
-		t.Fatal("origin-regressing baseline installed")
+	before, _ := runtime.log.LastSeq()
+	if err := primary.InstallReceiptBaseline(context.Background(), image.capture); !errors.Is(err, errOriginStateRegresses) {
+		t.Fatalf("origin-regressing baseline = %v", err)
 	}
-	if _, ok := runtime.log.LastSeq(); ok {
+	if after, _ := runtime.log.LastSeq(); after != before {
 		t.Fatal("origin rejection committed a marker")
 	}
 	if runtime.receipt.generation != generation {

@@ -46,6 +46,13 @@ physical backups with their original binary. To move Receipt state to a fresh
 `LNRC2` directory, transfer a complete private Receipt Snapshot through the
 verified baseline workflow.
 
+The Tarp relay manifest `LNRR2` binds the released Origin frontier to its
+durable proof root. Open `LNRR1` directories and physical backups with their
+original binary. Keep a verified pre-upgrade physical recovery point and the
+binary that produced it. A transfer to fresh storage that must preserve
+Origin history and Receipt outcomes needs a private Snapshot and its
+same-responder tail. Verify both against the source before retiring the donor.
+
 The first serving startup of a graph without a complete incoming Edge
 projection builds it from committed Edge keys in bounded batches. Allow disk
 space for one additional key per retained Edge and startup time for the scan

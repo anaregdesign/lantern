@@ -15,16 +15,17 @@ import (
 // Its caller must hold c.mu and publicationGate throughout preparation,
 // application, rollback, and the eventual WAL publication boundary.
 type stagedEdgeDelete[S comparable, T any] struct {
-	cache    *GraphCache[S, T]
-	plans    []*stagedEdgeDeletePlan[S]
-	outcomes DeleteOutcomes
-	accepted []IndexedEdgeDelete[S]
-	undo     stagedEdgeDeleteUndo[S]
-	ts       hlc.Timestamp
-	expireAt time.Time
-	applied  bool
-	stored   *storedEdgeDeletes[S]
-	fallback AppliedEdgeRemovals[S]
+	cache           *GraphCache[S, T]
+	plans           []*stagedEdgeDeletePlan[S]
+	outcomes        DeleteOutcomes
+	accepted        []IndexedEdgeDelete[S]
+	undo            stagedEdgeDeleteUndo[S]
+	ts              hlc.Timestamp
+	expireAt        time.Time
+	applied         bool
+	stored          *storedEdgeDeletes[S]
+	fallback        AppliedEdgeRemovals[S]
+	certifiedFloors bool
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
@@ -32,6 +33,7 @@ type stagedEdgeDeletePlan[S comparable] struct {
 	before       *weight
 	after        *weight
 	causalBefore edgeCausalPreimage
+	causalEdited bool
 	tailID       vertexID
 	headID       vertexID
 	removedIndex bool
@@ -68,6 +70,7 @@ type stagedEdgeDeleteUndo[S comparable] struct {
 	highWater     int
 	bytesHigh     uint64
 	deadlines     stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp]
+	deadlinePeak  int
 	deadlineBytes uint64
 }
 
@@ -256,7 +259,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	if stored {
 		err = stage.planStoredDeletes(ctx, keys, now)
 	} else {
-		err = stage.prepareFallbackCausalEditsLocked(ctx, keys, now)
+		err = stage.prepareFallbackCausalEditsLocked(ctx, keys)
 		if err == nil {
 			err = stage.planCacheDeletes(keys, now)
 		}
@@ -312,9 +315,9 @@ func (stage *stagedEdgeDelete[S, T]) plannedKeys() []EdgeKey[S] {
 	return keys
 }
 
-func (stage *stagedEdgeDelete[S, T]) prepareFallbackCausalEditsLocked(ctx context.Context, keys []EdgeKey[S], now time.Time) error {
+func (stage *stagedEdgeDelete[S, T]) prepareFallbackCausalEditsLocked(ctx context.Context, keys []EdgeKey[S]) error {
 	stage.fallback = EdgeWritesWithoutRemovals[S]()
-	return stage.cache.prepareAppliedEdgeCausalEditsLocked(ctx, keys, &stage.fallback, now)
+	return stage.cache.prepareAppliedEdgeCausalEditsLocked(ctx, keys, &stage.fallback)
 }
 
 func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now time.Time) error {
@@ -335,7 +338,7 @@ func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now tim
 		plan := byKey[key]
 		if plan == nil {
 			var err error
-			plan, err = stage.planBucketLocked(key)
+			plan, err = stage.planBucketLocked(key, nil)
 			if err != nil {
 				return err
 			}
@@ -408,13 +411,17 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	}
 	u.headIndexes = make(map[vertexID]*headIndex)
 	u.dictRefs = make(map[vertexID]stagedDictRef[S])
-	u.barrierMap = c.edgeCausalBarriers
-	u.barriers = make(map[EdgeKey[S]]stagedValue[hlc.Timestamp], len(s.plans))
+	s.certifiedFloors = c.readsCertifiedServingEdgeFloorsLocked()
+	if !s.certifiedFloors {
+		u.barrierMap = c.edgeCausalBarriers
+		u.barriers = make(map[EdgeKey[S]]stagedValue[hlc.Timestamp], len(s.plans))
+		u.deadlines.capture(&c.edgeTombstoneDeadlines)
+	}
 	u.usageCount = c.edgeCausalIdentityCount
 	u.usageBytes = c.edgeCausalUsageBytes
 	u.highWater = c.edgeCausalHighWater
 	u.bytesHigh = c.edgeCausalBytesHighWater
-	u.deadlines.capture(&c.edgeTombstoneDeadlines)
+	u.deadlinePeak = c.edgeTombstoneDeadlines.peak
 	u.deadlineBytes = c.edgeTombstoneDeadlineBytes
 
 	d := c.dict
@@ -424,8 +431,10 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	}
 	for _, plan := range s.plans {
 		key := plan.key
-		b, ok := c.edgeCausalBarriers[key]
-		u.barriers[key] = stagedValue[hlc.Timestamp]{b, ok}
+		if !s.certifiedFloors {
+			b, ok := c.edgeCausalBarriers[key]
+			u.barriers[key] = stagedValue[hlc.Timestamp]{b, ok}
+		}
 		if plan.before == nil {
 			continue
 		}
@@ -502,10 +511,21 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				}()
 			}
 		}
-		c.applyEdgeCausalOverlayWithUndoLocked(plan.key, edgeCausalOverlay{before: before, after: after}, &s.undo.deadlines)
-		c.recordAppliedEdgeCausalEditLocked(plan.key, &s.fallback)
+		s.stageEdgeFloorProjectionLocked(plan, after)
 	}
 	complete = true
+}
+
+// The certified stage already owns the original rows. Its rollback needs
+// only these touched keys rather than a journal of heap positions.
+func (s *stagedEdgeDelete[S, T]) stageEdgeFloorProjectionLocked(plan *stagedEdgeDeletePlan[S], after edgeCausalPreimage) {
+	plan.causalEdited = !plan.causalBefore.sameFloors(after)
+	var undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp]
+	if !s.certifiedFloors {
+		undo = &s.undo.deadlines
+	}
+	s.cache.applyEdgeCausalOverlayWithUndoLocked(plan.key, edgeCausalOverlay{before: plan.causalBefore, after: after}, undo)
+	s.cache.recordAppliedEdgeCausalEditLocked(plan.key, &s.fallback, after)
 }
 
 // rollbackLocked restores the exact logical state captured before applyLocked.
@@ -518,24 +538,34 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	}
 	c := s.cache
 	u := &s.undo
-	for key, old := range u.barriers {
-		if old.set {
-			if c.edgeCausalBarriers == nil {
-				c.edgeCausalBarriers = u.barrierMap
+	if s.certifiedFloors {
+		for _, plan := range s.plans {
+			if plan.causalEdited {
+				c.restoreEdgeFloorProjectionLocked(plan.key, plan.causalBefore)
+				plan.causalEdited = false
 			}
-			c.edgeCausalBarriers[key] = old.value
-		} else {
-			delete(c.edgeCausalBarriers, key)
 		}
-	}
-	if u.barrierMap == nil {
-		c.edgeCausalBarriers = nil
+		c.edgeTombstoneDeadlines.peak = max(u.deadlinePeak, c.edgeTombstoneDeadlines.Len())
+	} else {
+		for key, old := range u.barriers {
+			if old.set {
+				if c.edgeCausalBarriers == nil {
+					c.edgeCausalBarriers = u.barrierMap
+				}
+				c.edgeCausalBarriers[key] = old.value
+			} else {
+				delete(c.edgeCausalBarriers, key)
+			}
+		}
+		if u.barrierMap == nil {
+			c.edgeCausalBarriers = nil
+		}
+		u.deadlines.restore(&c.edgeTombstoneDeadlines)
 	}
 	c.edgeCausalIdentityCount = u.usageCount
 	c.edgeCausalUsageBytes = u.usageBytes
 	c.edgeCausalHighWater = u.highWater
 	c.edgeCausalBytesHighWater = u.bytesHigh
-	u.deadlines.restore(&c.edgeTombstoneDeadlines)
 	c.edgeTombstoneDeadlineBytes = u.deadlineBytes
 
 	if c.dict != nil {

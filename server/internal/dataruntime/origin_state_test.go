@@ -180,45 +180,72 @@ func TestOriginStateStageDeferredAbortAfterPanic(t *testing.T) {
 	}
 }
 
-func TestOriginWholeStateStageAndDominance(t *testing.T) {
+func TestOriginReceiptProjectionAndDominance(t *testing.T) {
 	tracker := newOriginStateTracker()
 	origin := hlc.NodeID{1}
 	first := hlc.Timestamp{WallNs: 10, NodeID: origin}
+	stable := OriginState{Origin: hlc.NodeID{2}, LastSeq: 1, LastHLC: hlc.Timestamp{WallNs: 11, NodeID: hlc.NodeID{2}}}
 	if !tracker.Record(origin, 1, first) {
 		t.Fatal("failed to seed origin")
 	}
+	if !tracker.Record(stable.Origin, stable.LastSeq, stable.LastHLC) {
+		t.Fatal("failed to seed unchanged origin")
+	}
 	newer := hlc.Timestamp{WallNs: 20, NodeID: origin}
-	source := []OriginState{{Origin: origin, LastSeq: 2, LastHLC: newer}}
-	if err := validateOriginStateDominance(source, tracker.States()); err != nil {
+	added := OriginState{Origin: hlc.NodeID{3}, LastSeq: 17, LastHLC: hlc.Timestamp{WallNs: 21, NodeID: hlc.NodeID{3}}}
+	source := []OriginState{{Origin: origin, LastSeq: 2, LastHLC: newer}, stable, added}
+	validate := func(candidate []OriginState) error {
+		return validateOriginStateDominance(candidate, func(visit func(OriginState) error) error {
+			for _, row := range tracker.States() {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if err := validate(source); err != nil {
 		t.Fatal(err)
 	}
-	stage, err := tracker.stageWholeState(source)
-	if err != nil {
-		t.Fatal(err)
+	stage := tracker.stageReceiptOriginProjection(source)
+	if len(stage.previous) != 2 {
+		t.Fatalf("origin undo holds %d rows, want only the two changes", len(stage.previous))
 	}
 	stage.Abort()
-	if got := tracker.States(); len(got) != 1 || got[0].LastSeq != 1 {
+	if got := tracker.States(); len(got) != 2 || got[0].LastSeq != 1 || got[0].LastHLC != first || got[1] != stable {
 		t.Fatalf("abort origin state = %+v", got)
 	}
-	stage, err = tracker.stageWholeState(source)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stage = tracker.stageReceiptOriginProjection(source)
 	stage.Commit()
-	if got := tracker.States(); len(got) != 1 || got[0].LastSeq != 2 || got[0].LastHLC != newer {
+	if got := tracker.States(); len(got) != 3 || got[0].LastSeq != 2 || got[0].LastHLC != newer || got[1] != stable || got[2] != added {
 		t.Fatalf("committed origin state = %+v", got)
 	}
-	if err := validateOriginStateDominance(
-		[]OriginState{{Origin: origin, LastSeq: 1, LastHLC: first}},
-		tracker.States(),
-	); err == nil {
+	if err := validate([]OriginState{{Origin: origin, LastSeq: 1, LastHLC: first}, stable, added}); err == nil {
 		t.Fatal("regressing origin vector passed dominance")
 	}
-	if err := validateOriginStateDominance(
-		[]OriginState{{Origin: origin, LastSeq: 2, LastHLC: first}},
-		tracker.States(),
-	); err == nil {
+	if err := validate([]OriginState{{Origin: origin, LastSeq: 2, LastHLC: first}, stable, added}); err == nil {
 		t.Fatal("equal sequence with mismatched HLC passed dominance")
+	}
+	if err := validate(source[:2]); err != errOriginStateRegresses {
+		t.Fatalf("origin removal dominance = %v", err)
+	}
+}
+
+func TestOriginGraphProjectionReusesCertifiedUndo(t *testing.T) {
+	tracker := newOriginStateTracker()
+	first, second := hlc.NodeID{1}, hlc.NodeID{2}
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: first}
+	old := originRow{seq: 1, hlc: stamp}
+	stale := originRow{seq: 7, hlc: stamp}
+	tracker.m[first], tracker.m[second] = old, stale
+	advances := []snapshotOriginAdvance{{origin: first, previous: old, seq: 2}, {origin: second, seq: 3}}
+	stage := tracker.stageGraphOriginProjection(advances, stamp)
+	if len(stage.previous) != 1 || stage.previous[0] != (originProjectionUndo{origin: second, previous: stale}) {
+		t.Fatalf("undo allocated rows beyond the differing projection: %+v", stage.previous)
+	}
+	stage.Abort()
+	if tracker.m[first] != old || tracker.m[second] != stale {
+		t.Fatal("refusal changed the original recovery projection")
 	}
 }
 

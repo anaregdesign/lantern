@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"errors"
+	"math"
 	"sort"
 	"sync"
 
@@ -32,75 +33,134 @@ type originRow struct {
 	hlc hlc.Timestamp
 }
 
-type originWholeStateStage struct {
-	tracker  *originStateTracker
-	previous map[hlc.NodeID]originRow
-	finished bool
+type originProjectionStage struct {
+	tracker    *originStateTracker
+	graphPrior []snapshotOriginAdvance
+	previous   []originProjectionUndo
+}
+
+type originProjectionUndo struct {
+	origin   hlc.NodeID
+	previous originRow
 }
 
 func newOriginStateTracker() *originStateTracker {
 	return &originStateTracker{m: make(map[hlc.NodeID]originRow)}
 }
 
-func validateOriginStateDominance(source, current []OriginState) error {
-	rows := make(map[hlc.NodeID]originRow, len(source))
-	var previous hlc.NodeID
-	for i, state := range source {
-		if state.Origin == (hlc.NodeID{}) || state.LastSeq == 0 ||
-			state.LastHLC.WallNs <= 0 || state.LastHLC.NodeID != state.Origin ||
-			(i != 0 && bytes.Compare(previous[:], state.Origin[:]) >= 0) {
-			return errors.New("service: invalid receipt baseline origin state")
-		}
-		rows[state.Origin] = originRow{seq: state.LastSeq, hlc: state.LastHLC}
-		previous = state.Origin
-	}
-	for _, existing := range current {
-		candidate, ok := rows[existing.Origin]
-		if !ok || candidate.seq < existing.LastSeq ||
-			(candidate.seq == existing.LastSeq && !candidate.hlc.Equal(existing.LastHLC)) ||
-			(candidate.seq > existing.LastSeq && candidate.hlc.Less(existing.LastHLC)) {
-			return errors.New("service: receipt baseline origin vector does not dominate local state")
-		}
-	}
-	return nil
-}
+var errOriginStateRegresses = errors.New("service: receipt baseline origin vector does not dominate local state")
 
-// stageWholeState validates and tentatively replaces the complete origin map
-// while retaining the tracker identity and write lock. The input must be in
-// strict raw-origin order, as emitted by receipt Snapshot capture.
-func (t *originStateTracker) stageWholeState(states []OriginState) (*originWholeStateStage, error) {
-	next := make(map[hlc.NodeID]originRow, len(states))
+func validateBaselineOriginState(states []OriginState) error {
 	var previous hlc.NodeID
 	for i, state := range states {
 		if state.Origin == (hlc.NodeID{}) || state.LastSeq == 0 ||
 			state.LastHLC.WallNs <= 0 || state.LastHLC.NodeID != state.Origin ||
 			(i != 0 && bytes.Compare(previous[:], state.Origin[:]) >= 0) {
-			return nil, errors.New("service: invalid receipt baseline origin state")
+			return errors.New("service: invalid receipt baseline origin state")
 		}
-		next[state.Origin] = originRow{seq: state.LastSeq, hlc: state.LastHLC}
 		previous = state.Origin
 	}
+	return nil
+}
+
+func baselineOriginDominates(candidate OriginState, existing originRow) bool {
+	if candidate.LastSeq == existing.seq {
+		return candidate.LastHLC.Equal(existing.hlc)
+	}
+	return candidate.LastSeq > existing.seq && !candidate.LastHLC.Less(existing.hlc)
+}
+
+// The native origin table and candidate vector are both in raw NodeID order.
+func validateOriginStateDominance(source []OriginState, visit func(func(OriginState) error) error) error {
+	if err := validateBaselineOriginState(source); err != nil {
+		return err
+	}
+	return visit(func(existing OriginState) error {
+		for len(source) > 0 && bytes.Compare(source[0].Origin[:], existing.Origin[:]) < 0 {
+			source = source[1:]
+		}
+		if len(source) == 0 || source[0].Origin != existing.Origin ||
+			!baselineOriginDominates(source[0], originRow{seq: existing.LastSeq, hlc: existing.LastHLC}) {
+			return errOriginStateRegresses
+		}
+		return nil
+	})
+}
+
+// Stage the recovery projection from an already certified whole image.
+// Keep only the old rows needed to restore it if selection is refused.
+func (t *originStateTracker) stageReceiptOriginProjection(states []OriginState) *originProjectionStage {
+	stage := t.beginOriginProjection()
+	for _, row := range states {
+		stage.set(row.Origin, originRow{seq: row.LastSeq, hlc: row.LastHLC})
+	}
+	if len(t.m) != len(states) {
+		for origin := range t.m {
+			index := sort.Search(len(states), func(i int) bool {
+				return bytes.Compare(states[i].Origin[:], origin[:]) >= 0
+			})
+			if index == len(states) || states[index].Origin != origin {
+				stage.set(origin, originRow{})
+			}
+		}
+	}
+	return stage
+}
+
+func (t *originStateTracker) stageGraphOriginProjection(advances []snapshotOriginAdvance, stamp hlc.Timestamp) *originProjectionStage {
+	stage := t.beginOriginProjection()
+	stage.graphPrior = advances
+	for _, advance := range advances {
+		// The durable union already owns each normal undo row.
+		// Preserve any differing recovery projection in case of refusal.
+		if previous := t.m[advance.origin]; previous != advance.previous {
+			stage.previous = append(stage.previous, originProjectionUndo{origin: advance.origin, previous: previous})
+		}
+		t.m[advance.origin] = originRow{seq: advance.seq, hlc: stamp}
+	}
+	return stage
+}
+
+func (t *originStateTracker) beginOriginProjection() *originProjectionStage {
 	t.mu.Lock()
-	stage := &originWholeStateStage{tracker: t, previous: t.m}
-	t.m = next
-	return stage, nil
+	return &originProjectionStage{tracker: t}
 }
 
-func (s *originWholeStateStage) Commit() {
-	if s == nil || s.finished {
+func (s *originProjectionStage) set(id hlc.NodeID, next originRow) {
+	previous := s.tracker.m[id]
+	if previous == next {
 		return
 	}
-	s.finished = true
-	s.tracker.mu.Unlock()
+	s.previous = append(s.previous, originProjectionUndo{origin: id, previous: previous})
+	s.put(id, next)
 }
 
-func (s *originWholeStateStage) Abort() {
-	if s == nil || s.finished {
+func (s *originProjectionStage) put(id hlc.NodeID, row originRow) {
+	if row.seq == 0 {
+		delete(s.tracker.m, id)
+	} else {
+		s.tracker.m[id] = row
+	}
+}
+
+func (s *originProjectionStage) Commit() {
+	if s.tracker != nil {
+		s.tracker.mu.Unlock()
+		s.tracker = nil
+	}
+}
+
+func (s *originProjectionStage) Abort() {
+	if s.tracker == nil {
 		return
 	}
-	s.tracker.m = s.previous
-	s.finished = true
-	s.tracker.mu.Unlock()
+	for _, advance := range s.graphPrior {
+		s.put(advance.origin, advance.previous)
+	}
+	for _, edit := range s.previous {
+		s.put(edit.origin, edit.previous)
+	}
+	s.Commit()
 }
 
 // Record advances only to the next contiguous seq. It returns false for
@@ -124,6 +184,14 @@ func (t *originStateTracker) Record(origin hlc.NodeID, seq uint64, ts hlc.Timest
 	}
 	t.m[origin] = originRow{seq: seq, hlc: ts}
 	return true
+}
+
+// recordProven updates the recovery projection after the native WAL proved
+// and released this row. The projection supplies no admission authority.
+func (t *originStateTracker) recordProven(origin hlc.NodeID, seq uint64, ts hlc.Timestamp) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.m[origin] = originRow{seq: seq, hlc: ts}
 }
 
 func nextContiguousOriginSeq(seq uint64, prev originRow, exists bool) bool {
@@ -151,6 +219,10 @@ type originRowStage struct {
 // tracker unlocked and unchanged. Snapshot jumps remain AdvanceSnapshot's
 // responsibility and cannot be staged here.
 func (t *originStateTracker) stageNext(origin hlc.NodeID, seq uint64, ts hlc.Timestamp) (*originRowStage, bool) {
+	return t.stage(origin, seq, ts, true)
+}
+
+func (t *originStateTracker) stage(origin hlc.NodeID, seq uint64, ts hlc.Timestamp, validatePrevious bool) (*originRowStage, bool) {
 	var zero hlc.NodeID
 	if origin == zero {
 		return nil, false
@@ -163,7 +235,7 @@ func (t *originStateTracker) stageNext(origin hlc.NodeID, seq uint64, ts hlc.Tim
 		}
 	}()
 	prev, exists := t.m[origin]
-	if !nextContiguousOriginSeq(seq, prev, exists) {
+	if validatePrevious && !nextContiguousOriginSeq(seq, prev, exists) {
 		return nil, false
 	}
 	stage := &originRowStage{tracker: t, origin: origin, previous: prev, existed: exists}
@@ -234,56 +306,6 @@ func (t *originStateTracker) States() []OriginState {
 	return rows
 }
 
-type snapshotOriginAdvance struct {
-	previous originRow
-	seq      uint64
-}
-
-type snapshotOriginStage struct {
-	tracker  *originStateTracker
-	advances map[hlc.NodeID]snapshotOriginAdvance
-}
-
-// Stage only the mirror changes witnessed by the pinned durable base. Hold
-// readers until generation selection commits or the old values are restored.
-func (t *originStateTracker) stageSnapshotAdvances(baseCount uint64, advances map[hlc.NodeID]snapshotOriginAdvance, stamp hlc.Timestamp) (*snapshotOriginStage, error) {
-	t.mu.Lock()
-	if uint64(len(t.m)) != baseCount {
-		t.mu.Unlock()
-		return nil, errors.New("origin mirror count differs from Snapshot base")
-	}
-	for id, advance := range advances {
-		if t.m[id] != advance.previous {
-			t.mu.Unlock()
-			return nil, errors.New("origin mirror position differs from Snapshot base")
-		}
-	}
-	for id, advance := range advances {
-		t.m[id] = originRow{seq: advance.seq, hlc: stamp}
-	}
-	return &snapshotOriginStage{tracker: t, advances: advances}, nil
-}
-
-func (s *snapshotOriginStage) Commit() {
-	s.tracker.mu.Unlock()
-	s.tracker = nil
-}
-
-func (s *snapshotOriginStage) Abort() {
-	if s.tracker == nil {
-		return
-	}
-	for id, advance := range s.advances {
-		if advance.previous.seq == 0 {
-			delete(s.tracker.m, id)
-		} else {
-			s.tracker.m[id] = advance.previous
-		}
-	}
-	s.tracker.mu.Unlock()
-	s.tracker = nil
-}
-
 func copyOriginStates(rows map[hlc.NodeID]originRow) []OriginState {
 	out := make([]OriginState, 0, len(rows))
 	for id, row := range rows {
@@ -324,4 +346,31 @@ func (t *originStateTracker) OriginCount() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return len(t.m)
+}
+
+// OriginStatesCount returns the number of distinct origins currently
+// recorded in the per-origin watermark table, or 0 when the tracker is
+// unwired. Used by provider/metrics to sample lantern_origin_states_count.
+func (s *Executor) OriginStatesCount() int {
+	if s.runtime != nil && s.runtime.tarp != nil {
+		witness := s.runtime.tarp.acknowledgedOrigins.Load()
+		if witness != nil {
+			return int(min(witness.count, uint64(math.MaxInt)))
+		}
+	}
+	if s.origins == nil {
+		return 0
+	}
+	return s.origins.OriginCount()
+}
+
+// Graph-first owners already hold the exclusive publication cut. They
+// release the accepted Origin just after the ring and other callbacks.
+func (s *Executor) releaseGraphFirstOrigin(origin hlc.NodeID, seq uint64, ts hlc.Timestamp, prepared *tarpOriginWALAttempt) bool {
+	if prepared != nil {
+		s.origins.recordProven(origin, seq, ts)
+		prepared.publish()
+		return true
+	}
+	return s.origins.Record(origin, seq, ts)
 }

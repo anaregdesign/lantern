@@ -75,19 +75,19 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		physical := graphstore.EdgeKey[S](pair)
 		bucket := s.stored.buckets[pair]
 		if bucket == nil {
+			if storage.hasPendingEdgeFloor(pair) || storage.hasContributionEdgeDependencyLocked(pair) {
+				return errStoredEdgeAddNeedsOwner
+			}
 			committed, err := readStoredEdgeCausalPreimage(ctx, storage.rows, view, physical)
 			if err != nil {
 				return err
 			}
-			preimage := c.appliedEdgePreimageLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
+			preimage := c.appliedEdgeHeaderLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
 			if !preimage.agreesWithCommitted(committed.header, committed.present) {
 				return fmt.Errorf("%w: committed contribution bucket differs from the cache", graphstore.ErrInvalidRow)
-			}
-			if c.appliedEdgeTombstoneWitness().Certified() && !preimage.matchesNormalized(committed, s.now) {
-				return fmt.Errorf("%w: committed contribution bucket floors differ from the applied union", graphstore.ErrInvalidRow)
 			}
 			bucket = &storedContributionBucket{edgeCausalPreimage: committed}
 			s.stored.buckets[pair] = bucket
@@ -115,7 +115,11 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		if len(bucket.removed) == 0 {
 			continue
 		}
-		plan, err := s.base.planBucketLocked(pair)
+		var committed *edgeCausalPreimage
+		if c.readsCertifiedServingEdgeFloorsLocked() {
+			committed = &bucket.edgeCausalPreimage
+		}
+		plan, err := s.base.planBucketLocked(pair, committed)
 		if err != nil {
 			return err
 		}
@@ -191,7 +195,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 			return err
 		}
 	}
-	return s.base.cache.storage.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+	return s.base.cache.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		return s.storeContributionSources(ctx, rows, view, batch)
 	})
 }
@@ -253,6 +257,9 @@ type AppliedContributionDeletes[S comparable, T any] struct {
 	stamp                       hlc.Timestamp
 	expiration, applicationTime time.Time
 	buckets                     map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource
+	edgeBefore                  map[EdgeKey[S]]edgeCausalPreimage
+	edgeFloorsPending           bool
+	retirements                 map[EdgeKey[S]]edgeCausalOverlay // last complete writer attempt
 }
 
 // TouchesEdges reports whether this exact point writer accepted any Source
@@ -288,13 +295,26 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		return plan, nil
 	}
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		if err := c.storage.checkAppliedEdgeTombstoneCut(context.Background(), view); err != nil {
+			return err
+		}
 		plan.lineage = view.Lineage()
+		if c.appliedEdgeTombstoneWitness().Certified() {
+			plan.edgeBefore = make(map[EdgeKey[S]]edgeCausalPreimage)
+		}
 		for _, key := range keys {
 			edge := graphstore.EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 			ids := plan.buckets[edge]
 			if ids == nil {
 				ids = make(map[graphstore.SourceID]appliedContributionSource)
 				plan.buckets[edge] = ids
+				if plan.edgeBefore != nil {
+					before, err := readStoredEdgeCausalPreimage(context.Background(), c.storage.rows, view, edge)
+					if err != nil {
+						return err
+					}
+					plan.edgeBefore[EdgeKey[S](edge)] = before
+				}
 			}
 			id := graphstore.SourceID{ContribID: key.ContribID}
 			if _, exists := ids[id]; exists {
@@ -314,6 +334,112 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	return plan, nil
 }
 
+func (s *storageResidency[S, T]) hasContributionEdgeDependencyLocked(key EdgeKey[S]) bool {
+	_, retired := s.contributionEdgeRetirements[key]
+	return retired || s.pendingContributionDeletes[key] != 0
+}
+
+type contributionEdgeRetirement struct {
+	edgeCausalOverlay
+	appliedAt time.Time
+}
+
+func (s *storageResidency[S, T]) installContributionEdgeRetirementLocked(
+	key EdgeKey[S], physical, applied edgeCausalPreimage, at time.Time,
+) {
+	if physical.equal(applied) {
+		delete(s.contributionEdgeRetirements, key)
+		if len(s.contributionEdgeRetirements) == 0 {
+			s.contributionEdgeRetirements = nil
+		}
+		return
+	}
+	if s.contributionEdgeRetirements == nil {
+		s.contributionEdgeRetirements = make(map[EdgeKey[S]]contributionEdgeRetirement)
+	}
+	s.contributionEdgeRetirements[key] = contributionEdgeRetirement{
+		edgeCausalOverlay: edgeCausalOverlay{before: physical, after: applied}, appliedAt: at,
+	}
+}
+
+func (p *AppliedContributionDeletes[S, T]) retainEdgeFloorDependenciesLocked() {
+	if p == nil || p.storage.edgeFloors.Load() == nil || len(p.buckets) == 0 {
+		return
+	}
+	p.edgeFloorsPending = true
+	if p.storage.pendingContributionDeletes == nil {
+		p.storage.pendingContributionDeletes = make(map[EdgeKey[S]]int)
+		p.storage.pendingContributionWriters = make(map[*AppliedContributionDeletes[S, T]]struct{})
+	}
+	p.storage.pendingContributionWriters[p] = struct{}{}
+	for edge := range p.buckets {
+		p.storage.pendingContributionDeletes[EdgeKey[S](edge)]++
+	}
+}
+
+// StorageContributionEdgeFloorsPublished acknowledges the precise physical
+// retirements of this point writer. The applied and physical last Source can
+// belong to different requests when independent Deletes commit out of order.
+func (c *GraphCache[S, T]) StorageContributionEdgeFloorsPublished(previous, published graphstore.EdgeTombstoneWitness, owner *AppliedContributionDeletes[S, T]) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage == nil || owner == nil || owner.storage != c.storage {
+		return graphstore.ErrGenerationChanged
+	}
+	if !owner.edgeFloorsPending {
+		return c.StorageEdgeTombstonesPublished(previous, published)
+	}
+	if _, registered := c.storage.pendingContributionWriters[owner]; !registered {
+		return c.storage.fence(fmt.Errorf("%w: contribution retirement has no matching applied owner", graphstore.ErrInvalidRow))
+	}
+	if owner.retirements == nil {
+		return c.storage.fence(fmt.Errorf("%w: contribution retirement has no completed row stage", graphstore.ErrInvalidRow))
+	}
+	for edge := range owner.buckets {
+		if c.storage.pendingContributionDeletes[EdgeKey[S](edge)] == 0 {
+			return c.storage.fence(fmt.Errorf("%w: missing applied contribution floor dependency", graphstore.ErrInvalidRow))
+		}
+	}
+	floorsChanged := false
+	for _, edit := range owner.retirements {
+		floorsChanged = floorsChanged || !edit.before.sameFloors(edit.after)
+	}
+	if !previous.Certified() || !published.Certified() || floorsChanged != (previous != published) {
+		return c.storage.fence(fmt.Errorf("%w: contribution retirement disagrees with the published Edge witness", graphstore.ErrInvalidRow))
+	}
+	if len(owner.retirements) != 0 {
+		err := c.acknowledgeEdgeFloorCut(previous, published, func(view *graphstore.ReadView, before, after graphstore.EdgeFloorCensus) error {
+			return c.verifyPublishedEdgeFloorEdits(view, owner.retirements, before, after)
+		})
+		if err != nil {
+			return err
+		}
+	} else if err := c.StorageEdgeTombstonesPublished(previous, published); err != nil {
+		return err
+	}
+	for key, physical := range owner.retirements {
+		if applied, retained := c.storage.contributionEdgeRetirements[key]; retained {
+			c.storage.installContributionEdgeRetirementLocked(key, physical.after, applied.after, applied.appliedAt)
+		}
+	}
+	for edge := range owner.buckets {
+		key := EdgeKey[S](edge)
+		c.storage.pendingContributionDeletes[key]--
+		if c.storage.pendingContributionDeletes[key] == 0 {
+			delete(c.storage.pendingContributionDeletes, key)
+		}
+	}
+	if len(c.storage.pendingContributionDeletes) == 0 {
+		c.storage.pendingContributionDeletes = nil
+		c.storage.pendingContributionWriters = nil
+	} else {
+		delete(c.storage.pendingContributionWriters, owner)
+	}
+	owner.edgeFloorsPending = false
+	owner.retirements = nil
+	return nil
+}
+
 // StoreRows stages a graph-first contribution Delete on the current commit
 // cut. A later committed replacement of the same identity is preserved during
 // retry. Other Sources and both endpoint rows are outside this operation.
@@ -321,28 +447,34 @@ func (p *AppliedContributionDeletes[S, T]) StoreRows(
 	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64,
 	_ StorageKeys[S],
 ) error {
+	p.retirements = nil
 	if fault := p.storage.fault.Load(); fault != nil {
 		return *fault
 	}
 	if len(p.buckets) == 0 {
 		return ctx.Err()
 	}
-	return p.storage.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+	return p.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		if view.Lineage() != p.lineage {
 			return graphstore.ErrGenerationChanged
 		}
+		retirements := make(map[EdgeKey[S]]edgeCausalOverlay)
 		for edge, ids := range p.buckets {
-			if err := p.storeBucket(ctx, rows, view, batch, edge, ids); err != nil {
+			if err := p.storeBucket(ctx, rows, view, batch, edge, ids, retirements); err != nil {
 				return err
 			}
 		}
-		return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p.retirements = retirements
+		return nil
 	})
 }
 
 func (p *AppliedContributionDeletes[S, T]) storeBucket(
 	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer,
-	edge graphstore.EdgeKey[S], ids map[graphstore.SourceID]appliedContributionSource,
+	edge graphstore.EdgeKey[S], ids map[graphstore.SourceID]appliedContributionSource, retirements map[EdgeKey[S]]edgeCausalOverlay,
 ) error {
 	snapshot, generation := view.Snapshot, view.Generation
 	removed := make(map[graphstore.SourceID]struct{})
@@ -385,7 +517,12 @@ func (p *AppliedContributionDeletes[S, T]) storeBucket(
 	if err := rows.DeleteEdge(batch, generation, edge); err != nil {
 		return err
 	}
-	return stageEdgeCausalFloors(rows, batch, generation, edge, preimage.retireBucket())
+	retirement := preimage.retireBucket()
+	if err := stageEdgeCausalFloors(rows, batch, generation, edge, retirement); err != nil {
+		return err
+	}
+	retirements[EdgeKey[S](edge)] = retirement
+	return nil
 }
 
 // A retained Source, including an expired one awaiting GC, owns its header.

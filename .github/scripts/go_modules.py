@@ -22,14 +22,50 @@ MODULE_DEPENDENCIES = {
     "sdks/go": {"sdks/go", "pb"},
     "server": {"server", "core", "pb"},
 }
+MODULE_LIST = "{{with .Module}}{{.Path}}{{end}}"
+GRAPHREAD_PACKAGE = f"{LANTERN_MODULE}/server/internal/application/graphread"
+GRAPHREAD_TEST_BINARY = f"{GRAPHREAD_PACKAGE}.test"
+# Retain the Server package classification and the two graphread closures in
+# the same Go listing used for the module dependency check. Go includes both
+# same-package and external tests in the generated test binary's dependencies.
+SERVER_PACKAGE_LIST = (
+    MODULE_LIST + '{{printf "\\t%t\\t%s" .Standard .ImportPath}}'
+    f'{{{{if or (eq .ImportPath "{GRAPHREAD_PACKAGE}") (eq .ImportPath "{GRAPHREAD_TEST_BINARY}")}}}}'
+    '{{range .Deps}}{{printf "\\t%s" .}}{{end}}{{end}}'
+)
 
 
 def module_path(module: str) -> str:
     return LANTERN_MODULE if module == "." else f"{LANTERN_MODULE}/{module}"
 
 
+def check_graphread_imports(records: list[list[str]]) -> tuple[list[str], list[str]]:
+    packages = {parts[2]: parts for parts in records if len(parts) >= 3}
+    standard = {path for path, parts in packages.items() if parts[1] == "true"}
+    dependencies = set()
+    for root in (GRAPHREAD_PACKAGE, GRAPHREAD_TEST_BINARY):
+        if root in packages:
+            dependencies.update(packages[root][3:])
+
+    # Query's Search adapter owns its PB/Connect/rpcwire surface. This stricter
+    # logical dependency boundary belongs to graphread and its tests.
+    local_tests = {
+        f"{GRAPHREAD_PACKAGE} [{GRAPHREAD_TEST_BINARY}]",
+        f"{GRAPHREAD_PACKAGE}_test [{GRAPHREAD_TEST_BINARY}]",
+    }
+    nonstandard = dependencies - standard - local_tests - {GRAPHREAD_PACKAGE}
+    summary = [f"Non-standard dependencies in {GRAPHREAD_PACKAGE} and its tests:"]
+    summary.extend(f"  {path}" for path in sorted(nonstandard))
+    errors = [f"forbidden dependency in {GRAPHREAD_PACKAGE}: {path}" for path in sorted(nonstandard)
+              if path != f"{LANTERN_MODULE}/core/graph" and not path.startswith(f"{LANTERN_MODULE}/core/collection/")]
+    if GRAPHREAD_PACKAGE not in packages:
+        errors.append(f"package {GRAPHREAD_PACKAGE} missing from the Server package dependency graph")
+    return summary, errors
+
+
 def check_imports(module: str, log: Path) -> int:
-    recorded = set(log.read_text().splitlines())
+    records = [line.split("\t") for line in log.read_text().splitlines()]
+    recorded = {parts[0] for parts in records}
     uses = {path for path in recorded if path == LANTERN_MODULE or path.startswith(f"{LANTERN_MODULE}/")}
     allowed = {module_path(dependency) for dependency in MODULE_DEPENDENCIES[module]}
     summary = [f"Lantern modules in the package and test dependency graph for {module}:"]
@@ -37,6 +73,10 @@ def check_imports(module: str, log: Path) -> int:
     errors = [f"forbidden dependency in {module}: {path}" for path in sorted(uses - allowed)]
     if module_path(module) not in uses:
         errors.append(f"module {module} missing from its own package dependency graph")
+    if module == "server":
+        package_summary, package_errors = check_graphread_imports(records)
+        summary.extend(package_summary)
+        errors.extend(package_errors)
     log.write_text("\n".join(summary + errors) + "\n")
     return int(bool(errors))
 
@@ -54,7 +94,8 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
         for phase in PHASES:
             command = ["go", phase]
             if phase == "list":
-                command += ["-mod=readonly", "-deps", "-test", "-f", "{{with .Module}}{{.Path}}{{end}}"]
+                template = SERVER_PACKAGE_LIST if module == "server" else MODULE_LIST
+                command += ["-mod=readonly", "-deps", "-test", "-f", template]
             if phase == "build":
                 command += ["-v"]
             if phase == "test":

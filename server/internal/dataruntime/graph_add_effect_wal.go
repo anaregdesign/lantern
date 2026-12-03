@@ -24,7 +24,7 @@ type graphAddEffectEnvelope struct {
 	NoEndpointCreation bool
 	graphOnly          *pb.Mutation
 	ownedRows          *graphcache.StoredEdgeAddOwner[string, *pb.Vertex] // live repair only
-	endpointRevivals   graphcache.EdgeEndpointRevivals[string]            // live repair only
+	addStorage         graphcache.EdgeAddStorageEffects[string]           // live repair only
 	AcceptedIndexes    []uint32
 	Origin             hlc.NodeID
 	OriginSeq          uint64

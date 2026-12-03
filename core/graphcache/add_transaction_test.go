@@ -187,6 +187,7 @@ func TestStagedEdgeAddRejectedHistoryAllocationIsPerEdge(t *testing.T) {
 				items,
 				putFloor,
 				expiration.Add(-time.Minute),
+				nil,
 			)
 			c.mu.Unlock()
 			if err != nil {

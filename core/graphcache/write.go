@@ -146,7 +146,7 @@ func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expirati
 	return true
 }
 
-func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, before, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) bool {
+func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate, noEndpointCreation bool, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) bool {
 	clocks, err := c.implicitEdgeVertexClocksLocked(tail, head, now, noEndpointCreation, omitted)
 	if err != nil {
 		return false
@@ -164,7 +164,6 @@ func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expirat
 	if created {
 		c.onEdgeAddedLocked(true, tailID, headID, head)
 	}
-	c.updateEdgeWatermarkUsageLocked(EdgeKey[S]{Tail: tail, Head: head}, before, ts)
 	return true
 }
 

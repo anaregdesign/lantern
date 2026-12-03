@@ -249,8 +249,11 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 		}
 	}
 	if edges.storedAppend == nil {
-		var err error
-		edges.plans, edges.results, err = c.planStagedEdgeAddLocked(m.edges, ts, vertex.applicationTime)
+		edges.floorReads = EdgeAppendsPreservingCausalFloors[S]()
+		err := c.prepareAddCausalReadsLocked(m.ctx, m.edges, &edges.floorReads)
+		if err == nil {
+			edges.plans, edges.results, err = c.planStagedEdgeAddLocked(m.edges, ts, vertex.applicationTime, &edges.floorReads)
+		}
 		if err != nil {
 			return err
 		}
@@ -322,6 +325,7 @@ func (tx *GraphMutationTransaction[S, T]) Commit() {
 	if tx == nil || tx.closed {
 		panic("graphcache: graph mutation committed after close")
 	}
+	tx.edge.floorReads = AppliedEdgeRemovals[S]{}
 	tx.commit(tx.vertex.Commit)
 }
 
@@ -330,6 +334,7 @@ func (tx *GraphMutationTransaction[S, T]) Abort() {
 		return
 	}
 	tx.closed = true
+	tx.edge.floorReads = AppliedEdgeRemovals[S]{}
 	tx.edge.rollbackEdgesLocked()
 	tx.vertex.Abort()
 }

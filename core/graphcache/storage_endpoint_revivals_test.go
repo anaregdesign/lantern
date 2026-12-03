@@ -49,11 +49,12 @@ func TestStorageEdgeEndpointRevivalRequiresExactPostimage(t *testing.T) {
 	}
 	now = start
 	edge := EdgeItem[string]{Tail: "revived", Head: "new", ContribID: ContribID{1}, Weight: 3, Expiration: deadline}
-	result, captured, err := graph.AddEdgesCapturingEndpointRevivals([]EdgeItem[string]{edge}, hlc.Timestamp{WallNs: 2}, nil)
+	result, effects, err := graph.AddEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{edge}, hlc.Timestamp{WallNs: 2}, nil)
+	captured := effects.EndpointRevivals
 	if err != nil || len(result) != 1 || !result[0].Accepted || len(captured) != 1 {
 		t.Fatalf("applied Add = %+v with revival %+v, err=%v", result, captured, err)
 	}
-	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: edge.Tail, Head: edge.Head}}}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: edge.Tail, Head: edge.Head}}, EdgeRemovals: effects.Floors}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return rows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{Expiration: deadline})
 	}); err != nil {
@@ -125,14 +126,15 @@ func TestGraphFirstAddPreservesOmittedPermanentEndpoint(t *testing.T) {
 				admission = &WriteAdmission{RequireLiveEndpoints: true}
 				missing := item
 				missing.Head = "absent"
-				if _, _, err := graph.AddEdgesCapturingEndpointRevivals([]EdgeItem[string]{item, missing}, hlc.Timestamp{WallNs: 10}, admission); !errors.Is(err, ErrEdgeEndpointNotLive) {
+				if _, _, err := graph.AddEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{item, missing}, hlc.Timestamp{WallNs: 10}, admission); !errors.Is(err, ErrEdgeEndpointNotLive) {
 					t.Fatalf("mixed invalid Add = %v", err)
 				}
 				if graph.vertices.Count() != 0 || graph.EdgeCount() != 0 {
 					t.Fatal("refused batch materialized an unapplied endpoint")
 				}
 			}
-			got, revivals, err := graph.AddEdgesCapturingEndpointRevivals([]EdgeItem[string]{item, item}, hlc.Timestamp{WallNs: 10}, admission)
+			got, effects, err := graph.AddEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{item, item}, hlc.Timestamp{WallNs: 10}, admission)
+			revivals := effects.EndpointRevivals
 			if err != nil || len(got) != 2 || !got[0].Accepted || got[1].Accepted || got[0].Effective != 3 || got[1].Effective != 3 || len(revivals) != 0 {
 				t.Fatalf("original and duplicate Add = %+v, revivals %+v, %v", got, revivals, err)
 			}
@@ -141,7 +143,7 @@ func TestGraphFirstAddPreservesOmittedPermanentEndpoint(t *testing.T) {
 			}
 			key := EdgeKey[string]{Tail: tail, Head: head}
 			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-				return graph.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: protected})
+				return graph.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: protected, EdgeRemovals: effects.Floors})
 			}); err != nil {
 				t.Fatal(err)
 			}

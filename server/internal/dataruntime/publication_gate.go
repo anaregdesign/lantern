@@ -27,7 +27,8 @@ type publicationGate struct {
 	readCertificate atomic.Pointer[publicationReadCertificate]
 	generation      uint64 // read under RLock, changed before exclusive Unlock
 
-	priorGraph         *graphstore.DB // inherited by the exclusive local writer
+	admittedOrigin     *tarpOriginWALAttempt // owned by this exclusive writer
+	priorGraph         *graphstore.DB        // inherited by the exclusive local writer
 	priorGraphRevision uint64
 	priorGraphRead     atomic.Pointer[priorGraphReadWindow]
 }
@@ -110,10 +111,18 @@ func (g *publicationGate) Unlock() {
 	g.mu.Unlock()
 }
 
+func (g *publicationGate) closeAdmittedOrigin() {
+	if g.admittedOrigin != nil {
+		g.admittedOrigin.close()
+		g.admittedOrigin = nil
+	}
+}
+
 // Caller still owns the exclusive cut. All graph/log/origin/fault work must
 // finish before this store, and only mutex handoff may follow it. Storing after
 // raw Unlock could overwrite the next writer's active marker with false proof.
 func (g *publicationGate) completePublicationLocked() {
+	g.closeAdmittedOrigin()
 	if g.priorGraph != nil {
 		g.priorGraphRead.Store(nil)
 		g.priorGraph = nil

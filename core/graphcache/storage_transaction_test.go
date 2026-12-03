@@ -538,7 +538,25 @@ func TestStagedContributionFallbackOwnsLastBucketFloors(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateRows(ctx, write); err != nil {
+	// The synthetic injection and its reversal restored the same floors,
+	// but advanced the durable witness. Acknowledge the repaired fixture cut.
+	expected := graph.AppliedTombstoneWitnesses()
+	var restored graphstore.EdgeTombstoneWitness
+	if err := db.WithReadView(func(view *graphstore.ReadView) (err error) {
+		restored, err = view.EdgeTombstoneWitness(ctx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, restored); err != nil {
+		t.Fatal(err)
+	}
+	expected = graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, write, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()

@@ -80,6 +80,9 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		if seen {
 			s.outcomes[i].Existed = remains
 		} else {
+			if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+				return errStoredEdgeAddNeedsOwner
+			}
 			physical := graphstore.EdgeKey[S](key)
 			decision, err := readCommittedEdgeDelete(ctx, c.storage.rows, view, physical, s.ts, now)
 			if err != nil {
@@ -88,21 +91,20 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if !decision.accepted {
 				continue
 			}
-			plan, err := s.planBucketLocked(key)
+			var committed *edgeCausalPreimage
+			if c.readsCertifiedServingEdgeFloorsLocked() {
+				committed = &decision.edgeCausalPreimage
+			}
+			plan, err := s.planBucketLocked(key, committed)
 			if err != nil {
 				return err
 			}
-			preimage := c.appliedEdgePreimageLocked(key, plan.before)
+			preimage := c.appliedEdgeHeaderLocked(key, plan.before)
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
 			if !preimage.agreesWithCommitted(decision.header, decision.present) {
 				return fmt.Errorf("%w: committed Edge differs from its projection", graphstore.ErrInvalidRow)
-			}
-			if c.appliedEdgeTombstoneWitness().Certified() {
-				if !preimage.matchesNormalized(decision.edgeCausalPreimage, now) {
-					return fmt.Errorf("%w: committed Edge floors differ from the applied union", graphstore.ErrInvalidRow)
-				}
 			}
 			var edit storedEdgeDeleteEdit[S]
 			if decision.present {
@@ -117,7 +119,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 				edit.removal = removal
 				plan.after = projectStoredBucket(removal.Header(), removal.Remaining())
 			}
-			edit.causal = edgeCausalOverlay{before: decision.edgeCausalPreimage, after: preimage.afterDelete(plan.after, s.ts, s.expireAt)}
+			edit.causal = edgeCausalOverlay{before: decision.edgeCausalPreimage, after: plan.causalBefore.afterDelete(plan.after, s.ts, s.expireAt)}
 			s.stored.edits[key] = edit
 			s.plans = append(s.plans, plan)
 			s.outcomes[i].Existed = decision.present
@@ -168,7 +170,7 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 	if err := s.cache.StorageError(); err != nil {
 		return err
 	}
-	return s.cache.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+	return s.cache.storage.withBorrowedEdgeFloorCut(ctx, snap, gen, func(view *graphstore.ReadView) error {
 		for _, plan := range s.plans {
 			if err := ctx.Err(); err != nil {
 				return err

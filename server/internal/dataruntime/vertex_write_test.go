@@ -1825,9 +1825,11 @@ func TestStagedGraphFirstVertexAdmissionRejectionAbortsGraph(t *testing.T) {
 		if !ok || local.repairing {
 			t.Fatal("fresh write did not supply a reversible staged writer")
 		}
-		if s.origins.mu.TryRLock() {
-			s.origins.mu.RUnlock()
-			t.Fatal("origin was not staged before the prepared WAL entry")
+		admitted := s.replicationCutMu.admittedOrigin
+		node := rt.clock.NodeID()
+		if !admitted.owns(node[:], 1) || admitted.prior.view == nil ||
+			admitted.previous != (originRow{}) || admitted.prior.acknowledged.localSeq != 0 {
+			t.Fatal("prepared WAL did not own the exact prior Origin cut")
 		}
 		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
 			return err

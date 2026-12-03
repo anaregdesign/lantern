@@ -106,9 +106,10 @@ type Executor struct {
 	// side without blocking unrelated WAL publication for a long graph read.
 	snapshotReadCutMu sync.RWMutex
 	// pendingMutations and its accounting are guarded by replicationCutMu.
-	pendingMutations map[hlc.NodeID]map[uint64]*pendingMutation
-	pendingCount     int
-	pendingBytes     int
+	pendingMutations   map[hlc.NodeID]map[uint64]*pendingMutation
+	pendingGraphOwners map[hlc.NodeID]*pendingMutation // proved peer graph-first faults only
+	pendingCount       int
+	pendingBytes       int
 	// One failed local graph-first mutation is kept for append-only repair
 	// before any later local write can claim its origin seq.
 	pendingLocalMutation *pendingMutation
@@ -565,11 +566,9 @@ func (s *Executor) sampleDeleteStamp() (hlc.Timestamp, time.Time, error) {
 	return ts, expiration, nil
 }
 
-// OriginStates returns a snapshot of the per-origin (last_seq, hlc)
-// watermark map maintained by local publication and ApplyMutation. Used by
-// the PeerStatus RPC (#186). Returns nil when replication is unwired
-// (the tracker is nil in test paths that construct Executor
-// directly without going through NewExecutor).
+// OriginStates copies the standalone or fault-recovery Origin projection.
+// Native exports that can report a storage failure use the certified Tarp
+// cut. An unwired executor has no projected rows.
 func (s *Executor) OriginStates() []OriginState {
 	if s.origins == nil {
 		return nil
@@ -592,44 +591,54 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 		return nil
 	}
 	s.replicationCutMu.RLock()
-	if s.runtime != nil && s.runtime.tarp != nil && s.snapshotInstallFaulted {
+	if s.runtime != nil && s.runtime.tarp != nil {
 		ctx := context.Background()
-		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut, prior bool) error {
-			if prior {
-				return cut.visit(ctx, add)
+		visitCut := func(cut tarpPublishedOriginCut) error {
+			return cut.visit(ctx, add)
+		}
+		if s.snapshotInstallFaulted {
+			if handled, err := s.readSnapshotOrigins(ctx, visitCut); handled {
+				s.replicationCutMu.RUnlock()
+				if err != nil {
+					return nil, err
+				}
+				return cursor, nil
 			}
-			return s.visitAcknowledgedOrigins(ctx, cut, nil, add)
-		})
-		if handled {
+		}
+		if s.receiptCommitFaulted {
+			if handled, err := s.runtime.tarp.uncertainOrigins.read(visitCut); handled {
+				s.replicationCutMu.RUnlock()
+				if err != nil {
+					return nil, err
+				}
+				return cursor, nil
+			}
+		}
+		if handled, err := s.visitGraphFirstResumeOrigins(ctx, add); handled {
 			s.replicationCutMu.RUnlock()
 			if err != nil {
 				return nil, err
 			}
 			return cursor, nil
 		}
-	}
-	if s.runtime != nil && s.runtime.tarp != nil && !s.publicGraphFaultLocked() {
-		ctx := context.Background()
-		cut, err := s.pinPublishedOrigins(ctx)
-		s.replicationCutMu.RUnlock()
-		if err != nil {
-			return nil, err
+		// A graph-first fault with incomplete ownership still needs its
+		// recovery projection. Selected and healthy origins use this cut.
+		if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted {
+			cut, err := s.pinPublishedOrigins(ctx)
+			if err == nil {
+				s.replicationCutMu.RUnlock()
+				defer cut.close()
+				if err := visitCut(cut); err != nil {
+					return nil, err
+				}
+				return cursor, nil
+			}
+			if connect.CodeOf(err) != connect.CodeUnavailable || !s.publicGraphFaultLocked() {
+				s.replicationCutMu.RUnlock()
+				return nil, err
+			}
 		}
-		defer cut.close()
-		if err := cut.visit(ctx, add); err != nil {
-			return nil, err
-		}
-		return cursor, nil
 	}
-	if handled, err := s.visitGraphFirstResumeOrigins(context.Background(), add); handled {
-		s.replicationCutMu.RUnlock()
-		if err != nil {
-			return nil, err
-		}
-		return cursor, nil
-	}
-	// An interrupted publication can have a durable postimage ahead of this
-	// process's published cut. Preserve the mirror's exact retry position.
 	states := s.OriginStates()
 	s.replicationCutMu.RUnlock()
 	for _, state := range states {
@@ -640,19 +649,29 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 	return cursor, nil
 }
 
-// LocalSeq returns the contiguous committed per-origin cutoff (0 when the
-// origin has never been seen, or the tracker is unwired). Used by the
-// anti-entropy driver (#186) to compute its catch-up start seq. The receipt
-// origin cut prevents a staged receipt publication from exposing its origin
-// row before the matching log entry becomes visible, while a legacy WAL retry
-// can still expose its prior committed cutoff.
+// LocalSeq reports the in-process committed cutoff for no-error callers.
+// Native anti-entropy uses CommittedOriginSequence. The Receipt Origin cut
+// keeps a staged row private until its relay entry is visible.
 func (s *Executor) LocalSeq(origin hlc.NodeID) uint64 {
 	s.receiptOriginCutMu.RLock()
 	defer s.receiptOriginCutMu.RUnlock()
+	if s.runtime != nil && s.runtime.tarp != nil && s.clock.NodeID() == origin {
+		return s.localOriginSequence()
+	}
 	if s.origins == nil {
 		return 0
 	}
 	return s.origins.LocalSeq(origin)
+}
+
+func (s *Executor) localOriginSequence() uint64 {
+	if s.runtime != nil && s.runtime.tarp != nil {
+		if acknowledged := s.runtime.tarp.acknowledgedOrigins.Load(); acknowledged != nil {
+			return acknowledged.localSeq
+		}
+		return 0
+	}
+	return s.origins.LocalSeq(s.clock.NodeID())
 }
 
 // CommittedOriginSequence returns the exact published origin position for
@@ -738,16 +757,6 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 	return nil
 }
 
-// OriginStatesCount returns the number of distinct origins currently
-// recorded in the per-origin watermark table, or 0 when the tracker is
-// unwired. Used by provider/metrics to sample lantern_origin_states_count.
-func (s *Executor) OriginStatesCount() int {
-	if s.origins == nil {
-		return 0
-	}
-	return s.origins.OriginCount()
-}
-
 type searchIndexRecoveryBackend interface {
 	BeginSearchIndexRecovery()
 	CompleteSearchIndexRecovery() error
@@ -774,10 +783,9 @@ func (s *Executor) CompleteSearchIndexRecovery() error {
 
 // Caller holds replicationCutMu and has completed prepareLocalMutationLocked.
 func (s *Executor) newLocalMutationLocked(op *pb.MutationOp, ts hlc.Timestamp) *pb.Mutation {
-	origin := s.clock.NodeID()
 	return &pb.Mutation{
 		NamespaceFormat: s.namespaceFormat,
-		Seq:             s.origins.LocalSeq(origin) + 1,
+		Seq:             s.localOriginSequence() + 1,
 		Hlc: &pb.HLCTimestamp{
 			WallNs:  ts.WallNs,
 			Logical: ts.Logical,
@@ -807,23 +815,28 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 	origin := s.clock.NodeID()
 	ts := hlcFromProto(mutation.GetHlc())
 	if writer == nil {
-		if err := s.appendGraphLog(effect, ts); err != nil {
+		prepared, err := s.appendGraphLog(effect, ts)
+		if err != nil {
 			return err
 		}
-		if !s.origins.Record(origin, mutation.GetSeq(), ts) {
+		if !s.releaseGraphFirstOrigin(origin, mutation.GetSeq(), ts, prepared) {
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
 		}
 	} else {
-		originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
-		if !ok {
-			return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x, seq %d", errLocalMutationOriginGap, origin, mutation.GetSeq()))
+		accept := func() { s.origins.recordProven(origin, mutation.GetSeq(), ts) }
+		if s.runtime == nil || s.runtime.tarp == nil {
+			originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
+			if !ok {
+				return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x, seq %d", errLocalMutationOriginGap, origin, mutation.GetSeq()))
+			}
+			defer originStage.Abort()
+			accept = originStage.Commit
 		}
-		defer originStage.Abort()
 		err := s.commitLocalVertexWALLocked(effect, ts, writer, func(entry mutationlog.Entry) {
 			if release != nil {
 				release(entry)
 			}
-			originStage.Commit()
+			accept()
 		})
 		if err != nil {
 			return err
@@ -1461,7 +1474,7 @@ func (s *Executor) AddEdges(ctx context.Context, request *pb.AddEdgesRequest) (*
 		if err := s.prepareLocalMutationLocked(); err != nil {
 			return nil, err
 		}
-		seq := s.origins.LocalSeq(s.clock.NodeID()) + 1
+		seq := s.localOriginSequence() + 1
 		if err := validateSyntheticAddIDs(seq, len(in), contribIDs); err != nil {
 			if errors.Is(err, errSyntheticContribSequence) {
 				return nil, connect.NewError(connect.CodeResourceExhausted, err)

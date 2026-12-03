@@ -73,10 +73,12 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 			Seq: seq, Origin: node[:], Hlc: prototime.EncodeHLC(clock),
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}}},
 		}}
-		if _, err := r.write(entry, tx); err != nil {
+		var acknowledged tarpAcknowledgedOrigins
+		if _, err := r.writeWithApplyWindow(entry, tx, nil, &acknowledged); err != nil {
 			return err
 		}
 		tx.Commit()
+		r.acknowledgedOrigins.Store(&acknowledged)
 		return nil
 	}
 	if err := write(1, "first", "alpha", time.Time{}); err != nil {

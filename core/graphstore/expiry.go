@@ -112,7 +112,8 @@ type FloorExpiry[K comparable] struct {
 	FloorEntry[K]
 	RetainedVertexClock   bool
 	RetainedVertexBarrier bool
-	RetainedEdgeWatermark hlc.Timestamp
+	RetainedEdge          Edge
+	RetainedEdgePresent   bool
 	RetainedEdgeBarrier   hlc.Timestamp
 }
 
@@ -133,7 +134,7 @@ func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now 
 // ReclaimExpiredWithCheckedEffects validates the startup owner's expected Edge
 // effects before each chunk commits and delivers only committed effects.
 func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *DB, now time.Time,
-	check func([]EdgeExpiry[K]) error, observe func(ExpiryEffects[K]),
+	check func(ExpiryEffects[K]) error, observe func(ExpiryEffects[K]),
 ) error {
 	var cursor ExpiryCursor
 	for !cursor.Done() {
@@ -277,7 +278,7 @@ func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Conte
 // the writer cut before its batch is applied. check must be read-only and can
 // run more than once if UpdateRows spools the batch.
 func (r *Rows[K, V]) ReclaimExpiredChunkChecked(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected TombstoneWitnesses, check func([]EdgeExpiry[K]) error,
+	expected TombstoneWitnesses, check func(ExpiryEffects[K]) error,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if expected.Certified() {
 		return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, check)
@@ -286,7 +287,7 @@ func (r *Rows[K, V]) ReclaimExpiredChunkChecked(ctx context.Context, db *DB, now
 }
 
 func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected *TombstoneWitnesses, check func([]EdgeExpiry[K]) error,
+	expected *TombstoneWitnesses, check func(ExpiryEffects[K]) error,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if !plan.Pending() {
 		var unchanged TombstoneWitnesses
@@ -323,8 +324,8 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 				return err
 			}
 		}
-		if len(effects.Edges) != 0 && check != nil {
-			if err := check(effects.Edges); err != nil {
+		if check != nil {
+			if err := check(effects); err != nil {
 				return err
 			}
 		}
@@ -422,12 +423,13 @@ func (r *Rows[K, V]) StageExpiredFloor(snap *tarp.Snapshot, b Writer, gen uint64
 func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key FloorKey[K], floor Floor) (FloorExpiry[K], error) {
 	effect := FloorExpiry[K]{FloorEntry: FloorEntry[K]{Key: key, Floor: floor}}
 	if key.Kind == EdgeTombstone {
-		edge, _, err := r.GetEdge(snap, gen, EdgeKey[K]{Tail: key.Tail, Head: key.Head})
+		edge, found, err := r.GetEdge(snap, gen, EdgeKey[K]{Tail: key.Tail, Head: key.Head})
 		if err != nil {
 			return effect, err
 		}
 		barrier, _, err := r.GetFloor(snap, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head})
-		effect.RetainedEdgeWatermark = edge.HLC
+		effect.RetainedEdge = edge
+		effect.RetainedEdgePresent = found
 		effect.RetainedEdgeBarrier = barrier.HLC
 		return effect, err
 	}

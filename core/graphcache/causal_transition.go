@@ -17,6 +17,7 @@ type causalState struct {
 	tombstone     tombstoneEntry
 	contribution  tombstoneEntry
 	sourcePresent bool
+	unavailable   bool
 }
 
 type causalWrite uint8
@@ -59,6 +60,9 @@ func (op causalWrite) admitsRetained(stamp, barrier hlc.Timestamp, tombstone tom
 // its Add is absent. A retained identity tombstone suppresses every later
 // delivery of that Add during D4.
 func (s causalState) transition(op causalWrite, stamp hlc.Timestamp, now time.Time) causalEffect {
+	if s.unavailable {
+		return supersededWrite
+	}
 	if op == contributionDeleteWrite || op == addWrite {
 		deleted := !s.contribution.expiration.IsZero() && now.Before(s.contribution.expiration)
 		if op == contributionDeleteWrite {

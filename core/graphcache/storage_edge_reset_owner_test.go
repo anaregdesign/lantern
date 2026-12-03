@@ -11,6 +11,98 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestCertifiedTerminalResetOwnsItsFloorAndCensusThroughRepair(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	now := time.Unix(120, 0).UTC()
+	first, second := now.Add(time.Hour), now.Add(2*time.Hour)
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(2)}, graphstore.Source{HLC: stamp(2), Weight: 3}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head},
+				graphstore.Floor{HLC: stamp(1), Expiration: first}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: "other"},
+				graphstore.Floor{HLC: stamp(1), Expiration: second}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pinned.Close() })
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.RestoreStorage(ctx, rows, pinned); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := graph.TryApplyStoredTerminalEdgePut(ctx, EdgeItem[string]{Tail: key.Tail, Head: key.Head, CausalBarrier: true}, stamp(3))
+	if err != nil || owner == nil {
+		t.Fatalf("terminal reset = %v/%v", owner, err)
+	}
+	want := graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 1, OldestDeadline: second}
+	graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+	if !graph.storage.hasPendingEdgeFloor(key) || owner.floorOwner == nil ||
+		!graph.CausalMetadataStats().OldestEdgeRetentionDeadline.Equal(second) {
+		t.Fatalf("pending reset lost its applied floor or minimum: %+v", graph.CausalMetadataStats())
+	}
+	if _, count := graph.CausalBarrierCounts(); count != int(want.Barriers) {
+		t.Fatalf("pending reset census omitted the new barrier: %d", count)
+	}
+	batch := StoredEdgeResetBatch[string, string]{owner}
+	write := func(refuse error) error {
+		t.Helper()
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := batch.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+				return err
+			}
+			return refuse
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		return graph.StorageEdgeResetsPublished(expected.Edge, published.Edge, batch)
+	}
+	refused := errors.New("definite reset WAL refusal")
+	if err := write(refused); !errors.Is(err, refused) || !graph.storage.hasPendingEdgeFloor(key) ||
+		graph.storage.edgeFloors.Load().census.Tombstones != 2 {
+		t.Fatalf("refusal changed reset custody: %v", err)
+	}
+	if err := write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if graph.storage.hasPendingEdgeFloor(key) || graph.storage.pendingEdgeDeadlines != nil ||
+		graph.storage.detachedReset(key) == nil || graph.storage.edgeFloors.Load().census != want {
+		t.Fatal("floor acknowledgement released the wrong pending state")
+	}
+	batch.StoragePublished()
+	if graph.storage.detachedReset(key) != nil {
+		t.Fatal("reset Source owner was not released")
+	}
+	if got, err := pinned.EdgeFloorCensus(ctx); err != nil || got != (graphstore.EdgeFloorCensus{Tombstones: 2, OldestDeadline: first}) {
+		t.Fatalf("old pin census changed: %+v/%v", got, err)
+	}
+}
+
 func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 	for _, tc := range []struct {
 		name string

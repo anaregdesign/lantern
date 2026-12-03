@@ -18,10 +18,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 )
 
 func BenchmarkPublicReceiptEdgeAddAdmission(b *testing.B) {
@@ -228,11 +230,42 @@ func TestPublicReceiptEdgeAddPreservesFiniteOverflowResultBits(t *testing.T) {
 }
 
 func TestPublicReceiptEdgeAddPreservesNaNResultFromPriorGraph(t *testing.T) {
-	runtime, svc, _ := newActivatedReceiptService(t, 8)
-	// Seed a value admitted before source ingress validation was enforced.
-	runtime.graph.PutEdgeWithExpiration(
-		"legacy", "edge", math.Float32frombits(0x7fc00001), time.Now().Add(time.Hour),
-	)
+	ctx := t.Context()
+	config := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	config.Receipt.MaxEntries = 8
+	seed, err := OpenReceiptDatabase(ctx, config, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = seed.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recover a historical aggregate from committed rows before admitting Add.
+	key := graphstore.EdgeKey[string]{Tail: "legacy", Head: "edge"}
+	deadline := config.Now.Add(time.Hour)
+	if err := seed.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := errors.Join(
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[*pb.Vertex]{Expiration: deadline}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[*pb.Vertex]{Expiration: deadline}),
+			rows.PutEdge(w, gen, key, graphstore.Edge{}),
+		); err != nil {
+			return err
+		}
+		return rows.ReplaceSource(w, gen, key, graphstore.SourceID{}, nil, &graphstore.Source{
+			Weight: math.Float32frombits(0x7fc00001), Expiration: deadline, DerivedAggregate: true,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, svc := openTarpReceiptTestRuntime(t, config.Path, config, false)
+	if prior, err := svc.GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head}); err != nil || !math.IsNaN(float64(prior.GetEdge().GetWeight())) {
+		t.Fatalf("recovered historical aggregate = %v, %v", prior, err)
+	}
 	request := publicReceiptEdgeAddRequest(t, runtime, 0x53,
 		&pb.Edge{Tail: "legacy", Head: "edge", Weight: 1},
 	)

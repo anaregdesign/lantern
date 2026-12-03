@@ -55,7 +55,7 @@ func TestGetEdgesKeepsDuplicateSlotsFromTheAdmittedAttempt(t *testing.T) {
 func TestScanEdgesUsesOnlyTheAdmittedContinuation(t *testing.T) {
 	first := graph.EdgeKey[string]{Tail: "a", Head: "b"}
 	last := graph.EdgeKey[string]{Tail: "a", Head: "c"}
-	page := EdgePage{TailPrefix: "a", HeadPrefix: "", After: first, Limit: 1}
+	page := EdgePage{TailPrefix: "a", HeadPrefix: "", After: first, Limit: 1 << 20}
 	present := func(key graph.EdgeKey[string], _ graph.EdgeDetail) graph.EdgeKey[string] { return key }
 	for _, tc := range []struct {
 		name string
@@ -76,6 +76,9 @@ func TestScanEdgesUsesOnlyTheAdmittedContinuation(t *testing.T) {
 			got, next, err := ScanEdges(t.Context(), borrow, page, present)
 			if err != nil || !slices.Equal(got, tc.view.keys) || next != tc.next || tc.view.lastPage != page {
 				t.Fatalf("page=%+v edges=%v next=%+v err=%v", tc.view.lastPage, got, next, err)
+			}
+			if cap(got) > 2*len(got) {
+				t.Fatalf("edge page retained capacity %d for %d returned edges", cap(got), len(got))
 			}
 		})
 	}

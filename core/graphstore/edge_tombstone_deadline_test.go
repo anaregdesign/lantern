@@ -59,6 +59,18 @@ func TestEdgeTombstoneDeadlineProvesRetainedBucketAndBarrier(t *testing.T) {
 	if err != nil || !expected.Certified() {
 		t.Fatalf("startup witness=%+v/%v", expected, err)
 	}
+	for _, tc := range []struct {
+		exclude map[EdgeKey[string]]struct{}
+		want    time.Time
+	}{
+		{map[EdgeKey[string]]struct{}{a: {}}, at},
+		{map[EdgeKey[string]]struct{}{a: {}, b: {}}, at.Add(time.Hour)},
+	} {
+		got, certified, err := rows.OldestEdgeTombstoneDeadlineExcluding(ctx, pinned.Rows(), tc.exclude)
+		if err != nil || !certified || !got.Equal(tc.want) {
+			t.Fatalf("pinned minimum with masked edges = %v/%t/%v, want %v", got, certified, err, tc.want)
+		}
+	}
 	cut, err := rows.ReadEdgeCausalFloors(ctx, pinned.Rows(), b)
 	if err != nil || cut.Barrier != stamp(3) || cut.Tombstone.HLC != stamp(1) || !cut.Tombstone.Expiration.Equal(at) {
 		t.Fatalf("pinned Edge causal preimage=%+v/%v", cut, err)
@@ -87,7 +99,8 @@ func TestEdgeTombstoneDeadlineProvesRetainedBucketAndBarrier(t *testing.T) {
 		t.Fatalf("exact reclaim effects=%+v witness=%+v error=%v", effects.Floors, reclaimed, err)
 	}
 	effect := effects.Floors[0]
-	if effect.Key != floorKey(b, EdgeTombstone) || effect.RetainedEdgeWatermark != stamp(2) || effect.RetainedEdgeBarrier != stamp(3) {
+	if effect.Key != floorKey(b, EdgeTombstone) || !effect.RetainedEdgePresent ||
+		effect.RetainedEdge != (Edge{HLC: stamp(2)}) || effect.RetainedEdgeBarrier != stamp(3) {
 		t.Fatalf("reclaim did not prove both remaining Edge floors: %+v", effect)
 	}
 	if plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor); err != nil || plan.scanned != 0 || plan.Pending() {

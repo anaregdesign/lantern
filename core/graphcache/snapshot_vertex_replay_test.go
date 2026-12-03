@@ -232,8 +232,11 @@ func TestSparseGraphOnlyLegacyReplaySelectsCompactProjection(t *testing.T) {
 	if err != nil || !cutoff.Equal(now) {
 		t.Fatalf("normalize materialized replay: %v/%v", cutoff, err)
 	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
 	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, cutoff)
-	if err != nil || projection.vertices.Count() != 1 || projection.vertexCount != fillers+3 {
+	if err != nil || projection.before != graph.vertices || graph.vertices.Count() < fillers || projection.vertexCount != fillers+3 {
 		t.Fatalf("compact fallback restore failed: %v", err)
 	}
 	install, err := projection.Begin(graph, target)
@@ -241,11 +244,17 @@ func TestSparseGraphOnlyLegacyReplaySelectsCompactProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer install.Abort()
-	if err := target.Publish(ctx, nil); err != nil {
+	selectedView, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
+	if err != nil || !selected {
+		t.Fatalf("selector = %t/%v", selected, err)
+	}
+	if projection.before != graph.vertices || graph.vertices.Count() < fillers {
+		t.Fatal("selector retired the applied descriptors before using the exact pin")
+	}
+	if err := install.CompletePinned(ctx, selectedView, nil); err != nil {
 		t.Fatal(err)
 	}
-	install.CommitStorageGeneration()
-	if graph.storage.graphSnapshotReplay || !graph.OmitsPermanentIsolatedVertices() || graph.vertices.Count() != 1 || graph.VertexCount() != fillers+3 {
+	if projection.before != nil || graph.storage.graphSnapshotReplay || !graph.OmitsPermanentIsolatedVertices() || graph.vertices.Count() != 1 || graph.VertexCount() != fillers+3 {
 		t.Fatal("legacy publication retained the temporary dense projection")
 	}
 	for _, key := range []string{"d4", "zero"} {
@@ -389,11 +398,14 @@ func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
 	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, cutoff)
-	if err != nil || projection.vertexCount != 3 || projection.vertices.Count() != 2 || projection.causal.barriers != 3 || projection.causal.identities != 5 {
+	if err != nil || projection.before != legacyVertices || projection.vertexCount != 3 || projection.causal.barriers != 3 || projection.causal.identities != 5 {
 		t.Fatalf("selected preparation did not prove exact censuses: %v/%v", projection, err)
 	}
-	begin := func() *WholeStateInstall[string, string] {
+	begin := func() *SelectedStorageRebuild[string, string] {
 		t.Helper()
 		stage, err := projection.Begin(graph, target)
 		if err != nil {
@@ -404,8 +416,8 @@ func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
 	}
 	refused := errors.New("test: refuse finite replay selection")
 	stage := begin()
-	if err := target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused }); !errors.Is(err, refused) {
-		t.Fatalf("selector refusal = %v", err)
+	if view, selected, err := target.PublishAndPinSealedGraph(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused }); view != nil || selected || !errors.Is(err, refused) {
+		t.Fatalf("selector refusal = %v/%t/%v", view, selected, err)
 	}
 	stage.Abort()
 	if graph.vertices != legacyVertices || graph.VertexCount() != beforeCount || graph.vertexBarrierCount != 1 ||
@@ -413,10 +425,13 @@ func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
 		t.Fatal("refused selector changed the legacy Vertex or D4 preimage")
 	}
 	stage = begin()
-	if err := target.Publish(ctx, nil); err != nil {
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
+	if err != nil || !selected {
+		t.Fatalf("selector = %t/%v", selected, err)
+	}
+	if err := stage.CompletePinned(ctx, view, nil); err != nil {
 		t.Fatal(err)
 	}
-	stage.CommitStorageGeneration()
 	stats := graph.CausalMetadataStats()
 	if graph.VertexCount() != 3 || graph.vertices.Count() != 2 || graph.vertexBarrierCount != 3 || stats.VertexEntries != 5 ||
 		graph.vertexTombstoneDeadlines.Len() != 2 || !stats.OldestVertexRetentionDeadline.Equal(future) ||
@@ -470,6 +485,120 @@ func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
 		current.VertexEstimatedBytes != stats.VertexEstimatedBytes || !current.OldestVertexRetentionDeadline.Equal(stats.OldestVertexRetentionDeadline) ||
 		reopened.storage.omitsFiniteIsolatedVertices {
 		t.Fatalf("reopen accounting differs: selected=%+v reopened=%+v", stats, current)
+	}
+}
+
+type replayProjectionKeyCodec struct {
+	tarp.StringCodec
+	decodeErr error
+}
+
+func (c *replayProjectionKeyCodec) Decode(data []byte) (string, error) {
+	if c.decodeErr != nil {
+		return "", c.decodeErr
+	}
+	return c.StringCodec.Decode(data)
+}
+
+func TestSelectedGraphOnlyReplayReadFailureFencesAndReopens(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	keyCodec := new(replayProjectionKeyCodec)
+	rows, err := graphstore.NewRows[string, string](keyCodec, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "vertex"
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: "old", HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	if err := graph.RestoreGraphOnlyStorageForServing(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := graph.BeginStoredSnapshotVertexReplay(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp.WallNs++
+	if err := errors.Join(replay.Put(key, "selected", time.Time{}, stamp), replay.Close()); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	at, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
+	if err != nil || !selected {
+		t.Fatalf("selector = %t/%v", selected, err)
+	}
+	fault := errors.New("test: selected Vertex metadata cannot be decoded")
+	keyCodec.decodeErr = fault
+	err = stage.CompletePinned(ctx, view, nil)
+	keyCodec.decodeErr = nil
+	if !errors.Is(err, fault) || !errors.Is(graph.StorageError(), fault) || projection.before != nil || graph.vertices.Count() != 0 {
+		t.Fatalf("failed rebuild did not retire the dense map and fence the runtime: %v/%v", err, graph.StorageError())
+	}
+	if vertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || vertex.Value != "old" {
+		t.Fatalf("old pin = %+v/%t/%v", vertex, found, err)
+	}
+	if err := errors.Join(old.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	restored := NewGraphCacheWithStaging[string, string](0)
+	if err := reopened.WithReadView(func(active *graphstore.ReadView) error {
+		if active.Generation != target.ID() {
+			t.Fatalf("reopen selected generation %d, want %d", active.Generation, target.ID())
+		}
+		return restored.RestoreGraphOnlyStorageForServing(ctx, rows, active)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := restored.ReadVertex(key); err != nil || !found || value != "selected" {
+		t.Fatalf("restored selected Vertex = %q/%t/%v", value, found, err)
 	}
 }
 func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
@@ -586,11 +715,11 @@ func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 		if err != nil || !at.Equal(first) {
 			t.Fatalf("export time = %v/%v, want %v", at, err, first)
 		}
-		if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 			t.Fatal(err)
 		}
 		projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
-		if err != nil || projection.vertices != graph.vertices {
+		if err != nil || projection.before != graph.vertices {
 			t.Fatalf("dense replay replaced its Vertex descriptors: %v", err)
 		}
 		return target, projection
@@ -602,8 +731,8 @@ func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 	}
 	defer stage.Abort()
 	denied := errors.New("definite selector refusal")
-	if err := target.Publish(ctx, func(uint64, uint64, *tarp.Snapshot) error { return denied }); !errors.Is(err, denied) {
-		t.Fatalf("refused marker = %v", err)
+	if view, selected, err := target.PublishAndPinSealedGraph(ctx, func(uint64, uint64, *tarp.Snapshot) error { return denied }); view != nil || selected || !errors.Is(err, denied) {
+		t.Fatalf("refused marker = %v/%t/%v", view, selected, err)
 	}
 	stage.Abort()
 	target.Abort()
@@ -624,13 +753,15 @@ func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 	}
 	defer stage.Abort()
 	expected := graph.AppliedVertexTombstoneWitness()
-	published, err := target.PublishWithVertexTombstoneWitness(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+	view, published, selected, err := target.PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
 		return graphstore.VerifyVertexTombstoneAdmission(ctx, snap, staged, first)
 	}, expected)
-	if err != nil {
+	if err != nil || !selected {
+		t.Fatalf("selector = %t/%v", selected, err)
+	}
+	if err := stage.CompletePinned(ctx, view, nil); err != nil {
 		t.Fatal(err)
 	}
-	stage.CommitStorageGeneration()
 	if err := graph.StorageVertexTombstoneGenerationPublished(expected, published); err != nil {
 		t.Fatal(err)
 	}

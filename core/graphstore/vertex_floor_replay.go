@@ -248,66 +248,9 @@ func (o *VertexFloorReplayOverlay[K, V]) visitFloors(ctx context.Context, kind F
 				return err
 			}
 		}
-		base := vertexDeadlinePrefix(original.Generation, byte(kind))
-		scratch := vertexDeadlinePrefix(o.id, byte(kind))
-		next, stop := iter.Pull2(view.Snapshot.ScanPrefix(ctx, scratch))
-		defer stop()
-		edit, editErr, more := next()
-		visit := func(row tarp.Entry) error {
-			if len(row.Value) == 0 {
-				return nil
-			}
-			key, err := o.rows.decodeFloorKey(kind, row.Key)
-			if err != nil {
-				return err
-			}
-			floor, err := decodeFloor(kind, row.Value)
-			if err != nil {
-				return err
-			}
-			return emit(key.Key, floor)
-		}
-		for row, err := range original.Snapshot.ScanPrefix(ctx, base) {
-			if err != nil {
-				return err
-			}
-			var masked bool
-			for more {
-				if editErr != nil {
-					return editErr
-				}
-				order := bytes.Compare(edit.Key[len(scratch):], row.Key[len(base):])
-				if order > 0 {
-					break
-				}
-				if err := visit(edit); err != nil {
-					return err
-				}
-				edit, editErr, more = next()
-				if order == 0 {
-					masked = true
-					break
-				}
-			}
-			if !masked {
-				if len(row.Value) == 0 {
-					return ErrInvalidRow
-				}
-				if err := visit(row); err != nil {
-					return err
-				}
-			}
-		}
-		for more {
-			if editErr != nil {
-				return editErr
-			}
-			if err := visit(edit); err != nil {
-				return err
-			}
-			edit, editErr, more = next()
-		}
-		return ctx.Err()
+		return o.rows.visitReplayFloors(ctx, original, view.Snapshot, o.id, kind, nil, func(entry FloorEntry[K]) error {
+			return emit(entry.Key.Key, entry.Floor)
+		})
 	})
 }
 

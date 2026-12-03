@@ -94,6 +94,7 @@ func (b *GenerationBatch) Flush() error {
 	}
 	b.rows.bytes = 0
 	b.rows.graph = false
+	b.rows.service = serviceFamilySet{}
 	return nil
 }
 

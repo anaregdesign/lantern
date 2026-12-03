@@ -83,17 +83,23 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 			cutoffs = append(cutoffs, snapshotOriginCutoff{origin: hlc.NodeID(raw), seq: seq})
 		}
 		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, newGraphSnapshotWatermarks(cutoffs, newStamp))
-		if err != nil || union.baseCount != baseCount || union.count != baseCount+1 || len(union.advances) != 2 {
+		if err != nil || union.count != baseCount+1 || len(union.advances) != 2 {
 			t.Fatalf("bounded origin union = %+v, err=%v", union, err)
 		}
-		if a := union.advances[advanceID]; a.previous != (originRow{seq: 10, hlc: oldStamp}) || a.seq != 12 {
+		if a, ok := union.advance(advanceID); !ok || a.previous != (originRow{seq: 10, hlc: oldStamp}) || a.seq != 12 {
 			t.Fatalf("advance missing exact durable prior row: %+v", a)
 		}
-		if a := union.advances[insertID]; a.previous != (originRow{}) || a.seq != 3 {
+		if a, ok := union.advance(insertID); !ok || a.previous != (originRow{}) || a.seq != 3 {
 			t.Fatalf("new origin carried an unexpected preimage: %+v", a)
 		}
 	}()
+	s.origins.mu.Lock()
+	s.origins.m[advanceID] = originRow{seq: ^uint64(0), hlc: oldStamp}
+	s.origins.mu.Unlock()
 	install(baseInput, newStamp)
+	if got := s.LocalSeq(advanceID); got != 12 {
+		t.Fatalf("published projection reused a stale snapshot sequence: %d", got)
+	}
 	assertRow := func(view *graphstore.ReadView, id hlc.NodeID, seq uint64, stamp hlc.Timestamp) {
 		t.Helper()
 		raw, err := view.Snapshot.Get(tarpOriginKey(view.Generation, id))

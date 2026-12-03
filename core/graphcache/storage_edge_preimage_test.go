@@ -179,7 +179,7 @@ func TestStoredEdgeMutationsRequireMatchingSelectedProjection(t *testing.T) {
 }
 
 func TestGraphFirstEdgeWriterPublishesOriginalCausalEffect(t *testing.T) {
-	for _, mode := range []string{"born expired Put", "Delete with D4", "Delete without D4", "Add preserves floors"} {
+	for _, mode := range []string{"born expired Put", "Delete with D4", "Delete with expired higher D4", "Delete without D4", "Add preserves floors"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -197,6 +197,9 @@ func TestGraphFirstEdgeWriterPublishesOriginalCausalEffect(t *testing.T) {
 			oldStamp, nextStamp := hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 5}
 			oldHeader := graphstore.Edge{HLC: oldStamp, LastOrdinal: 3}
 			oldD4 := graphstore.Floor{HLC: oldStamp, Expiration: now.Add(time.Hour)}
+			if mode == "Delete with expired higher D4" {
+				oldD4.HLC = hlc.Timestamp{WallNs: 9}
+			}
 			barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
 			tombstone := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
 			source := graphstore.Source{Weight: 2, HLC: oldStamp}
@@ -230,6 +233,10 @@ func TestGraphFirstEdgeWriterPublishesOriginalCausalEffect(t *testing.T) {
 			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
+			if mode == "Delete with expired higher D4" {
+				now = oldD4.Expiration.Add(time.Second)
+				graph.edgeTombstoneDeadlines.remove(key)
+			}
 			var removals AppliedEdgeRemovals[string]
 			want := edgeCausalPreimage{}
 			switch mode {
@@ -247,21 +254,23 @@ func TestGraphFirstEdgeWriterPublishesOriginalCausalEffect(t *testing.T) {
 				removals = effects.Removals
 				want.barrier = nextStamp
 			case "Add preserves floors":
-				outcomes := graph.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{
+				outcomes, effects, err := graph.AddEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{
 					{Tail: key.Tail, Head: key.Head, Weight: 12, ContribID: ContribID{2}},
-				}, nextStamp)
-				if len(outcomes) != 1 || !outcomes[0].Accepted {
-					t.Fatalf("graph-first Add = %v", outcomes)
+				}, nextStamp, nil)
+				if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted {
+					t.Fatalf("graph-first Add = %v/%v", outcomes, err)
 				}
-				removals = EdgeAppendsPreservingCausalFloors[string]()
+				removals = effects.Floors
 				want = edgeCausalPreimage{present: true, header: oldHeader, barrier: oldStamp,
 					tombstone: tombstoneEntry{ts: oldStamp, expiration: oldD4.Expiration}}
 			default:
 				deadline := time.Time{}
-				want.tombstone = tombstoneEntry{ts: oldStamp, expiration: oldD4.Expiration}
-				if mode == "Delete with D4" {
+				want.tombstone = tombstoneEntry{ts: oldD4.HLC, expiration: oldD4.Expiration}
+				if mode == "Delete with D4" || mode == "Delete with expired higher D4" {
 					deadline = now.Add(2 * time.Hour)
-					want.tombstone = tombstoneEntry{ts: nextStamp, expiration: deadline}
+					if mode == "Delete with D4" {
+						want.tombstone = tombstoneEntry{ts: nextStamp, expiration: deadline}
+					}
 				}
 				outcomes, ownership, err := graph.DeleteEdgesCapturingRemovals(t.Context(), []EdgeKey[string]{key, key}, nextStamp, deadline, true)
 				if err != nil || len(outcomes) != 2 || !outcomes[0].Existed || outcomes[1].Existed {
@@ -274,16 +283,25 @@ func TestGraphFirstEdgeWriterPublishesOriginalCausalEffect(t *testing.T) {
 					Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true, EdgeRemovals: removals,
 				})
 			}
-			if !want.present {
-				update(func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					return rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: nextStamp})
-				})
-				if err := db.UpdateRows(ctx, write); !errors.Is(err, graphstore.ErrInvalidRow) {
-					t.Fatalf("graph-first writer accepted a changed durable predecessor: %v", err)
+			update(func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: nextStamp})
+			})
+			if err := db.UpdateRows(ctx, write); !errors.Is(err, graphstore.ErrInvalidRow) {
+				t.Fatalf("graph-first writer accepted a changed durable predecessor: %v", err)
+			}
+			update(func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: oldStamp})
+			})
+			// The fixture restored the original rows through two explicit
+			// commits. Acknowledge the new witness before repairing the WAL.
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				witness, err := view.EdgeTombstoneWitness(ctx)
+				if err != nil {
+					return err
 				}
-				update(func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					return rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: oldStamp})
-				})
+				return graph.StorageEdgeTombstonesPublished(graph.appliedEdgeTombstoneWitness(), witness)
+			}); err != nil {
+				t.Fatal(err)
 			}
 			// Prove the WAL floor encoding comes from this operation's accepted
 			// image, even when the mutable resident floor has different bytes.

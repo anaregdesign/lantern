@@ -83,10 +83,20 @@ func (c *GraphCache[S, T]) clearEdgeContributionTombstoneLocked(key EdgeContribu
 // removeEdgeContributionLocked never subtracts from the aggregate. It
 // recalculates source rows and retains an LWW Put floor if the last Add row
 // disappeared with its bucket.
-func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[S], now time.Time) bool {
+func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[S], now time.Time, owner *AppliedContributionDeletes[S, T]) bool {
 	tailID, headID, found := c.edges.lookupIDs(key.Tail, key.Head)
 	if !found {
 		return false
+	}
+	edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
+	replaying := c.hasEdgeFloorReplayLocked()
+	var replayBefore edgeCausalPreimage
+	if replaying {
+		var err error
+		replayBefore, err = c.replayedEdgePreimageLocked(edge)
+		if err != nil || !replayBefore.present {
+			return false
+		}
 	}
 	c.edges.mu.Lock()
 	bucket := c.edges.tf[tailID].get(headID)
@@ -96,9 +106,19 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 	}
 	existed, empty := bucket.removeContributionAt(key.ContribID, now, c.edges.edgeReader(key.Tail, key.Head).load)
 	var retirement edgeCausalOverlay
-	edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 	if empty {
-		retirement = c.appliedEdgeCausalPreimageLocked(edge, edgeBucketHeader(bucket), true).retireBucket()
+		switch {
+		case replaying:
+			retirement = replayBefore.retireBucket()
+		case owner != nil && owner.edgeFloorsPending:
+			physical := owner.edgeBefore[edge]
+			before := physical
+			before.present, before.header = true, edgeBucketHeader(bucket)
+			retirement = before.retireBucket()
+			c.storage.installContributionEdgeRetirementLocked(edge, physical, retirement.after, now)
+		default:
+			retirement = c.appliedEdgeCausalPreimageLocked(edge, edgeBucketHeader(bucket), true).retireBucket()
+		}
 		c.edges.deleteLocked(tailID, headID)
 	}
 	c.edges.mu.Unlock()
@@ -177,9 +197,15 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 		return nil, nil, err
 	}
 	outcomes := make(DeleteOutcomes, len(keys))
+	storage.retainEdgeFloorDependenciesLocked()
 	for i, key := range accepted {
 		index := acceptedIndexes[i]
-		outcomes[index] = DeleteOutcome{Accepted: true, Existed: c.removeEdgeContributionLocked(key, now)}
+		outcomes[index] = DeleteOutcome{Accepted: true, Existed: c.removeEdgeContributionLocked(key, now, storage)}
+		if c.storage != nil && c.storage.edgeFloorReplay != nil {
+			if err := c.StorageError(); err != nil {
+				return nil, nil, err
+			}
+		}
 		if !c.durableContributionTombstones.active {
 			c.setEdgeContributionTombstoneLocked(key, ts, expiration, now)
 		}
@@ -329,7 +355,7 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 			for _, key := range keys {
 				edges = append(edges, EdgeKey[S]{Tail: key.Tail, Head: key.Head})
 			}
-			err = base.prepareFallbackCausalEditsLocked(ctx, edges, now)
+			err = base.prepareFallbackCausalEditsLocked(ctx, edges)
 		}
 		if err == nil {
 			err = stage.planCacheLocked(keys)
@@ -392,7 +418,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 		plan := plans[pair]
 		if plan == nil {
 			var err error
-			plan, err = s.base.planBucketLocked(pair)
+			plan, err = s.base.planBucketLocked(pair, nil)
 			if err != nil {
 				return err
 			}
@@ -414,10 +440,12 @@ func (s *stagedEdgeContributionDelete[S, T]) planCacheLocked(keys []EdgeContribu
 	return c.StorageError()
 }
 
-func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S]) (*stagedEdgeDeletePlan[S], error) {
+func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S], committed *edgeCausalPreimage) (*stagedEdgeDeletePlan[S], error) {
 	c := s.cache
 	plan := &stagedEdgeDeletePlan[S]{key: pair, before: c.edges.bucket(pair.Tail, pair.Head)}
-	if before, settled := s.fallback.settledPreimage(pair); settled {
+	if committed != nil {
+		plan.causalBefore = *committed
+	} else if before, settled := s.fallback.settledPreimage(pair); settled {
 		plan.causalBefore = before
 	} else {
 		var header graphstore.Edge
@@ -486,8 +514,9 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 		}
 	}
 	for _, plan := range base.plans {
+		after := plan.causalBefore.withBucket(plan.after)
 		if plan.before == nil {
-			c.recordAppliedEdgeCausalEditLocked(plan.key, &base.fallback)
+			base.stageEdgeFloorProjectionLocked(plan, after)
 			continue
 		}
 		if plan.after == nil {
@@ -504,13 +533,14 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 					delete(c.headByTail, plan.tailID)
 				}
 			}
-			c.applyEdgeCausalOverlayLocked(plan.key, plan.causalBefore.retireBucket())
+			retirement := plan.causalBefore.retireBucket()
+			after = retirement.after
 		} else {
 			c.edges.mu.Lock()
 			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
 			c.edges.mu.Unlock()
 		}
-		c.recordAppliedEdgeCausalEditLocked(plan.key, &base.fallback)
+		base.stageEdgeFloorProjectionLocked(plan, after)
 	}
 	complete = true
 }

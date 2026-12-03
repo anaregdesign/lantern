@@ -77,19 +77,19 @@ undo state. The serving origin tracker stages those advances before selector
 publication and releases them in the Log boundary callback. A refused selector
 restores the tracker to its prior values. Old readers retain their original pin.
 
-`PeerStatus` and a healthy local Subscribe resume cursor enumerate ordered
-Tarp origin rows from a pinned publication cut. The manifest must agree with
-the captured relay tip and the origin rows must satisfy its count and profile.
-During a publication fault, the local recovery cursor takes the last published
-positions from the serving origin tracker. This lets recovery retry an operation
-whose durable rows may already be ahead of process-visible publication.
+`PeerStatus` and healthy replication and CDC cursors read Tarp Origin rows
+from a pinned publication cut. The acknowledged tip, count and proof root
+bind those reads to the released relay publication. A mutation verifies the
+requested Origin's membership or absence before admitting or acknowledging it.
+Its WAL writer owns the same read pin and exact prior sequence and HLC through
+commit. Repair rechecks the retained original preimage before reusing the
+shared commit path. Native Snapshot selection seals the Origin families and
+rechecks the captured base before activation.
 
-Healthy peer mutation admission proves the requested origin on that durable
-cut before acknowledging a duplicate or reserving pending work. The live
-mirror checks the durable position and distinguishes a new origin from a
-missing published row. Once admitted, a writer drains from the proved frontier
-and advances one position per successful publication. Graph-first WAL repair
-uses its original process-visible frontier until the append completes.
+An ambiguous WAL attempt retains its old pin when it still proves the
+previously released frontier. Recovery paths that must return the exact
+frontier while storage refuses reads still own the last published Origin
+projection. Charge that retained state separately.
 
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
@@ -97,6 +97,14 @@ shared committed fallback. Never replace pointer proof with numeric generation
 alone. Capture graph/receipt/retired/origin/log/HLC and the WAL witness at one
 committed cut; clone returned values before releasing it. Reserve Snapshot tails
 at that cut and preserve bounded lifetime and failure cleanup.
+
+GraphOnly fallback replay keeps the applied projection on selector refusal.
+After a confirmed selector marker, its completion borrows the exact
+writer-owned read pin. It retires the dense Vertex descriptors before building
+the compact selected projection and preserves the replay's existing Edge
+topology. Edge D3/D4 edits are held in unselectable scratch through refusal and
+retry. The selected cut and its acknowledged floor witness replace those edits.
+An interrupted projection after selection fences the runtime until recovery.
 
 Fresh GraphOnly disk Search certifies its Graph and derived index pins under
 the shared publication gate, then ranks once and detaches full Vertices while

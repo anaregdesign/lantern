@@ -56,24 +56,26 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace, capacity: uint64(opts.EffectiveCapacity()), receiptPolicy: policy, fingerprint: fingerprint}
-	cut, entries, origins, err := relay.resume(ctx)
+	resumed, err := relay.resume(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := clock.RestoreFloor(cut.floor); err != nil {
+	if err := clock.RestoreFloor(resumed.cut.floor); err != nil {
 		return nil, err
 	}
 	opts.WAL = relay
 	opts.Retained = relay
-	log, err := mutationlog.ResumeRetained(opts, cut.last, entries)
+	log, err := mutationlog.ResumeRetained(opts, resumed.cut.last, resumed.entries)
 	if err != nil {
 		return nil, err
 	}
+	acknowledged := tarpAcknowledgedOrigins{tarpOriginWitness: resumed.cut.originWitness(), localSeq: resumed.localSeq}
+	relay.acknowledgedOrigins.Store(&acknowledged)
 	rt, err := newGraphRuntime(graph, log, clock, namespace)
 	if err != nil {
 		return nil, errors.Join(err, log.Close())
 	}
-	rt.origins = origins
+	rt.origins = resumed.origins
 	rt.tarp = relay
 	rt.owner = &tarpGraphOwner{log, db}
 	return rt, nil
@@ -162,15 +164,22 @@ func ReadTarpBackupWitness(node hlc.NodeID, gen uint64, snapshot *tarp.Snapshot,
 	return w, nil
 }
 
+type tarpRelayStartup struct {
+	cut      tarpRelayCut
+	entries  []mutationlog.Entry
+	origins  *originStateTracker
+	localSeq uint64
+}
+
 // resume always validates before enabling writes. A changed replay capacity
 // can discard the oldest retained entries, but can never rewind the local tip.
-func (r *tarpRelay) resume(ctx context.Context) (tarpRelayCut, []mutationlog.Entry, *originStateTracker, error) {
+func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 	if err := ctx.Err(); err != nil {
-		return tarpRelayCut{}, nil, nil, err
+		return tarpRelayStartup{}, err
 	}
 	view, err := r.db.Read()
 	if err != nil {
-		return tarpRelayCut{}, nil, nil, err
+		return tarpRelayStartup{}, err
 	}
 	defer func() {
 		if view != nil {
@@ -199,110 +208,115 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayCut, []mutationlog.Ent
 			b.Put(tarpServiceKey(gen, tarpRelayManifest), (tarpRelayCut{first: 1, receipts: r.receiptPolicy != nil}).encode(r.namespace))
 			return ctx.Err()
 		}); err != nil {
-			return tarpRelayCut{}, nil, nil, err
+			return tarpRelayStartup{}, err
 		}
 		_ = view.Close()
 		view, err = r.db.Read()
 		if err != nil {
-			return tarpRelayCut{}, nil, nil, err
+			return tarpRelayStartup{}, err
 		}
 	}
 	cut, err := r.readCut(view.Snapshot, view.Generation)
 	if err != nil {
-		return cut, nil, nil, fmt.Errorf("read Tarp relay manifest: %w", err)
+		return tarpRelayStartup{}, fmt.Errorf("read Tarp relay manifest: %w", err)
 	}
 	if cut.receipts != (r.receiptPolicy != nil) {
-		return cut, nil, nil, errors.New("Tarp receipt profile differs from persisted relay")
+		return tarpRelayStartup{}, errors.New("receipt profile differs from persisted relay")
 	}
 	ledger, e := readTarpReceiptCut(view.Snapshot, view.Generation)
 	if r.receiptPolicy != nil {
 		if e != nil {
-			return cut, nil, nil, e
+			return tarpRelayStartup{}, e
 		}
 		if ledger.epoch != r.receiptPolicy.Epoch || ledger.policy != r.fingerprint {
-			return cut, nil, nil, errors.New("incompatible stored receipt profile")
+			return tarpRelayStartup{}, errors.New("incompatible stored receipt profile")
 		}
 	} else if !errors.Is(e, tarp.ErrNotFound) {
 		if e != nil {
-			return cut, nil, nil, e
+			return tarpRelayStartup{}, e
 		}
-		return cut, nil, nil, errors.New("graph-only startup cannot open a receipt store")
-	}
-	origins := newOriginStateTracker()
-	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
-	for item, scanErr := range view.Snapshot.ScanRange(ctx, lower, upper) {
-		if scanErr != nil {
-			return cut, nil, nil, scanErr
-		}
-		row, e := decodeTarpOriginEntry(item, len(lower))
-		if e != nil {
-			return cut, nil, nil, e
-		}
-		if cut.receipts && row.LastHLC.NodeID != row.Origin {
-			return cut, nil, nil, errors.New("stored receipt origin HLC identity mismatch")
-		}
-		origins.m[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
-	}
-	if uint64(len(origins.m)) != cut.origins {
-		return cut, nil, nil, errors.New("Tarp origin table differs from committed cut")
+		return tarpRelayStartup{}, errors.New("graph-only startup cannot open a receipt store")
 	}
 	lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
 	pos := cut.first - 1
 	var digest [32]byte
-	seen := make(map[hlc.NodeID]uint64)
+	relayOrigins := make(map[hlc.NodeID]originRow)
 	var retained []mutationlog.Entry
 	for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
 		if scanErr != nil {
-			return cut, nil, nil, scanErr
+			return tarpRelayStartup{}, scanErr
 		}
 		if len(item.Key) != len(lo)+8 || len(item.Value) <= 32 || pos == math.MaxUint64 || binary.BigEndian.Uint64(item.Key[len(lo):]) != pos+1 || pos+1 > cut.last {
-			return cut, nil, nil, errors.New("invalid or noncontiguous Tarp relay entry")
+			return tarpRelayStartup{}, errors.New("invalid or noncontiguous Tarp relay entry")
 		}
 		pos++
 		if pos != cut.first && !bytes.Equal(digest[:], item.Value[:32]) {
-			return cut, nil, nil, errors.New("Tarp relay history chain differs")
+			return tarpRelayStartup{}, errors.New("relay history chain differs")
 		}
 		digest = tarpEntryDigest([32]byte(item.Value[:32]), pos, item.Value[32:])
 		op, e := decodeReceiptWALUnion(item.Value[32:])
 		if e != nil {
-			return cut, nil, nil, e
+			return tarpRelayStartup{}, e
 		}
 		m, ok := graphMutationFromLog(op)
 		if !ok || len(m.GetOrigin()) != len(hlc.NodeID{}) || m.GetNamespaceFormat() != r.namespace {
-			return cut, nil, nil, errors.New("invalid restored relay mutation")
+			return tarpRelayStartup{}, errors.New("invalid restored relay mutation")
 		}
 		if r.namespace != "" {
 			if err := validatePhysicalDataIdentities(m.ProtoReflect()); err != nil {
-				return cut, nil, nil, err
+				return tarpRelayStartup{}, err
 			}
 		}
 		entry := mutationlog.Entry{Seq: pos, HLC: hlcFromProto(m.GetHlc()), Op: op}
 		if e = validateReceiptWALUnionEntry(entry); e != nil {
-			return cut, nil, nil, e
+			return tarpRelayStartup{}, e
 		}
 		id := hlc.NodeID(m.GetOrigin())
-		frontier, exists := origins.m[id]
-		if !exists || m.GetSeq() == 0 || m.GetSeq() > frontier.seq || (seen[id] != 0 && m.GetSeq() != seen[id]+1) {
-			return cut, nil, nil, errors.New("Tarp relay differs from origin frontier")
+		if previous := relayOrigins[id]; m.GetSeq() == 0 || (previous.seq != 0 && m.GetSeq() != previous.seq+1) {
+			return tarpRelayStartup{}, errors.New("relay has a noncontiguous origin sequence")
 		}
-		if m.GetSeq() == frontier.seq && !entry.HLC.Equal(frontier.hlc) {
-			return cut, nil, nil, errors.New("Tarp relay HLC differs from origin frontier")
-		}
-		seen[id] = m.GetSeq()
+		relayOrigins[id] = originRow{seq: m.GetSeq(), hlc: entry.HLC}
 		if cut.last-pos < r.capacity {
 			entry.Op = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: digest}
 			retained = append(retained, entry)
 		}
 	}
 	if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
-		return cut, nil, nil, errors.New("Tarp relay tip differs from manifest")
+		return tarpRelayStartup{}, errors.New("relay tip differs from manifest")
 	}
-	for id, seq := range seen {
-		if seq != origins.m[id].seq {
-			return cut, nil, nil, errors.New("Tarp relay ends before origin frontier")
+	// The retained suffix is contiguous per Origin. Its terminal sequence
+	// and HLC must agree with the certified primary even when the prefix was
+	// trimmed or a Snapshot supplied other origins with no retained entry.
+	restored := tarpRelayStartup{cut: cut, entries: retained, origins: newOriginStateTracker()}
+	local := r.db.NodeID()
+	var frontierErr error
+	if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, func(row OriginState) {
+		if frontierErr != nil {
+			return
 		}
+		if frontier, exists := relayOrigins[row.Origin]; exists {
+			switch {
+			case frontier.seq != row.LastSeq:
+				frontierErr = errors.New("relay terminal sequence differs from origin frontier")
+			case !frontier.hlc.Equal(row.LastHLC):
+				frontierErr = errors.New("relay terminal HLC differs from origin frontier")
+			}
+			delete(relayOrigins, row.Origin)
+		}
+		if row.Origin == local {
+			restored.localSeq = row.LastSeq
+		}
+		restored.origins.m[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
+	}); err != nil {
+		return tarpRelayStartup{}, err
 	}
-	return cut, retained, origins, ctx.Err()
+	if frontierErr != nil {
+		return tarpRelayStartup{}, frontierErr
+	}
+	if len(relayOrigins) != 0 {
+		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
+	}
+	return restored, nil
 }
 
 // Trim only after the entire startup cut passes graph, relay and receipt
@@ -342,14 +356,38 @@ func (r *tarpRelay) trimRelay(ctx context.Context) error {
 // The historical Append path may retry an uncertain WAL append. A Tarp write
 // is immediately durable or indeterminate and may never reuse its sequence
 // until the persisted cut has been reopened and reconciled.
-func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) error {
+func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) (*tarpOriginWALAttempt, error) {
 	if s.runtime == nil || s.runtime.tarp == nil {
 		_, err := s.log.Append(op, ts)
-		return err
+		return nil, err
 	}
-	_, err := s.log.CommitWithPostRingPublication(op, ts, nil)
+	relay := s.runtime.tarp
+	attempt, err := s.beginNativeOriginWALAttempt(context.Background(), op)
+	if err != nil {
+		return nil, err
+	}
+	delivered := false
+	defer func() {
+		if !delivered {
+			attempt.finish(err)
+		}
+		if recovered := recover(); recovered != nil {
+			s.markReceiptCommitFaultLocked()
+			panic(recovered)
+		}
+	}()
+	_, err = s.log.CommitPrepared(op, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+		if wal != relay {
+			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("graph publication requires the serving Tarp owner")}
+		}
+		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared)
+	}, nil)
 	if stagedPublicationRequiresRecovery(err) {
 		s.markReceiptCommitFaultLocked()
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+	delivered = true
+	return attempt, nil
 }

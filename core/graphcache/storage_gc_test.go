@@ -1285,6 +1285,8 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 						if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 							t.Fatal(err)
 						}
+						graph.edgeCausalBarriers = nil
+						graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
 					}
 					if test.drift {
 						update(func(gen uint64, w graphstore.Writer) error {
@@ -1353,6 +1355,90 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 						t.Fatal(err)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		t.Run(fmt.Sprintf("header drift %t", drift), func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1200, 0).UTC()
+			at := now.Add(time.Minute)
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			header := graphstore.Edge{LastOrdinal: 9}
+			tombstone := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: at}
+			barrier := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 3}}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+					rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+					rows.PutEdge(w, gen, key, header),
+					rows.ReplaceSource(w, gen, key, graphstore.SourceID{ContribID: ContribID{1}}, nil,
+						&graphstore.Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 1}),
+					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}, barrier),
+					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}, tombstone),
+					rows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			pin, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pin.Close() })
+			graph := NewGraphCacheWithStaging[string, string](time.Hour)
+			graph.applicationClock = func() time.Time { return now }
+			if err := graph.RestoreStorage(ctx, rows, pin); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			graph.edgeCausalBarriers = nil
+			graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+			if drift {
+				graph.edges.bucket(key.Tail, key.Head).lastOrdinal++
+			}
+			now = at
+			_, _, _, err = graph.reclaimOnlineStorage(ctx, func(work func() error) error { return work() }, at)
+			if drift && !errors.Is(err, graphstore.ErrInvalidRow) || !drift && err != nil {
+				t.Fatalf("certified D4 expiry = %v, header drift %t", err, drift)
+			}
+			want := graphstore.EdgeCausalFloors{Barrier: barrier.HLC}
+			if drift {
+				want.Tombstone = tombstone
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key); err != nil || got != want {
+					t.Fatalf("selected floors = %+v/%v, want %+v", got, err, want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !drift {
+				stats := graph.CausalMetadataStats()
+				if stats.EdgeEntries != 1 || !stats.OldestEdgeRetentionDeadline.IsZero() || graph.EdgeCount() != 1 {
+					t.Fatalf("D4 expiry changed the surviving Edge identity: %+v", stats)
+				}
+			}
+			if got, err := rows.ReadEdgeCausalFloors(ctx, pin.Rows(), key); err != nil || got.Tombstone != tombstone {
+				t.Fatalf("old pin lost its D4: %+v/%v", got, err)
 			}
 		})
 	}

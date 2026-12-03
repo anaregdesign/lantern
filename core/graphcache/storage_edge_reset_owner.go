@@ -108,6 +108,7 @@ type StoredEdgeResetOwner[S comparable, T any] struct {
 	lineage       uint64
 	before, after ownedEdgeResetCut
 	effect        storedEdgeResetEffect
+	floorOwner    *edgeFloorPublication
 }
 
 // prepareStoredEdgeResetOwner compares the chosen reset against one committed
@@ -266,7 +267,7 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return o.store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+	return o.store.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		current, err := o.verifiedCut(ctx, view)
 		if err != nil {
 			return err
@@ -304,6 +305,30 @@ func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
 	}
 }
 
+// StorageEdgeResetsPublished advances the Edge floor census and retires only
+// the floor edits of the resets written by this WAL operation.
+func (c *GraphCache[S, T]) StorageEdgeResetsPublished(previous, published graphstore.EdgeTombstoneWitness, owners StoredEdgeResetBatch[S, T]) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage == nil {
+		return graphstore.ErrGenerationChanged
+	}
+	changed := make(map[EdgeKey[S]]pendingEdgeFloorEdit)
+	for _, owner := range owners {
+		if owner == nil || owner.cache != c {
+			return c.storage.fence(fmt.Errorf("%w: published reset has no applied Edge owner", graphstore.ErrInvalidRow))
+		}
+		if owner.floorOwner != nil {
+			changed[EdgeKey[S](owner.key)] = pendingEdgeFloorEdit{owner: owner.floorOwner, edgeCausalOverlay: owner.floorEdit()}
+		}
+	}
+	return c.acknowledgePendingEdgeFloorCutLocked(previous, published, changed)
+}
+
+func (o *StoredEdgeResetOwner[S, T]) floorEdit() edgeCausalOverlay {
+	return edgeCausalOverlay{before: o.before.edgeCausalPreimage, after: o.after.edgeCausalPreimage}
+}
+
 // TryApplyStoredTerminalEdgePut owns a clean peer Put whose accepted D3
 // transition leaves no retained bucket. The serving owner holds its mutation
 // cut and must repair this exact owner on definite WAL refusal.
@@ -323,7 +348,7 @@ func (c *GraphCache[S, T]) TryApplyStoredTerminalEdgePut(
 		c.storage == nil || c.storage.expectedGeneration != 0 || c.storage.graphSnapshotReplay {
 		return nil, nil
 	}
-	view, err := c.storedEdgeResetView()
+	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
 		return nil, err
 	}
@@ -369,7 +394,7 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 	defer c.mu.Unlock()
 	c.publicationGate.Lock()
 	defer c.publicationGate.Unlock()
-	view, err := c.storedEdgeResetView()
+	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
 		return nil, nil, err
 	}
@@ -468,7 +493,7 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 	if !now.Before(expiration) {
 		return nil, nil
 	}
-	view, err := c.storedEdgeResetView()
+	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
 		return nil, err
 	}
@@ -501,7 +526,7 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 	return owners, nil
 }
 
-func (c *GraphCache[S, T]) storedEdgeResetView() (*graphstore.ReadView, error) {
+func (c *GraphCache[S, T]) storedEdgeResetView(ctx context.Context) (*graphstore.ReadView, error) {
 	store := c.storage
 	if store == nil || store.recoveryExpired || !store.sourceOrderVerified.Load() {
 		return nil, nil
@@ -512,6 +537,9 @@ func (c *GraphCache[S, T]) storedEdgeResetView() (*graphstore.ReadView, error) {
 	view, err := store.read()
 	if err != nil {
 		return nil, store.fence(err)
+	}
+	if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return nil, c.onlineStorageError(ctx, errors.Join(err, view.Close()))
 	}
 	return view, nil
 }
@@ -527,6 +555,9 @@ type plannedStoredEdgeReset[S comparable, T any] struct {
 func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], reset storedReset, op causalWrite, now, deadline time.Time,
 ) (plan plannedStoredEdgeReset[S, T], err error) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+		return plan, nil
+	}
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	if bucket == nil {
 		return plan, nil
@@ -538,7 +569,15 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	}
 	physicalKey := graphstore.EdgeKey[S](key)
 	header := graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}
-	before := c.appliedEdgeCausalPreimageLocked(key, header, true)
+	var before edgeCausalPreimage
+	if c.appliedEdgeTombstoneWitness().Certified() {
+		before, err = readStoredEdgeCausalFloors(ctx, c.storage.rows, view, physicalKey, header, true)
+		if err != nil {
+			return plan, c.onlineStorageError(ctx, err)
+		}
+	} else {
+		before = c.appliedEdgeCausalPreimageLocked(key, header, true)
+	}
 	effect := before.state().transition(op, reset.dropThrough, now)
 	if effect == supersededWrite || !header.HLC.Less(reset.dropThrough) {
 		return plan, nil
@@ -602,8 +641,12 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 		c.storage.retainDetachedReset(next.base.key, bucket)
 		c.removeEdgeBucketLocked(plan.key.Tail, plan.key.Head)
 	}
-	overlay := edgeCausalOverlay{before: next.reset.before.edgeCausalPreimage, after: next.reset.after.edgeCausalPreimage}
+	overlay := next.reset.floorEdit()
 	c.applyEdgeCausalOverlayLocked(plan.key, overlay)
+	if c.appliedEdgeTombstoneWitness().Certified() && !overlay.before.sameFloors(overlay.after) {
+		next.reset.floorOwner = &edgeFloorPublication{}
+		c.storage.retainEdgeFloorEditLocked(plan.key, next.reset.floorOwner, overlay)
+	}
 }
 
 func (r *pendingStoredEdgeReader[S, T]) planOverlappingReset(

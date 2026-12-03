@@ -321,18 +321,6 @@ func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptSer
 	return active, retired, identity, err
 }
 
-func (r *tarpRelay) receiptIdentity(runtime *receiptServingRuntime, highWater int64) (identity tarpReceiptIdentity, err error) {
-	err = r.db.WithReadView(func(view *graphstore.ReadView) error {
-		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
-		if err != nil {
-			return err
-		}
-		identity, err = certifiedTarpReceiptIdentity(view, cut, runtime, highWater)
-		return err
-	})
-	return identity, err
-}
-
 func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter, origins []OriginState) error {
 	metadata := &pb.SnapshotReceiptMetadata{ActivePolicy: receiptSnapshotPolicy(t.policies[t.cut.epoch], t.cut.policy), ClockHighWaterUnixMs: uint64(t.cut.highWater)}
 	for _, o := range origins {

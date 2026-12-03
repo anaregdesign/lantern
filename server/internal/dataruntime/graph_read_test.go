@@ -496,6 +496,10 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	defer db.Close()
 	s := NewExecutor(nil) // any in-memory fallback would panic
 	s.runtime = &ServingRuntime{tarp: &tarpRelay{db: db}}
+	const largeScanLimit = 1 << 20
+	scanLimits := defaultScanLimits()
+	scanLimits.ScanMaxLimit = largeScanLimit
+	s.WithScanLimits(scanLimits)
 	if got, err := s.Illuminate(ctx, &pb.IlluminateRequest{
 		Seed: "a", Weighting: pb.Weighting_WEIGHTING_BM25,
 		Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
@@ -555,6 +559,7 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 		if len(page.Cursor) == 0 {
 			break
 		}
+		page.Limit = largeScanLimit
 	}
 	if !slices.Equal(all, []string{"c", "b\x00", "a"}) {
 		t.Fatalf("vertex pages=%q", all)
@@ -562,6 +567,16 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	keys, err := s.ScanVertexKeys(scoped, &pb.ScanVertexKeysRequest{Prefix: "b", Limit: 1})
 	if err != nil || !slices.Equal(keys.GetKeys(), []string{"b\x00"}) || len(keys.GetNextCursor()) != 0 {
 		t.Fatalf("keys=%v err=%v", keys, err)
+	}
+	keyPage := &pb.ScanVertexKeysRequest{Prefix: "b", Order: pb.ScanOrder_SCAN_ORDER_DESC, Limit: 1}
+	firstKeys, err := s.ScanVertexKeys(ctx, keyPage)
+	if err != nil || !slices.Equal(firstKeys.GetKeys(), []string{"b\x00"}) || len(firstKeys.GetNextCursor()) == 0 {
+		t.Fatalf("descending key first page = %v, %v", firstKeys, err)
+	}
+	keyPage.Cursor, keyPage.Limit = firstKeys.GetNextCursor(), largeScanLimit
+	lastKeys, err := s.ScanVertexKeys(ctx, keyPage)
+	if err != nil || !slices.Equal(lastKeys.GetKeys(), []string{"b"}) || len(lastKeys.GetNextCursor()) != 0 {
+		t.Fatalf("descending key continuation = %v, %v", lastKeys, err)
 	}
 	var heads []string
 	edgePage := &pb.ScanEdgesRequest{TailPrefix: "a", Limit: 1}
@@ -577,6 +592,7 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 		if len(edgePage.Cursor) == 0 {
 			break
 		}
+		edgePage.Limit = largeScanLimit
 	}
 	if !slices.Equal(heads, []string{"a", "c"}) {
 		t.Fatalf("edge pages=%q", heads)

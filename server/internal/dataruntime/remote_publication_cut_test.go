@@ -205,7 +205,7 @@ func TestRemotePublicationCutRevalidatesAfterNonduplicateProbe(t *testing.T) {
 			switch transition {
 			case "committed":
 				svc.replicationCutMu.Lock()
-				err := svc.publishRemoteMutation(ctx, m, nil)
+				_, err := svc.publishRemoteMutation(ctx, m, nil)
 				svc.replicationCutMu.Unlock()
 				if err != nil {
 					t.Fatal(err)
@@ -434,7 +434,7 @@ func TestTarpRemotePublicationCutRejectsUnprovedOriginBeforeAcceptance(t *testin
 				t.Fatalf("new mutation = %v, want DataLoss", err)
 			}
 			s.replicationCutMu.Lock()
-			err := s.publishRemoteMutation(ctx, next, nil)
+			_, err := s.publishRemoteMutation(ctx, next, nil)
 			s.replicationCutMu.Unlock()
 			if connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("exclusive publication = %v, want DataLoss", err)

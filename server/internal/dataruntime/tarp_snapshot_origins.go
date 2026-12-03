@@ -15,8 +15,26 @@ import (
 const tarpOriginChunkRows = 256
 
 type tarpGraphOriginUnion struct {
-	baseCount, count uint64
-	advances         map[hlc.NodeID]snapshotOriginAdvance
+	count    uint64
+	advances []snapshotOriginAdvance
+	proof    tarpOriginProofRef
+	seal     tarpSealedOrigins
+}
+
+type snapshotOriginAdvance struct {
+	origin   hlc.NodeID
+	previous originRow
+	seq      uint64
+}
+
+func (u tarpGraphOriginUnion) advance(id hlc.NodeID) (snapshotOriginAdvance, bool) {
+	index, found := slices.BinarySearchFunc(u.advances, id, func(row snapshotOriginAdvance, id hlc.NodeID) int {
+		return bytes.Compare(row.origin[:], id[:])
+	})
+	if !found {
+		return snapshotOriginAdvance{}, false
+	}
+	return u.advances[index], true
 }
 
 // Normalize the owned wire vector once. Distinct hex spellings of an origin
@@ -33,7 +51,8 @@ func newGraphSnapshotWatermarks(cutoffs []snapshotOriginCutoff, stamp hlc.Timest
 }
 
 // stageGraphOriginUnion inherits the reserved physical cut. Only incoming
-// advances and two fixed-size row buffers are added to the wire vector.
+// advances, one fixed-size read page, and a bounded proof path and write
+// batch are added to the wire vector.
 func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstore.Generation, watermarks *graphSnapshotWatermarks) (tarpGraphOriginUnion, error) {
 	var union tarpGraphOriginUnion
 	view, err := target.PinBase(ctx)
@@ -45,7 +64,9 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if err != nil {
 		return union, err
 	}
-	union.baseCount = cut.origins
+	if !r.acknowledgesOrigins(cut) {
+		return union, errInvalidTarpOriginProof
+	}
 	var stamp hlc.Timestamp
 	var incoming []snapshotOriginCutoff
 	if watermarks != nil {
@@ -56,25 +77,19 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
 	prefixLen := len(lower)
 	page := make([]OriginState, 0, tarpOriginChunkRows)
-	output := make([]OriginState, 0, tarpOriginChunkRows)
+	activeProof := verifyTarpOriginProofBuilder(ctx, view.Snapshot, view.Generation)
+	staged := newTarpOriginStage(ctx, target)
 	write := func(row OriginState) error {
 		union.count++
-		output = append(output, row)
-		if len(output) < tarpOriginChunkRows {
-			return nil
-		}
-		err := stageTarpOrigins(ctx, target, output)
-		output = output[:0]
-		return err
+		return staged.add(row)
 	}
 	apply := func(row OriginState) error {
 		cutoff := incoming[0]
 		incoming = incoming[1:]
 		if cutoff.seq > row.LastSeq {
-			if union.advances == nil {
-				union.advances = make(map[hlc.NodeID]snapshotOriginAdvance)
-			}
-			union.advances[row.Origin] = snapshotOriginAdvance{previous: originRow{seq: row.LastSeq, hlc: row.LastHLC}, seq: cutoff.seq}
+			union.advances = append(union.advances, snapshotOriginAdvance{
+				origin: row.Origin, previous: originRow{seq: row.LastSeq, hlc: row.LastHLC}, seq: cutoff.seq,
+			})
 			row.LastSeq, row.LastHLC = cutoff.seq, stamp
 		}
 		if row.LastSeq == 0 {
@@ -91,6 +106,9 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 			}
 			row, err := decodeTarpOriginEntry(item, prefixLen)
 			if err != nil {
+				return union, err
+			}
+			if err := activeProof.add(row.Origin, item.Value); err != nil {
 				return union, err
 			}
 			page = append(page, row)
@@ -122,18 +140,27 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 			break
 		}
 	}
-	if activeCount != union.baseCount {
+	if activeCount != cut.origins {
 		return union, errors.New("selected Tarp origin table differs from Snapshot base")
+	}
+	root, err := activeProof.finish()
+	if err != nil {
+		return union, err
+	}
+	if root != cut.originProof {
+		return union, errInvalidTarpOriginProof
 	}
 	for len(incoming) > 0 {
 		if err := apply(OriginState{Origin: incoming[0].origin}); err != nil {
 			return union, err
 		}
 	}
-	if err := stageTarpOrigins(ctx, target, output); err != nil {
+	union.proof, err = staged.finish()
+	if err != nil {
 		return union, err
 	}
-	return union, ctx.Err()
+	union.seal, err = sealStagedTarpOrigins(ctx, target, tarpRelayCut{origins: union.count, originProof: union.proof})
+	return union, err
 }
 
 func decodeTarpOriginEntry(item tarp.Entry, prefixLen int) (OriginState, error) {
@@ -141,30 +168,4 @@ func decodeTarpOriginEntry(item tarp.Entry, prefixLen int) (OriginState, error) 
 		return OriginState{}, errors.New("invalid Tarp origin key")
 	}
 	return readTarpOrigin(item.Value, hlc.NodeID(item.Key[prefixLen:]))
-}
-
-// matchesTarpCut compares the trusted in-process retry's resident mirror to
-// the full durable origin table on its one pinned cut.
-func (t *originStateTracker) matchesTarpCut(ctx context.Context, view *graphstore.ReadView, expected uint64) (bool, error) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	if uint64(len(t.m)) != expected {
-		return false, nil
-	}
-	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
-	var count uint64
-	for item, scanErr := range view.Snapshot.ScanRange(ctx, lower, upper) {
-		if scanErr != nil {
-			return false, scanErr
-		}
-		row, err := decodeTarpOriginEntry(item, len(lower))
-		if err != nil {
-			return false, err
-		}
-		if t.m[row.Origin] != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
-			return false, nil
-		}
-		count++
-	}
-	return count == expected, ctx.Err()
 }

@@ -48,10 +48,13 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	last, _ := s.log.LastSeq()
-	if cut.last != last {
+	if cut.last != last || !r.acknowledgesOrigins(cut) {
 		return false, nil
 	}
-	if matches, err := s.origins.matchesTarpCut(ctx, view, cut.origins); err != nil || !matches {
+	if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, nil); err != nil {
+		if errors.Is(err, errInvalidTarpOriginProof) {
+			return false, nil
+		}
 		return false, err
 	}
 	rows, err := diskRows()
@@ -91,11 +94,16 @@ type snapshotAddOwners = map[graphcache.EdgeContributionKey[string]]snapshotAddS
 // additionally require seed and final row proofs.
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
-func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc.Timestamp) bool) (snapshotAddOwners, bool) {
+func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool) (snapshotAddOwners, bool) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
 		s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
 		return nil, false
 	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		return nil, false
+	}
+	defer cut.close()
 	owners := 0
 	var sourceOwners snapshotAddOwners
 	for origin, queue := range s.pendingMutations {
@@ -107,9 +115,16 @@ func (s *Executor) coveredSnapshotAddRepairs(covers func(hlc.NodeID, uint64, hlc
 				continue
 			}
 			add, ok := pending.walOp.(*graphAddEffectEnvelope)
-			if !pending.applied || !pending.faulted || seq != s.origins.LocalSeq(origin)+1 ||
-				!ok || add == nil || add.receiptBearing() || add.GraphMutation() != pending.mutation ||
-				!covers(origin, seq, hlcFromProto(pending.mutation.GetHlc())) {
+			if !pending.applied || !pending.faulted ||
+				!ok || add == nil || add.receiptBearing() || add.GraphMutation() != pending.mutation {
+				return nil, false
+			}
+			previous, err := cut.origin(ctx, origin)
+			if err != nil || !nextContiguousOriginSeq(seq, previous, previous.seq != 0) ||
+				!covers(origin, seq, hlcFromProto(pending.mutation.GetHlc()), previous) {
+				return nil, false
+			}
+			if proof := pending.originProof; proof != nil && proof.err == nil && proof.previous != previous {
 				return nil, false
 			}
 			if !add.ownedRows.WALOnly() {
@@ -373,7 +388,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			return nil, err
 		}
 	}
-	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest}
+	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof}
 	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks, tombstoneAdmission: tombstoneAdmission}, nil
 }
 
@@ -432,8 +447,8 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	return projection, nil
 }
 
-// selectedGraphSnapshotRebuild owns both the Graph stage and the pin, if
-// the selector took one before Search could advance its Service revision.
+// selectedGraphSnapshotRebuild owns the Graph stage and any exact pin taken
+// at the selector before a concurrent Service commit can advance the revision.
 type selectedGraphSnapshotRebuild struct {
 	stage   *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
 	withPin bool
@@ -560,7 +575,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
+	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil || projection.replayVertices != nil)
 	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	defer func() {
 		if rebuild != nil {
@@ -572,10 +587,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			graphStage.abort()
 		}
 	}()
-	originStage, err := s.origins.stageSnapshotAdvances(prepared.origins.baseCount, prepared.origins.advances, remote)
-	if err != nil {
-		return nil, err
-	}
+	originStage := s.origins.stageGraphOriginProjection(prepared.origins.advances, remote)
 	defer originStage.Abort()
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()
@@ -586,6 +598,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	}); err != nil {
 		return nil, err
 	}
+	originWitness := tarpAcknowledgedOrigins{tarpOriginWitness: next.originWitness(), localSeq: prepared.origins.seal.localSeq}
 	_, err = s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
@@ -608,7 +621,8 @@ func (s *Executor) publishTarpGraphSnapshot(
 			if err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
-			if !projection.matchesCuts(active, staged) || actual != next {
+			if !projection.matchesCuts(active, staged) || actual != next ||
+				!prepared.origins.seal.matches(projection.target, staged, actual) {
 				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot publication cut changed")}
 			}
 			if projection.method == snapshotProjectionEdgeInsertion {
@@ -622,7 +636,8 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 			return nil
 		})
-		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
+		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) ||
+			errors.Is(err, graphstore.ErrGenerationServiceUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
@@ -639,6 +654,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 		}
 		clockStage.Commit()
+		r.acknowledgedOrigins.Store(&originWitness)
 		r.snapshotOrigins.publish()
 	})
 	if err == nil && selectedRebuild != nil {
@@ -738,6 +754,9 @@ func (r *tarpRelay) inspectSnapshotGraph(
 		base.relay, err = decodeTarpRelayCut(raw, r.namespace, r.db.NodeID())
 		if err != nil {
 			return err
+		}
+		if !r.acknowledgesOrigins(base.relay) {
+			return errInvalidTarpOriginProof
 		}
 		if base.relay.last >= math.MaxUint64-1 {
 			return mutationlog.ErrSeqExhausted
@@ -919,12 +938,19 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			return nil, err
 		}
 	}
-	if err = stageTarpOrigins(ctx, target, item.capture.Origins); err != nil {
+	originProof, err := stageTarpOrigins(ctx, target, item.capture.Origins)
+	if err != nil {
 		return nil, err
+	}
+	origins, err := sealStagedTarpOrigins(ctx, target, tarpRelayCut{
+		receipts: true, origins: uint64(len(item.capture.Origins)), originProof: originProof,
+	})
+	if err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	ok = true
 	return &tarpReceiptInstall{
-		projection: projection, ledger: cut, originCount: len(item.capture.Origins), tombstoneAdmission: tombstoneAdmission,
+		projection: projection, ledger: cut, origins: origins, tombstoneAdmission: tombstoneAdmission,
 	}, nil
 }
 
@@ -1112,28 +1138,23 @@ func (s *Executor) snapshotGraphReuseProbeError(ctx context.Context, err error) 
 	return s.storageFault()
 }
 
-func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) error {
-	for begin := 0; begin < len(origins); begin += tarpOriginChunkRows {
-		chunk := origins[begin:min(begin+tarpOriginChunkRows, len(origins))]
+func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) (tarpOriginProofRef, error) {
+	stage := newTarpOriginStage(ctx, target)
+	for _, state := range origins {
 		if err := ctx.Err(); err != nil {
-			return err
+			return tarpOriginProofRef{}, err
 		}
-		if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
-			for _, state := range chunk {
-				w.Put(tarpOriginKey(gen, state.Origin), encodeTarpOrigin(state.LastSeq, state.LastHLC))
-			}
-			return nil
-		}); err != nil {
-			return err
+		if err := stage.add(state); err != nil {
+			return tarpOriginProofRef{}, err
 		}
 	}
-	return nil
+	return stage.finish()
 }
 
 type tarpReceiptInstall struct {
 	projection         snapshotProjectionSelection
 	ledger             tarpReceiptCut
-	originCount        int
+	origins            tarpSealedOrigins
 	tombstoneAdmission time.Time
 }
 
@@ -1155,7 +1176,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 	if err != nil {
 		return err
 	}
-	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: uint64(stage.originCount), floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw)}
+	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: stage.origins.count, floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw), originProof: stage.origins.root}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
 	err = projection.target.Apply(func(gen uint64, b graphstore.Writer) error {
@@ -1168,6 +1189,12 @@ func (s *Executor) publishTarpReceiptBaseline(
 		return &mutationlog.DefiniteWALAbort{Cause: err}
 	} // no active head changed
 	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
+	attempt, err := r.beginOriginWALAttempt(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { attempt.finish(err) }()
+	attempt.prepared = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: stage.origins.localSeq}
 	_, err = s.log.CommitPreparedBoundary(marker, marker.RestoreFloor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
@@ -1180,6 +1207,9 @@ func (s *Executor) publishTarpReceiptBaseline(
 				if err := graphstore.VerifyVertexTombstoneAdmission(ctx, snap, staged, stage.tombstoneAdmission); err != nil {
 					return &mutationlog.DefiniteWALAbort{Cause: err}
 				}
+			}
+			if !stage.origins.matches(projection.target, staged, cut) {
+				return &mutationlog.DefiniteWALAbort{Cause: graphstore.ErrGenerationServiceUnverified}
 			}
 			got, err := r.readCut(snap, staged)
 			if err != nil {
@@ -1209,11 +1239,11 @@ func (s *Executor) publishTarpReceiptBaseline(
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
 		}
-		if errors.Is(err, graphstore.ErrGenerationGraphUnverified) {
+		if errors.Is(err, graphstore.ErrGenerationGraphUnverified) || errors.Is(err, graphstore.ErrGenerationServiceUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
-	}, release)
+	}, attempt.release(release))
 	if err == nil && rebuild == nil {
 		err = d4.acknowledge()
 	}

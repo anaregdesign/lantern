@@ -174,7 +174,12 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 				graph.Graph.Vertices[i].Value = proto.Clone(value).(*pb.Vertex)
 			}
 		}
-		origins = s.OriginStates()
+		if err := visitOriginsAtCut(ctx, s, func(origin OriginState) error {
+			origins = append(origins, origin)
+			return nil
+		}); err != nil {
+			return err
+		}
 		image.CutoffPerOrigin = make(map[string]uint64, len(origins))
 		var previous hlc.NodeID
 		for i, origin := range origins {

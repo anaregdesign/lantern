@@ -73,16 +73,16 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, err
 	}
-	var revivals graphcache.EdgeEndpointRevivals[string]
+	var effects graphcache.EdgeAddStorageEffects[string]
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		results, revivals, err = graph.AddEdgesCapturingEndpointRevivals(items, ts, admission)
+		results, effects, err = graph.AddEdgesCapturingStorageEffects(ctx, items, ts, admission)
 	} else {
 		results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	}
 	if err != nil {
 		return nil, writeError(err)
 	}
-	return results, s.publishLocalGraphAddLocked(m, results, revivals)
+	return results, s.publishLocalGraphAddLocked(m, results, effects)
 }
 
 // Callers already own the serving cut. A definite WAL rejection leaves the
@@ -137,9 +137,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
-	origin, ok := s.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
-	if !ok {
-		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("staged Edge Add could not reserve its origin sequence"))
+	origin, err := s.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer origin.Abort()
 	err = publication.commit(effect, ts, nil, stage.Commit, origin, stage)
@@ -352,26 +352,26 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
-func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, graphcache.EdgeEndpointRevivals[string], error) {
+func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
 	if len(items) == 1 && s.publicationFaultCount != 0 && s.runtime != nil &&
 		s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() {
 		if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok && s.runtime.graph == graph {
 			duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
 			if err != nil {
-				return nil, nil, writeError(err)
+				return nil, graphcache.EdgeAddStorageEffects[string]{}, writeError(err)
 			}
 			if duplicate != nil {
-				return graphcache.EdgeAddOutcomes{*duplicate}, nil, nil
+				return graphcache.EdgeAddOutcomes{*duplicate}, graphcache.EdgeAddStorageEffects[string]{}, nil
 			}
 		}
 	}
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
-		return nil, nil, err
+		return nil, graphcache.EdgeAddStorageEffects[string]{}, err
 	}
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		return graph.AddEdgesCapturingEndpointRevivals(items, ts, nil)
+		return graph.AddEdgesCapturingStorageEffects(ctx, items, ts, nil)
 	}
-	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), nil, nil
+	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), graphcache.EdgeAddStorageEffects[string]{}, nil
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh
@@ -466,7 +466,7 @@ func (s *Executor) anyPendingOwnedEdgeReset(match func(graphcache.EdgeKey[string
 
 func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool) bool {
 	overlaps := func(pending *pendingMutation) bool {
-		if pending == nil || !pending.applied || !pending.faulted {
+		if pending == nil || !pending.applied || !pending.faulted || pending.released {
 			return false
 		}
 		return match(pending.walOp)
@@ -474,7 +474,28 @@ func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool
 	if overlaps(s.pendingLocalMutation) {
 		return true
 	}
+	if s.runtime != nil && s.runtime.tarp != nil {
+		covered := 0
+		if local := s.pendingLocalMutation; local != nil && local.applied && local.faulted &&
+			!local.released && local.originProof != nil && local.originProof.err == nil {
+			covered++
+		}
+		for origin := range s.pendingGraphOwners {
+			if owner := s.provedPeerGraphOwner(origin); owner != nil {
+				if overlaps(owner) {
+					return true
+				}
+				covered++
+			}
+		}
+		if covered == s.publicationFaultCount {
+			return false
+		}
+	}
 	for origin, queue := range s.pendingMutations {
+		if s.provedPeerGraphOwner(origin) != nil {
+			continue
+		}
 		if overlaps(queue[s.origins.LocalSeq(origin)+1]) {
 			return true
 		}

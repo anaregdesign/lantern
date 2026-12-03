@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -43,6 +44,7 @@ type pendingMutation struct {
 	size           int
 	applied        bool // graph committed; retry the log append without applying twice
 	faulted        bool // relay WAL failed after graph apply; all CDC streams are gapped
+	released       bool // the Origin and relay have both published
 	opName         string
 }
 
@@ -127,6 +129,10 @@ func (s *Executor) commitReplicatedReceipt(
 	ts hlc.Timestamp,
 	pending *pendingMutation,
 ) (string, error) {
+	if err := s.admitOriginWrite(ctx, origin, seq-1); err != nil {
+		return "", err
+	}
+	defer s.replicationCutMu.closeAdmittedOrigin()
 	switch pending.receipt.(type) {
 	case *graphMutationEnvelope:
 		return "graph_mutation", s.commitReplicatedGraphMutation(ctx, origin, seq, ts, pending)
@@ -264,7 +270,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		retryable, err := s.canRetryTarpSnapshot(ctx)
 		if !retryable && err == nil && initial != nil &&
 			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) {
-			if owners, covered := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); covered && maps.Equal(owners, initial.pendingAdds) {
+			if owners, covered := s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd); covered && maps.Equal(owners, initial.pendingAdds) {
 				retryable = true
 				initial.supersedesAdds = true
 			}
@@ -444,11 +450,12 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			}
 			if prepared != nil {
 				if initial != nil && initial.supersedesAdds {
-					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
+					owners, covered := s.coveredSnapshotAddRepairs(ctx, func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, prior originRow) bool {
 						// An unpublished next sequence must be covered by an
 						// actual advance from the committed durable origin row.
-						advance := prepared.origins.advances[origin]
-						return prepared.watermarks != nil && advance.seq >= seq && !prepared.watermarks.stamp.Less(stamp)
+						advance, found := prepared.origins.advance(origin)
+						return found && advance.previous == prior && advance.seq >= seq &&
+							prepared.watermarks != nil && !prepared.watermarks.stamp.Less(stamp)
 					})
 					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
 						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {
@@ -556,7 +563,7 @@ func (s *Executor) CanSkipSelfEcho(origin hlc.NodeID) bool {
 	s.replicationCutMu.RLock()
 	defer s.replicationCutMu.RUnlock()
 	return s.ledger == nil && s.clock != nil && s.clock.NodeID() == origin &&
-		s.origins != nil && s.origins.LocalSeq(origin) > 0 &&
+		s.origins != nil && s.localOriginSequence() > 0 &&
 		s.publicationFaultCount == 0 && !s.receiptCommitFaulted && s.pendingLocalMutation == nil
 }
 
@@ -583,10 +590,16 @@ func (s *Executor) markGraphWALPublicationFault(pending *pendingMutation, walErr
 	if !pending.faulted && s.runtime != nil && s.runtime.tarp != nil && !s.receiptCommitFaulted {
 		var definite *mutationlog.DefiniteWALAbort
 		if errors.As(walErr, &definite) {
-			pending.originProof = s.provePendingOrigin(context.Background(), pending.mutation)
+			m := pending.mutation
+			if admitted := s.replicationCutMu.admittedOrigin; admitted.owns(m.GetOrigin(), m.GetSeq()) {
+				pending.originProof = &pendingOriginProof{previous: admitted.previous}
+			} else {
+				pending.originProof = s.provePendingOrigin(context.Background(), m)
+			}
 		}
 	}
 	s.markPublicationFault(pending)
+	s.rememberPendingGraphOwner(pending)
 }
 
 // clearPublicationFault must run under replicationCutMu after the original
@@ -618,26 +631,9 @@ func (s *Executor) prepareLocalMutationLocked() error {
 		return err
 	}
 	if pending := s.pendingLocalMutation; pending != nil {
-		if err := s.verifyPendingOriginBeforeRepair(context.Background(), pending); err != nil {
+		if err := s.repairLocalOriginWrite(context.Background(), pending); err != nil {
 			return err
 		}
-		var writer *localVertexWALWriter
-		if pending.vertexApproval != nil {
-			writer = &localVertexWALWriter{
-				StorageRowWriter: s.runtime.graph,
-				approval:         pending.vertexApproval,
-				repairing:        true,
-			}
-			if effect, ok := pending.walOp.(*graphDeleteEffectEnvelope); ok && effect.vertexAbsence != nil {
-				writer.StorageRowWriter = effect.vertexAbsence
-			}
-		}
-		if err := s.appendLocalGraphWALLocked(pending.walOp, writer, nil); err != nil {
-			return connect.NewError(connect.CodeUnavailable,
-				fmt.Errorf("local mutation publication repair: %w", err))
-		}
-		s.pendingLocalMutation = nil
-		s.clearPublicationFault(pending)
 	}
 	if s.log == nil || s.clock == nil {
 		return nil
@@ -649,10 +645,51 @@ func (s *Executor) prepareLocalMutationLocked() error {
 	if s.origins == nil {
 		return connect.NewError(connect.CodeInternal, errors.New("mutation origin state is unavailable"))
 	}
-	if s.origins.LocalSeq(origin) == ^uint64(0) {
+	localSeq := s.localOriginSequence()
+	if err := s.admitOriginWrite(context.Background(), origin, localSeq); err != nil {
+		return err
+	}
+	if localSeq == ^uint64(0) {
 		return connect.NewError(connect.CodeResourceExhausted,
 			fmt.Errorf("mutation origin %x sequence exhausted", origin))
 	}
+	return nil
+}
+
+// Repair borrows a new pin for the original operation and checks its admitted
+// preimage against the retained refusal before calling the shared WAL owner.
+func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingMutation) error {
+	if s.runtime != nil && s.runtime.tarp != nil {
+		m := pending.mutation
+		origin := s.clock.NodeID()
+		if !bytes.Equal(m.GetOrigin(), origin[:]) || m.GetSeq() == 0 {
+			return connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
+		}
+		if err := s.admitOriginWrite(ctx, origin, m.GetSeq()-1); err != nil {
+			return err
+		}
+		defer s.replicationCutMu.closeAdmittedOrigin()
+	}
+	if err := s.verifyPendingOriginBeforeRepair(ctx, pending); err != nil {
+		return err
+	}
+	var writer *localVertexWALWriter
+	if pending.vertexApproval != nil {
+		writer = &localVertexWALWriter{
+			StorageRowWriter: s.runtime.graph,
+			approval:         pending.vertexApproval,
+			repairing:        true,
+		}
+		if effect, ok := pending.walOp.(*graphDeleteEffectEnvelope); ok && effect.vertexAbsence != nil {
+			writer.StorageRowWriter = effect.vertexAbsence
+		}
+	}
+	if err := s.appendLocalGraphWALLocked(pending.walOp, writer, nil); err != nil {
+		return connect.NewError(connect.CodeUnavailable,
+			fmt.Errorf("local mutation publication repair: %w", err))
+	}
+	s.pendingLocalMutation = nil
+	s.clearPublicationFault(pending)
 	return nil
 }
 
@@ -692,12 +729,12 @@ func (s *Executor) newLocalGraphDeleteEffectLocked(op *pb.MutationOp, ts hlc.Tim
 	return effect, nil
 }
 
-func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes, revivals graphcache.EdgeEndpointRevivals[string]) error {
+func (s *Executor) publishLocalGraphAddLocked(mutation *pb.Mutation, accepted graphcache.EdgeAddOutcomes, effects graphcache.EdgeAddStorageEffects[string]) error {
 	effect, err := newGraphAddEffectEnvelope(mutation, accepted)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("local Add publication evidence: %w", err))
 	}
-	effect.endpointRevivals = revivals
+	effect.addStorage = effects
 	return s.publishLocalGraphEffectLocked(effect)
 }
 
@@ -1185,30 +1222,35 @@ func (s *Executor) publishRemoteMutation(
 	ctx context.Context,
 	m *pb.Mutation,
 	receipt receiptMutationEnvelope,
-) error {
+) (remotePublicationResult, error) {
 	cut, err := s.checkRemotePublicationAtCut(ctx, m, receipt)
 	if err != nil {
-		return err
+		return remotePublicationResult{}, err
 	}
 	origin, committed := cut.origin, cut.committed
 	if m.GetSeq() <= committed {
-		return nil
+		return remotePublicationResult{delivery: "committed_duplicate"}, nil
+	}
+	queue := s.pendingMutations[origin]
+	prev, queued := queue[m.GetSeq()]
+	result := remotePublicationResult{delivery: "new_sequence"}
+	if queued {
+		result.delivery = "pending_duplicate"
 	}
 	if s.pendingLocalMutation != nil && origin == s.clock.NodeID() {
-		return connect.NewError(connect.CodeFailedPrecondition,
+		return result, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("replication: local origin %x has an unpublished mutation at seq %d", origin, s.pendingLocalMutation.mutation.GetSeq()))
 	}
 	if m.GetSeq()-committed > maxPendingSeqGap {
-		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: origin %x seq gap exceeds %d", origin, maxPendingSeqGap))
+		return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: origin %x seq gap exceeds %d", origin, maxPendingSeqGap))
 	}
-	queue := s.pendingMutations[origin]
-	if prev, exists := queue[m.GetSeq()]; exists {
+	if queued {
 		same := proto.Equal(prev.mutation, m)
 		if prev.receipt != nil || receipt != nil {
 			same = sameReceiptMutationIntent(prev.receipt, receipt)
 		}
 		if !same {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("replication: conflicting mutation for origin %x seq %d", origin, m.GetSeq()))
+			return result, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("replication: conflicting mutation for origin %x seq %d", origin, m.GetSeq()))
 		}
 	} else {
 		size := proto.Size(m)
@@ -1217,7 +1259,7 @@ func (s *Executor) publishRemoteMutation(
 			size = 4*size + 1024*len(mixed.Receipts)
 		}
 		if s.pendingCount >= maxPendingMutations || size > maxPendingBytes-s.pendingBytes {
-			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
+			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
 		queuedMutation := cloneQueuedMutation(m)
 		if receipt != nil {
@@ -1241,7 +1283,8 @@ func (s *Executor) publishRemoteMutation(
 		s.pendingCount++
 		s.pendingBytes += size
 	}
-	return s.drainRemoteOriginFrom(ctx, origin, committed)
+	result.released, err = s.drainRemoteOriginFrom(ctx, origin, committed)
+	return result, err
 }
 
 // proto.Clone normalizes nil elements in repeated message fields into empty
@@ -1311,26 +1354,31 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 	if err != nil {
 		return err
 	}
-	return s.drainRemoteOriginFrom(ctx, origin, committed)
+	_, err = s.drainRemoteOriginFrom(ctx, origin, committed)
+	return err
 }
 
 // The writer owns this origin's frontier through the entire drain. Each
 // successful graph or receipt publication commits the next contiguous row.
-func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID, committed uint64) error {
+func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID, committed uint64) (uint64, error) {
 	queue := s.pendingMutations[origin]
+	var released uint64
 	for seq := committed + 1; seq != 0 && len(queue) > 0; seq++ {
 		if err := ctx.Err(); err != nil {
-			return rpcwire.ContextError(err)
+			return released, rpcwire.ContextError(err)
 		}
 		pending := queue[seq]
 		if pending == nil {
-			return nil
+			return released, nil
 		}
 		m := pending.mutation
 		if pending.receipt != nil {
 			opName, err := s.commitReplicatedReceipt(ctx, origin, seq, hlcFromProto(m.GetHlc()), pending)
+			if pending.released {
+				released++
+			}
 			if err != nil {
-				return err
+				return released, err
 			}
 			if s.onReplicationApply != nil {
 				s.onReplicationApply(opName)
@@ -1342,64 +1390,17 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 			queue = s.pendingMutations[origin]
 			continue
 		}
-		storedOperation := ""
-		if !pending.applied {
-			if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
-				return err
-			}
-			if s.ledger != nil {
-				ts := hlcFromProto(m.GetHlc())
-				if err := s.validateDurableGraphMutationPreflight(m); err != nil {
-					return connect.NewError(connect.CodeInvalidArgument,
-						fmt.Errorf("replication durable queued preflight for origin %x seq %d: %w", origin, seq, err))
-				}
-				if err := s.validateDurableRemoteHLC(ts); err != nil {
-					return err
-				}
-				if err := s.persistDurableRemoteClockHighWater(ts); err != nil {
-					return err
-				}
-			}
-			var err error
-			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
-			if storedOperation == "" && err == nil {
-				if isAnyGraphAdd(m) {
-					storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
-				} else {
-					storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
-				}
-			}
-			if err != nil {
-				return err
-			}
-			if storedOperation == "" {
-				if err := s.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
-					return err
-				}
-			} else {
-				pending.opName = storedOperation
-			}
+		if err := s.commitRemoteGraphOrigin(ctx, origin, seq, pending); err != nil {
+			return released, err
 		}
-		if storedOperation == "" {
-			if s.log != nil {
-				if err := s.verifyPendingOriginBeforeRepair(ctx, pending); err != nil {
-					return err
-				}
-				if err := s.appendGraphLog(pending.walOp, hlcFromProto(m.GetHlc())); err != nil {
-					s.markGraphWALPublicationFault(pending, err)
-					return connect.NewError(connect.CodeUnavailable, fmt.Errorf("replication: relay log append for origin %x seq %d: %w", origin, seq, err))
-				}
-			}
-			if !s.origins.Record(origin, seq, hlcFromProto(m.GetHlc())) {
-				return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: noncontiguous publication for origin %x seq %d", origin, seq))
-			}
-		}
+		pending.released = true
+		released++
 		if s.ledger != nil {
 			if err := s.clock.RestoreFloor(hlcFromProto(m.GetHlc())); err != nil {
 				s.receiptOriginCutMu.Lock()
 				s.markReceiptCommitFaultLocked()
 				s.receiptOriginCutMu.Unlock()
-				return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: durable origin clock floor: %w", err))
+				return released, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: durable origin clock floor: %w", err))
 			}
 		} else if s.clock != nil && (s.runtime == nil || s.runtime.tarp == nil) {
 			s.clock.Update(hlcFromProto(m.GetHlc()))
@@ -1412,6 +1413,72 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 		}
 		s.dropPending(origin, seq)
 		queue = s.pendingMutations[origin]
+	}
+	return released, nil
+}
+
+// The ordinary peer drain owns one admitted cut per operation. Later queued
+// entries begin only after the previous entry's ring and Origin release.
+func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
+	if err := s.admitOriginWrite(ctx, origin, seq-1); err != nil {
+		return err
+	}
+	defer s.replicationCutMu.closeAdmittedOrigin()
+	m := pending.mutation
+	storedOperation := ""
+	if !pending.applied {
+		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
+			return err
+		}
+		if s.ledger != nil {
+			ts := hlcFromProto(m.GetHlc())
+			if err := s.validateDurableGraphMutationPreflight(m); err != nil {
+				return connect.NewError(connect.CodeInvalidArgument,
+					fmt.Errorf("replication durable queued preflight for origin %x seq %d: %w", origin, seq, err))
+			}
+			if err := s.validateDurableRemoteHLC(ts); err != nil {
+				return err
+			}
+			if err := s.persistDurableRemoteClockHighWater(ts); err != nil {
+				return err
+			}
+		}
+		var err error
+		storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
+		if storedOperation == "" && err == nil {
+			if isAnyGraphAdd(m) {
+				storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
+			} else {
+				storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if storedOperation == "" {
+			if err := s.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
+				return err
+			}
+		} else {
+			pending.opName = storedOperation
+		}
+	}
+	if storedOperation == "" {
+		var prepared *tarpOriginWALAttempt
+		if s.log != nil {
+			if err := s.verifyPendingOriginBeforeRepair(ctx, pending); err != nil {
+				return err
+			}
+			var err error
+			prepared, err = s.appendGraphLog(pending.walOp, hlcFromProto(m.GetHlc()))
+			if err != nil {
+				s.markGraphWALPublicationFault(pending, err)
+				return connect.NewError(connect.CodeUnavailable, fmt.Errorf("replication: relay log append for origin %x seq %d: %w", origin, seq, err))
+			}
+		}
+		if !s.releaseGraphFirstOrigin(origin, seq, hlcFromProto(m.GetHlc()), prepared) {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: noncontiguous publication for origin %x seq %d", origin, seq))
+		}
 	}
 	return nil
 }
@@ -1474,6 +1541,12 @@ func (s *Executor) dropPending(origin hlc.NodeID, seq uint64) {
 	queue := s.pendingMutations[origin]
 	if pending := queue[seq]; pending != nil {
 		delete(queue, seq)
+		if s.pendingGraphOwners[origin] == pending {
+			delete(s.pendingGraphOwners, origin)
+			if len(s.pendingGraphOwners) == 0 {
+				s.pendingGraphOwners = nil
+			}
+		}
 		s.pendingCount--
 		s.pendingBytes -= pending.size
 		s.clearPublicationFault(pending)
