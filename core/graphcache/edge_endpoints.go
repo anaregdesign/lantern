@@ -61,13 +61,13 @@ func (c *GraphCache[S, T]) edgeEndpointLiveLocked(key S, omitted omittedEdgeEndp
 // Check every potentially omitted endpoint on one cut before applying this batch.
 // An exact pending Delete has no live endpoint to materialize.
 func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]) (omittedEdgeEndpoints[S], error) {
-	return c.prepareOmittedEdgeEndpointsOnCutLocked(context.Background(), nil, items, false, nil)
+	return c.prepareOmittedEdgeEndpointsOnCutLocked(context.Background(), nil, items, false, nil, nil)
 }
 
 // A checked ordinary Edge write may qualify finite connected predecessors. The
 // disjoint route retains their exact physical preimages for its original WAL.
 func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
-	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledEndpoints bool, endpointPreimages *map[S]storedVertexPhysicalRow,
+	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledEndpoints bool, endpointPreimages *map[S]storedVertexPhysicalRow, borrowed map[S]protectedEdgeHeaderOwners[S],
 ) (_ omittedEdgeEndpoints[S], err error) {
 	if !c.storage.readsOmittedVertexSlots() {
 		return nil, nil
@@ -102,7 +102,7 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
 				omitted = make(omittedEdgeEndpoints[S])
 			}
 			allowConnected := c.storage.topologyRequired && c.retainDanglingEdgeHistory
-			row, settledFinite, err := c.readOmittedEdgeEndpointForWriteLocked(ctx, view, key, allowConnected, settledEndpoints, endpointPreimages)
+			row, settledFinite, err := c.readOmittedEdgeEndpointForWriteLocked(ctx, view, key, allowConnected, settledEndpoints, endpointPreimages, borrowed[key])
 			if err != nil {
 				if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ctx.Err()) {
 					return nil, err
@@ -126,7 +126,7 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
 }
 
 func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
-	ctx context.Context, view *graphstore.ReadView, key S, allowConnected, settledEndpoints bool, endpointPreimages *map[S]storedVertexPhysicalRow,
+	ctx context.Context, view *graphstore.ReadView, key S, allowConnected, settledEndpoints bool, endpointPreimages *map[S]storedVertexPhysicalRow, borrowed protectedEdgeHeaderOwners[S],
 ) (storedEdgeEndpointBefore, bool, error) {
 	store := c.storage
 	var prior *storedVertexBefore
@@ -138,7 +138,7 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 		}
 		prior = &storedVertexBefore{meta: meta, present: present}
 		if present && !meta.Expiration.IsZero() {
-			degree, err := store.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+			degree, err := c.omittedFiniteEdgeEndpointDegreeLocked(ctx, view, key, borrowed)
 			if err != nil {
 				return storedEdgeEndpointBefore{}, false, err
 			}
@@ -146,9 +146,6 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 				// The borrowed cut owns the physical predecessor even after
 				// its deadline. The ordered reducer decides whether to revive
 				// it at the original application sample.
-				if _, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key); err != nil {
-					return storedEdgeEndpointBefore{}, false, err
-				}
 				if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
 					return storedEdgeEndpointBefore{}, false, err
 				}
@@ -162,6 +159,17 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 	pending := c.capturePendingEndpointHeadersLocked(key)
 	row, err := c.readOmittedEndpointPreimageLocked(ctx, view, key, prior, allowConnected, pending, false)
 	return row, false, err
+}
+
+func (c *GraphCache[S, T]) omittedFiniteEdgeEndpointDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, borrowed protectedEdgeHeaderOwners[S]) (graphstore.TopologyDegree, error) {
+	if len(borrowed) != 0 {
+		return c.protectedEdgePutEndpointDegreeLocked(ctx, view, key, borrowed)
+	}
+	degree, err := c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+	if err != nil || degree == (graphstore.TopologyDegree{}) {
+		return degree, err
+	}
+	return c.settledFiniteVertexWriterDegreeLocked(ctx, view, key)
 }
 
 func (s *storageResidency[S, T]) checkOmittedFiniteEndpointPreimage(ctx context.Context, view *graphstore.ReadView, key S,

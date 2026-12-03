@@ -149,6 +149,19 @@ func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T)
 	incidence.byEndpoint[shared.Head][shared] = owners
 	incidence.mu.Unlock()
 	assert(shared, 5)
+	// Each tracked token must still have its own exact journal row. A valid
+	// sibling's Source cannot qualify an extra, unrelated token.
+	c.mu.RLock()
+	incidence.mu.RLock()
+	sharedBucket := c.edges.bucket(shared.Tail, shared.Head)
+	_, complete := c.captureProtectedPendingHeaderLocked(shared, sharedBucket, owners, true)
+	_, extra := c.captureProtectedPendingHeaderLocked(shared, sharedBucket, map[*storedEdgeAddOwnership]struct{}{original.token: {}, disjoint.token: {}}, true)
+	incidence.mu.RUnlock()
+	c.mu.RUnlock()
+	if !complete || extra {
+		t.Fatalf("all pending header Sources proved = %t, unrelated owner admitted = %t", complete, extra)
+	}
+
 	c.mu.RLock()
 	bucket := c.edges.bucket(shared.Tail, shared.Head)
 	read := c.pinOmittedEdgeEndpointsLocked([]edgeReadBucket[string]{{key: shared, weight: bucket}})
@@ -180,6 +193,30 @@ func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T)
 	}
 	c.mu.RUnlock()
 	<-acknowledged
+	// After one original repair, the sibling token still qualifies its
+	// Source, and the header contributes only its committed degree.
+	c.mu.RLock()
+	incidence.mu.RLock()
+	proof, proved := c.captureProtectedPendingHeaderLocked(shared, sharedBucket, incidence.byEndpoint[shared.Tail][shared], true)
+	incidence.mu.RUnlock()
+	if !proved || !proof.alreadySelected {
+		t.Error("remaining owner lost its selected protected header")
+	}
+	view, err := db.Read()
+	if err == nil {
+		physical, degreeErr := rows.GetTopologyDegree(view.Snapshot, view.Generation, shared.Tail)
+		degree, foldErr := c.protectedEdgeIncidenceOnCut(ctx, view, shared.Tail, physical, []protectedPendingHeader[string]{proof})
+		if degreeErr != nil || foldErr != nil || degree != physical {
+			t.Errorf("selected protected header changed physical degree = %+v/%+v/%v/%v", physical, degree, degreeErr, foldErr)
+		}
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	c.mu.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	assert(shared, 5)
 	assert(loop, -7)
 	for _, item := range []struct {
