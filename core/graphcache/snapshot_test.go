@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"math"
 	"reflect"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/tarp"
 )
 
 // vertexByKey indexes a vertex snapshot by key for order-independent
@@ -768,6 +770,72 @@ func BenchmarkSnapshotReplicationMixedEdge(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		_ = c.SnapshotReplication()
+	}
+}
+
+func TestCompatibilitySnapshotRefusesOmittedEdgeBarriers(t *testing.T) {
+	ctx := t.Context()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	stamp := hlc.Timestamp{WallNs: 10, NodeID: db.NodeID()}
+	barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "tail", Head: "head"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return errors.Join(rows.MarkSourceOrder(writer, gen),
+			rows.PutVertex(writer, gen, "visible", graphstore.Vertex[string]{Value: "partial"}),
+			rows.PutFloor(writer, gen, barrier, graphstore.Floor{HLC: stamp}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeBarriersStartup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal := func() {
+		t.Helper()
+		if snap, err := graph.SnapshotReplicationContext(ctx); !errors.Is(err, ErrSnapshotRequiresStoredRows) || len(snap.Graph.Vertices) != 0 {
+			t.Fatalf("replication capture = %+v, %v", snap, err)
+		}
+		if snap, err := graph.SnapshotGraphContext(ctx); !errors.Is(err, ErrSnapshotRequiresStoredRows) || len(snap.Vertices) != 0 {
+			t.Fatalf("graph capture = %+v, %v", snap, err)
+		}
+		if snap, err := graph.SnapshotEdgesContext(ctx); !errors.Is(err, ErrSnapshotRequiresStoredRows) || snap != nil {
+			t.Fatalf("Edge capture = %+v, %v", snap, err)
+		}
+		if snap, err := graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, ErrSnapshotRequiresStoredRows) || len(snap.Edges) != 0 {
+			t.Fatalf("barrier capture = %+v, %v", snap, err)
+		}
+	}
+	checkRefusal()
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.VerifyStoredEdgeFloorCapture(ctx, view)
+	}); err != nil || graph.StorageError() != nil {
+		t.Fatalf("optional capture refusal invalidated the native cut: %v, %v", err, graph.StorageError())
+	}
+	if err := graph.materializeStartupEdgeBarriers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := graph.SnapshotReplicationContext(ctx)
+	if err != nil || len(got.Graph.Vertices) != 1 || len(got.Barriers.Edges) != 1 || got.Barriers.Edges[0].HLC != stamp {
+		t.Fatalf("dense compatibility capture = %+v, %v", got, err)
 	}
 }
 

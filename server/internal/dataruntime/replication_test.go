@@ -972,6 +972,24 @@ func TestLanternReplicationService_ReceiptSnapshotRejectsMalformedCutBeforeHeade
 	}
 }
 
+type refusedCompatibilitySnapshot struct {
+	*graphcache.GraphCache[string, *pb.Vertex]
+}
+
+func (refusedCompatibilitySnapshot) SnapshotReplicationContext(context.Context) (graphcache.ReplicationSnapshot[string, *pb.Vertex], error) {
+	return graphcache.ReplicationSnapshot[string, *pb.Vertex]{}, graphcache.ErrSnapshotRequiresStoredRows
+}
+
+func TestLanternReplicationService_SnapshotRefusesUnavailableStoredFloorsBeforeSending(t *testing.T) {
+	backend := refusedCompatibilitySnapshot{GraphCache: graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)}
+	replication := NewReplication(nil, backend, nil)
+	frames := &replicationSnapshotRecorder{}
+	err := replication.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, frames)
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) || len(frames.frames) != 0 {
+		t.Fatalf("optional Snapshot returned %d frames and %v", len(frames.frames), err)
+	}
+}
+
 func TestLanternReplicationService_SnapshotCanonicalizesImplicitVertices(t *testing.T) {
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
 	expiration := time.Now().Add(time.Hour).Round(0)

@@ -45,6 +45,10 @@ type replicationSnapshotter interface {
 	SnapshotReplication() graphcache.ReplicationSnapshot[string, *pb.Vertex]
 }
 
+type checkedReplicationSnapshotter interface {
+	SnapshotReplicationContext(context.Context) (graphcache.ReplicationSnapshot[string, *pb.Vertex], error)
+}
+
 // ReplicationServiceName is the fully-qualified RPC service name for the
 // replication surface. Used for per-service health reporting via
 // grpc.health.v1.
@@ -668,7 +672,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	var barriers graphcache.CausalBarrierSnapshot[string]
 	var tombstones graphcache.TombstoneSnapshot[string]
 	var graph graphcache.GraphSnapshot[string, *pb.Vertex]
-	var tailErr error
+	var captureErr error
 	capture := func() {
 		if s.origins != nil {
 			states := s.origins.OriginStates()
@@ -685,25 +689,30 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		if s.log != nil {
 			cutoffLocalSeq, _ = s.log.LastSeq()
 		}
-		if snapshotter, ok := s.backend.(replicationSnapshotter); ok {
-			snapshot := snapshotter.SnapshotReplication()
-			barriers = snapshot.Barriers
-			tombstones = snapshot.Tombstones
-			graph = snapshot.Graph
-		} else {
-			// Compatibility seam for narrow fake backends. Production
-			// GraphCache always captures causal and live state in one pass.
-			graph = graphcache.GraphSnapshot[string, *pb.Vertex]{
+		var snapshot graphcache.ReplicationSnapshot[string, *pb.Vertex]
+		switch snapshotter := s.backend.(type) {
+		case checkedReplicationSnapshotter:
+			snapshot, captureErr = snapshotter.SnapshotReplicationContext(ctx)
+			if captureErr != nil {
+				return
+			}
+		case replicationSnapshotter:
+			// Detached backend owns all of its live and causal rows.
+			snapshot = snapshotter.SnapshotReplication()
+		default:
+			// Compatibility seam for narrow fake backends.
+			snapshot.Graph = graphcache.GraphSnapshot[string, *pb.Vertex]{
 				Vertices: s.backend.SnapshotVertices(),
 				Edges:    s.backend.SnapshotEdges(),
 			}
 		}
+		barriers, tombstones, graph = snapshot.Barriers, snapshot.Tombstones, snapshot.Graph
 		detachSnapshotVertices(graph.Vertices)
 		if reserveTail {
 			// A native reservation requires the production publication owner;
 			// its fault generation is sampled under this same cut.
 			owner := s.origins.(*Executor) // checked before native reservation
-			tailErr = openTail(cutoffLocalSeq, cutoffPerOrigin, owner.publicationFaultCh)
+			captureErr = openTail(cutoffLocalSeq, cutoffPerOrigin, owner.publicationFaultCh)
 		}
 	}
 	if gate, ok := s.origins.(snapshotCutProvider); ok {
@@ -713,8 +722,11 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	} else {
 		capture()
 	}
-	if tailErr != nil {
-		return tailErr
+	if captureErr != nil {
+		if errors.Is(captureErr, graphcache.ErrSnapshotRequiresStoredRows) {
+			return connect.NewError(connect.CodeFailedPrecondition, captureErr)
+		}
+		return rpcwire.ContextError(captureErr)
 	}
 	if err := snapshotgraph.SendDetached(ctx, snapshotgraph.DetachedCut{
 		NamespaceFormat: s.namespaceFormat,

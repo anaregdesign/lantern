@@ -3,7 +3,6 @@ package dataruntime
 import (
 	"bytes"
 
-	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -82,18 +81,4 @@ func sameReceiptWALDecision(a, b mutationreceipt.Receipt) bool {
 		a.LifecycleReduction == b.LifecycleReduction &&
 		a.DeadlineMillis == b.DeadlineMillis &&
 		bytes.Equal(a.Result, b.Result)
-}
-
-func emptyReceiptGraph(graph *graphcache.GraphCache[string, *pb.Vertex]) bool {
-	terms, documents := graph.SearchIndexStats()
-	causal := graph.CausalMetadataStats()
-	if graph.VertexCount() != 0 || graph.EdgeCount() != 0 || graph.VertexHLCCount() != 0 ||
-		terms != 0 || documents != 0 || causal.VertexEntries != 0 || causal.EdgeEntries != 0 {
-		return false
-	}
-	snapshot := graph.SnapshotReplication()
-	return len(snapshot.Barriers.Vertices) == 0 && len(snapshot.Barriers.Edges) == 0 &&
-		len(snapshot.Tombstones.Vertices) == 0 && len(snapshot.Tombstones.Edges) == 0 &&
-		len(snapshot.Tombstones.EdgeContributions) == 0 &&
-		len(snapshot.Graph.Vertices) == 0 && len(snapshot.Graph.Edges) == 0
 }

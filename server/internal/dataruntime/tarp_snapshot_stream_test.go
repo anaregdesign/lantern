@@ -99,6 +99,9 @@ func TestTarpSnapshotStreamsAcknowledgedEdgeBarrier(t *testing.T) {
 	if err := putExpired(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := executor.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "a", Head: "b", Weight: 2}}}); err != nil {
+		t.Fatal(err)
+	}
 	rows, err := diskRows()
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +115,10 @@ func TestTarpSnapshotStreamsAcknowledgedEdgeBarrier(t *testing.T) {
 			t.Fatalf("persisted D3 = %+v/%t/%v", floor, found, err)
 		}
 		original = floor
+		edge, found, err := rows.GetEdge(view.Snapshot, view.Generation, graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Head})
+		if err != nil || !found || !edge.HLC.Less(original.HLC) {
+			t.Fatalf("expected the live Add bucket header below settled D3: %+v/%t/%v", edge, found, err)
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -126,8 +133,15 @@ func TestTarpSnapshotStreamsAcknowledgedEdgeBarrier(t *testing.T) {
 	if err := runtime.Replication().Snapshot(ctx, request, recorder); err != nil {
 		t.Fatal(err)
 	}
-	var seen int
+	var seen, live int
 	for _, frame := range recorder.frames {
+		if edge := frame.GetEdge(); edge != nil {
+			live++
+			if edge.GetTail() != key.Tail || edge.GetHead() != key.Head || hlcFromProto(edge.GetHlc()) != original.HLC ||
+				len(edge.GetContributions()) != 1 || edge.GetContributions()[0].GetWeight() != 2 {
+				t.Fatalf("effective Edge header or original Add differs from the pinned cut: %v", edge)
+			}
+		}
 		if barrier := frame.GetEdgeCausalBarrier(); barrier != nil {
 			seen++
 			if barrier.GetTail() != key.Tail || barrier.GetHead() != key.Head || hlcFromProto(barrier.GetHlc()) != original.HLC {
@@ -135,7 +149,7 @@ func TestTarpSnapshotStreamsAcknowledgedEdgeBarrier(t *testing.T) {
 			}
 		}
 	}
-	if seen != 1 || recorder.frames[len(recorder.frames)-1].GetFooter().GetEdgeCausalBarrierCount() != 1 {
+	if live != 1 || seen != 1 || recorder.frames[len(recorder.frames)-1].GetFooter().GetEdgeCausalBarrierCount() != 1 {
 		t.Fatalf("certified D3 was not counted once: %v", recorder.frames)
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {

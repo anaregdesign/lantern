@@ -188,7 +188,10 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			if captureErr != nil {
 				return captureErr
 			}
-			graph := c.owner.cache.SnapshotReplication()
+			graph, err := cache.SnapshotReplicationContext(ctx)
+			if err != nil {
+				return rpcwire.ContextError(err)
+			}
 			// Clone RAM Vertex messages before releasing the publication cut.
 			for i := range graph.Graph.Vertices {
 				if value := graph.Graph.Vertices[i].Value; value != nil {

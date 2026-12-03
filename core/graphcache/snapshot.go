@@ -10,6 +10,10 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+// ErrSnapshotRequiresStoredRows reports that the exact Edge floors must be
+// captured through the owner of a certified storage cut.
+var ErrSnapshotRequiresStoredRows = errors.New("graphcache: Snapshot requires certified stored Edge floors")
+
 // SnapshotVertex is one entry of GraphCache.SnapshotVertices. It carries
 // the live vertex value, its expiration, and the last replication HLC the
 // LWW apply path (#182) recorded for this key. HLC is the zero value when
@@ -118,14 +122,48 @@ type ReplicationSnapshot[S comparable, T any] struct {
 	Graph      GraphSnapshot[S, T]
 }
 
-// SnapshotCausalBarriers returns an owned copy of every retained
-// accepted-expired Put floor. The barriers are not GC state and therefore are
-// not filtered by wall time. A read lock is sufficient: HLC apply paths mutate
-// both maps only while holding c.mu.Lock.
+// SnapshotCausalBarriers returns an owned copy of the compatibility Put floors.
+// It returns an empty result if the capture fails. Call
+// SnapshotCausalBarriersContext to distinguish that outcome from an empty graph.
 func (c *GraphCache[S, T]) SnapshotCausalBarriers() CausalBarrierSnapshot[S] {
+	out, _ := c.SnapshotCausalBarriersContext(context.Background())
+	return out
+}
+
+// SnapshotCausalBarriersContext captures retained Put floors without applying
+// expiry. Stored-only Edge floors require their owning storage cut.
+func (c *GraphCache[S, T]) SnapshotCausalBarriersContext(ctx context.Context) (CausalBarrierSnapshot[S], error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.snapshotCausalBarriersRLocked()
+	if err := c.checkCompatibilityEdgeCaptureLocked(ctx, false); err != nil {
+		return CausalBarrierSnapshot[S]{}, err
+	}
+	out := c.snapshotCausalBarriersRLocked()
+	if err := c.StorageError(); err != nil {
+		return CausalBarrierSnapshot[S]{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return CausalBarrierSnapshot[S]{}, err
+	}
+	return out, nil
+}
+
+func (c *GraphCache[S, T]) checkCompatibilityEdgeCaptureLocked(ctx context.Context, includeTombstones bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	if store := c.storage; store != nil {
+		if store.omitsSettledEdgeBarriers || includeTombstones && store.omitsSettledEdgeTombstoneDeadlines {
+			return ErrSnapshotRequiresStoredRows
+		}
+		if startup := store.startupEdgeFloors; startup != nil && (startup.omitBarriers || includeTombstones && startup.omitDeadlines) {
+			return ErrSnapshotRequiresStoredRows
+		}
+	}
+	return nil
 }
 
 func (c *GraphCache[S, T]) snapshotCausalBarriersRLocked() CausalBarrierSnapshot[S] {
@@ -145,23 +183,34 @@ func (c *GraphCache[S, T]) snapshotCausalBarriersRLocked() CausalBarrierSnapshot
 	return out
 }
 
-// SnapshotReplication captures retained barriers and the live graph under one
-// continuous write lock after migrating expired live Put floors. The migration
+// SnapshotReplication captures the compatibility replication image. It returns
+// an empty image if capture fails. Call SnapshotReplicationContext to
+// distinguish that outcome from an empty graph.
+func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
+	out, _ := c.SnapshotReplicationContext(context.Background())
+	return out
+}
+
+// SnapshotReplicationContext captures retained floors and the live graph under
+// one continuous write lock after migrating expired live Put floors. The migration
 // closes the pre-GC window in which ordinary live snapshot helpers correctly
 // filter an expired value/bucket while its HLC still resides only in live
 // metadata. It deliberately does not run general TTL/dangling reclamation;
 // bootstrap remains an infrequent O(N+E) operation and only causal metadata is
 // moved before materialisation.
-func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
+func (c *GraphCache[S, T]) SnapshotReplicationContext(ctx context.Context) (ReplicationSnapshot[S, T], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.checkCompatibilityEdgeCaptureLocked(ctx, true); err != nil {
+		return ReplicationSnapshot[S, T]{}, err
+	}
 	c.edges.pinWeights()
 	defer c.edges.unpinWeights()
 	now := time.Now()
 	c.migrateExpiredVertexHLCToBarriersLocked(now, nil)
 	c.migrateExpiredEdgeHLCToBarriersLocked(now)
 	edges := c.snapshotEdgesModeRLocked(now, !c.retainDanglingEdgeHistory)
-	return ReplicationSnapshot[S, T]{
+	out := ReplicationSnapshot[S, T]{
 		Barriers:   c.snapshotReplicationCausalBarriersRLocked(),
 		Tombstones: c.snapshotTombstonesRLocked(now),
 		Graph: GraphSnapshot[S, T]{
@@ -169,6 +218,13 @@ func (c *GraphCache[S, T]) SnapshotReplication() ReplicationSnapshot[S, T] {
 			Edges:    edges,
 		},
 	}
+	if err := c.StorageError(); err != nil {
+		return ReplicationSnapshot[S, T]{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ReplicationSnapshot[S, T]{}, err
+	}
+	return out, nil
 }
 
 // MatchesUniqueReplicationTombstones checks exact active Delete floors at one
@@ -425,12 +481,28 @@ func (c *GraphCache[S, T]) snapshotVerticesRLocked(now time.Time) []SnapshotVert
 // are skipped (they would otherwise show up as ghost entries with zero
 // total weight).
 //
-// Memory cost is O(E + sum of bucket sizes); same scope rationale as
-// SnapshotVertices.
+// Memory cost is O(E + sum of bucket sizes). It returns no rows if capture
+// fails. Call SnapshotEdgesContext to distinguish that outcome from no edges.
 func (c *GraphCache[S, T]) SnapshotEdges() []SnapshotEdge[S] {
+	out, _ := c.SnapshotEdgesContext(context.Background())
+	return out
+}
+
+// SnapshotEdgesContext keeps each live Edge and its effective Put floor.
+func (c *GraphCache[S, T]) SnapshotEdgesContext(ctx context.Context) ([]SnapshotEdge[S], error) {
 	c.lockGraphRead()
 	defer c.unlockGraphRead()
-	return c.snapshotEdgesRLocked(time.Now())
+	if err := c.checkCompatibilityEdgeCaptureLocked(ctx, false); err != nil {
+		return nil, err
+	}
+	out := c.snapshotEdgesRLocked(time.Now())
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // snapshotEdgesRLocked materialises every live edge as of now. The caller
@@ -486,12 +558,14 @@ func (c *GraphCache[S, T]) snapshotEdgesModeRLocked(now time.Time, requireLiveEn
 // without further locking. Expired vertices and fully-decayed edges are
 // skipped, identical to the single-kind methods. Memory cost is O(live
 // vertices + live edges); like the single-kind snapshots it is intended for
-// bounded, infrequent operations (backup, replication bootstrap), not hot
-// read paths.
+// bounded, infrequent operations. Call SnapshotGraphContext to distinguish
+// failure from the empty result returned here on a failed capture.
 func (c *GraphCache[S, T]) SnapshotGraph() GraphSnapshot[S, T] {
-	c.lockGraphRead()
-	defer c.unlockGraphRead()
-	now := time.Now()
+	out, _ := c.SnapshotGraphContext(context.Background())
+	return out
+}
+
+func (c *GraphCache[S, T]) snapshotGraphRLocked(now time.Time) GraphSnapshot[S, T] {
 	return GraphSnapshot[S, T]{
 		Vertices: c.snapshotVerticesRLocked(now),
 		Edges:    c.snapshotEdgesRLocked(now),

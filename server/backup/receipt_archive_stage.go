@@ -186,7 +186,10 @@ func emptyReceiptStageGraph(graph *graphcache.GraphCache[string, *pb.Vertex]) bo
 		terms != 0 || documents != 0 || causal.VertexEntries != 0 || causal.EdgeEntries != 0 {
 		return false
 	}
-	snapshot := graph.SnapshotReplication()
+	snapshot, err := graph.SnapshotReplicationContext(context.Background())
+	if err != nil {
+		return false
+	}
 	return len(snapshot.Barriers.Vertices) == 0 && len(snapshot.Barriers.Edges) == 0 &&
 		len(snapshot.Tombstones.Vertices) == 0 && len(snapshot.Tombstones.Edges) == 0 &&
 		len(snapshot.Tombstones.EdgeContributions) == 0 &&

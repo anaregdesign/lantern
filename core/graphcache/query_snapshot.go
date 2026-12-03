@@ -13,13 +13,22 @@ func (c *GraphCache[S, T]) SnapshotGraphContext(ctx context.Context) (GraphSnaps
 		return GraphSnapshot[S, T]{}, err
 	}
 	view := queryViewFromContext(ctx)
-	if view == nil {
-		snapshot := c.SnapshotGraph()
-		return snapshot, c.StorageError()
-	}
 	c.lockGraphRead()
 	defer c.unlockGraphRead()
+	if err := c.checkCompatibilityEdgeCaptureLocked(ctx, false); err != nil {
+		return GraphSnapshot[S, T]{}, err
+	}
 	now := time.Now()
+	if view == nil {
+		snapshot := c.snapshotGraphRLocked(now)
+		if err := c.StorageError(); err != nil {
+			return GraphSnapshot[S, T]{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return GraphSnapshot[S, T]{}, err
+		}
+		return snapshot, nil
+	}
 	var snapshot GraphSnapshot[S, T]
 	visible := make(map[S]bool)
 	if c.prefixKeys != nil {
