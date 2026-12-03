@@ -87,9 +87,12 @@ shared commit path. Native Snapshot selection seals the Origin families and
 rechecks the captured base before activation.
 
 An ambiguous WAL attempt retains its old pin when it still proves the
-previously released frontier. Recovery paths that must return the exact
-frontier while storage refuses reads still own the last published Origin
-projection. Charge that retained state separately.
+previously released frontier. A definite ordinary Graph WAL refusal can
+use the current durable Origin cut in GraphOnly and Receipt-enabled mode
+when every pending fault has its original proof. Independent Origin commits
+remain visible to the recovery cursor. Recovery paths that must return the
+exact frontier while storage refuses reads still own the last published
+Origin projection. Charge that retained state separately.
 
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
@@ -114,8 +117,13 @@ permanent descriptor after the durable writer and floor owners acknowledge
 the result. An uncertified or normalized cut retains the affected slots.
 Pending protected Add owners retain their exact Source journals until WAL
 acknowledgement, so Core readers can reconcile missing endpoint descriptors
-with incidence from the same pin. Existing Edge buckets still own the
-applied topology.
+with incidence from the same pin. The clean GraphOnly mutation path reads
+endpoint degree from certified topology rows. If an ordinary graph-first
+write changes membership before its WAL commits, the original writer owns
+that change until acknowledgement. Dirty endpoint proofs apply the pending
+membership only when the borrowed view still contains its predecessor.
+Contribution retirement can keep a physical header under separate custody.
+Settled Edge headers and their adjacency still have resident descriptors.
 
 The namespaced GraphOnly provider keeps settled Edge D3 barriers and D4
 deadlines in Tarp after certifying Source order and the Edge floor census.
@@ -123,7 +131,8 @@ Startup owns each normalization write and certifies the resulting Graph cut
 before trimming relay history. Scoped writes and expiry verify the original
 floor and acknowledge the resulting witness. GraphOnly replay keeps changed
 floors in private scratch. A sealed, normalized native Snapshot can retain
-this residency policy when its selected Graph and floor witness agree.
+D3 on disk when its selected Graph and floor witness agree. This includes
+ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
 
