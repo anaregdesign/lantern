@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -121,6 +122,71 @@ type replicationSubscribeStartMetrics struct{ started chan struct{} }
 func (m *replicationSubscribeStartMetrics) OnSubscribeStarted()       { close(m.started) }
 func (m *replicationSubscribeStartMetrics) OnSubscribeEnded()         {}
 func (m *replicationSubscribeStartMetrics) OnSubscribeDropped(string) {}
+
+type countedSubscribeProjection struct {
+	mutation *pb.Mutation
+	calls    int
+}
+
+func (p *countedSubscribeProjection) ReplicationMutation() (*pb.Mutation, error) {
+	p.calls++
+	return p.mutation, nil
+}
+
+type subscribeTestSender func(*pb.SubscribeResponse) error
+
+func (send subscribeTestSender) Send(frame *pb.SubscribeResponse) error { return send(frame) }
+
+func TestLanternReplicationService_SubscribeSizesItsSingleProjection(t *testing.T) {
+	mutation := &pb.Mutation{
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xbc}, 128<<10)},
+		}}}},
+	}
+	want := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{Mutation: mutation}}
+	size := proto.Size(want)
+	for _, tc := range []struct {
+		name    string
+		limit   int
+		allowed bool
+	}{
+		{name: "exact", limit: size, allowed: true},
+		{name: "oversize", limit: size - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := mutationlog.New(mutationlog.Options{Capacity: 1})
+			t.Cleanup(func() { _ = log.Close() })
+			projection := &countedSubscribeProjection{mutation: mutation}
+			if _, err := log.Append(projection, hlc.Timestamp{}); err != nil {
+				t.Fatal(err)
+			}
+			replication := NewReplication(log, nil, nil)
+			replication.frames = &certifiedReplicationFrames{maxBytes: tc.limit}
+			stop := errors.New("test received projected frame")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := replication.Subscribe(ctx, &pb.SubscribeRequest{}, subscribeTestSender(func(frame *pb.SubscribeResponse) error {
+				if !tc.allowed || frame.GetMutation() != mutation || !proto.Equal(want, frame) {
+					t.Fatal("unexpected Subscribe frame")
+				}
+				return stop
+			}))
+			if tc.allowed {
+				if !errors.Is(err, stop) {
+					t.Fatalf("exact limit did not deliver: %v", err)
+				}
+			} else {
+				var sizeErr *replicationFrameSizeError
+				if connect.CodeOf(err) != connect.CodeInternal || !errors.As(err, &sizeErr) || sizeErr.size != size || sizeErr.limit != tc.limit {
+					t.Fatalf("oversize rejection: %v", err)
+				}
+			}
+			if projection.calls != 1 {
+				t.Fatalf("projected %d times, want one", projection.calls)
+			}
+		})
+	}
+}
 
 func TestLanternReplicationService_SubscribeAndPeerStatusWaitForPublication(t *testing.T) {
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)

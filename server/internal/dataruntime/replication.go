@@ -10,6 +10,7 @@ import (
 	"math"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -507,7 +508,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				}
 			}
 			if s.frames != nil {
-				if _, err := validateReplicationFrameSize(entry.Op, s.frames.maxBytes); err != nil {
+				// Charge the projected frame already owned by delivery. A
+				// reserved tail also retains the source frame's encoded bytes.
+				if err := checkReplicationFrameSize(max(proto.Size(frame), heldTailBytes), s.frames.maxBytes); err != nil {
 					l := s.loggerOrDefault()
 					l.Error("replication: certified mutation exceeds send limit",
 						slog.Uint64("seq", entry.Seq),

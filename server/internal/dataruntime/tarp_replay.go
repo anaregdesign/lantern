@@ -74,11 +74,37 @@ func (r *tarpReplayView) Read(ref mutationlog.Entry) (result mutationlog.Entry, 
 	if err != nil {
 		return mutationlog.Entry{}, err
 	}
-	m, ok := graphMutationFromLog(op)
-	origin, seq, valid := retainedOrigin(ref)
-	if !ok || !valid || m.GetSeq() != seq || !bytes.Equal(m.GetOrigin(), origin[:]) || !hlcFromProto(m.GetHlc()).Equal(ref.HLC) || m.GetNamespaceFormat() != r.owner.namespace {
+	if !matchesDecodedRelay(op, identity, ref.HLC, r.owner.namespace) {
 		return mutationlog.Entry{}, errors.New("Tarp replay entry differs from committed identity")
 	}
 	ref.Op = op
 	return ref, nil
+}
+
+// matchesDecodedRelay accepts only operations returned by the WAL decoder.
+// These receipt variants have already reproduced their canonical protobuf
+// body during decode, so the immutable envelope header supplies the same
+// proof without allocating another complete projection. Other variants may
+// validate additional wire constraints when projected.
+func matchesDecodedRelay(op mutationlog.MutationOp, ref relayOrigin, stamp hlc.Timestamp, namespace string) bool {
+	if ref.Origin == (hlc.NodeID{}) || ref.Seq == 0 {
+		return false
+	}
+	var origin hlc.NodeID
+	var seq uint64
+	var clock hlc.Timestamp
+	var format string
+	switch value := op.(type) {
+	case *graphMutationEnvelope:
+		origin, seq, clock, format = value.Origin, value.OriginSeq, value.HLC, value.NamespaceFormat
+	case *vertexPutReceiptEnvelope:
+		origin, seq, clock, format = value.Origin, value.OriginSeq, value.HLC, value.NamespaceFormat
+	case *vertexDeleteReceiptEnvelope:
+		origin, seq, clock, format = value.Origin, value.OriginSeq, value.HLC, value.NamespaceFormat
+	default:
+		m, ok := graphMutationFromLog(op)
+		return ok && m.GetSeq() == ref.Seq && bytes.Equal(m.GetOrigin(), ref.Origin[:]) &&
+			hlcFromProto(m.GetHlc()).Equal(stamp) && m.GetNamespaceFormat() == namespace
+	}
+	return origin == ref.Origin && seq == ref.Seq && clock.Equal(stamp) && format == namespace
 }
