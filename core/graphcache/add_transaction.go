@@ -189,7 +189,9 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		c.searchCommitMu.Lock()
 		lockState = 3
 		applicationTime := c.applicationTime()
-		stage := &stagedEdgeAdd[S, T]{cache: c}
+		stage := &stagedEdgeAdd[S, T]{
+			cache: c, canWriteDormantEndpoints: plan == edgeAddStoredAppend && c.usesSettledUnprojectedEdgeHeadersLocked(),
+		}
 		overPending := plan == edgeAddStoredAppendOverPending || plan == edgeAddStoredAppendWithCommittedEndpoints
 		graphFirst := plan == edgeAddStoredAppend || overPending
 		// An acknowledged Contribution Delete can still own a physical

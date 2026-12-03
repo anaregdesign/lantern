@@ -537,7 +537,11 @@ func (s *Executor) applyOrdinaryStoredEdgeAdd(
 ) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
 	if graph.UsesSettledUnprojectedEdgeHeaders() && graph.StorageBoundTo(s.runtime.GraphStore()) {
 		if s.cleanStoredGraphLocked() == graph || s.provesDisjointEdgeAddCutLocked(items) {
-			return graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission)
+			outcomes, effects, err := graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission)
+			if s.runtime.ReceiptsEnabled() && errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints) {
+				err = errors.Join(errReceiptEdgeAddPreimage, err)
+			}
+			return outcomes, effects, err
 		}
 		if s.runtime.ReceiptsEnabled() {
 			return nil, graphcache.EdgeAddStorageEffects[string]{}, errReceiptEdgeAddPreimage

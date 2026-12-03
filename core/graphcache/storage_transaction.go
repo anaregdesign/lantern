@@ -134,6 +134,21 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 		if tx.stage.overlapsStoredOwner {
 			return nil
 		}
+		if tx.stage.storedAppend.writeDormantEndpoints {
+			// The Source plan can filter out existing unprojected Edges.
+			// Write the endpoint postimages from the same staged owner.
+			for _, key := range tx.stage.vertex.keys {
+				slot := tx.stage.cache.appliedVertexSlotLocked(key)
+				if slot.kind != appliedVertexWarm {
+					return ErrStoredVertexWriterPreimage
+				}
+				row := graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: tx.stage.cache.vertexHLC[key]}
+				if err := rows.PutVertex(batch, generation, key, row); err != nil {
+					return err
+				}
+			}
+			keys.SkipImplicitVertices = true
+		}
 	}
 	keys, floorReads := tx.stage.storageFloorReads(keys)
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: floorReads})

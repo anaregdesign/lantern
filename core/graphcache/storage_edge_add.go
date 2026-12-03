@@ -34,10 +34,16 @@ type storedEdgeAppend[S comparable] struct {
 	protectedEndpoints   map[S]storedLogicalEndpoint
 	unprojected          map[EdgeKey[S]]edgeCausalPreimage
 	unprojectedEndpoints map[S]storedEdgeEndpointBefore
+
+	writeDormantEndpoints bool
 	// Only the first scoped implicit write checks the omitted endpoints.
 	// After acceptance its original Source-only owner needs no Vertex edit.
 	pendingEndpointPreimages map[S]storedLogicalEndpoint
 }
+
+// ErrStoredEdgeAddNeedsStagedEndpoints means a Source-only append plan
+// cannot revive an endpoint on an existing unprojected Edge.
+var ErrStoredEdgeAddNeedsStagedEndpoints = errors.New("graphcache: stored Edge Add requires a staged endpoint writer")
 
 type storedEdgeEndpointBefore struct {
 	meta            graphstore.VertexMetadata
@@ -328,14 +334,15 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	writeBuckets := buckets[:0]
 	var endpointPromotions map[S]storedEdgeEndpointBefore
 	var unprojectedEndpoints map[S]storedEdgeEndpointBefore
+	writeDormantEndpoints := false
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
 			continue
 		}
 		if key := bucket.plan.key; bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
-			// This path owns Sources only. An implicit Vertex change must
-			// have its own writer before it can share unprojected incidence.
+			// An implicit Vertex change on an unprojected Edge needs the
+			// staged endpoint writer. A Source-only plan cannot own it.
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
 				if _, checked := unprojectedEndpoints[endpoint]; checked {
 					continue
@@ -344,13 +351,29 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if err != nil {
 					return err
 				}
+				before := storedEdgeEndpointBefore{meta: meta, present: present}
 				if !present || !cache.IsLiveAt(meta.Expiration, now) {
-					return errStoredEdgeAddNeedsOwner
+					if !s.canWriteDormantEndpoints {
+						return errors.Join(errStoredEdgeAddNeedsOwner, ErrStoredEdgeAddNeedsStagedEndpoints)
+					}
+					if c.pendingVertexAbsenceLocked(endpoint) != nil {
+						return ErrStoredVertexAbsencePending
+					}
+					header, err := readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, endpoint, before)
+					if err != nil {
+						return err
+					}
+					before.receiptHeader = &header
+					if endpointPreimages == nil {
+						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
+					}
+					endpointPreimages[endpoint] = before
+					writeDormantEndpoints = true
 				}
 				if unprojectedEndpoints == nil {
 					unprojectedEndpoints = make(map[S]storedEdgeEndpointBefore)
 				}
-				unprojectedEndpoints[endpoint] = storedEdgeEndpointBefore{meta: meta, present: true}
+				unprojectedEndpoints[endpoint] = before
 			}
 		}
 		if bucket.create {
@@ -446,7 +469,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	s.storedAppend = &storedEdgeAppend[S]{
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
 		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, endpointPreimages: endpointPreimages, endpointPromotions: endpointPromotions,
-		protectedEndpoints: protectedEndpoints, unprojected: unprojected, unprojectedEndpoints: unprojectedEndpoints,
+		writeDormantEndpoints: writeDormantEndpoints,
+		protectedEndpoints:    protectedEndpoints, unprojected: unprojected, unprojectedEndpoints: unprojectedEndpoints,
 	}
 	s.results = results
 	return nil
@@ -810,6 +834,12 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 	for key, before := range s.storedAppend.unprojectedEndpoints {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if before.receiptHeader != nil {
+			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
+				return store.fence(err)
+			}
+			continue
 		}
 		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
 		if err != nil {

@@ -2724,9 +2724,115 @@ func TestCertifiedReceiptOrdinaryAddRollsBackWhenOriginalRowsHaveNoScopedOwner(t
 	}
 }
 
-func openCertifiedReceiptOrdinaryAddRuntime(t *testing.T) (*ServingRuntime, *Executor) {
-	t.Helper()
-	ctx, dir := t.Context(), t.TempDir()
+func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
+	for _, name := range []string{"missing", "elapsed"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				elapsed := name == "elapsed"
+				seed, _ := openCertifiedReceiptOrdinaryAddRuntime(t)
+				cfg := certifiedReceiptOrdinaryAddConfig(seed.GraphStore().Directory())
+				rows, err := graphstorage.Rows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "a", Head: keyspace.DataPrefix + "b"}
+				deadline := time.Now().Add(time.Minute)
+				// Prepare the accepted dormant Edge with either a physically
+				// absent endpoint or a cold endpoint that expires below.
+				if err := seed.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+					if !elapsed {
+						return rows.DeleteVertex(batch, gen, key.Head)
+					}
+					vertex, found, err := rows.GetVertex(snap, gen, key.Head)
+					if err != nil || !found {
+						t.Fatalf("starting endpoint = %t/%v", found, err)
+					}
+					vertex.Expiration = deadline
+					vertex.Value.Expiration = timestamppb.New(deadline)
+					return rows.PutVertex(batch, gen, key.Head, vertex)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := seed.Close(); err != nil {
+					t.Fatal(err)
+				}
+				rt, svc := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+				db := rt.GraphStore()
+				old, err := db.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = old.Close() })
+				prior, found, err := rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, key.Head)
+				if err != nil || found != elapsed {
+					t.Fatalf("dormant endpoint preimage = %+v/%t/%v", prior, found, err)
+				}
+				if elapsed {
+					time.Sleep(time.Until(deadline))
+				}
+				if _, err := svc.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "b"}); connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("dormant endpoint still served before Add: %v", err)
+				}
+				id := graphcache.ContribID{0xd5}
+				req := &pb.AddEdgeRequest{ContribId: id[:], Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 3}}
+				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse dormant endpoint revival")}
+				restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 8}}, refusal)
+				seq := svc.LocalSeq(rt.NodeID())
+				_, err = svc.Public().AddEdge(ctx, req)
+				restore()
+				if !errors.Is(err, refusal) || svc.LocalSeq(rt.NodeID()) != seq || svc.receiptCommitFaulted || rt.graph.StorageError() != nil {
+					t.Fatalf("definite dormant Add refusal = %v", err)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					head, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key.Head)
+					if err != nil || found != elapsed || head != prior {
+						t.Fatalf("definite refusal changed the selected endpoint: %+v/%t/%v", head, found, err)
+					}
+					if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || found {
+						t.Fatalf("definite refusal published the Source: %t/%v", found, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				advance := uint64(1)
+				pending := svc.pendingLocalMutation
+				if elapsed {
+					if pending != nil || rt.graph.ResidentEdgeCount() != 0 {
+						t.Fatal("an elapsed existing primary kept an unproved repair owner")
+					}
+				} else {
+					if pending == nil || !pending.walOp.(*graphAddEffectEnvelope).ownedRows.RequiresIsolatedStorage() {
+						t.Fatal("new endpoint lost its original scoped writer")
+					}
+					advance++
+				}
+				replay, err := svc.Public().AddEdge(ctx, req)
+				if err != nil || replay.GetEffectiveWeight() != 8 || svc.LocalSeq(rt.NodeID()) != seq+advance ||
+					rt.graph.ResidentEdgeCount() != 0 || len(rt.graph.SnapshotVertices()) != 0 {
+					t.Fatalf("dormant Add repair/retry = %v/%v, resident Edge count %d", replay, err, rt.graph.ResidentEdgeCount())
+				}
+				if oldBefore, found, err := rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, key.Head); err != nil || found != elapsed || oldBefore != prior {
+					t.Fatalf("old dormant endpoint pin = %+v/%t/%v", oldBefore, found, err)
+				}
+				if err := errors.Join(old.Close(), rt.Close()); err != nil {
+					t.Fatal(err)
+				}
+				reopened, next := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+				if reply, err := next.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "b"}); err != nil || reply.GetVertex().GetExpiration() != nil {
+					t.Fatalf("reopened permanent endpoint = %v/%v", reply, err)
+				}
+				if reply, err := next.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"}); err != nil ||
+					reply.GetEdge().GetWeight() != 8 || next.LocalSeq(reopened.NodeID()) != seq+advance || reopened.graph.ResidentEdgeCount() != 0 {
+					t.Fatalf("reopened dormant Edge = %v/%v", reply, err)
+				}
+			})
+		})
+	}
+}
+
+func certifiedReceiptOrdinaryAddConfig(dir string) ReceiptDatabaseConfig {
 	cfg := durableRuntimeTestConfig(dir)
 	cfg.NamespaceFormat, cfg.DefaultTTL = keyspace.Version, 0
 	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
@@ -2734,6 +2840,13 @@ func openCertifiedReceiptOrdinaryAddRuntime(t *testing.T) (*ServingRuntime, *Exe
 		graphcache.EnableStorageKeyPrefixIndex(graph)
 		return nil
 	}
+	return cfg
+}
+
+func openCertifiedReceiptOrdinaryAddRuntime(t *testing.T) (*ServingRuntime, *Executor) {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	cfg := certifiedReceiptOrdinaryAddConfig(dir)
 	seed, service := openTarpReceiptTestRuntime(t, dir, cfg, true)
 	if _, err := service.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "a"}, {Key: "b"}, {Key: "x"}, {Key: "y"}, {Key: "z"},
@@ -2748,7 +2861,13 @@ func openCertifiedReceiptOrdinaryAddRuntime(t *testing.T) (*ServingRuntime, *Exe
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := graphstore.OpenExisting(ctx, dir, cfg.NodeID)
+	return reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+}
+
+func reopenCertifiedReceiptOrdinaryAddRuntime(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.OpenExisting(ctx, cfg.Path, cfg.NodeID)
 	if err != nil {
 		t.Fatal(err)
 	}
