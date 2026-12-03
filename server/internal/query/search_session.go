@@ -1,7 +1,6 @@
 package query
 
 import (
-	"container/list"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache/lru"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -37,12 +37,9 @@ type searchSessionStore struct {
 	mu          sync.Mutex
 	pageCloneMu sync.Mutex
 
-	sessions map[string]*list.Element
-	lru      *list.List
-	bytes    int64
+	sessions *lru.Cache[string, *searchSessionEntry]
 
 	ttl      time.Duration
-	maxCount int
 	maxHits  int
 	maxBytes int64
 
@@ -58,7 +55,6 @@ type searchSessionEntry struct {
 	hits        []*pb.SearchHit
 	limited     bool
 	expiresAt   time.Time
-	bytes       int64
 }
 
 type searchCursorPayload struct {
@@ -73,10 +69,8 @@ type searchCursorPayload struct {
 
 func newSearchSessionStore(limits Limits) *searchSessionStore {
 	store := &searchSessionStore{
-		sessions: make(map[string]*list.Element),
-		lru:      list.New(),
+		sessions: lru.New[string, *searchSessionEntry](limits.MaxSessions, uint64(max(limits.MaxSessionBytes, 0))),
 		ttl:      limits.CursorTTL,
-		maxCount: limits.MaxSessions,
 		maxHits:  limits.MaxSessionHits,
 		maxBytes: limits.MaxSessionBytes,
 		now:      time.Now,
@@ -133,22 +127,15 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		hits:        owned,
 		limited:     limited,
 		expiresAt:   now.Add(s.ttl),
-		bytes:       size,
 	}
 
 	s.mu.Lock()
 	s.purgeExpiredLocked(now)
-	for s.lru.Len() >= s.maxCount || s.bytes+entry.bytes > s.maxBytes {
-		if s.lru.Len() == 0 {
-			s.mu.Unlock()
-			return nil, false, nil
-		}
-		s.removeElementLocked(s.lru.Back())
-	}
-	element := s.lru.PushFront(entry)
-	s.sessions[entry.id] = element
-	s.bytes += entry.bytes
+	admitted = s.sessions.Put(entry.id, entry, uint64(size))
 	s.mu.Unlock()
+	if !admitted {
+		return nil, false, nil
+	}
 
 	payload := s.payload(entry, firstOffset, configFingerprint)
 	cursor, err = s.encode(payload)
@@ -201,12 +188,11 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 
 	s.mu.Lock()
 	s.purgeExpiredLocked(now)
-	element, ok := s.sessions[payload.SessionID]
+	entry, ok := s.sessions.Peek(payload.SessionID)
 	if !ok {
 		s.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session evicted or expired", errSearchCursorStale)
 	}
-	entry := element.Value.(*searchSessionEntry)
 	if entry.requestHash != requestHash || entry.expiresAt.UnixNano() != payload.ExpiresUnixNano || payload.Offset <= 0 || payload.Offset >= len(entry.hits) {
 		s.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session position mismatch", errSearchCursorInvalid)
@@ -217,7 +203,8 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 	hits = slices.Clone(entry.hits[start:end])
 	limited = entry.limited
 	more = end < len(entry.hits)
-	s.lru.MoveToFront(element)
+	// Promote only cursors accepted against the exact stored session binding.
+	s.sessions.Get(entry.id)
 	s.mu.Unlock()
 
 	for i, hit := range hits {
@@ -283,28 +270,15 @@ func (s *searchSessionStore) decode(cursor []byte) (searchCursorPayload, error) 
 }
 
 func (s *searchSessionStore) purgeExpiredLocked(now time.Time) {
-	for element := s.lru.Back(); element != nil; {
-		previous := element.Prev()
-		if !element.Value.(*searchSessionEntry).expiresAt.After(now) {
-			s.removeElementLocked(element)
-		}
-		element = previous
-	}
+	s.sessions.DeleteIf(func(_ string, entry *searchSessionEntry) bool {
+		return !entry.expiresAt.After(now)
+	})
 }
 
 func (s *searchSessionStore) remove(id string) {
 	s.mu.Lock()
-	if element, ok := s.sessions[id]; ok {
-		s.removeElementLocked(element)
-	}
+	s.sessions.Delete(id)
 	s.mu.Unlock()
-}
-
-func (s *searchSessionStore) removeElementLocked(element *list.Element) {
-	entry := element.Value.(*searchSessionEntry)
-	delete(s.sessions, entry.id)
-	s.bytes -= entry.bytes
-	s.lru.Remove(element)
 }
 
 func cloneSearchHits(hits []*pb.SearchHit) []*pb.SearchHit {

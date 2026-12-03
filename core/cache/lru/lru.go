@@ -59,6 +59,16 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 	return n.value, true
 }
 
+// Peek reads an entry without updating its recency or hit counters. It is
+// useful for validating an entry before accepting and recording its use.
+func (c *Cache[K, V]) Peek(key K) (V, bool) {
+	if n := c.entries[key]; n != nil {
+		return n.value, true
+	}
+	var zero V
+	return zero, false
+}
+
 // Put replaces the value for key and reports whether the replacement fits.
 // An inadmissible replacement invalidates the previous value for the same key
 // while leaving unrelated entries in place.
@@ -97,6 +107,19 @@ func (c *Cache[K, V]) Delete(key K) bool {
 	c.remove(n)
 	c.stats.Invalidations++
 	return true
+}
+
+// DeleteIf invalidates each entry that matches the predicate. The predicate
+// must leave the cache unchanged.
+func (c *Cache[K, V]) DeleteIf(match func(K, V) bool) {
+	for n := c.oldest; n != nil; {
+		next := n.newer
+		if match(n.key, n.value) {
+			c.remove(n)
+			c.stats.Invalidations++
+		}
+		n = next
+	}
 }
 
 // Stats returns the current logical charge and cumulative cache events.

@@ -2,7 +2,9 @@
 
 Owns bounded search execution and result paging. Request validation captures
 limits and admission policy. The engine uses its consumer-defined `Reader`
-to build a result and retains cursor sessions for subsequent pages.
+to build a result and retains cursor sessions for subsequent pages. Sessions
+use the [bounded LRU](../../../core/cache/lru/) for eviction. The query engine
+owns cursor signing, expiry, admission and the lifetime of cloned result pages.
 
 The implementation uses Core search and generated `pb` query types, Server
 configuration and the shared RPC wire helpers. The data runtime supplies a

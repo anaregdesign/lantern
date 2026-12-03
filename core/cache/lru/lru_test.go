@@ -81,3 +81,24 @@ func TestCacheBudgetNeverWraps(t *testing.T) {
 		t.Fatalf("zero cache get = %q, %v", v, ok)
 	}
 }
+
+func TestCacheInspectionAndBatchInvalidation(t *testing.T) {
+	c := New[string, int](3, 10)
+	c.Put("a", 1, 1)
+	c.Put("b", 2, 1)
+	if got, found := c.Peek("a"); !found || got != 1 {
+		t.Fatalf("peek = %d, %v", got, found)
+	}
+	c.Put("c", 3, 1)
+	c.Put("d", 4, 1)
+	if _, found := c.Peek("a"); found {
+		t.Fatal("peek changed recency")
+	}
+	c.DeleteIf(func(_ string, value int) bool { return value%2 == 0 })
+	if got := c.Stats(); got != (Stats{Entries: 1, Bytes: 1, Evictions: 1, Invalidations: 2}) {
+		t.Fatalf("stats = %+v", got)
+	}
+	if value, ok := c.Get("c"); !ok || value != 3 {
+		t.Fatalf("get remaining = %d, %v", value, ok)
+	}
+}

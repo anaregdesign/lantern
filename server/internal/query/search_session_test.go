@@ -53,8 +53,8 @@ func TestSearchSessionStore(t *testing.T) {
 		if replayErr != nil || len(replayed) != 1 || replayed[0].GetKey() != "e" {
 			t.Fatalf("tail replay = hits:%+v err:%v", replayed, replayErr)
 		}
-		if store.lru.Len() != 1 || len(store.sessions) != 1 || store.bytes == 0 {
-			t.Fatalf("tail session retention: lru=%d sessions=%d bytes=%d", store.lru.Len(), len(store.sessions), store.bytes)
+		if stats := store.sessions.Stats(); stats.Entries != 1 || stats.Bytes == 0 {
+			t.Fatalf("tail session retention: %+v", stats)
 		}
 	})
 
@@ -104,6 +104,39 @@ func TestSearchSessionStore(t *testing.T) {
 		*now = now.Add(time.Nanosecond)
 		if _, _, _, _, err := store.page(expiring, firstHash, "config", 1); !errors.Is(err, errSearchCursorStale) {
 			t.Fatalf("expired err = %v", err)
+		}
+	})
+
+	t.Run("InvalidCursorDoesNotPromoteSession", func(t *testing.T) {
+		store, _ := newStore(2, 10, 1<<20)
+		hash := sha256.Sum256([]byte("request"))
+		create := func() []byte {
+			t.Helper()
+			cursor, admitted, err := store.create(hash, "config", hits(3), false, 1)
+			if err != nil || !admitted {
+				t.Fatalf("create: admitted=%t, err=%v", admitted, err)
+			}
+			return cursor
+		}
+		first, second := create(), create()
+		payload, err := store.decode(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload.Offset = 3
+		invalid, err := store.encode(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := store.page(invalid, hash, "config", 1); !errors.Is(err, errSearchCursorInvalid) {
+			t.Fatalf("signed invalid position: %v", err)
+		}
+		create()
+		if _, _, _, _, err := store.page(first, hash, "config", 1); !errors.Is(err, errSearchCursorStale) {
+			t.Fatalf("invalid cursor changed eviction order: %v", err)
+		}
+		if _, _, _, _, err := store.page(second, hash, "config", 1); err != nil {
+			t.Fatalf("second session should remain available: %v", err)
 		}
 	})
 
@@ -172,8 +205,8 @@ func TestSearchSessionStore(t *testing.T) {
 			}
 			if tc.admitted {
 				page, _, _, _, err := store.page(cursor, [32]byte{}, "config", 1)
-				if err != nil || len(page) != 1 || page[0].Key != "b" || store.bytes != size {
-					t.Fatalf("retained page = %v, bytes = %d, error = %v", page, store.bytes, err)
+				if bytes := store.sessions.Stats().Bytes; err != nil || len(page) != 1 || page[0].Key != "b" || bytes != uint64(size) {
+					t.Fatalf("retained page = %v, bytes = %d, error = %v", page, bytes, err)
 				}
 			}
 		}
