@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,51 +51,75 @@ func TestRelayDeliveryBudgetPreservesDenseGraphAndFallbackArms(t *testing.T) {
 	rich.release()
 }
 
-func TestNativeRelayDeliveryReservesBeforeReadingRetainedRow(t *testing.T) {
+type relayRawWaitContext struct {
+	context.Context
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *relayRawWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.started) })
+	return c.Context.Done()
+}
+
+func TestNativeRelayDeliveryWaitsBeforePinningRetainedRow(t *testing.T) {
 	r, s := openTarpTestRuntime(t, t.TempDir(), 2)
+	sub, err := r.log.SubscribeStreamWithTickets(1, nil, r.tarp.ordinaryReplay, r.tarp.peerLiveQueues.Reserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Close() }()
 	if _, err := s.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "first"}}); err != nil {
 		t.Fatal(err)
 	}
+	var ticket mutationlog.Entry
+	select {
+	case ticket = <-sub.Entries():
+	case <-time.After(2 * time.Second):
+		t.Fatal("no live delivery ticket")
+	}
 	if err := r.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
-		batch.Delete(tarpEntryKey(gen, 1))
+		batch.Delete(tarpEntryKey(gen, ticket.Seq))
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	lookup := func() error {
-		t.Helper()
-		sub, err := r.log.SubscribeStreamWithTickets(1, nil, r.tarp.ordinaryReplay, r.tarp.peerLiveQueues.Reserve)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = sub.Close() }()
-		select {
-		case ticket := <-sub.Entries():
-			return r.withRelayTicket(t.Context(), sub, ticket, func(err error) error { return err }, func(mutationlog.Entry) error {
-				t.Fatal("missing retained row was delivered")
-				return nil
-			})
-		case <-time.After(2 * time.Second):
-			t.Fatal("no historical ticket")
-			return nil
-		}
+	lookup := func(ctx context.Context) error {
+		return r.withRelayTicket(ctx, sub, ticket, func(err error) error { return err }, func(mutationlog.Entry) error {
+			return errors.New("missing retained row was delivered")
+		})
 	}
 	budget := r.tarp.relayDeliveryBudget
 	budget.raw = semaphore.NewWeighted(relayRawReadBytes)
 	if !budget.raw.TryAcquire(relayRawReadBytes) {
 		t.Fatal("test could not hold the raw workspace")
 	}
-	err := lookup()
-	budget.raw.Release(relayRawReadBytes)
-	if !errors.Is(err, errRelayDeliveryBudget) ||
-		connect.CodeOf(replicationDeliveryReadError(err)) != connect.CodeResourceExhausted ||
-		r.tarp.replayReadFault.Load() != nil {
-		t.Fatalf("raw credit refusal read the row or fenced serving: %v / %v", err, r.tarp.replayReadFault.Load())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiter := &relayRawWaitContext{Context: ctx, started: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- lookup(waiter) }()
+	select {
+	case <-waiter.started:
+	case err := <-result:
+		t.Fatalf("live ticket did not wait for raw capacity: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("live ticket did not reach workspace admission")
 	}
 	if views := r.GraphStore().StorageObservation().GraphReadViews; views != 0 {
-		t.Fatalf("raw credit refusal retained %d old read pins", views)
+		t.Fatalf("raw credit wait held %d read pins", views)
 	}
-	if err := lookup(); !errors.Is(err, tarp.ErrNotFound) || r.tarp.replayReadFault.Load() == nil {
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || r.tarp.replayReadFault.Load() != nil {
+			t.Fatalf("raw credit wait ignored cancellation or fenced serving: %v / %v", err, r.tarp.replayReadFault.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("workspace wait failed to cancel")
+	}
+	budget.raw.Release(relayRawReadBytes)
+	if err := lookup(t.Context()); !errors.Is(err, tarp.ErrNotFound) || r.tarp.replayReadFault.Load() == nil {
 		t.Fatalf("missing retained row failed to fence after pressure clears: %v / %v", err, r.tarp.replayReadFault.Load())
 	}
 	if !budget.raw.TryAcquire(relayRawReadBytes) {

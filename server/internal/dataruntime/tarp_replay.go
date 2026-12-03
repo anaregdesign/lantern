@@ -64,9 +64,6 @@ func (r *tarpReplayView) Read(ref mutationlog.Entry) (mutationlog.Entry, error) 
 func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry) (result mutationlog.Entry, readErr error) {
 	delivery, _ := ctx.Value(relayDeliveryKey{}).(*relayDelivery)
 	if delivery != nil {
-		if err := delivery.reserveRaw(); err != nil {
-			return mutationlog.Entry{}, err
-		}
 		// The plain generated decoder owns every decoded string/byte slice.
 		// Complex/uncertified arms keep raw ownership until their consumer
 		// finishes because their validators and projections differ.

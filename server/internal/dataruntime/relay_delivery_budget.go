@@ -9,6 +9,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -49,14 +50,6 @@ type relayDelivery struct {
 	raw          bool
 	decodedBytes int64
 	fallback     bool
-}
-
-func (d *relayDelivery) reserveRaw() error {
-	if !d.budget.raw.TryAcquire(relayRawReadBytes) {
-		return errRelayDeliveryBudget
-	}
-	d.raw = true
-	return nil
 }
 
 func (d *relayDelivery) releaseRaw() {
@@ -108,7 +101,14 @@ func (d *relayDelivery) release() {
 // when the context is canceled while Send is still unwinding.
 func (r *ServingRuntime) withRelayDelivery(ctx context.Context, deliver func(context.Context) error) error {
 	if r != nil && r.tarp != nil && r.tarp.relayDeliveryBudget != nil {
-		d := &relayDelivery{budget: r.tarp.relayDeliveryBudget}
+		budget := r.tarp.relayDeliveryBudget
+		// Only a ready reference reaches this scope. Wait without opening
+		// a new read view or consuming a live/historical ticket. The full
+		// DATA allocation cannot begin until this workspace is owned.
+		if err := budget.raw.Acquire(ctx, relayRawReadBytes); err != nil {
+			return rpcwire.ContextError(err)
+		}
+		d := &relayDelivery{budget: budget, raw: true}
 		defer d.release()
 		ctx = context.WithValue(ctx, relayDeliveryKey{}, d)
 	}
