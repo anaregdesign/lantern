@@ -191,11 +191,11 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
+	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
+	db.revision.Store(head.revision)
 	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
 	}
-	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
-	db.revision.Store(head.revision)
 	return db, nil
 }
 

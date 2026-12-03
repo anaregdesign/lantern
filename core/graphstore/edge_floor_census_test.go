@@ -15,12 +15,14 @@ func TestEdgeFloorCensusTracksIndependentD3AndD4Writers(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
-			raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 1024, TargetSegmentBytes: 1024})
+			options := tarp.Options{MaxRecordBytes: 1024, TargetSegmentBytes: 1024}
+			raw, err := tarp.Open(dir, options)
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, true)
+			db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options.BTreeMemoryBudgetBytes, true)
 			if err != nil {
+				_ = raw.Close()
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
