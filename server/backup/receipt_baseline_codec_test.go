@@ -108,6 +108,19 @@ func TestReceiptBaselineDigestPreservesCanonicalArchive(t *testing.T) {
 	}
 }
 
+type receiptBaselineArchiveCheckingCodec struct {
+	ReceiptBaselineCodec
+	check func(context.Context, dataruntime.ReceiptWholeStateCapture, [32]byte, uint64)
+}
+
+func (c receiptBaselineArchiveCheckingCodec) DigestCombinedReceiptBaseline(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) ([32]byte, uint64, error) {
+	digest, size, err := c.ReceiptBaselineCodec.DigestCombinedReceiptBaseline(ctx, capture)
+	if err == nil {
+		c.check(ctx, capture, digest, size)
+	}
+	return digest, size, err
+}
+
 func TestReceiptBaselineCodecRejectsCanonicalRetiredStateFromDifferentCut(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
 	differentHighWater := archive.Receipts.ClockHighWaterMillis + 1
@@ -458,6 +471,21 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 		archive.Receipts.ClockHighWaterMillis,
 		0x75,
 	)
+	checkedSpoolDigest := false
+	codec := receiptBaselineArchiveCheckingCodec{
+		check: func(ctx context.Context, prepared dataruntime.ReceiptWholeStateCapture, digest [32]byte, size uint64) {
+			if prepared.RetiredSpool == nil || len(prepared.Retired.Epochs) != 0 {
+				t.Fatal("durable install did not use the retired spool")
+			}
+			prepared.RetiredSpool = nil
+			prepared.Retired = capture.Retired
+			raw, err := (ReceiptBaselineCodec{}).EncodeCombinedReceiptBaseline(ctx, prepared)
+			if err != nil || size != uint64(len(raw)) || digest != sha256.Sum256(raw) {
+				t.Fatalf("spooled retired archive changed the canonical digest: digest=%x size=%d err=%v", digest, size, err)
+			}
+			checkedSpoolDigest = true
+		},
+	}
 	path := filepath.Join(t.TempDir(), "graph")
 	config := dataruntime.ReceiptDatabaseConfig{
 		Path:       path,
@@ -474,7 +502,7 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 		},
 		NodeID:        hlc.NodeID{0x44},
 		Now:           archive.Policy.ClockHighWater,
-		BaselineCodec: ReceiptBaselineCodec{},
+		BaselineCodec: codec,
 	}
 	runtime, err := dataruntime.OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {
@@ -488,6 +516,9 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 	}
 	if err := primary.InstallReceiptBaseline(context.Background(), capture); err != nil {
 		t.Fatal(err)
+	}
+	if !checkedSpoolDigest {
+		t.Fatal("install did not hash its prepared spool")
 	}
 	if runtime.GraphCache() != graphIdentity {
 		t.Fatal("baseline install replaced the GraphCache object")

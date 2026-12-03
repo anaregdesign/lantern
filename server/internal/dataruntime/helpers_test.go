@@ -395,23 +395,55 @@ func mustRetiredCatalogSnapshot(
 	}, id
 }
 
-func mustReplaceRetiredCatalog(
-	t testing.TB,
-	slot *retiredReceiptCatalogSlot,
-	policy mutationreceipt.Config,
-	highWaterMillis int64,
-	state mutationreceipt.RetiredCatalogSnapshot,
-) {
+func captureTestActiveReceipts(runtime *ServingRuntime) (mutationreceipt.Snapshot, error) {
+	if runtime.tarp == nil {
+		return runtime.receipt.store.Snapshot()
+	}
+	active, _, _, err := runtime.tarp.captureReceiptState(context.Background(), runtime.receipt)
+	return active, err
+}
+
+func observeTestActiveReceipts(runtime *ServingRuntime, ids []mutationreceipt.ID, now time.Time) ([]mutationreceipt.Observation, error) {
+	var observations []mutationreceipt.Observation
+	err := runtime.Executor().withCommittedView(func() error {
+		var err error
+		observations, err = runtime.tarp.observeReceiptStatuses(context.Background(), runtime.receipt, ids, now)
+		return err
+	})
+	return observations, err
+}
+
+func lookupTestActiveReceipt(runtime *ServingRuntime, id mutationreceipt.ID, now time.Time) (mutationreceipt.Status, mutationreceipt.Receipt, error) {
+	observations, err := observeTestActiveReceipts(runtime, []mutationreceipt.ID{id}, now)
+	if err != nil {
+		return 0, mutationreceipt.Receipt{}, err
+	}
+	return observations[0].Status, observations[0].Receipt, nil
+}
+
+func mustReadDurableRetiredState(t *testing.T, runtime *ServingRuntime) mutationreceipt.RetiredCatalogSnapshot {
 	t.Helper()
-	_, revision, err := slot.snapshot(policy, highWaterMillis)
+	var state mutationreceipt.RetiredCatalogSnapshot
+	err := runtime.Executor().withExclusiveCommittedView(func() error {
+		var err error
+		_, state, _, err = runtime.tarp.captureReceiptState(t.Context(), runtime.receipt)
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := slot.beginReplace(policy, revision, highWaterMillis, state)
+	return state
+}
+
+func newEmptyRetiredCatalogSnapshot(
+	policy mutationreceipt.Config,
+	activeHighWaterMillis int64,
+) (mutationreceipt.RetiredCatalogSnapshot, error) {
+	slot, err := newEmptyRetiredReceiptCatalogSlot(policy, activeHighWaterMillis)
 	if err != nil {
-		t.Fatal(err)
+		return mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
-	stage.Commit()
+	return slot.snapshot(policy, activeHighWaterMillis)
 }
 
 func graphMutationCommittedFixture(t *testing.T) (*ServingRuntime, *Executor, *graphMutationEnvelope) {

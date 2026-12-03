@@ -55,6 +55,9 @@ type storeSnapshotState struct {
 // snapshots intentionally remain active-epoch-only; a known old-epoch receipt
 // fails the whole export instead of creating an incomplete backup.
 func (s *Store) Snapshot() (Snapshot, error) {
+	if s.externalAdmission {
+		return Snapshot{}, ErrTransactionState
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.highWaterFault != nil {
@@ -85,6 +88,9 @@ func (s *Store) Snapshot() (Snapshot, error) {
 // persisted clock faults and unsupported epochs. It neither advances the
 // clock nor copies the Store or the caller's snapshot.
 func (s *Store) MatchesSnapshot(state Snapshot) (matches bool, highWaterMillis int64, err error) {
+	if s.externalAdmission {
+		return false, 0, ErrTransactionState
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.highWaterFault != nil {
@@ -131,6 +137,21 @@ func (s *Store) validateSnapshotEpoch(id ID) error {
 // cut before publishing it for serving.
 func NewFromSnapshotWithClockHighWaterSink(config Config, state Snapshot, sink ClockHighWaterSink) (*Store, error) {
 	s, err := NewFromSnapshot(config, state)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.attachClockHighWaterSink(sink); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewExternalAdmissionStore starts the clock of a previously certified durable
+// ledger. The caller supplies the recovered clock floor and committed read
+// cuts for admission, status and capture. Store stages transaction-local
+// evidence and keeps no resident receipt rows or indexes in this mode.
+func NewExternalAdmissionStore(config Config, sink ClockHighWaterSink) (*Store, error) {
+	s, err := newStore(config, true)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +232,7 @@ func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error
 		if i != 0 && bytes.Compare(state.Receipts[i-1].ID[:], receipt.ID[:]) >= 0 {
 			return nil, ErrInvalidSnapshot
 		}
-		if err := s.validateSnapshotReceipt(receipt, state.ClockHighWaterMillis); err != nil {
+		if err := validateSnapshotReceipt(receipt, s.epoch, s.retentionMS, state.ClockHighWaterMillis); err != nil {
 			return nil, err
 		}
 		cost := receipt.cost()
@@ -230,11 +251,11 @@ func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error
 }
 
 func (s *Store) restoreSnapshotReceipt(receipt Receipt, cost uint64) {
-	if receipt.HasContrib {
-		s.contributions[receipt.ContribID] = receipt.ID
-	}
 	owned := cloneReceipt(receipt)
 	s.receipts[owned.ID] = owned
+	if owned.HasContrib {
+		s.contributions[owned.ContribID] = owned.ID
+	}
 	liveGroup := s.groups[owned.Group]
 	if liveGroup == nil {
 		liveGroup = newGroupReceiptRows(owned.Count, 0)
@@ -245,30 +266,70 @@ func (s *Store) restoreSnapshotReceipt(receipt Receipt, cost uint64) {
 	s.bytes += cost
 }
 
+type snapshotGroupPosition struct {
+	group GroupID
+	index uint32
+}
+
+// SnapshotRelationship is the identity-only proof of an active or retired
+// receipt's group position and optional contribution binding.
+type SnapshotRelationship struct {
+	Epoch      Epoch
+	Group      GroupID
+	Index      uint32
+	Count      uint32
+	ContribID  ContribID
+	HasContrib bool
+}
+
+func snapshotRelationship(epoch Epoch, receipt Receipt) SnapshotRelationship {
+	return SnapshotRelationship{
+		Epoch: epoch, Group: receipt.Group, Index: receipt.Index, Count: receipt.Count,
+		ContribID: receipt.ContribID, HasContrib: receipt.HasContrib,
+	}
+}
+
+type snapshotRelationships struct {
+	groupCounts   map[GroupID]uint32
+	positions     map[snapshotGroupPosition]struct{}
+	contributions map[ContribID]struct{}
+}
+
+func newSnapshotRelationships() snapshotRelationships {
+	return snapshotRelationships{
+		groupCounts: make(map[GroupID]uint32), positions: make(map[snapshotGroupPosition]struct{}),
+		contributions: make(map[ContribID]struct{}),
+	}
+}
+
+func (r snapshotRelationships) add(receipt Receipt) error {
+	if receipt.Count == 0 || receipt.Index >= receipt.Count {
+		return ErrInvalidSnapshot
+	}
+	if receipt.HasContrib {
+		if _, exists := r.contributions[receipt.ContribID]; exists {
+			return ErrInvalidSnapshot
+		}
+		r.contributions[receipt.ContribID] = struct{}{}
+	}
+	if count, exists := r.groupCounts[receipt.Group]; exists && count != receipt.Count {
+		return ErrInvalidSnapshot
+	}
+	r.groupCounts[receipt.Group] = receipt.Count
+	position := snapshotGroupPosition{group: receipt.Group, index: receipt.Index}
+	if _, duplicate := r.positions[position]; duplicate {
+		return ErrInvalidSnapshot
+	}
+	r.positions[position] = struct{}{}
+	return nil
+}
+
 func validateSnapshotRelationships(receipts []Receipt) error {
-	seenContributions := make(map[ContribID]struct{})
-	seenGroups := make(map[GroupID]*groupReceiptRows)
+	relationships := newSnapshotRelationships()
 	for _, receipt := range receipts {
-		if receipt.Count == 0 || receipt.Index >= receipt.Count {
-			return ErrInvalidSnapshot
+		if err := relationships.add(receipt); err != nil {
+			return err
 		}
-		if receipt.HasContrib {
-			if _, exists := seenContributions[receipt.ContribID]; exists {
-				return ErrInvalidSnapshot
-			}
-			seenContributions[receipt.ContribID] = struct{}{}
-		}
-		group := seenGroups[receipt.Group]
-		if group == nil {
-			group = newGroupReceiptRows(receipt.Count, 0)
-			seenGroups[receipt.Group] = group
-		} else if group.count != receipt.Count {
-			return ErrInvalidSnapshot
-		}
-		if _, duplicate := group.get(receipt.Index); duplicate {
-			return ErrInvalidSnapshot
-		}
-		group.put(receipt.Index, receipt.ID)
 	}
 	return nil
 }
@@ -285,6 +346,9 @@ func validateSnapshotRelationships(receipts []Receipt) error {
 func (s *Store) BeginSnapshotInstall(state Snapshot) (*SnapshotInstall, error) {
 	if s == nil {
 		return nil, ErrInvalidSnapshot
+	}
+	if s.externalAdmission {
+		return nil, ErrTransactionState
 	}
 	config := Config{
 		Epoch:          s.epoch,
@@ -339,6 +403,27 @@ func (s *Store) BeginSnapshotInstall(state Snapshot) (*SnapshotInstall, error) {
 	return stage, nil
 }
 
+// BeginExternalClockInstall stages the clock for a certified durable baseline.
+// The caller must publish the corresponding generation before Commit.
+func (s *Store) BeginExternalClockInstall(highWaterMillis int64) (*SnapshotInstall, error) {
+	if s == nil || !s.externalAdmission {
+		return nil, ErrTransactionState
+	}
+	s.mu.Lock()
+	if s.highWaterFault != nil {
+		err := s.highWaterFault
+		s.mu.Unlock()
+		return nil, err
+	}
+	if highWaterMillis < s.highWaterMS {
+		s.mu.Unlock()
+		return nil, ErrInvalidClock
+	}
+	stage := &SnapshotInstall{store: s, previous: storeSnapshotState{highWaterMS: s.highWaterMS}}
+	s.highWaterMS = highWaterMillis
+	return stage, nil
+}
+
 // Commit publishes the staged receipt state by releasing Store.mu.
 func (s *SnapshotInstall) Commit() {
 	if s == nil || s.closed {
@@ -379,10 +464,19 @@ func validateRetainedReceiptDominance(candidate, current map[ID]Receipt, effecti
 	return nil
 }
 
-func (s *Store) validateSnapshotReceipt(receipt Receipt, snapshotHighWater int64) error {
+// ValidateActiveSnapshotRow checks a live row against a certified policy and
+// clock. The caller verifies stream order, relationships and total capacity.
+func ValidateActiveSnapshotRow(policy Config, highWaterMillis int64, receipt Receipt) error {
+	if receipt.Result != nil && len(receipt.Result) == 0 {
+		return ErrInvalidSnapshot
+	}
+	return validateSnapshotReceipt(receipt, policy.Epoch, policy.Retention.Milliseconds(), highWaterMillis)
+}
+
+func validateSnapshotReceipt(receipt Receipt, expectedEpoch Epoch, retentionMS, snapshotHighWater int64) error {
 	item := receipt.Intent
 	epoch, issued, err := item.ID.parts()
-	if err != nil || epoch != s.epoch || issued > math.MaxInt64-s.retentionMS ||
+	if err != nil || epoch != expectedEpoch || issued > math.MaxInt64-retentionMS ||
 		tooFarFuture(issued, snapshotHighWater) ||
 		item.Group == (GroupID{}) || item.Count == 0 || item.Index >= item.Count ||
 		item.Kind < PutVertex || item.Kind > CreateEdge || !item.Resource.valid(item.Kind) ||
@@ -390,7 +484,7 @@ func (s *Store) validateSnapshotReceipt(receipt Receipt, snapshotHighWater int64
 		(item.HasContrib && item.ContribID == (ContribID{})) ||
 		(!item.HasContrib && item.ContribID != (ContribID{})) ||
 		(item.Kind == DeleteEdgeContribution && !validEdgeContributionDeleteResult(receipt.Result)) || (item.Kind == CreateEdge && !validCreateEdgeResult(receipt.Result)) || !validLifecycleReduction(receipt) ||
-		receipt.DeadlineMillis != issued+s.retentionMS ||
+		receipt.DeadlineMillis != issued+retentionMS ||
 		receipt.DeadlineMillis <= snapshotHighWater {
 		return ErrInvalidSnapshot
 	}

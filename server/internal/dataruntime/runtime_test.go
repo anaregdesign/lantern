@@ -635,11 +635,11 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 		fresh.receipt.generation == ([16]byte{}) {
 		t.Fatalf("fresh runtime receipt identity = %+v", fresh.receipt)
 	}
-	freshHighWater := fresh.receipt.store.Stats().HighWaterMillis
-	freshRetired, _, err := fresh.receipt.retired.snapshot(fresh.receipt.policy, freshHighWater)
-	if err != nil || freshRetired.ClockHighWaterMillis != freshHighWater ||
+	freshHighWater := fresh.ReceiptStats().HighWaterMillis
+	freshRetired := mustReadDurableRetiredState(t, fresh)
+	if fresh.receipt.retired != nil || freshRetired.ClockHighWaterMillis != freshHighWater ||
 		len(freshRetired.Epochs) != 0 {
-		t.Fatalf("fresh retired catalog = %+v, %v", freshRetired, err)
+		t.Fatalf("fresh durable retired catalog = %+v", freshRetired)
 	}
 	wantSnapshotPolicy := config.Receipt
 	wantSnapshotPolicy.ClockHighWater = time.Time{}
@@ -674,7 +674,7 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 	}
 	if primary.cache != fresh.graph || primary.mutations != fresh.graph || primary.log != fresh.log || primary.clock != fresh.clock ||
 		primary.origins != fresh.origins || primary.ledger != fresh.receipt.receiptLedger ||
-		primary.runtime != fresh || primary.receipts == nil || primary.receipts.store != fresh.receipt.store || primary.receipts.retired != fresh.receipt.retired {
+		primary.runtime != fresh || primary.receipts == nil || primary.receipts.store != fresh.receipt.store || primary.receipts.retired != nil {
 		t.Fatal("primary service did not receive the certified durable bundle")
 	}
 	if replication.backend != fresh.graph || replication.log != fresh.log ||
@@ -683,7 +683,7 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 		replication.receiptSnapshotSource == nil ||
 		replication.receiptSnapshotSource.owner.service != primary ||
 		replication.receiptSnapshotSource.owner.store != fresh.receipt.store ||
-		replication.receiptSnapshotSource.owner.retired != fresh.receipt.retired ||
+		replication.receiptSnapshotSource.owner.receiptLedger != fresh.receipt.receiptLedger ||
 		replication.receiptSnapshotPolicy != wantSnapshotPolicy {
 		t.Fatal("replication service did not receive the certified durable bundle")
 	}
@@ -762,14 +762,11 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 	if restarted.receipt.generation != generation {
 		t.Fatalf("generation changed across same-epoch restart: %x != %x", restarted.receipt.generation, generation)
 	}
-	restartedHighWater := restarted.receipt.store.Stats().HighWaterMillis
-	restartedRetired, _, err := restarted.receipt.retired.snapshot(
-		restarted.receipt.policy,
-		restartedHighWater,
-	)
-	if err != nil || restartedRetired.ClockHighWaterMillis != restartedHighWater ||
+	restartedHighWater := restarted.ReceiptStats().HighWaterMillis
+	restartedRetired := mustReadDurableRetiredState(t, restarted)
+	if restarted.receipt.retired != nil || restartedRetired.ClockHighWaterMillis != restartedHighWater ||
 		len(restartedRetired.Epochs) != 0 {
-		t.Fatalf("marker-free restart retired catalog = %+v, %v", restartedRetired, err)
+		t.Fatalf("marker-free restart durable retired catalog = %+v", restartedRetired)
 	}
 	if vertex, ok := restarted.graph.GetVertex("restored-item"); !ok || vertex.GetKey() != "restored-item" {
 		t.Fatalf("durable mutation recovery = %v, %v", vertex, ok)
@@ -827,7 +824,7 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("first generic remote mutation: %v", err)
 	}
-	if highWater := fresh.receipt.store.Stats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
+	if highWater := fresh.ReceiptStats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
 		t.Fatalf("fresh Store high-water = %d, want at least %d", highWater, firstStamp.WallNs/int64(time.Millisecond))
 	}
 	if err := fresh.Close(); err != nil {
@@ -847,7 +844,7 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 	if err := restarted.CertifyInstallation(restartedPrimary, restartedReplication); err != nil {
 		t.Fatal(err)
 	}
-	if highWater := restarted.receipt.store.Stats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
+	if highWater := restarted.ReceiptStats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
 		t.Fatalf("restarted Store high-water = %d, want at least %d", highWater, firstStamp.WallNs/int64(time.Millisecond))
 	}
 

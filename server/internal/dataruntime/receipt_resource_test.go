@@ -114,7 +114,7 @@ func TestReceiptResourceSurvivesAllWALFamiliesAndRestart(t *testing.T) {
 		}
 	}(resumed.Close)
 	for i, id := range ids {
-		status, row, err := resumed.receipt.store.Lookup(id, time.Now())
+		status, row, err := lookupTestActiveReceipt(resumed, id, time.Now())
 		if err != nil || status != mutationreceipt.Confirmed || row.Resource != want[i] {
 			t.Fatal("restart lost original resource", i, err)
 		}

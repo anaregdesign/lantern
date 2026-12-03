@@ -97,7 +97,14 @@ func (p *stagedPublication) faultOnPanic(value any) {
 
 // Duplicate authorization precedes disclosure of the original result.
 func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutationreceipt.Tx, intents []mutationreceipt.Intent) ([]mutationreceipt.Receipt, error) {
-	classification, prior, err := store.Classify(intents)
+	var classification mutationreceipt.Classification
+	var prior []mutationreceipt.Receipt
+	var err error
+	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
+		classification, prior, err = runtime.tarp.classifyLocalReceipt(runtime.receipt, store, intents)
+	} else {
+		classification, prior, err = store.Classify(intents)
+	}
 	if err != nil {
 		return nil, receiptStoreError(err)
 	}
@@ -196,7 +203,22 @@ func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceip
 	if err := p.beginStore(store); err != nil {
 		return err
 	}
-	if err := p.store.PrepareCommitted(rows, ts.WallNs/int64(time.Millisecond)); err != nil {
+	acceptedAtMillis := ts.WallNs / int64(time.Millisecond)
+	var err error
+	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
+		err = p.store.PrepareCommittedFrom(rows, acceptedAtMillis, func(highWater int64, use func(mutationreceipt.AdmissionCut) error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return runtime.tarp.withReceiptAdmissionCut(runtime.receipt, highWater, use)
+		})
+	} else {
+		err = p.store.PrepareCommitted(rows, acceptedAtMillis)
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return rpcwire.ContextError(ctxErr)
+		}
 		return receiptStoreError(err)
 	}
 	floor, err := receiptClockFloor(p.store)

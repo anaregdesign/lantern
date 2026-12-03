@@ -883,7 +883,7 @@ func TestSnapshotInstall_FaultBlocksReceiptWritesBeforeStoreOrGraph(t *testing.T
 			if err := check.call(); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("receipt write during Snapshot fault = %v, want FailedPrecondition", err)
 			}
-			snapshot, err := runtime.receipt.store.Snapshot()
+			snapshot, err := captureTestActiveReceipts(runtime)
 			if err != nil || len(snapshot.Receipts) != 0 {
 				t.Fatalf("receipt write changed Store: %+v, %v", snapshot.Receipts, err)
 			}

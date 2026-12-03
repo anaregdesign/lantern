@@ -127,6 +127,9 @@ func (o *BenchHeapObserver) Snapshot(ctx context.Context) (benchheap.Native, err
 	}
 	if s.ledger != nil {
 		stats := s.ledger.store.Stats()
+		if s.runtime != nil {
+			stats = s.runtime.ReceiptStats()
+		}
 		n.ReceiptEntries = stats.Entries
 		n.ReceiptBytes = stats.Bytes
 		n.ReceiptHighWaterMS = stats.HighWaterMillis

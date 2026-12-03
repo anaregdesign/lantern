@@ -335,13 +335,11 @@ func TestReceiptWholeStateCaptureIncludesRetiredCatalogAtActiveHighWater(t *test
 	if _, err := source.Capture(t.Context(), policy); err != nil {
 		t.Fatal(err)
 	}
-	mustReplaceRetiredCatalog(
-		t,
-		f.service.ledger.retired,
-		policy,
-		active.ClockHighWaterMillis,
-		state,
-	)
+	slot, err := newRetiredReceiptCatalogSlot(policy, active.ClockHighWaterMillis, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.ledger.retired = slot
 	capture, err := source.Capture(t.Context(), policy)
 	if err != nil {
 		t.Fatal(err)
@@ -477,28 +475,37 @@ func TestReceiptWholeStateCaptureCopiesUncommittedClockAdvance(t *testing.T) {
 	}
 }
 
-func TestReceiptWholeStateSourceRejectsUnknownFormatBeforeCapture(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "graph.db")
-	config := baselineRuntimeTestConfig(path)
-	runtime, err := OpenReceiptDatabase(t.Context(), config, true)
+func TestReceiptWholeStateSourceReadsOneSelectedTarpLedger(t *testing.T) {
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	image := newReceiptBaselineTestImage(t, config)
+	highWater := image.capture.Receipts.ClockHighWaterMillis
+	retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x6a)
+	setReceiptBaselineTestRetired(&image, retired)
+	config.BaselineCodec = image.codec
+	runtime, primary, replication := newActivatedReceiptServiceWithConfig(t, config)
+	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
+	source, policy, err := runtime.ReceiptWholeStateBackupSource(primary, replication)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
-	replication := runtime.Replication()
-	if err := runtime.CertifyInstallation(primary, replication); err != nil {
-		t.Fatal(err)
+	capture, err := source.Capture(t.Context(), policy)
+	if err != nil || !reflect.DeepEqual(capture.Receipts, image.capture.Receipts) ||
+		!reflect.DeepEqual(capture.Retired, retired) {
+		t.Fatalf("captured Tarp ledger = %+v / %+v, %v", capture.Receipts, capture.Retired, err)
 	}
-	highWater := runtime.receipt.store.Stats().HighWaterMillis
-	retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x6a)
-	mustReplaceRetiredCatalog(
-		t,
-		runtime.receipt.retired,
-		runtime.receipt.policy,
-		highWater,
-		retired,
-	)
+	if resident, serving := runtime.receipt.store.Stats(), runtime.ReceiptStats(); resident.Entries != 0 ||
+		serving.Entries != 1 || serving.Bytes != capture.Receipts.Receipts[0].LogicalBytes() ||
+		serving.OldestDeadlineMillis != capture.Receipts.Receipts[0].DeadlineMillis {
+		t.Fatalf("receipt usage = resident %+v, serving %+v", resident, serving)
+	}
+	capture.Receipts.Receipts[0].Result[0] ^= 1
+	capture.Retired.Epochs[0].State.Receipts[0].Result[0] ^= 1
+	after, err := source.Capture(t.Context(), policy)
+	if err != nil || !reflect.DeepEqual(after.Receipts, image.capture.Receipts) || !reflect.DeepEqual(after.Retired, retired) {
+		t.Fatalf("detached capture changed selected durable evidence: %+v, %v", after, err)
+	}
 
 	recorder := &replicationSnapshotRecorder{}
 	err = replication.Snapshot(t.Context(), &pb.SnapshotRequest{
