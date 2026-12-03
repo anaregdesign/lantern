@@ -279,10 +279,10 @@ func TestCertifiedEdgeBarrierPoint(t *testing.T) {
 			t.Fatal("a legacy prefix producer reached its publication callback")
 			return nil
 		}
-		if out, err := graph.DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx, edge.Tail, "", 1, stamp(20), deadline, preflight); !errors.Is(err, errStoredEdgeAddNeedsOwner) || out != nil {
+		if out, err := graph.DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx, edge.Tail, "", 1, stamp(20), deadline, preflight); !errors.Is(err, ErrStoredEdgePrefixOrder) || out != nil {
 			t.Fatalf("raw causal prefix Delete = %v/%v", out, err)
 		}
-		if out, err := graph.DeleteEdgesByPrefixKeysWithPreflight(ctx, edge.Tail, "", 1, preflight); !errors.Is(err, errStoredEdgeAddNeedsOwner) || out != nil {
+		if out, err := graph.DeleteEdgesByPrefixKeysWithPreflight(ctx, edge.Tail, "", 1, preflight); !errors.Is(err, ErrStoredEdgePrefixOrder) || out != nil {
 			t.Fatalf("raw floor-free prefix Delete = %v/%v", out, err)
 		}
 		if _, _, _, err := graph.flushWatchTick(ctx, deadline); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
