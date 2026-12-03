@@ -64,7 +64,7 @@ func (d *relayDelivery) reserveGraph(shape walwire.GraphDecodeShape, extraBytes 
 	// Counts include duplicate scalars and empty (including nil) slot messages.
 	nodes := shape.Messages + shape.Fields + shape.RepeatedElements
 	bytes, certified := protoschema.CheckedBinaryDecodeCharge(&pb.Mutation{}, shape.ProtobufBytes, nodes)
-	bytes += extraBytes // Put sidecar is bounded by the checked WAL record.
+	bytes += extraBytes // Effect workspace is bounded by the checked WAL record.
 	if !certified || bytes > d.budget.decodedLimit {
 		return d.reserveFallback()
 	}

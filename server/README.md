@@ -329,8 +329,8 @@ peer/client read cap to accept at least the maximum frame its senders admit.
 Native ordinary full, identity and counted Resume streams share a runtime
 budget for active relay delivery with public WatchChanges. Before reading a retained row,
 Lantern waits for a complete Tarp read workspace within the request lifetime.
-The wait holds no new read view. The decoder charges ordinary Graph
-and Put effect decoders from their checked binary shape, then holds that
+The wait holds no new read view. It charges ordinary Graph, Put effect and
+Delete effect decoders from their checked binary shape, then holds that
 credit through projection and the synchronous send. Receipt, mixed, other
 effect, and unusually dense relay records have a separate single active
 delivery position with the existing record limits. This budget is independent

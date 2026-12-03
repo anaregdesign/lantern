@@ -135,9 +135,14 @@ func decodeReceiptWALUnionForDelivery(raw []byte, delivery *relayDelivery) (muta
 	if err != nil {
 		return nil, err
 	}
-	if delivery != nil && kind != walwire.KindGraph && kind != walwire.KindGraphPutEffect {
-		if err := delivery.reserveFallback(); err != nil {
-			return nil, err
+	if delivery != nil {
+		switch kind {
+		case walwire.KindGraph, walwire.KindGraphPutEffect, walwire.KindGraphDeleteEffect:
+			// The inner Graph preflight reserves the decoder and sidecar.
+		default:
+			if err := delivery.reserveFallback(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	switch kind {
@@ -171,7 +176,7 @@ func decodeReceiptWALUnionForDelivery(raw []byte, delivery *relayDelivery) (muta
 		}
 		return value, nil
 	case walwire.KindGraphDeleteEffect:
-		value, err := decodeGraphDeleteEffectWAL(body)
+		value, err := decodeGraphDeleteEffectWAL(body, delivery)
 		if err != nil {
 			return nil, err
 		}

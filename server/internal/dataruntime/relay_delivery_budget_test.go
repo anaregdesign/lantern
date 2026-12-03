@@ -226,3 +226,45 @@ func TestNativeRelayDeliveryHoldsDecodedCreditThroughSendAndWatchRetry(t *testin
 		t.Fatalf("same Watch could not retry after sender released decoded credit: %v", err)
 	}
 }
+
+func TestNativeRelayDeleteHasCreditForTwoSynchronousSenders(t *testing.T) {
+	r, s := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	if _, err := s.Public().PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "ordered/victim"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Public().DeleteVerticesByPrefix(t.Context(), &pb.DeleteVerticesByPrefixRequest{Prefix: "ordered/"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := newSnapshotTailAdmissionFixture(t, 1).context(t, 0, 5*time.Second)
+	defer cancel()
+	request := &pb.SubscribeRequest{FromLocalSeq: 2, NamespaceFormat: keyspace.Version}
+	check := func(frame *pb.SubscribeResponse) {
+		t.Helper()
+		mutation := frame.GetMutation()
+		keys := mutation.GetOp().GetDeleteVertices().GetKeys()
+		if mutation.GetSeq() != 2 || len(keys) != 1 || keys[0] != keyspace.DataPrefix+"ordered/victim" {
+			t.Fatalf("ordinary Delete lost exact prefix victim evidence: %v", mutation)
+		}
+	}
+	first := errors.New("first Delete delivered")
+	second := errors.New("second Delete delivered")
+	replication := r.Replication()
+	err := replication.Subscribe(ctx, request, subscribeTestSender(func(frame *pb.SubscribeResponse) error {
+		check(frame)
+		budget := r.tarp.relayDeliveryBudget
+		if !budget.fallback.TryAcquire(1) {
+			t.Fatal("ordinary Delete used the complex relay slot")
+		}
+		defer budget.fallback.Release(1)
+		if err := replication.Subscribe(ctx, request, subscribeTestSender(func(frame *pb.SubscribeResponse) error {
+			check(frame)
+			return second
+		})); !errors.Is(err, second) {
+			t.Fatalf("second exact Delete could not send while the first owned its decoder: %v", err)
+		}
+		return first
+	}))
+	if !errors.Is(err, first) {
+		t.Fatalf("ordinary Delete delivery = %v", err)
+	}
+}
