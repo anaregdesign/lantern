@@ -527,7 +527,7 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginVector(t *testing.T) {
 				state := &tailVectorState{seqs: map[hlc.NodeID]uint64{first: 7, second: 4}}
 				peer := &installerTestPeer{
 					requiredFormat: format, selfOrigin: peerOrigin,
-					extraOrigins:       []*pb.OriginState{{Origin: first[:], LastSeq: 9}, {Origin: second[:], LastSeq: 6}},
+					extraOrigins:       []*pb.OriginState{{Origin: second[:], LastSeq: 6}, {Origin: first[:], LastSeq: 9}},
 					snapshotTailValues: []string{strings.Repeat("ef", 32)},
 				}
 				if ownRow {
@@ -593,7 +593,7 @@ func TestAntiEntropySnapshotTailRejectsMalformedTargetVector(t *testing.T) {
 		{"short", []*pb.OriginState{{Origin: []byte{1}, LastSeq: 1}}},
 		{"zero_origin", []*pb.OriginState{{Origin: make([]byte, 16), LastSeq: 1}}},
 		{"zero_seq", []*pb.OriginState{{Origin: foreign[:], LastSeq: 0}}},
-		{"duplicate", []*pb.OriginState{{Origin: foreign[:], LastSeq: 1}, {Origin: foreign[:], LastSeq: 2}}},
+		{"duplicate", []*pb.OriginState{{Origin: foreign[:], LastSeq: 1}, {Origin: origin[:], LastSeq: 4}, {Origin: foreign[:], LastSeq: 2}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer := &installerTestPeer{selfOrigin: origin, extraOrigins: tc.rows, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}

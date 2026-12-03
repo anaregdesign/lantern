@@ -29,6 +29,7 @@ package replication
 // negligible. Set to 0 to disable.
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -452,7 +453,7 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 	return a.catchUpWithTail(ctx, addr, cli, peerNID, fromSeq, target, nil, "", nil)
 }
 
-func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64, tailCursor *snapshotResumeCursor, tailToken string, tailTargets map[hlc.NodeID]uint64) (uint64, error) {
+func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64, tailCursor *snapshotResumeCursor, tailToken string, tailTargets []*pb.OriginState) (uint64, error) {
 	tctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
 	caughtUp := func() (bool, error) {
@@ -460,9 +461,9 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 			seq, _, err := localOriginSequence(ctx, a.local, peerNID)
 			return seq >= target, err
 		}
-		for origin, targetSeq := range tailTargets {
-			seq, _, err := localOriginSequence(ctx, a.local, origin)
-			if err != nil || seq < targetSeq {
+		for _, row := range tailTargets {
+			seq, _, err := localOriginSequence(ctx, a.local, hlc.NodeID(row.GetOrigin()))
+			if err != nil || seq < row.GetLastSeq() {
 				return false, err
 			}
 		}
@@ -650,22 +651,41 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, addr, baseURL str
 	if peer == (hlc.NodeID{}) || peer == a.cfg.NodeID {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail peer origin is invalid"))
 	}
-	targets := make(map[hlc.NodeID]uint64, len(status.Msg.GetOrigins()))
-	for _, row := range status.Msg.GetOrigins() {
-		var origin hlc.NodeID
-		if len(row.GetOrigin()) != len(origin) || row.GetLastSeq() == 0 {
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail target vector is invalid"))
-		}
-		copy(origin[:], row.GetOrigin())
-		if _, duplicate := targets[origin]; origin == (hlc.NodeID{}) || duplicate {
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail target vector is invalid"))
-		}
-		targets[origin] = row.GetLastSeq()
+	targets := status.Msg.GetOrigins()
+	target, err := snapshotTailTargetSequence(targets, peer)
+	if err != nil {
+		return err
 	}
 	from := resume.origins[hex.EncodeToString(peer[:])]
 	if from == 0 {
 		from = 1
 	}
-	_, err = a.catchUpWithTail(ctx, addr, cli, peer, from, targets[peer], &resume, token, targets)
+	_, err = a.catchUpWithTail(ctx, addr, cli, peer, from, target, &resume, token, targets)
 	return err
+}
+
+// Validate and order the owned PeerStatus rows in place. Catch-up uses this
+// exact complete vector without building another entry per Origin.
+func snapshotTailTargetSequence(targets []*pb.OriginState, peer hlc.NodeID) (uint64, error) {
+	invalid := func() (uint64, error) {
+		return 0, connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail target vector is invalid"))
+	}
+	for _, row := range targets {
+		if len(row.GetOrigin()) != len(peer) || row.GetLastSeq() == 0 || hlc.NodeID(row.GetOrigin()) == (hlc.NodeID{}) {
+			return invalid()
+		}
+	}
+	slices.SortFunc(targets, func(a, b *pb.OriginState) int {
+		return bytes.Compare(a.GetOrigin(), b.GetOrigin())
+	})
+	var target uint64
+	for i, row := range targets {
+		if i != 0 && bytes.Equal(targets[i-1].GetOrigin(), row.GetOrigin()) {
+			return invalid()
+		}
+		if bytes.Equal(row.GetOrigin(), peer[:]) {
+			target = row.GetLastSeq()
+		}
+	}
+	return target, nil
 }
