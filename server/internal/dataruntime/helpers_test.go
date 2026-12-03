@@ -655,7 +655,7 @@ func repairProtectedAddsConnectingFiniteTestVertex(t *testing.T, runtime *Servin
 	}
 	anchor := graphstore.EdgeKey[string]{Tail: "data:head", Head: "data:head"}
 	edge := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + original.GetKey(), Head: "data:head"}
-	at := runtime.clock.Now().WallNs
+	at := runtime.clock.Now().WallNs + 1
 	protectedAdd := func(key graphstore.EdgeKey[string], id graphcache.ContribID, origin hlc.NodeID, stamp int64) *pb.Mutation {
 		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(stamp, origin), NamespaceFormat: keyspace.Version,
 			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{

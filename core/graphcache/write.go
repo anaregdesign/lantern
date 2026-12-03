@@ -172,8 +172,16 @@ func (c *GraphCache[S, T]) putEdgeHLCModeLocked(tail, head S, w float32, expirat
 
 func (c *GraphCache[S, T]) ensureEdgeVerticesLocked(tail, head S, expiration, now time.Time, clocks map[S]hlc.Timestamp, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S]) {
 	for _, key := range [...]S{tail, head} {
-		if row := omitted[key]; row.present && cache.IsLiveAt(row.meta.Expiration, now) {
-			continue
+		if row := omitted[key]; row.present {
+			if cache.IsLiveAt(row.meta.Expiration, now) {
+				continue
+			}
+			if _, _, present, _ := c.vertices.PeekResident(key); !present {
+				// An overwrite of an existing Edge skips bucket promotion.
+				// This is still a replacement of the counted physical slot.
+				c.materializeOmittedEndpointLocked(key, row.meta.Expiration)
+			}
+			delete(omitted, key)
 		}
 		clock := clocks[key]
 		if c.ensureVertexLocked(key, expiration, now, clock) && revivals != nil {

@@ -1192,7 +1192,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	} else if promotesStoredEdges && !c.storage.receiptVertexHeaders {
 		prepare = func(view *graphstore.ReadView) error {
 			var err error
-			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, &now)
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true)
 			if err != nil {
 				return err
 			}
