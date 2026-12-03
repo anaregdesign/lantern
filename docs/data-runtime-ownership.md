@@ -165,8 +165,11 @@ the barriers derived from expired Put rows.
 
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
-use the same credit pool. The HTTP owner interrupts a blocked request body
-at its admitted deadline or when its admitted authority ends.
+use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as
+well. Its HTTP owner retains the credit through the final writer and read-pin
+release. The HTTP owner interrupts a blocked Snapshot request body at its
+admitted deadline or when its admitted authority ends. GraphStore observes
+open read pins across generation selection, including count and oldest age.
 
 Edge D3 export streams the ordered rows from the acknowledged cut. A bound
 generation export overlays only the original pending edits, each checked
@@ -183,9 +186,12 @@ receiver's original publication evidence through retry. Ordinary Graph
 publication preflight borrows one candidate for both the WAL and peer frame
 checks. The actual accepted effects come from the Graph application.
 
-Fresh disk Search certifies its Graph and derived index pins under
-the shared publication gate, then ranks once and detaches full Vertices while
-holding the Snapshot-read latch. It releases the disk reader before rechecking
+Fresh public Search that waits on an active Snapshot borrows the same Query
+engine slot it uses for execution. The wait releases its slot on cancellation,
+refusal, or invalidation by the Search policy. Disk Search certifies its Graph
+and derived index pins under the shared publication gate. It ranks once and
+detaches full Vertices while holding the Snapshot-read latch. It releases the
+disk reader before rechecking
 storage and publication faults. A fault that was repaired during ranking still
 refuses the result. A refresh wait releases both Graph latches before selecting
 a new pair.
