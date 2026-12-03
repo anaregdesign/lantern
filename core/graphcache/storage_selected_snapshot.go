@@ -153,11 +153,26 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 		return err
 	}
 	readsSettledEdgeBarriers := c.storage.readsSettledEdgeBarrierPoints
-	var omitEdgeDeadlines bool
+	omittedEdgeBarriers := c.storage.omitsSettledEdgeBarriers
+	var omittedEdgeDeadlines bool
 	if s.replayVertices != nil {
+		if omittedEdgeBarriers {
+			census, err := selectedEdgeFloorCensus(ctx, view, previous.Edge, published.Edge)
+			if err != nil {
+				return err
+			}
+			accounting := s.replayVertices.edgeCausal
+			if census == nil || accounting == nil || *census != accounting.census {
+				return fmt.Errorf("%w: selected Edge floors do not acknowledge replay ownership", graphstore.ErrInvalidRow)
+			}
+		}
 		err = s.replayVertices.complete(ctx, view, omitConnected)
+		if err == nil && !omittedEdgeBarriers {
+			c.storageGenerationPublishedLocked(materializedVertexFloors{})
+			err = c.StorageError()
+		}
 	} else {
-		omitEdgeDeadlines, err = s.rebuildSelected(ctx, view, omitConnected, previous.Edge, published.Edge)
+		omittedEdgeBarriers, omittedEdgeDeadlines, err = s.rebuildSelected(ctx, view, omitConnected, previous.Edge, published.Edge)
 	}
 	if err != nil {
 		return err
@@ -165,8 +180,25 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	if err := c.acknowledgeSelectedStorageFloorsLocked(ctx, view, previous, published); err != nil {
 		return err
 	}
-	if s.replayVertices == nil {
-		c.storage.omitsSettledEdgeTombstoneDeadlines = omitEdgeDeadlines
+	if s.replayVertices != nil {
+		if omittedEdgeBarriers {
+			// The sealed export owns the scratch's acknowledged postimages.
+			// Close scratch only after that exact cut owns serving reads.
+			c.storageGenerationPublishedLocked(materializedVertexFloors{})
+			if err := c.StorageError(); err != nil {
+				return err
+			}
+		}
+	} else {
+		c.storage.omitsSettledEdgeTombstoneDeadlines = omittedEdgeDeadlines
+	}
+	if omittedEdgeBarriers {
+		if !c.readsCertifiedServingEdgeFloorsLocked() || c.edgeCausalBarriers != nil {
+			return fmt.Errorf("%w: selected Graph cannot serve omitted Edge barriers", graphstore.ErrInvalidRow)
+		}
+		c.storage.omitsSettledEdgeBarriers = true
+		c.storage.readsSettledEdgeBarrierPoints = true
+	} else if s.replayVertices == nil {
 		c.storage.readsSettledEdgeBarrierPoints = readsSettledEdgeBarriers && !s.candidate.storage.recoveryExpired &&
 			previous.Edge.Certified() && published.Edge.Certified() && c.readsCertifiedServingEdgeFloorsLocked()
 	}
@@ -199,16 +231,27 @@ func (s *SelectedStorageRebuild[S, T]) qualifySelectedConnectedCut(ctx context.C
 
 func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	ctx context.Context, view *graphstore.ReadView, omitConnected bool, previous, published graphstore.EdgeTombstoneWitness,
-) (bool, error) {
+) (omitBarriers, omitDeadlines bool, err error) {
 	c := s.stage.cache
-	census, err := s.selectedEdgeDeadlineCensus(ctx, view, previous, published)
-	if err != nil {
-		return false, err
+	var census *graphstore.EdgeFloorCensus
+	var deferFloors restoreEdgeFloorDeferral
+	if c.storage.omitsSettledEdgeBarriers || c.storage.requestsSettledEdgeTombstoneDeadlineOmission {
+		census, err = selectedEdgeFloorCensus(ctx, view, previous, published)
+		if err != nil {
+			return false, false, err
+		}
+		if c.storage.requestsSettledEdgeTombstoneDeadlineOmission && census == nil {
+			return false, false, fmt.Errorf("%w: selected Graph does not acknowledge Edge deadline ownership", graphstore.ErrInvalidRow)
+		}
+		if census != nil && (census.OldestDeadline.IsZero() || s.at.Before(census.OldestDeadline)) {
+			deferFloors.barriers = c.storage.omitsSettledEdgeBarriers
+			deferFloors.deadlines = c.storage.requestsSettledEdgeTombstoneDeadlineOmission
+		}
 	}
 	rows := c.storage.rows
 	candidate := s.candidate
 	if err := candidate.bindStorage(rows, view.Database()); err != nil {
-		return false, err
+		return false, false, err
 	}
 	candidate.storage.expectedGeneration = view.Generation
 	empty := candidate.wholeStateLocked()
@@ -222,36 +265,55 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	if omitConnected {
 		connectedCut = view
 	}
-	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut, census != nil); err != nil {
-		return false, err
+	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut, deferFloors); err != nil {
+		return false, false, err
 	}
-	var omittedEdgeDeadlines bool
-	if census != nil {
-		omittedEdgeDeadlines = !candidate.storage.recoveryExpired
-		if err := candidate.restoreSelectedEdgeDeadlines(ctx, view, *census, omittedEdgeDeadlines); err != nil {
-			return false, err
+	omitBarriers = deferFloors.barriers && !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
+	omitDeadlines = deferFloors.deadlines && !candidate.storage.recoveryExpired
+	if deferFloors.barriers {
+		// Check the canonical D3 membership even when the ordered union
+		// can count it without a resident descriptor. If TTL normalization
+		// synthesized a floor, preserve that applied postimage on fallback.
+		for row, err := range rows.VerifiedEdgeBarriers(ctx, view.Rows(), nil) {
+			if err != nil {
+				return false, false, err
+			}
+			if !omitBarriers {
+				candidate.recordEdgeCausalBarrierLocked(row.Key.Tail, row.Key.Head, row.Floor.HLC)
+			}
+		}
+	}
+	if omitBarriers {
+		accounting, err := candidate.collectSelectedEdgeCausalAccounting(ctx, view.Rows(), *census, s.at, func(record graphstore.EdgeCausalRecord[S]) bool {
+			key := EdgeKey[S](record.Key)
+			header := candidate.appliedEdgeHeaderLocked(key, candidate.edges.bucket(key.Tail, key.Head))
+			return header.agreesWithCommitted(record.Header, record.HeaderPresent)
+		})
+		if err != nil {
+			return false, false, err
+		}
+		candidate.installSelectedEdgeCausalAccountingLocked(accounting)
+	} else if deferFloors.deadlines {
+		if err := candidate.restoreSelectedEdgeDeadlines(ctx, view, *census, omitDeadlines); err != nil {
+			return false, false, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, false, err
 	}
 	next := candidate.wholeStateLocked()
 	next.preserveLifetimeLocked(c)
 	c.installWholeStateLocked(next)
 	c.storageGenerationPublishedLocked(candidate.storage.materializedVertexFloors)
-	return omittedEdgeDeadlines, c.StorageError()
+	return omitBarriers, omitDeadlines, c.StorageError()
 }
 
-// An opted-in receiver may use the selected cut's D4 projection only if
-// the Edge witness was co-published and none of its deadlines have elapsed.
-func (s *SelectedStorageRebuild[S, T]) selectedEdgeDeadlineCensus(ctx context.Context, view *graphstore.ReadView,
+// A certified selection must name its co-published Edge witness on this pin.
+func selectedEdgeFloorCensus(ctx context.Context, view *graphstore.ReadView,
 	previous, published graphstore.EdgeTombstoneWitness,
 ) (*graphstore.EdgeFloorCensus, error) {
-	if !s.stage.cache.storage.requestsSettledEdgeTombstoneDeadlineOmission {
-		return nil, nil
-	}
 	if !previous.Certified() || !published.Certified() {
-		return nil, fmt.Errorf("%w: selected Graph does not acknowledge Edge deadline ownership", graphstore.ErrInvalidRow)
+		return nil, nil
 	}
 	witness, err := view.EdgeTombstoneWitness(ctx)
 	if err != nil {
@@ -263,9 +325,6 @@ func (s *SelectedStorageRebuild[S, T]) selectedEdgeDeadlineCensus(ctx context.Co
 	census, err := view.EdgeFloorCensus(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if !census.OldestDeadline.IsZero() && !s.at.Before(census.OldestDeadline) {
-		return nil, nil
 	}
 	return &census, nil
 }

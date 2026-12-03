@@ -63,11 +63,19 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	}
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
 	graph.applicationClock = func() time.Time { return now }
-	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorage(ctx, rows, view) }); err != nil {
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeBarriersStartup)
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageEdgeTombstones(ctx), graph.CertifyStorageVertexTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.storage.omitsSettledEdgeBarriers || graph.edgeCausalBarriers != nil {
+		t.Fatal("private startup retained D3 membership")
 	}
 	_, effects, err := graph.PutEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{
 		{Tail: key("unrelated").Tail, Head: "unrelated", CausalBarrier: true},
@@ -102,8 +110,6 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	if replay == nil {
 		t.Fatal("dense replay did not acquire a certified Edge scratch")
 	}
-	delete(graph.edgeCausalBarriers, key("delete"))
-	delete(graph.edgeCausalBarriers, key("unrelated"))
 	graph.edgeTombstoneDeadlines.remove(key("barrier"))
 	if matched, err := graph.MatchesStorageGeneration(ctx, rows, old); err != nil || !matched {
 		t.Fatalf("an exact replay cut requires the resident Edge maps: %t/%v", matched, err)
@@ -171,12 +177,8 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 		t.Fatalf("first selection = %v/%t/%v", view, selected, err)
 	}
 	stage.Abort()
-	target.Abort()
 	if after := graph.CausalMetadataStats(); after != before {
 		t.Fatalf("refused selector changed applied causal accounting: %+v, want %+v", after, before)
-	}
-	if err := db.Reclaim(ctx); err != nil {
-		t.Fatal(err)
 	}
 	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil || graph.storage.edgeFloorReplay != replay {
 		t.Fatalf("exact retry lost its original scratch: %v", err)
@@ -185,8 +187,25 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 		got.Tombstone.HLC != stamp(4) || !got.Tombstone.Expiration.Equal(later) || err != nil {
 		t.Fatalf("refused replay lost its D3 clear or D4 postimage: %+v/%v", got, err)
 	}
+	if !graph.ApplyEdgeCausalBarrierHLC(key("barrier").Tail, "barrier", stamp(6)) {
+		t.Fatalf("retry could not raise an existing replay floor: %v", graph.StorageError())
+	}
+	stale, err := stage.replayVertices.Begin(graph, target)
+	if stale != nil {
+		stale.Abort()
+	}
+	if stale != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("a sealed export survived a same-count scratch edit: %v/%v", stale, err)
+	}
 	if !graph.ApplyEdgeCausalBarrierHLC(key("second replay").Tail, "second replay", stamp(6)) {
 		t.Fatalf("retry could not accept an independent Edge edit: %v", graph.StorageError())
+	}
+	target.Abort()
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := replay.Floors(ctx, key("second replay")); err != nil || got.Barrier != stamp(6) {
+		t.Fatalf("reclaim lost the accepted scratch edit: %+v/%v", got, err)
 	}
 	// Selected accounting must not depend on finding the elapsed D4 as the
 	// resident heap minimum. Its original row is still in scratch and old.
@@ -203,11 +222,23 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	if err != nil || !selected {
 		t.Fatalf("dense replay selector = %t/%v", selected, err)
 	}
-	if err := stage.CompletePinned(ctx, view, nil); err != nil {
+	if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, expected, published); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
-		t.Fatal(err)
+	if !graph.storage.omitsSettledEdgeBarriers || !graph.storage.readsSettledEdgeBarrierPoints ||
+		graph.edgeCausalBarriers != nil || graph.AppliedTombstoneWitnesses() != published {
+		t.Fatal("selection failed to acknowledge map-free D3 ownership")
+	}
+	for _, tt := range []struct {
+		head string
+		want hlc.Timestamp
+	}{{"delete", hlc.Timestamp{}}, {"barrier", stamp(6)}, {"second replay", stamp(6)}, {"unrelated", stamp(5)}} {
+		graph.mu.Lock()
+		state := graph.edgeCausalStateLocked(key(tt.head).Tail, tt.head)
+		graph.mu.Unlock()
+		if state.unavailable || state.barrier != tt.want {
+			t.Fatalf("selected %s D3 = %+v, want %v", tt.head, state, tt.want)
+		}
 	}
 	if _, err := replay.Floors(ctx, key("barrier")); !errors.Is(err, graphstore.ErrGenerationClosed) || graph.storage.edgeFloorReplay != nil {
 		t.Fatalf("selection retained the scratch: %v", err)

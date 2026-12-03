@@ -13,6 +13,7 @@ import (
 type replayEdgeFloorStats struct {
 	barriers int
 	oldest   time.Time
+	revision uint64 // Invalidates a sealed export if its scratch changes.
 }
 
 func (c *GraphCache[S, T]) residentEdgeFloorsLocked(key EdgeKey[S]) graphstore.EdgeCausalFloors {
@@ -54,6 +55,9 @@ func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before,
 		return false
 	}
 	stats := &c.storage.edgeFloorReplayStats
+	if before != after {
+		stats.revision++
+	}
 	stats.barriers += floorCountChange(before.Barrier, after.Barrier)
 	deadline := after.Tombstone.Expiration
 	if !deadline.IsZero() && (stats.oldest.IsZero() || deadline.Before(stats.oldest)) {
@@ -116,8 +120,9 @@ func (c *GraphCache[S, T]) writeStorageGenerationEdgeTombstones(
 	return chunk.Err()
 }
 
-type replayEdgeCausalAccounting struct {
+type selectedEdgeCausalAccounting struct {
 	at            time.Time
+	census        graphstore.EdgeFloorCensus
 	identities    int
 	identityBytes uint64
 	deadlineBytes uint64
@@ -125,7 +130,7 @@ type replayEdgeCausalAccounting struct {
 
 // The hidden graph is sealed. Verify that its retained floors equal the
 // scratch export and count the union with bucket watermarks in key order.
-func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context, staged graphstore.GenerationRows, at time.Time) (*replayEdgeCausalAccounting, error) {
+func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context, staged graphstore.GenerationRows, at time.Time) (*selectedEdgeCausalAccounting, error) {
 	rows, replay := c.storage.rows, c.storage.edgeFloorReplay
 	census, err := staged.EdgeFloorCensus(ctx)
 	if err != nil {
@@ -138,19 +143,29 @@ func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context
 	if !matches {
 		return nil, fmt.Errorf("%w: staged Edge floors differ from GraphOnly replay", graphstore.ErrInvalidRow)
 	}
-	accounting := &replayEdgeCausalAccounting{at: at}
+	return c.collectSelectedEdgeCausalAccounting(ctx, staged, census, at, func(record graphstore.EdgeCausalRecord[S]) bool {
+		header, present := c.appliedEdgeBucketHeaderLocked(EdgeKey[S](record.Key))
+		return record.HeaderPresent == present && record.Header == header
+	})
+}
+
+// The selected image owns Edge floor membership. The ordered merge counts
+// the union with bucket watermarks without retaining any floor keys.
+func (c *GraphCache[S, T]) collectSelectedEdgeCausalAccounting(ctx context.Context, cut graphstore.GenerationRows,
+	census graphstore.EdgeFloorCensus, at time.Time, checkHeader func(graphstore.EdgeCausalRecord[S]) bool,
+) (*selectedEdgeCausalAccounting, error) {
+	accounting := &selectedEdgeCausalAccounting{at: at, census: census}
 	var headers int
 	var derived graphstore.EdgeFloorCensus
-	for record, err := range rows.EdgeCausalRecords(ctx, staged) {
+	for record, err := range c.storage.rows.EdgeCausalRecords(ctx, cut) {
 		if err != nil {
 			return nil, err
 		}
 		key := EdgeKey[S](record.Key)
-		header, present := c.appliedEdgeBucketHeaderLocked(key)
-		if record.HeaderPresent != present || record.Header != header {
-			return nil, fmt.Errorf("%w: staged Edge header differs from GraphOnly replay", graphstore.ErrInvalidRow)
+		if !checkHeader(record) {
+			return nil, fmt.Errorf("%w: selected Edge header differs from the applied projection", graphstore.ErrInvalidRow)
 		}
-		if present {
+		if record.HeaderPresent {
 			headers++
 		}
 		if record.Floors.Barrier != (hlc.Timestamp{}) {
@@ -164,14 +179,14 @@ func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context
 				derived.OldestDeadline = floor.Expiration
 			}
 		}
-		if header.HLC != (hlc.Timestamp{}) || record.Floors.Barrier != (hlc.Timestamp{}) || floor.HLC != (hlc.Timestamp{}) {
+		if record.Header.HLC != (hlc.Timestamp{}) || record.Floors.Barrier != (hlc.Timestamp{}) || floor.HLC != (hlc.Timestamp{}) {
 			accounting.identities++
 			accounting.identityBytes += causalEdgeEstimatedBytes(key)
 		}
 	}
 	if headers != c.edges.count() || derived.Barriers != census.Barriers || derived.Tombstones != census.Tombstones ||
 		!derived.OldestDeadline.Equal(census.OldestDeadline) {
-		return nil, fmt.Errorf("%w: staged Edge differs from the GraphOnly replay census", graphstore.ErrInvalidRow)
+		return nil, fmt.Errorf("%w: selected Edge differs from the certified causal census", graphstore.ErrInvalidRow)
 	}
 	return accounting, nil
 }
@@ -221,7 +236,7 @@ func matchReplayEdgeFloors[S comparable, T any](ctx context.Context, recovery gr
 // The selected image omitted elapsed D4 at the original export sample.
 // Prune the compatibility heap only after selection, then install accounting
 // proved from the durable rows rather than the remaining heap membership.
-func (c *GraphCache[S, T]) installReplayEdgeCausalAccountingLocked(accounting *replayEdgeCausalAccounting) {
+func (c *GraphCache[S, T]) installSelectedEdgeCausalAccountingLocked(accounting *selectedEdgeCausalAccounting) {
 	for c.edgeTombstoneDeadlines.Len() != 0 {
 		first := c.edgeTombstoneDeadlines.entries[0]
 		if first.deadline.After(accounting.at) {
