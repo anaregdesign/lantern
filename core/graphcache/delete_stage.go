@@ -301,7 +301,8 @@ func (s *stagedEdgeDelete[S, T]) captureBucketUndoLocked() error {
 			return errors.New("graphcache: staged edge dictionary refcount drift")
 		}
 	}
-	if s.storedProjection && s.cache.storage.omitsPermanentIsolatedVertices && len(needed) != 0 {
+	unprojected := s.stored != nil && len(s.stored.unprojected) != 0
+	if s.storedProjection && s.cache.storage.omitsPermanentIsolatedVertices && (len(needed) != 0 || unprojected) {
 		s.undo.retiredEndpoints = make([]retiredEdgeEndpoint[S], 0, len(needed))
 	}
 	return nil

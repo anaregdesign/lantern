@@ -23,6 +23,17 @@ func (c *GraphCache[S, T]) planMaintenanceEndpointReleaseLocked(
 		!store.omitsFiniteIsolatedVertices || store.limitOmittedVertexPayload {
 		return nil, nil
 	}
+	return c.planCertifiedTerminalEndpointReleaseLocked(ctx, snap, gen, topology, appliedTerminal)
+}
+
+func (c *GraphCache[S, T]) planCertifiedTerminalEndpointReleaseLocked(
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, topology terminalEdgeTopology[S],
+	appliedTerminal iter.Seq[graphstore.EdgeKey[S]],
+) ([]S, error) {
+	if topology == nil {
+		return nil, fmt.Errorf("%w: terminal endpoint release requires a writer topology proof", graphstore.ErrInvalidRow)
+	}
+	store := c.storage
 	// A core caller can retain an exact owner independently of publication.
 	// Preserve those descriptors until the owner is acknowledged.
 	release := make([]S, 0)

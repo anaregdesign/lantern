@@ -10,56 +10,73 @@ import (
 
 type settledEdgeHeaderLookup[S comparable] func(EdgeKey[S]) (graphstore.Edge, bool, error)
 
-// An admitted sparse GraphOnly projection may borrow an unprojected Edge
-// from its selected image. The lookup is valid only inside this writer
-// callback, while the publication gate holds the applied roles stable.
+func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
+	store := c.storage
+	return store != nil && store.settledEdgeHeaderLineage != 0 && store.topologyRequired &&
+		store.omitsFiniteIsolatedVertices && !store.limitOmittedVertexPayload &&
+		store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
+}
+
+// Borrow the current writer snapshot, not an earlier read that happens to
+// name the same lineage.
 func (c *GraphCache[S, T]) settledWriterEdgeHeaderLookupLocked(
 	ctx context.Context, snapshot *tarp.Snapshot, generation uint64,
 ) settledEdgeHeaderLookup[S] {
-	store := c.storage
-	lineage := store.settledEdgeHeaderLineage
-	if lineage == 0 || !store.topologyRequired || !store.omitsFiniteIsolatedVertices || store.limitOmittedVertexPayload ||
-		!store.sourceOrderVerified.Load() || !c.readsCertifiedServingEdgeFloorsLocked() {
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() {
 		return nil
 	}
 	return func(key EdgeKey[S]) (header graphstore.Edge, present bool, err error) {
-		physical := graphstore.EdgeKey[S](key)
 		if err := ctx.Err(); err != nil {
 			return header, false, err
 		}
-		if store.hasPendingEdgeFloor(key) || store.hasContributionEdgeDependencyLocked(key) ||
-			store.detachedReset(physical) != nil || c.edges.bucket(key.Tail, key.Head) != nil {
-			return header, false, errStoredEdgeAddNeedsOwner
-		}
-		incidence := &store.pendingProtectedIncidence
-		incidence.mu.RLock()
-		pending := len(incidence.byEndpoint[key.Tail][key]) != 0
-		incidence.mu.RUnlock()
-		if pending {
-			return header, false, errStoredEdgeAddNeedsOwner
-		}
-		err = store.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
-			if view.Lineage() != lineage {
-				return graphstore.ErrGenerationChanged
-			}
-			stats, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view)
-			if err != nil {
-				return err
-			}
-			header, present, err = store.rows.GetEdge(snapshot, generation, physical)
-			if err != nil {
-				return err
-			}
-			if !present {
-				return store.rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical)
-			}
-			if stats.Edges == 0 || stats.NonemptyTails == 0 {
-				return fmt.Errorf("%w: settled Edge differs from its topology census", graphstore.ErrInvalidRow)
-			}
-			return store.rows.CheckIncomingEdge(snapshot, generation, physical)
+		err = c.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
+			header, present, err = c.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
+			return err
 		})
 		return header, present, err
 	}
+}
+
+// The caller owns the graph publication gate and the checked floor cut.
+// A mutation prepared on a read view must recheck this proof on its writer.
+func (c *GraphCache[S, T]) readSettledUnprojectedEdgeHeaderLocked(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S],
+) (graphstore.Edge, bool, error) {
+	store := c.storage
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() || view == nil || view.Database() != store.db ||
+		view.Lineage() != store.settledEdgeHeaderLineage {
+		return graphstore.Edge{}, false, graphstore.ErrGenerationChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return graphstore.Edge{}, false, err
+	}
+	physical := graphstore.EdgeKey[S](key)
+	if store.hasPendingEdgeFloor(key) || store.hasContributionEdgeDependencyLocked(key) ||
+		store.detachedReset(physical) != nil || c.edges.bucket(key.Tail, key.Head) != nil {
+		return graphstore.Edge{}, false, errStoredEdgeAddNeedsOwner
+	}
+	incidence := &store.pendingProtectedIncidence
+	incidence.mu.RLock()
+	pending := len(incidence.byEndpoint[key.Tail][key]) != 0
+	incidence.mu.RUnlock()
+	if pending {
+		return graphstore.Edge{}, false, errStoredEdgeAddNeedsOwner
+	}
+	stats, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view)
+	if err != nil {
+		return graphstore.Edge{}, false, err
+	}
+	header, present, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
+	if err != nil {
+		return graphstore.Edge{}, false, err
+	}
+	if !present {
+		return header, false, store.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical)
+	}
+	if stats.Edges == 0 || stats.NonemptyTails == 0 {
+		return graphstore.Edge{}, false, fmt.Errorf("%w: settled Edge differs from its topology census", graphstore.ErrInvalidRow)
+	}
+	return header, true, store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical)
 }
 
 func checkSettledEdgeHeaderIndexes[S comparable, T any](
