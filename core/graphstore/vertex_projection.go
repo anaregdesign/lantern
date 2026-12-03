@@ -187,14 +187,16 @@ func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], i
 	}
 }
 
-// The expiry watermark owns the final exact key in the graph row range.
+// The watermark owns its exact key. The deadline family owns the final range.
 func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, first []byte) error {
 	watermark, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexExpiryFamily)
 	if err != nil {
 		return err
 	}
 	header := prefixBounds(first[:len(first)-1])
-	for _, bound := range []scanBounds{{header.lower, first}, {append(watermark, 0), header.upper}} {
+	deadline := vertexDeadlinePrefix(gen, rowcodec.VertexTombstoneDeadlineFamily)
+	_, deadlineEnd := tarp.PrefixRange(deadline)
+	for _, bound := range []scanBounds{{header.lower, first}, {append(watermark, 0), deadline}, {deadlineEnd, header.upper}} {
 		for _, err := range snap.KeysRange(ctx, bound.lower, bound.upper) {
 			if err != nil {
 				return err
@@ -202,7 +204,10 @@ func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint6
 			return fmt.Errorf("%w: unknown graph row family", ErrInvalidRow)
 		}
 	}
-	_, err = VertexExpiryWatermark(ctx, snap, gen)
+	if _, err := VertexExpiryWatermark(ctx, snap, gen); err != nil {
+		return err
+	}
+	_, err = vertexDeadlineReady(ctx, snap, gen)
 	return err
 }
 

@@ -184,12 +184,17 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if validate != nil {
-		snap, err := db.raw.Snapshot()
-		if err != nil {
+	snap, err := db.raw.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	if g.graphSeal != generationGraphVerified {
+		if err := verifyVertexDeadlines(ctx, snap, g.id, true); err != nil {
 			return err
 		}
-		defer snap.Close()
+	}
+	if validate != nil {
 		if err := validate(db.head.active, g.id, snap); err != nil {
 			return err
 		}
@@ -208,7 +213,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	db.pinMu.Lock()
 	db.publishing = g.id
 	db.pinMu.Unlock()
-	err := db.commit(next, &tarp.WriteBatch{})
+	err = db.commit(next, &tarp.WriteBatch{})
 	db.pinMu.Lock()
 	if err == nil {
 		db.lineage = g.id

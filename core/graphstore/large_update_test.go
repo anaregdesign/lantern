@@ -163,7 +163,7 @@ func TestUpdateRowsSegmentBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := openDB(raw, dir, node, true)
+			db, err := openDB(t.Context(), raw, dir, node, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -230,7 +230,7 @@ func TestUpdateRowsCoalescesAbsentDeletesBeforeGenerationCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(raw, dir, node, true)
+	db, err := openDB(t.Context(), raw, dir, node, true)
 	if err != nil {
 		t.Fatal(err)
 	}

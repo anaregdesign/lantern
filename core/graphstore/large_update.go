@@ -6,8 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"iter"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
@@ -47,9 +51,14 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	if err != nil {
 		return err
 	}
-	batch := boundedUpdate{generation: db.head.active, sizer: sizer}
+	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap}
 	if err := prepare(db.head.active, snap, &batch); err != nil {
 		return err
+	}
+	if !batch.oversized && batch.err == nil {
+		if err := batch.finishVertexDeadlines(ctx, snap); err != nil {
+			return err
+		}
 	}
 	if !batch.oversized && batch.err == nil {
 		if err := batch.topology.Apply(ctx, snap, db.head.active, &batch); err != nil {
@@ -73,6 +82,7 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	}
 	batch.batch = tarp.WriteBatch{}
 	batch.topology = topology.Changes{}
+	batch.vertexDeadlines = nil
 	plan := newRowUpdate(ctx, db.head.active, db.planDir)
 	defer func() {
 		if err := plan.sorter.Close(); err != nil {
@@ -88,6 +98,12 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	}
 	if plan.err != nil {
 		return plan.err
+	}
+	if err := plan.sorter.Seal(); err != nil {
+		return err
+	}
+	if err := plan.finishVertexDeadlines(ctx, snap, db.planDir); err != nil {
+		return err
 	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err
@@ -240,27 +256,64 @@ func canReplaceStagedLimit(err error) bool {
 // Ordinary requests write directly into Tarp's owned batch arena. Only
 // oversized requests need a sorted plan for staged publication.
 type boundedUpdate struct {
-	generation uint64
-	batch      tarp.WriteBatch
-	sizer      tarp.WriteBatchSizer
-	topology   topology.Changes
-	graphBytes uint64
-	oversized  bool
-	err        error
+	generation      uint64
+	batch           tarp.WriteBatch
+	sizer           tarp.WriteBatchSizer
+	topology        topology.Changes
+	vertexDeadlines map[string]rowrun.Edit // final primary D4 effects
+	deadlineChecked bool
+	deadlineReady   bool
+	ctx             context.Context
+	snapshot        *tarp.Snapshot
+	graphBytes      uint64
+	oversized       bool
+	err             error
 }
 
 func (b *boundedUpdate) Put(k, v []byte) {
 	if b.fits(k, v) {
 		b.batch.Put(k, v)
 		b.topology.Note(k, true)
+		b.noteVertexDeadline(k, v, false)
 	}
 }
 func (b *boundedUpdate) Delete(k []byte) {
 	if b.fits(k, nil) {
 		b.batch.Delete(k)
 		b.topology.Note(k, false)
+		b.noteVertexDeadline(k, nil, true)
 	}
 }
+func (b *boundedUpdate) noteVertexDeadline(k, v []byte, remove bool) {
+	if k[0] != rowcodec.GraphDomain || k[9] != byte(VertexTombstone) {
+		return
+	}
+	if !b.deadlineChecked {
+		b.deadlineChecked = true
+		b.deadlineReady, b.err = vertexDeadlineReady(b.ctx, b.snapshot, b.generation)
+	}
+	if !b.deadlineReady {
+		return
+	}
+	if b.vertexDeadlines == nil {
+		b.vertexDeadlines = make(map[string]rowrun.Edit)
+	}
+	b.vertexDeadlines[string(k)] = rowrun.Edit{Value: bytes.Clone(v), Deleted: remove}
+}
+
+func (b *boundedUpdate) finishVertexDeadlines(ctx context.Context, snap *tarp.Snapshot) error {
+	for _, key := range slices.Sorted(maps.Keys(b.vertexDeadlines)) {
+		edit := b.vertexDeadlines[key]
+		if err := stageVertexDeadline(ctx, snap, b.generation, b, []byte(key), edit.Value, edit.Deleted); err != nil {
+			return err
+		}
+		if b.oversized || b.err != nil {
+			return b.err
+		}
+	}
+	return nil
+}
+
 func (b *boundedUpdate) fits(k, v []byte) bool {
 	if b.err != nil || b.oversized {
 		return false
@@ -305,6 +358,46 @@ func newRowUpdate(ctx context.Context, generation uint64, directory string) rowU
 	return rowUpdate{generation: generation, sorter: rowrun.New(ctx, directory, storageOptions().MaxRecordBytes)}
 }
 
+func (p *rowUpdate) finishVertexDeadlines(ctx context.Context, snap *tarp.Snapshot, dir string) (result error) {
+	ready, err := vertexDeadlineReady(ctx, snap, p.generation)
+	if err != nil || !ready {
+		return err
+	}
+	deltas := newRowUpdate(ctx, p.generation, dir)
+	defer func() { result = errors.Join(result, deltas.sorter.Close()) }()
+	prefix := string(vertexDeadlinePrefix(p.generation, byte(VertexTombstone)))
+	for row, err := range p.sorter.Rows() {
+		if err != nil {
+			return err
+		}
+		if row.Key < prefix {
+			continue
+		}
+		if !strings.HasPrefix(row.Key, prefix) {
+			break
+		}
+		if err := stageVertexDeadline(ctx, snap, p.generation, &deltas, []byte(row.Key), row.Value, row.Deleted); err != nil {
+			return err
+		}
+		if deltas.err != nil {
+			return deltas.err
+		}
+	}
+	if err := deltas.sorter.Seal(); err != nil {
+		return err
+	}
+	for row, err := range deltas.sorter.Rows() {
+		if err != nil {
+			return err
+		}
+		p.set([]byte(row.Key), row.Value, row.Deleted)
+		if p.err != nil {
+			return p.err
+		}
+	}
+	return ctx.Err()
+}
+
 func (p *rowUpdate) Put(key, value []byte) { p.set(key, value, false) }
 func (p *rowUpdate) Delete(key []byte)     { p.set(key, nil, true) }
 
@@ -346,6 +439,11 @@ func (p *rowUpdate) effectiveRows(ctx context.Context, snap *tarp.Snapshot) iter
 // The caller holds the writer gate. Only the last commit changes the logical
 // revision. Interrupted copies remain unreachable and are reclaimed on reopen.
 func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate, next manifest) error {
+	deadlinesReady, err := vertexDeadlineReady(ctx, snap, p.generation)
+	if err != nil {
+		return err
+	}
+	deadlinePrefix := vertexDeadlinePrefix(p.generation, rowcodec.VertexTombstoneDeadlineFamily)
 	allocation := db.head
 	if allocation.allocated == math.MaxUint64 {
 		return errors.New("graphstore: exhausted generation IDs")
@@ -363,6 +461,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 	write := func(oldKey, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Active startup can recover an interrupted build. A replacement
+		// generation copies only certified projection rows.
+		if !deadlinesReady && bytes.HasPrefix(oldKey, deadlinePrefix) {
+			return nil
 		}
 		if chunk.batch.Len() >= 512 || chunk.bytes+uint64(len(oldKey))+uint64(len(value))+48 > 1<<20 && chunk.batch.Len() != 0 {
 			if err := db.apply(&chunk.batch); err != nil {

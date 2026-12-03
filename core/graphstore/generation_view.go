@@ -163,6 +163,8 @@ func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 			marker, err = hasIncomingEdgeIndex(v.snapshot, v.generation)
 		case rowcodec.SourceOrderFamily:
 			marker, err = v.hasSourceOrder()
+		case rowcodec.VertexTombstoneDeadlineFamily:
+			marker, err = vertexDeadlineReady(ctx, v.snapshot, v.generation)
 		case rowcodec.TopologyFamily:
 			var stats TopologyStats
 			stats, marker, err = topology.ReadStats(v.snapshot, v.generation)
