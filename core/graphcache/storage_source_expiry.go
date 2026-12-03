@@ -15,18 +15,19 @@ type storedSourceExpiryPlan[S comparable] struct {
 }
 
 type storedSourceExpiryBucket[S comparable] struct {
-	key          EdgeKey[S]
-	header       graphstore.Edge
-	projection   *weight
-	retiredAt    time.Time
-	before, drop int
+	key                EdgeKey[S]
+	header             graphstore.Edge
+	projection         *weight
+	settledUnprojected bool
+	retiredAt          time.Time
+	before, drop       int
 }
 
 // Each effect already names the Source row revalidated by GraphStore on the
 // writer cut. Verify its retained Edge once for the whole bounded chunk.
 // A settled Contribution Delete can own a physical Source without a bucket.
 func (c *GraphCache[S, T]) planStoredSourceExpiryLocked(
-	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects []graphstore.SourceExpiry[S],
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects []graphstore.SourceExpiry[S], lookup settledEdgeHeaderLookup[S],
 ) (storedSourceExpiryPlan[S], error) {
 	var plan storedSourceExpiryPlan[S]
 	if len(effects) == 0 {
@@ -50,7 +51,7 @@ func (c *GraphCache[S, T]) planStoredSourceExpiryLocked(
 		key := EdgeKey[S](effect.Key)
 		index, found := byKey[key]
 		if !found {
-			bucket, err := c.planStoredSourceExpiryBucketLocked(snap, gen, key)
+			bucket, err := c.planStoredSourceExpiryBucketLocked(snap, gen, key, lookup)
 			if err != nil {
 				return plan, err
 			}
@@ -63,6 +64,9 @@ func (c *GraphCache[S, T]) planStoredSourceExpiryLocked(
 			return plan, fmt.Errorf("%w: expired Source exceeds its writer Edge ordinal", graphstore.ErrInvalidRow)
 		}
 		bucket.drop++
+		if bucket.settledUnprojected {
+			continue
+		}
 		if bucket.projection == nil {
 			expiration := effect.Source.Source.Expiration
 			if expiration.IsZero() || expiration.After(bucket.retiredAt) {
@@ -77,7 +81,7 @@ func (c *GraphCache[S, T]) planStoredSourceExpiryLocked(
 }
 
 func (c *GraphCache[S, T]) planStoredSourceExpiryBucketLocked(
-	snap *tarp.Snapshot, gen uint64, key EdgeKey[S],
+	snap *tarp.Snapshot, gen uint64, key EdgeKey[S], lookup settledEdgeHeaderLookup[S],
 ) (storedSourceExpiryBucket[S], error) {
 	store := c.storage
 	bucket := storedSourceExpiryBucket[S]{key: key}
@@ -108,7 +112,18 @@ func (c *GraphCache[S, T]) planStoredSourceExpiryBucketLocked(
 		return bucket, nil
 	}
 	if projection == nil {
-		return bucket, fmt.Errorf("%w: expired Source has no applied Edge owner", graphstore.ErrInvalidRow)
+		if lookup == nil {
+			return bucket, fmt.Errorf("%w: expired Source has no applied Edge owner", graphstore.ErrInvalidRow)
+		}
+		settled, present, err := lookup(key)
+		if err != nil {
+			return bucket, err
+		}
+		if !present || settled != header {
+			return bucket, fmt.Errorf("%w: expired Source differs from its settled Edge header", graphstore.ErrInvalidRow)
+		}
+		bucket.settledUnprojected = true
+		return bucket, nil
 	}
 
 	applied := c.appliedEdgeHeaderLocked(key, projection)
@@ -124,8 +139,8 @@ func (c *GraphCache[S, T]) planStoredSourceExpiryBucketLocked(
 
 func (c *GraphCache[S, T]) installStoredSourceExpiryLocked(plan storedSourceExpiryPlan[S]) error {
 	for _, edit := range plan.buckets {
-		// Nonresident retirements require no compatibility update. The header
-		// remains owned until the separate terminal Edge chunk removes it.
+		// Unprojected headers and C2 retirements have no compatibility
+		// count. The separate terminal Edge chunk still owns the header.
 		if edit.projection == nil {
 			continue
 		}

@@ -67,9 +67,10 @@ type storageMaintenance struct {
 }
 
 type storedEdgeRetirement[S comparable] struct {
-	key        EdgeKey[S]
-	causal     edgeCausalOverlay
-	projection *weight
+	key                EdgeKey[S]
+	causal             edgeCausalOverlay
+	projection         *weight
+	settledUnprojected bool
 }
 
 type onlineExpiryProjection[S comparable] struct {
@@ -145,7 +146,7 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 }
 
 func (c *GraphCache[S, T]) installStartupExpiryLocked(effects graphstore.ExpiryEffects[S]) {
-	retirements, err := c.planEdgeRetirementsLocked(effects.Edges)
+	retirements, err := c.planEdgeRetirementsLocked(effects.Edges, nil)
 	if err != nil {
 		_ = c.storage.fence(err)
 		return
@@ -691,7 +692,8 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		if err != nil {
 			return err
 		}
-		retirement, err = c.planEdgeRetirementLocked(effect, false)
+		lookup := c.settledWriterEdgeHeaderLookupLocked(ctx, snap, gen)
+		retirement, err = c.planEdgeRetirementLocked(effect, false, lookup)
 		if err != nil || !retirement.causal.before.present {
 			return err
 		}
@@ -928,11 +930,12 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects graphstore.ExpiryEffects[S], ownsSettledGraph bool,
 ) (onlineExpiryProjection[S], error) {
-	projection, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects)
+	lookup := c.settledWriterEdgeHeaderLookupLocked(ctx, snap, gen)
+	projection, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects, lookup)
 	if err != nil {
 		return projection, err
 	}
-	projection.sources, err = c.planStoredSourceExpiryLocked(ctx, snap, gen, effects.Sources)
+	projection.sources, err = c.planStoredSourceExpiryLocked(ctx, snap, gen, effects.Sources, lookup)
 	if err != nil {
 		return projection, err
 	}
@@ -971,15 +974,15 @@ func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 }
 
 func (c *GraphCache[S, T]) checkExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) error {
-	_, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects)
+	_, err := c.checkExpiryEffectsAndEdgeDeadlinesLocked(effects, nil)
 	return err
 }
 
-func (c *GraphCache[S, T]) planEdgeRetirementsLocked(effects []graphstore.EdgeExpiry[S]) ([]storedEdgeRetirement[S], error) {
+func (c *GraphCache[S, T]) planEdgeRetirementsLocked(effects []graphstore.EdgeExpiry[S], lookup settledEdgeHeaderLookup[S]) ([]storedEdgeRetirement[S], error) {
 	retirements := make([]storedEdgeRetirement[S], 0, len(effects))
 	var omitted int
 	for _, effect := range effects {
-		retirement, err := c.planEdgeRetirementLocked(effect, c.storage.recoveryExpired)
+		retirement, err := c.planEdgeRetirementLocked(effect, c.storage.recoveryExpired, lookup)
 		if err != nil {
 			return nil, err
 		}
@@ -994,9 +997,9 @@ func (c *GraphCache[S, T]) planEdgeRetirementsLocked(effects []graphstore.EdgeEx
 	return retirements, nil
 }
 
-func (c *GraphCache[S, T]) checkExpiryEffectsAndEdgeDeadlinesLocked(effects graphstore.ExpiryEffects[S]) (onlineExpiryProjection[S], error) {
+func (c *GraphCache[S, T]) checkExpiryEffectsAndEdgeDeadlinesLocked(effects graphstore.ExpiryEffects[S], lookup settledEdgeHeaderLookup[S]) (onlineExpiryProjection[S], error) {
 	var projection onlineExpiryProjection[S]
-	retirements, err := c.planEdgeRetirementsLocked(effects.Edges)
+	retirements, err := c.planEdgeRetirementsLocked(effects.Edges, lookup)
 	if err != nil {
 		return projection, err
 	}
@@ -1097,7 +1100,7 @@ func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(retirements []storedEd
 // The writer owns the exact retained header and floors. Check the existing
 // projection once on that cut and keep only its identity for removal after
 // commit. Startup and acknowledged C2 can already own a logical absence.
-func (c *GraphCache[S, T]) planEdgeRetirementLocked(effect graphstore.EdgeExpiry[S], allowNormalized bool) (storedEdgeRetirement[S], error) {
+func (c *GraphCache[S, T]) planEdgeRetirementLocked(effect graphstore.EdgeExpiry[S], allowNormalized bool, lookup settledEdgeHeaderLookup[S]) (storedEdgeRetirement[S], error) {
 	key := EdgeKey[S](effect.Key)
 	bucket := c.edges.bucket(key.Tail, key.Head)
 	before := edgeCausalPreimage{
@@ -1131,7 +1134,16 @@ func (c *GraphCache[S, T]) planEdgeRetirementLocked(effect graphstore.EdgeExpiry
 			return storedEdgeRetirement[S]{}, errStoredEdgeAddNeedsOwner
 		}
 		applied := c.appliedEdgeHeaderLocked(key, bucket)
-		if !applied.agreesWithCommitted(before.header, before.present) {
+		if applied.kind == appliedEdgeUnprojected && lookup != nil {
+			header, present, err := lookup(key)
+			if err != nil {
+				return storedEdgeRetirement[S]{}, err
+			}
+			if !present || header != before.header {
+				return storedEdgeRetirement[S]{}, fmt.Errorf("%w: retirement differs from its settled Edge header", graphstore.ErrInvalidRow)
+			}
+			plan.settledUnprojected = true
+		} else if !applied.agreesWithCommitted(before.header, before.present) {
 			return storedEdgeRetirement[S]{}, fmt.Errorf("%w: reclaimed Edge differs from the applied topology", graphstore.ErrInvalidRow)
 		}
 		return plan, nil
@@ -1168,7 +1180,7 @@ func (c *GraphCache[S, T]) installEdgeExpiryLocked(retirement storedEdgeRetireme
 		c.storage.installContributionEdgeRetirementLocked(key, retirement.causal.after, retirement.causal.after, time.Time{})
 		return nil
 	}
-	if c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
+	if !retirement.settledUnprojected && c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
 		return fmt.Errorf("%w: retired Edge is missing from the applied topology", graphstore.ErrInvalidRow)
 	}
 	if c.storage.startupEdgeFloors == nil {

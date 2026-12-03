@@ -93,6 +93,10 @@ type storageResidency[S comparable, T any] struct {
 	hasDetachedReset atomic.Bool
 	detachedMu       sync.RWMutex
 	detachedResets   map[graphstore.EdgeKey[S]]*weight
+
+	// A sparse Edge projection may only borrow headers from its admitted
+	// selected image. Serving startup currently installs the complete projection.
+	settledEdgeHeaderLineage uint64
 }
 
 func (s *storageResidency[S, T]) retainLargeVertexDescriptor(key S, retain bool) {
