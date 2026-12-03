@@ -177,7 +177,7 @@ func (p *stagedPublication) admitLocal(ctx context.Context, store *mutationrecei
 	}
 	if s.clock != nil && s.log != nil {
 		p.origin = s.clock.NodeID()
-		p.seq = s.origins.LocalSeq(p.origin) + 1
+		p.seq = s.localOriginSequence() + 1
 	}
 	return nil, nil
 }
@@ -301,13 +301,18 @@ func (s *Executor) commitStagedMutationLocked(
 		_, err = s.log.CommitWithPostRingPublication(op, ts, release)
 	} else {
 		relay := s.runtime.tarp
+		attempt, openErr := s.beginNativeOriginWALAttempt(context.Background(), op)
+		if openErr != nil {
+			return classifyPublication(openErr), openErr
+		}
+		defer func() { attempt.finish(err) }()
 		write := func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
 			if wal != relay || rows == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return relay.writeWithApplyWindow(entry, rows, window)
+			return relay.writeWithApplyWindow(entry, rows, window, &attempt.prepared)
 		}
-		_, err = s.log.CommitPrepared(op, ts, write, release)
+		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))
 	}
 	disposition := classifyPublication(err)
 	if disposition.requiresRecovery() {
@@ -378,13 +383,37 @@ type stagedGraph interface {
 	Abort()
 }
 
+// Ordinary native WAL admission checks the certified durable preimage. The
+// resident projection still follows release so older recovery readers can
+// borrow it, but it cannot authorize or prevent a native advance.
+func (s *Executor) stagePublicationOrigin(ctx context.Context, id hlc.NodeID, seq uint64, ts hlc.Timestamp) (*originRowStage, error) {
+	native := s.runtime != nil && s.runtime.tarp != nil
+	refused := func() error {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("could not stage contiguous origin %x seq %d", id, seq))
+	}
+	if native {
+		if err := ctx.Err(); err != nil {
+			return nil, rpcwire.ContextError(err)
+		}
+		admitted := s.replicationCutMu.admittedOrigin
+		if !admitted.owns(id[:], seq) || admitted.prior.view == nil {
+			return nil, refused()
+		}
+	}
+	stage, ok := s.origins.stage(id, seq, ts, !native)
+	if !ok {
+		return nil, refused()
+	}
+	return stage, nil
+}
+
 // publishGraph commits an already-staged receipt-less effect with its origin
 // and relay. The caller owns the publication cut and staged graph.
 func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 	m := effect.GraphMutation()
-	origin, ok := p.service.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
-	if !ok {
-		return connect.NewError(connect.CodeInternal, errors.New("staged graph effect has no contiguous origin position"))
+	origin, err := p.service.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
+	if err != nil {
+		return err
 	}
 	defer origin.Abort()
 	if err := ctx.Err(); err != nil {
@@ -425,10 +454,9 @@ func (p *stagedPublication) publishReceipt(
 	prepare func() error, pending *pendingMutation,
 ) error {
 	p.mark(ctx, "stage_origin")
-	origin, ok := p.service.origins.stageNext(ts.NodeID, seq, ts)
-	if !ok {
-		return connect.NewError(connect.CodeInternal,
-			fmt.Errorf("receipt could not stage contiguous origin %x seq %d", ts.NodeID, seq))
+	origin, err := p.service.stagePublicationOrigin(ctx, ts.NodeID, seq, ts)
+	if err != nil {
+		return err
 	}
 	defer origin.Abort()
 	if err := ctx.Err(); err != nil {
@@ -457,6 +485,9 @@ func (p *stagedPublication) publishReceipt(
 		return err
 	}
 	if pending != nil {
+		// The release precedes clock restoration, which can still fault the
+		// runtime without rolling back a committed Origin.
+		pending.released = true
 		if p.peerFloor != (hlc.Timestamp{}) {
 			if err := p.service.clock.RestoreFloor(p.peerFloor); err != nil {
 				p.service.markReceiptCommitFaultLocked()

@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"testing"
@@ -14,6 +15,61 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
+	ctx := t.Context()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = before.Close() }()
+	beforeSeq, _ := rt.log.LastSeq()
+	finish, err := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = finish(false) }()
+	peer := hlc.NodeID{0x22}
+	stamp := hlc.Timestamp{WallNs: 1000, NodeID: peer}
+	if err := s.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): 3}, stamp); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.prepareTarpGraphSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := prepared.projection.target
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		w.Put(tarpOriginKey(gen, peer), encodeTarpOrigin(4, stamp))
+		return nil
+	}); !errors.Is(err, graphstore.ErrGenerationServiceSealed) {
+		t.Fatalf("changed the prepared Snapshot's Origin row: %v", err)
+	}
+	prepared.origins.seal = tarpSealedOrigins{}
+	var denied *mutationlog.DefiniteWALAbort
+	s.replicationCutMu.Lock()
+	_, err = s.publishTarpGraphSnapshot(ctx, prepared, func() error { return nil })
+	s.replicationCutMu.Unlock()
+	if !errors.As(err, &denied) {
+		t.Fatalf("selected a Snapshot without its positive Origin certification: %v", err)
+	}
+	if after, _ := rt.log.LastSeq(); after != beforeSeq || s.LocalSeq(peer) != 0 {
+		t.Fatal("uncertified Snapshot changed the selected cut or recovery projection")
+	}
+	if err := rt.GraphStore().WithReadView(func(after *graphstore.ReadView) error {
+		if after.Generation != before.Generation || after.Revision != before.Revision {
+			t.Fatal("uncertified Snapshot moved the physical generation")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestTarpGenerationDigestWithGraphComparison(t *testing.T) {
 	ctx := t.Context()

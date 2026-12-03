@@ -72,8 +72,8 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		}
 		view = pinned
 		sampledAt = time.Now()
-		local, _ := s.log.LastSeq()
-		cut := tarpPublishedOriginCut{relay: s.runtime.tarp, view: view, relayTip: local}
+		cut := owner.publishedOriginsOn(view)
+		local := cut.relayTip
 		durable, err := cut.manifest(ctx)
 		if err != nil {
 			return err

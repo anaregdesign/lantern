@@ -137,9 +137,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
-	origin, ok := s.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
-	if !ok {
-		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("staged Edge Add could not reserve its origin sequence"))
+	origin, err := s.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer origin.Abort()
 	err = publication.commit(effect, ts, nil, stage.Commit, origin, stage)
@@ -466,7 +466,7 @@ func (s *Executor) anyPendingOwnedEdgeReset(match func(graphcache.EdgeKey[string
 
 func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool) bool {
 	overlaps := func(pending *pendingMutation) bool {
-		if pending == nil || !pending.applied || !pending.faulted {
+		if pending == nil || !pending.applied || !pending.faulted || pending.released {
 			return false
 		}
 		return match(pending.walOp)
@@ -474,7 +474,28 @@ func (s *Executor) anyPendingGraphEffect(match func(mutationlog.MutationOp) bool
 	if overlaps(s.pendingLocalMutation) {
 		return true
 	}
+	if s.runtime != nil && s.runtime.tarp != nil {
+		covered := 0
+		if local := s.pendingLocalMutation; local != nil && local.applied && local.faulted &&
+			!local.released && local.originProof != nil && local.originProof.err == nil {
+			covered++
+		}
+		for origin := range s.pendingGraphOwners {
+			if owner := s.provedPeerGraphOwner(origin); owner != nil {
+				if overlaps(owner) {
+					return true
+				}
+				covered++
+			}
+		}
+		if covered == s.publicationFaultCount {
+			return false
+		}
+	}
 	for origin, queue := range s.pendingMutations {
+		if s.provedPeerGraphOwner(origin) != nil {
+			continue
+		}
 		if overlaps(queue[s.origins.LocalSeq(origin)+1]) {
 			return true
 		}

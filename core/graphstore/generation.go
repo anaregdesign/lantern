@@ -38,6 +38,8 @@ type Generation struct {
 	db               *DB
 	id, baseRevision uint64
 	graphSeal        generationGraphSeal // guarded by db.mu
+	frozenService    serviceFamilySet    // guarded by db.mu
+	verifiedService  serviceFamilySet    // guarded by db.mu
 }
 
 // ID returns the physical generation assigned to this image.
@@ -85,11 +87,12 @@ func (db *DB) BeginGeneration() (*Generation, error) {
 }
 
 type generationWriter struct {
-	id    uint64
-	batch tarp.WriteBatch
-	bytes uint64
-	err   error
-	graph bool
+	id      uint64
+	batch   tarp.WriteBatch
+	bytes   uint64
+	err     error
+	graph   bool
+	service serviceFamilySet
 }
 
 // Keep a generation chunk bounded independently of Tarp's physical segment target.
@@ -113,8 +116,15 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == rowcodec.GraphDomain || key[9] == vertexTombstoneRevisionFamily ||
-		key[9] == contributionTombstoneRevisionFamily || key[9] == edgeTombstoneRevisionFamily || key[9] == edgeFloorCensusFamily
+	if key[0] == rowcodec.GraphDomain {
+		w.graph = true
+	} else {
+		family := key[9]
+		w.service.add(family)
+		w.graph = w.graph || family == vertexTombstoneRevisionFamily ||
+			family == contributionTombstoneRevisionFamily || family == edgeTombstoneRevisionFamily ||
+			family == edgeFloorCensusFamily
+	}
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
@@ -155,6 +165,9 @@ func (g *Generation) Apply(prepare func(uint64, Writer) error) error {
 func (g *Generation) applyWriterLocked(writer *generationWriter) error {
 	if g.graphSeal != generationGraphOpen && writer.graph {
 		return ErrGenerationGraphSealed
+	}
+	if g.frozenService.overlaps(writer.service) {
+		return ErrGenerationServiceSealed
 	}
 	return g.db.apply(&writer.batch)
 }
@@ -269,6 +282,9 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	}
 	if g.graphSeal == generationGraphFrozen {
 		return ErrGenerationGraphUnverified
+	}
+	if g.frozenService != g.verifiedService {
+		return ErrGenerationServiceUnverified
 	}
 	if err := ctx.Err(); err != nil {
 		return err

@@ -1,0 +1,507 @@
+package dataruntime
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestTarpOriginProofCommitsWALAndKeepsPinnedMembership(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	rt, s := openTarpTestRuntime(t, dir, 16)
+	ids := []hlc.NodeID{
+		{0x80}, {0: 0x10, 15: 0x03}, {0: 0x10, 15: 0x01}, {0: 0x10, 15: 0x02}, {0x40},
+	}
+	missing := hlc.NodeID{0: 0x10, 15: 0x04}
+	put := func(id hlc.NodeID, seq uint64) error {
+		mutation := observationMutation(id, seq)
+		mutation.GetOp().GetPutVertex().GetVertex().Key = hex.EncodeToString(id[:])
+		return s.ApplyMutation(ctx, mutation)
+	}
+	empty, err := rt.tarp.db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, _, err := traceTarpOriginProof(ctx, empty.Snapshot, empty.Generation, tarpOriginProofRef{}, missing); err != nil || row != (OriginState{}) {
+		t.Fatalf("empty proof = %+v, %v", row, err)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if err := put(id, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := ids[2]
+	check := func(view *graphstore.ReadView, seq uint64) tarpOriginProofRef {
+		t.Helper()
+		cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cut.origins != uint64(len(ids)) {
+			t.Fatalf("proof Origin count = %d", cut.origins)
+		}
+		for _, id := range ids {
+			row, _, err := traceTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.originProof, id)
+			want := uint64(1)
+			if id == last {
+				want = seq
+			}
+			if err != nil || row.Origin != id || row.LastSeq != want || row.LastHLC != hlcFromProto(observationMutation(id, want).GetHlc()) {
+				t.Fatalf("proof for %x = %+v, %v; want seq %d", id, row, err, want)
+			}
+		}
+		if row, _, err := traceTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.originProof, missing); err != nil || row != (OriginState{}) {
+			t.Fatalf("proof for absent Origin = %+v, %v", row, err)
+		}
+		forks := 0
+		for _, err := range view.Snapshot.KeysPrefix(ctx, tarpServiceKey(view.Generation, tarpOriginProofFork)) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			forks++
+		}
+		if forks != len(ids)-1 {
+			t.Fatalf("compressed proof retained %d forks for %d leaves", forks, len(ids))
+		}
+		return cut.originProof
+	}
+	pinned, err := rt.tarp.db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinned.Close() }()
+	oldRoot := check(pinned, 1)
+	aborted := errors.New("abort after staging the Origin proof")
+	if err := rt.tarp.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+		cut, err := rt.tarp.readCut(snap, gen)
+		if err != nil {
+			return err
+		}
+		_, path, err := traceTarpOriginProof(ctx, snap, gen, cut.originProof, missing)
+		if err != nil {
+			return err
+		}
+		cut.originProof = path.stage(batch, gen, missing, encodeTarpOrigin(1, hlc.Timestamp{WallNs: 1, NodeID: missing}))
+		cut.origins++
+		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(rt.namespaceFormat))
+		return aborted
+	}); !errors.Is(err, aborted) {
+		t.Fatalf("prepared Origin write = %v, want abort", err)
+	}
+	if err := rt.tarp.db.WithReadView(func(view *graphstore.ReadView) error {
+		if check(view, 1) != oldRoot {
+			t.Fatal("aborted Origin write changed the selected root")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(last, 2); err != nil {
+		t.Fatal(err)
+	}
+	if check(pinned, 1) != oldRoot {
+		t.Fatal("ordinary WAL changed the old pinned Origin proof")
+	}
+	var freshRoot tarpOriginProofRef
+	if err := rt.tarp.db.WithReadView(func(view *graphstore.ReadView) error {
+		freshRoot = check(view, 2)
+		return nil
+	}); err != nil || freshRoot == oldRoot {
+		t.Fatalf("Origin root did not change atomically with the WAL: %v", err)
+	}
+	if err := pinned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, _ = openTarpTestRuntime(t, dir, 16)
+	if err := rt.tarp.db.WithReadView(func(view *graphstore.ReadView) error {
+		if check(view, 2) != freshRoot {
+			t.Fatal("reopen changed the certified Origin proof")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTarpOriginProofRejectsSubstitutedPrimaryAndInvalidFork(t *testing.T) {
+	for _, fault := range []string{"same-seq HLC", "same-count substitution", "fork"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, s := openTarpTestRuntime(t, dir, 16)
+			local, peer, substitute := rt.NodeID(), hlc.NodeID{0x80}, hlc.NodeID{0x40}
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "local"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ApplyMutation(ctx, observationMutation(peer, 1)); err != nil {
+				t.Fatal(err)
+			}
+			previous, _ := s.origins.rowAndCount(local)
+			if err := rt.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := rt.tarp.readCut(snap, gen)
+				if err != nil {
+					return err
+				}
+				switch fault {
+				case "same-seq HLC":
+					changed := previous.hlc
+					changed.Logical++
+					batch.Put(tarpOriginKey(gen, local), encodeTarpOrigin(previous.seq, changed))
+				case "same-count substitution":
+					batch.Delete(tarpOriginKey(gen, local))
+					batch.Put(tarpOriginKey(gen, substitute), encodeTarpOrigin(1, hlc.Timestamp{WallNs: 1, NodeID: substitute}))
+				case "fork":
+					batch.Delete(tarpOriginForkKey(gen, cut.originProof))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.tarp.db.WithReadView(func(view *graphstore.ReadView) error {
+				cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+				if err != nil {
+					return err
+				}
+				for _, id := range []hlc.NodeID{local, substitute} {
+					if id == substitute && fault != "same-count substitution" {
+						continue
+					}
+					if _, _, err := traceTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.originProof, id); !errors.Is(err, errInvalidTarpOriginProof) {
+						t.Fatalf("corrupt proof for %x = %v", id, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if fault != "fork" {
+				if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+					t.Fatalf("unproved healthy Origin cursor = %v, %v", cursor, err)
+				}
+			}
+			before := rt.tarp.db.CommittedRevision()
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "must remain uncommitted"}}); !errors.Is(err, errInvalidTarpOriginProof) ||
+				rt.tarp.db.CommittedRevision() != before {
+				t.Fatalf("corrupt Origin admitted a WAL commit: %v", err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+			reopened, err := OpenGraphDatabase(ctx, dir, local, graph, mutationlog.Options{Capacity: 16}, "")
+			if reopened != nil || !errors.Is(err, errInvalidTarpOriginProof) {
+				t.Fatalf("reopen accepted corrupt Origin proof: %v, %v", reopened != nil, err)
+			}
+		})
+	}
+}
+
+func TestTarpOriginProofRequiresTheAcknowledgedRoot(t *testing.T) {
+	ctx := t.Context()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	local := rt.NodeID()
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "local"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyMutation(ctx, observationMutation(hlc.NodeID{0x80}, 1)); err != nil {
+		t.Fatal(err)
+	}
+	var acknowledged tarpOriginProofRef
+	var forgedHLC hlc.Timestamp
+	if err := rt.tarp.db.WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+		acknowledged = cut.originProof
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.tarp.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+		cut, err := rt.tarp.readCut(snap, gen)
+		if err != nil {
+			return err
+		}
+		row, path, err := traceTarpOriginProof(ctx, snap, gen, acknowledged, local)
+		if err != nil {
+			return err
+		}
+		row.LastHLC.Logical++
+		forgedHLC = row.LastHLC
+		cut.originProof = path.stage(batch, gen, local, encodeTarpOrigin(row.LastSeq, row.LastHLC))
+		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(rt.namespaceFormat))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.tarp.db.WithReadView(func(view *graphstore.ReadView) error {
+		forged, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, forged, nil); err != nil {
+			t.Fatalf("fixture did not produce a self-consistent unacknowledged proof: %v", err)
+		}
+		if _, _, err := traceTarpOriginProof(ctx, view.Snapshot, view.Generation, acknowledged, local); !errors.Is(err, errInvalidTarpOriginProof) {
+			t.Fatalf("acknowledged root accepted a rewritten primary, forks and manifest: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Even a matching in-process mirror cannot attest a byte-identical
+	// relay position whose durable Origin root was never published.
+	s.origins.mu.Lock()
+	s.origins.m[local] = originRow{seq: 1, hlc: forgedHLC}
+	s.origins.mu.Unlock()
+	if seq, err := s.CommittedOriginSequence(ctx, local); seq != 0 || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("healthy point admission accepted the unacknowledged proof: %d, %v", seq, err)
+	}
+	before := rt.tarp.db.CommittedRevision()
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "must not append"}}); !errors.Is(err, errInvalidTarpOriginProof) ||
+		rt.tarp.db.CommittedRevision() != before {
+		t.Fatalf("native writer extended an unacknowledged root: %v", err)
+	}
+	if _, exists := rt.graph.GetVertex("must not append"); exists {
+		t.Fatal("unacknowledged Origin allowed graph-first work")
+	}
+}
+
+func TestTarpOriginProofAuthorsWithoutResidentFrontier(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt, s := openTarpTestRuntime(t, dir, 16)
+	local, peer := rt.NodeID(), hlc.NodeID{0x80}
+	staleProjection := func(id hlc.NodeID) {
+		t.Helper()
+		s.origins.mu.Lock()
+		defer s.origins.mu.Unlock()
+		s.origins.m[id] = originRow{seq: ^uint64(0), hlc: hlc.Timestamp{WallNs: 1, NodeID: id}}
+	}
+	put := func(key string) {
+		t.Helper()
+		if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id hlc.NodeID, want uint64) {
+		t.Helper()
+		if seq, err := s.CommittedOriginSequence(ctx, id); err != nil || seq != want {
+			t.Fatalf("durable Origin %x = %d, %v, want %d", id, seq, err, want)
+		}
+		if seq := s.LocalSeq(id); seq != want {
+			t.Fatalf("visible Origin %x = %d, want %d", id, seq, want)
+		}
+	}
+	staleProjection(local)
+	if s.CanSkipSelfEcho(local) {
+		t.Fatal("self echo relied on a tentative local frontier")
+	}
+	put("tail")
+	check(local, 1)
+	staleProjection(local)
+	if _, err := s.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{{Tail: "tail", Head: "head", Weight: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	check(local, 2)
+	for _, seq := range []uint64{1, 2} {
+		staleProjection(peer)
+		if err := s.ApplyMutation(ctx, observationMutation(peer, seq)); err != nil {
+			t.Fatal(err)
+		}
+		check(peer, seq)
+	}
+	check(local, 2)
+
+	finish, err := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{NodeID: peer, WallNs: 1000}
+	if err := s.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(local[:]): 5}, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LocalSeq(local); got != 2 {
+		t.Fatalf("staged GraphOnly local sequence = %d, want 2", got)
+	}
+	if err := finish(true); err != nil {
+		t.Fatal(err)
+	}
+	check(local, 5)
+	put("selected")
+	check(local, 6)
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, s = openTarpTestRuntime(t, dir, 16)
+	check(local, 6)
+	staleProjection(local)
+	put("reopened")
+	check(local, 7)
+}
+
+func TestTarpOriginProofNativeReadsDoNotUseTheMirror(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "committed"}}); err != nil {
+		t.Fatal(err)
+	}
+	s.origins.mu.Lock()
+	defer s.origins.mu.Unlock()
+	type result struct {
+		known, absent uint64
+		cursor        map[string]uint64
+		count         int
+		err           error
+	}
+	done := make(chan result, 1)
+	go func() {
+		known, a := s.CommittedOriginSequence(ctx, rt.NodeID())
+		absent, b := s.CommittedOriginSequence(ctx, hlc.NodeID{0x80})
+		cursor, c := s.SubscribeResumeCursor()
+		finish, d := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+		if d == nil {
+			d = finish(false)
+		}
+		done <- result{known: known, absent: absent, cursor: cursor, count: s.OriginStatesCount(), err: errors.Join(a, b, c, d)}
+	}()
+	select {
+	case got := <-done:
+		id := rt.NodeID()
+		if got.err != nil || got.known != 1 || got.absent != 0 || got.count != 1 ||
+			len(got.cursor) != 1 || got.cursor[hex.EncodeToString(id[:])] != 2 {
+			t.Fatalf("independent Origin point, cursor, count and Snapshot admission = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("healthy Origin proof waited on the resident mirror")
+	}
+}
+
+func TestTarpOriginAcknowledgementWaitsForPostRingRelease(t *testing.T) {
+	for _, name := range []string{"completed", "interrupted", "refused"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+				t.Fatal(err)
+			}
+			relay := rt.tarp
+			prior := relay.acknowledgedOrigins.Load()
+			peer := hlc.NodeID{0x80}
+			m := observationMutation(peer, 1)
+			stamp := hlcFromProto(m.GetHlc())
+			s.replicationCutMu.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					s.replicationCutMu.Unlock()
+				}
+			}()
+			result, err := s.applyOwnedMutationGraph(ctx, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := relay.beginOriginWALAttempt(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var recovered any
+			const interruptedRelease = "test interrupted Origin release"
+			refusal := errors.New("test definitive Origin refusal")
+			func() {
+				defer func() {
+					recovered = recover()
+					attempt.finish(err)
+				}()
+				_, err = s.log.CommitPrepared(result.walOp, stamp, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+					if wal != relay {
+						t.Fatal("test did not use the real Tarp WAL")
+					}
+					if name == "refused" {
+						return nil, &mutationlog.DefiniteWALAbort{Cause: refusal}
+					}
+					reference, err := relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared)
+					if err != nil {
+						return nil, err
+					}
+					if relay.acknowledgedOrigins.Load() != prior || attempt.prepared.tip != entry.Seq || attempt.prepared == *prior {
+						t.Fatal("durable WAL adopted the prepared root before ring publication")
+					}
+					if err := relay.db.WithReadView(func(view *graphstore.ReadView) error {
+						cut, err := relay.readCut(view.Snapshot, view.Generation)
+						if err == nil && cut.originWitness() != attempt.prepared.tarpOriginWitness {
+							t.Fatal("prepared witness is not the exact durable cut")
+						}
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					return reference, nil
+				}, attempt.release(func(mutationlog.Entry) {
+					if relay.acknowledgedOrigins.Load() != prior {
+						t.Fatal("Origin acknowledgement changed before its release")
+					}
+					if name == "interrupted" {
+						panic(interruptedRelease)
+					}
+					if !s.origins.Record(peer, 1, stamp) {
+						t.Fatal("could not complete the staged Origin")
+					}
+				}))
+			}()
+			acknowledged := relay.acknowledgedOrigins.Load()
+			switch name {
+			case "refused":
+				if recovered != nil || !errors.Is(err, refusal) || acknowledged != prior ||
+					attempt.prior.view != nil || relay.uncertainOrigins.prior.view != nil {
+					t.Fatalf("refused release = %v, %v, root changed=%t", recovered, err, acknowledged != prior)
+				}
+			case "interrupted":
+				if recovered != interruptedRelease || acknowledged != prior {
+					t.Fatalf("interrupted release = %v, root changed=%t", recovered, acknowledged != prior)
+				}
+				if _, err := s.log.CommitWithPostRingPublication(result.walOp, stamp, nil); !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
+					t.Fatalf("interrupted relay is reusable: %v", err)
+				}
+				if relay.uncertainOrigins.prior.view == nil || !s.origins.Record(peer, 1, stamp) {
+					t.Fatal("could not isolate the previous proven cursor from a tentative mirror")
+				}
+				s.markReceiptCommitFaultLocked()
+				s.replicationCutMu.Unlock()
+				locked = false
+				id := rt.NodeID()
+				if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
+					t.Fatalf("interrupted ordinary WAL resume cursor = %v, %v", cursor, err)
+				}
+				if seq, err := s.CommittedOriginSequence(ctx, peer); err != nil || seq != 0 {
+					t.Fatalf("interrupted ordinary WAL Origin sequence = %d, %v", seq, err)
+				}
+				if err := rt.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if relay.uncertainOrigins.prior.view != nil {
+					t.Fatal("shutdown retained the uncertain ordinary WAL pin")
+				}
+			case "completed":
+				if recovered != nil || err != nil || *acknowledged != attempt.prepared ||
+					attempt.prior.view != nil || relay.uncertainOrigins.prior.view != nil {
+					t.Fatalf("finished release = %v, %v, root=%+v", recovered, err, acknowledged)
+				}
+			}
+		})
+	}
+}

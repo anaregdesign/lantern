@@ -4,12 +4,19 @@ package dataruntime
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/benchheap"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestBenchHeapWholeHandlerReturn(t *testing.T) {
@@ -49,6 +56,64 @@ func TestBenchHeapNativeCutAndApply(t *testing.T) {
 	s.snapshotReadCutMu.Unlock()
 	if err != benchheap.ErrBusy {
 		t.Fatal("snapshot cut failed to respect busy state")
+	}
+}
+
+func TestBenchHeapNativeOriginsUseTheCapturedDurableCut(t *testing.T) {
+	ctx := t.Context()
+	rt, svc := openTarpTestRuntime(t, t.TempDir(), 16)
+	o := &BenchHeapObserver{service: svc}
+	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+		t.Fatal(err)
+	}
+	local := rt.NodeID()
+	svc.origins.mu.Lock()
+	svc.origins.m[local] = originRow{seq: 7, hlc: hlc.Timestamp{WallNs: 1, NodeID: local}}
+	svc.origins.mu.Unlock()
+	n, err := o.Snapshot(ctx)
+	if err != nil || n.LogSequence != 1 || len(n.Origins) != 1 ||
+		n.Origins[0].ID != hex.EncodeToString(local[:]) || n.Origins[0].Sequence != 1 {
+		t.Fatalf("native sample did not use the certified Origin cut: %+v, %v", n, err)
+	}
+	n, durable, err := o.snapshotCut(ctx)
+	if err != nil || len(n.Origins) != 0 {
+		t.Fatalf("lock-held capture unexpectedly read Origin rows: %+v, %v", n.Origins, err)
+	}
+	if _, err := svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "after-capture"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := durable.read(ctx, &n); !errors.Is(err, benchheap.ErrBusy) || len(n.Origins) != 0 {
+		t.Fatalf("drifted read = %+v, %v", n.Origins, err)
+	}
+	if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		batch.Put(tarpOriginKey(gen, local), encodeTarpOrigin(2, hlc.Timestamp{WallNs: 1, NodeID: local}))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := o.Snapshot(ctx); connect.CodeOf(err) != connect.CodeDataLoss || len(n.Origins) != 0 {
+		t.Fatalf("unproved benchmark sample = %+v, %v", n.Origins, err)
+	}
+}
+
+func TestBenchHeapNativeReceiptsUseTheSameDurableView(t *testing.T) {
+	ctx := t.Context()
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	rt, svc, _ := newActivatedReceiptServiceWithConfig(t, config)
+	receipt := publicReceiptContext(t, rt, 0x71, 1)
+	if _, err := svc.PutVertices(ctx, &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "bench-receipt", Value: &pb.Vertex_Nil{Nil: true}}},
+		IfAbsent: true, ReceiptContext: receipt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	o := &BenchHeapObserver{service: svc}
+	n, err := o.Snapshot(ctx)
+	want := rt.ReceiptStats()
+	if err != nil || want.Entries != 1 || n.ReceiptEntries != want.Entries || n.ReceiptBytes != want.Bytes ||
+		n.ReceiptHighWaterMS != want.HighWaterMillis || n.ReceiptOldestDeadlineMS != want.OldestDeadlineMillis ||
+		n.LogSequence != 1 || len(n.Origins) != 1 || n.Origins[0].Sequence != 1 {
+		t.Fatalf("native Receipt sample = %+v, %v, want %+v", n, err, want)
 	}
 }
 

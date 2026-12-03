@@ -151,10 +151,9 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	}
 	gate := s.lockPublicationGate("remote_apply", false)
 	defer gate.Unlock()
-	observation.acquired, observation.pending = true, s.pendingCount
-	observation.beforePublish(s, m)
-	err = s.publishRemoteMutation(ctx, m, receiptEnvelope)
-	observation.afterPublish(s, err)
+	observation.acquired = true
+	result, err := s.publishRemoteMutation(ctx, m, receiptEnvelope)
+	observation.afterPublish(result, s.pendingCount, err)
 	return err
 }
 

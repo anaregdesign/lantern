@@ -37,7 +37,7 @@ type initialTarpGraphSnapshot struct {
 	searchIndexErr       error
 }
 
-func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
+func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, _ originRow) bool {
 	return i.header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] >= seq &&
 		!hlcFromProto(i.header.GetCutoffHlc()).Less(stamp)
 }
@@ -197,7 +197,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		header:      header,
 	}
 	s.replicationCutMu.RLock()
-	if owners, ok := s.coveredSnapshotAddRepairs(initial.coversPendingAdd); ok {
+	if owners, ok := s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd); ok {
 		initial.pendingAdds = owners
 	}
 	s.replicationCutMu.RUnlock()

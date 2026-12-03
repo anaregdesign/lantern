@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +133,62 @@ func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	edge, err = s.GetEdge(t.Context(), &pb.GetEdgeRequest{Tail: "a", Head: "b"})
 	if err != nil || edge.GetEdge().GetWeight() != 6 {
 		t.Fatalf("next restored edge %v, %v", edge, err)
+	}
+}
+
+func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, mismatch string
+		seq            uint64
+	}{
+		{name: "missing terminal Origin", mismatch: "terminal origin is missing"},
+		{name: "Origin before retained suffix", seq: 1, mismatch: "terminal sequence differs"},
+		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
+		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, s := openTarpTestRuntime(t, dir, 1)
+			for _, key := range []string{"trimmed", "retained"} {
+				if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			node, relay := rt.NodeID(), rt.tarp
+			if err := relay.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := relay.readCut(snap, gen)
+				if err != nil {
+					return err
+				}
+				key := tarpOriginKey(gen, node)
+				if tc.seq == 0 {
+					batch.Delete(key)
+					cut.origins = 0
+					cut.originProof = tarpOriginProofRef{}
+				} else {
+					stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
+					raw := encodeTarpOrigin(tc.seq, stamp)
+					batch.Put(key, raw)
+					cut.originProof = tarpOriginLeaf(node, raw)
+				}
+				batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(relay.namespace))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+			reopened, err := OpenGraphDatabase(ctx, dir, node, graph, mutationlog.Options{Capacity: 1}, relay.namespace)
+			if reopened != nil {
+				_ = reopened.Close()
+				t.Fatal("reopened a certified Origin image that disagrees with its retained WAL")
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.mismatch) {
+				t.Fatalf("reopen error = %v, want retained-WAL mismatch %q", err, tc.mismatch)
+			}
+		})
 	}
 }
 

@@ -5,8 +5,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/lantern/core/hlc"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
 // publicationObserver is an optional, bounded extension of HotPathMetrics.
@@ -144,9 +142,7 @@ type publicationApplyObservation struct {
 	started, preflight time.Time
 	delivery, outcome  string
 	acquired           bool
-	origin             hlc.NodeID
-	validOrigin        bool
-	before, committed  uint64
+	committed          uint64
 	pending            int
 }
 
@@ -165,34 +161,13 @@ func (o *publicationApplyObservation) preflightDone() {
 	}
 }
 
-func (o *publicationApplyObservation) beforePublish(s *Executor, m *pb.Mutation) {
-	if o.observer == nil || s.origins == nil || len(m.GetOrigin()) != len(o.origin) {
-		return
-	}
-	copy(o.origin[:], m.GetOrigin())
-	o.validOrigin = true
-	o.before = s.origins.LocalSeq(o.origin)
-	switch {
-	case m.GetSeq() <= o.before:
-		o.delivery = "committed_duplicate"
-	case s.pendingMutations[o.origin][m.GetSeq()] != nil:
-		o.delivery = "pending_duplicate"
-	default:
-		o.delivery = "new_sequence"
-	}
-}
-
-func (o *publicationApplyObservation) afterPublish(s *Executor, err error) {
+func (o *publicationApplyObservation) afterPublish(result remotePublicationResult, pending int, err error) {
 	if o.observer == nil {
 		return
 	}
-	o.pending = s.pendingCount
-	if o.validOrigin {
-		if after := s.origins.LocalSeq(o.origin); after >= o.before {
-			// Under the unchanged exclusive gate, contiguous frontier advance
-			// counts committed events, including a multi-entry pending drain.
-			o.committed = after - o.before
-		}
+	o.pending, o.committed = pending, result.released
+	if result.delivery != "" {
+		o.delivery = result.delivery
 	}
 	if err != nil {
 		return

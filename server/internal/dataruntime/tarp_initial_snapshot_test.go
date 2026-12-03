@@ -1298,6 +1298,9 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 
 	var events bytes.Buffer
 	receiver.WithLogger(slog.New(slog.NewTextHandler(&events, nil)))
+	receiver.origins.mu.Lock()
+	receiver.origins.m[owner] = originRow{seq: ^uint64(0), hlc: snapshotStamp}
+	receiver.origins.mu.Unlock()
 	if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil ||
 		!probe.installed || result.Graph.Vertices != 1 {
 		t.Fatalf("same-runtime sealed retry = %+v/direct=%t/%v", result, probe.installed, err)
@@ -1307,7 +1310,7 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	}
 	if got, _ := runtime.log.LastSeq(); got != last+1 || runtime.log.Len() != 0 ||
 		receiver.LocalSeq(owner) != 1 || receiver.LocalSeq(unrelated) != 0 ||
-		receiver.pendingMutations[owner][1] != nil || receiver.pendingCount != 2 ||
+		receiver.pendingMutations[owner][1] != nil || receiver.pendingGraphOwners[owner] != nil || receiver.pendingCount != 2 ||
 		receiver.pendingBytes != unrelatedPending.size+coveredOriginPending.size || receiver.publicationFaultCount != 0 {
 		t.Fatalf("Snapshot boundary did not dismiss exactly the covered owner: tip=%d owner=%d pending=%d faults=%d",
 			got, receiver.LocalSeq(owner), receiver.pendingCount, receiver.publicationFaultCount)
@@ -2886,7 +2889,7 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 				func() {
 					header := sink.frames[0].GetHeader()
 					initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: header}
-					owners, covered := receiver.coveredSnapshotAddRepairs(initial.coversPendingAdd)
+					owners, covered := receiver.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd)
 					if !covered || len(owners) != len(pendingRequest.GetEdges()) {
 						t.Fatalf("complete owner proof = %t/%d", covered, len(owners))
 					}

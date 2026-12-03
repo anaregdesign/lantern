@@ -33,20 +33,22 @@ const (
 // The log mutex serializes Write and publication. Keep no additional copy of
 // the graph, receipt outcomes, or relay payloads in this owner.
 type tarpRelay struct {
-	replayReadFault atomic.Pointer[error]
-	snapshotOrigins tarpSnapshotOriginCut
-	graph           *graphcache.GraphCache[string, *pb.Vertex]
-	receiptPolicy   *mutationreceipt.Config
-	trackSearch     bool // fixed before the runtime admits requests
-	diskAdmission   bool // checks reversible local Vertex writes before publication
-	diskSearch      *tarpDiskSearchReader
-	searchRefresh   *tarpSearchRefresh
-	fingerprint     [32]byte
-	db              *graphstore.DB
-	clock           *hlc.Clock
-	stage           TarpGraphStager
-	namespace       string
-	capacity        uint64
+	replayReadFault     atomic.Pointer[error]
+	acknowledgedOrigins atomic.Pointer[tarpAcknowledgedOrigins]
+	snapshotOrigins     tarpSnapshotOriginCut
+	uncertainOrigins    tarpUncertainOriginCut
+	graph               *graphcache.GraphCache[string, *pb.Vertex]
+	receiptPolicy       *mutationreceipt.Config
+	trackSearch         bool // fixed before the runtime admits requests
+	diskAdmission       bool // checks reversible local Vertex writes before publication
+	diskSearch          *tarpDiskSearchReader
+	searchRefresh       *tarpSearchRefresh
+	fingerprint         [32]byte
+	db                  *graphstore.DB
+	clock               *hlc.Clock
+	stage               TarpGraphStager
+	namespace           string
+	capacity            uint64
 }
 
 type tarpRelayCut struct {
@@ -54,6 +56,30 @@ type tarpRelayCut struct {
 	first, last, origins uint64
 	floor                hlc.Timestamp
 	digest               [sha256.Size]byte
+	originProof          tarpOriginProofRef
+}
+
+// Only startup certification and post-ring publication own this evidence.
+// It is independent of any subsequently opened Tarp snapshot.
+type tarpOriginWitness struct {
+	tip, count uint64
+	root       tarpOriginProofRef
+}
+
+// localSeq is derived from the same certified image as the witness and is
+// released with it. Local authors need no per-origin state to stamp a frame.
+type tarpAcknowledgedOrigins struct {
+	tarpOriginWitness
+	localSeq uint64
+}
+
+func (cut tarpRelayCut) originWitness() tarpOriginWitness {
+	return tarpOriginWitness{tip: cut.last, count: cut.origins, root: cut.originProof}
+}
+
+func (r *tarpRelay) acknowledgesOrigins(cut tarpRelayCut) bool {
+	witness := r.acknowledgedOrigins.Load()
+	return witness != nil && witness.tarpOriginWitness == cut.originWitness()
 }
 
 func tarpServiceKey(gen uint64, family byte) []byte {
@@ -86,12 +112,13 @@ func decodeTarpClock(raw []byte, id hlc.NodeID) (hlc.Timestamp, error) {
 
 func (cut tarpRelayCut) encode(ns string) []byte {
 	binding := sha256.Sum256([]byte(ns))
-	raw := append([]byte("LNRR1"), binding[:]...)
+	raw := append([]byte("LNRR2"), binding[:]...)
 	raw = binary.BigEndian.AppendUint64(raw, cut.first)
 	raw = binary.BigEndian.AppendUint64(raw, cut.last)
 	raw = binary.BigEndian.AppendUint64(raw, cut.origins)
 	raw = encodeTarpClock(raw, cut.floor)
 	raw = append(raw, cut.digest[:]...)
+	raw = cut.originProof.appendTo(raw)
 	if cut.receipts {
 		return append(raw, 1)
 	}
@@ -113,8 +140,9 @@ func readTarpRelayCut(snap *tarp.Snapshot, gen uint64, namespace string, node hl
 func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
 	var cut tarpRelayCut
 	var err error
+	const receiptOffset = 105 + tarpOriginProofRefLen
 	binding := sha256.Sum256([]byte(namespace))
-	if len(raw) != 5+32+24+12+32+1 || raw[105] > 1 || string(raw[:5]) != "LNRR1" || !bytes.Equal(raw[5:37], binding[:]) {
+	if len(raw) != receiptOffset+1 || raw[receiptOffset] > 1 || string(raw[:5]) != "LNRR2" || !bytes.Equal(raw[5:37], binding[:]) {
 		return cut, errors.New("invalid Tarp relay manifest or namespace binding")
 	}
 	cut.first = binary.BigEndian.Uint64(raw[37:])
@@ -122,9 +150,13 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 	cut.origins = binary.BigEndian.Uint64(raw[53:])
 	cut.floor, err = decodeTarpClock(raw[61:73], node)
 	copy(cut.digest[:], raw[73:105])
-	cut.receipts = raw[105] != 0
+	cut.receipts = raw[receiptOffset] != 0
 	if err != nil || cut.first == 0 || cut.first-1 > cut.last || (cut.last == 0 && (cut.origins != 0 || cut.floor.WallNs != 0 || cut.digest != ([32]byte{}))) {
 		return cut, errors.New("invalid Tarp relay cut")
+	}
+	cut.originProof, err = decodeTarpOriginProofRef(raw[105:receiptOffset])
+	if err != nil || (cut.origins == 0) != cut.originProof.empty() {
+		return tarpRelayCut{}, errInvalidTarpOriginProof
 	}
 	return cut, nil
 }
@@ -165,10 +197,12 @@ func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry)
 }
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
-	return r.writeWithApplyWindow(entry, staged, nil)
+	return r.writeWithApplyWindow(entry, staged, nil, nil)
 }
 
-func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow) (mutationlog.MutationOp, error) {
+func (r *tarpRelay) writeWithApplyWindow(
+	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins,
+) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var appliedContributionDelete bool
 	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
@@ -288,6 +322,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 	}
 
 	var reference relayOrigin
+	var nextOrigins tarpAcknowledgedOrigins
 	var publication [sha256.Size]byte
 	var publicationReady bool
 	var admissionIndex *search.DiskIndex
@@ -305,22 +340,28 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		if cut.last == math.MaxUint64 || entry.Seq != cut.last+1 {
 			return errors.New("noncontiguous local Tarp relay position")
 		}
-		existing, err := snap.Get(tarpOriginKey(gen, id))
-		if errors.Is(err, tarp.ErrNotFound) {
+		acknowledged := r.acknowledgedOrigins.Load()
+		if acknowledged == nil || acknowledged.tarpOriginWitness != cut.originWitness() {
+			return errInvalidTarpOriginProof
+		}
+		previous, originPath, err := traceTarpOriginProof(context.Background(), snap, gen, cut.originProof, id)
+		if err != nil {
+			return err
+		}
+		localSeq := acknowledged.localSeq
+		if id == r.db.NodeID() {
+			if previous.LastSeq != localSeq {
+				return errInvalidTarpOriginProof
+			}
+			localSeq = m.GetSeq()
+		}
+		if previous.LastSeq == 0 {
 			if m.GetSeq() != 1 {
 				return errors.New("new Tarp origin has a gap")
 			}
 			cut.origins++
-		} else if err != nil {
-			return err
-		} else {
-			previous, e := readTarpOrigin(existing, id)
-			if e != nil {
-				return e
-			}
-			if previous.LastSeq == math.MaxUint64 || m.GetSeq() != previous.LastSeq+1 {
-				return errors.New("noncontiguous Tarp origin position")
-			}
+		} else if previous.LastSeq == math.MaxUint64 || m.GetSeq() != previous.LastSeq+1 {
+			return errors.New("noncontiguous Tarp origin position")
 		}
 		if meta, ok := receiptWALEnvelopeInfo(entry.Op); ok {
 			if err := r.stageReceipts(gen, snap, batch, meta); err != nil {
@@ -386,7 +427,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		if cut.floor.Less(localFloor) {
 			cut.floor = localFloor
 		}
-		batch.Put(tarpOriginKey(gen, id), encodeTarpOrigin(m.GetSeq(), entry.HLC))
+		cut.originProof = originPath.stage(batch, gen, id, encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
 		batch.Put(tarpEntryKey(gen, entry.Seq), record)
 		cut.digest = publication
@@ -399,6 +440,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			cut.first++
 		}
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
+		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
 		return nil
 	}
 	expectedD4 := r.graph.AppliedTombstoneWitnesses()
@@ -468,6 +510,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		}
 		if err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Contribution tombstone publication", Outcome: tarp.Committed, Err: err}
+		}
+		if prepared != nil {
+			*prepared = nextOrigins
 		}
 		return reference, nil
 	}

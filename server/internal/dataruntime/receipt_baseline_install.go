@@ -8,7 +8,6 @@ import (
 	"iter"
 	"log/slog"
 	"math"
-	"reflect"
 	"sort"
 	"time"
 
@@ -177,7 +176,7 @@ func (s *Executor) installReceiptBaseline(
 
 type receiptBaselineInstallObservation struct {
 	receiptIdentity     tarpReceiptIdentity
-	origins             []OriginState
+	origins             receiptBaselineOriginObservation
 	hasActive           bool
 	hasRetired          bool
 	pristineClockRebase bool
@@ -195,7 +194,7 @@ func (s *Executor) pristineReceiptBaselineReceiver(
 ) bool {
 	if receiptRuntime.committedBaseline != ([32]byte{}) ||
 		observed.hasActive || observed.hasRetired ||
-		len(observed.origins) != 0 {
+		observed.origins.count != 0 {
 		return false
 	}
 	if _, committed := s.log.LastSeq(); committed {
@@ -235,8 +234,9 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		if err != nil {
 			return fmt.Errorf("service: certify current Tarp receipt state: %w", err)
 		}
-		observed.origins = s.origins.States()
-		if err := validateOriginStateDominance(incoming.Origins, observed.origins); err != nil {
+		originCut := s.publishedOriginsOn(view)
+		observed.origins, err = s.verifyReceiptBaselineOrigins(ctx, originCut, nil, incoming.Origins)
+		if err != nil {
 			return err
 		}
 		if incomingReceipts.ClockHighWaterMillis < observed.receiptIdentity.cut.highWater {
@@ -426,22 +426,35 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		}
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
+		var view *graphstore.ReadView
+		defer func() {
+			if view != nil {
+				_ = view.Close()
+			}
+		}()
 		var currentReceiptIdentity tarpReceiptIdentity
 		if err := s.ledger.store.WithClock(func(highWater int64) error {
 			var err error
-			currentReceiptIdentity, err = s.runtime.tarp.receiptIdentity(receiptRuntime, highWater)
+			view, err = s.runtime.tarp.db.Read()
+			if err != nil {
+				return err
+			}
+			state, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			currentReceiptIdentity, err = certifiedTarpReceiptIdentity(view, state, receiptRuntime, highWater)
 			return err
 		}); err != nil {
 			return fmt.Errorf("service: identify final Tarp receipt cut: %w", err)
 		}
-		currentOrigins := s.origins.States()
-		if currentReceiptIdentity != observed.receiptIdentity || !reflect.DeepEqual(currentOrigins, observed.origins) {
+		if currentReceiptIdentity != observed.receiptIdentity {
 			return errReceiptBaselineInstallDrift
 		}
 		if observed.pristineClockRebase && !s.pristineReceiptBaselineReceiver(receiptRuntime, observed) {
 			return errReceiptBaselineInstallDrift
 		}
-		if err := validateOriginStateDominance(prepared.capture.Origins, currentOrigins); err != nil {
+		if _, err := s.verifyReceiptBaselineOrigins(ctx, s.publishedOriginsOn(view), &observed.origins, prepared.capture.Origins); err != nil {
 			return err
 		}
 		rotatedGeneration, err := nextReceiptRuntimeGeneration(receiptRuntime.generation)
@@ -480,10 +493,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		} else {
 			defer graphStage.abort()
 		}
-		originStage, err := s.origins.stageWholeState(prepared.capture.Origins)
-		if err != nil {
-			return fmt.Errorf("service: stage origin baseline: %w", err)
-		}
+		originStage := s.origins.stageReceiptOriginProjection(prepared.capture.Origins)
 		defer originStage.Abort()
 		floor, err := receiptBaselineRestoreFloor(
 			prepared.candidate.CutoffHLC,

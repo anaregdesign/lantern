@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -8,13 +9,160 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/tarp"
 )
 
 type tarpPublishedOriginCut struct {
-	relay    *tarpRelay
-	view     *graphstore.ReadView
-	relayTip uint64
+	relay        *tarpRelay
+	view         *graphstore.ReadView
+	relayTip     uint64
+	acknowledged *tarpAcknowledgedOrigins
+}
+
+// An ordinary or Receipt WAL attempt owns its prior view until the outcome
+// is known. Only an uncertain outcome transfers the pin to runtime recovery.
+type tarpOriginWALAttempt struct {
+	prior    tarpPublishedOriginCut
+	prepared tarpAcknowledgedOrigins
+	origin   hlc.NodeID
+	next     uint64
+	previous originRow
+}
+
+type tarpUncertainOriginCut struct {
+	mu     sync.RWMutex
+	prior  tarpPublishedOriginCut
+	closed bool
+}
+
+func (r *tarpRelay) beginOriginWALAttempt(ctx context.Context) (*tarpOriginWALAttempt, error) {
+	view, err := r.db.Read()
+	if err != nil {
+		return nil, &mutationlog.DefiniteWALAbort{Cause: graphReadError(err)}
+	}
+	witness := r.acknowledgedOrigins.Load()
+	if witness == nil {
+		_ = view.Close()
+		return nil, &mutationlog.DefiniteWALAbort{Cause: errInvalidTarpOriginProof}
+	}
+	prior := tarpPublishedOriginCut{relay: r, view: view, relayTip: witness.tip, acknowledged: witness}
+	if _, err := prior.manifest(ctx); err != nil {
+		prior.close()
+		return nil, &mutationlog.DefiniteWALAbort{Cause: err}
+	}
+	return &tarpOriginWALAttempt{prior: prior}, nil
+}
+
+func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, previousSeq uint64) error {
+	if s.runtime == nil || s.runtime.tarp == nil {
+		return nil
+	}
+	if s.replicationCutMu.admittedOrigin != nil {
+		return connect.NewError(connect.CodeInternal, errors.New("writer already owns an admitted Origin cut"))
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		return err
+	}
+	previous, err := cut.origin(ctx, origin)
+	if err != nil {
+		cut.close()
+		return err
+	}
+	if previous.seq != previousSeq {
+		cut.close()
+		return connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
+	}
+	if previousSeq == ^uint64(0) {
+		cut.close()
+		return nil
+	}
+	s.replicationCutMu.admittedOrigin = &tarpOriginWALAttempt{
+		prior: cut, origin: origin, next: previousSeq + 1, previous: previous,
+	}
+	return nil
+}
+
+// The exclusive writer keeps this admitted preimage until WAL handoff or
+// until it declines the graph effect. A definite refusal can retain the
+// authenticated point without reopening storage after graph application.
+func (attempt *tarpOriginWALAttempt) owns(origin []byte, seq uint64) bool {
+	return attempt != nil && seq != 0 && attempt.next == seq && bytes.Equal(attempt.origin[:], origin)
+}
+
+func (s *Executor) beginNativeOriginWALAttempt(ctx context.Context, op mutationlog.MutationOp) (*tarpOriginWALAttempt, error) {
+	attempt := s.replicationCutMu.admittedOrigin
+	if attempt == nil {
+		return s.runtime.tarp.beginOriginWALAttempt(ctx)
+	}
+	m, ok := graphMutationFromLog(op)
+	if !ok || !attempt.owns(m.GetOrigin(), m.GetSeq()) || attempt.prior.view == nil {
+		return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("WAL effect differs from its admitted Origin cut")}
+	}
+	return attempt, nil
+}
+
+func (attempt *tarpOriginWALAttempt) publish() {
+	attempt.prior.relay.acknowledgedOrigins.Store(&attempt.prepared)
+	attempt.close()
+}
+
+func (attempt *tarpOriginWALAttempt) close() {
+	attempt.prior.close()
+	attempt.prior = tarpPublishedOriginCut{}
+}
+
+func (attempt *tarpOriginWALAttempt) release(release func(mutationlog.Entry)) func(mutationlog.Entry) {
+	return func(entry mutationlog.Entry) {
+		if release != nil {
+			release(entry)
+		}
+		attempt.publish()
+	}
+}
+
+// A nil err with a still-owned prior means release was interrupted by a
+// panic. Successful publication has already closed and cleared the prior.
+func (attempt *tarpOriginWALAttempt) finish(err error) {
+	prior := attempt.prior
+	if prior.view == nil {
+		return
+	}
+	attempt.prior = tarpPublishedOriginCut{}
+	if err == nil || stagedPublicationRequiresRecovery(err) {
+		if prior.relay.uncertainOrigins.retain(prior) {
+			return
+		}
+	}
+	prior.close()
+}
+
+func (state *tarpUncertainOriginCut) retain(prior tarpPublishedOriginCut) bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.prior.view != nil {
+		return false
+	}
+	state.prior = prior
+	return true
+}
+
+func (state *tarpUncertainOriginCut) read(read func(tarpPublishedOriginCut) error) (bool, error) {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.prior.view == nil {
+		return false, nil
+	}
+	return true, read(state.prior)
+}
+
+func (state *tarpUncertainOriginCut) close() {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.closed = true
+	state.prior.close()
+	state.prior = tarpPublishedOriginCut{}
 }
 
 // tarpSnapshotOriginCut owns one prior cut while native Snapshot publication
@@ -40,46 +188,11 @@ func (s *Executor) pinSnapshotPriorOrigins(ctx context.Context) (tarpPublishedOr
 			cut.close()
 		}
 	}()
-	if err := s.visitAcknowledgedOrigins(ctx, cut, nil, func(OriginState) error { return nil }); err != nil {
+	if err := cut.visit(ctx, func(OriginState) error { return nil }); err != nil {
 		return tarpPublishedOriginCut{}, err
 	}
 	ok = true
 	return cut, nil
-}
-
-// Pending proofs are owned by this read. Consume them to detect both a
-// missing previously committed Origin and an unexpected first publication.
-func (s *Executor) visitAcknowledgedOrigins(ctx context.Context, cut tarpPublishedOriginCut, pending map[hlc.NodeID]originRow, visit func(OriginState) error) error {
-	manifest, err := cut.manifest(ctx)
-	if err != nil {
-		return err
-	}
-	tracker := s.origins
-	tracker.mu.RLock()
-	defer tracker.mu.RUnlock()
-	if manifest.origins != uint64(len(tracker.m)) {
-		return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
-	}
-	if err := cut.visitRows(ctx, manifest, func(row OriginState) error {
-		expected, owned := pending[row.Origin]
-		if owned {
-			delete(pending, row.Origin)
-		} else {
-			expected = tracker.m[row.Origin]
-		}
-		if expected != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
-			return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
-		}
-		return visit(row)
-	}); err != nil {
-		return err
-	}
-	for _, expected := range pending {
-		if expected.seq != 0 {
-			return connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
-		}
-	}
-	return nil
 }
 
 // The publication read cut keeps the acknowledged frontier stable while the
@@ -94,7 +207,24 @@ func (s *Executor) visitGraphFirstResumeOrigins(ctx context.Context, visit func(
 		return true, err
 	}
 	defer cut.close()
-	return true, s.visitAcknowledgedOrigins(ctx, cut, pending, visit)
+	err = cut.visit(ctx, func(row OriginState) error {
+		if expected, owned := pending[row.Origin]; owned {
+			if expected != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
+				return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from pending proof"))
+			}
+			delete(pending, row.Origin)
+		}
+		return visit(row)
+	})
+	if err != nil {
+		return true, err
+	}
+	for _, expected := range pending {
+		if expected.seq != 0 {
+			return true, connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
+		}
+	}
+	return true, nil
 }
 
 func (state *tarpSnapshotOriginCut) adopt(cut tarpPublishedOriginCut) error {
@@ -126,7 +256,7 @@ func (state *tarpSnapshotOriginCut) close() {
 
 // The caller holds the publication read cut. Keep the prior pin borrowed
 // during the read so marker publication and shutdown cannot release it.
-func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublishedOriginCut, bool) error) (bool, error) {
+func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublishedOriginCut) error) (bool, error) {
 	state := &s.runtime.tarp.snapshotOrigins
 	state.mu.RLock()
 	defer state.mu.RUnlock()
@@ -134,7 +264,7 @@ func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublis
 		return true, publicationGapError()
 	}
 	if state.prior.view != nil {
-		return true, read(state.prior, true)
+		return true, read(state.prior)
 	}
 	if !state.selected {
 		return false, nil
@@ -144,7 +274,7 @@ func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublis
 		return true, err
 	}
 	defer cut.close()
-	return true, read(cut, false)
+	return true, read(cut)
 }
 
 // pinPublishedOrigins is called under the publication gate. The caller must
@@ -159,8 +289,13 @@ func (s *Executor) pinPublishedOrigins(ctx context.Context) (tarpPublishedOrigin
 	if err != nil {
 		return tarpPublishedOriginCut{}, graphReadError(err)
 	}
+	return s.publishedOriginsOn(view), nil
+}
+
+func (s *Executor) publishedOriginsOn(view *graphstore.ReadView) tarpPublishedOriginCut {
 	published, _ := s.log.LastSeq()
-	return tarpPublishedOriginCut{relay: relay, view: view, relayTip: published}, nil
+	relay := s.runtime.tarp
+	return tarpPublishedOriginCut{relay: relay, view: view, relayTip: published, acknowledged: relay.acknowledgedOrigins.Load()}
 }
 
 func (cut tarpPublishedOriginCut) close() {
@@ -185,41 +320,26 @@ func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, e
 	if manifest.last != cut.relayTip {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin frontier differs from relay"))
 	}
+	if cut.acknowledged == nil || manifest.originWitness() != cut.acknowledged.tarpOriginWitness {
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
+	}
 	return manifest, nil
 }
 
-func (cut tarpPublishedOriginCut) origin(ctx context.Context, id hlc.NodeID, expected originRow, count int) (uint64, error) {
+func (cut tarpPublishedOriginCut) origin(ctx context.Context, id hlc.NodeID) (originRow, error) {
 	manifest, err := cut.manifest(ctx)
 	if err != nil {
-		return 0, err
+		return originRow{}, err
 	}
-	if manifest.origins != uint64(count) {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
-	}
-	row, err := cut.readOrigin(ctx, id, manifest)
-	if err != nil {
-		return 0, err
-	}
-	if row.seq == 0 && expected.seq != 0 {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
-	}
-	if row != expected {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
-	}
-	return row.seq, nil
-}
-
-func (cut tarpPublishedOriginCut) readOrigin(ctx context.Context, id hlc.NodeID, manifest tarpRelayCut) (originRow, error) {
 	view := cut.view
-	raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, id))
-	if errors.Is(err, tarp.ErrNotFound) {
-		return originRow{}, nil
+	row, err := readTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.acknowledged.root, id, nil)
+	if errors.Is(err, errInvalidTarpOriginProof) {
+		return originRow{}, connect.NewError(connect.CodeDataLoss, err)
 	}
 	if err != nil {
 		return originRow{}, graphReadError(err)
 	}
-	row, err := readTarpOrigin(raw, id)
-	if err != nil || (manifest.receipts && row.LastHLC.NodeID != row.Origin) {
+	if manifest.receipts && row.LastHLC.NodeID != row.Origin {
 		return originRow{}, connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
 	}
 	return originRow{seq: row.LastSeq, hlc: row.LastHLC}, nil
@@ -236,6 +356,7 @@ func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginSt
 func (cut tarpPublishedOriginCut) visitRows(ctx context.Context, manifest tarpRelayCut, visit func(OriginState) error) error {
 	view := cut.view
 	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
+	var proof tarpOriginProofBuilder
 	var count uint64
 	for item, scanErr := range view.Snapshot.ScanRange(ctx, lower, upper) {
 		if scanErr != nil {
@@ -245,6 +366,9 @@ func (cut tarpPublishedOriginCut) visitRows(ctx context.Context, manifest tarpRe
 		if err != nil || (manifest.receipts && row.LastHLC.NodeID != row.Origin) || count == manifest.origins {
 			return connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
 		}
+		if err := proof.add(row.Origin, item.Value); err != nil {
+			return connect.NewError(connect.CodeDataLoss, err)
+		}
 		if err := visit(row); err != nil {
 			return err
 		}
@@ -252,6 +376,10 @@ func (cut tarpPublishedOriginCut) visitRows(ctx context.Context, manifest tarpRe
 	}
 	if count != manifest.origins {
 		return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
+	}
+	root, err := proof.finish()
+	if err != nil || root != manifest.originProof {
+		return connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
 	}
 	return graphReadError(ctx.Err())
 }
@@ -287,4 +415,39 @@ func (s *Executor) visitPeerOrigins(ctx context.Context, visit func(OriginState)
 		return pinErr
 	}
 	return cut.visit(ctx, visit)
+}
+
+type receiptBaselineOriginObservation struct {
+	count uint64
+	root  tarpOriginProofRef
+}
+
+// Compare the complete current proof with the original acknowledged root and
+// the incoming vector. Complete verification before reporting drift or
+// dominance, since an altered primary row can otherwise imitate either.
+func (s *Executor) verifyReceiptBaselineOrigins(
+	ctx context.Context, current tarpPublishedOriginCut, observed *receiptBaselineOriginObservation, candidate []OriginState,
+) (receiptBaselineOriginObservation, error) {
+	manifest, err := current.manifest(ctx)
+	if err != nil {
+		return receiptBaselineOriginObservation{}, err
+	}
+	currentOrigins := receiptBaselineOriginObservation{count: manifest.origins, root: manifest.originProof}
+	drifted := observed != nil && *observed != currentOrigins
+	var dominanceErr error
+	err = validateOriginStateDominance(candidate, func(accept func(OriginState) error) error {
+		return current.visitRows(ctx, manifest, func(row OriginState) error {
+			if !drifted && dominanceErr == nil {
+				dominanceErr = accept(row)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return receiptBaselineOriginObservation{}, err
+	}
+	if drifted {
+		return receiptBaselineOriginObservation{}, errReceiptBaselineInstallDrift
+	}
+	return currentOrigins, dominanceErr
 }

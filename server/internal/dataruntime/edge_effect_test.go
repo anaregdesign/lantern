@@ -3384,6 +3384,22 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 	if !errors.Is(err, rejected) || s.LocalSeq(owner) != 0 || rt.graph.EdgeCount() != wantAppliedBuckets {
 		t.Fatalf("terminal Put did not remain applied but unselected: %v (frontier %d, buckets %d)", err, s.LocalSeq(owner), rt.graph.EdgeCount())
 	}
+	retained := s.pendingGraphOwners[owner]
+	if retained == nil || retained != s.pendingMutations[owner][1] {
+		t.Fatal("the refused peer WAL has no matching proved graph owner")
+	}
+	func() {
+		s.replicationCutMu.Lock()
+		defer s.replicationCutMu.Unlock()
+		delete(s.pendingGraphOwners, owner)
+		if !s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool { return op == retained.walOp }) {
+			t.Fatal("missing indexed proof lost the conservative overlap guard")
+		}
+		s.pendingGraphOwners[owner] = retained
+		s.origins.mu.Lock()
+		s.origins.m[owner] = originRow{seq: ^uint64(0), hlc: hlcFromProto(reset.GetHlc())}
+		s.origins.mu.Unlock()
+	}()
 	if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable || rt.graph.StorageError() != nil {
 		t.Fatalf("overlapping Add should wait without a storage fault: %v (storage %v)", err, rt.graph.StorageError())
 	}
@@ -3422,13 +3438,17 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 		}
 		return nil
 	}
-	if err := s.ApplyMutation(ctx, disjoint); err != nil || s.LocalSeq(other) != 1 || s.LocalSeq(owner) != 0 {
-		t.Fatalf("disjoint Add = %v (frontiers %d/%d)", err, s.LocalSeq(other), s.LocalSeq(owner))
+	if err := s.ApplyMutation(ctx, disjoint); err != nil || s.LocalSeq(other) != 1 {
+		t.Fatalf("disjoint Add = %v (frontier %d)", err, s.LocalSeq(other))
+	}
+	if seq, err := s.CommittedOriginSequence(ctx, owner); err != nil || seq != 0 {
+		t.Fatalf("unreleased Origin = %d, %v", seq, err)
 	}
 	if err := rt.GraphStore().WithReadView(assertPreimage); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyMutation(ctx, reset); err != nil || s.LocalSeq(owner) != 1 || s.LocalSeq(writer) != 0 {
+	if err := s.ApplyMutation(ctx, reset); err != nil || s.LocalSeq(owner) != 1 || s.LocalSeq(writer) != 0 ||
+		s.pendingGraphOwners[owner] != nil {
 		t.Fatalf("repair original Put = %v (frontiers %d/%d)", err, s.LocalSeq(owner), s.LocalSeq(writer))
 	}
 	assertBarrier := func(view *graphstore.ReadView) error {

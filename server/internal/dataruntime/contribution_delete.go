@@ -197,9 +197,9 @@ func (p *stagedPublication) commitStoredDelete(
 	effect *graphDeleteEffectEnvelope, ts hlc.Timestamp,
 ) error {
 	m := effect.GraphMutation()
-	originTx, ok := p.service.origins.stageNext(hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
-	if !ok {
-		return connect.NewError(connect.CodeInternal, errors.New("edge Delete could not stage contiguous origin sequence"))
+	originTx, err := p.service.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
+	if err != nil {
+		return err
 	}
 	defer originTx.Abort()
 	if err := ctx.Err(); err != nil {
