@@ -441,6 +441,7 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	storedValue := &pb.Vertex{Key: "b\x00", Expiration: timestamppb.New(deadline)}
 	storedValue.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 1})
 	storedValue.Expiration.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 2})
+	walkValue := &pb.Vertex{Key: "c", Value: &pb.Vertex_Bytes{Bytes: []byte{0x00, 0xff, 0x2a}}}
 	if err := db.Update(func(g uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
 		for _, key := range []string{"a", "b", "b\x00", "c", "d", "z"} {
 			v := graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}
@@ -453,6 +454,9 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 			}
 			if key == storedValue.Key {
 				v.Value, v.Expiration = storedValue, deadline
+			}
+			if key == walkValue.Key {
+				v.Value = walkValue
 			}
 			if err := rows.PutVertex(b, g, key, v); err != nil {
 				return err
@@ -690,6 +694,23 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 			got.GetEntries()[0].GetWeightedDegree() != 4*float64(tc.degree) {
 			t.Fatalf("stored %v degree = %v, %v", tc.dir, got, err)
 		}
+	}
+	// The seed, edge-key scan, endpoint header, edge header and three
+	// Source rows leave the final Vertex attachment as the eighth charge.
+	walkRequest := &pb.IlluminateRequest{
+		Seed: "a", VertexPrefix: "c", Weighting: pb.Weighting_WEIGHTING_RAW,
+		Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
+	}
+	s.WithTraversalLimits(TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxTouchedEdges: 7}})
+	if partial, err := s.Illuminate(scoped, walkRequest); partial != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("stored traversal gave a partial graph at its row boundary = %v, %v", partial, err)
+	}
+	s.WithTraversalLimits(TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxTouchedEdges: 8}})
+	walk, err := s.Illuminate(scoped, walkRequest)
+	if err != nil || len(walk.GetGraph().GetVertices()) != 2 || !slices.ContainsFunc(walk.GetGraph().GetVertices(), func(vertex *pb.Vertex) bool {
+		return proto.Equal(vertex, walkValue)
+	}) {
+		t.Fatalf("stored traversal at its exact row allowance = %v, %v", walk, err)
 	}
 	s.WithTraversalLimits(TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxTouchedEdges: 1}})
 	if partial, err := s.TopVerticesByDegree(scoped, &pb.TopVerticesByDegreeRequest{Prefix: "a", K: 1}); partial != nil ||

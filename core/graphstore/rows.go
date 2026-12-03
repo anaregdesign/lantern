@@ -158,12 +158,35 @@ func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charg
 	if err != nil {
 		return Vertex[[]byte]{}, false, err
 	}
-	vertex, attached, err := rowcodec.ReadCharged(snap, key, func(data []byte) (Vertex[[]byte], error) {
+	if charge != nil {
+		cost := len(key)
+		if retained {
+			cost += rowcodec.MetadataSize
+			if header.PayloadBytes > uint64(math.MaxInt-cost) {
+				return Vertex[[]byte]{}, false, fmt.Errorf("%w: Vertex attachment size exceeds the read charge range", ErrInvalidRow)
+			}
+			cost += int(header.PayloadBytes)
+		}
+		chargeErr := charge(cost)
+		if chargeErr != nil || !retained {
+			// The remaining allowance can refuse the payload, but a missing
+			// half of the pair still fails closed. Probe the index only.
+			attached, err := rowExists(context.Background(), snap, string(key))
+			if err != nil {
+				return Vertex[[]byte]{}, false, err
+			}
+			if attached != retained {
+				return Vertex[[]byte]{}, false, fmt.Errorf("%w: unpaired Vertex header and attachment", ErrInvalidRow)
+			}
+			return Vertex[[]byte]{}, false, chargeErr
+		}
+	}
+	vertex, attached, err := rowcodec.Read(snap, key, func(data []byte) (Vertex[[]byte], error) {
 		if !retained {
 			return Vertex[[]byte]{}, fmt.Errorf("%w: Vertex attachment has no header", ErrInvalidRow)
 		}
 		return matchVertexAttachment(header, data)
-	}, charge)
+	})
 	if err == nil && retained && !attached {
 		err = fmt.Errorf("%w: Vertex header has no attachment", ErrInvalidRow)
 	}

@@ -18,9 +18,10 @@ func (r *Rows[K, V]) VertexAt(view GenerationRows, key K, now time.Time) (V, boo
 	return r.VertexAtWithReadCharge(view, key, now, nil)
 }
 
-// VertexAtWithReadCharge charges the existing encoded Vertex key and
-// attachment allowance before decoding the application payload. A missing
-// Vertex charges its attachment probe.
+// VertexAtWithReadCharge charges the encoded attachment key and length
+// from the pinned header before fetching the payload. A missing Vertex
+// charges its key probe. Admitted payloads still verify the attachment
+// against the same header before decoding.
 func (r *Rows[K, V]) VertexAtWithReadCharge(view GenerationRows, key K, now time.Time, charge func(int) error) (V, bool, error) {
 	var zero V
 	v, found, err := r.readVertexBytes(view.snapshot, view.generation, key, charge)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -288,6 +289,105 @@ func TestVertexLivenessChargesPinnedMetadata(t *testing.T) {
 		live, err := rows.HasVertexAtWithReadCharge(active, key, now, func(int) error { return refused })
 		if live || !errors.Is(err, refused) {
 			t.Fatalf("refused charge: live=%v err=%v", live, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVertexProjectionChargesAttachmentBeforeFetching(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("vertex attachment", 1024)
+	now := time.Unix(1, 0)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		attachment := rowcodec.AppendMetadata(nil, time.Time{}, hlc.Timestamp{})
+		attachment = append(attachment, payload...)
+		header, err := encodeVertexHeader(attachment)
+		if err != nil {
+			return err
+		}
+		mismatched := append([]byte(nil), attachment...)
+		mismatched[len(mismatched)-1] ^= 1
+		for _, item := range []struct {
+			key    string
+			family byte
+			data   []byte
+		}{
+			{"orphan", rowcodec.VertexFamily, attachment},
+			{"unpaired", rowcodec.VertexMetadataFamily, header},
+			{"bad-digest", rowcodec.VertexMetadataFamily, header},
+			{"bad-digest", rowcodec.VertexFamily, mismatched},
+		} {
+			key, err := rows.vertexKey(gen, item.family, item.key)
+			if err != nil {
+				return err
+			}
+			w.Put(key, item.data)
+		}
+		return rows.PutVertex(w, gen, "live", Vertex[string]{Value: payload})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("attachment allowance exhausted")
+	if err := db.WithReadView(func(view *ReadView) error {
+		key, err := rows.vertexKey(view.Generation, rowcodec.VertexFamily, "live")
+		if err != nil {
+			return err
+		}
+		remaining := len(key) + rowcodec.MetadataSize + len(payload)
+		calls := 0
+		charge := func(cost int) error {
+			calls++
+			if cost > remaining {
+				return refused
+			}
+			remaining -= cost
+			return nil
+		}
+		if value, found, err := rows.VertexAtWithReadCharge(view.Rows(), "live", now, charge); err != nil ||
+			!found || value != payload || remaining != 0 || calls != 1 {
+			t.Fatalf("exact allowance: found=%v, remaining=%d, calls=%d, err=%v", found, remaining, calls, err)
+		}
+		remaining = len(key) + rowcodec.MetadataSize + len(payload) - 1
+		if value, found, err := rows.VertexAtWithReadCharge(view.Rows(), "live", now, charge); !errors.Is(err, refused) || value != "" || found {
+			t.Fatalf("one byte short: found=%v, err=%v", found, err)
+		}
+		for _, key := range []string{"orphan", "unpaired"} {
+			if _, _, err := rows.VertexAtWithReadCharge(view.Rows(), key, now, func(int) error { return refused }); !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("refused allowance accepted an unpaired %q: %v", key, err)
+			}
+		}
+		if _, _, err := rows.VertexAtWithReadCharge(view.Rows(), "bad-digest", now, func(int) error { return nil }); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("admitted payload bypassed the header digest: %v", err)
+		}
+		missing, err := rows.vertexKey(view.Generation, rowcodec.VertexFamily, "missing")
+		if err != nil {
+			return err
+		}
+		remaining, calls = len(missing), 0
+		if _, found, err := rows.VertexAtWithReadCharge(view.Rows(), "missing", now, charge); err != nil || found || remaining != 0 || calls != 1 {
+			t.Fatalf("missing attachment probe: found=%v, remaining=%d, calls=%d, err=%v", found, remaining, calls, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		// If the attachment had already been fetched before the charge, the
+		// owned Tarp copy could still be decoded after the pin closes.
+		if _, found, err := rows.VertexAtWithReadCharge(view.Rows(), "live", now, func(int) error { return view.Close() }); found ||
+			!errors.Is(err, tarp.ErrClosed) {
+			t.Fatalf("attachment was fetched before its allowance: found=%v, err=%v", found, err)
 		}
 		return nil
 	}); err != nil {
