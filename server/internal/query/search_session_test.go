@@ -20,7 +20,7 @@ func TestSearchSessionStore(t *testing.T) {
 			MaxSessionHits:  maxHits,
 			MaxSessionBytes: maxBytes,
 		}
-		store := newSearchSessionStore(limits)
+		store := newSearchSessionStore(limits, &searchSessionWorkspace{})
 		now := time.Unix(10_000, 0)
 		store.now = func() time.Time { return now }
 		return store, &now
@@ -53,8 +53,8 @@ func TestSearchSessionStore(t *testing.T) {
 		if replayErr != nil || len(replayed) != 1 || replayed[0].GetKey() != "e" {
 			t.Fatalf("tail replay = hits:%+v err:%v", replayed, replayErr)
 		}
-		if store.lru.Len() != 1 || len(store.sessions) != 1 || store.bytes == 0 {
-			t.Fatalf("tail session retention: lru=%d sessions=%d bytes=%d", store.lru.Len(), len(store.sessions), store.bytes)
+		if stats := store.sessions.Stats(); stats.Entries != 1 || stats.Bytes == 0 {
+			t.Fatalf("tail session retention: %+v", stats)
 		}
 	})
 
@@ -107,6 +107,39 @@ func TestSearchSessionStore(t *testing.T) {
 		}
 	})
 
+	t.Run("InvalidCursorDoesNotPromoteSession", func(t *testing.T) {
+		store, _ := newStore(2, 10, 1<<20)
+		hash := sha256.Sum256([]byte("request"))
+		create := func() []byte {
+			t.Helper()
+			cursor, admitted, err := store.create(hash, "config", hits(3), false, 1)
+			if err != nil || !admitted {
+				t.Fatalf("create: admitted=%t, err=%v", admitted, err)
+			}
+			return cursor
+		}
+		first, second := create(), create()
+		payload, err := store.decode(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload.Offset = 3
+		invalid, err := store.encode(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := store.page(invalid, hash, "config", 1); !errors.Is(err, errSearchCursorInvalid) {
+			t.Fatalf("signed invalid position: %v", err)
+		}
+		create()
+		if _, _, _, _, err := store.page(first, hash, "config", 1); !errors.Is(err, errSearchCursorStale) {
+			t.Fatalf("invalid cursor changed eviction order: %v", err)
+		}
+		if _, _, _, _, err := store.page(second, hash, "config", 1); err != nil {
+			t.Fatalf("second session should remain available: %v", err)
+		}
+	})
+
 	t.Run("QueuedPageCanBeEvictedBeforeCloning", func(t *testing.T) {
 		store, now := newStore(1, 10, 1<<20)
 		hash := sha256.Sum256([]byte("request"))
@@ -120,7 +153,7 @@ func TestSearchSessionStore(t *testing.T) {
 			signal()
 			return *now
 		}
-		store.pageCloneMu.Lock()
+		store.workspace.pageCloneMu.Lock()
 		pageErr := make(chan error, 1)
 		go func() {
 			_, _, _, _, err := store.page(cursor, hash, "config", 1)
@@ -128,7 +161,7 @@ func TestSearchSessionStore(t *testing.T) {
 		}()
 		<-sampled
 		_, admitted, err = store.create(hash, "config", hits(3), false, 1)
-		store.pageCloneMu.Unlock()
+		store.workspace.pageCloneMu.Unlock()
 		if err != nil || !admitted {
 			t.Fatalf("replacement: admitted=%t err=%v", admitted, err)
 		}
@@ -152,6 +185,31 @@ func TestSearchSessionStore(t *testing.T) {
 		}
 	})
 
+	t.Run("ReservesAggregateCopyBytesBeforeCloning", func(t *testing.T) {
+		input := hits(3)
+		var size int64
+		for _, hit := range input {
+			size += int64(proto.Size(hit)) + 24
+		}
+		store, _ := newStore(4, 10, size)
+		if !store.reserveSessionCopy(size) {
+			t.Fatal("could not reserve one exact-size session copy")
+		}
+		allocations := testing.AllocsPerRun(10, func() {
+			cursor, admitted, err := store.create([32]byte{}, "config", input, false, 1)
+			if err != nil || admitted || len(cursor) != 0 {
+				t.Fatalf("create while copy bytes occupied: admitted=%t, err=%v", admitted, err)
+			}
+		})
+		if allocations != 0 || store.sessions.Stats().Entries != 0 {
+			t.Fatalf("rejected create retained work or allocated: %.0f", allocations)
+		}
+		store.releaseSessionCopy(size)
+		if _, admitted, err := store.create([32]byte{}, "config", input, false, 1); err != nil || !admitted || store.workspace.creatingBytes != 0 {
+			t.Fatalf("create after release: admitted=%t, reserved=%d, err=%v", admitted, store.workspace.creatingBytes, err)
+		}
+	})
+
 	t.Run("CountsOnlyRetainedHitsAndBytes", func(t *testing.T) {
 		input := hits(2)
 		input = []*pb.SearchHit{input[0], nil, input[1]}
@@ -172,8 +230,8 @@ func TestSearchSessionStore(t *testing.T) {
 			}
 			if tc.admitted {
 				page, _, _, _, err := store.page(cursor, [32]byte{}, "config", 1)
-				if err != nil || len(page) != 1 || page[0].Key != "b" || store.bytes != size {
-					t.Fatalf("retained page = %v, bytes = %d, error = %v", page, store.bytes, err)
+				if bytes := store.sessions.Stats().Bytes; err != nil || len(page) != 1 || page[0].Key != "b" || bytes != uint64(size) {
+					t.Fatalf("retained page = %v, bytes = %d, error = %v", page, bytes, err)
 				}
 			}
 		}
@@ -181,7 +239,7 @@ func TestSearchSessionStore(t *testing.T) {
 }
 
 func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
-	store := newSearchSessionStore(Limits{CursorTTL: time.Minute, MaxSessions: 1, MaxSessionHits: 8, MaxSessionBytes: 1 << 20})
+	store := newSearchSessionStore(Limits{CursorTTL: time.Minute, MaxSessions: 1, MaxSessionHits: 8, MaxSessionBytes: 1 << 20}, &searchSessionWorkspace{})
 	store.now = func() time.Time { return time.Unix(1000, 0) }
 	hash := sha256.Sum256([]byte("paged query"))
 	input := make([]*pb.SearchHit, 5)
@@ -242,7 +300,7 @@ func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
 // One session at a time fits in the LRU. Pages already admitted can finish
 // while the writer evicts their session and publishes its next signed cursor.
 func BenchmarkSearchPageWithEviction(b *testing.B) {
-	store := newSearchSessionStore(Limits{CursorTTL: time.Hour, MaxSessions: 1, MaxSessionHits: 64, MaxSessionBytes: 4 << 20})
+	store := newSearchSessionStore(Limits{CursorTTL: time.Hour, MaxSessions: 1, MaxSessionHits: 64, MaxSessionBytes: 4 << 20}, &searchSessionWorkspace{})
 	input := make([]*pb.SearchHit, 64)
 	for i := range input {
 		input[i] = &pb.SearchHit{Vertex: &pb.Vertex{Value: &pb.Vertex_Bytes{Bytes: make([]byte, 32<<10)}}}
@@ -293,9 +351,61 @@ func FuzzSearchCursorDecode(f *testing.F) {
 		MaxSessions:     2,
 		MaxSessionHits:  10,
 		MaxSessionBytes: 1 << 20,
-	})
+	}, &searchSessionWorkspace{})
 	f.Add([]byte("not-a-cursor"))
 	f.Fuzz(func(t *testing.T, cursor []byte) {
 		_, _ = store.decode(cursor)
+	})
+}
+
+func TestSearchSessionPolicyRetirementSharesOutstandingCopyBudget(t *testing.T) {
+	hits := []*pb.SearchHit{{Key: "first"}, {Key: "second"}}
+	sessionBytes := int64(proto.Size(hits[0])+proto.Size(hits[1])) + 48
+	limits := Limits{MaxSessions: 2, MaxSessionHits: 2, MaxSessionBytes: sessionBytes, CursorTTL: time.Minute}
+	workspace := &searchSessionWorkspace{}
+	old := newSearchSessionStore(limits, workspace)
+	next := newSearchSessionStore(limits, workspace)
+	hash := [32]byte{1}
+	oldCursor, admitted, err := old.create(hash, "old", hits, false, 1)
+	if err != nil || !admitted {
+		t.Fatalf("create old session: admitted=%t, err=%v", admitted, err)
+	}
+
+	t.Run("in-flight copy", func(t *testing.T) {
+		copyReserved, releaseCopy := make(chan struct{}), make(chan struct{})
+		now := time.Now()
+		old.now = func() time.Time {
+			close(copyReserved)
+			<-releaseCopy
+			return now
+		}
+		type outcome struct {
+			admitted bool
+			err      error
+		}
+		oldFinished := make(chan outcome, 1)
+		go func() {
+			_, admitted, err := old.create(hash, "old", hits, false, 1)
+			oldFinished <- outcome{admitted, err}
+		}()
+		<-copyReserved
+		old.retire()
+		if old.sessions != nil {
+			t.Error("retired engine still owns its sessions")
+		}
+		if _, admitted, err := next.create(hash, "next", hits, false, 1); err != nil || admitted {
+			t.Errorf("old copy was excluded from the new engine budget: admitted=%t, err=%v", admitted, err)
+		}
+		close(releaseCopy)
+		if result := <-oldFinished; result.err != nil || result.admitted {
+			t.Fatalf("retired in-flight copy published: %+v", result)
+		}
+		old.now = time.Now
+		if _, _, _, _, err := old.page(oldCursor, hash, "old", 1); !errors.Is(err, errSearchCursorStale) {
+			t.Fatalf("retired cursor = %v", err)
+		}
+		if _, admitted, err := next.create(hash, "next", hits, false, 1); err != nil || !admitted {
+			t.Fatalf("create after old copy completed: admitted=%t, err=%v", admitted, err)
+		}
 	})
 }
