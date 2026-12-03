@@ -57,6 +57,9 @@ type storageResidency[S comparable, T any] struct {
 	omitsFiniteIsolatedVertices bool
 	limitOmittedVertexPayload   bool
 	largeVertexDescriptors      map[S]struct{} // Cold descriptors with an oversized or unsized payload.
+
+	// Requested GraphOnly policy. Each cut still needs its own proof.
+	omitsPermanentConnectedVertices bool
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool

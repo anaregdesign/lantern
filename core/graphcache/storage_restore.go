@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -53,7 +54,19 @@ func (c *GraphCache[S, T]) RestoreStorageForServing(ctx context.Context, rows *g
 // GraphOnly runtime with storage-backed queries. Isolated Vertex primaries
 // stay on disk. CompleteStorageRecovery must succeed before serving.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite)
+	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
+}
+
+// This option belongs to the private GraphOnly startup restore. The
+// requested policy is retained separately from certification of any cut.
+func (c *GraphCache[S, T]) restoreGraphOnlyStorageForServing(
+	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, omitConnected bool,
+) error {
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite
+	if omitConnected {
+		mode |= restoreStorageOmitConnectedStartup
+	}
+	return c.restoreActiveStorage(ctx, rows, view, mode)
 }
 
 // RestoreReceiptStorageForServing uses sparse descriptors without charging
@@ -71,6 +84,7 @@ const (
 	restoreStorageOmitPermanent
 	restoreStorageOmitFinite
 	restoreStorageLimitOmittedPayload
+	restoreStorageOmitConnectedStartup
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -124,6 +138,10 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if view == nil {
 		return errors.New("graphcache: recovery requires an active read view")
 	}
+	connectedStartup := mode&restoreStorageOmitConnectedStartup != 0
+	if connectedStartup && view.Revision != view.Database().CommittedRevision() {
+		return graphstore.ErrGenerationChanged
+	}
 	if err := c.bindStorage(rows, view.Database()); err != nil {
 		return err
 	}
@@ -137,7 +155,14 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 			return err
 		}
 	}
-	if err := c.restoreStorageLocked(ctx, recovery, c.applicationTime(), mode); err != nil {
+	now := c.applicationTime()
+	var err error
+	if connectedStartup {
+		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view)
+	} else {
+		err = c.restoreStorageLocked(ctx, recovery, now, mode)
+	}
+	if err != nil {
 		return err
 	}
 	if c.storage.startupEdgeFloors != nil {
@@ -145,8 +170,12 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 			return err
 		}
 	}
+	if connectedStartup && view.Revision != view.Database().CommittedRevision() {
+		return graphstore.ErrGenerationChanged
+	}
 	c.storage.omitsPermanentIsolatedVertices = mode.sparse()
 	c.storage.omitsFiniteIsolatedVertices = mode.finite()
+	c.storage.omitsPermanentConnectedVertices = connectedStartup
 	return nil
 }
 
@@ -294,6 +323,13 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // clocks from this cut, then build descriptors and Search documents from
 // the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
+	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil)
+}
+
+func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
+	ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode,
+	indexDocument func(S, search.Document, time.Time) error, connectedStartup *graphstore.ReadView,
+) error {
 	c.storage.recoveryAt = now
 	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
 	startup := mode.startup()
@@ -366,6 +402,15 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			}
 		}
 	}
+	if connectedStartup != nil {
+		eligible, err := c.qualifiesStartupConnectedOmission(ctx, connectedStartup)
+		if err != nil {
+			return err
+		}
+		if !eligible {
+			connectedStartup = nil
+		}
+	}
 	err := recovery.VisitSizedVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], payloadSize int, hasBarrier bool) error {
 		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
@@ -388,7 +433,16 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			key = c.dict.canonicalKey(key)
 			c.storage.retainLargeVertexDescriptor(key, true)
 		}
-		if mode.sparse() && c.canOmitVertexDescriptorLocked(key, v.Expiration, mode.finite()) {
+		omit := mode.sparse() && c.canOmitVertexDescriptorLocked(key, v.Expiration, mode.finite())
+		if !omit && connectedStartup != nil && v.Expiration.IsZero() && !c.isolatedVertexLocked(key) {
+			// The paired Vertex/metadata walk has already verified this
+			// permanent primary on the exact same startup pin.
+			if err := c.checkStartupConnectedIncidence(ctx, connectedStartup, key); err != nil {
+				return err
+			}
+			omit = true
+		}
+		if omit {
 			// The verified row contributes to the applied census and clock
 			// union without a descriptor. Restored Edge buckets already own
 			// their endpoints in the dictionary.
@@ -416,6 +470,56 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		return nil
 	})
 	return errors.Join(err, c.StorageError())
+}
+
+// Startup expiry can normalize headers before the Vertex walk. Only a
+// private topology restored without those edits can qualify this cut.
+func (c *GraphCache[S, T]) qualifiesStartupConnectedOmission(ctx context.Context, view *graphstore.ReadView) (bool, error) {
+	if view.Revision == 0 || c.storage.recoveryExpired || c.storage.startupEdgeFloors == nil || !c.dict.edgeOnly {
+		return false, nil
+	}
+	rows := c.storage.rows
+	incoming, err := rows.HasIncomingEdgeIndex(view.Snapshot, view.Generation)
+	if err != nil || !incoming {
+		return false, err
+	}
+	stats, ready, err := rows.GetTopologyStats(view.Snapshot, view.Generation)
+	if err != nil || !ready {
+		return false, err
+	}
+	witness, err := view.VertexTombstoneWitness(ctx)
+	if err != nil || !witness.Certified() {
+		return false, err
+	}
+	tails, edges := c.edges.corpusStats()
+	if stats != (graphstore.TopologyStats{NonemptyTails: uint64(tails), Edges: uint64(edges)}) {
+		return false, fmt.Errorf("%w: startup Edge totals differ from certified topology", graphstore.ErrInvalidRow)
+	}
+	return true, nil
+}
+
+// Verify the physical degree against the private adjacency and dictionary
+// before eliding its Vertex descriptor. The incoming stream also proves that
+// each counted reference names an actual restored bucket.
+func (c *GraphCache[S, T]) checkStartupConnectedIncidence(ctx context.Context, view *graphstore.ReadView, key S) error {
+	degree, err := c.storedEndpointIncidenceOnCutLocked(view, key)
+	if err != nil {
+		return err
+	}
+	var incoming uint64
+	for edge, err := range c.storage.rows.IncomingEdges(ctx, view.Snapshot, view.Generation, key) {
+		if err != nil {
+			return err
+		}
+		if edge.Head != key || c.edges.bucket(edge.Tail, key) == nil {
+			return fmt.Errorf("%w: startup incoming Edge has no matching bucket", graphstore.ErrInvalidRow)
+		}
+		incoming++
+	}
+	if incoming != degree.In || degree == (graphstore.TopologyDegree{}) {
+		return fmt.Errorf("%w: startup incoming Edge count differs from certified degree", graphstore.ErrInvalidRow)
+	}
+	return ctx.Err()
 }
 
 func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool) error {
