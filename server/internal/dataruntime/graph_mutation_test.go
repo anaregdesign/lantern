@@ -274,6 +274,12 @@ func TestGraphMutationUsesOmittedLargeReceiptVertex(t *testing.T) {
 }
 
 func TestGraphMutationPreservesCertifiedTopology(t *testing.T) {
+	// Exercise the real WAL refusal and repair with elapsed time independent
+	// of host scheduling. The mixed pre-WAL deadlines have separate tests.
+	synctest.Test(t, testGraphMutationPreservesCertifiedTopology)
+}
+
+func testGraphMutationPreservesCertifiedTopology(t *testing.T) {
 	ctx := t.Context()
 	cfg := durableRuntimeTestConfig(t.TempDir())
 	cfg.DefaultTTL = 0
