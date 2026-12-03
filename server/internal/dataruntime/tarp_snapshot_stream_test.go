@@ -428,3 +428,49 @@ func TestNativeReceiptSnapshotStreamsCertifiedOriginHeader(t *testing.T) {
 		t.Fatalf("uncertified Origin changed the streamed header: frames=%d err=%v", len(refused.frames), err)
 	}
 }
+
+func TestNativeSnapshotRequestCreditIsSingleUseAndTransportOwned(t *testing.T) {
+	ctx := t.Context()
+	runtime, _ := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "store"), 8)
+	replication := runtime.Replication()
+	borrowed, release, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil || release == nil {
+		t.Fatalf("first credit: %v", err)
+	}
+	defer release()
+	_, otherRelease, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil || otherRelease == nil {
+		t.Fatalf("second credit: %v", err)
+	}
+	defer otherRelease()
+
+	request := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	first := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(borrowed, request, first); err != nil || len(first.frames) < 2 ||
+		first.frames[len(first.frames)-1].GetFooter() == nil {
+		t.Fatalf("borrowed credit did not complete a Snapshot: frames=%d, err=%v", len(first.frames), err)
+	}
+	if active := runtime.activeSnapshots.Load(); active != 2 || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
+		t.Fatalf("Snapshot released transport custody or retained a read pin: active=%d", active)
+	}
+	refused := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(borrowed, request, refused); connect.CodeOf(err) != connect.CodeResourceExhausted || len(refused.frames) != 0 {
+		t.Fatalf("already-claimed credit admitted a second export: frames=%d err=%v", len(refused.frames), err)
+	}
+	release()
+	release()
+	if active := runtime.activeSnapshots.Load(); active != 1 {
+		t.Fatalf("returning one borrowed credit released %d credits", 2-active)
+	}
+	latest, latestRelease, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil || latestRelease == nil {
+		t.Fatalf("released slot could not be reused: %v", err)
+	}
+	defer latestRelease()
+	if err := replication.Snapshot(borrowed, request, refused); connect.CodeOf(err) != connect.CodeResourceExhausted || len(refused.frames) != 0 {
+		t.Fatalf("released credit admitted a stale export: frames=%d err=%v", len(refused.frames), err)
+	}
+	if err := replication.Snapshot(latest, request, &replicationSnapshotRecorder{}); err != nil {
+		t.Fatalf("new credit could not be claimed: %v", err)
+	}
+}

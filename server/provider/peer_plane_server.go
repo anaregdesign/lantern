@@ -9,11 +9,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
-	"github.com/anaregdesign/lantern/server/service"
 )
 
 // PeerPlaneServer owns only the dedicated workload listener. Public API and
@@ -47,7 +45,7 @@ func NewPeerPlaneServer(config PeerPlaneConfig, peer *PeerIdentityRuntime, repli
 	}
 	options := []connect.HandlerOption{connect.WithReadMaxBytes(limits.MaxRecvMsgBytes), connect.WithSendMaxBytes(limits.MaxSendMsgBytes), rpcwire.StrictJSONHandlerOption()}
 	mux := http.NewServeMux()
-	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(replication), options...))
+	mux.Handle(peerReplicationHandler(replication, options...))
 	var listener net.Listener
 	var err error
 	if launch != nil {

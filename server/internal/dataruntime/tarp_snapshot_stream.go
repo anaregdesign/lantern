@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -23,6 +24,48 @@ import (
 // reserved Snapshot tail keeps its existing, separate admission lifetime.
 const maxActiveNativeSnapshots = 2
 
+type snapshotRequestCreditKey struct{}
+
+type snapshotRequestCredit struct {
+	replication *Replication
+	state       atomic.Uint32
+}
+
+const (
+	snapshotCreditAvailable uint32 = iota
+	snapshotCreditClaimed
+	snapshotCreditReleased
+)
+
+// ReserveSnapshotRequest lends the native export credit to the private
+// transport before it reads the request. Release remains the transport's
+// responsibility even if decoding or validation never reaches Snapshot.
+// Standalone replication does not have this native resource.
+func (s *Replication) ReserveSnapshotRequest(ctx context.Context) (context.Context, func(), error) {
+	if s.runtime.GraphStore() == nil {
+		return ctx, nil, nil
+	}
+	if err := s.acquireSnapshotCredit(ctx); err != nil {
+		return ctx, nil, err
+	}
+	credit := &snapshotRequestCredit{replication: s}
+	return context.WithValue(ctx, snapshotRequestCreditKey{}, credit), func() {
+		if credit.state.Swap(snapshotCreditReleased) != snapshotCreditReleased {
+			s.runtime.activeSnapshots.Add(-1)
+		}
+	}, nil
+}
+
+func (s *Replication) acquireSnapshotCredit(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	if !tryAcquireExport(&s.runtime.activeSnapshots, maxActiveNativeSnapshots) {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active private Snapshots"))
+	}
+	return nil
+}
+
 func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
@@ -31,11 +74,14 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	if !tryAcquireExport(&s.runtime.activeSnapshots, maxActiveNativeSnapshots) {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many active private Snapshots"))
+	credit, _ := ctx.Value(snapshotRequestCreditKey{}).(*snapshotRequestCredit)
+	if credit == nil || credit.replication != s || !credit.state.CompareAndSwap(snapshotCreditAvailable, snapshotCreditClaimed) {
+		if err := s.acquireSnapshotCredit(ctx); err != nil {
+			return err
+		}
+		// Direct callers own the credit and release it after the read pin.
+		defer s.runtime.activeSnapshots.Add(-1)
 	}
-	// Release the read pin first, including on validation or delivery failure.
-	defer s.runtime.activeSnapshots.Add(-1)
 	rows, err := diskRows()
 	if err != nil {
 		return err

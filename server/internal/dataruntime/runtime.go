@@ -35,7 +35,7 @@ type ServingRuntime struct {
 	namespaceFormat string
 	frames          *certifiedReplicationFrames
 	activeBackups   atomic.Int32 // public logical backups, through release of their read cuts
-	activeSnapshots atomic.Int32 // private native exports, through release of their read cuts
+	activeSnapshots atomic.Int32 // private Snapshot requests through HTTP completion, or direct exports
 	closed          atomic.Bool
 	close           sync.Once
 	closeErr        error
