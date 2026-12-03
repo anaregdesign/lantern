@@ -65,6 +65,18 @@ func (c *GraphCache[S, T]) settledWriterEdgeHeaderLookupLocked(
 func (c *GraphCache[S, T]) readSettledUnprojectedEdgeHeaderLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S],
 ) (graphstore.Edge, bool, error) {
+	if c.storage == nil {
+		return graphstore.Edge{}, false, graphstore.ErrGenerationChanged
+	}
+	incidence := &c.storage.pendingProtectedIncidence
+	incidence.mu.RLock()
+	defer incidence.mu.RUnlock()
+	return c.readSettledEdgeHeaderWithIncidenceLocked(ctx, view, key)
+}
+
+func (c *GraphCache[S, T]) readSettledEdgeHeaderWithIncidenceLocked(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S],
+) (graphstore.Edge, bool, error) {
 	store := c.storage
 	if !c.usesSettledUnprojectedEdgeHeadersLocked() || view == nil || view.Database() != store.db ||
 		view.Lineage() != store.settledEdgeHeaderLineage {
@@ -74,15 +86,12 @@ func (c *GraphCache[S, T]) readSettledUnprojectedEdgeHeaderLocked(
 		return graphstore.Edge{}, false, err
 	}
 	physical := graphstore.EdgeKey[S](key)
-	if store.hasPendingEdgeFloor(key) || store.hasContributionEdgeDependencyLocked(key) ||
+	if store.hasPendingEdgeFloor(key) || store.pendingEdgeTopology.edits[key].owner != nil ||
+		store.hasContributionEdgeDependencyLocked(key) ||
 		store.detachedReset(physical) != nil || c.edges.bucket(key.Tail, key.Head) != nil {
 		return graphstore.Edge{}, false, errStoredEdgeAddNeedsOwner
 	}
-	incidence := &store.pendingProtectedIncidence
-	incidence.mu.RLock()
-	pending := len(incidence.byEndpoint[key.Tail][key]) != 0
-	incidence.mu.RUnlock()
-	if pending {
+	if len(store.pendingProtectedIncidence.byEndpoint[key.Tail][key]) != 0 {
 		return graphstore.Edge{}, false, errStoredEdgeAddNeedsOwner
 	}
 	stats, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view)
