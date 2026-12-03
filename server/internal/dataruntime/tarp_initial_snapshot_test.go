@@ -1197,6 +1197,113 @@ func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	}
 }
 
+func TestTarpNamespacedGraphOnlyReplaysUnorderedPayloadInHiddenGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+		receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+		put := func(rt *ServingRuntime, value string, weight float32) {
+			t.Helper()
+			if _, err := rt.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+				{Key: "tail", Value: &pb.Vertex_String_{String_: value}},
+				{Key: "head", Value: &pb.Vertex_String_{String_: value}},
+				{Key: "other", Value: &pb.Vertex_String_{String_: "unchanged"}},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rt.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+				Tail: "tail", Head: "head", Weight: weight,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put(receiver, "original", 3)
+		time.Sleep(time.Second)
+		put(donor, "incoming", 7)
+		old, err := receiver.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+		sink := new(snapshotFrameSink)
+		if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		}, sink); err != nil {
+			t.Fatal(err)
+		}
+		frames := slices.Clone(sink.frames)
+		head := slices.IndexFunc(frames, func(frame *pb.SnapshotResponse) bool {
+			return frame.GetVertex().GetVertex().GetKey() == "data:head"
+		})
+		tail := slices.IndexFunc(frames, func(frame *pb.SnapshotResponse) bool {
+			return frame.GetVertex().GetVertex().GetKey() == "data:tail"
+		})
+		if head < 0 || head >= tail || !frames[tail+1].GetEdge().GetNoEndpointCreation() {
+			t.Fatalf("unexpected ordered Snapshot body: %v", frames)
+		}
+		stale := proto.CloneOf(frames[tail])
+		stale.GetVertex().GetHlc().WallNs = 1
+		stale.GetVertex().GetVertex().Value = &pb.Vertex_String_{String_: "superseded"}
+		frames[head], frames[tail] = frames[tail], frames[head]
+		frames = slices.Insert(frames, tail+1, stale)
+		frames[len(frames)-1] = proto.CloneOf(frames[len(frames)-1])
+		frames[len(frames)-1].GetFooter().VertexCount++
+
+		scratch, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(scratch, 0700); err != nil {
+			t.Fatal(err)
+		}
+		executor := receiver.Executor()
+		raw := &sparseLegacySnapshotReceiver{Executor: executor, onBegin: func() {
+			t.Fatal("qualified wire-order payload entered live replay")
+		}}
+		probe := &initialSnapshotTargetProbe{Executor: executor}
+		installer := replication.NewStoredGraphOnlySnapshotInstaller(raw, receiver.graph, probe,
+			replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+		got, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames})
+		if err != nil || !probe.installed || got.Graph.Edges != 1 || got.Graph.Vertices != 4 {
+			t.Fatalf("wire-order Snapshot = %+v/%v detached=%t", got, err, probe.installed)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		edge := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+		if before, present, err := rows.GetSource(old.Snapshot, old.Generation, edge, graphstore.SourceID{}); err != nil || !present || before.Weight != 3 {
+			t.Fatalf("old pin lost its reset = %+v/%t/%v", before, present, err)
+		}
+		if err := receiver.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			if view.Generation == old.Generation {
+				t.Fatal("wire-order replay did not use a hidden generation")
+			}
+			row, present, err := rows.GetSource(view.Snapshot, view.Generation, edge, graphstore.SourceID{})
+			if err != nil || !present || row.Weight != 7 || row.HLC.NodeID != donor.NodeID() {
+				t.Fatalf("selected receiver reset = %+v/%t/%v", row, present, err)
+			}
+			vertex, present, err := rows.GetVertex(view.Snapshot, view.Generation, edge.Tail)
+			if err != nil || !present || vertex.Value.GetString_() != "incoming" {
+				t.Fatalf("stale wire frame replaced the winning Vertex = %+v/%t/%v", vertex, present, err)
+			}
+			return view.Rows().VerifyGraphMetadata(ctx)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if executor.SnapshotRepairRequired() || executor.LocalSeq(donor.NodeID()) != donor.Executor().LocalSeq(donor.NodeID()) {
+			t.Fatal("wire-order selection failed to publish its donor frontier")
+		}
+		frames = slices.Clone(sink.frames)
+		frames[0] = proto.CloneOf(frames[0])
+		frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+		probe.installed = false
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames}); err != nil || !probe.installed {
+			t.Fatalf("already admitted format without a selector hint = %v/%t", err, probe.installed)
+		}
+	})
+}
+
 func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()

@@ -97,7 +97,7 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 			stage: stage, header: capture.Header,
 			vertexDeadline: initial.vertexDeadline, edgeSourceDeadline: initial.edgeSourceDeadline,
 			graph: capture.Graph, protectedEdges: !initial.ordinaryEdge && hasEdges,
-			seededMerge: capture.Graph.vertexOnly() || hasEdges,
+			seededMerge: capture.Graph.vertexOnly() || hasEdges, wireOrderMerge: initial.wireOrderMerge(capture),
 		}
 		installed, indexErr, err := i.initialTarget.InstallInitialGraphSnapshot(ctx, source)
 		source.stage = nil

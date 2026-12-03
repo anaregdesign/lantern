@@ -222,6 +222,9 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 	base   *graphstore.ReadView
 	batch  *graphstore.GenerationBatch
 	now    time.Time
+	// The sealed wire-order fallback can revisit a key within the same
+	// family. Flush its previous hidden write before probing that key.
+	wireOrder bool
 
 	coldBase          *ColdVertexSnapshotBase
 	addedSources      *snapshotAddedSources[S]
@@ -249,6 +252,21 @@ type VertexGraphSnapshot[S ~string, T any] struct {
 func BeginVertexGraphSnapshot[S ~string, T any](
 	ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time, cold *ColdVertexSnapshotBase,
 ) (*VertexGraphSnapshot[S, T], bool, error) {
+	return beginVertexGraphSnapshot(ctx, rows, target, now, cold, false)
+}
+
+// BeginVertexGraphSnapshotInWireOrder admits a validated stream with
+// unordered keys within each family and protected Edge effects. It requires
+// an exact cold base that can rebuild from the sealed selected image.
+func BeginVertexGraphSnapshotInWireOrder[S ~string, T any](
+	ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time, cold *ColdVertexSnapshotBase,
+) (*VertexGraphSnapshot[S, T], bool, error) {
+	return beginVertexGraphSnapshot(ctx, rows, target, now, cold, true)
+}
+
+func beginVertexGraphSnapshot[S ~string, T any](
+	ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time, cold *ColdVertexSnapshotBase, wireOrder bool,
+) (*VertexGraphSnapshot[S, T], bool, error) {
 	if rows == nil || target == nil || now.IsZero() {
 		return nil, false, fmt.Errorf("%w: missing Vertex Snapshot inputs", graphstore.ErrInvalidRow)
 	}
@@ -257,7 +275,9 @@ func BeginVertexGraphSnapshot[S ~string, T any](
 		return nil, false, err
 	}
 	eligible := cold.Matches(base)
-	if cold == nil {
+	if wireOrder {
+		eligible = cold.CanRebuildSelectedProjection(base)
+	} else if cold == nil {
 		eligible, err = base.Rows().VertexOnlyGraph(ctx)
 	}
 	if err != nil || !eligible {
@@ -273,11 +293,11 @@ func BeginVertexGraphSnapshot[S ~string, T any](
 	}
 	batch := target.NewBatch(ctx, 512, 4<<20)
 	var addedSources *snapshotAddedSources[S]
-	if cold.CanReuseDescriptors(base) {
+	if !wireOrder && cold.CanReuseDescriptors(base) {
 		addedSources = &snapshotAddedSources[S]{}
 	}
 	return &VertexGraphSnapshot[S, T]{
-		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, coldBase: cold, addedSources: addedSources,
+		ctx: ctx, rows: rows, target: target, base: base, batch: batch, now: now, wireOrder: wireOrder, coldBase: cold, addedSources: addedSources,
 		endpoints: snapshotEndpointWindow[S, T]{rows: rows, batch: batch, now: now},
 	}, true, nil
 }
@@ -297,6 +317,13 @@ func (s *VertexGraphSnapshot[S, T]) latch(err error) error {
 		s.failure = err
 	}
 	return err
+}
+
+func (s *VertexGraphSnapshot[S, T]) flushWirePreimage() error {
+	if s.wireOrder {
+		return s.batch.Flush()
+	}
+	return nil
 }
 
 // Seed copies the certified active cut in bounded batches. Elapsed
@@ -412,7 +439,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexCausalBarrier(barrier SnapshotVertexCa
 	}
 	if !s.seeded || s.finished || s.edges || s.lastEdgeBarrier != (EdgeKey[S]{}) || s.lastTombstone != "" ||
 		s.lastEdgeD4 != (EdgeKey[S]{}) || !s.lastSourceD4.ContribID.IsZero() || s.lastVertex != "" ||
-		barrier.Key <= s.lastBarrier || barrier.HLC == (hlc.Timestamp{}) {
+		barrier.Key == "" || !s.wireOrder && barrier.Key <= s.lastBarrier || barrier.HLC == (hlc.Timestamp{}) {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot barrier", graphstore.ErrInvalidRow))
 	}
 	s.lastBarrier = barrier.Key
@@ -426,7 +453,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexTombstone(marker SnapshotVertexTombsto
 		return s.failure
 	}
 	if !s.seeded || s.finished || s.edges || s.lastVertex != "" || s.lastEdgeD4 != (EdgeKey[S]{}) ||
-		!s.lastSourceD4.ContribID.IsZero() || marker.Key <= s.lastTombstone ||
+		!s.lastSourceD4.ContribID.IsZero() || marker.Key == "" || !s.wireOrder && marker.Key <= s.lastTombstone ||
 		marker.HLC == (hlc.Timestamp{}) || marker.Expiration.IsZero() {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot tombstone", graphstore.ErrInvalidRow))
 	}
@@ -449,7 +476,7 @@ func (s *VertexGraphSnapshot[S, T]) Vertex(vertex SnapshotVertex[S, T]) error {
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.seeded || s.finished || s.edges || vertex.Key <= s.lastVertex {
+	if !s.seeded || s.finished || s.edges || vertex.Key == "" || !s.wireOrder && vertex.Key <= s.lastVertex {
 		return s.latch(fmt.Errorf("%w: unordered Vertex Snapshot merge", graphstore.ErrInvalidRow))
 	}
 	if s.lastVertex == "" {
@@ -468,6 +495,9 @@ func (s *VertexGraphSnapshot[S, T]) Vertex(vertex SnapshotVertex[S, T]) error {
 }
 
 func (s *VertexGraphSnapshot[S, T]) apply(vertex SnapshotVertex[S, T], write causalWrite) error {
+	if err := s.flushWirePreimage(); err != nil {
+		return s.latch(err)
+	}
 	key := graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: vertex.Key}
 	d4 := graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: vertex.Key}
 	var state causalState

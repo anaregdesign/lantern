@@ -61,6 +61,14 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if s.snapshotRefusedRevision != 0 && view.Revision == s.snapshotRefusedRevision {
+		// A definitely refused detached selector never wrote the live
+		// projection. Certify its untouched Edge partition on this exact
+		// cut before another detached attempt.
+		if matches, err := s.runtime.graph.MatchesCleanStorageGeneration(ctx, rows, view); err != nil || matches {
+			return matches, err
+		}
+	}
 	return s.runtime.graph.MatchesStorageGeneration(ctx, rows, view)
 }
 

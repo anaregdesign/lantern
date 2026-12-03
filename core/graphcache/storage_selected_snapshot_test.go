@@ -315,12 +315,16 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 }
 
 func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
-	for _, normalize := range []bool{false, true} {
-		name := "sealed"
-		if normalize {
-			name = "materialized_normalization"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		normalize bool
+		wireOrder bool
+	}{
+		{name: "sealed"},
+		{name: "materialized_normalization", normalize: true},
+		{name: "wire_order_payload", wireOrder: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 			if err != nil {
@@ -335,8 +339,10 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			stamp := hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}
 			first := graphstore.EdgeKey[string]{Tail: "tail", Head: "finite"}
 			second := graphstore.EdgeKey[string]{Tail: "other", Head: "tail"}
+			deadline := at.Add(time.Hour)
+			removed := []ContribID{{2}, {3}}
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-				return errors.Join(
+				if err := errors.Join(
 					rows.PutVertex(w, gen, "tail", graphstore.Vertex[string]{Value: "old", HLC: stamp}),
 					rows.PutVertex(w, gen, "other", graphstore.Vertex[string]{Value: "other"}),
 					rows.PutVertex(w, gen, "finite", graphstore.Vertex[string]{Value: "finite", Expiration: at.Add(time.Hour)}),
@@ -344,7 +350,18 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 					putTestResetEdge(rows, w, gen, second, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 3, HLC: stamp}),
 					rows.MarkSourceOrder(w, gen),
 					rows.MarkIncomingEdgeIndex(w, gen),
-				)
+				); err != nil {
+					return err
+				}
+				if test.wireOrder {
+					for i, id := range removed {
+						source := graphstore.Source{Weight: 5, HLC: hlc.Timestamp{WallNs: int64(11 + i), NodeID: db.NodeID()}, Expiration: deadline}
+						if err := rows.ReplaceSource(w, gen, first, graphstore.SourceID{ContribID: id}, nil, &source); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -367,7 +384,11 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
 				t.Fatal(err)
 			}
-			prepareTestUnprojectedEdges(t, graph, old, first)
+			omitted := []EdgeKey[string]{first}
+			if test.wireOrder {
+				omitted = append(omitted, second)
+			}
+			prepareTestUnprojectedEdges(t, graph, old, omitted...)
 			certify := func() *ColdVertexSnapshotBase {
 				t.Helper()
 				certificate, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
@@ -403,21 +424,66 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer target.Abort()
-			seed, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, at, certificate)
+			beginMerge := BeginVertexGraphSnapshot[string, string]
+			if test.wireOrder {
+				beginMerge = BeginVertexGraphSnapshotInWireOrder[string, string]
+			}
+			seed, eligible, err := beginMerge(ctx, rows, target, at, certificate)
 			if err != nil || !eligible {
 				t.Fatalf("certified Snapshot seed = %t/%v", eligible, err)
 			}
 			if err := seed.Seed(graph); err != nil {
 				t.Fatal(err)
 			}
-			next := hlc.Timestamp{WallNs: 2, NodeID: db.NodeID()}
+			next := hlc.Timestamp{WallNs: 9, NodeID: db.NodeID()}
+			stale := hlc.Timestamp{WallNs: 7, NodeID: db.NodeID()}
+			reset := hlc.Timestamp{WallNs: 8, NodeID: db.NodeID()}
+			add := hlc.Timestamp{WallNs: 10, NodeID: db.NodeID()}
+			contribution := ContribID{1}
+			if test.wireOrder {
+				for _, floor := range []hlc.Timestamp{next, stale} {
+					if err := seed.EdgeCausalBarrier(SnapshotEdgeCausalBarrier[string]{Tail: first.Tail, Head: first.Head, HLC: floor}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// The second marker ends the first Edge's C2 group. A
+				// later frame revisits that Edge's hidden predecessor.
+				for _, key := range []EdgeContributionKey[string]{
+					{Tail: first.Tail, Head: first.Head, ContribID: removed[0]},
+					{Tail: "absent", Head: "absent", ContribID: ContribID{4}},
+					{Tail: first.Tail, Head: first.Head, ContribID: removed[1]},
+				} {
+					tombstone := SnapshotEdgeContributionTombstone[string]{
+						EdgeContributionKey: key, HLC: hlc.Timestamp{WallNs: 20, NodeID: db.NodeID()}, Expiration: deadline,
+					}
+					if err := seed.EdgeContributionTombstone(tombstone); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			if err := seed.Vertex(SnapshotVertex[string, string]{Key: "tail", Value: "selected", HLC: next}); err != nil {
 				t.Fatal(err)
+			}
+			if test.wireOrder {
+				if err := seed.Vertex(SnapshotVertex[string, string]{Key: "other", Value: "updated", HLC: reset}); err != nil {
+					t.Fatal(err)
+				}
+				if err := seed.Vertex(SnapshotVertex[string, string]{Key: "tail", Value: "stale", HLC: stale}); err != nil {
+					t.Fatal(err)
+				}
+				if err := seed.Edge(first, true, func(emit func(SnapshotContribution) error) error {
+					if err := emit(SnapshotContribution{Weight: 11, HLC: reset}); err != nil {
+						return err
+					}
+					return emit(SnapshotContribution{Weight: 13, ContribID: contribution, HLC: add, Expiration: deadline})
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := seed.Finish(); err != nil {
 				t.Fatal(err)
 			}
-			if normalize {
+			if test.normalize {
 				if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
 					return rows.PutVertex(w, gen, "elapsed", graphstore.Vertex[string]{Value: "expired", HLC: stamp, Expiration: at})
 				}); err != nil {
@@ -454,8 +520,8 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
 				func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
 			stage.Abort()
-			if view != nil || selected || !errors.Is(err, refused) || graph.storage.unprojectedEdgeCount != 1 ||
-				graph.edges.count() != 1 || graph.storage.settledEdgeHeaderLineage != old.Lineage() {
+			if view != nil || selected || !errors.Is(err, refused) || graph.storage.unprojectedEdgeCount != len(omitted) ||
+				graph.edges.count() != 2-len(omitted) || graph.storage.settledEdgeHeaderLineage != old.Lineage() {
 				t.Fatalf("refused selector changed the predecessor partition: %v/%t/%v", view, selected, err)
 			}
 			stage = begin()
@@ -468,7 +534,7 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 				t.Fatal(err)
 			}
 			projected, unprojected := 0, 2
-			if normalize {
+			if test.normalize {
 				lineage = 0
 				projected, unprojected = 2, 0
 			}
@@ -480,22 +546,42 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if _, _, found, _ := graph.vertices.PeekResident("finite"); !found {
 				t.Fatal("selected topology lost the finite connected endpoint slot")
 			}
-			if _, found := graph.dict.lookup("finite"); !normalize && found {
+			if _, found := graph.dict.lookup("finite"); !test.normalize && found {
 				t.Fatal("durable-only headers retained dictionary occupancy")
 			}
 			if oldValue, found, err := rows.GetVertex(old.Snapshot, old.Generation, "tail"); err != nil || !found || oldValue.Value != "old" {
 				t.Fatalf("old pin changed = %+v/%t/%v", oldValue, found, err)
 			}
-			stale, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
-			if stale != nil || err != nil {
-				t.Fatalf("old pin certified the new selected projection: %v/%v", stale, err)
+			if original, found, err := rows.GetSource(old.Snapshot, old.Generation, first, graphstore.SourceID{}); err != nil || !found || original.Weight != 7 {
+				t.Fatalf("old Source changed = %+v/%t/%v", original, found, err)
+			}
+			staleCertificate, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
+			if staleCertificate != nil || err != nil {
+				t.Fatalf("old pin certified the new selected projection: %v/%v", staleCertificate, err)
 			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				source, found, err := rows.GetSource(view.Snapshot, view.Generation, first, graphstore.SourceID{})
-				if err != nil || !found || source.Weight != 7 {
-					t.Fatalf("selected seed lost durable-only Source = %+v/%t/%v", source, found, err)
+				untouched, found, err := rows.GetSource(view.Snapshot, view.Generation, second, graphstore.SourceID{})
+				if err != nil || !found || untouched.Weight != 3 {
+					t.Fatalf("selected seed lost untouched Source = %+v/%t/%v", untouched, found, err)
 				}
-				if !normalize {
+				if test.wireOrder {
+					row, found, err := rows.GetSource(view.Snapshot, view.Generation, first, graphstore.SourceID{ContribID: contribution})
+					if err != nil || !found || !(graphstore.Source{Weight: 13, HLC: add, Expiration: deadline}).Equal(row) {
+						t.Fatalf("selected replay lost accepted Add = %+v/%t/%v", row, found, err)
+					}
+					if row, found, err := rows.GetSource(view.Snapshot, view.Generation, first, graphstore.SourceID{}); err != nil || found {
+						t.Fatalf("selected replay installed superseded reset = %+v/%t/%v", row, found, err)
+					}
+					for _, id := range removed {
+						if row, found, err := rows.GetSource(view.Snapshot, view.Generation, first, graphstore.SourceID{ContribID: id}); err != nil || found {
+							t.Fatalf("selected replay retained a removed Source = %+v/%t/%v", row, found, err)
+						}
+					}
+					if row, found, err := rows.GetVertex(view.Snapshot, view.Generation, "tail"); err != nil || !found || row.HLC != next || row.Value != "selected" {
+						t.Fatalf("selected replay installed superseded Vertex = %+v/%t/%v", row, found, err)
+					}
+				}
+				if !test.normalize {
 					rebound, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, view)
 					if err != nil || !rebound.CanRebuildSelectedProjection(view) || rebound.CanReuseDescriptors(view) {
 						t.Fatalf("selected partition could not certify its next seed: %v/%v", rebound, err)

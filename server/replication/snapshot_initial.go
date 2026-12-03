@@ -34,6 +34,7 @@ type InitialGraphSnapshotSource struct {
 	graph              SnapshotGraphCounts
 	protectedEdges     bool
 	seededMerge        bool
+	wireOrderMerge     bool
 	started            bool
 	complete           bool
 }
@@ -58,6 +59,10 @@ func (s *InitialGraphSnapshotSource) ProtectedEdges() bool { return s.protectedE
 // SupportsSeededMerge reports that the body's order supports a causal replay
 // over an existing pinned generation.
 func (s *InitialGraphSnapshotSource) SupportsSeededMerge() bool { return s.seededMerge }
+
+// RequiresWireOrderMerge reports that the sealed body needs the detached
+// compatibility merge, which reads prior effects in original wire order.
+func (s *InitialGraphSnapshotSource) RequiresWireOrderMerge() bool { return s.wireOrderMerge }
 
 // HasTombstones selects the causal merge even on an empty receiver.
 func (s *InitialGraphSnapshotSource) HasTombstones() bool {
@@ -289,11 +294,21 @@ type initialGraphSnapshotEligibility struct {
 	vertexDeadline     time.Time
 	edgeSourceDeadline time.Time
 	ineligible         bool
+	unordered          bool
 	ordinaryEdge       bool
 }
 
 func (s *initialGraphSnapshotEligibility) eligible(capture SnapshotInstallResult) bool {
-	return !s.ineligible && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+	return !s.ineligible && (s.orderedV1(capture) || s.wireOrderMerge(capture))
+}
+
+func (s *initialGraphSnapshotEligibility) orderedV1(capture SnapshotInstallResult) bool {
+	return !s.unordered && capture.Header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+}
+
+func (s *initialGraphSnapshotEligibility) wireOrderMerge(capture SnapshotInstallResult) bool {
+	return !s.orderedV1(capture) && graphOnlySnapshotFormat(capture.Header.GetFormat()) &&
+		!s.ordinaryEdge && capture.Header.GetNamespaceFormat() != "" && capture.Graph.Edges != 0
 }
 
 func (c SnapshotGraphCounts) hasEdgeEffects() bool {
@@ -302,16 +317,14 @@ func (c SnapshotGraphCounts) hasEdgeEffects() bool {
 
 func (s *initialGraphSnapshotEligibility) vertexTombstone(key string) {
 	if key <= s.lastVertexD4 {
-		s.ineligible = true
-		return
+		s.unordered = true
 	}
 	s.lastVertexD4 = key
 }
 
 func (s *initialGraphSnapshotEligibility) vertexBarrier(key string) {
 	if key <= s.lastVertexBarrier {
-		s.ineligible = true
-		return
+		s.unordered = true
 	}
 	s.lastVertexBarrier = key
 }
@@ -319,8 +332,7 @@ func (s *initialGraphSnapshotEligibility) vertexBarrier(key string) {
 func (s *initialGraphSnapshotEligibility) edgeBarrier(tail, head string) {
 	last := s.lastEdgeBarrier
 	if tail < last.Tail || tail == last.Tail && head <= last.Head {
-		s.ineligible = true
-		return
+		s.unordered = true
 	}
 	s.lastEdgeBarrier = graphcache.EdgeKey[string]{Tail: tail, Head: head}
 }
@@ -328,8 +340,7 @@ func (s *initialGraphSnapshotEligibility) edgeBarrier(tail, head string) {
 func (s *initialGraphSnapshotEligibility) edgeTombstone(tail, head string) {
 	last := s.lastEdgeD4
 	if tail < last.Tail || tail == last.Tail && head <= last.Head {
-		s.ineligible = true
-		return
+		s.unordered = true
 	}
 	s.lastEdgeD4 = graphcache.EdgeKey[string]{Tail: tail, Head: head}
 }
@@ -338,8 +349,7 @@ func (s *initialGraphSnapshotEligibility) contributionTombstone(key graphcache.E
 	last := s.lastSourceD4
 	if key.Tail < last.Tail || key.Tail == last.Tail && (key.Head < last.Head ||
 		key.Head == last.Head && bytes.Compare(key.ContribID[:], last.ContribID[:]) <= 0) {
-		s.ineligible = true
-		return
+		s.unordered = true
 	}
 	s.lastSourceD4 = key
 }
@@ -357,8 +367,7 @@ func (s *initialGraphSnapshotEligibility) vertex(key string, stamp *pb.HLCTimest
 	}
 	// The compatibility receiver also accepts older unordered Vertex frames.
 	if key <= s.lastVertex {
-		s.ineligible = true
-		return
+		s.unordered = true
 	}
 	if stamp != nil {
 		if _, err := snapshotFloorHLC(stamp); err != nil {

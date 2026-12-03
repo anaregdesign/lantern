@@ -22,6 +22,7 @@ type initialTarpGraphSnapshot struct {
 	edgeSourceDeadline   time.Time
 	tombstones           bool
 	seededMerge          bool
+	wireOrderMerge       bool
 	rows                 *graphstore.Rows[string, *pb.Vertex]
 	target               *graphstore.Generation
 	stage                *graphcache.InitialGraphSnapshot[string, *pb.Vertex]
@@ -85,7 +86,11 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	empty, err := view.Rows().EmptyGraph(ctx)
 	eligible := empty
 	var cold *graphcache.ColdVertexSnapshotBase
-	if err == nil && !empty && i.seededMerge {
+	if err == nil && i.wireOrderMerge {
+		cold = i.coldBase
+		refused := i.refusedRevision != 0 && i.refusedRevision == view.Revision
+		eligible = cold.CanRebuildSelectedProjection(view) && (i.allowDescriptorReuse || refused)
+	} else if err == nil && !empty && i.seededMerge {
 		if i.coldBase.Matches(view) {
 			cold, eligible = i.coldBase, true
 		} else {
@@ -105,7 +110,9 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		return err
 	}
-	if empty && !i.tombstones && !elapsedVertex && !elapsedEdge {
+	if i.wireOrderMerge {
+		i.vertexMerge, eligible, err = graphcache.BeginVertexGraphSnapshotInWireOrder(ctx, i.rows, target, i.at, cold)
+	} else if empty && !i.tombstones && !elapsedVertex && !elapsedEdge {
 		i.stage, eligible, err = graphcache.BeginInitialGraphSnapshot(ctx, i.rows, target, i.at)
 	} else {
 		i.vertexMerge, eligible, err = graphcache.BeginVertexGraphSnapshot(ctx, i.rows, target, i.at, cold)
@@ -170,6 +177,9 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 	if i.refusedRevision != 0 {
 		return false, nil, canRebuild && base.Revision == i.refusedRevision && len(i.pendingAdds) == 0, base.Close()
 	}
+	if i.wireOrderMerge {
+		return false, nil, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
+	}
 	if i.walOnlyAddRepairs != 0 {
 		return false, nil, clean && len(i.pendingAdds) == 0, base.Close()
 	}
@@ -232,8 +242,9 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	initial := &initialTarpGraphSnapshot{
 		vertexDeadline: source.EarliestVertexDeadline(), edgeSourceDeadline: source.EarliestEdgeSourceDeadline(),
 		tombstones: source.HasTombstones(), rows: rows,
-		seededMerge: source.SupportsSeededMerge(),
-		header:      header,
+		seededMerge:    source.SupportsSeededMerge(),
+		wireOrderMerge: source.RequiresWireOrderMerge(),
+		header:         header,
 	}
 	s.replicationCutMu.RLock()
 	if owners, ok := s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd); ok {
