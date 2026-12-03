@@ -436,7 +436,7 @@ func TestPeerStatusAndResumeUseSameStoredResponderCutOnRealWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snapshot.Close()
+	defer func() { _ = snapshot.Close() }()
 	if !snapshot.Receive() {
 		t.Fatal(snapshot.Err())
 	}
@@ -460,7 +460,7 @@ func TestPeerStatusAndResumeUseSameStoredResponderCutOnRealWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer feed.Close()
+	defer func() { _ = feed.Close() }()
 	if !feed.Receive() {
 		t.Fatal(feed.Err())
 	}
