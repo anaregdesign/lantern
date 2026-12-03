@@ -164,7 +164,7 @@ func TestCurrentAuthorityGenuineProducerGate(t *testing.T) {
 		mu.Lock()
 		idToken = sign(claims, "JWT")
 		mu.Unlock()
-		tokens, err := fetcher.ExchangeCode(t.Context(), trust, discovery, nil, "actual-exchange", completion.Verifier())
+		tokens, err := fetcher.ExchangeCode(t.Context(), completion, nil, "actual-exchange")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -35,7 +35,8 @@ type LoginTransactions struct {
 }
 type loginTransaction struct {
 	trust                                       Trust
-	discovery                                   Discovery
+	tokenEndpoint                               string
+	exchangeBinding, exchangeInputs             [32]byte
 	cookieDigest                                [32]byte
 	nonce, verifier, returnPath, replacesDigest string
 	createdAt, expiresAt                        time.Time
@@ -67,14 +68,7 @@ func (c LoginCompletion) Trust() Trust {
 	trust = trust.detached()
 	return trust
 }
-func (c LoginCompletion) Discovery() Discovery {
-	d := c.transaction.discovery
-	d.ResponseTypes = slices.Clone(d.ResponseTypes)
-	d.CodeChallengeMethods = slices.Clone(d.CodeChallengeMethods)
-	return d
-}
 func (c LoginCompletion) Nonce() string          { return c.transaction.nonce }
-func (c LoginCompletion) Verifier() string       { return c.transaction.verifier }
 func (c LoginCompletion) ReturnPath() string     { return c.transaction.returnPath }
 func (c LoginCompletion) ReplacesDigest() string { return c.transaction.replacesDigest }
 
@@ -238,6 +232,21 @@ func (m *LoginTransactions) begin(trust Trust, discovery Discovery, returnPath, 
 		query.Set("claims", `{"id_token":{"auth_time":{"essential":true}}}`)
 	}
 	authorize.RawQuery = query.Encode()
+
+	// The original evidence commits to the full verified discovery and the
+	// exact minted verifier. Keep the commitment and the only endpoint needed
+	// after the redirect, so unused provider metadata never enters pending state.
+	t := loginTransaction{
+		trust: trust.detached(), tokenEndpoint: discovery.TokenEndpoint,
+		cookieDigest: sha256.Sum256([]byte(cookie)), nonce: nonce, verifier: verifier,
+		returnPath: returnPath, replacesDigest: replacesDigest, stepUp: stepUp, authorizationID: authorizationID,
+	}
+	t.exchangeBinding = exchangeBinding(t.trust, discovery, verifier)
+	t.exchangeInputs = t.exchangeInputDigest()
+	if t.exchangeBinding == ([32]byte{}) || t.exchangeInputs == ([32]byte{}) {
+		return LoginStart{}, ErrLoginTransaction
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, now, err := m.timeBounds()
@@ -252,13 +261,9 @@ func (m *LoginTransactions) begin(trust Trust, discovery Discovery, returnPath, 
 	if len(m.pending) >= MaxLoginTransactions {
 		return LoginStart{}, ErrLoginTransaction
 	}
-	transaction := loginTransaction{trust: trust, discovery: discovery, cookieDigest: sha256.Sum256([]byte(cookie)), nonce: nonce, verifier: verifier, returnPath: returnPath, replacesDigest: replacesDigest, createdAt: now, expiresAt: now.Add(LoginTransactionLifetime), stepUp: stepUp, authorizationID: authorizationID}
-	// Detach every mutable configuration slice retained across the redirect.
-	transaction.trust = trust.detached()
-	transaction.discovery.ResponseTypes = append([]string(nil), discovery.ResponseTypes...)
-	transaction.discovery.CodeChallengeMethods = append([]string(nil), discovery.CodeChallengeMethods...)
-	m.pending[sha256.Sum256([]byte(state))] = transaction
-	return LoginStart{AuthorizationURL: authorize.String(), TransactionCookie: cookie, ExpiresAt: transaction.expiresAt, notBefore: transaction.createdAt}, nil
+	t.createdAt, t.expiresAt = now, now.Add(LoginTransactionLifetime)
+	m.pending[sha256.Sum256([]byte(state))] = t
+	return LoginStart{AuthorizationURL: authorize.String(), TransactionCookie: cookie, ExpiresAt: t.expiresAt, notBefore: t.createdAt}, nil
 }
 func (m *LoginTransactions) Consume(state, cookie, callbackPath, responseIssuer string) (LoginCompletion, error) {
 	if m == nil || len(cookie) != 43 || len(responseIssuer) > 2048 {

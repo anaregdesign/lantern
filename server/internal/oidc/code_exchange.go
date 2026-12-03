@@ -22,29 +22,32 @@ func (t CodeTokens) IDToken() string     { return t.idToken }
 func (t CodeTokens) AccessToken() string { return t.accessToken }
 func (t CodeTokens) String() string      { return "[redacted OIDC tokens]" }
 
-func (f *Fetcher) ExchangeCode(ctx context.Context, trust Trust, discovery Discovery, registry *SecretRegistry, code, verifier string) (tokens CodeTokens, err error) {
-	if !trust.Issuer.Enabled || !trust.Issuer.BrowserEnabled() || trust.Issuer.ClientID == "" || trust.Issuer.RedirectURI == "" ||
-		discovery.Issuer != trust.Issuer.URL || len(code) == 0 || len(code) > 4096 ||
-		len(verifier) < 43 || len(verifier) > 128 {
+// ExchangeCode uses only the consumed browser transaction's original provider
+// destination and PKCE verifier. The callback owns its single Consume/Exchange.
+func (f *Fetcher) ExchangeCode(ctx context.Context, completion LoginCompletion, registry *SecretRegistry, code string) (tokens CodeTokens, err error) {
+	t := completion.transaction
+	issuer := t.trust.Issuer
+	if !completion.hasExchangeBinding() || !issuer.Enabled || !issuer.BrowserEnabled() || issuer.ClientID == "" || issuer.RedirectURI == "" ||
+		len(code) == 0 || len(code) > 4096 || len(t.verifier) < 43 || len(t.verifier) > 128 {
 		return CodeTokens{}, ErrInvalidToken
 	}
-	if _, err := endpointURL(discovery.TokenEndpoint); err != nil {
+	if _, err := endpointURL(t.tokenEndpoint); err != nil {
 		return CodeTokens{}, err
 	}
-	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier},
-		"redirect_uri": {trust.Issuer.RedirectURI}, "client_id": {trust.Issuer.ClientID}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, discovery.TokenEndpoint, strings.NewReader(form.Encode()))
+	form := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {t.verifier},
+		"redirect_uri": {issuer.RedirectURI}, "client_id": {issuer.ClientID}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return CodeTokens{}, ErrFetch
 	}
-	if trust.Issuer.SecretRef != "" {
-		secret, err := registry.load(trust.Issuer, discovery.TokenEndpoint)
+	if issuer.SecretRef != "" {
+		secret, err := registry.load(issuer, t.tokenEndpoint)
 		if err != nil {
 			return CodeTokens{}, err
 		}
 		// OAuth client_secret_basic encodes both credentials as form components
 		// before HTTP Basic encoding (RFC 6749 section 2.3.1).
-		req.SetBasicAuth(url.QueryEscape(trust.Issuer.ClientID), url.QueryEscape(secret))
+		req.SetBasicAuth(url.QueryEscape(issuer.ClientID), url.QueryEscape(secret))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
@@ -76,6 +79,6 @@ func (f *Fetcher) ExchangeCode(ctx context.Context, trust Trust, discovery Disco
 		len(result.IDToken) > maxTokenBytes || len(result.AccessToken) > maxTokenBytes || !strings.EqualFold(result.TokenType, "Bearer") {
 		return CodeTokens{}, ErrInvalidToken
 	}
-	binding := exchangeBinding(trust, discovery, verifier)
+	binding := t.exchangeBinding
 	return CodeTokens{idToken: result.IDToken, accessToken: result.AccessToken, binding: binding, exchange: evidenceDigest("code-exchange", struct{ Binding, Code, ID, Access [32]byte }{binding, evidenceDigest("authorization-code", code), evidenceDigest("credential", result.IDToken), evidenceDigest("access-token", result.AccessToken)})}, nil
 }

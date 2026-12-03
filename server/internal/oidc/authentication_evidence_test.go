@@ -147,6 +147,24 @@ func TestAuthenticationEvidenceGenuineCodeCompletion(t *testing.T) {
 			if _, err := verifier.VerifyAccess(t.Context(), p.sign(t, p.accessClaims(), "at+jwt"), p.trust); err != nil {
 				t.Fatal(err)
 			}
+			// Fetch a structurally valid, large discovery through the actual TLS
+			// provider. Callback and evidence keep its original canonical binding.
+			discovery.ResponseTypes = append(discovery.ResponseTypes, make([]string, 9800)...)
+			discovery.CodeChallengeMethods = append(discovery.CodeChallengeMethods, make([]string, 98)...)
+			providerDiscovery := discovery
+			p.mu.Lock()
+			p.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/.well-known/openid-configuration" {
+					t.Error("expected an OIDC discovery fetch")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(providerDiscovery)
+			})
+			p.mu.Unlock()
+			discovery, err = p.fetcher.Discover(t.Context(), p.trust.Issuer)
+			if err != nil || len(discovery.ResponseTypes)+len(discovery.CodeChallengeMethods) != 9900 {
+				t.Fatalf("bounded TLS Discovery fetch = %v", err)
+			}
 			manager, _ := NewLoginTransactionsWithClock("https://admin.example", []string{"/", "/security/roles"}, p.now)
 			var start LoginStart
 			if flow == "operation" {
@@ -164,10 +182,18 @@ func TestAuthenticationEvidenceGenuineCodeCompletion(t *testing.T) {
 			}
 			trustCopy := completion.Trust()
 			trustCopy.Issuer.Algorithms[0] = "invalid"
-			discoveryCopy := completion.Discovery()
-			discoveryCopy.ResponseTypes[0] = "invalid"
-			if completion.Trust().Issuer.Algorithms[0] != "EdDSA" || completion.Discovery().ResponseTypes[0] != "code" {
-				t.Fatal("completion getters alias retained configuration")
+			if completion.Trust().Issuer.Algorithms[0] != "EdDSA" {
+				t.Fatal("completion trust escaped")
+			}
+			pkce := completion.transaction.verifier
+			wantBinding := exchangeBinding(p.trust, discovery, pkce)
+			if completion.transaction.exchangeBinding != wantBinding || completion.transaction.tokenEndpoint != discovery.TokenEndpoint {
+				t.Fatal("begin changed the original provider binding")
+			}
+			discovery.ResponseTypes[0] = "invalid"
+			discovery.TokenEndpoint = p.server.URL + "/different"
+			if completion.transaction.exchangeBinding != wantBinding || completion.transaction.tokenEndpoint == discovery.TokenEndpoint {
+				t.Fatal("callback state follows modified discovery")
 			}
 			claims := p.accessClaims()
 			claims["aud"] = "admin"
@@ -182,16 +208,24 @@ func TestAuthenticationEvidenceGenuineCodeCompletion(t *testing.T) {
 				if r.URL.Path != "/token" {
 					t.Error("unexpected second key fetch")
 				}
-				if r.ParseForm() != nil || r.Form.Get("code_verifier") != completion.Verifier() || r.Form.Get("code") != "authorization-secret" {
+				if r.ParseForm() != nil || r.Form.Get("code_verifier") != pkce || r.Form.Get("code") != "authorization-secret" ||
+					r.Header.Get("Authorization") != "" || r.Form.Has("client_secret") {
 					t.Error("PKCE exchange mismatch")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]string{"id_token": raw, "access_token": access, "token_type": "Bearer"})
 			})
 			p.mu.Unlock()
-			tokens, err := p.fetcher.ExchangeCode(t.Context(), completion.Trust(), completion.Discovery(), nil, "authorization-secret", completion.Verifier())
-			if err != nil {
-				t.Fatal(err)
+			wrongDestination := completion
+			wrongDestination.transaction.tokenEndpoint = discovery.TokenEndpoint
+			for _, invalid := range []LoginCompletion{{}, wrongDestination} {
+				if got, err := p.fetcher.ExchangeCode(t.Context(), invalid, nil, "authorization-secret"); err != ErrInvalidToken || got != (CodeTokens{}) {
+					t.Fatal("unconsumed or altered completion entered the code exchange", err)
+				}
+			}
+			tokens, err := p.fetcher.ExchangeCode(t.Context(), completion, nil, "authorization-secret")
+			if err != nil || tokens.binding != wantBinding {
+				t.Fatal("callback changed the existing exchange commitment", err)
 			}
 			bare, err := verifier.VerifyID(t.Context(), raw, p.trust, completion.Nonce())
 			if err != nil || bare.Evidence().Mode != "id" || bare.Evidence().Code.Flow != "" || bare.Evidence().AccessHashChecked {
@@ -210,7 +244,7 @@ func TestAuthenticationEvidenceGenuineCodeCompletion(t *testing.T) {
 				t.Fatalf("incomplete Code facts: %+v", e)
 			}
 			encoded, _ := json.Marshal(e)
-			for _, secret := range []string{raw, access, "authorization-secret", completion.Verifier(), completion.Nonce(), start.TransactionCookie, redirect.Query().Get("state")} {
+			for _, secret := range []string{raw, access, "authorization-secret", pkce, completion.Nonce(), start.TransactionCookie, redirect.Query().Get("state")} {
 				if strings.Contains(string(encoded), secret) {
 					t.Fatal("secret retained")
 				}
@@ -230,7 +264,7 @@ func TestAuthenticationEvidenceGenuineCodeCompletion(t *testing.T) {
 				p.mu.Lock()
 				raw = p.sign(t, claims, "JWT")
 				p.mu.Unlock()
-				badTokens, err := p.fetcher.ExchangeCode(t.Context(), completion.Trust(), completion.Discovery(), nil, "authorization-secret", completion.Verifier())
+				badTokens, err := p.fetcher.ExchangeCode(t.Context(), completion, nil, "authorization-secret")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -243,7 +277,7 @@ func TestAuthenticationEvidenceGenuineCodeCompletion(t *testing.T) {
 			p.mu.Lock()
 			p.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "failed", 500) })
 			p.mu.Unlock()
-			failed, err := p.fetcher.ExchangeCode(t.Context(), completion.Trust(), completion.Discovery(), nil, "authorization-secret", completion.Verifier())
+			failed, err := p.fetcher.ExchangeCode(t.Context(), completion, nil, "authorization-secret")
 			if err == nil || failed != (CodeTokens{}) {
 				t.Fatal("failed exchange minted producer result")
 			}

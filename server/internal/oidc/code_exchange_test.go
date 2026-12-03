@@ -12,6 +12,34 @@ import (
 	"testing"
 )
 
+func codeExchangeCompletion(t *testing.T, p *testProvider, trust Trust, tokenEndpoint string) LoginCompletion {
+	t.Helper()
+	const origin = "https://admin.example"
+	callback := CallbackPath(trust.Issuer.URL)
+	trust.Issuer.RedirectURI = origin + callback
+	logins, err := NewLoginTransactionsWithClock(origin, []string{"/"}, p.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := Discovery{
+		Issuer: trust.Issuer.URL, AuthorizationEndpoint: p.server.URL + "/authorize",
+		TokenEndpoint: tokenEndpoint, ResponseTypes: []string{"code"}, CodeChallengeMethods: []string{"S256"},
+	}
+	start, err := logins.Begin(trust, discovery, "/", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirect, err := url.Parse(start.AuthorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completion, err := logins.Consume(redirect.Query().Get("state"), start.TransactionCookie, callback, trust.Issuer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return completion
+}
+
 func TestCodeExchangeBoundSecretAndPKCE(t *testing.T) {
 	for _, source := range []string{"file", "inline"} {
 		t.Run(source, func(t *testing.T) {
@@ -31,7 +59,8 @@ func TestCodeExchangeBoundSecretAndPKCE(t *testing.T) {
 			}
 			trust := p.trust
 			trust.Issuer.SecretRef = "admin"
-			pkce := strings.Repeat("a", 43)
+			completion := codeExchangeCompletion(t, p, trust, p.server.URL+"/token")
+			pkce := completion.transaction.verifier
 			id := p.sign(t, p.accessClaims(), "JWT")
 			calls := 0
 			p.mu.Lock()
@@ -40,20 +69,19 @@ func TestCodeExchangeBoundSecretAndPKCE(t *testing.T) {
 				user, password, ok := r.BasicAuth()
 				if !ok || user != url.QueryEscape("admin") || password != url.QueryEscape("secret:&+") ||
 					r.Method != http.MethodPost || r.ParseForm() != nil || r.Form.Get("code") != "code" ||
-					r.Form.Get("code_verifier") != pkce || r.Form.Get("redirect_uri") != trust.Issuer.RedirectURI {
+					r.Form.Get("code_verifier") != pkce || r.Form.Get("redirect_uri") != completion.transaction.trust.Issuer.RedirectURI || r.Form.Has("client_secret") {
 					t.Error("invalid exchange credentials or PKCE/redirect binding")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]string{"id_token": id, "access_token": "private", "token_type": "Bearer"})
 			})
 			p.mu.Unlock()
-			discovery := Discovery{Issuer: trust.Issuer.URL, TokenEndpoint: p.server.URL + "/token"}
-			tokens, err := p.fetcher.ExchangeCode(context.Background(), trust, discovery, registry, "code", pkce)
+			tokens, err := p.fetcher.ExchangeCode(context.Background(), completion, registry, "code")
 			if err != nil || tokens.IDToken() != id || tokens.String() != "[redacted OIDC tokens]" {
 				t.Fatalf("exchange: %v", err)
 			}
-			discovery.TokenEndpoint = "https://attacker.example/token"
-			if _, err := p.fetcher.ExchangeCode(context.Background(), trust, discovery, registry, "code", pkce); err == nil {
+			foreign := codeExchangeCompletion(t, p, trust, "https://unbound.example/token")
+			if _, err := p.fetcher.ExchangeCode(context.Background(), foreign, registry, "code"); err == nil {
 				t.Fatal("secret sent to unbound token endpoint")
 			}
 			p.mu.Lock()
@@ -68,13 +96,15 @@ func TestCodeExchangeBoundSecretAndPKCE(t *testing.T) {
 
 func TestCodeExchangeRejectsUnconfiguredBrowser(t *testing.T) {
 	p := newTestProvider(t)
-	trust := p.trust
-	trust.Issuer.ClientID, trust.Issuer.RedirectURI, trust.Issuer.SecretRef = "", "", ""
+	unconfigured := codeExchangeCompletion(t, p, p.trust, p.server.URL+"/token")
+	unconfigured.transaction.trust.Issuer.ClientID = ""
+	unconfigured.transaction.trust.Issuer.RedirectURI = ""
+	unconfigured.transaction.exchangeInputs = unconfigured.transaction.exchangeInputDigest()
 	called := false
 	p.mu.Lock()
 	p.handler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })
 	p.mu.Unlock()
-	if _, err := p.fetcher.ExchangeCode(t.Context(), trust, Discovery{Issuer: trust.Issuer.URL, TokenEndpoint: p.server.URL + "/token"}, nil, "code", strings.Repeat("a", 43)); err == nil {
+	if _, err := p.fetcher.ExchangeCode(t.Context(), unconfigured, nil, "code"); err == nil {
 		t.Fatal("API-only issuer performed browser code exchange")
 	}
 	p.mu.Lock()
@@ -99,7 +129,8 @@ func TestCodeExchangeResponseCleanupCannotReturnTokens(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fetcher, transport := newCloseFaultFetcher(tc.body, tc.closeErr)
-			tokens, err := fetcher.ExchangeCode(t.Context(), p.trust, Discovery{Issuer: p.trust.Issuer.URL, TokenEndpoint: p.server.URL + "/token"}, nil, "fixture-code", strings.Repeat("a", 43))
+			completion := codeExchangeCompletion(t, p, p.trust, p.server.URL+"/token")
+			tokens, err := fetcher.ExchangeCode(t.Context(), completion, nil, "fixture-code")
 			if tc.primary == nil && tc.closeErr == nil {
 				if err != nil || tokens.IDToken() != "fixture-id" || tokens.AccessToken() != "fixture-access" {
 					t.Fatal("complete exchange was rejected")
