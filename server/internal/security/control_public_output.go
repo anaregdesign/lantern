@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -227,14 +228,33 @@ func (p *CurrentOutput) Wrap(next http.Handler) http.Handler {
 // A fresh Connect handler confines its internal sync.Pool/compressors to one
 // admitted request. Only the typed service is shared. This wrapper cannot be
 // entered without prior connection/global credit from the outer public owner.
-func (p *CurrentOutput) Handler(create func() http.Handler) http.Handler {
+func (p *CurrentOutput) Handler(create func(string, CurrentOutputLimits, connect.HandlerOption) http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		owned, _ := r.Context().Value(currentOutputRequestKey{}).(*currentOutputRequest)
-		if owned == nil || owned.owner != p || create == nil {
+		if p == nil || owned == nil || owned.owner != p || create == nil {
 			panic(http.ErrAbortHandler)
 		}
-		create().ServeHTTP(w, r)
+		create(r.URL.Path, p.limits, connect.WithInterceptors(currentOutputInterceptor{p})).ServeHTTP(w, r)
 	})
+}
+
+// MarshalBrowserJSON encodes under the admitted browser request's reserved
+// credit. The protected writer still authorizes output.
+func (p *CurrentOutput) MarshalBrowserJSON(ctx context.Context, message proto.Message) ([]byte, error) {
+	if p == nil {
+		return nil, ErrAuthorityUnavailable
+	}
+	if _, err := currentRequest(ctx, p.owner); err != nil {
+		return nil, err
+	}
+	if message == nil {
+		return nil, errCurrentOutput
+	}
+	raw, err := protoschema.EncodeResponse(message, false, false, p.limits.SendBytes)
+	if errors.Is(err, protoschema.ErrResponseEncodingLimit) {
+		return nil, currentEncodingLimit()
+	}
+	return raw, err
 }
 
 func currentRequest(ctx context.Context, owner *CurrentAuthority) (*currentOutputRequest, error) {

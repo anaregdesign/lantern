@@ -4,6 +4,6 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$REPO_ROOT"
-go test ./server/internal/security \
+go test ./server/internal/security ./server/internal/rpcwire \
   -run '^TestCurrentWarmAdmissionUsesNoPeerJournalOrTimeRefresh$' \
   -bench '^(BenchmarkCurrentPublicOutputCodec|BenchmarkNativeSessionLookup)$' -benchtime=100x -count=1

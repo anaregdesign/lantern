@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -202,4 +203,8 @@ func bindCurrentFailure(w *currentOutputWriter) {
 	}
 	clear(w.headers)
 	r.grant = currentOutputGrant{kind: "public-failure", resource: s2cHash("public-fixed-failure", CurrentGenericFailure)}
+}
+
+func currentEncodingLimit() error {
+	return connect.NewError(connect.CodeResourceExhausted, protoschema.ErrResponseEncodingLimit)
 }

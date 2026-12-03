@@ -7,6 +7,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/internal/securitytransport"
+	"google.golang.org/protobuf/proto"
 )
 
 // Only generated codecs/pools are request-owned; the typed service and its
@@ -16,19 +17,11 @@ func (r *SecurityRuntime) publicRPCHandler(path string, create func(string, ...c
 	if r.current == nil {
 		return create("", options...)
 	}
-	return path, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if r.output == nil {
-			panic(http.ErrAbortHandler)
-		}
-		r.output.Handler(func() http.Handler {
-			bounded := r.output.Options(options...)
-			if path == "/"+graphv1connect.LanternNativeAuthServiceName+"/" {
-				bounded = r.output.OptionsWithRequestValidation(securitytransport.ValidateNativeRequest, options...)
-			}
-			_, handler := create(req.URL.Path, bounded...)
-			return handler
-		}).ServeHTTP(w, req)
-	})
+	var validate func([]byte, proto.Message, bool) error
+	if path == "/"+graphv1connect.LanternNativeAuthServiceName+"/" {
+		validate = securitytransport.ValidateNativeRequest
+	}
+	return path, securitytransport.CurrentConnectHandler(r.output, create, validate, options...)
 }
 
 func (r *SecurityRuntime) publicOutputMetadata(next http.Handler) http.Handler {

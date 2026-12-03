@@ -1,4 +1,4 @@
-package security
+package rpcwire
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ import (
 func TestCurrentRequestValidationPreservesBoundsAndDecoder(t *testing.T) {
 	calls := 0
 	rejected := errors.New("service validation rejection")
-	codec := currentOutputCodec{name: "proto", read: 1024, send: 1024, validate: func(_ []byte, message proto.Message, binary bool) error {
+	codec := boundedMessageCodec{name: "proto", read: 1024, send: 1024, validate: func(_ []byte, message proto.Message, binary bool) error {
 		calls++
 		if !binary || message.(*pb.BeginNativeLoginRequest).Issuer != "" {
 			t.Fatal("service validation ran after allocation/decoding")
@@ -75,7 +75,7 @@ func TestCurrentPublicOutputCodecBoundsBeforeMarshal(t *testing.T) {
 			t.Fatalf("JSON bound underestimated %T: %d > %d", message, len(actual), bound)
 		}
 		for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
-			codec := currentOutputCodec{name: name, read: 1 << 20, send: 1 << 20}
+			codec := boundedMessageCodec{name: name, read: 1 << 20, send: 1 << 20}
 			raw, err := codec.Marshal(message)
 			if err != nil {
 				t.Fatal(name, err)
@@ -87,13 +87,13 @@ func TestCurrentPublicOutputCodecBoundsBeforeMarshal(t *testing.T) {
 		}
 	}
 	large := &pb.Vertex{Value: &pb.Vertex_String_{String_: strings.Repeat("\x00", 1024)}}
-	if _, err := (currentOutputCodec{name: "json", send: 2048}).Marshal(large); err == nil {
+	if _, err := (boundedMessageCodec{name: "json", send: 2048}).Marshal(large); err == nil {
 		t.Fatal("binary-sized budget admitted expanded JSON")
 	}
-	if _, err := (currentOutputCodec{name: "proto", send: 1024}).Marshal(large); err == nil {
+	if _, err := (boundedMessageCodec{name: "proto", send: 1024}).Marshal(large); err == nil {
 		t.Fatal("oversized protobuf encoded")
 	}
-	if err := (currentOutputCodec{name: "json", read: 1024}).Unmarshal([]byte(`{"unrecognized":true}`), &pb.Vertex{}); err == nil {
+	if err := (boundedMessageCodec{name: "json", read: 1024}).Unmarshal([]byte(`{"unrecognized":true}`), &pb.Vertex{}); err == nil {
 		t.Fatal("current JSON discarded unknown fields")
 	}
 }
@@ -103,7 +103,7 @@ func BenchmarkCurrentPublicOutputCodec(b *testing.B) {
 	message := &pb.GetVerticesResponse{Vertices: []*pb.Vertex{{Key: "orders:one", Value: &pb.Vertex_String_{String_: strings.Repeat("bounded value 日本語\n", 2048)}}}}
 	for _, name := range []string{"proto", "json"} {
 		b.Run(name, func(b *testing.B) {
-			codec := currentOutputCodec{name: name, read: 1 << 20, send: 1 << 20}
+			codec := boundedMessageCodec{name: name, read: 1 << 20, send: 1 << 20}
 			first, err := codec.Marshal(message)
 			if err != nil {
 				b.Fatal(err)
