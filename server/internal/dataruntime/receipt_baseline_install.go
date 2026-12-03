@@ -139,7 +139,11 @@ func (s *Executor) installReceiptBaseline(
 			return err
 		}
 		err = func() error {
-			defer prepared.capture.RetiredSpool.close()
+			defer func() {
+				if err := prepared.capture.RetiredSpool.close(); err != nil {
+					slog.Default().Warn("remove retired receipt baseline spool", "error", err)
+				}
+			}()
 			digest, size, err := receiptRuntime.baselineCodec.DigestCombinedReceiptBaseline(ctx, prepared.capture)
 			if err != nil {
 				return fmt.Errorf("service: identify combined receipt baseline: %w", err)
@@ -342,8 +346,8 @@ type tarpActiveReceiptWitness struct {
 	digest    [32]byte
 }
 
-func (cut tarpReceiptCut) activeWitness() tarpActiveReceiptWitness {
-	return tarpActiveReceiptWitness{cut.epoch, cut.policy, cut.highWater, cut.count, cut.bytes, cut.digest}
+func (c tarpReceiptCut) activeWitness() tarpActiveReceiptWitness {
+	return tarpActiveReceiptWitness{c.epoch, c.policy, c.highWater, c.count, c.bytes, c.digest}
 }
 
 func witnessActiveReceiptBaseline(ctx context.Context, policy mutationreceipt.Config, candidate mutationreceipt.Snapshot) (tarpActiveReceiptWitness, error) {

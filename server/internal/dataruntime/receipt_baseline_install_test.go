@@ -461,7 +461,11 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer old.Close()
+		defer func() {
+			if err := old.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 
 		setReceiptBaselineTestRetired(&image, incoming)
 		image.codec.raw = []byte("unioned-test-combined-baseline")

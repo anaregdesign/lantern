@@ -180,7 +180,7 @@ func (r *tarpRelay) observeReceiptStatuses(
 				return receipt, false, err
 			}
 			if !cut.matchesPublished(runtime) || cut.highWater != effective.UnixMilli() {
-				return receipt, false, errors.New("Tarp receipt status does not match the certified cut")
+				return receipt, false, errors.New("tarp receipt status does not match the certified cut")
 			}
 		}
 		retired := epoch != runtime.epoch
@@ -346,7 +346,7 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 				}
 				cost := rec.LogicalBytes()
 				if cut.count == 0 || cut.bytes < cost {
-					return errors.New("Tarp receipt usage underflow")
+					return errors.New("tarp receipt usage underflow")
 				}
 				if err := indexes.remove(rec); err != nil {
 					return err

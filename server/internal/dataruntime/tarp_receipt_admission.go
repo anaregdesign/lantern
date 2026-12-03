@@ -16,7 +16,7 @@ const (
 	tarpReceiptContribution
 )
 
-var errTarpReceiptIndex = errors.New("Tarp active receipt admission index differs from its ledger")
+var errTarpReceiptIndex = errors.New("tarp active receipt admission index differs from its ledger")
 
 type tarpReceiptGroupState struct{ count, live uint32 }
 

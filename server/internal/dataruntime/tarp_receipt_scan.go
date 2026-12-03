@@ -264,7 +264,7 @@ func validateTarpRetiredReceiptState(policy mutationreceipt.Config, retired muta
 
 func certifiedTarpReceiptIdentity(view *graphstore.ReadView, cut tarpReceiptCut, runtime *receiptServingRuntime, highWater int64) (tarpReceiptIdentity, error) {
 	if !cut.matchesPublished(runtime) || cut.highWater != highWater {
-		return tarpReceiptIdentity{}, errors.New("Tarp receipt state does not match the certified cut")
+		return tarpReceiptIdentity{}, errors.New("tarp receipt state does not match the certified cut")
 	}
 	return tarpReceiptIdentity{lineage: view.Lineage(), cut: cut}, nil
 }
@@ -275,7 +275,7 @@ func (r *tarpRelay) withReceiptTable(ctx context.Context, runtime *receiptServin
 		if err != nil {
 			return err
 		}
-		defer view.Close()
+		defer func() { _ = view.Close() }()
 		return read(table, identity)
 	})
 }
