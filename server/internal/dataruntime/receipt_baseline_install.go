@@ -497,6 +497,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if _, err := s.verifyReceiptBaselineOrigins(ctx, s.publishedOriginsOn(view), &observed.origins, prepared.capture.Origins); err != nil {
 			return err
 		}
+		// The final proof consumed this view. The exclusive publication cut
+		// stays held, and the marker owns its own prior Origin pin.
+		if err := view.Close(); err != nil {
+			return fmt.Errorf("service: close final receipt baseline proof: %w", err)
+		}
+		view = nil
 		rotatedGeneration, err := nextReceiptRuntimeGeneration(receiptRuntime.generation)
 		if err != nil {
 			return err
