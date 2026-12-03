@@ -475,7 +475,7 @@ func TestReceiptWholeStateCaptureCopiesUncommittedClockAdvance(t *testing.T) {
 	}
 }
 
-func TestReceiptWholeStateSourceReadsSelectedTarpRetiredEvidence(t *testing.T) {
+func TestReceiptWholeStateSourceReadsOneSelectedTarpLedger(t *testing.T) {
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
 	image := newReceiptBaselineTestImage(t, config)
 	highWater := image.capture.Receipts.ClockHighWaterMillis
@@ -491,12 +491,20 @@ func TestReceiptWholeStateSourceReadsSelectedTarpRetiredEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture, err := source.Capture(t.Context(), policy)
-	if err != nil || runtime.receipt.retired != nil || !reflect.DeepEqual(capture.Retired, retired) {
-		t.Fatalf("captured Tarp retired ledger = %+v, %v", capture.Retired, err)
+	if err != nil || !reflect.DeepEqual(capture.Receipts, image.capture.Receipts) ||
+		!reflect.DeepEqual(capture.Retired, retired) {
+		t.Fatalf("captured Tarp ledger = %+v / %+v, %v", capture.Receipts, capture.Retired, err)
 	}
+	if resident, serving := runtime.receipt.store.Stats(), runtime.ReceiptStats(); resident.Entries != 0 ||
+		serving.Entries != 1 || serving.Bytes != capture.Receipts.Receipts[0].LogicalBytes() ||
+		serving.OldestDeadlineMillis != capture.Receipts.Receipts[0].DeadlineMillis {
+		t.Fatalf("receipt usage = resident %+v, serving %+v", resident, serving)
+	}
+	capture.Receipts.Receipts[0].Result[0] ^= 1
 	capture.Retired.Epochs[0].State.Receipts[0].Result[0] ^= 1
-	if after := mustReadDurableRetiredState(t, runtime); !reflect.DeepEqual(after, retired) {
-		t.Fatal("detached capture changed selected durable evidence")
+	after, err := source.Capture(t.Context(), policy)
+	if err != nil || !reflect.DeepEqual(after.Receipts, image.capture.Receipts) || !reflect.DeepEqual(after.Retired, retired) {
+		t.Fatalf("detached capture changed selected durable evidence: %+v, %v", after, err)
 	}
 
 	recorder := &replicationSnapshotRecorder{}

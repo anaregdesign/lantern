@@ -355,7 +355,7 @@ func TestReceiptReadSurfaceRejectsFutureIDsBeforeAnyEpochLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before, err := runtime.receipt.store.Snapshot()
+	before, err := captureTestActiveReceipts(runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +376,7 @@ func TestReceiptReadSurfaceRejectsFutureIDsBeforeAnyEpochLookup(t *testing.T) {
 			}); connect.CodeOf(err) != connect.CodeInvalidArgument {
 				t.Fatalf("mixed future status = %v, want InvalidArgument", err)
 			}
-			after, err := runtime.receipt.store.Snapshot()
+			after, err := captureTestActiveReceipts(runtime)
 			if err != nil {
 				t.Fatal(err)
 			}

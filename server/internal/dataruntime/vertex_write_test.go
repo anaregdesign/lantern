@@ -4190,14 +4190,14 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 					t.Fatalf("peer rejected publication = %v", err)
 				}
 				if rt.log.Len() != before || s.LocalSeq(origin) != m.GetSeq()-1 || s.publicationFaultCount != 0 ||
-					s.receiptCommitFaulted || rt.receipt.store.Stats().Entries != 2 {
+					s.receiptCommitFaulted || rt.ReceiptStats().Entries != 2 {
 					t.Fatal("definite peer rejection changed published relay, origin, receipt, or fault state")
 				}
 				read(live, want)
 				if err := s.ApplyMutation(ctx, m); err != nil {
 					t.Fatal(err)
 				}
-				if rt.log.Len() != before+1 || s.LocalSeq(origin) != m.GetSeq() || rt.receipt.store.Stats().Entries != 2 {
+				if rt.log.Len() != before+1 || s.LocalSeq(origin) != m.GetSeq() || rt.ReceiptStats().Entries != 2 {
 					t.Fatal("peer retry did not select exactly one receipt-less effect")
 				}
 				old, found, err := rows.GetVertex(pinned.Snapshot, pinned.Generation, live)
@@ -4232,7 +4232,7 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 			rt, s = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
 			read(live, "")
 			read(terminal, "")
-			if s.LocalSeq(origin) != 2 || rt.graph.VertexCount() != 0 || rt.receipt.store.Stats().Entries != 2 || rt.log.Len() != 3 {
+			if s.LocalSeq(origin) != 2 || rt.graph.VertexCount() != 0 || rt.ReceiptStats().Entries != 2 || rt.log.Len() != 3 {
 				t.Fatal("reopened peer graph, Receipt, or origin differs from the selected cut")
 			}
 			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
@@ -4282,13 +4282,13 @@ func TestSparseReceiptRuntimePublishesExactLocalVertexEffects(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			beforeReceipts, err := rt.receipt.store.Snapshot()
+			beforeReceipts, err := captureTestActiveReceipts(rt)
 			if err != nil || len(beforeReceipts.Receipts) != 2 {
 				t.Fatalf("original Receipt cut = %v/%v", beforeReceipts, err)
 			}
 			checkReceipts := func() {
 				t.Helper()
-				after, err := rt.receipt.store.Snapshot()
+				after, err := captureTestActiveReceipts(rt)
 				if err != nil || !slices.EqualFunc(beforeReceipts.Receipts, after.Receipts, sameReceiptWALDecision) {
 					t.Fatalf("receipt-less publication changed durable receipts: %v/%v", after.Receipts, err)
 				}

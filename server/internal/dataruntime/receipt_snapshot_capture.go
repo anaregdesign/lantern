@@ -143,15 +143,13 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			return errors.New("sparse graph requires the native Tarp Snapshot")
 		}
 		var captureErr error
-		receipts, captureErr = c.owner.store.Snapshot()
-		if captureErr != nil {
-			return captureErr
-		}
 		if durable {
-			retired, _, captureErr = s.runtime.tarp.captureRetiredReceiptState(
-				ctx, s.runtime.receipt, receipts.ClockHighWaterMillis,
-			)
+			receipts, retired, _, captureErr = s.runtime.tarp.captureReceiptState(ctx, s.runtime.receipt)
 		} else {
+			receipts, captureErr = c.owner.store.Snapshot()
+			if captureErr != nil {
+				return captureErr
+			}
 			if captureErr = c.owner.retired.initializeIfNeeded(policy, receipts.ClockHighWaterMillis); captureErr != nil {
 				return captureErr
 			}

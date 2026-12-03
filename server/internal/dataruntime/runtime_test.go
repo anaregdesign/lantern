@@ -635,7 +635,7 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 		fresh.receipt.generation == ([16]byte{}) {
 		t.Fatalf("fresh runtime receipt identity = %+v", fresh.receipt)
 	}
-	freshHighWater := fresh.receipt.store.Stats().HighWaterMillis
+	freshHighWater := fresh.ReceiptStats().HighWaterMillis
 	freshRetired := mustReadDurableRetiredState(t, fresh)
 	if fresh.receipt.retired != nil || freshRetired.ClockHighWaterMillis != freshHighWater ||
 		len(freshRetired.Epochs) != 0 {
@@ -762,7 +762,7 @@ func TestServingRuntimeDurableFreshRestartCertifiesOneCut(t *testing.T) {
 	if restarted.receipt.generation != generation {
 		t.Fatalf("generation changed across same-epoch restart: %x != %x", restarted.receipt.generation, generation)
 	}
-	restartedHighWater := restarted.receipt.store.Stats().HighWaterMillis
+	restartedHighWater := restarted.ReceiptStats().HighWaterMillis
 	restartedRetired := mustReadDurableRetiredState(t, restarted)
 	if restarted.receipt.retired != nil || restartedRetired.ClockHighWaterMillis != restartedHighWater ||
 		len(restartedRetired.Epochs) != 0 {
@@ -824,7 +824,7 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("first generic remote mutation: %v", err)
 	}
-	if highWater := fresh.receipt.store.Stats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
+	if highWater := fresh.ReceiptStats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
 		t.Fatalf("fresh Store high-water = %d, want at least %d", highWater, firstStamp.WallNs/int64(time.Millisecond))
 	}
 	if err := fresh.Close(); err != nil {
@@ -844,7 +844,7 @@ func TestServingRuntimeDurablePersistsGenericRemoteClockFloor(t *testing.T) {
 	if err := restarted.CertifyInstallation(restartedPrimary, restartedReplication); err != nil {
 		t.Fatal(err)
 	}
-	if highWater := restarted.receipt.store.Stats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
+	if highWater := restarted.ReceiptStats().HighWaterMillis; highWater < firstStamp.WallNs/int64(time.Millisecond) {
 		t.Fatalf("restarted Store high-water = %d, want at least %d", highWater, firstStamp.WallNs/int64(time.Millisecond))
 	}
 

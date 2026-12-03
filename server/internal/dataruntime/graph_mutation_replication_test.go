@@ -262,7 +262,7 @@ func TestGraphMutationRelayPreservesOriginAndRecoveryProjection(t *testing.T) {
 		if err := receiver.service.ApplyMutation(t.Context(), origin.GraphMutation()); err != nil || receiver.log.Len() != before {
 			t.Fatal("duplicate origin reapplied", err)
 		}
-		if originRuntime.receipt.store.Stats().Entries != receiver.coordinator.store.Stats().Entries {
+		if originRuntime.ReceiptStats().Entries != receiver.coordinator.store.Stats().Entries {
 			t.Fatal("receipt half lost")
 		}
 	})
@@ -360,7 +360,7 @@ func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testi
 		_, err := source.MutateGraph(ctx, req)
 		return err
 	})
-	if origin.log.Len() != 1 || source.LocalSeq(cfg.NodeID) != 1 || origin.receipt.store.Stats().Entries != 1 ||
+	if origin.log.Len() != 1 || source.LocalSeq(cfg.NodeID) != 1 || origin.ReceiptStats().Entries != 1 ||
 		origin.graph.VertexCount() != 1 || len(origin.graph.SnapshotVertices()) != 0 || origin.graph.EdgeCount() != 0 {
 		t.Fatal("local NotApplied left a Vertex, Edge, receipt, relay, or origin change")
 	}
@@ -401,7 +401,7 @@ func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testi
 		}
 	}()
 	reject(receiver, func() error { return sink.ApplyMutation(ctx, wire) })
-	if receiver.log.Len() != 2 || sink.LocalSeq(cfg.NodeID) != 1 || receiver.receipt.store.Stats().Entries != 1 ||
+	if receiver.log.Len() != 2 || sink.LocalSeq(cfg.NodeID) != 1 || receiver.ReceiptStats().Entries != 1 ||
 		receiver.graph.VertexCount() != 2 || len(receiver.graph.SnapshotVertices()) != 0 || receiver.graph.EdgeCount() != 0 {
 		t.Fatal("peer NotApplied left a Vertex, Edge, receipt, relay, or origin change")
 	}
@@ -424,7 +424,7 @@ func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testi
 		readVertex(sink, tail, untouched)
 		readVertex(sink, head, receiverHead)
 		readEdge(sink, true)
-		if receiver.log.Len() != 3 || sink.LocalSeq(cfg.NodeID) != 2 || receiver.receipt.store.Stats().Entries != 3 ||
+		if receiver.log.Len() != 3 || sink.LocalSeq(cfg.NodeID) != 2 || receiver.ReceiptStats().Entries != 3 ||
 			receiver.graph.VertexCount() != 2 || len(receiver.graph.SnapshotVertices()) != 2 || receiver.graph.EdgeCount() != 1 {
 			t.Fatal("peer selected the wrong state or an extra relay position")
 		}
@@ -435,7 +435,7 @@ func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testi
 			t.Fatalf("peer did not retain origin receipts and one exact Edge projection: %+v/%v", local, err)
 		}
 		for _, original := range envelope.Receipts {
-			status, got, err := receiver.receipt.store.Lookup(original.ID, time.Now())
+			status, got, err := lookupTestActiveReceipt(receiver, original.ID, time.Now())
 			if err != nil || status != mutationreceipt.Confirmed || !sameReceiptWALDecision(original, got) {
 				t.Fatalf("peer changed durable origin receipt: %+v/%v/%v", got, status, err)
 			}

@@ -141,7 +141,7 @@ func TestReceiptEdgeContributionDeletePublicStatusRetainsFalseAndIntent(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	storedStatus, stored, err := runtime.receipt.store.Lookup(id, time.Now())
+	storedStatus, stored, err := lookupTestActiveReceipt(runtime, id, time.Now())
 	if err != nil || storedStatus != mutationreceipt.Confirmed ||
 		stored.Kind != mutationreceipt.DeleteEdgeContribution || stored.HasContrib ||
 		stored.ContribID != (mutationreceipt.ContribID{}) {

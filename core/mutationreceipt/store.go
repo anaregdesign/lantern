@@ -253,10 +253,10 @@ func newStore(config Config, externalAdmission bool) (*Store, error) {
 		maxBytes:          config.MaxBytes,
 		fingerprint:       fingerprint,
 		highWaterMS:       highWaterMS,
-		receipts:          make(map[ID]Receipt),
-		deadlines:         newDeadlineIndex(),
 	}
 	if !externalAdmission {
+		store.receipts = make(map[ID]Receipt)
+		store.deadlines = newDeadlineIndex()
 		store.groups = make(map[GroupID]*groupReceiptRows)
 		store.contributions = make(map[ContribID]ID)
 	}
@@ -337,6 +337,9 @@ func (s *Store) Lookup(id ID, now time.Time) (Status, Receipt, error) {
 // request-index-aligned observations. An empty ID list is valid and is used by
 // capability preflight to sample the authoritative clock.
 func (s *Store) ObserveMany(ids []ID, now time.Time) (time.Time, []Observation, error) {
+	if s.externalAdmission && len(ids) != 0 {
+		return time.Time{}, nil, ErrTransactionState
+	}
 	return s.ObserveManyFrom(ids, now, func(id ID, _ Epoch, _ int64, _ time.Time) (Receipt, bool, error) {
 		receipt, found := s.receipts[id]
 		if found {
@@ -413,19 +416,44 @@ func (s *Store) ObserveManyFrom(
 	return clock, observations, nil
 }
 
+// WithClock borrows the persisted high-water without advancing it. The caller
+// may pin matching committed evidence while the Store lock is held.
+func (s *Store) WithClock(read func(highWaterMillis int64) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.highWaterFault != nil {
+		return s.highWaterFault
+	}
+	return read(s.highWaterMS)
+}
+
+// WithStats borrows clock and counters so a durable owner can sample the
+// matching active ledger usage while the Store clock is held.
+func (s *Store) WithStats(read func(Stats) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.highWaterFault != nil {
+		return s.highWaterFault
+	}
+	return read(s.statsLocked())
+}
+
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stats := Stats{
+	return s.statsLocked()
+}
+
+func (s *Store) statsLocked() Stats {
+	return Stats{
 		Entries:                   len(s.receipts),
 		Bytes:                     s.bytes,
 		HighWaterMillis:           s.highWaterMS,
+		OldestDeadlineMillis:      s.deadlines.oldestMillis(),
 		LocalAdmissionRejects:     s.admissionReject,
 		ReplicationCapacityStalls: s.replicationCapacityStall,
 		NoLongerProvableLookups:   s.unknownLookups,
 	}
-	stats.OldestDeadlineMillis = s.deadlines.oldestMillis()
-	return stats
 }
 
 func (s *Store) advanceLocked(now time.Time) (int64, error) {
@@ -930,9 +958,9 @@ func (tx *Tx) ReservedReceipts() ([]Receipt, error) {
 	return cloneReceipts(tx.staged), nil
 }
 
-// Stage inserts all new receipts into the private, locked state before an
-// external WAL commit. It may allocate; no Store reader can see the rows while
-// the transaction holds mu. A failed WAL call must be followed by Abort.
+// Stage seals the reserved receipts for WAL. A memory owner also inserts the
+// new rows into its private locked ledger. A failed WAL call must be followed
+// by Abort.
 func (tx *Tx) Stage() error {
 	if tx.closed || tx.mode != txReserved {
 		return ErrTransactionState
@@ -942,12 +970,13 @@ func (tx *Tx) Stage() error {
 	if len(tx.staged) == 0 {
 		return nil
 	}
-	var rows *groupReceiptRows
-	if !s.externalAdmission {
-		rows = newGroupReceiptRows(tx.intents[0].Count, len(tx.staged))
-		s.groups[tx.staged[0].Group] = rows
-		tx.groupAdded = true
+	if s.externalAdmission {
+		tx.applied = len(tx.staged)
+		return nil
 	}
+	rows := newGroupReceiptRows(tx.intents[0].Count, len(tx.staged))
+	s.groups[tx.staged[0].Group] = rows
+	tx.groupAdded = true
 	for _, r := range tx.staged {
 		// Ledger updates happen before the potentially allocating index/map
 		// changes. A deferred Abort can unwind this item even if Stage panics.
@@ -955,11 +984,9 @@ func (tx *Tx) Stage() error {
 		tx.applied++
 		s.deadlines.insert(deadlineEntry{id: r.ID, deadlineMS: r.DeadlineMillis})
 		s.receipts[r.ID] = r
-		if rows != nil {
-			rows.put(r.Index, r.ID)
-			if r.HasContrib {
-				s.contributions[r.ContribID] = r.ID
-			}
+		rows.put(r.Index, r.ID)
+		if r.HasContrib {
+			s.contributions[r.ContribID] = r.ID
 		}
 	}
 	return nil
@@ -1008,7 +1035,7 @@ func (tx *Tx) Commit() {
 // is safe to defer and is idempotent after Commit.
 func (tx *Tx) Abort() {
 	if tx != nil && !tx.closed {
-		if tx.mode == txStaged {
+		if tx.mode == txStaged && !tx.store.externalAdmission {
 			s := tx.store
 			if tx.groupAdded {
 				delete(s.groups, tx.staged[0].Group)

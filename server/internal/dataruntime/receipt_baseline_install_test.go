@@ -384,10 +384,10 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 			prepared.Retired.ClockHighWaterMillis != config.Now.UnixMilli() {
 			t.Fatalf("expired rows survived rebased sidecar: %+v", prepared)
 		}
-		if got := runtime.receipt.store.Stats(); got.HighWaterMillis != config.Now.UnixMilli() || got.Entries != 0 {
+		if got := runtime.ReceiptStats(); got.HighWaterMillis != config.Now.UnixMilli() || got.Entries != 0 {
 			t.Fatalf("expired active Store = %+v", got)
 		}
-		if status, _, err := runtime.receipt.store.Lookup(image.id, config.Now); err != nil ||
+		if status, _, err := lookupTestActiveReceipt(runtime, image.id, config.Now); err != nil ||
 			status != mutationreceipt.NoLongerProvable {
 			t.Fatalf("expired active proof = %v, %v", status, err)
 		}
@@ -475,7 +475,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		oldRetired, err := oldTable.captureRetired(t.Context())
+		_, oldRetired, err := oldTable.capture(t.Context())
 		if err != nil || !reflect.DeepEqual(oldRetired, local) ||
 			oldTable.cut.baselineDigest != oldDigest || oldTable.cut.endpoint != oldEndpoint {
 			t.Fatalf("old pin changed to %+v, %v", oldRetired, err)
@@ -713,7 +713,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if err := primary.InstallReceiptBaseline(context.Background(), firstCapture); err != nil {
 			t.Fatal(err)
 		}
-		if got := runtime.receipt.store.Stats(); got.HighWaterMillis != effectiveHighWater || got.Entries != 0 {
+		if got := runtime.ReceiptStats(); got.HighWaterMillis != effectiveHighWater || got.Entries != 0 {
 			t.Fatalf("first baseline Store = %+v", got)
 		}
 
@@ -724,7 +724,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		) {
 			t.Fatalf("high-water rollback = %v", err)
 		}
-		if got := runtime.receipt.store.Stats(); got.HighWaterMillis != effectiveHighWater || got.Entries != 0 {
+		if got := runtime.ReceiptStats(); got.HighWaterMillis != effectiveHighWater || got.Entries != 0 {
 			t.Fatalf("second baseline regressed live Store = %+v", got)
 		}
 		if err := runtime.Close(); err != nil {
@@ -739,10 +739,10 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = restarted.Close() })
-		if got := restarted.receipt.store.Stats(); got.HighWaterMillis != effectiveHighWater || got.Entries != 0 {
+		if got := restarted.ReceiptStats(); got.HighWaterMillis != effectiveHighWater || got.Entries != 0 {
 			t.Fatalf("restarted Store = %+v, want high-water %d and no resurrected rows", got, effectiveHighWater)
 		}
-		if status, _, err := restarted.receipt.store.Lookup(
+		if status, _, err := lookupTestActiveReceipt(restarted,
 			image.id,
 			time.UnixMilli(initialHighWater),
 		); err != nil || status != mutationreceipt.NoLongerProvable {
@@ -971,7 +971,7 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 	// The candidate retains the receiver's causal frontier. Only its omission
 	// of the corresponding live receipt should prevent selection.
 	image.capture.Origins = append(runtime.origins.States(), image.capture.Origins...)
-	highWater := runtime.receipt.store.Stats().HighWaterMillis
+	highWater := runtime.ReceiptStats().HighWaterMillis
 	image.capture.Receipts.ClockHighWaterMillis = highWater
 	image.capture.Policy.ClockHighWater = time.UnixMilli(highWater)
 	retired, err := newEmptyRetiredCatalogSnapshot(image.capture.Policy, highWater)
@@ -1081,7 +1081,7 @@ func TestInstallReceiptBaselineCancellationBeforeMarkerRollsBackStages(t *testin
 	if _, ok := runtime.graph.GetVertex("baseline-searchable"); ok {
 		t.Fatal("canceled baseline install published graph")
 	}
-	if got := runtime.receipt.store.Stats(); got.Entries != 0 {
+	if got := runtime.ReceiptStats(); got.Entries != 0 {
 		t.Fatalf("canceled baseline install changed Store = %+v", got)
 	}
 	if states := runtime.origins.States(); len(states) != 0 {

@@ -53,7 +53,7 @@ func TestEdgeCreateTarpRestoresOriginalDecisionsWithoutResurrection(t *testing.T
 			t.Fatal(err)
 		}
 	}
-	_, observations, err := candidate.receipt.store.ObserveMany(ids, time.Now())
+	observations, err := observeTestActiveReceipts(candidate, ids, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

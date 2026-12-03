@@ -767,6 +767,11 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if active.ClockHighWaterMillis != retired.ClockHighWaterMillis {
 		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
 	}
+	activePolicy := s.runtime.receipt.policy
+	activePolicy.ClockHighWater = active.ClockHighWater()
+	if err := mutationreceipt.ValidateCanonicalSnapshot(activePolicy, active); err != nil {
+		return nil, fmt.Errorf("service: stage active receipt evidence: %w", err)
+	}
 	if err := validateTarpRetiredReceiptState(s.runtime.receipt.policy, retired); err != nil {
 		return nil, fmt.Errorf("service: stage retired receipt evidence: %w", err)
 	}

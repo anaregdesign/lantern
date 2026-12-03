@@ -130,10 +130,10 @@ func (r tarpReceiptAdmission) checkRowBindings(row mutationreceipt.Receipt) erro
 	return nil
 }
 
-func (r *tarpRelay) withReceiptAdmissionCut(
+func (r *tarpRelay) withReceiptCut(
 	runtime *receiptServingRuntime,
 	highWater int64,
-	use func(mutationreceipt.AdmissionCut) error,
+	use func(*graphstore.ReadView, tarpReceiptCut) error,
 ) error {
 	return r.db.WithReadView(func(view *graphstore.ReadView) error {
 		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
@@ -143,10 +143,52 @@ func (r *tarpRelay) withReceiptAdmissionCut(
 		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
 			return errTarpReceiptIndex
 		}
+		return use(view, cut)
+	})
+}
+
+func (r *tarpRelay) withReceiptAdmissionCut(
+	runtime *receiptServingRuntime,
+	highWater int64,
+	use func(mutationreceipt.AdmissionCut) error,
+) error {
+	return r.withReceiptCut(runtime, highWater, func(view *graphstore.ReadView, cut tarpReceiptCut) error {
 		return use(mutationreceipt.AdmissionCut{
 			Reader:  tarpReceiptAdmission{view.Generation, view.Snapshot},
 			Entries: cut.count, Bytes: cut.bytes,
 		})
+	})
+}
+
+func (r *tarpRelay) receiptUsage(runtime *receiptServingRuntime, stats *mutationreceipt.Stats) error {
+	return r.withReceiptCut(runtime, stats.HighWaterMillis, func(view *graphstore.ReadView, cut tarpReceiptCut) error {
+		if cut.count == 0 {
+			if cut.bytes != 0 {
+				return errTarpReceiptIndex
+			}
+			return nil
+		}
+		if cut.count > uint64(runtime.policy.MaxEntries) || cut.bytes > runtime.policy.MaxBytes {
+			return errTarpReceiptIndex
+		}
+		// Active operation IDs sort by issue time within their fixed epoch
+		// and retention policy, so the first row has the oldest deadline.
+		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpReceiptRow))
+		for item, err := range view.Snapshot.ScanRange(context.Background(), lo, hi) {
+			if err != nil {
+				return err
+			}
+			row, err := decodeTarpReceipt(item.Value, item.Key[len(lo):])
+			if err != nil {
+				return err
+			}
+			if row.DeadlineMillis <= cut.highWater {
+				return errTarpReceiptIndex
+			}
+			stats.Entries, stats.Bytes, stats.OldestDeadlineMillis = int(cut.count), cut.bytes, row.DeadlineMillis
+			return nil
+		}
+		return errTarpReceiptIndex
 	})
 }
 

@@ -124,7 +124,7 @@ func TestTarpPeerReceiptAdmissionPinsFinalClockAndRefusesReadFault(t *testing.T)
 		if target.LocalSeq(originConfig.NodeID) != 0 || receiver.log.Len() != 0 || receiver.graph.VertexCount() != 0 {
 			t.Fatal("failed read advanced peer origin, relay, or Graph")
 		}
-		if got := receiver.receipt.store.Stats().HighWaterMillis; got < accepted {
+		if got := receiver.ReceiptStats().HighWaterMillis; got < accepted {
 			t.Fatalf("final clock after failed read = %d, want at least %d", got, accepted)
 		}
 		if err := receiver.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
@@ -220,6 +220,14 @@ func TestTarpReceiptGroupAndBytesPruneWithEachExpiredMember(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		stats := runtime.ReceiptStats()
+		if tc.remaining {
+			if stats.Entries != 1 || stats.OldestDeadlineMillis != firstDeadline.Add(time.Minute).UnixMilli() {
+				t.Fatalf("durable usage after partial expiry = %+v", stats)
+			}
+		} else if stats.Entries != 0 || stats.Bytes != 0 || stats.OldestDeadlineMillis != 0 {
+			t.Fatalf("durable usage after final expiry = %+v", stats)
 		}
 	}
 }

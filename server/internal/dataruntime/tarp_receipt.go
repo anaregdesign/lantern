@@ -402,7 +402,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, active, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy)
+	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy)
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -415,7 +415,10 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if startup.ClockHighWater.Before(now) {
 		startup.ClockHighWater = now
 	}
-	store, err := mutationreceipt.NewFromSnapshotWithExternalAdmission(startup, active, rt.tarp.advanceReceiptClock)
+	if recovered := time.UnixMilli(cut.highWater); startup.ClockHighWater.Before(recovered) {
+		startup.ClockHighWater = recovered
+	}
+	store, err := mutationreceipt.NewExternalAdmissionStore(startup, rt.tarp.advanceReceiptClock)
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
@@ -437,44 +440,25 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 }
 
 // readTarpReceiptStartupState certifies both ledger families before attaching
-// the Store's clock sink. It keeps active admission rows, and checks retired
-// evidence in ID order using only the current epoch's bounded identity keys.
-func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config) (tarpReceiptCut, mutationreceipt.Snapshot, error) {
+// the Store's clock sink. Decoded result bytes stay local to the scan.
+func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config) (tarpReceiptCut, error) {
 	t, err := openTarpReceiptTable(ctx, gen, snap, policy)
 	if err != nil {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
+		return tarpReceiptCut{}, err
 	}
 	retiredConfig, _, err := retiredCatalogConfig(policy, t.cut.highWater)
 	if err != nil {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
+		return tarpReceiptCut{}, err
 	}
 	retired, err := mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
 	if err != nil {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
+		return tarpReceiptCut{}, err
 	}
-	active := mutationreceipt.Snapshot{
-		Version: 1, Epoch: t.cut.epoch, PolicyFingerprint: t.cut.policy, ClockHighWaterMillis: t.cut.highWater,
-	}
-	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, mutationreceipt.ErrCapacity
-	}
-	indexes := tarpReceiptIndexVerifier{
-		tarpReceiptAdmission: tarpReceiptAdmission{gen, snap},
-		groups:               make(map[mutationreceipt.GroupID]uint32),
-		positionLimit:        t.cut.count,
-	}
-	_, err = t.scanChecked(ctx, indexes.check, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
+	err = t.scanCertified(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
 		if epoch != t.cut.epoch {
 			return retired.Add(tarpRetiredEpochPolicy(t.policies[epoch]), receipt)
 		}
-		active.Receipts = append(active.Receipts, receipt)
-		return nil
+		return mutationreceipt.ValidateActiveSnapshotRow(policy, t.cut.highWater, receipt)
 	})
-	if err != nil {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
-	}
-	if err := indexes.finish(ctx, t.cut); err != nil {
-		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
-	}
-	return t.cut, active, nil
+	return t.cut, err
 }

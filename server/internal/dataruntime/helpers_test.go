@@ -395,13 +395,35 @@ func mustRetiredCatalogSnapshot(
 	}, id
 }
 
+func captureTestActiveReceipts(runtime *ServingRuntime) (mutationreceipt.Snapshot, error) {
+	active, _, _, err := runtime.tarp.captureReceiptState(context.Background(), runtime.receipt)
+	return active, err
+}
+
+func observeTestActiveReceipts(runtime *ServingRuntime, ids []mutationreceipt.ID, now time.Time) ([]mutationreceipt.Observation, error) {
+	var observations []mutationreceipt.Observation
+	err := runtime.Executor().withCommittedView(func() error {
+		var err error
+		observations, err = runtime.tarp.observeReceiptStatuses(context.Background(), runtime.receipt, ids, now)
+		return err
+	})
+	return observations, err
+}
+
+func lookupTestActiveReceipt(runtime *ServingRuntime, id mutationreceipt.ID, now time.Time) (mutationreceipt.Status, mutationreceipt.Receipt, error) {
+	observations, err := observeTestActiveReceipts(runtime, []mutationreceipt.ID{id}, now)
+	if err != nil {
+		return 0, mutationreceipt.Receipt{}, err
+	}
+	return observations[0].Status, observations[0].Receipt, nil
+}
+
 func mustReadDurableRetiredState(t *testing.T, runtime *ServingRuntime) mutationreceipt.RetiredCatalogSnapshot {
 	t.Helper()
 	var state mutationreceipt.RetiredCatalogSnapshot
 	err := runtime.Executor().withExclusiveCommittedView(func() error {
-		highWater := runtime.receipt.store.Stats().HighWaterMillis
 		var err error
-		state, _, err = runtime.tarp.captureRetiredReceiptState(t.Context(), runtime.receipt, highWater)
+		_, state, _, err = runtime.tarp.captureReceiptState(t.Context(), runtime.receipt)
 		return err
 	})
 	if err != nil {

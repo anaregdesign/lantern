@@ -174,14 +174,34 @@ func tarpRetiredEpochPolicy(config mutationreceipt.Config) mutationreceipt.Retir
 	}
 }
 
-func (t *tarpReceiptTable) captureRetired(ctx context.Context) (mutationreceipt.RetiredCatalogSnapshot, error) {
+func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(mutationreceipt.Epoch, mutationreceipt.Receipt) error) error {
+	policy := t.policies[t.cut.epoch]
+	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
+		return mutationreceipt.ErrCapacity
+	}
+	indexes := tarpReceiptIndexVerifier{
+		tarpReceiptAdmission: tarpReceiptAdmission{t.gen, t.snap},
+		groups:               make(map[mutationreceipt.GroupID]uint32),
+		positionLimit:        t.cut.count,
+	}
+	if _, err := t.scanChecked(ctx, indexes.check, visit); err != nil {
+		return err
+	}
+	return indexes.finish(ctx, t.cut)
+}
+
+func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {
+	active := mutationreceipt.Snapshot{
+		Version: 1, Epoch: t.cut.epoch, PolicyFingerprint: t.cut.policy, ClockHighWaterMillis: t.cut.highWater,
+		Receipts: make([]mutationreceipt.Receipt, 0),
+	}
 	retired := mutationreceipt.RetiredCatalogSnapshot{Version: 1, ClockHighWaterMillis: t.cut.highWater}
 	members := make(map[mutationreceipt.Epoch]*mutationreceipt.RetiredEpochSnapshot)
 	for _, epoch := range t.retired {
 		cfg := t.policies[epoch]
 		validator, err := mutationreceipt.New(cfg)
 		if err != nil {
-			return retired, err
+			return active, retired, err
 		}
 		members[epoch] = &mutationreceipt.RetiredEpochSnapshot{
 			Policy: tarpRetiredEpochPolicy(cfg),
@@ -191,15 +211,17 @@ func (t *tarpReceiptTable) captureRetired(ctx context.Context) (mutationreceipt.
 			},
 		}
 	}
-	_, err := t.scan(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
-		if epoch != t.cut.epoch {
+	err := t.scanCertified(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
+		if epoch == t.cut.epoch {
+			active.Receipts = append(active.Receipts, receipt)
+		} else {
 			m := members[epoch]
 			m.State.Receipts = append(m.State.Receipts, receipt)
 		}
 		return nil
 	})
 	if err != nil {
-		return retired, err
+		return active, retired, err
 	}
 	for _, e := range t.retired {
 		m := members[e]
@@ -207,7 +229,7 @@ func (t *tarpReceiptTable) captureRetired(ctx context.Context) (mutationreceipt.
 			retired.Epochs = append(retired.Epochs, *m)
 		}
 	}
-	return retired, nil
+	return active, retired, nil
 }
 
 // tarpReceiptIdentity binds the checked witnesses to the selected baseline.
@@ -227,30 +249,37 @@ func validateTarpRetiredReceiptState(policy mutationreceipt.Config, retired muta
 
 func certifiedTarpReceiptIdentity(view *graphstore.ReadView, cut tarpReceiptCut, runtime *receiptServingRuntime, highWater int64) (tarpReceiptIdentity, error) {
 	if !cut.matchesPublished(runtime) || cut.highWater != highWater {
-		return tarpReceiptIdentity{}, errors.New("Tarp retired receipt state does not match the certified cut")
+		return tarpReceiptIdentity{}, errors.New("Tarp receipt state does not match the certified cut")
 	}
 	return tarpReceiptIdentity{lineage: view.Lineage(), cut: cut}, nil
 }
 
-// captureRetiredReceiptState detaches one validated retired input for whole-state
-// export or baseline union. The serving runtime does not retain that input.
-func (r *tarpRelay) captureRetiredReceiptState(ctx context.Context, runtime *receiptServingRuntime, highWater int64) (retired mutationreceipt.RetiredCatalogSnapshot, identity tarpReceiptIdentity, err error) {
-	err = r.db.WithReadView(func(view *graphstore.ReadView) error {
-		table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
-		if err != nil {
-			return err
-		}
-		identity, err = certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)
-		if err != nil {
-			return err
-		}
-		retired, err = table.captureRetired(ctx)
-		if err != nil {
-			return err
-		}
-		return validateTarpRetiredReceiptState(runtime.policy, retired)
+// captureReceiptState detaches the active and retired sections from the same
+// certified ledger cut. The caller owns the temporary baseline/export rows.
+func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptServingRuntime) (active mutationreceipt.Snapshot, retired mutationreceipt.RetiredCatalogSnapshot, identity tarpReceiptIdentity, err error) {
+	err = runtime.store.WithClock(func(highWater int64) error {
+		return r.db.WithReadView(func(view *graphstore.ReadView) error {
+			table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
+			if err != nil {
+				return err
+			}
+			identity, err = certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)
+			if err != nil {
+				return err
+			}
+			active, retired, err = table.capture(ctx)
+			if err != nil {
+				return err
+			}
+			policy := runtime.policy
+			policy.ClockHighWater = active.ClockHighWater()
+			if err := mutationreceipt.ValidateCanonicalSnapshot(policy, active); err != nil {
+				return err
+			}
+			return validateTarpRetiredReceiptState(runtime.policy, retired)
+		})
 	})
-	return retired, identity, err
+	return active, retired, identity, err
 }
 
 func (r *tarpRelay) receiptIdentity(runtime *receiptServingRuntime, highWater int64) (identity tarpReceiptIdentity, err error) {

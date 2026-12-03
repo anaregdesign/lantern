@@ -406,7 +406,7 @@ func TestPublicReceiptDeleteEdgesRejectsUnrepresentableWALBeforeState(t *testing
 	}
 	beforeGraph := runtime.graph.SnapshotReplication()
 	canonicalizeReceiptReplicationSnapshot(&beforeGraph)
-	beforeReceipts := runtime.receipt.store.Stats()
+	beforeReceipts := runtime.ReceiptStats()
 	beforeSeq := svc.LocalSeq(runtime.clock.NodeID())
 	beforeLog := runtime.log.Len()
 
@@ -429,7 +429,7 @@ func TestPublicReceiptDeleteEdgesRejectsUnrepresentableWALBeforeState(t *testing
 	if !reflect.DeepEqual(afterGraph, beforeGraph) {
 		t.Fatal("oversize receipt request changed graph, index, or causal state")
 	}
-	if got := runtime.receipt.store.Stats(); got != beforeReceipts {
+	if got := runtime.ReceiptStats(); got != beforeReceipts {
 		t.Fatalf("oversize receipt request changed Store state: before=%+v after=%+v", beforeReceipts, got)
 	}
 	if got := svc.LocalSeq(runtime.clock.NodeID()); got != beforeSeq {
@@ -1751,7 +1751,7 @@ func TestEdgeDeleteReceiptFollowerConvergesAndRecoversAboveCausalLimit(t *testin
 		t.Fatalf("restarted origin seq = %d, want 2", got)
 	}
 	for _, receipt := range expected {
-		_, match, err := candidate.receipt.store.ObserveMany([]mutationreceipt.ID{receipt.ID}, now)
+		match, err := observeTestActiveReceipts(candidate, []mutationreceipt.ID{receipt.ID}, now)
 		if err != nil || len(match) != 1 || match[0].Status != mutationreceipt.Confirmed || !sameReceiptWALDecision(match[0].Receipt, receipt) {
 			t.Fatalf("durable receipt = %+v, err %v", match, err)
 		}

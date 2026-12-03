@@ -211,15 +211,9 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
 		var err error
-		observed.active, err = s.ledger.store.Snapshot()
+		observed.active, observed.retired, observed.receiptIdentity, err = s.runtime.tarp.captureReceiptState(ctx, receiptRuntime)
 		if err != nil {
-			return fmt.Errorf("service: snapshot current receipt Store: %w", err)
-		}
-		observed.retired, observed.receiptIdentity, err = s.runtime.tarp.captureRetiredReceiptState(
-			ctx, receiptRuntime, observed.active.ClockHighWaterMillis,
-		)
-		if err != nil {
-			return fmt.Errorf("service: snapshot current retired receipt catalog: %w", err)
+			return fmt.Errorf("service: capture current Tarp receipt state: %w", err)
 		}
 		observed.origins = s.origins.States()
 		if err := validateOriginStateDominance(incoming.Origins, observed.origins); err != nil {
@@ -332,17 +326,16 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		}
 		s.receiptOriginCutMu.Lock()
 		defer s.receiptOriginCutMu.Unlock()
-		activeMatches, currentHighWater, err := s.ledger.store.MatchesSnapshot(observed.active)
-		if err != nil {
-			return fmt.Errorf("service: snapshot final receipt Store: %w", err)
-		}
-		currentReceiptIdentity, err := s.runtime.tarp.receiptIdentity(receiptRuntime, currentHighWater)
-		if err != nil {
+		var currentReceiptIdentity tarpReceiptIdentity
+		if err := s.ledger.store.WithClock(func(highWater int64) error {
+			var err error
+			currentReceiptIdentity, err = s.runtime.tarp.receiptIdentity(receiptRuntime, highWater)
+			return err
+		}); err != nil {
 			return fmt.Errorf("service: identify final Tarp receipt cut: %w", err)
 		}
 		currentOrigins := s.origins.States()
-		if currentReceiptIdentity != observed.receiptIdentity || !activeMatches ||
-			!reflect.DeepEqual(currentOrigins, observed.origins) {
+		if currentReceiptIdentity != observed.receiptIdentity || !reflect.DeepEqual(currentOrigins, observed.origins) {
 			return errReceiptBaselineInstallDrift
 		}
 		if observed.pristineClockRebase && !s.pristineReceiptBaselineReceiver(receiptRuntime, observed) {
@@ -355,11 +348,13 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if err != nil {
 			return err
 		}
-		// Install the same detached receipt rows used for the combined
-		// digest and hidden generation. Core checks policy and dominance
-		// again while staging the identity-stable live Store.
+		// The unchanged selected Tarp cut is the dominance witness. Only
+		// the clock remains resident for release after generation publish.
 		candidateReceipts := prepared.capture.Receipts
-		storeStage, err := s.ledger.store.BeginSnapshotInstall(candidateReceipts)
+		if err := validateReceiptBaselineDominance(candidateReceipts, observed.active); err != nil {
+			return err
+		}
+		storeStage, err := s.ledger.store.BeginExternalClockInstall(candidateReceipts.ClockHighWaterMillis)
 		if err != nil {
 			return fmt.Errorf("service: stage receipt Store baseline: %w", err)
 		}

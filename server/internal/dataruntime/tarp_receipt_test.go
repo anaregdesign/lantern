@@ -111,7 +111,7 @@ func TestTarpReceiptsSurviveRelayEvictionAndRestart(t *testing.T) {
 	}
 }
 
-func TestTarpReceiptStatusDoesNotUseInMemoryEvidence(t *testing.T) {
+func TestTarpReceiptStatusUsesOnlyDurableEvidence(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func(*testing.T, *tarp.WriteBatch, []byte, []byte) []byte
@@ -176,9 +176,6 @@ func TestTarpReceiptStatusDoesNotUseInMemoryEvidence(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatal(err)
-			}
-			if runtime.receipt.store.Stats().Entries != 1 {
-				t.Fatal("test requires evidence still present in the in-memory Store")
 			}
 			response, err := svc.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: id})
 			if tc.code != 0 {
@@ -561,7 +558,7 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 					t.Fatalf("receipt count = %d, want %d", len(relayed), len(original))
 				}
 				for i, want := range original {
-					status, got, err := rt.receipt.store.Lookup(want.ID, time.Now())
+					status, got, err := lookupTestActiveReceipt(rt, want.ID, time.Now())
 					if err != nil || status != mutationreceipt.Confirmed || got.Intent != want.Intent ||
 						!sameReceiptWALDecision(got, want) || relayed[i].Intent != want.Intent || !sameReceiptWALDecision(relayed[i], want) {
 						t.Fatalf("receipt %d changed: stored=%+v status=%v relayed=%+v original=%+v err=%v", i, got, status, relayed[i], want, err)
@@ -570,7 +567,7 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 			}
 			retry := func(wire *pb.Mutation, unchanged map[string]string) []byte {
 				t.Helper()
-				previousEntries := rt.receipt.store.Stats().Entries
+				previousEntries := rt.ReceiptStats().Entries
 				previousLog := rt.log.Len()
 				previousCausal := rt.graph.CausalMetadataStats()
 				originID, seq := originCfg.NodeID, wire.GetSeq()
@@ -587,7 +584,7 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 				if !errors.Is(err, rejected) || connect.CodeOf(err) != connect.CodeUnavailable {
 					t.Fatalf("definite Vertex receipt rejection = %v", err)
 				}
-				if rt.receipt.store.Stats().Entries != previousEntries || rt.log.Len() != previousLog || rt.graph.CausalMetadataStats() != previousCausal ||
+				if rt.ReceiptStats().Entries != previousEntries || rt.log.Len() != previousLog || rt.graph.CausalMetadataStats() != previousCausal ||
 					target.LocalSeq(originID) != seq-1 || target.receiptCommitFaulted {
 					t.Fatal("definite rejection changed receipt entries, relay, origin, or fault state")
 				}
