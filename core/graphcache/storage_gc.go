@@ -904,7 +904,7 @@ func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[
 	after := edgeCausalPreimage{barrier: effect.BarrierAfter, tombstone: before.tombstone}
 	if allowNormalized && c.storage.startupEdgeFloors != nil {
 		applied := c.appliedEdgeHeaderLocked(key, bucket)
-		if applied.kind == appliedEdgeMissing {
+		if applied.kind == appliedEdgeUnprojected {
 			return edgeCausalOverlay{before: after, after: after}, nil
 		}
 		if !applied.agreesWithCommitted(before.header, before.present) {
