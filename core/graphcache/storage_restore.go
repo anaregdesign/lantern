@@ -57,10 +57,20 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
 }
 
-// RestoreGraphOnlyStorageWithConnectedOmission opts the serving owner into
-// keeping certified permanent connected Vertex primaries on disk.
+// RestoreGraphOnlyStorageWithConnectedOmission serves certified permanent
+// connected Vertex primaries and settled Edge deadlines from durable rows.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, true)
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup
+	if view != nil && view.Revision != 0 {
+		ordered, err := rows.Recovery(view.Rows()).HasSourceOrder()
+		if err != nil {
+			return err
+		}
+		if ordered {
+			mode |= restoreStorageOmitEdgeDeadlinesStartup
+		}
+	}
+	return c.restoreActiveStorage(ctx, rows, view, mode)
 }
 
 // This option belongs to the private GraphOnly startup restore. The

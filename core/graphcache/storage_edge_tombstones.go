@@ -50,7 +50,7 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		if err != nil {
 			return err
 		}
-		if startup != nil && (view.Generation != startup.handoff.generation || view.Snapshot.Sequence() != startup.handoff.sequence ||
+		if startup != nil && (view.Generation != startup.handoff.generation || view.Revision != startup.handoff.revision ||
 			witness != startup.witness || !sameEdgeFloorCensus(census, startup.normalized)) {
 			return fmt.Errorf("%w: omitted Edge deadline cut drifted after private recovery", graphstore.ErrInvalidRow)
 		}

@@ -22,7 +22,7 @@ type startupEdgeFloorRecovery struct {
 // The completed private pass already checked the normalized floor rows. It
 // owns no snapshot after handoff, so certification must select this same cut.
 type startupEdgeFloorHandoff struct {
-	generation, sequence uint64
+	generation, revision uint64
 }
 
 func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, view *graphstore.ReadView, rows graphstore.RecoveryRows[S, T], omitDeadlines bool) error {
@@ -200,7 +200,7 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 			return fmt.Errorf("%w: Edge rows differ from their normalized recovery census", graphstore.ErrInvalidRow)
 		}
 		if startup.omitDeadlines {
-			handoff = &startupEdgeFloorHandoff{generation: view.Generation, sequence: view.Snapshot.Sequence()}
+			handoff = &startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision}
 		}
 		return ctx.Err()
 	})

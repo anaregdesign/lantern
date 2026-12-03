@@ -156,6 +156,18 @@ func TestPrivateStartupEdgeFloorCensusAndExpiryBeforeHydration(t *testing.T) {
 				assertHeapAbsent()
 				return
 			}
+			if tc.omitDeadlines {
+				// An unrelated staging generation can be allocated and
+				// reclaimed before the runtime admits Graph writes.
+				stage, err := db.BeginGeneration()
+				if err != nil {
+					t.Fatal(err)
+				}
+				stage.Abort()
+				if err := db.Reclaim(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 				t.Fatal(err)
 			}
