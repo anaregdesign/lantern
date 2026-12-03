@@ -795,11 +795,12 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 		t.Fatal("missing original applied endpoint absence")
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Edge prefix Delete")}
+	stagedDelete := ttl == 0 || rt.graph.UsesSettledUnprojectedEdgeHeaders()
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		if _, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); staged != (ttl == 0) {
+		if _, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); staged != stagedDelete {
 			t.Fatalf("dirty prefix writer = %T", writer)
 		}
-		if ttl > 0 && (!keys.EdgeRemovals.HasWriteScope() || !slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](victim)})) {
+		if !stagedDelete && (!keys.EdgeRemovals.HasWriteScope() || !slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](victim)})) {
 			t.Fatalf("causal prefix lost its exact physical owner: %+v", keys)
 		}
 		if err := write(ctx, gen, snap, w, keys, writer); err != nil {
@@ -816,7 +817,10 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 		t.Fatal(err)
 	}
 	rt.tarp.stage = write
-	if ttl == 0 {
+	if stagedDelete {
+		if svc.pendingLocalMutation != nil {
+			t.Fatal("definitely refused staged Delete retained a graph effect")
+		}
 		if res, err := svc.Public().DeleteEdgesByPrefix(ctx, request); err != nil || res.GetDeleted() != 1 {
 			t.Fatalf("prefix Delete treated the masked endpoint as a candidate: %v/%v", res, err)
 		}

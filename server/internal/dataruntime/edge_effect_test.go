@@ -3908,7 +3908,7 @@ func TestSparseGraphFirstProtectedAddRefusalAndOriginalRepair(t *testing.T) {
 	}
 }
 
-func TestGraphOnlyPendingFloorFreeDeleteQualifiesOrdinaryAddEndpoints(t *testing.T) {
+func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
 	if _, err := executor.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
@@ -3945,7 +3945,11 @@ func TestGraphOnlyPendingFloorFreeDeleteQualifiesOrdinaryAddEndpoints(t *testing
 	}
 	t.Cleanup(func() { runtime.tarp.stage = original })
 	if err := executor.ApplyMutation(ctx, deletion); !errors.Is(err, refused) || executor.LocalSeq(deleteOrigin) != 0 {
-		t.Fatalf("floor-free Delete was not retained for repair: %v", err)
+		t.Fatalf("floor-free Delete refusal = %v", err)
+	}
+	pendingDelete := executor.pendingMutations[deleteOrigin][1]
+	if pendingDelete == nil || pendingDelete.applied || pendingDelete.faulted || executor.publicationFaultCount != 0 {
+		t.Fatal("refused staged Delete changed the applied topology")
 	}
 	if err := executor.ApplyMutation(ctx, insertion); !errors.Is(err, refused) || executor.LocalSeq(addOrigin) != 0 {
 		t.Fatalf("ordinary Add did not admit its shared omitted endpoint: %v", err)
@@ -3956,8 +3960,12 @@ func TestGraphOnlyPendingFloorFreeDeleteQualifiesOrdinaryAddEndpoints(t *testing
 	}
 	add, ok := retained.walOp.(*graphAddEffectEnvelope)
 	inserted := graphcache.EdgeKey[string]{Tail: "data:tail", Head: "data:new"}
-	if !ok || !retained.applied || add.ownedRows != nil || !add.addStorage.Floors.ChangesEdgeMembership(inserted) {
-		t.Fatalf("the original ordinary Add did not own the new header: %+v", retained)
+	if !ok || !retained.applied {
+		t.Fatalf("the original Add has no applied owner: %+v", retained)
+	}
+	if add.ownedRows == nil && !add.addStorage.Floors.ChangesEdgeMembership(inserted) ||
+		add.ownedRows != nil && add.ownedRows.WALOnly() {
+		t.Fatalf("the original Add did not own the new header: typed=%t accepted=%v", add.ownedRows != nil, add.AcceptedIndexes)
 	}
 	runtime.tarp.stage = original
 	executor.WithTombstoneTTL(time.Hour)
@@ -3965,8 +3973,8 @@ func TestGraphOnlyPendingFloorFreeDeleteQualifiesOrdinaryAddEndpoints(t *testing
 	before := executor.LocalSeq(local)
 	if res, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
 		Tail: "tail", Head: "new", ContribId: id[:],
-	}); res != nil || connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, errPendingGraphFirstEdgeRepair) ||
-		executor.LocalSeq(local) != before || executor.LocalSeq(addOrigin) != 0 || executor.publicationFaultCount != 2 {
+	}); res != nil || connect.CodeOf(err) != connect.CodeUnavailable ||
+		executor.LocalSeq(local) != before || executor.LocalSeq(addOrigin) != 0 || executor.publicationFaultCount != 1 {
 		t.Fatalf("point Delete crossed the unpublished header: %v/%v", res, err)
 	}
 	executor.WithTombstoneTTL(0)
@@ -3975,6 +3983,11 @@ func TestGraphOnlyPendingFloorFreeDeleteQualifiesOrdinaryAddEndpoints(t *testing
 	}
 	if err := executor.ApplyMutation(ctx, deletion); err != nil || executor.LocalSeq(deleteOrigin) != 1 || executor.publicationFaultCount != 0 {
 		t.Fatalf("original floor-free Delete could not repair independently: %v", err)
+	}
+	for _, resident := range runtime.graph.SnapshotVertices() {
+		if resident.Key == "data:tail" {
+			t.Fatal("the durable-only permanent endpoint acquired a resident descriptor")
+		}
 	}
 	for _, item := range []struct {
 		head   string

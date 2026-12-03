@@ -1976,9 +1976,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
-	open := func(dir string, node hlc.NodeID) *ServingRuntime {
+	open := func(dir string, node hlc.NodeID, serving bool) *ServingRuntime {
 		t.Helper()
-		if durableD3 {
+		if durableD3 && serving {
 			return openDurableD3SnapshotTestRuntime(t, dir, node[0])
 		}
 		g := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
@@ -1994,12 +1994,13 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		return rt
 	}
 	dir := t.TempDir()
-	target, source := open(dir, receiverNode), open(t.TempDir(), sourceNode)
+	target, source := open(dir, receiverNode, true), open(t.TempDir(), sourceNode, true)
 	receiver := target.Executor()
 	targets := []*Executor{receiver, source.Executor()}
 	var replay *ServingRuntime
 	if elapsed || multiBucket {
-		replay = open(t.TempDir(), hlc.NodeID{6})
+		// The raw installer below is the materialized reference image.
+		replay = open(t.TempDir(), hlc.NodeID{6}, false)
 		targets = append(targets, replay.Executor())
 	}
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
@@ -2579,7 +2580,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
-	target = open(dir, receiverNode)
+	target = open(dir, receiverNode, true)
 	if durableD3 {
 		assertDurableD3(target)
 	}

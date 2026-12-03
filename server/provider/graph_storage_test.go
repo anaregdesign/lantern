@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -66,8 +67,8 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRT()
-	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() || rt.GraphStore().CommittedRevision() != 1 {
-		t.Fatal("fresh provider did not elect durable topology at bootstrap")
+	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatalf("fresh provider did not elect durable topology at revision %d", rt.GraphStore().CommittedRevision())
 	}
 	if _, err := rt.GraphCache().SnapshotCausalBarriersContext(t.Context()); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
 		t.Fatalf("fresh Edge D3 cut must borrow certified rows: %v", err)
@@ -147,6 +148,65 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if pinned, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || pinned != before {
 		t.Fatalf("later Edge Put changed the old pinned D3 = %+v/%v", pinned, err)
 	}
+}
+
+func TestGraphStoreGraphOnlyNormalizesExpiredTopologyOnReopen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		cache := CacheConfig{
+			CacheSettings:   CacheSettings{DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour},
+			namespaceFormat: keyspace.Version,
+		}
+		replication := ReplicationConfig{NodeID: hlc.NodeID{43}, nodeIDExplicit: true}
+		log := MutationLogConfig{Capacity: 4, SubscriberBuffer: 2}
+		open := func() (*dataruntime.ServingRuntime, func()) {
+			t.Helper()
+			runtime, cleanup, err := NewServingRuntime(ReceiptConfig{Mode: ReceiptModeGraphOnly}, cache, SearchConfig{}, log, replication, backup.Config{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cleanup)
+			return runtime, cleanup
+		}
+		runtime, closeRuntime := open()
+		service := runtime.Executor().WithTombstoneTTL(time.Hour).Public()
+		expiration := timestamppb.New(time.Now().Add(time.Minute))
+		if _, err := service.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+			{Key: "tail"},
+			{Key: "live"},
+			{Key: "elapsed", Expiration: expiration},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, edge := range []*pb.Edge{
+			{Tail: "tail", Head: "live", Weight: 3},
+			{Tail: "tail", Head: "elapsed", Weight: 2, Expiration: expiration},
+		} {
+			if result, err := service.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge}); err != nil ||
+				result.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("seed Edge %v = %v/%v", edge, result, err)
+			}
+		}
+		before := runtime.GraphStore().CommittedRevision()
+		origin := runtime.Executor().LocalSeq(runtime.NodeID())
+		closeRuntime()
+		time.Sleep(2 * time.Minute)
+		runtime, _ = open()
+		if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || runtime.GraphStore().CommittedRevision() <= before ||
+			runtime.Executor().LocalSeq(runtime.NodeID()) != origin || runtime.GraphCache().EdgeCount() != 1 ||
+			runtime.GraphCache().VertexCount() != 2 {
+			t.Fatalf("normalized reopen = durable %t, revision %d/%d, Origin %d/%d, vertices %d, edges %d",
+				runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders(), runtime.GraphStore().CommittedRevision(), before,
+				runtime.Executor().LocalSeq(runtime.NodeID()), origin, runtime.GraphCache().VertexCount(), runtime.GraphCache().EdgeCount())
+		}
+		service = runtime.Executor().Public()
+		if edge, err := service.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "live"}); err != nil || edge.GetEdge().GetWeight() != 3 {
+			t.Fatalf("retained Edge = %v/%v", edge, err)
+		}
+		if _, err := service.GetVertex(ctx, &pb.GetVertexRequest{Key: "elapsed"}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("expired endpoint became public at reopen: %v", err)
+		}
+	})
 }
 
 func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) {

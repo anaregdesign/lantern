@@ -104,10 +104,14 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 					return nil, c.storage.fence(err)
 				}
 			}
+			retainOmission := allowConnected && present && row.Expiration.IsZero()
+			if retainOmission && !c.usesSettledUnprojectedEdgeHeadersLocked() {
+				retainOmission = !c.isolatedVertexLocked(key)
+			}
 			omitted[key] = storedEdgeEndpointBefore{
 				meta:           graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration},
 				present:        present,
-				retainOmission: allowConnected && present && row.Expiration.IsZero() && !c.isolatedVertexLocked(key),
+				retainOmission: retainOmission,
 			}
 		}
 	}

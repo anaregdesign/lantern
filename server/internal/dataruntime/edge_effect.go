@@ -126,6 +126,18 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		} else {
 			stage, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, ts)
 		}
+		if err == nil && stage == nil && graph.UsesSettledUnprojectedEdgeHeaders() && m.GetOp().GetNoEndpointCreation() {
+			// A protected Append on a disjoint dormant bucket can use the
+			// checked selected cut and retain a typed Source owner. The
+			// scoped path above keeps custody of overlapping owners.
+			endpoints := make(map[string]struct{}, 2*len(items))
+			for _, item := range items {
+				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+			}
+			if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+				stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+			}
+		}
 	} else {
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}

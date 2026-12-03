@@ -383,11 +383,12 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				// The implicit Add owner still captures a cold endpoint for
-				// its original WAL. Qualify an existing connected omission
-				// before letting this compatibility stage promote it.
+				// An omitted permanent endpoint can already be connected
+				// exclusively by durable headers. Its writer proof uses
+				// the original selected degree, independent of residency.
 				if c.storage.topologyRequired && c.retainDanglingEdgeHistory && kind == appliedVertexMissing &&
-					before.present && before.meta.Expiration.IsZero() && !c.isolatedVertexLocked(endpoint) {
+					before.present && before.meta.Expiration.IsZero() &&
+					(c.usesSettledUnprojectedEdgeHeadersLocked() || !c.isolatedVertexLocked(endpoint)) {
 					prior := storedVertexBefore{meta: before.meta, present: true}
 					if _, _, err := c.readOmittedVertexLocked(ctx, view, endpoint, &prior, true); err != nil {
 						return err
@@ -397,6 +398,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 						return err
 					}
 					before.promotionDegree = &degree
+					before.retainOmission = c.usesSettledUnprojectedEdgeHeadersLocked()
 				} else if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}

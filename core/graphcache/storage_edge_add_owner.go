@@ -226,7 +226,9 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 				if _, owned := endpoints[key]; owned {
 					continue
 				}
-				if !s.storedAppend.endpoints[key] || !s.cache.vertices.HasAt(key, s.storedAppend.appliedAt) {
+				proof := s.storedAppend.endpointPromotions[key]
+				liveOmitted := proof.present && proof.retainOmission && proof.meta.Expiration.IsZero()
+				if !s.storedAppend.endpoints[key] || !liveOmitted && !s.cache.vertices.HasAt(key, s.storedAppend.appliedAt) {
 					return
 				}
 			}

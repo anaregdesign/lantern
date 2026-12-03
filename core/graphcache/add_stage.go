@@ -209,7 +209,9 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 	s.edgeCount = c.edges.edgeCount
 	if s.storedAppend != nil {
 		for key, before := range s.storedAppend.endpointPromotions {
-			s.promoteEndpointLocked(key, before.meta.Expiration)
+			if !before.retainOmission {
+				s.promoteEndpointLocked(key, before.meta.Expiration)
+			}
 		}
 	}
 	if c.edges.df != nil {
