@@ -39,16 +39,46 @@ func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeCon
 	return graph
 }
 
-// A C2 stage can use the original selected Sources while every unpublished
-// Graph owner is outside the request's endpoint scope. Count only exact
-// fault owners, independently of the backlog of unapplied deliveries.
-func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string]) bool {
-	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
-		return false
+func (s *Executor) storedExactEdgeDeleteGraphLocked(keys []graphcache.EdgeKey[string]) *graphcache.GraphCache[string, *pb.Vertex] {
+	if graph := s.storedEdgeGraphLocked(); graph != nil {
+		if s.tombstoneTTL > 0 || graph.UsesSettledUnprojectedEdgeHeaders() {
+			return graph
+		}
+		return nil
+	}
+	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
+		return nil
 	}
 	endpoints := make(map[string]struct{}, 2*len(keys))
 	for _, key := range keys {
 		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	if !s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+		return nil
+	}
+	return graph
+}
+
+func (s *Executor) needsSettledEdgeDeletePreimage() bool {
+	graph := s.graphFirstEdgeStorage()
+	return graph != nil && graph.UsesSettledUnprojectedEdgeHeaders()
+}
+
+func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string]) bool {
+	endpoints := make(map[string]struct{}, 2*len(keys))
+	for _, key := range keys {
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	return s.canStageDisjointEdgeEndpointsLocked(endpoints)
+}
+
+// A Delete stage can use the original selected Sources while every unpublished
+// Graph owner is outside the request's endpoint scope. Count only exact
+// fault owners, independently of the backlog of unapplied deliveries.
+func (s *Executor) canStageDisjointEdgeEndpointsLocked(endpoints map[string]struct{}) bool {
+	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
+		return false
 	}
 	covered := 0
 	disjoint := func(origin hlc.NodeID, pending *pendingMutation) bool {
@@ -186,18 +216,18 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 	default:
 		return "", nil
 	}
-	if s.tombstoneTTL <= 0 {
-		return "", nil
-	}
 	var graph *graphcache.GraphCache[string, *pb.Vertex]
 	if name == "DeleteEdgeContribution" || name == "DeleteEdgeContributions" {
+		if s.tombstoneTTL <= 0 {
+			return "", nil
+		}
 		keys, _, err := edgeContributionDeleteMutationKeys(m.GetOp())
 		if err != nil {
 			return "", connect.NewError(connect.CodeInvalidArgument, err)
 		}
 		graph = s.storedContributionDeleteGraphLocked(keys)
 	} else {
-		graph = s.storedEdgeGraphLocked()
+		graph = s.storedExactEdgeDeleteGraphLocked(exactEdgeDeleteMutationKeys(m.GetOp()))
 	}
 	if graph == nil {
 		return "", nil
@@ -250,16 +280,29 @@ type storedDeleteStage interface {
 	Result() graphcache.DeleteOutcomes
 }
 
-func prepareStoredDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, local bool) (storedDeleteStage, error) {
-	var keys []graphcache.EdgeKey[string]
+func exactEdgeDeleteMutationKeys(op *pb.MutationOp) []graphcache.EdgeKey[string] {
 	switch req := op.GetOp().(type) {
 	case *pb.MutationOp_DeleteEdge:
-		keys = []graphcache.EdgeKey[string]{{Tail: req.DeleteEdge.GetTail(), Head: req.DeleteEdge.GetHead()}}
+		return []graphcache.EdgeKey[string]{{Tail: req.DeleteEdge.GetTail(), Head: req.DeleteEdge.GetHead()}}
 	case *pb.MutationOp_DeleteEdges:
-		keys = make([]graphcache.EdgeKey[string], 0, len(req.DeleteEdges.GetEdges()))
+		keys := make([]graphcache.EdgeKey[string], 0, len(req.DeleteEdges.GetEdges()))
 		for _, edge := range req.DeleteEdges.GetEdges() {
 			keys = append(keys, graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()})
 		}
+		return keys
+	default:
+		return nil
+	}
+}
+
+func prepareStoredDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, local bool) (storedDeleteStage, error) {
+	switch op.GetOp().(type) {
+	case *pb.MutationOp_DeleteEdge, *pb.MutationOp_DeleteEdges:
+		stage, err := graph.PrepareStoredEdgeDelete(ctx, exactEdgeDeleteMutationKeys(op), ts, expiration, local)
+		if err != nil {
+			return nil, writeError(err)
+		}
+		return stage, nil
 	case *pb.MutationOp_DeleteEdgeContribution, *pb.MutationOp_DeleteEdgeContributions:
 		ids, _, err := edgeContributionDeleteMutationKeys(op)
 		if err != nil {
@@ -278,9 +321,4 @@ func prepareStoredDelete(ctx context.Context, graph *graphcache.GraphCache[strin
 	default:
 		return nil, errors.New("unsupported stored Edge Delete")
 	}
-	stage, err := graph.PrepareStoredEdgeDelete(ctx, keys, ts, expiration, local)
-	if err != nil {
-		return nil, writeError(err)
-	}
-	return stage, nil
 }

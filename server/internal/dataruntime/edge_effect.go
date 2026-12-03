@@ -407,6 +407,9 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	case owner != nil:
 		accepted = allAcceptedIndexes(len(keys))
 	default:
+		if s.needsSettledEdgeDeletePreimage() {
+			return graphApplyResult{}, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+		}
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}

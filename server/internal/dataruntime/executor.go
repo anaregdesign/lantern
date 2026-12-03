@@ -1693,14 +1693,15 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 		if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 			return nil, err
 		}
-		if s.tombstoneTTL > 0 {
-			if graph := s.storedEdgeGraphLocked(); graph != nil {
-				existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
-				if err != nil {
-					return nil, err
-				}
-				return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
+		if graph := s.storedExactEdgeDeleteGraphLocked(keys); graph != nil {
+			existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
+			if err != nil {
+				return nil, err
 			}
+			return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
+		}
+		if s.needsSettledEdgeDeletePreimage() {
+			return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 		}
 		rows, removals, err := s.applyGraphFirstEdgeDeletes(ctx, keys, ts, tombExp, true)
 		if err != nil {
