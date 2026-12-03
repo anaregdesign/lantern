@@ -117,7 +117,7 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 			continue
 		}
 		count++
-		hitBytes := int64(proto.Size(hit)) + 24
+		hitBytes := SearchSessionHitBytes(hit)
 		if count > s.maxHits || hitBytes > s.maxBytes-size {
 			return nil, false, nil
 		}

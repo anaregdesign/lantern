@@ -225,6 +225,9 @@ func TestSearchVerticesRetainedPaging(t *testing.T) {
 	if err != nil || len(first.GetHits()) != 2 || len(first.GetNextCursor()) == 0 || !first.GetTruncated() || !first.GetContinuationLimited() {
 		t.Fatalf("first page = (%+v, %v)", first, err)
 	}
+	if &first.Hits[0] == &owned[0] {
+		t.Fatal("first page retained the captured window's backing slice")
+	}
 	owned[2].Vertex.Value = &pb.Vertex_String_{String_: "changed"}
 	request.Cursor = first.NextCursor
 	second, err := engine.SearchVertices(t.Context(), request, reader, nil)
