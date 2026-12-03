@@ -375,18 +375,8 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if recovered := time.UnixMilli(cut.highWater); startup.ClockHighWater.Before(recovered) {
 		startup.ClockHighWater = recovered
 	}
-	store, err := mutationreceipt.NewExternalAdmissionStore(startup, rt.tarp.advanceReceiptClock)
-	if err != nil {
-		return nil, errors.Join(err, rt.log.Close())
-	}
-	ms := store.Stats().HighWaterMillis
-	if err = rt.clock.RestoreFloor(hlc.Timestamp{WallNs: ms * int64(time.Millisecond), NodeID: db.NodeID()}); err != nil {
-		return nil, errors.Join(err, rt.log.Close())
-	}
-	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, retiredSpoolPath: retiredSpoolPath, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
-	if cut.baselineDigest != ([32]byte{}) {
-		rt.receipt.committedBaseline = cut.baselineDigest
-	}
+	// Certify the exact private Graph cut before attaching the Receipt clock.
+	// Its initial durable clock advance can change the application revision.
 	if err = graph.CompleteStorageRecovery(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
@@ -402,8 +392,20 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	// Relay eviction advances the application revision. Finish and certify
-	// private Graph normalization before changing its witnessed startup cut.
+	store, err := mutationreceipt.NewExternalAdmissionStore(startup, rt.tarp.advanceReceiptClock)
+	if err != nil {
+		return nil, errors.Join(err, rt.log.Close())
+	}
+	ms := store.Stats().HighWaterMillis
+	if err = rt.clock.RestoreFloor(hlc.Timestamp{WallNs: ms * int64(time.Millisecond), NodeID: db.NodeID()}); err != nil {
+		return nil, errors.Join(err, rt.log.Close())
+	}
+	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, retiredSpoolPath: retiredSpoolPath, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
+	if cut.baselineDigest != ([32]byte{}) {
+		rt.receipt.committedBaseline = cut.baselineDigest
+	}
+	// Relay eviction also advances the application revision. Keep it after
+	// the private Graph recovery and certification above.
 	if err = rt.tarp.trimRelay(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}

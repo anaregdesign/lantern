@@ -36,6 +36,12 @@ func RestoreReceiptStorage(ctx context.Context, graph *graphcache.GraphCache[str
 	return restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageForServing)
 }
 
+// RestoreNamespacedReceiptStorage verifies the durable topology and canonical
+// Vertex headers before the native Receipt runtime can publish its cut.
+func RestoreNamespacedReceiptStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
+	return restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission)
+}
+
 func restoreGraphStorage(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB,
 	restore func(context.Context, *graphstore.Rows[string, *pb.Vertex], *graphstore.ReadView) error,

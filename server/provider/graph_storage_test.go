@@ -220,26 +220,45 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		Key: "data:sys:literal", Value: &pb.Vertex_String_{String_: "retained"},
 		Expiration: timestamppb.New(time.Now().UTC().Add(time.Hour)),
 	}
+	edge := &pb.Edge{Tail: "tail", Head: "head", Weight: 7}
+	physical := graphcache.EdgeKey[string]{Tail: keyspace.DataPrefix + edge.GetTail(), Head: keyspace.DataPrefix + edge.GetHead()}
 	for _, mode := range []ReceiptMode{ReceiptModeFresh, ReceiptModeRestart} {
 		receipt := validReceiptProviderConfig(mode)
+		if mode == ReceiptModeRestart {
+			log.Capacity = 1
+		}
 		runtime, closeRuntime, err := NewServingRuntime(receipt, cache, SearchConfig{}, log, replication, backup.Config{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(closeRuntime)
+		graph := runtime.GraphCache()
+		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() {
+			t.Fatalf("Receipt mode %v did not elect the certified graph topology", mode)
+		}
 		public := runtime.Executor().Public()
 		if mode == ReceiptModeFresh {
-			if _, err := public.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+			if _, err := public.PutVertices(t.Context(), &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+				vertex, {Key: edge.GetTail()}, {Key: edge.GetHead()},
+			}}); err != nil {
 				t.Fatal(err)
 			}
+			contribution := graphcache.ContribID{1}
+			if got, err := public.AddEdge(t.Context(), &pb.AddEdgeRequest{Edge: edge, ContribId: contribution[:]}); err != nil || got.GetEffectiveWeight() != edge.GetWeight() {
+				t.Fatalf("Receipt provider Edge Add = %v/%v", got, err)
+			}
 		}
-		if graph := runtime.GraphCache(); !graph.OmitsPermanentIsolatedVertices() ||
-			graph.VertexCount() != 1 || len(graph.SnapshotReplication().Graph.Vertices) != 0 {
-			t.Fatalf("Receipt mode %v did not omit the journaled isolated Vertex descriptor", mode)
+		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != 3 || len(graph.SnapshotVertices()) != 0 ||
+			graph.EdgeCount() != 1 || !graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{physical}) {
+			t.Fatalf("Receipt mode %v retained the settled Vertex or Edge descriptors", mode)
 		}
 		got, err := public.GetVertex(t.Context(), &pb.GetVertexRequest{Key: vertex.GetKey()})
-		if err != nil || !proto.Equal(got.GetVertex(), vertex) || runtime.Executor().LocalSeq(replication.NodeID) != 1 {
+		if err != nil || !proto.Equal(got.GetVertex(), vertex) || runtime.Executor().LocalSeq(replication.NodeID) != 2 {
 			t.Fatalf("Receipt mode %v changed the exact namespaced cut: %v, %v", mode, got, err)
+		}
+		visible, err := public.GetEdge(t.Context(), &pb.GetEdgeRequest{Tail: edge.GetTail(), Head: edge.GetHead()})
+		if err != nil || visible.GetEdge().GetWeight() != edge.GetWeight() {
+			t.Fatalf("Receipt mode %v Edge = %v/%v", mode, visible, err)
 		}
 		closeRuntime()
 	}

@@ -5695,18 +5695,42 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
 			return service.OpenGraphDatabase(ctx, path, id, graph, log, namespace)
 		}
+		production, err := provider.NewConfig([]string{"LANTERN_AUTH_MODE=off", "LANTERN_NODE_ID=" + hex.EncodeToString(id[:])})
+		if err != nil {
+			return nil, err
+		}
+		production.Cache.DataDir = path
+		production.Search.Enabled = false
+		production.MutationLog.Capacity = log.Capacity
+		production.MutationLog.SubscriberBuffer = log.SubscriberBuffer
 		cfg := configs[index]
+		mode := provider.ReceiptModeRestart
 		if fresh {
+			mode = provider.ReceiptModeFresh
 			cfg = durableReceiptWireConfig(path, id)
 			cfg.NamespaceFormat, cfg.Log = namespace, log
 			cfg.Now, cfg.Receipt.ClockHighWater = now, now
+			cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+				provider.ConfigureGraphCache(graph, production.Cache, production.Search)
+				return nil
+			}
 			configs[index] = cfg
 		}
-		runtime, err := service.OpenReceiptDatabase(ctx, cfg, fresh)
-		if err == nil {
-			runtime.Executor().WithTombstoneTTL(time.Hour)
+		production.Cache.TTL = cfg.DefaultTTL
+		receiptPolicy := provider.ReceiptConfig{
+			Mode: mode, Epoch: cfg.Receipt.Epoch, Retention: cfg.Receipt.Retention,
+			MaxEntries: cfg.Receipt.MaxEntries, MaxBytes: int(cfg.Receipt.MaxBytes),
 		}
-		return runtime, err
+		runtime, closeRuntime, err := provider.NewServingRuntime(receiptPolicy, production.Cache, production.Search, production.MutationLog, production.Replication, production.Backup, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+			closeRuntime()
+			return nil, fmt.Errorf("Receipt provider mode %v did not elect certified topology", mode)
+		}
+		runtime.Executor().WithTombstoneTTL(time.Hour)
+		return runtime, nil
 	}
 	t.Setenv("LANTERN_AUTH_MODE", "off")
 	f := newPeerSecurityFixture(t, peerSecurityOptions{
@@ -5931,6 +5955,13 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	oldOpen = false
 	check := func(runtime *service.ServingRuntime) {
 		t.Helper()
+		if receipts {
+			graph := runtime.GraphCache()
+			pair := graphcache.EdgeKey[string]{Tail: "data:" + tail, Head: "data:" + head}
+			if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{pair}) {
+				t.Fatal("Receipt provider retained the settled Edge descriptor")
+			}
+		}
 		if err := runtime.GraphStore().WithReadView(func(receiver *graphstore.ReadView) error {
 			return f.data[0].GraphStore().WithReadView(func(donor *graphstore.ReadView) error {
 				if equal, err := receiver.Rows().EqualGraph(ctx, donor.Rows()); err != nil || !equal {
@@ -5968,6 +5999,10 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		raw := mountReceiptProtocolWireRuntime(t, reopened, configs[1], provider.NetConfig{}, time.Hour, provider.ReceiptModeRestart).raw
 		if !proto.Equal(status(raw), original) {
 			t.Fatal("Full reopen changed original Receipt")
+		}
+		deleted, err := raw.DeleteEdgesByPrefix(ctx, connect.NewRequest(&pb.DeleteEdgesByPrefixRequest{TailPrefix: tail, HeadPrefix: head, Limit: 1}))
+		if err != nil || deleted.Msg.GetDeleted() != 1 {
+			t.Fatalf("prefix Delete on reopened Receipt topology = %v/%v", deleted, err)
 		}
 	}
 	t.Logf("signed %s negotiated cap %d, accepted %d Sources in %d frames (max %d bytes), unsplit %d bytes, one Edge Footer, exact old Backup, live tail and Full reopen", installer.RequiredFormat(), frameCap, installed.sources, installed.parts, installed.maxBytes, installed.unsplitBytes)
