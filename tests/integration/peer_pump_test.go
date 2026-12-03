@@ -5710,7 +5710,7 @@ func TestPeerPump_SignedSnapshotEdgeSourceContinuations(t *testing.T) {
 func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	t.Helper()
 	const frameCap, count, batchSize, transportBytes = 1024, 56, 8, 16 << 20
-	const extraOrigins = 24
+	const receiptExtraOrigins, graphExtraOrigins = 24, 52
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	const namespace, tail, head = "namespaced-v1", "parts-tail", "parts-head"
@@ -5939,22 +5939,24 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			t.Fatal(err)
 		}
 	}
-	var origins []hlc.NodeID
+	extraOrigins := graphExtraOrigins
 	if receipts {
-		// Populate enough certified Origins to exceed the negotiated frame if
-		// their frontier were sent inline. These Origins are absent at target.
-		for i := range extraOrigins {
-			origin := hlc.NodeID{0x80, byte(i)}
-			origins = append(origins, origin)
-			if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
-				NamespaceFormat: namespace, Seq: 1, Origin: origin[:],
-				Hlc: &pb.HLCTimestamp{WallNs: now.Add(-time.Second).UnixNano(), NodeId: origin[:]},
-				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
-					Vertex: &pb.Vertex{Key: fmt.Sprintf("data:parts-origin-%d", i)},
-				}}},
-			}); err != nil {
-				t.Fatalf("seed Origin %x: %v", origin, err)
-			}
+		extraOrigins = receiptExtraOrigins
+	}
+	// Both inline frontiers would exceed the negotiated 1 KiB frame.
+	// These new Origins cannot be present on the previously pinned receiver.
+	origins := make([]hlc.NodeID, 0, extraOrigins)
+	for i := range extraOrigins {
+		origin := hlc.NodeID{0x80, byte(i)}
+		origins = append(origins, origin)
+		if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
+			NamespaceFormat: namespace, Seq: 1, Origin: origin[:],
+			Hlc: &pb.HLCTimestamp{WallNs: now.Add(-time.Second).UnixNano(), NodeId: origin[:]},
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: fmt.Sprintf("data:parts-origin-%d", i)},
+			}}},
+		}); err != nil {
+			t.Fatalf("seed Origin %x: %v", origin, err)
 		}
 	}
 	witness := &signedSourcePartInstaller{SnapshotInstaller: installer, done: make(chan signedSourcePartInstall, 1)}
@@ -5973,16 +5975,15 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	}
 	cutoff := requireOriginSequence(t, f.primary[0], senderID)
 	header := installed.result.Header
+	section, rowBytes := header.GetGraphOriginSection(), 24
 	if receipts {
-		section := header.GetReceiptMetadata().GetOriginSection()
-		if section.GetCount() != extraOrigins+1 || len(section.GetSha256()) != sha256.Size ||
-			len(header.GetCutoffSeqPerOrigin()) != 0 || len(header.GetReceiptMetadata().GetOriginCutoffs()) != 0 ||
-			installed.originChunks < 2 || installed.originBytes != 52*(extraOrigins+1) {
-			t.Fatalf("signed Origin section did not replace the inline frontier: header=%v chunks=%d bytes=%d",
-				header, installed.originChunks, installed.originBytes)
-		}
-	} else if seq := header.GetCutoffSeqPerOrigin()[hex.EncodeToString(senderID[:])]; seq != cutoff {
-		t.Fatalf("multipart Header origin frontier = %d, want %d", seq, cutoff)
+		section, rowBytes = header.GetReceiptMetadata().GetOriginSection(), 52
+	}
+	if section.GetCount() != uint64(extraOrigins+1) || len(section.GetSha256()) != sha256.Size ||
+		len(header.GetCutoffSeqPerOrigin()) != 0 || len(header.GetReceiptMetadata().GetOriginCutoffs()) != 0 ||
+		installed.originChunks < 2 || installed.originBytes != rowBytes*(extraOrigins+1) {
+		t.Fatalf("signed Origin section did not replace the inline frontier: header=%v chunks=%d bytes=%d",
+			header, installed.originChunks, installed.originBytes)
 	}
 	if _, err := sender.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "parts-resumed-tail"}})); err != nil {
 		t.Fatal(err)
@@ -6039,8 +6040,48 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		}
 	}
 	check(f.data[1])
-	if receipts && !proto.Equal(status(receiver), original) {
-		t.Fatal("selected original Receipt changed")
+	if receipts {
+		if !proto.Equal(status(receiver), original) {
+			t.Fatal("selected original Receipt changed")
+		}
+	} else {
+		// A receiver that installed a GraphOnly cut can immediately be a
+		// donor. Its durable rows have the earlier header's HLC, including
+		// that responder's NodeID, so the next wire section uses only seq.
+		donor := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[0].HTTPClient(), f.servers[1].URL, connect.WithReadMaxBytes(frameCap))
+		request := connect.NewRequest(&pb.SnapshotRequest{
+			NamespaceFormat: namespace, RequiredFormat: installer.RequiredFormat(), MaxFrameBytes: frameCap, GraphOriginSection: true,
+		})
+		request.Header().Set(service.SnapshotTailHeader, "reserve")
+		stream, err := donor.Snapshot(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		if !stream.Receive() || stream.Msg().GetHeader() == nil {
+			t.Fatal("second-hop GraphOnly Snapshot did not send a header", stream.Err())
+		}
+		second := stream.Msg().GetHeader().GetGraphOriginSection()
+		if second.GetCount() != uint64(extraOrigins+1) || len(stream.Msg().GetHeader().GetCutoffSeqPerOrigin()) != 0 {
+			t.Fatalf("second-hop GraphOnly frontier header = %v", stream.Msg().GetHeader())
+		}
+		expected := binary.BigEndian.AppendUint64(append([]byte(nil), senderID[:]...), cutoff+1)
+		for _, origin := range origins {
+			expected = binary.BigEndian.AppendUint64(append(expected, origin[:]...), 1)
+		}
+		hash := sha256.Sum256(expected)
+		var received []byte
+		for stream.Receive() {
+			if chunk := stream.Msg().GetOriginChunk(); chunk != nil {
+				received = append(received, chunk.GetRows()...)
+			}
+		}
+		if err := stream.Err(); err != nil || !bytes.Equal(received, expected) || !bytes.Equal(second.GetSha256(), hash[:]) {
+			t.Fatalf("second-hop GraphOnly frontier changed sequence evidence: rows=%d, err=%v", len(received)/24, err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := f.data[1].Close(); err != nil {
 		t.Fatal(err)
