@@ -7,6 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
@@ -87,6 +88,79 @@ func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
 	if seq, found := runtime.log.LastSeq(); !found || seq != 1 {
 		t.Fatalf("replay or rejected admission advanced the relay: %d, %t", seq, found)
 	}
+}
+
+func TestTarpPeerReceiptAdmissionPinsFinalClockAndRefusesReadFault(t *testing.T) {
+	originConfig := durableRuntimeTestConfig(t.TempDir() + "/origin.db")
+	originConfig.NodeID = hlc.NodeID{0x72}
+	origin, sender, _ := newActivatedReceiptServiceWithConfig(t, originConfig)
+	input := &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "peer-only", Value: &pb.Vertex_Nil{Nil: true}}},
+		IfAbsent: true, ReceiptContext: publicReceiptContext(t, origin, 0x73, 1),
+	}
+	original, err := sender.PutVertices(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originEnvelope := mustRetainedPayloads(t, origin.log)[0].Op.(*vertexPutReceiptEnvelope)
+	row := originEnvelope.Receipts[0]
+	wire, err := originEnvelope.ReplicationMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := originEnvelope.HLC.WallNs / int64(time.Millisecond)
+
+	t.Run("failed point read leaves the original queued and retryable", func(t *testing.T) {
+		receiver, target, _ := newActivatedReceiptService(t, originConfig.Receipt.MaxEntries)
+		if err := receiver.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(receiptGroupKey(gen, row.Group), []byte{0xff})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.ApplyMutation(t.Context(), wire); !errors.Is(err, errTarpReceiptIndex) || connect.CodeOf(err) != connect.CodeInternal {
+			t.Fatalf("peer admission ignored its committed read fault: %v", err)
+		}
+		if target.LocalSeq(originConfig.NodeID) != 0 || receiver.log.Len() != 0 || receiver.graph.VertexCount() != 0 {
+			t.Fatal("failed read advanced peer origin, relay, or Graph")
+		}
+		if got := receiver.receipt.store.Stats().HighWaterMillis; got < accepted {
+			t.Fatalf("final clock after failed read = %d, want at least %d", got, accepted)
+		}
+		if err := receiver.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Delete(receiptGroupKey(gen, row.Group))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.ApplyMutation(t.Context(), wire); err != nil {
+			t.Fatal(err)
+		}
+		status, err := target.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: row.ID.Bytes()})
+		if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != original.GetOutcomes()[0] ||
+			target.LocalSeq(originConfig.NodeID) != 1 || receiver.log.Len() != 1 {
+			t.Fatalf("retry did not publish the original once: %v, %v", status, err)
+		}
+	})
+
+	t.Run("expired evidence journeys in the relay without creating a live receipt", func(t *testing.T) {
+		config := durableRuntimeTestConfig(t.TempDir() + "/late.db")
+		config.Receipt.ClockHighWater = time.UnixMilli(row.DeadlineMillis)
+		receiver, target, _ := newActivatedReceiptServiceWithConfig(t, config)
+		if err := target.ApplyMutation(t.Context(), wire); err != nil {
+			t.Fatal(err)
+		}
+		status, err := target.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: row.ID.Bytes()})
+		if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE ||
+			target.LocalSeq(originConfig.NodeID) != 1 || receiver.ReceiptStats().Entries != 0 {
+			t.Fatalf("late receipt became live or failed to advance the origin: %v, %v", status, err)
+		}
+		relay := mustRetainedPayloads(t, receiver.log)[0].Op.(*vertexPutReceiptEnvelope)
+		if !sameReceiptWALDecision(relay.Receipts[0], row) {
+			t.Fatalf("late relay changed the original outcome: got %+v, want %+v", relay.Receipts[0], row)
+		}
+	})
 }
 
 func TestTarpReceiptGroupAndBytesPruneWithEachExpiredMember(t *testing.T) {

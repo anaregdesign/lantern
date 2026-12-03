@@ -130,6 +130,26 @@ func (r tarpReceiptAdmission) checkRowBindings(row mutationreceipt.Receipt) erro
 	return nil
 }
 
+func (r *tarpRelay) withReceiptAdmissionCut(
+	runtime *receiptServingRuntime,
+	highWater int64,
+	use func(mutationreceipt.AdmissionCut) error,
+) error {
+	return r.db.WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
+			return errTarpReceiptIndex
+		}
+		return use(mutationreceipt.AdmissionCut{
+			Reader:  tarpReceiptAdmission{view.Generation, view.Snapshot},
+			Entries: cut.count, Bytes: cut.bytes,
+		})
+	})
+}
+
 func (r *tarpRelay) classifyLocalReceipt(
 	runtime *receiptServingRuntime,
 	tx *mutationreceipt.Tx,
@@ -139,15 +159,9 @@ func (r *tarpRelay) classifyLocalReceipt(
 	if err != nil {
 		return 0, nil, err
 	}
-	err = r.db.WithReadView(func(view *graphstore.ReadView) error {
-		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
-		if err != nil {
-			return err
-		}
-		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
-			return errTarpReceiptIndex
-		}
-		class, prior, err = tx.ClassifyFrom(intents, tarpReceiptAdmission{view.Generation, view.Snapshot}, cut.count, cut.bytes)
+	err = r.withReceiptAdmissionCut(runtime, highWater, func(cut mutationreceipt.AdmissionCut) error {
+		var err error
+		class, prior, err = tx.ClassifyFrom(intents, cut)
 		return err
 	})
 	return class, prior, err

@@ -415,7 +415,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if startup.ClockHighWater.Before(now) {
 		startup.ClockHighWater = now
 	}
-	store, err := mutationreceipt.NewFromSnapshotWithClockHighWaterSink(startup, active, rt.tarp.advanceReceiptClock)
+	store, err := mutationreceipt.NewFromSnapshotWithExternalAdmission(startup, active, rt.tarp.advanceReceiptClock)
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}

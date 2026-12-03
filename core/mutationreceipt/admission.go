@@ -1,6 +1,6 @@
 package mutationreceipt
 
-// AdmissionReader borrows a single committed active ledger cut for local
+// AdmissionReader borrows a single committed active ledger cut for
 // classification. Receipt returns an owned outcome. The reader must not
 // reenter the Store; its transaction already holds the Store clock lock.
 type AdmissionReader interface {
@@ -10,20 +10,34 @@ type AdmissionReader interface {
 	Contribution(ContribID) (ID, bool, error)
 }
 
+// AdmissionCut binds active evidence and charged capacity to one read cut.
+type AdmissionCut struct {
+	Reader  AdmissionReader
+	Entries uint64
+	Bytes   uint64
+}
+
 // ClassifyFrom uses the supplied cut for receipt and binding lookup. Reserve
 // uses the entry and logical-byte totals from that same cut.
-func (tx *Tx) ClassifyFrom(intents []Intent, source AdmissionReader, entries uint64, usedBytes uint64) (Classification, []Receipt, error) {
+func (tx *Tx) ClassifyFrom(intents []Intent, cut AdmissionCut) (Classification, []Receipt, error) {
 	if tx == nil || tx.closed || tx.mode != txUnclassified {
 		return 0, nil, ErrTransactionState
 	}
-	if source == nil || entries > uint64(tx.store.maxEntries) || usedBytes > tx.store.maxBytes {
-		return 0, nil, ErrInvalidSnapshot
+	if err := tx.validateAdmissionCut(cut); err != nil {
+		return 0, nil, err
 	}
-	class, prior, err := tx.classify(intents, source)
+	class, prior, err := tx.classify(intents, cut.Reader)
 	if err == nil && class == Fresh {
-		tx.usedEntries, tx.usedBytes = int(entries), usedBytes
+		tx.usedEntries, tx.usedBytes = int(cut.Entries), cut.Bytes
 	}
 	return class, prior, err
+}
+
+func (tx *Tx) validateAdmissionCut(cut AdmissionCut) error {
+	if cut.Reader == nil || cut.Entries > uint64(tx.store.maxEntries) || cut.Bytes > tx.store.maxBytes {
+		return ErrInvalidSnapshot
+	}
+	return nil
 }
 
 type memoryAdmissionReader struct{ store *Store }

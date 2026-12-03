@@ -152,6 +152,7 @@ type Observation struct {
 // only unlocks. Do not attach this Store to a serving mutation path until its
 // outer server publication and recovery boundary is implemented.
 type Store struct {
+	externalAdmission        bool
 	mu                       sync.Mutex
 	epoch                    Epoch
 	retentionMS              int64
@@ -218,6 +219,10 @@ func (rows *groupReceiptRows) remove(index uint32) bool {
 }
 
 func New(config Config) (*Store, error) {
+	return newStore(config, false)
+}
+
+func newStore(config Config, externalAdmission bool) (*Store, error) {
 	if config.Epoch == (Epoch{}) || config.MaxEntries <= 0 || config.MaxBytes == 0 ||
 		config.Retention < minRetention || config.Retention > maxRetention ||
 		config.Retention%time.Millisecond != 0 {
@@ -240,18 +245,22 @@ func New(config Config) (*Store, error) {
 	_, _ = h.Write(fingerprintData[:])
 	var fingerprint [sha256.Size]byte
 	copy(fingerprint[:], h.Sum(nil))
-	return &Store{
-		epoch:         config.Epoch,
-		retentionMS:   retentionMS,
-		maxEntries:    config.MaxEntries,
-		maxBytes:      config.MaxBytes,
-		fingerprint:   fingerprint,
-		highWaterMS:   highWaterMS,
-		receipts:      make(map[ID]Receipt),
-		groups:        make(map[GroupID]*groupReceiptRows),
-		contributions: make(map[ContribID]ID),
-		deadlines:     newDeadlineIndex(),
-	}, nil
+	store := &Store{
+		externalAdmission: externalAdmission,
+		epoch:             config.Epoch,
+		retentionMS:       retentionMS,
+		maxEntries:        config.MaxEntries,
+		maxBytes:          config.MaxBytes,
+		fingerprint:       fingerprint,
+		highWaterMS:       highWaterMS,
+		receipts:          make(map[ID]Receipt),
+		deadlines:         newDeadlineIndex(),
+	}
+	if !externalAdmission {
+		store.groups = make(map[GroupID]*groupReceiptRows)
+		store.contributions = make(map[ContribID]ID)
+	}
+	return store, nil
 }
 
 // NewWithClockHighWaterSink binds a synchronous persistence boundary before
@@ -507,6 +516,7 @@ const (
 	txDuplicate
 	txReserved
 	txStaged
+	txRejected
 )
 
 // Classification describes whether every item is fresh or every item is a
@@ -523,6 +533,9 @@ const (
 // a caller sends those without staging another graph mutation. For Fresh it
 // returns nil receipts; the caller may stage graph results and call Reserve.
 func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
+	if tx == nil || tx.closed || tx.store.externalAdmission {
+		return 0, nil, ErrTransactionState
+	}
 	return tx.classify(intents, memoryAdmissionReader{tx.store})
 }
 
@@ -649,7 +662,25 @@ func (tx *Tx) classify(intents []Intent, source AdmissionReader) (Classification
 // A successful call moves the transaction directly to the reserved state;
 // the caller must call Stage before its external WAL commit.
 func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error {
-	if tx.closed || tx.mode != txUnclassified {
+	if tx == nil || tx.closed || tx.store.externalAdmission {
+		return ErrTransactionState
+	}
+	return tx.prepareCommitted(receipts, acceptedAtMillis, nil)
+}
+
+// PrepareCommittedFrom validates accepted origin evidence and persists its
+// effective clock before borrowing the matching active ledger cut. Borrow
+// must call use once while it owns the cut and release the cut before return.
+// The Store clock remains locked throughout the attempt.
+func (tx *Tx) PrepareCommittedFrom(receipts []Receipt, acceptedAtMillis int64, borrow func(highWater int64, use func(AdmissionCut) error) error) error {
+	if borrow == nil {
+		return ErrTransactionState
+	}
+	return tx.prepareCommitted(receipts, acceptedAtMillis, borrow)
+}
+
+func (tx *Tx) prepareCommitted(receipts []Receipt, acceptedAtMillis int64, borrow func(int64, func(AdmissionCut) error) error) error {
+	if tx == nil || tx.closed || tx.mode != txUnclassified {
 		return ErrTransactionState
 	}
 	s := tx.store
@@ -663,6 +694,32 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 	}
 	tx.effectiveMS = effective
 	s.expireLocked(effective)
+	if borrow == nil {
+		return tx.reserveCommitted(receipts, group, seenContrib, AdmissionCut{
+			Reader: memoryAdmissionReader{s}, Entries: uint64(len(s.receipts)), Bytes: s.bytes,
+		})
+	}
+	if err := borrow(effective, func(cut AdmissionCut) error {
+		return tx.reserveCommitted(receipts, group, seenContrib, cut)
+	}); err != nil {
+		tx.mode = txRejected
+		return err
+	}
+	if tx.mode != txReserved {
+		tx.mode = txRejected
+		return ErrTransactionState
+	}
+	return nil
+}
+
+func (tx *Tx) reserveCommitted(receipts []Receipt, group GroupID, seenContrib map[ContribID]ID, cut AdmissionCut) error {
+	if tx.mode != txUnclassified {
+		return ErrTransactionState
+	}
+	if err := tx.validateAdmissionCut(cut); err != nil {
+		return err
+	}
+	s := tx.store
 	liveMissing := make([]Receipt, 0, len(receipts))
 	liveKnown := 0
 	for _, receipt := range receipts {
@@ -670,7 +727,11 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 		if receipt.DeadlineMillis <= tx.effectiveMS {
 			continue
 		}
-		if prior, ok := s.receipts[item.ID]; ok {
+		prior, found, err := cut.Reader.Receipt(item.ID)
+		if err != nil {
+			return err
+		}
+		if found {
 			if prior.Intent != item || prior.DeadlineMillis != receipt.DeadlineMillis || prior.LifecycleReduction != receipt.LifecycleReduction ||
 				!bytes.Equal(prior.Result, receipt.Result) {
 				return ErrIntentConflict
@@ -680,12 +741,20 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 		}
 		liveMissing = append(liveMissing, cloneReceipt(receipt))
 	}
-	if rows := s.groups[group]; rows != nil {
-		if rows.count != uint32(len(receipts)) {
+	count, groupFound, err := cut.Reader.Group(group)
+	if err != nil {
+		return err
+	}
+	if groupFound {
+		if count != uint32(len(receipts)) {
 			return ErrIntentConflict
 		}
 		for i, receipt := range receipts {
-			if boundID, exists := rows.get(uint32(i)); exists && boundID != receipt.ID {
+			boundID, exists, err := cut.Reader.GroupPosition(group, uint32(i))
+			if err != nil {
+				return err
+			}
+			if exists && boundID != receipt.ID {
 				return ErrIntentConflict
 			}
 		}
@@ -694,15 +763,19 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 		return ErrPartialEnvelope
 	}
 	if liveKnown == 0 && len(liveMissing) != 0 {
-		if _, used := s.groups[group]; used {
+		if groupFound {
 			return ErrIntentConflict
 		}
 		for contrib, id := range seenContrib {
-			if old, bound := s.contributions[contrib]; bound && old != id {
+			old, bound, err := cut.Reader.Contribution(contrib)
+			if err != nil {
+				return err
+			}
+			if bound && old != id {
 				return ErrContributionConflict
 			}
 		}
-		if len(liveMissing) > s.maxEntries-len(s.receipts) {
+		if len(liveMissing) > s.maxEntries-int(cut.Entries) {
 			s.replicationCapacityStall++
 			return ErrCapacity
 		}
@@ -715,7 +788,7 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 			}
 			additional += cost
 		}
-		if additional > s.maxBytes-s.bytes {
+		if additional > s.maxBytes-cut.Bytes {
 			s.replicationCapacityStall++
 			return ErrCapacity
 		}
@@ -869,10 +942,12 @@ func (tx *Tx) Stage() error {
 	if len(tx.staged) == 0 {
 		return nil
 	}
-	group := tx.staged[0].Group
-	rows := newGroupReceiptRows(tx.intents[0].Count, len(tx.staged))
-	s.groups[group] = rows
-	tx.groupAdded = true
+	var rows *groupReceiptRows
+	if !s.externalAdmission {
+		rows = newGroupReceiptRows(tx.intents[0].Count, len(tx.staged))
+		s.groups[tx.staged[0].Group] = rows
+		tx.groupAdded = true
+	}
 	for _, r := range tx.staged {
 		// Ledger updates happen before the potentially allocating index/map
 		// changes. A deferred Abort can unwind this item even if Stage panics.
@@ -880,9 +955,11 @@ func (tx *Tx) Stage() error {
 		tx.applied++
 		s.deadlines.insert(deadlineEntry{id: r.ID, deadlineMS: r.DeadlineMillis})
 		s.receipts[r.ID] = r
-		rows.put(r.Index, r.ID)
-		if r.HasContrib {
-			s.contributions[r.ContribID] = r.ID
+		if rows != nil {
+			rows.put(r.Index, r.ID)
+			if r.HasContrib {
+				s.contributions[r.ContribID] = r.ID
+			}
 		}
 	}
 	return nil

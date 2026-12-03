@@ -203,7 +203,22 @@ func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceip
 	if err := p.beginStore(store); err != nil {
 		return err
 	}
-	if err := p.store.PrepareCommitted(rows, ts.WallNs/int64(time.Millisecond)); err != nil {
+	acceptedAtMillis := ts.WallNs / int64(time.Millisecond)
+	var err error
+	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
+		err = p.store.PrepareCommittedFrom(rows, acceptedAtMillis, func(highWater int64, use func(mutationreceipt.AdmissionCut) error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return runtime.tarp.withReceiptAdmissionCut(runtime.receipt, highWater, use)
+		})
+	} else {
+		err = p.store.PrepareCommitted(rows, acceptedAtMillis)
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return rpcwire.ContextError(ctxErr)
+		}
 		return receiptStoreError(err)
 	}
 	floor, err := receiptClockFloor(p.store)

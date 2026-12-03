@@ -958,48 +958,27 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 	config := baselineRuntimeTestConfig(path)
 	image := newReceiptBaselineTestImage(t, config)
 	config.BaselineCodec = image.codec
-	runtime, err := OpenReceiptDatabase(t.Context(), config, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = runtime.Close() })
-	primary := runtime.Executor()
+	runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
 	generation := runtime.receipt.generation
-
-	issued := config.Now.Add(10 * time.Second)
-	id, err := mutationreceipt.NewID(config.Receipt.Epoch, issued, [24]byte{0x44})
-	if err != nil {
+	receiptContext := publicReceiptContext(t, runtime, 0x44, 1)
+	if _, err := primary.PutVertices(t.Context(), &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "receiver-only", Value: &pb.Vertex_Nil{Nil: true}}},
+		IfAbsent: true, ReceiptContext: receiptContext,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	intent := mutationreceipt.Intent{
-		ID: id, Group: mutationreceipt.GroupID{0x45}, Count: 1,
-		Kind: mutationreceipt.PutVertex, Digest: mutationreceipt.IntentDigest([]byte("receiver-only")),
-	}
-	tx, err := runtime.receipt.store.Begin(issued)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if classification, _, err := tx.Classify([]mutationreceipt.Intent{intent}); err != nil ||
-		classification != mutationreceipt.Fresh {
-		tx.Abort()
-		t.Fatalf("classify receiver receipt = %v, %v", classification, err)
-	}
-	if err := tx.Reserve([][]byte{[]byte("receiver-result")}); err != nil {
-		tx.Abort()
-		t.Fatal(err)
-	}
-	if err := tx.Stage(); err != nil {
-		tx.Abort()
-		t.Fatal(err)
-	}
-	tx.Commit()
+	beforeSeq, _ := runtime.log.LastSeq()
+	// The candidate retains the receiver's causal frontier. Only its omission
+	// of the corresponding live receipt should prevent selection.
+	image.capture.Origins = append(runtime.origins.States(), image.capture.Origins...)
 	highWater := runtime.receipt.store.Stats().HighWaterMillis
 	image.capture.Receipts.ClockHighWaterMillis = highWater
 	image.capture.Policy.ClockHighWater = time.UnixMilli(highWater)
-	image.capture.Retired, err = newEmptyRetiredCatalogSnapshot(image.capture.Policy, highWater)
+	retired, err := newEmptyRetiredCatalogSnapshot(image.capture.Policy, highWater)
 	if err != nil {
 		t.Fatal(err)
 	}
+	image.capture.Retired = retired
 	build := image.codec.build
 	image.codec.build = func() (*ReceiptBaselineCandidate, error) {
 		candidate, err := build()
@@ -1018,6 +997,7 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 			return nil, err
 		}
 		candidate.Retired, err = newEmptyRetiredCatalogSnapshot(policy, highWater)
+		candidate.Origins = image.capture.Origins
 		candidate.Policy = policy
 		return candidate, err
 	}
@@ -1025,7 +1005,7 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 	if err := primary.InstallReceiptBaseline(context.Background(), image.capture); !errors.Is(err, mutationreceipt.ErrSnapshotDoesNotDominate) {
 		t.Fatalf("receipt-regressing baseline error = %v", err)
 	}
-	if _, ok := runtime.log.LastSeq(); ok {
+	if afterSeq, ok := runtime.log.LastSeq(); !ok || afterSeq != beforeSeq {
 		t.Fatal("receipt-regressing baseline committed a marker")
 	}
 	if runtime.receipt.generation != generation {
@@ -1034,9 +1014,10 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 	if _, ok := runtime.graph.GetVertex("baseline-searchable"); ok {
 		t.Fatal("receipt-regressing baseline published graph")
 	}
-	if status, receipt, err := runtime.receipt.store.Lookup(id, issued); err != nil ||
-		status != mutationreceipt.Confirmed || string(receipt.Result) != "receiver-result" {
-		t.Fatalf("rejected baseline lost receiver receipt: %v, %+v, %v", status, receipt, err)
+	status, err := primary.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: receiptContext.GetOperationIds()[0]})
+	if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+		status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("rejected baseline lost receiver receipt: %v, %v", status, err)
 	}
 }
 

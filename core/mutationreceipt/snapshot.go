@@ -130,7 +130,18 @@ func (s *Store) validateSnapshotEpoch(id ID) error {
 // The caller still must certify the matching graph, WAL, origin, and epoch
 // cut before publishing it for serving.
 func NewFromSnapshotWithClockHighWaterSink(config Config, state Snapshot, sink ClockHighWaterSink) (*Store, error) {
-	s, err := NewFromSnapshot(config, state)
+	return newSnapshotStoreWithClockSink(config, state, sink, restoreSnapshotMemoryAdmission)
+}
+
+// NewFromSnapshotWithExternalAdmission restores evidence and its clock for a
+// serving owner that supplies committed admission cuts. Only that owner
+// retains group/position and contribution indexes during serving.
+func NewFromSnapshotWithExternalAdmission(config Config, state Snapshot, sink ClockHighWaterSink) (*Store, error) {
+	return newSnapshotStoreWithClockSink(config, state, sink, restoreSnapshotExternalAdmission)
+}
+
+func newSnapshotStoreWithClockSink(config Config, state Snapshot, sink ClockHighWaterSink, mode snapshotLoadMode) (*Store, error) {
+	s, err := inspectSnapshot(config, state, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +154,7 @@ func NewFromSnapshotWithClockHighWaterSink(config Config, state Snapshot, sink C
 // ValidateSnapshot checks the same complete active-epoch snapshot contract as
 // NewFromSnapshot without importing receipts or retaining their result bytes.
 func ValidateSnapshot(config Config, state Snapshot) error {
-	_, err := inspectSnapshot(config, state, false)
+	_, err := inspectSnapshot(config, state, validateSnapshotOnly)
 	return err
 }
 
@@ -181,16 +192,24 @@ func hasCanonicalSnapshotResults(state Snapshot) bool {
 // establish that this snapshot includes every committed WAL envelope or the
 // matching graph cut; the caller must perform those checks before serving.
 func NewFromSnapshot(config Config, state Snapshot) (*Store, error) {
-	return inspectSnapshot(config, state, true)
+	return inspectSnapshot(config, state, restoreSnapshotMemoryAdmission)
 }
 
-func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error) {
+type snapshotLoadMode uint8
+
+const (
+	validateSnapshotOnly snapshotLoadMode = iota
+	restoreSnapshotMemoryAdmission
+	restoreSnapshotExternalAdmission
+)
+
+func inspectSnapshot(config Config, state Snapshot, mode snapshotLoadMode) (*Store, error) {
 	if state.Version != snapshotVersion || state.Epoch == (Epoch{}) ||
 		state.ClockHighWaterMillis < 0 || config.Epoch != state.Epoch {
 		return nil, ErrInvalidSnapshot
 	}
 
-	s, err := New(config)
+	s, err := newStore(config, mode == restoreSnapshotExternalAdmission)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +241,7 @@ func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error
 		// Expiry caused by a newer caller-owned clock is safe to apply during
 		// restore. The old ID remains non-executable because the high-water is
 		// retained even after its bytes are removed.
-		if restore && receipt.DeadlineMillis > s.highWaterMS {
+		if mode != validateSnapshotOnly && receipt.DeadlineMillis > s.highWaterMS {
 			s.restoreSnapshotReceipt(receipt, cost)
 		}
 	}
@@ -230,17 +249,19 @@ func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error
 }
 
 func (s *Store) restoreSnapshotReceipt(receipt Receipt, cost uint64) {
-	if receipt.HasContrib {
-		s.contributions[receipt.ContribID] = receipt.ID
-	}
 	owned := cloneReceipt(receipt)
 	s.receipts[owned.ID] = owned
-	liveGroup := s.groups[owned.Group]
-	if liveGroup == nil {
-		liveGroup = newGroupReceiptRows(owned.Count, 0)
-		s.groups[owned.Group] = liveGroup
+	if !s.externalAdmission {
+		if owned.HasContrib {
+			s.contributions[owned.ContribID] = owned.ID
+		}
+		liveGroup := s.groups[owned.Group]
+		if liveGroup == nil {
+			liveGroup = newGroupReceiptRows(owned.Count, 0)
+			s.groups[owned.Group] = liveGroup
+		}
+		liveGroup.put(owned.Index, owned.ID)
 	}
-	liveGroup.put(owned.Index, owned.ID)
 	s.deadlines.insert(deadlineEntry{id: owned.ID, deadlineMS: owned.DeadlineMillis})
 	s.bytes += cost
 }
@@ -315,7 +336,11 @@ func (s *Store) BeginSnapshotInstall(state Snapshot) (*SnapshotInstall, error) {
 		MaxBytes:       s.maxBytes,
 		ClockHighWater: state.ClockHighWater(),
 	}
-	candidate, err := NewFromSnapshot(config, state)
+	mode := restoreSnapshotMemoryAdmission
+	if s.externalAdmission {
+		mode = restoreSnapshotExternalAdmission
+	}
+	candidate, err := inspectSnapshot(config, state, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +354,7 @@ func (s *Store) BeginSnapshotInstall(state Snapshot) (*SnapshotInstall, error) {
 	}()
 	if state.ClockHighWaterMillis < s.highWaterMS {
 		config.ClockHighWater = time.UnixMilli(s.highWaterMS)
-		candidate, err = NewFromSnapshot(config, state)
+		candidate, err = inspectSnapshot(config, state, mode)
 		if err != nil {
 			return nil, err
 		}
