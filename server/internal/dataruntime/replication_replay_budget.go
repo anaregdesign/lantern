@@ -36,14 +36,14 @@ func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64
 	if budget == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("native replay budget unavailable"))
 	}
-	subscription, err := s.log.SubscribeStreamWithLiveTickets(fromLocalSeq, filter, budget)
+	subscription, err := s.log.SubscribeStreamWithTickets(fromLocalSeq, filter, budget)
 	if pressure := replayBudgetRPCError(err); pressure != nil {
 		return nil, pressure
 	}
 	return subscription, err
 }
 
-func replicationLiveReadError(err error) error {
+func replicationDeliveryReadError(err error) error {
 	switch {
 	case errors.Is(err, mutationlog.ErrSubscriptionLost), errors.Is(err, mutationlog.ErrGapped), errors.Is(err, mutationlog.ErrClosed):
 		// The next committed cursor check alone can prove missing history.

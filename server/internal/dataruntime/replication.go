@@ -521,9 +521,12 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				return snapshotTailError("send", "noncontiguous_local_range", "")
 			}
 			if tail == nil {
-				resolved, err := subscription.ResolveLive(ctx, entry)
+				resolved, deliver, err := subscription.ResolveDelivery(ctx, entry)
 				if err != nil {
-					return replicationLiveReadError(err)
+					return replicationDeliveryReadError(err)
+				}
+				if !deliver {
+					continue
 				}
 				entry = resolved
 			}

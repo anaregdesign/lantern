@@ -242,9 +242,12 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 				return replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed,
 					errors.New("gapped: identity subscriber stream closed; reconnect from committed cursor"))
 			}
-			resolved, readErr := subscription.ResolveLive(ctx, entry)
+			resolved, deliver, readErr := subscription.ResolveDelivery(ctx, entry)
 			if readErr != nil {
-				return replicationLiveReadError(readErr)
+				return replicationDeliveryReadError(readErr)
+			}
+			if !deliver {
+				continue
 			}
 			m, ok := graphMutationFromLog(resolved.Op)
 			if !ok {

@@ -199,7 +199,7 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 				openErr = errors.New("native replay budget unavailable")
 				return
 			}
-			subscription, openErr = h.svc.log.SubscribeStreamWithLiveTickets(fromLocal, nil, budget)
+			subscription, openErr = h.svc.log.SubscribeStreamWithTickets(fromLocal, nil, budget)
 			return
 		}
 		subscription, openErr = h.svc.log.SubscribeStream(fromLocal, nil)
@@ -296,9 +296,12 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			if err := ready(); err != nil {
 				return err
 			}
-			entry, err := subscription.ResolveLive(ctx, entry)
+			entry, deliver, err := subscription.ResolveDelivery(ctx, entry)
 			if err != nil {
 				return changeSourceError(err)
+			}
+			if !deliver {
+				continue
 			}
 			mutation, valid := graphMutationFromLog(entry.Op)
 			if !valid || len(mutation.GetOrigin()) != 16 || zeroNodeID(mutation.GetOrigin()) || mutation.GetSeq() == 0 || mutation.GetSeq() == math.MaxUint64 {

@@ -76,10 +76,11 @@ func (l *Log) SubscribeStreamWithReplayBudget(fromSeq uint64, filter func(Entry)
 	return l.subscribeStream(fromSeq, filter, budget, false)
 }
 
-// SubscribeStreamWithLiveTickets preserves the ordinary historical replay.
-// The live queue holds positions in the retained Log instead of decoded
-// operations. Resolve each entry just before delivery with ResolveLive.
-func (l *Log) SubscribeStreamWithLiveTickets(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
+// SubscribeStreamWithTickets uses the ordinary replay windows and live order.
+// It sends tickets for retained operations without decoding ahead. The
+// consumer must call ResolveDelivery before receiving the next entry or end
+// the subscription. Filters on historical entries run during resolution.
+func (l *Log) SubscribeStreamWithTickets(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
 	return l.subscribeStream(fromSeq, filter, budget, true)
 }
 
@@ -166,6 +167,12 @@ func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *R
 				case <-done:
 					return
 				default:
+				}
+				if ticketed {
+					if !state.offerReplayTicket(&replay, filter) {
+						return
+					}
+					continue
 				}
 				e, err := replay.read(replay.entries[0])
 				if err != nil {

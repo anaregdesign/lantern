@@ -3,6 +3,8 @@ package dataruntime
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,9 +27,10 @@ func testIdentityMutation(seq uint64, op *pb.MutationOp) *pb.Mutation {
 	return &pb.Mutation{Seq: seq, Origin: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Hlc: &pb.HLCTimestamp{NodeId: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}, Op: op}
 }
 
-func TestNativeIdentitySubscribeProjectsCommittedLiveTicket(t *testing.T) {
+func TestNativeIdentitySubscribeProjectsCommittedTickets(t *testing.T) {
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
-	ctx, cancel := newSnapshotTailAdmissionFixture(t, 1).context(t, 0, 5*time.Second)
+	auth := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := auth.context(t, 0, 5*time.Second)
 	defer cancel()
 	frames := make(chan *pb.SubscribeResponse)
 	done := make(chan error, 1)
@@ -76,6 +79,22 @@ func TestNativeIdentitySubscribeProjectsCommittedLiveTicket(t *testing.T) {
 	cancel()
 	if err := <-done; connect.CodeOf(err) != connect.CodeCanceled {
 		t.Fatalf("canceled identity stream = %v", err)
+	}
+	resume, cancelResume := auth.context(t, 0, 5*time.Second)
+	defer cancelResume()
+	stop := errors.New("identity replay delivered")
+	id := runtime.clock.NodeID()
+	err := runtime.Replication().Subscribe(resume, &pb.SubscribeRequest{
+		NamespaceFormat: keyspace.Version, Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
+		FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(id[:]): 1},
+	}, subscribeTestSender(func(replayed *pb.SubscribeResponse) error {
+		if !proto.Equal(replayed, frame) || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
+			t.Fatalf("historical identity delivery changed its frame or retained a pin: %v", replayed)
+		}
+		return stop
+	}))
+	if !errors.Is(err, stop) {
+		t.Fatalf("identity replay did not deliver: %v", err)
 	}
 }
 
