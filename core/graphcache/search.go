@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
 	"github.com/anaregdesign/lantern/core/search"
 )
 
@@ -192,7 +193,7 @@ func (c *GraphCache[S, T]) rebuildIncompleteSearchLocked() {
 // Batch/HLC writers that prepare documents outside mu independently validate
 // index identity before applying them. Actual pointer replacement is not yet
 // enabled by a production write path.
-func (c *GraphCache[S, T]) lockSearchView() (*search.InvertedIndex[S, search.Document], *stringKeys[S], *radix) {
+func (c *GraphCache[S, T]) lockSearchView() (*search.InvertedIndex[S, search.Document], *stringKeys[S], *radix.Tree) {
 	c.mu.RLock()
 	if c.searchIndex == nil {
 		c.mu.RUnlock()
@@ -349,7 +350,7 @@ func (c *GraphCache[S, T]) searchVerticesContext(ctx context.Context, query stri
 		// Establish radix -> inverted-index lock order and retain the radix read
 		// lock only for the synchronous query. Writers already mutate the prefix
 		// radix before search postings under GraphCache.mu, so this cannot cycle.
-		prefixIndex.withPrefixWalk(keyPrefix, func(walk func(func(string) bool)) {
+		prefixIndex.WithPrefixWalk(keyPrefix, func(walk func(func(string) bool)) {
 			execute(func(yield func(S) bool) {
 				walk(func(projected string) bool {
 					return yield(prefixKeys.decode(projected))

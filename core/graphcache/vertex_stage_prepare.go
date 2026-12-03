@@ -180,7 +180,7 @@ func (c *GraphCache[S, T]) prepareStagedVertexMutationLocked(
 		}
 		if c.prefixIndex != nil {
 			projected := c.prefixKeys.encode(key)
-			stage.prefixBefore[projected] = c.prefixIndex.contains(projected)
+			stage.prefixBefore[projected] = c.prefixIndex.Contains(projected)
 		}
 	}
 	if c.hasVertexDictionaryRefs() {

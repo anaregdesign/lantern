@@ -5,6 +5,8 @@ import (
 	"errors"
 	"iter"
 	"sort"
+
+	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
 )
 
 // KeyRange is a half-open binary interval in the index's projected keyspace.
@@ -186,19 +188,19 @@ func earlierEnd(a, b string) string {
 // walkVisiblePrefix seeks each disjoint visible interval. Denied subtrees are
 // skipped before resolving values, collecting limits, or running callbacks.
 // A nil view retains the existing single-prefix fast path and allocations.
-func walkVisiblePrefix(ctx context.Context, index *radix, prefix, after string, inclusive, desc, edges bool, fn func(string) bool) {
+func walkVisiblePrefix(ctx context.Context, index *radix.Tree, prefix, after string, inclusive, desc, edges bool, fn func(string) bool) {
 	view := queryViewFromContext(ctx)
 	if view == nil {
 		if desc {
 			if after == "" {
-				index.walkPrefixDesc(prefix, fn)
+				index.WalkPrefixDesc(prefix, fn)
 			} else {
-				index.walkPrefixBoundDesc(prefix, after, inclusive, fn)
+				index.WalkPrefixBoundDesc(prefix, after, inclusive, fn)
 			}
 		} else if after == "" {
-			index.walkPrefix(prefix, fn)
+			index.WalkPrefix(prefix, fn)
 		} else {
-			index.walkPrefixBound(prefix, after, inclusive, fn)
+			index.WalkPrefixBound(prefix, after, inclusive, fn)
 		}
 		return
 	}
@@ -211,7 +213,7 @@ func walkVisiblePrefix(ctx context.Context, index *radix, prefix, after string, 
 		return keepGoing
 	}
 	for interval := range view.RangesFrom(prefix, RangeCursor{Key: after, Inclusive: inclusive}, edges, desc) {
-		index.walkRange(interval, desc, visit)
+		index.WalkRange(interval.Lower, interval.Upper, desc, visit)
 		if !keepGoing || ctx.Err() != nil {
 			return
 		}

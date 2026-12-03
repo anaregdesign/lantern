@@ -355,7 +355,7 @@ func (s *stagedVertexMutation[S, T]) deleteVertexLocked(key S) bool {
 		s.cache.dict.release(id)
 	}
 	if s.cache.prefixIndex != nil {
-		s.cache.prefixIndex.delete(s.cache.prefixKeys.encode(key))
+		s.cache.prefixIndex.Delete(s.cache.prefixKeys.encode(key))
 	}
 	return true
 }
@@ -422,9 +422,9 @@ func (s *stagedVertexMutation[S, T]) rollbackLocked() {
 	if c.prefixIndex != nil {
 		for projected, present := range s.prefixBefore {
 			if present {
-				c.prefixIndex.insert(projected)
+				c.prefixIndex.Insert(projected)
 			} else {
-				c.prefixIndex.delete(projected)
+				c.prefixIndex.Delete(projected)
 			}
 		}
 	}

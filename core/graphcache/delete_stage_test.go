@@ -170,7 +170,7 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		if c.edges.tf[stage.plans[0].tailID].get(stage.plans[0].headID) != nil {
 			t.Fatal("deleted edge bucket remained in stage")
 		}
-		if index := c.headByTail[stage.plans[0].tailID]; index == nil || index.radix.contains("head-1") || index.radix.contains("head-2") {
+		if index := c.headByTail[stage.plans[0].tailID]; index == nil || index.radix.Contains("head-1") || index.radix.Contains("head-2") {
 			t.Fatal("deleted heads remained in staged index")
 		}
 		newer := c.edges.bucket("tail", "newer")

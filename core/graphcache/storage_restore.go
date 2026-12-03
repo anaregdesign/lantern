@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
@@ -24,7 +25,7 @@ func (c *GraphCache[S, T]) NewStorageSnapshotCandidate() *GraphCache[S, T] {
 	if c.prefixKeys != nil {
 		candidate.prefixKeys = c.prefixKeys
 		candidate.storagePrefixOrder = c.storagePrefixOrder
-		candidate.prefixIndex = newRadix()
+		candidate.prefixIndex = radix.New()
 		candidate.headByTail = make(map[vertexID]*headIndex)
 	}
 	if c.searchIndex != nil {

@@ -20,3 +20,14 @@ type ContribID [24]byte
 func (c ContribID) IsZero() bool {
 	return c == ContribID{}
 }
+
+// ContribIDFromBytes copies one encoded contribution ID. Lengths other than
+// the canonical width decode to the zero identity sentinel.
+func ContribIDFromBytes(b []byte) ContribID {
+	var c ContribID
+	if len(b) != len(c) {
+		return c
+	}
+	copy(c[:], b)
+	return c
+}

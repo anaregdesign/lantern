@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
@@ -33,7 +34,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 	edges                  *edgeCache[S]
 	dict                   *dictionary[S]
 
-	prefixIndex *radix
+	prefixIndex *radix.Tree
 	headByTail  map[vertexID]*headIndex
 
 	searchIndex   *search.InvertedIndex[S, search.Document]

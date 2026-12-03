@@ -66,7 +66,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("OutByCount", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 2, DegreeOut, false)
-		if want := []string{"n:a", "n:b"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:b"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].Degree != 3 || got[0].WeightedDegree != 7 {
@@ -80,7 +80,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("OutByWeight", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 2, DegreeOut, true)
-		if want := []string{"n:a", "n:b"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:b"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].WeightedDegree != 7 {
@@ -110,7 +110,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("BothByCount", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 3, DegreeBoth, false)
-		if want := []string{"n:a", "n:c", "n:b"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:c", "n:b"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].Degree != 4 || got[1].Degree != 3 || got[2].Degree != 2 {
@@ -121,7 +121,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 	t.Run("BothByWeight", func(t *testing.T) {
 		c := newDegreeGraph(t)
 		got := c.TopVerticesByDegree("n:", 2, DegreeBoth, true)
-		if want := []string{"n:c", "n:a"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:c", "n:a"}; !slices.Equal(degreeKeys(got), want) {
 			t.Fatalf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[0].WeightedDegree != 11 || got[1].WeightedDegree != 8 {
@@ -142,7 +142,7 @@ func TestGraphCache_TopVerticesByDegree(t *testing.T) {
 		if len(got) != 4 {
 			t.Fatalf("k=4 returned %d entries, want 4", len(got))
 		}
-		if want := []string{"n:a", "n:b", "n:c", "n:d"}; !equalSlices(degreeKeys(got), want) {
+		if want := []string{"n:a", "n:b", "n:c", "n:d"}; !slices.Equal(degreeKeys(got), want) {
 			t.Errorf("keys = %v, want %v", degreeKeys(got), want)
 		}
 		if got[2].Degree != 0 || got[3].Degree != 0 {
