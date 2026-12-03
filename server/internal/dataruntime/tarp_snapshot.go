@@ -450,11 +450,10 @@ func (s *Executor) prepareInitialSnapshotProjection(
 // selectedGraphSnapshotRebuild owns the Graph stage and any exact pin taken
 // at the selector before a concurrent Service commit can advance the revision.
 type selectedGraphSnapshotRebuild struct {
-	stage   *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
-	withPin bool
-	view    *graphstore.ReadView
-	pinErr  error
-	d4      *snapshotTombstonePublication
+	stage  *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
+	view   *graphstore.ReadView
+	pinErr error
+	d4     *snapshotTombstonePublication
 }
 
 type snapshotTombstonePublication struct {
@@ -472,21 +471,18 @@ func (p *snapshotTombstonePublication) acknowledge() error {
 	return p.graph.StorageContributionTombstoneGenerationPublished(p.expected.Contribution, p.published.Contribution)
 }
 
-func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSnapshotRebuild {
+func (s *snapshotProjectionStage) selectedRebuild() *selectedGraphSnapshotRebuild {
 	if s == nil || s.rebuild == nil {
 		return nil
 	}
-	return &selectedGraphSnapshotRebuild{stage: s.rebuild, withPin: withPin}
+	return &selectedGraphSnapshotRebuild{stage: s.rebuild}
 }
 
 func (r *selectedGraphSnapshotRebuild) publish(
 	ctx context.Context, target *graphstore.Generation, d4 *snapshotTombstonePublication,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error,
 ) error {
-	if r != nil {
-		r.d4 = d4
-	}
-	if r == nil || !r.withPin {
+	if r == nil {
 		if !d4.expected.Certified() {
 			return target.Publish(ctx, validate)
 		}
@@ -494,6 +490,7 @@ func (r *selectedGraphSnapshotRebuild) publish(
 		d4.published, err = target.PublishWithTombstoneWitnesses(ctx, validate, d4.expected)
 		return err
 	}
+	r.d4 = d4
 	var view *graphstore.ReadView
 	var selected bool
 	var err error
@@ -521,18 +518,9 @@ func (r *selectedGraphSnapshotRebuild) abort() {
 }
 
 func (r *selectedGraphSnapshotRebuild) complete(ctx context.Context) error {
-	var err error
-	if !r.withPin {
-		err = r.stage.Complete(ctx)
-	} else {
-		view := r.view
-		r.view = nil
-		err = r.stage.CompletePinned(ctx, view, r.pinErr)
-	}
-	if err != nil {
-		return err
-	}
-	return r.d4.acknowledge()
+	view := r.view
+	r.view = nil
+	return r.stage.CompletePinnedWithTombstoneWitnesses(ctx, view, r.pinErr, r.d4.expected, r.d4.published)
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -575,7 +563,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil || projection.replayVertices != nil)
+	selectedRebuild := graphStage.selectedRebuild()
 	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	defer func() {
 		if rebuild != nil {

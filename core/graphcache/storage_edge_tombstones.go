@@ -163,6 +163,13 @@ func (c *GraphCache[S, T]) StorageEdgeTombstonesPublished(previous, published gr
 func (c *GraphCache[S, T]) acknowledgeEdgeFloorCut(previous, published graphstore.EdgeTombstoneWitness,
 	verify func(*graphstore.ReadView, graphstore.EdgeFloorCensus, graphstore.EdgeFloorCensus) error,
 ) error {
+	return c.acknowledgeEdgeFloorCutWithRead(context.Background(), nil, previous, published, verify)
+}
+
+func (c *GraphCache[S, T]) acknowledgeEdgeFloorCutWithRead(ctx context.Context,
+	selected *graphstore.ReadView, previous, published graphstore.EdgeTombstoneWitness,
+	verify func(*graphstore.ReadView, graphstore.EdgeFloorCensus, graphstore.EdgeFloorCensus) error,
+) error {
 	if !previous.Certified() {
 		return nil
 	}
@@ -178,8 +185,7 @@ func (c *GraphCache[S, T]) acknowledgeEdgeFloorCut(previous, published graphstor
 	if published == previous && verify == nil {
 		return nil
 	}
-	ctx := context.Background()
-	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+	check := func(view *graphstore.ReadView) error {
 		witness, err := view.EdgeTombstoneWitness(ctx)
 		if err != nil {
 			return err
@@ -204,7 +210,13 @@ func (c *GraphCache[S, T]) acknowledgeEdgeFloorCut(previous, published graphstor
 			return fmt.Errorf("%w: Edge floor publication does not acknowledge the applied cut", graphstore.ErrInvalidRow)
 		}
 		return nil
-	})
+	}
+	var err error
+	if selected != nil {
+		err = check(selected)
+	} else {
+		err = c.storage.db.WithReadView(check)
+	}
 	if err != nil {
 		return c.storage.fence(err)
 	}
