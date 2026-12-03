@@ -205,7 +205,7 @@ func (r graphRead) edges(ctx context.Context, keys []graphcache.EdgeKey[string])
 		}
 		d, exists := seen[k]
 		if !exists {
-			v, err := r.rows.EdgeAt(ctx, r.cut.Rows(), k, r.now)
+			v, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), k, r.now)
 			if err != nil {
 				return nil, graphReadError(err)
 			}
@@ -302,7 +302,7 @@ func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afte
 						if !r.scope.Edge(tail, head) {
 							continue
 						}
-						d, err := r.rows.EdgeAt(ctx, r.cut.Rows(), graphstore.EdgeKey[string]{Tail: tail, Head: head}, r.now)
+						d, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), graphstore.EdgeKey[string]{Tail: tail, Head: head}, r.now)
 						if err != nil {
 							yield(graphstore.FoldedEdge[string]{}, err)
 							return

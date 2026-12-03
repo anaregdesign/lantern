@@ -505,6 +505,12 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 	if err := db.EnsureTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if result, err := s.GetEdges(ctx, &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{{Tail: "a", Head: "a"}}}); result != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("durable edge lookup without certified source order = %v, %v", result, err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 
 	vertices, err := s.GetVertices(ctx, &pb.GetVerticesRequest{Keys: []string{"a", "d", "missing", "a", "b\x00"}})
 	if err != nil || len(vertices.GetVertices()) != 3 || !vertices.GetVertices()[0].GetNil() ||

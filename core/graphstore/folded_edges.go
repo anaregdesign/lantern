@@ -145,6 +145,17 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 // FoldedEdges emits nonzero live sums and leaves endpoint visibility to the
 // caller. Certified cuts stream the order projection without bucket scratch.
 func (r *Rows[K, V]) FoldedEdges(ctx context.Context, view GenerationRows, tailPrefix string, now time.Time) iter.Seq2[FoldedEdge[K], error] {
+	return r.foldedEdges(ctx, view, tailPrefix, now, false)
+}
+
+// OrderedFoldedEdges folds a prefix without materializing its Source buckets.
+// An unmarked cut may have no matching Sources, as on a newly initialized
+// graph. It cannot stream unverified Sources.
+func (r *Rows[K, V]) OrderedFoldedEdges(ctx context.Context, view GenerationRows, tailPrefix string, now time.Time) iter.Seq2[FoldedEdge[K], error] {
+	return r.foldedEdges(ctx, view, tailPrefix, now, true)
+}
+
+func (r *Rows[K, V]) foldedEdges(ctx context.Context, view GenerationRows, tailPrefix string, now time.Time, requireOrder bool) iter.Seq2[FoldedEdge[K], error] {
 	return func(yield func(FoldedEdge[K], error) bool) {
 		ready, err := view.hasSourceOrder()
 		if err != nil {
@@ -160,6 +171,24 @@ func (r *Rows[K, V]) FoldedEdges(ctx context.Context, view GenerationRows, tailP
 			}
 			return
 		}
+		if requireOrder {
+			prefix, err := rowcodec.FamilyPrefix(view.generation, rowcodec.SourceFamily)
+			if err != nil {
+				yield(FoldedEdge[K]{}, err)
+				return
+			}
+			prefix = append(prefix, tarp.EncodeOrderedStringPrefix(tailPrefix)...)
+			for _, err := range view.snapshot.KeysPrefix(ctx, prefix) {
+				if err == nil {
+					err = fmt.Errorf("%w: missing certified Source order", ErrInvalidRow)
+				}
+				yield(FoldedEdge[K]{}, err)
+				return
+			}
+			// With no primary Sources on this cut, the fallback can validate
+			// any Edge headers without collecting a Source bucket.
+		}
+
 		var scratch []SourceEntry
 		for bucket, err := range r.EdgeBuckets(ctx, view.snapshot, view.generation, tailPrefix) {
 			if err != nil {
