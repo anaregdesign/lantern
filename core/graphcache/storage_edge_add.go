@@ -901,16 +901,28 @@ func (s *stagedEdgeAdd[S, T]) checkStoredLogicalAppendEndpoints(ctx context.Cont
 // owners when the caller can route exact WAL retries to those owners. The
 // caller must still own the stage and the service publication gate.
 func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
+	_, err := tx.retainStoredEdgeAppend(scoped, false)
+	return err
+}
+
+// TryRetainScopedStoredEdgeAppend transfers a definitely rejected stage
+// only when its original rows can be repaired independently. A false result
+// leaves the stage open for Abort.
+func (tx *EdgeAddTransaction[S, T]) TryRetainScopedStoredEdgeAppend() (bool, error) {
+	return tx.retainStoredEdgeAppend(true, true)
+}
+
+func (tx *EdgeAddTransaction[S, T]) retainStoredEdgeAppend(scoped, requireOwner bool) (bool, error) {
 	if tx == nil || tx.closed || tx.stage.storedAppend == nil {
-		return errStorageStageClosed
+		return false, errStorageStageClosed
 	}
 	stage := tx.stage
 	if count := len(stage.storedAppend.unprojected); count != 0 && count > stage.cache.storage.unprojectedEdgeCount {
-		return stage.cache.storage.fence(fmt.Errorf("%w: retained Edge Adds exceed unprojected occupancy", graphstore.ErrInvalidRow))
+		return false, stage.cache.storage.fence(fmt.Errorf("%w: retained Edge Adds exceed unprojected occupancy", graphstore.ErrInvalidRow))
 	}
 	if stage.overlapsStoredOwner {
 		if !scoped {
-			return errStoredEdgeAddNeedsOwner
+			return false, errStoredEdgeAddNeedsOwner
 		}
 		// Every affected row group remains applied. All owners sharing a
 		// group, including owners of other groups, must repair independently.
@@ -922,10 +934,16 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 		}
 		stage.retainedIncidence = true
 		stage.storedAppend = nil
-		return nil
+		return true, nil
 	}
 	if scoped {
 		stage.captureStoredEdgeAddOwner()
+	}
+	if requireOwner {
+		if stage.storedOwner == nil {
+			return false, stage.cache.StorageError()
+		}
+		stage.storedOwner.token.isolated.Store(true)
 	}
 	for _, retained := range stage.storedAppend.buckets {
 		plan := retained.plan
@@ -958,7 +976,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 	}
 	stage.retainedIncidence = scoped
 	stage.storedAppend = nil
-	return nil
+	return true, nil
 }
 
 // StorageNewEdgesSettled transfers newly published headers to the selected
@@ -967,7 +985,14 @@ func (tx *EdgeAddTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) 
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	return tx.stage.storageNewEdgesSettled(ctx)
+	stage := tx.stage
+	if err := stage.storageNewEdgesSettled(ctx); err != nil {
+		return err
+	}
+	if stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
+		return stage.vertex.storageVerticesSettled(ctx, stage.vertex.keys)
+	}
+	return nil
 }
 
 // StorageNewEdgesSettled settles the accepted Add part of an acknowledged

@@ -280,13 +280,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 		return nil, abort(err)
 	}
 	var endpointRevivals graphcache.EdgeEndpointRevivals[string]
-	ordinaryPut, hasPutPlan := entry.Op.(*graphPutEffectEnvelope)
-	usesOwnedPutCut := hasPutPlan && ordinaryPut.edgeRemovals.HasWriteScope()
 	if addOwner.WALOnly() {
 		keys = graphcache.StorageKeys[string]{}
-	} else if staged == nil && (r.receiptPolicy == nil || usesOwnedPutCut) {
+	} else if staged == nil {
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
+			if r.receiptPolicy != nil && !effect.addStorage.Floors.HasWriteScope() {
+				break
+			}
 			keys = graphOnlyAddStorageKeys(keys, effect)
 			keys.EdgeRemovals = effect.addStorage.Floors
 			if !keys.EdgeRemovals.HasWriteScope() {
@@ -294,6 +295,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 			}
 			endpointRevivals = effect.addStorage.EndpointRevivals
 		case *graphPutEffectEnvelope:
+			if r.receiptPolicy != nil && !effect.edgeRemovals.HasWriteScope() {
+				break
+			}
 			keys.EdgeRemovals = effect.edgeRemovals
 			endpointRevivals = effect.endpointRevivals
 			keys, err = graphOnlyPutStorageKeys(keys, effect)
@@ -301,8 +305,10 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, abort(err)
 			}
 		case *graphDeleteEffectEnvelope:
-			keys = graphOnlyDeleteStorageKeys(keys, effect)
-			keys.EdgeRemovals = effect.edgeRemovals
+			if r.receiptPolicy == nil {
+				keys = graphOnlyDeleteStorageKeys(keys, effect)
+				keys.EdgeRemovals = effect.edgeRemovals
+			}
 		}
 	}
 	var vertexWrite *storedVertexWALWrite
@@ -557,6 +563,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		if add, ok := staged.(interface{ StorageNewEdgesSettled(context.Context) error }); ok {
 			if err := add.StorageNewEdgesSettled(context.Background()); err != nil {
 				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
+			}
+		}
+		if add, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && add.addStorage.Floors.HasWriteScope() {
+			if err := r.graph.StorageImplicitAddEndpointsSettled(context.Background(), keys); err != nil {
+				return nil, &tarp.OpError{Operation: "settle implicit Add endpoints", Outcome: tarp.Committed, Err: err}
 			}
 		}
 		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {

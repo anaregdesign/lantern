@@ -244,10 +244,37 @@ func (tx *GraphMutationTransaction[S, T]) StorageVerticesSettled(ctx context.Con
 	return tx.vertex.stage.storageVerticesSettled(ctx, keys)
 }
 
-func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S) (err error) {
-	c := s.cache
+func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S) error {
+	if !s.applied {
+		return nil
+	}
+	return s.cache.storageVerticesSettledLocked(ctx, keys, func(key S) bool {
+		_, owned := s.slots[key]
+		return owned
+	})
+}
+
+// StorageImplicitAddEndpointsSettled releases eligible endpoint descriptors
+// from an acknowledged graph-first Add with an exact accepted Edge scope.
+func (c *GraphCache[S, T]) StorageImplicitAddEndpointsSettled(ctx context.Context, keys StorageKeys[S]) error {
+	if keys.SkipImplicitVertices || len(keys.Edges) == 0 || !keys.EdgeRemovals.HasWriteScope() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return nil
+	}
+	endpoints := make([]S, 0, 2*len(keys.Edges))
+	for _, edge := range keys.Edges {
+		endpoints = append(endpoints, edge.Tail, edge.Head)
+	}
+	return c.storageVerticesSettledLocked(ctx, endpoints, nil)
+}
+
+func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, keys []S, owns func(S) bool) (err error) {
 	store := c.storage
-	if !s.applied || store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
+	if store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
 		!c.canProveCleanConnectedVertexLocked() {
 		return nil
 	}
@@ -261,7 +288,7 @@ func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context,
 	}()
 	useSelectedIncidence := store.settledEdgeHeaderLineage != 0
 	for _, key := range keys {
-		if _, touched := s.slots[key]; !touched || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
+		if owns != nil && !owns(key) || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
 			continue
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)

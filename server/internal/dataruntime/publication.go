@@ -1516,6 +1516,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 func (s *Executor) applyQueuedGraphMutation(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
 	result, err := s.applyOwnedMutationGraph(ctx, pending.mutation)
 	if err != nil {
+		if isAnyGraphAdd(pending.mutation) && errors.Is(err, errReceiptEdgeAddPreimage) {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
 		if s.ledger != nil {
 			s.receiptOriginCutMu.Lock()
 			s.markReceiptCommitFaultLocked()

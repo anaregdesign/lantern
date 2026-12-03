@@ -978,8 +978,16 @@ func (o *StoredEdgeAddOwner[S, T]) publishRows(settle bool) error {
 		}
 	}
 	incidence.mu.Unlock()
-	for key := range o.endpoints {
+	var permanent []S
+	settleEndpoints := settle && settleErr == nil && o.cache.usesSettledUnprojectedEdgeHeadersLocked()
+	for key, expiry := range o.endpoints {
 		o.cache.vertices.ReleaseValue(key)
+		if settleEndpoints && expiry.IsZero() {
+			permanent = append(permanent, key)
+		}
+	}
+	if len(permanent) != 0 {
+		return o.cache.storageVerticesSettledLocked(context.Background(), permanent, nil)
 	}
 	return settleErr
 }
