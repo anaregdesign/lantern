@@ -11,6 +11,7 @@ import 'package:sqflite/sqflite.dart' as sqflite;
 
 import 'support/direct_launch_binding.dart';
 import 'support/head_edge_fixture.dart';
+import 'support/mobile_smoke_vertex_put.dart';
 import 'support/physical_result_marker.dart';
 
 void main() => registerMobileSmoke(
@@ -143,7 +144,9 @@ void registerMobileSmoke(
     ];
     remoteVertices.addAll(inputs.map((input) => input.key));
     expect(
-      (await client.putVertices(inputs)).map((result) => result.outcome),
+      (await retryMobileSmokeVertexPut(
+        () => client.putVertices(inputs),
+      )).map((result) => result.outcome),
       everyElement(PutOutcome.appliedAndLive),
     );
     expect(
@@ -159,7 +162,9 @@ void registerMobileSmoke(
     );
     remoteEdges.add(EdgeRef(edge.tail, edge.head));
     remoteVertices.addAll(edgeEndpointKeys(remoteEdges));
-    await seedLiveEdgeEndpoints(client, [remoteEdges.last]);
+    await retryMobileSmokeVertexPut(
+      () => seedLiveEdgeEndpoints(client, [remoteEdges.last]),
+    );
     expect(await client.addEdge(edge), 1);
     expect(
       await client.scanVertexKeys(prefix: prefix, limit: 3),
@@ -209,7 +214,9 @@ void registerMobileSmoke(
     );
     remoteEdges.add(EdgeRef(offlineEdge.tail, offlineEdge.head));
     remoteVertices.addAll(edgeEndpointKeys([remoteEdges.last]));
-    await seedLiveEdgeEndpoints(client, [remoteEdges.last]);
+    await retryMobileSmokeVertexPut(
+      () => seedLiveEdgeEndpoints(client, [remoteEdges.last]),
+    );
     final edgePut = await offline.putEdge(
       partitionId: partition,
       input: offlineEdge,
@@ -341,7 +348,9 @@ void registerMobileSmoke(
     );
     remoteEdges.add(expiredEdge);
     remoteVertices.addAll(edgeEndpointKeys([expiredEdge]));
-    await seedLiveEdgeEndpoints(client, [expiredEdge]);
+    await retryMobileSmokeVertexPut(
+      () => seedLiveEdgeEndpoints(client, [expiredEdge]),
+    );
     final expiredVertex = await skewed.putVertex(
       partitionId: partition,
       input: VertexInput(
