@@ -310,6 +310,27 @@ func TestApplyMutationNonFiniteEdgeSourceCannotAdvanceDurableState(t *testing.T)
 	}
 }
 
+func TestApplyMutationInvalidUTF8CannotAdvanceDurableState(t *testing.T) {
+	runtime, svc, _ := newActivatedReceiptService(t, 8)
+	origin := hlc.NodeID{0x78}
+	beforeReceipts := runtime.ReceiptStats()
+	beforeRevision := runtime.GraphStore().CommittedRevision()
+	m := &pb.Mutation{
+		Seq: 1, Origin: origin[:], Hlc: &pb.HLCTimestamp{WallNs: time.Now().UnixNano(), NodeId: origin[:]},
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "value", Value: &pb.Vertex_String_{String_: string([]byte{0xff})}},
+		}}},
+	}
+	if err := applyReadOnlyDuplicate(t, svc, m); connect.CodeOf(err) != connect.CodeInvalidArgument ||
+		!strings.Contains(err.Error(), "invalid UTF-8") {
+		t.Fatalf("invalid durable peer payload = %v, want UTF-8 InvalidArgument", err)
+	}
+	if runtime.ReceiptStats() != beforeReceipts || runtime.GraphStore().CommittedRevision() != beforeRevision ||
+		svc.LocalSeq(origin) != 0 || svc.pendingCount != 0 || svc.pendingBytes != 0 {
+		t.Fatal("invalid UTF-8 changed the durable graph, Origin, Receipt clock or pending ownership")
+	}
+}
+
 func TestApplyMutation_SnapshotFaultRejectsPeerBeforeQueueOrStore(t *testing.T) {
 	for _, durable := range []bool{false, true} {
 		name := "graph-only"

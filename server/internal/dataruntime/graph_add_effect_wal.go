@@ -223,12 +223,11 @@ func encodeGraphAddEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxBody := walwire.MaxRecordBytes - walwire.RecordHeaderSize
-	if len(graph) > math.MaxUint32 || len(e.AcceptedIndexes) > math.MaxUint32 ||
-		uint64(len(graph))+graphAddEffectWALHeaderSize+4*uint64(len(e.AcceptedIndexes)) > uint64(maxBody) {
-		return nil, walwire.Invalidf("graph Add effect exceeds relay record limit")
+	bodySize, err := graphEffectBodySize("Add", len(graph), graphAddEffectWALHeaderSize, graphEffectIndexBytes, len(e.AcceptedIndexes))
+	if err != nil {
+		return nil, err
 	}
-	body := make([]byte, graphAddEffectWALHeaderSize+len(graph)+4*len(e.AcceptedIndexes))
+	body := make([]byte, bodySize)
 	copy(body[:8], graphAddEffectWALMagic)
 	binary.BigEndian.PutUint32(body[8:12], uint32(len(graph)))
 	binary.BigEndian.PutUint32(body[12:16], uint32(len(e.AcceptedIndexes)))

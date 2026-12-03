@@ -217,6 +217,8 @@ func validateGraphDeleteEffectEnvelope(e *graphDeleteEffectEnvelope) error {
 // existing graph codec body followed by a length-checked indexed sidecar:
 // graph length (u32), graph body, accepted count (u32), accepted indexes (u32).
 // There is no second deadline: Mutation.tombstone_expiration is authoritative.
+const graphDeleteEffectWALHeaderSize = 8
+
 func encodeGraphDeleteEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	e, ok := op.(*graphDeleteEffectEnvelope)
 	if !ok {
@@ -229,11 +231,11 @@ func encodeGraphDeleteEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(graph) > math.MaxUint32 || len(e.AcceptedIndexes) > math.MaxUint32 ||
-		uint64(len(graph))+8+4*uint64(len(e.AcceptedIndexes)) > uint64(walwire.MaxRecordBytes-walwire.RecordHeaderSize) {
-		return nil, walwire.Invalidf("graph Delete effect exceeds relay record limit")
+	bodySize, err := graphEffectBodySize("Delete", len(graph), graphDeleteEffectWALHeaderSize, graphEffectIndexBytes, len(e.AcceptedIndexes))
+	if err != nil {
+		return nil, err
 	}
-	result := make([]byte, 8+len(graph)+4*len(e.AcceptedIndexes))
+	result := make([]byte, bodySize)
 	binary.BigEndian.PutUint32(result[:4], uint32(len(graph)))
 	copy(result[4:], graph)
 	countOffset := 4 + len(graph)

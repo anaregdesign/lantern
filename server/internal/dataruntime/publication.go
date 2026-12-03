@@ -816,7 +816,7 @@ func checkGraphEffectPublicationShape(m *pb.Mutation) (mutationlog.MutationOp, e
 	if err != nil {
 		return nil, err
 	}
-	if _, err := encodeReceiptWALUnion(effect); err != nil {
+	if _, err := ordinaryGraphEffectRecordSize(effect); err != nil {
 		return nil, err
 	}
 	return effect, nil

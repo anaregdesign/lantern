@@ -57,6 +57,81 @@ func receiptWALUnionRawGraphProto(protobuf []byte, repeatedCount uint32) []byte 
 	return raw
 }
 
+func TestOrdinaryGraphEffectRecordSizeMatchesWAL(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		op         *pb.MutationOp
+		headerSize int
+		itemSize   int
+	}{
+		{"Put", &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{
+			Vertices: []*pb.Vertex{{Key: "same"}, nil, {Key: "same", Value: &pb.Vertex_Bytes{Bytes: []byte{0xff}}}},
+		}}}, graphPutEffectWALHeaderSize, graphPutEffectWALItemSize},
+		{"Add", &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+			Edges: []*pb.Edge{{Tail: "t", Head: "h", Weight: 2}, nil, {Tail: "t", Head: "h", Weight: -1}},
+		}}}, graphAddEffectWALHeaderSize, graphEffectIndexBytes},
+		{"Delete", &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{
+			Keys: []string{"same", "same"},
+		}}}, graphDeleteEffectWALHeaderSize, graphEffectIndexBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			effect, err := checkGraphEffectPublicationShape(receiptWALUnionGraphFixture(tc.op))
+			if err != nil {
+				t.Fatal(err)
+			}
+			size, err := ordinaryGraphEffectRecordSize(effect)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := encodeReceiptWALUnion(effect)
+			if err != nil || len(raw) != size {
+				t.Fatalf("ordinary graph effect record = %d/%v, planned %d", len(raw), err, size)
+			}
+			const count = 2
+			maxBody := walwire.MaxRecordBytes - walwire.RecordHeaderSize
+			graphLimit := maxBody - tc.headerSize - tc.itemSize*count
+			if got, err := graphEffectBodySize(tc.name, graphLimit, tc.headerSize, tc.itemSize, count); err != nil || got != maxBody {
+				t.Fatalf("exact effect body limit = %d/%v, want %d", got, err, maxBody)
+			}
+			if _, err := graphEffectBodySize(tc.name, graphLimit+1, tc.headerSize, tc.itemSize, count); !errors.Is(err, walwire.ErrInvalidRecord) {
+				t.Fatalf("over-limit effect body accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestOrdinaryGraphEffectRecordSizeAtEncodedLimit(t *testing.T) {
+	payload := make([]byte, walwire.MaxRecordBytes)
+	value := &pb.Vertex_Bytes{Bytes: payload}
+	m := receiptWALUnionGraphFixture(&pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{nil, {Key: "payload", Value: value}},
+	}}})
+	// The resized payload stays in the same protobuf varint widths.
+	overhead := proto.Size(m) - len(payload) + walwire.GraphHeaderSize + 4 +
+		graphPutEffectWALHeaderSize + graphPutEffectWALItemSize + walwire.RecordHeaderSize
+	limit := walwire.MaxRecordBytes - overhead
+	value.Bytes = payload[:limit]
+	effect, err := checkGraphEffectPublicationShape(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := ordinaryGraphEffectRecordSize(effect)
+	if err != nil || size != walwire.MaxRecordBytes {
+		t.Fatalf("planned exact WAL limit = %d/%v, want %d", size, err, walwire.MaxRecordBytes)
+	}
+	raw, err := encodeReceiptWALUnion(effect)
+	if err != nil || len(raw) != size {
+		t.Fatalf("encoded exact WAL limit = %d/%v, want %d", len(raw), err, size)
+	}
+	value.Bytes = payload[:limit+1]
+	if _, err := checkGraphEffectPublicationShape(m); !errors.Is(err, walwire.ErrInvalidRecord) {
+		t.Fatalf("over-limit effect preflight accepted: %v", err)
+	}
+	if raw, err := encodeReceiptWALUnion(effect); raw != nil || !errors.Is(err, walwire.ErrInvalidRecord) {
+		t.Fatalf("over-limit effect encoder produced %d bytes/%v", len(raw), err)
+	}
+}
+
 func TestReceiptWALUnionCodecRejectsSupersededVersions(t *testing.T) {
 	mutation := receiptWALUnionGraphFixture(&pb.MutationOp{
 		Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{}},
