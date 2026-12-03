@@ -60,13 +60,20 @@ func (c *GraphCache[S, T]) edgeEndpointLiveLocked(key S, omitted omittedEdgeEndp
 
 // Check every potentially omitted endpoint on one cut before applying this batch.
 // An exact pending Delete has no live endpoint to materialize.
-func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]) (_ omittedEdgeEndpoints[S], err error) {
+func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]) (omittedEdgeEndpoints[S], error) {
+	return c.prepareOmittedEdgeEndpointsOnCutLocked(context.Background(), nil, items, nil)
+}
+
+// Only the clean ordered Put may supply a settled cut and its application time.
+func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsOnCutLocked(
+	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], settledPutAt *time.Time,
+) (_ omittedEdgeEndpoints[S], err error) {
 	if !c.storage.readsOmittedVertexSlots() {
 		return nil, nil
 	}
-	var view *graphstore.ReadView
+	var ownsView bool
 	defer func() {
-		if view != nil {
+		if ownsView {
 			if closeErr := view.Close(); closeErr != nil {
 				err = errors.Join(err, c.storage.fence(closeErr))
 			}
@@ -78,28 +85,30 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 			if _, checked := omitted[key]; checked || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
 				continue
 			}
-			if view == nil {
-				// Keep shared Add ownership stable from pin acquisition
-				// until all of this batch's endpoint proofs are captured.
+			if omitted == nil {
+				// Keep shared Add ownership stable while checking every
+				// affected endpoint on the original or borrowed cut.
 				incidence := &c.storage.pendingProtectedIncidence
 				incidence.mu.RLock()
 				defer incidence.mu.RUnlock()
-				view, err = c.storage.read()
-				if err != nil {
-					return nil, c.storage.fence(err)
+				if view == nil {
+					view, err = c.storage.read()
+					if err != nil {
+						return nil, c.storage.fence(err)
+					}
+					ownsView = true
 				}
 				omitted = make(omittedEdgeEndpoints[S])
 			}
 			allowConnected := c.storage.topologyRequired && c.retainDanglingEdgeHistory
-			pending := c.capturePendingEndpointHeadersLocked(key)
-			row, err := c.readOmittedEndpointPreimageLocked(context.Background(), view, key, nil, allowConnected, pending, false)
-			if errors.Is(err, ErrStoredVertexPutPreimage) {
-				return nil, err
-			}
+			row, settledFinite, err := c.readOmittedEdgeEndpointForWriteLocked(ctx, view, key, allowConnected, settledPutAt)
 			if err != nil {
+				if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ctx.Err()) {
+					return nil, err
+				}
 				return nil, c.storage.fence(err)
 			}
-			if row.present && !row.meta.Expiration.IsZero() {
+			if row.present && !row.meta.Expiration.IsZero() && !settledFinite {
 				if err := checkStoredEndpointIsolation(c.storage.rows, view.Snapshot, view.Generation, key); err != nil {
 					return nil, c.storage.fence(err)
 				}
@@ -113,6 +122,45 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 		}
 	}
 	return omitted, nil
+}
+
+func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
+	ctx context.Context, view *graphstore.ReadView, key S, allowConnected bool, settledPutAt *time.Time,
+) (storedEdgeEndpointBefore, bool, error) {
+	store := c.storage
+	var prior *storedVertexBefore
+	if settledPutAt != nil && allowConnected && store.omitsFiniteIsolatedVertices &&
+		c.usesSettledUnprojectedEdgeHeadersLocked() && !store.receiptVertexHeaders {
+		meta, present, err := store.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return storedEdgeEndpointBefore{}, false, err
+		}
+		prior = &storedVertexBefore{meta: meta, present: present}
+		if present && !meta.Expiration.IsZero() && cache.IsLiveAt(meta.Expiration, *settledPutAt) {
+			degree, err := store.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+			if err != nil {
+				return storedEdgeEndpointBefore{}, false, err
+			}
+			if degree != (graphstore.TopologyDegree{}) {
+				// The borrowed preimage certifies an untouched live endpoint.
+				// Its cold compatibility descriptor can be promoted without
+				// giving this Edge Put authority to rewrite the Vertex.
+				if _, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key); err != nil {
+					return storedEdgeEndpointBefore{}, false, err
+				}
+				if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+					return storedEdgeEndpointBefore{}, false, err
+				}
+				if _, err := readVertexPrimaryMatching(store.rows, view.Snapshot, view.Generation, key, meta, true); err != nil {
+					return storedEdgeEndpointBefore{}, false, err
+				}
+				return storedEdgeEndpointBefore{meta: meta, present: true}, true, nil
+			}
+		}
+	}
+	pending := c.capturePendingEndpointHeadersLocked(key)
+	row, err := c.readOmittedEndpointPreimageLocked(ctx, view, key, prior, allowConnected, pending, false)
+	return row, false, err
 }
 
 // Attaching an isolated endpoint installs its existing compatibility slot.

@@ -1189,6 +1189,15 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 			removals.protectedEndpoints, omitted, err = c.prepareStoredProtectedEdgePutEndpointsLocked(ctx, view, items, now, admission)
 			return err
 		}
+	} else if promotesStoredEdges && !c.storage.receiptVertexHeaders {
+		prepare = func(view *graphstore.ReadView) error {
+			var err error
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, &now)
+			if err != nil {
+				return err
+			}
+			return c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted)
+		}
 	} else {
 		omitted, err = c.prepareOmittedEdgeEndpointsLocked(items)
 		if err != nil {

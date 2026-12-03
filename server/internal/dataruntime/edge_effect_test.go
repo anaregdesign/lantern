@@ -4725,6 +4725,89 @@ func TestGraphOnlyOrdinaryAddAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
+	ctx := t.Context()
+	rt, service := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	api := service.Public()
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	vertex := ownedBarrierTestVertex("finite", "original")
+	vertex.Expiration = timestamppb.New(deadline)
+	protectedEdge, protectedID, protectedStamp := repairProtectedAddsConnectingFiniteTestVertex(t, rt, service, vertex)
+	if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "other"}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, found, err := rows.GetVertex(old.Snapshot, old.Generation, protectedEdge.Tail)
+	if err != nil || !found {
+		t.Fatalf("old finite Vertex = %+v/%t/%v", original, found, err)
+	}
+	newEdge := graphstore.EdgeKey[string]{Tail: protectedEdge.Tail, Head: keyspace.DataPrefix + "other"}
+	expiration := deadline.Add(time.Minute)
+	request := &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "finite", Head: "other", Weight: 7, Expiration: timestamppb.New(expiration)}}
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse ordinary finite endpoint Put")}
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if writer != nil || !keys.EdgeRemovals.HasWriteScope() || keys.SkipImplicitVertices ||
+			!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](newEdge)}) {
+			t.Fatalf("ordinary Put did not reach the exact graph-first writer: %T, edges=%v", writer, keys.Edges)
+		}
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return refusal
+	}
+	local := service.LocalSeq(rt.NodeID())
+	_, err = api.PutEdge(ctx, request)
+	rt.tarp.stage = stage
+	pending := service.pendingLocalMutation
+	if !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || pending == nil || !pending.applied ||
+		rt.graph.StorageError() != nil || service.LocalSeq(rt.NodeID()) != local || rt.GraphStore().CommittedRevision() != old.Revision {
+		t.Fatalf("ordinary Put refusal lost its exact unselected owner: %v", err)
+	}
+	stamp := hlcFromProto(pending.mutation.GetHlc())
+	if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "unrelated"}}); err != nil {
+		t.Fatalf("repair the exact ordinary Put before an independent write: %v", err)
+	}
+	if service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local+2 || service.publicationFaultCount != 0 {
+		t.Fatal("original Put and following write did not each publish once")
+	}
+	visible, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: vertex.GetKey()})
+	if err != nil || !proto.Equal(visible.GetVertex(), vertex) {
+		t.Fatalf("ordinary Put changed the live endpoint: %v/%v", visible, err)
+	}
+	if _, found, err := rows.GetSource(old.Snapshot, old.Generation, newEdge, graphstore.SourceID{}); err != nil || found {
+		t.Fatalf("older pin acquired the new reset Source: %t/%v", found, err)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		current, found, err := rows.GetVertex(view.Snapshot, view.Generation, protectedEdge.Tail)
+		if err != nil || !found || !proto.Equal(current.Value, original.Value) || current.HLC != original.HLC ||
+			!current.Expiration.Equal(original.Expiration) {
+			t.Fatalf("selected finite Vertex = %+v/%t/%v", current, found, err)
+		}
+		protected, found, err := rows.GetSource(view.Snapshot, view.Generation, protectedEdge, protectedID)
+		if err != nil || !found || !protected.Equal(graphstore.Source{HLC: protectedStamp, Weight: 3}) {
+			t.Fatalf("original protected Source = %+v/%t/%v", protected, found, err)
+		}
+		reset, found, err := rows.GetSource(view.Snapshot, view.Generation, newEdge, graphstore.SourceID{})
+		if err != nil || !found || !reset.Equal(graphstore.Source{HLC: stamp, Weight: 7, Expiration: expiration}) {
+			t.Fatalf("repaired reset Source = %+v/%t/%v", reset, found, err)
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
