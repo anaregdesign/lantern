@@ -323,6 +323,100 @@ func TestDirtyLocalContributionDeleteDoesNotPublishPendingPeerSource(t *testing.
 	}
 }
 
+func TestDisjointContributionDeleteStageKeepsUnrelatedGraphOwner(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	executor.WithTombstoneTTL(time.Hour)
+	target := seedStoredContributionDelete(t, executor)
+	add := func(id graphcache.ContribID, weight float32) *pb.AddEdgeRequest {
+		return &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: weight}, ContribId: id[:]}
+	}
+	if _, err := executor.AddEdge(ctx, add(graphcache.ContribID{1}, 7)); err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{0xa5}
+	mutation := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(time.Now().UnixNano(), peer), Op: &pb.MutationOp{
+		Op: &pb.MutationOp_AddEdge{AddEdge: add(graphcache.ContribID{2}, 9)},
+	}}
+	original := runtime.tarp.stage
+	refused := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("injected Add WAL rejection")}
+	runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return refused
+	}
+	err := executor.ApplyMutation(ctx, mutation)
+	runtime.tarp.stage = original
+	if !errors.Is(err, refused) || executor.LocalSeq(peer) != 0 {
+		t.Fatalf("peer Add did not retain a graph fault: %v", err)
+	}
+
+	request := &pb.DeleteEdgeContributionsRequest{Contributions: []*pb.EdgeContributionKey{target, target}}
+	op := &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContributions{DeleteEdgeContributions: request}}
+	keys, err := edgeContributionKeysFromWire(request.GetContributions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := runtime.NodeID()
+	before := executor.LocalSeq(local)
+	stagedDelete := func() ([]bool, int32, error) {
+		executor.replicationCutMu.Lock()
+		defer executor.replicationCutMu.Unlock()
+		if err := executor.prepareLocalMutationLocked(); err != nil {
+			return nil, 0, err
+		}
+		owner := executor.provedPeerGraphOwner(peer)
+		if owner == nil || executor.publicationFaultCount != 1 || !executor.canStageDisjointContributionDeleteLocked(keys) {
+			t.Fatal("complete disjoint peer fault did not qualify the stage")
+		}
+		if executor.canStageDisjointContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{{Tail: "other-tail", Head: target.GetHead()}}) {
+			t.Fatal("shared endpoint qualified as disjoint")
+		}
+		delete(executor.pendingGraphOwners, peer)
+		incomplete := executor.canStageDisjointContributionDeleteLocked(keys)
+		executor.pendingGraphOwners[peer] = owner
+		if incomplete {
+			t.Fatal("missing exact fault owner fell back to the delivery queue")
+		}
+		if executor.storedContributionDeleteGraphLocked(keys) != nil {
+			t.Fatal("legacy full-resident runtime unexpectedly entered the dirty staging route")
+		}
+		stamp, expiration, err := executor.sampleDeleteStamp()
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := executor.preflightLocalGraphDeleteLocked(op, stamp, expiration); err != nil {
+			return nil, 0, err
+		}
+		return executor.commitLocalStoredDelete(ctx, runtime.graph, op, stamp, expiration)
+	}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "publish", Outcome: tarp.NotApplied, Err: errors.New("injected C2 WAL rejection")}
+	restore := failStoredContributionDeleteStage(t, runtime, rejected)
+	if _, _, err := stagedDelete(); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("definite rejection from disjoint C2 stage = %v", err)
+	}
+	restore()
+	assertStoredContributionWeight(t, runtime, 5)
+	if executor.LocalSeq(local) != before || executor.publicationFaultCount != 1 || executor.pendingLocalMutation != nil {
+		t.Fatal("definite C2 refusal changed a publication frontier")
+	}
+	existed, deleted, err := stagedDelete()
+	if err != nil || deleted != 1 || !slices.Equal(existed, []bool{true, false}) {
+		t.Fatalf("disjoint stage = %v/%d/%v", existed, deleted, err)
+	}
+	if executor.LocalSeq(local) != before+1 || executor.LocalSeq(peer) != 0 || executor.publicationFaultCount != 1 {
+		t.Fatal("selected C2 changed the unrelated owner's frontier")
+	}
+	assertStoredContributionWeight(t, runtime, 3)
+	if err := executor.ApplyMutation(ctx, mutation); err != nil {
+		t.Fatal(err)
+	}
+	if executor.LocalSeq(peer) != 1 || executor.publicationFaultCount != 0 {
+		t.Fatal("original peer Add failed to repair")
+	}
+	if weight, found := runtime.graph.GetWeight("other-tail", "other-head"); !found || weight != 16 {
+		t.Fatalf("repaired peer Add weight = %v/%t", weight, found)
+	}
+}
+
 func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 	for _, kept := range []bool{false, true} {
 		name := "physical header retired"

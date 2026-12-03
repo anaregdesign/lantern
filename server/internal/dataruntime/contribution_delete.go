@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
@@ -23,6 +25,89 @@ func (s *Executor) storedEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Ve
 		return nil
 	}
 	return graph
+}
+
+func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeContributionKey[string]) *graphcache.GraphCache[string, *pb.Vertex] {
+	if graph := s.storedEdgeGraphLocked(); graph != nil {
+		return graph
+	}
+	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() ||
+		!s.canStageDisjointContributionDeleteLocked(keys) {
+		return nil
+	}
+	return graph
+}
+
+// A C2 stage can use the original selected Sources while every unpublished
+// Graph owner is outside the request's endpoint scope. Count only exact
+// fault owners, independently of the backlog of unapplied deliveries.
+func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string]) bool {
+	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
+		return false
+	}
+	endpoints := make(map[string]struct{}, 2*len(keys))
+	for _, key := range keys {
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	covered := 0
+	disjoint := func(origin hlc.NodeID, pending *pendingMutation) bool {
+		if pending == nil || !pending.ownsGraphWALOrigin(origin, pending.mutation.GetSeq()) ||
+			pendingGraphEffectTouchesContributionEndpoints(pending.walOp, endpoints) {
+			return false
+		}
+		covered++
+		return true
+	}
+	var localOrigin hlc.NodeID
+	if pending := s.pendingLocalMutation; pending != nil {
+		if s.clock == nil {
+			return false
+		}
+		localOrigin = s.clock.NodeID()
+		if !disjoint(localOrigin, pending) {
+			return false
+		}
+	}
+	for origin := range s.pendingGraphOwners {
+		if origin == localOrigin || !disjoint(origin, s.provedPeerGraphOwner(origin)) {
+			return false
+		}
+	}
+	return covered == s.publicationFaultCount
+}
+
+func pendingGraphEffectTouchesContributionEndpoints(op mutationlog.MutationOp, endpoints map[string]struct{}) bool {
+	touchesVertex := func(key string) bool {
+		_, found := endpoints[key]
+		return found
+	}
+	touchesEdge := func(key graphcache.EdgeKey[string]) bool {
+		return touchesVertex(key.Tail) || touchesVertex(key.Head)
+	}
+	if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows != nil {
+		return effect.contributionRows.TouchesEdges(touchesEdge)
+	}
+	m, err := graphEffectMutation(op)
+	if err != nil {
+		return true
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil {
+		return true
+	}
+	switch effect := op.(type) {
+	case *graphAddEffectEnvelope:
+		keys = graphOnlyAddStorageKeys(keys, effect)
+	case *graphPutEffectEnvelope:
+		keys, err = graphOnlyPutStorageKeys(keys, effect)
+		if err != nil {
+			return true
+		}
+	case *graphDeleteEffectEnvelope:
+		keys = graphOnlyDeleteStorageKeys(keys, effect)
+	}
+	return slices.ContainsFunc(keys.Vertices, touchesVertex) || slices.ContainsFunc(keys.Edges, touchesEdge)
 }
 
 func (s *Executor) commitLocalStoredDelete(
@@ -104,7 +189,16 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 	if s.tombstoneTTL <= 0 {
 		return "", nil
 	}
-	graph := s.storedEdgeGraphLocked()
+	var graph *graphcache.GraphCache[string, *pb.Vertex]
+	if name == "DeleteEdgeContribution" || name == "DeleteEdgeContributions" {
+		keys, _, err := edgeContributionDeleteMutationKeys(m.GetOp())
+		if err != nil {
+			return "", connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		graph = s.storedContributionDeleteGraphLocked(keys)
+	} else {
+		graph = s.storedEdgeGraphLocked()
+	}
 	if graph == nil {
 		return "", nil
 	}

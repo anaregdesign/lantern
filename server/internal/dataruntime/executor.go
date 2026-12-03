@@ -1189,6 +1189,7 @@ func writeError(err error) error {
 		return rpcwire.ContextError(err)
 	}
 	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
+		errors.Is(err, graphcache.ErrStoredContributionDeletePreimage) ||
 		errors.Is(err, errPendingVertexEndpointRepair) || errors.Is(err, errPendingVertexPutRepair) {
 		return connect.NewError(connect.CodeUnavailable, err)
 	}
@@ -1828,7 +1829,7 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 		return nil, err
 	}
-	if graph := s.storedEdgeGraphLocked(); graph != nil {
+	if graph := s.storedContributionDeleteGraphLocked(keys); graph != nil {
 		existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
 		if err != nil {
 			return nil, err

@@ -513,8 +513,14 @@ func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unproject
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !c.storage.omitsSettledEdgeBarriers || !c.storage.omitsSettledEdgeTombstoneDeadlines {
+		if !c.storage.omitsSettledEdgeBarriers || !c.storage.omitsSettledEdgeTombstoneDeadlines || !c.UsesSettledUnprojectedEdgeHeaders() {
 			t.Fatal("fixture did not omit the checked headers and floors")
+		}
+		witness := c.AppliedTombstoneWitnesses()
+		result, write, err := c.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{requested}, stamp(4), deadline.Add(time.Hour), true)
+		if result != nil || write != nil || !errors.Is(err, ErrStoredContributionDeletePreimage) ||
+			c.StorageError() != nil || c.AppliedTombstoneWitnesses() != witness || len(c.storage.pendingContributionDeletes) != 0 {
+			t.Fatalf("unproved graph-first point Delete changed the selected cut: %+v/%v/%v", result, write, err)
 		}
 		before = nil
 	} else {

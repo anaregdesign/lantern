@@ -288,6 +288,10 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 	return ctx.Err()
 }
 
+// ErrStoredContributionDeletePreimage means a point Delete needs its exact
+// applied Source view before it can accept a graph-first effect.
+var ErrStoredContributionDeletePreimage = errors.New("graphcache: contribution Delete requires an exact applied Source preimage")
+
 // AppliedContributionDeletes holds the committed preimages of the exact
 // identities accepted by a graph-first Delete. The applied Edge bucket can
 // contain unpublished effects from other origins and is never a row source.
@@ -347,6 +351,8 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		plan.lineage = view.Lineage()
 		if c.appliedEdgeTombstoneWitness().Certified() {
 			plan.edgeBefore = make(map[EdgeKey[S]]edgeCausalPreimage)
+		} else if c.storage.settledEdgeHeaderLineage != 0 {
+			return graphstore.ErrGenerationChanged
 		}
 		for _, key := range keys {
 			edge := graphstore.EdgeKey[S]{Tail: key.Tail, Head: key.Head}
@@ -357,6 +363,9 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 				if plan.edgeBefore != nil {
 					before, err := readStoredEdgeCausalPreimage(context.Background(), c.storage.rows, view, edge)
 					if err != nil {
+						return err
+					}
+					if err := c.checkAppliedContributionHeaderLocked(view, edge, before); err != nil {
 						return err
 					}
 					plan.edgeBefore[EdgeKey[S](edge)] = before
@@ -374,10 +383,42 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		}
 		return nil
 	})
+	if errors.Is(err, ErrStoredContributionDeletePreimage) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, c.storage.fence(err)
 	}
 	return plan, nil
+}
+
+// The ordinary applied path edits a resident bucket. A selected header
+// alone does not prove which Sources remain logically visible after
+// independent unpublished writes.
+func (c *GraphCache[S, T]) checkAppliedContributionHeaderLocked(view *graphstore.ReadView, edge graphstore.EdgeKey[S], before edgeCausalPreimage) error {
+	store := c.storage
+	if store.settledEdgeHeaderLineage == 0 {
+		return nil
+	}
+	if view.Lineage() != store.settledEdgeHeaderLineage {
+		return graphstore.ErrGenerationChanged
+	}
+	if store.detachedReset(edge) != nil {
+		return ErrStoredContributionDeletePreimage
+	}
+	bucket := c.edges.bucket(edge.Tail, edge.Head)
+	if bucket == nil {
+		if before.present || store.hasContributionEdgeDependencyLocked(EdgeKey[S](edge)) {
+			return ErrStoredContributionDeletePreimage
+		}
+		return store.rows.VerifyNoEdgeRows(context.Background(), view.Snapshot, view.Generation, edge)
+	}
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	if pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T]); ok && pending.requiresOwnedStorage() {
+		return ErrStoredContributionDeletePreimage
+	}
+	return nil
 }
 
 func (s *storageResidency[S, T]) hasContributionEdgeDependencyLocked(key EdgeKey[S]) bool {
