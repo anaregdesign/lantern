@@ -163,7 +163,14 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 	if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := target.Publish(ctx, nil); err != nil {
+	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		return VerifyVertexTombstoneAdmission(ctx, snap, staged, second)
+	}); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("selected D4 at its exact admission deadline: %v", err)
+	}
+	if err := target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		return VerifyVertexTombstoneAdmission(ctx, snap, staged, second.Add(-time.Nanosecond))
+	}); err != nil {
 		t.Fatal(err)
 	}
 	assertOldest(oldGeneration, last, true)

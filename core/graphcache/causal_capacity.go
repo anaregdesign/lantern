@@ -195,8 +195,8 @@ func (c *GraphCache[S, T]) SetCausalMetadataLimits(limits CausalMetadataLimits) 
 
 // CausalMetadataStats returns current usage, stable byte estimates, all-time
 // high-water values, cumulative local rejects, and the oldest retained Delete-
-// tombstone deadline. Deadline minima are maintained by heaps, so the
-// lock-consistent snapshot itself is O(1).
+// tombstone deadline. Mutations and reclamation maintain the minima, so this
+// lock-consistent snapshot needs neither a scan nor a storage read.
 func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

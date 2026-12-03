@@ -231,6 +231,24 @@ func (v GenerationRows) OldestVertexTombstoneDeadline(ctx context.Context) (time
 	return v.oldestVertexTombstoneDeadline(ctx, nil)
 }
 
+// VerifyVertexTombstoneAdmission proves that the certified hidden graph was
+// normalized at its original Snapshot application sample. Later handling
+// must not reinterpret a retained floor against a new wall-clock sample.
+func VerifyVertexTombstoneAdmission(ctx context.Context, snap *tarp.Snapshot, generation uint64, at time.Time) error {
+	if snap == nil || at.IsZero() {
+		return fmt.Errorf("%w: missing Vertex tombstone admission cut", ErrInvalidRow)
+	}
+	cut := GenerationRows{&generationCut{snapshot: snap, generation: generation, hidden: true}}
+	oldest, certified, err := cut.OldestVertexTombstoneDeadline(ctx)
+	if err != nil {
+		return err
+	}
+	if !certified || !oldest.IsZero() && !at.Before(oldest) {
+		return fmt.Errorf("%w: selected Graph has unnormalized Vertex tombstones at the Snapshot application time", ErrInvalidRow)
+	}
+	return nil
+}
+
 // OldestVertexTombstoneDeadlineExcluding uses the exact generation cut and
 // skips only identities replaced by the caller's pending overlay. It checks
 // at most len(excluded)+1 distinct entries of a certified projection.

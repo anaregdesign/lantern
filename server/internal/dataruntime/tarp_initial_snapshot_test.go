@@ -2260,6 +2260,11 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	if _, err := receiver.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "deleted"}); err != nil {
 		t.Fatal(err)
 	}
+	receiver.WithTombstoneTTL(time.Nanosecond)
+	if _, err := receiver.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "seeded-expired-d4"}); err != nil {
+		t.Fatal(err)
+	}
+	receiver.WithTombstoneTTL(time.Hour)
 	writer.WithTombstoneTTL(time.Hour)
 	if _, err := writer.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "d4-victim"}); err != nil {
 		t.Fatal(err)
@@ -2282,6 +2287,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "deleted"}
+	elapsedFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "seeded-expired-d4"}
 	importedFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "source-expired"}
 	importedD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "d4-victim"}
 	var wireD4 *pb.SnapshotVertexTombstone
@@ -2296,6 +2302,9 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	priorFloor, found, err := rows.GetFloor(old.Snapshot, old.Generation, floor)
 	if err != nil || !found {
 		t.Fatalf("seeded D4 = %+v/%t/%v", priorFloor, found, err)
+	}
+	if got, found, err := rows.GetFloor(old.Snapshot, old.Generation, elapsedFloor); err != nil || !found || got.Expiration.After(time.Now()) {
+		t.Fatalf("old generation lacks its physically retained elapsed D4: %+v/%t/%v", got, found, err)
 	}
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -2332,7 +2341,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	}
 	activeGeneration, activeRevision := view.Generation, view.Revision
 	if err := view.Close(); err != nil || activeGeneration != old.Generation || activeRevision != old.Revision ||
-		receiver.LocalSeq(sourceID) != 0 || receiver.LocalSeq(targetID) != 2 {
+		receiver.LocalSeq(sourceID) != 0 || receiver.LocalSeq(targetID) != 3 {
 		t.Fatalf("canceled stage changed active generation/revision or origins: %d/%d, %v", activeGeneration, activeRevision, err)
 	}
 	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
@@ -2341,6 +2350,9 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	}
 	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "imported"); err != nil || found {
 		t.Fatalf("old pinned cut contains incoming Vertex: %t/%v", found, err)
+	}
+	if _, found, err := rows.GetFloor(old.Snapshot, old.Generation, elapsedFloor); err != nil || !found {
+		t.Fatalf("selected Snapshot changed the old D4 pin: %t/%v", found, err)
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
@@ -2353,7 +2365,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 				t.Fatalf("Vertex %q = %v, %v want %q", key, got, err, want)
 			}
 		}
-		if receiver.LocalSeq(sourceID) != 3 || receiver.LocalSeq(targetID) != 2 {
+		if receiver.LocalSeq(sourceID) != 3 || receiver.LocalSeq(targetID) != 3 {
 			t.Fatalf("seeded snapshot origins = %d/%d", receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
 		}
 		opts := search.MatchOptions{Mode: search.MatchAll}
@@ -2369,6 +2381,9 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 			t.Fatalf("received Delete left a Vertex: %v/%v", got, err)
 		}
 		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			if _, found, err := rows.GetFloor(snap, gen, elapsedFloor); err != nil || found {
+				t.Fatalf("normalized selected graph preserved elapsed D4: %t/%v", found, err)
+			}
 			got, found, err := rows.GetFloor(snap, gen, floor)
 			if err != nil || !found || got != priorFloor {
 				t.Fatalf("inherited D4 = %+v/%t/%v, want %+v", got, found, err, priorFloor)
@@ -2492,7 +2507,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	checkReset := func() {
 		t.Helper()
 		got, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
-		if err != nil || got.GetEdge().GetWeight() != 22 || receiver.LocalSeq(sourceID) != 7 || receiver.LocalSeq(targetID) != 4 {
+		if err != nil || got.GetEdge().GetWeight() != 22 || receiver.LocalSeq(sourceID) != 7 || receiver.LocalSeq(targetID) != 5 {
 			t.Fatalf("protected reset = %v/%v, origins=%d/%d", got, err, receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
 		}
 		key := graphstore.EdgeKey[string]{Tail: "imported", Head: "overlap"}
