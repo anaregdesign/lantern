@@ -14,6 +14,87 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredEdgeDeleteWithoutRetentionClearsNewerBucketAndBarrier(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	stamp := func(at int64) hlc.Timestamp { return hlc.Timestamp{WallNs: at} }
+	now := time.Unix(100, 0)
+	d4 := graphstore.Floor{HLC: stamp(2), Expiration: now.Add(time.Hour)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(4)}, graphstore.Source{HLC: stamp(4), Weight: 1}),
+			rows.ReplaceSource(w, gen, key, graphstore.SourceID{ContribID: ContribID{1}}, nil, &graphstore.Source{HLC: stamp(5), Weight: 2}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}, graphstore.Floor{HLC: stamp(3)}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}, d4),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorage(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
+	graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+	keys := []EdgeKey[string]{EdgeKey[string](key), EdgeKey[string](key), {Tail: "absent", Head: "head"}}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true}}
+	prepare := func() *EdgeDeleteTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp(1), time.Time{}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if actual := tx.Result(); !reflect.DeepEqual(actual, want) {
+			t.Fatalf("floor-free acceptance = %+v, want %+v", actual, want)
+		}
+		tx.Apply()
+		return tx
+	}
+	prepare().Abort()
+	if graph.edgeTombstoneDeadlines.Len() != 0 {
+		t.Fatal("unapplied D3 deletion materialized its unchanged D4")
+	}
+	tx := prepare()
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+		if err != nil || floors.Barrier != (hlc.Timestamp{}) || floors.Tombstone.HLC != d4.HLC || !floors.Tombstone.Expiration.Equal(d4.Expiration) {
+			t.Fatalf("selected floors = %+v/%v, want D4 %+v", floors, err, d4)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

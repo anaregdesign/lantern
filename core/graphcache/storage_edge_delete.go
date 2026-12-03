@@ -95,6 +95,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	// Only accepted keys need a projected bucket. Later occurrences see that
 	// postimage, including a zero-sum bucket with surviving original IDs.
 	accepted := make(map[EdgeKey[S]]bool)
+	floorFree := s.expireAt.IsZero()
 	for i, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -108,7 +109,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if err != nil {
 				return err
 			}
-			if before.state().transition(deleteWrite, s.ts, now) != installDelete {
+			if !floorFree && before.state().transition(deleteWrite, s.ts, now) != installDelete {
 				continue
 			}
 			var committed *edgeCausalPreimage
@@ -129,7 +130,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			var edit storedEdgeDeleteEdit[S]
 			if before.present {
 				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
-					return id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
+					return !floorFree && id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
 				}
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
 				removal, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
@@ -141,7 +142,12 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			} else if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
 				return err
 			}
-			edit.causal = edgeCausalOverlay{before: before, after: plan.causalBefore.afterDelete(plan.after, s.ts, s.expireAt)}
+			edit.causal = edgeCausalOverlay{before: before}
+			if floorFree {
+				edit.causal.after = plan.causalBefore.afterFloorFreeDelete()
+			} else {
+				edit.causal.after = plan.causalBefore.afterDelete(plan.after, s.ts, s.expireAt)
+			}
 			s.stored.edits[key] = edit
 			s.plans = append(s.plans, plan)
 			s.outcomes[i].Existed = before.present

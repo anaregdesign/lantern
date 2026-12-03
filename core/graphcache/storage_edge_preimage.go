@@ -287,6 +287,12 @@ func (p edgeCausalPreimage) afterDelete(bucket *weight, stamp hlc.Timestamp, dea
 	return p
 }
 
+func (p edgeCausalPreimage) afterFloorFreeDelete() edgeCausalPreimage {
+	p = p.withBucket(nil)
+	p.barrier = hlc.Timestamp{}
+	return p
+}
+
 func (p edgeCausalPreimage) withBucket(bucket *weight) edgeCausalPreimage {
 	p.present, p.header = bucket != nil, graphstore.Edge{}
 	if bucket != nil {
@@ -347,12 +353,11 @@ func (c *GraphCache[S, T]) setEdgeBarrierProjectionLocked(key EdgeKey[S], barrie
 	c.edgeCausalBarriers[key] = barrier
 }
 
-func (c *GraphCache[S, T]) restoreEdgeFloorProjectionLocked(key EdgeKey[S], before edgeCausalPreimage) {
-	c.setEdgeBarrierProjectionLocked(key, before.barrier)
-	if before.tombstone.ts == (hlc.Timestamp{}) {
+func (c *GraphCache[S, T]) restoreEdgeTombstoneProjectionLocked(key EdgeKey[S], before tombstoneEntry) {
+	if before.ts == (hlc.Timestamp{}) {
 		c.edgeTombstoneDeadlines.remove(key)
 	} else {
-		c.edgeTombstoneDeadlines.upsert(key, before.tombstone.expiration, before.tombstone.ts)
+		c.edgeTombstoneDeadlines.upsert(key, before.expiration, before.ts)
 	}
 }
 

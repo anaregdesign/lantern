@@ -822,8 +822,7 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 		var deleted bool
 		if ownsFloors {
 			deleted = c.removeEdgeBucketLocked(k.Tail, k.Head) != nil
-			after := before.withBucket(nil)
-			after.barrier = hlc.Timestamp{}
+			after := before.afterFloorFreeDelete()
 			c.applyEdgeCausalOverlayLocked(k, edgeCausalOverlay{before: before, after: after})
 			c.recordAppliedEdgeCausalEditLocked(k, removals, after)
 		} else {

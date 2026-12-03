@@ -399,7 +399,7 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 		if err != nil {
 			return nil, err
 		}
-		if s.tombstoneTTL > 0 && limit != 0 {
+		if limit != 0 {
 			if graph := s.storedEdgePrefixDeleteGraphLocked(ctx, in); graph != nil {
 				deleted, err := s.commitStoredEdgePrefixDelete(ctx, graph, in, limit, ts, tombExp)
 				if err != nil {
@@ -450,6 +450,9 @@ func (s *Executor) storedEdgePrefixDeleteGraphLocked(ctx context.Context, in *pb
 		}
 	}
 	if !graph.UsesStorageKeyPrefixIndex() {
+		return nil
+	}
+	if s.tombstoneTTL <= 0 && (s.runtime.ReceiptsEnabled() || !graph.AppliedTombstoneWitnesses().Edge.Certified()) {
 		return nil
 	}
 	return graph
