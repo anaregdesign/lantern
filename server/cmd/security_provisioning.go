@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/provider"
 )
 
@@ -56,7 +57,7 @@ func provisionSecurity(ctx context.Context, args []string, out io.Writer) error 
 		_, err = io.WriteString(out, securityProvisioningHelp)
 		return err
 	}
-	if err := provider.ProvisionSecurity(ctx, options); err != nil {
+	if err := provider.ProvisionSecurity(ctx, options, commandenv.Capture()); err != nil {
 		return fmt.Errorf("provision security: %w", err)
 	}
 	return nil

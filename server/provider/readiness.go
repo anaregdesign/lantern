@@ -22,7 +22,7 @@ func NewReadinessConfig(c *Config) ReadinessConfig { return c.Readiness }
 // from NewConfig so all env reads remain colocated.
 func loadReadinessConfig(reader *envconfig.Reader) ReadinessConfig {
 	return ReadinessConfig{
-		MaxLag: uint64(reader.Int("LANTERN_MAX_REPLICATION_LAG", 10_000)),
+		MaxLag: uint64(envconfig.MaxReplicationLag.Read(reader)),
 	}
 }
 

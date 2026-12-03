@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/proto"
 )
@@ -83,7 +84,7 @@ func edgeCreateDigest(edge *pb.Edge, namespace string) ([32]byte, error) {
 	if edge == nil || edge.GetTail() == "" || edge.GetHead() == "" || !utf8.ValidString(edge.GetTail()) || !utf8.ValidString(edge.GetHead()) || len(edge.GetTail())+len(edge.GetHead()) > mutationreceipt.MaxResourceIdentityBytes || !edgeweight.IsFiniteSource(edge.GetWeight()) || edge.GetWeight() == 0 {
 		return [32]byte{}, errors.New("create requires bounded nonempty UTF-8 endpoints and a finite nonzero weight")
 	}
-	if err := rejectProtoUnknownFields(edge.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(edge.ProtoReflect()); err != nil {
 		return [32]byte{}, err
 	}
 	if err := validateDurableGraphExpiration("Edge Create", edge.GetExpiration()); err != nil {

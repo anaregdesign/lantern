@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -57,7 +58,7 @@ func (r *tarpSnapshotReader) emitEdge(ctx context.Context, row graphstore.EdgeEn
 		protected: r.namespace != "",
 		emit: func(frame *pb.SnapshotResponse) error {
 			if receipt {
-				if _, err := validateReceiptSnapshotEdge(frame.GetEdge(), tomb, nil, r.bounds, true); err != nil {
+				if err := receiptsnapshot.ValidateCanonicalEdge(frame.GetEdge(), tomb, r.bounds); err != nil {
 					return err
 				}
 			}

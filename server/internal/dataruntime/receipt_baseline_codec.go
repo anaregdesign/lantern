@@ -10,19 +10,17 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 )
 
 // ReceiptBaselineGraphSource is the native installer's verified, rewindable
 // Graph body. A complete iteration reports any integrity or I/O failure.
 // The installer owns the source until the final install attempt returns.
 type ReceiptBaselineGraphSource interface {
-	Body(context.Context) iter.Seq2[*pb.SnapshotResponse, error]
+	receiptsnapshot.GraphSource
 	// BodyRecords yields deterministic Graph-frame wire bytes. Each byte
 	// slice is valid only until its yield returns.
 	BodyRecords(context.Context) iter.Seq2[[]byte, error]
-	Floors(context.Context, graphstore.FloorKind) iter.Seq2[*pb.SnapshotResponse, error]
-	// ContainsVertex verifies endpoint membership for logical-key Edges.
-	ContainsVertex(context.Context, string) (bool, error)
 	BodyCount() int
 	RetainsDanglingEdgeHistory() bool
 }

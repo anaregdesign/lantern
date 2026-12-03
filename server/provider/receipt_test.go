@@ -189,7 +189,7 @@ func TestLoadReceiptConfig(t *testing.T) {
 	t.Setenv("LANTERN_BACKUP_ENABLED", "false")
 	t.Setenv("LANTERN_BACKUP_RESTORE_ON_START", "false")
 
-	config, err := NewConfig()
+	config, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestLoadReceiptConfig(t *testing.T) {
 	}
 
 	t.Setenv("LANTERN_RECEIPT_EPOCH", "not-hex")
-	if _, err := NewConfig(); err == nil || !strings.Contains(err.Error(), "LANTERN_RECEIPT_EPOCH") {
+	if _, err := NewConfig(os.Environ()); err == nil || !strings.Contains(err.Error(), "LANTERN_RECEIPT_EPOCH") {
 		t.Fatalf("malformed epoch NewConfig error = %v", err)
 	}
 
@@ -217,7 +217,7 @@ func TestLoadReceiptConfig(t *testing.T) {
 	t.Setenv("LANTERN_RECEIPT_MAX_ENTRIES", "")
 	t.Setenv("LANTERN_RECEIPT_MAX_BYTES", "")
 	t.Setenv("LANTERN_NODE_ID", "")
-	graphOnly, err := NewConfig()
+	graphOnly, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatalf("graph-only random NodeID fallback: %v", err)
 	}

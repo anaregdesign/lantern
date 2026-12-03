@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -33,11 +32,11 @@ import (
 //   - LANTERN_BACKUP_RESTORE_REQUIRED (default false) require a backup if
 //     an existing database is unavailable during startup restore.
 func loadBackupConfig(reader *envconfig.Reader) backup.Config {
-	enabled := reader.Bool("LANTERN_BACKUP_ENABLED", false)
-	dir := strings.TrimSpace(reader.String("LANTERN_BACKUP_DIR", ""))
+	enabled := envconfig.BackupEnabled.Read(reader)
+	dir := strings.TrimSpace(envconfig.BackupDir.Read(reader))
 	active := enabled && dir != ""
 
-	instance := strings.TrimSpace(reader.String("LANTERN_BACKUP_INSTANCE_ID", ""))
+	instance := strings.TrimSpace(envconfig.BackupInstanceID.Read(reader))
 	if instance == "" {
 		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
 			instance = strings.TrimSpace(h)
@@ -50,16 +49,16 @@ func loadBackupConfig(reader *envconfig.Reader) backup.Config {
 	// variable always lands in the envconfig registry — the generated env
 	// reference and the unknown-variable sweep depend on every loader
 	// registering its keys on every boot (#847).
-	restoreOnStart := reader.Bool("LANTERN_BACKUP_RESTORE_ON_START", true)
+	restoreOnStart := envconfig.BackupRestoreOnStart.Read(reader)
 
 	return backup.Config{
 		Enabled:         active,
 		Dir:             dir,
-		Interval:        reader.Duration("LANTERN_BACKUP_INTERVAL", 5*time.Minute),
-		Retain:          reader.Int("LANTERN_BACKUP_RETAIN", 3),
+		Interval:        envconfig.BackupInterval.Read(reader),
+		Retain:          envconfig.BackupRetain.Read(reader),
 		InstanceID:      sanitizeInstanceID(instance),
 		RestoreOnStart:  dir != "" && restoreOnStart,
-		RestoreRequired: reader.Bool("LANTERN_BACKUP_RESTORE_REQUIRED", false),
+		RestoreRequired: envconfig.BackupRestoreRequired.Read(reader),
 		NamespaceFormat: keyspace.Version,
 	}
 }

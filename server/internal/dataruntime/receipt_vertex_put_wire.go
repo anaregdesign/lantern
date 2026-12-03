@@ -19,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
@@ -348,7 +349,7 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 		if item.GetAccepted() == nil {
 			continue
 		}
-		if nilOneofWrapper(item.GetAccepted().GetOutcome()) {
+		if protoschema.IsNilPointer(item.GetAccepted().GetOutcome()) {
 			return nil, receiptVertexPutWALError("wire item %d has typed-nil accepted effect", i)
 		}
 		var accepted admittedVertexPut

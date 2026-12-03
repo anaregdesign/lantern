@@ -607,19 +607,6 @@ func contribIDBytes(c graphcache.ContribID) []byte {
 	return append([]byte(nil), c[:]...)
 }
 
-// contribIDFromBytes decodes a wire-encoded ContribID. Only the canonical
-// 24-byte length is accepted; a shorter, longer, or empty slice yields the
-// zero ContribID (the "no identity" sentinel), letting callers fall back to
-// a synthesized id and skip dedup. The inverse of contribIDBytes.
-func contribIDFromBytes(b []byte) graphcache.ContribID {
-	var c graphcache.ContribID
-	if len(b) != len(c) {
-		return c
-	}
-	copy(c[:], b)
-	return c
-}
-
 // contribIDFor builds the dedup identifier for an additive contribution.
 // The 24-byte ContribID layout is documented on graphcache.ContribID:
 //
@@ -655,7 +642,7 @@ var (
 // IDs do not consume these packed fields.
 func validateSyntheticAddIDs(seq uint64, count int, ids [][]byte) error {
 	for i := 0; i < count; i++ {
-		if i < len(ids) && !contribIDFromBytes(ids[i]).IsZero() {
+		if i < len(ids) && !graphcache.ContribIDFromBytes(ids[i]).IsZero() {
 			continue
 		}
 		if i > maxSyntheticContribIndex {

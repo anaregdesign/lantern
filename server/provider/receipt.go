@@ -51,17 +51,17 @@ type ReceiptConfig struct {
 }
 
 func loadReceiptConfig(reader *envconfig.Reader) ReceiptConfig {
-	mode := ReceiptMode(strings.TrimSpace(reader.String("LANTERN_RECEIPT_MODE", string(ReceiptModeGraphOnly))))
-	epochText := strings.TrimSpace(reader.String("LANTERN_RECEIPT_EPOCH", ""))
-	retention := reader.Duration("LANTERN_RECEIPT_RETENTION", 0)
-	maxEntries := reader.Int("LANTERN_RECEIPT_MAX_ENTRIES", 0)
-	maxBytes := reader.Int("LANTERN_RECEIPT_MAX_BYTES", 0)
+	mode := ReceiptMode(strings.TrimSpace(envconfig.ReceiptMode.Read(reader)))
+	epochText := strings.TrimSpace(envconfig.ReceiptEpoch.Read(reader))
+	retention := envconfig.ReceiptRetention.Read(reader)
+	maxEntries := envconfig.ReceiptMaxEntries.Read(reader)
+	maxBytes := envconfig.ReceiptMaxBytes.Read(reader)
 
 	var epoch mutationreceipt.Epoch
 	if epochText != "" {
 		decoded, err := hex.DecodeString(epochText)
 		if err != nil || len(decoded) != len(epoch) {
-			reader.Malformed("LANTERN_RECEIPT_EPOCH", epochText, "must be exactly 32 hexadecimal characters")
+			reader.Malformed(envconfig.ReceiptEpoch.Key(), epochText, "must be exactly 32 hexadecimal characters")
 		} else {
 			copy(epoch[:], decoded)
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
@@ -170,10 +171,10 @@ func validateReceiptVertex(vertex *pb.Vertex) error {
 		len(vertex.GetKey()) > receiptVertexWALMaxBytes {
 		return errors.New("vertex Put identity must be nonempty UTF-8")
 	}
-	if err := rejectProtoUnknownFields(vertex.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(vertex.ProtoReflect()); err != nil {
 		return fmt.Errorf("vertex Put %w", err)
 	}
-	if nilOneofWrapper(vertex.GetValue()) {
+	if protoschema.IsNilPointer(vertex.GetValue()) {
 		return errors.New("vertex Put value has a typed-nil oneof")
 	}
 	switch value := vertex.GetValue().(type) {

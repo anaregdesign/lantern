@@ -45,7 +45,7 @@ type TLSConfig struct {
 }
 
 // Config aggregates every focused sub-config. It is constructed once at
-// startup by NewConfig and then projected into sub-configs that each provider
+// startup from captured input and then projected into sub-configs that each provider
 // consumes — providers MUST NOT take *Config when they only need one slice of
 // it (SRP). main / App may keep *Config because they observe several aspects
 // for startup logging.
@@ -77,23 +77,20 @@ type Config struct {
 	operationalBootstrap OperationalBootstrapConfig
 }
 
-// NewConfig loads every sub-config from the environment, then validates the
+// NewConfig loads every sub-config from the captured environment, then validates the
 // load (#847): set-but-malformed values and unknown LANTERN_* names are
 // logged as warnings, and — when LANTERN_STRICT_CONFIG=true — turned into a
 // boot failure so a typo is caught in staging instead of silently running on
 // defaults. Strict mode turns those parser findings into a boot failure;
 // semantic validation failures such as negative capacity budgets are rejected
 // in every mode.
-func NewConfig() (*Config, error) {
-	return LoadConfig(envconfig.NewReader(os.Environ()))
+func NewConfig(environment []string) (*Config, error) {
+	return LoadConfig(envconfig.NewReader(environment))
 }
 
 // LoadConfig composes all settings from one captured input and diagnostics context.
 // Callers must provide a fresh Reader for each independent configuration load.
 func LoadConfig(reader *envconfig.Reader) (*Config, error) {
-	if err := validateAuthMode(reader); err != nil {
-		return nil, err
-	}
 	securityConfig, err := loadSecurityConfig(reader)
 	if err != nil {
 		return nil, err
@@ -112,11 +109,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	metricsDefault := ":9090"
-	if securityConfig.Mode == "oidc" {
-		metricsDefault = "127.0.0.1:9090"
-	}
-	operational := config.Load(reader, metricsDefault)
+	operational := config.Load(reader, securityConfig.Mode == "oidc")
 	cfg := &Config{
 		Security:           securityConfig,
 		PeerPlane:          peerPlane,
@@ -124,9 +117,9 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		GraphSnapshotSpool: graphSnapshotSpool,
 		Net:                operational.Net,
 		TLS: TLSConfig{
-			CertFile:     reader.String("LANTERN_TLS_CERT_FILE", ""),
-			KeyFile:      reader.String("LANTERN_TLS_KEY_FILE", ""),
-			ClientCAFile: reader.String("LANTERN_TLS_CLIENT_CA_FILE", ""),
+			CertFile:     envconfig.TLSCertFile.Read(reader),
+			KeyFile:      envconfig.TLSKeyFile.Read(reader),
+			ClientCAFile: envconfig.TLSClientCAFile.Read(reader),
 		},
 		RateLimit:     operational.RateLimit,
 		Observability: operational.Observability,
@@ -152,7 +145,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		cfg.TLS.KeyPEM = securityConfig.TLS.KeyPEM
 		cfg.TLS.ClientCAPEM = securityConfig.TLS.ClientCAPEM
 	}
-	// Config validation runs before Wire can construct and install the
+	// Config validation runs before the composition root can install the
 	// process-wide logger. Build the same configured logger here so bootstrap
 	// records are structured (and keep their severity in collectors such as
 	// GKE Cloud Logging) instead of falling back to slog's plain-text stderr
@@ -173,7 +166,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	return cfg, nil
 }
 
-// Sub-config selectors. Wire uses these to inject each focused struct into
+// Sub-config selectors. The composition root uses these to pass each focused struct to
 // the providers that need it, so no provider has to depend on the full
 // *Config aggregate.
 

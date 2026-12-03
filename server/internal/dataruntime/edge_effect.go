@@ -696,7 +696,7 @@ func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[strin
 		}
 		var id graphcache.ContribID
 		if index < len(ids) {
-			id = contribIDFromBytes(ids[index])
+			id = graphcache.ContribIDFromBytes(ids[index])
 		}
 		if id.IsZero() {
 			// Use the original wire index even when nil slots were skipped.

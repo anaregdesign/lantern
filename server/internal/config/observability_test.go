@@ -12,7 +12,7 @@ import (
 func TestObservabilityLoading(t *testing.T) {
 	cleanEnvironment(t)
 	reader := envconfig.NewReader(os.Environ())
-	got := Load(reader, "127.0.0.1:9090").Observability
+	got := Load(reader, true).Observability
 	want := ObservabilityConfig{
 		LogLevel: slog.LevelInfo, LogFormat: "json", MetricsAddr: "127.0.0.1:9090",
 		EnableReflection: true, SlowRPCThreshold: 500 * time.Millisecond,
@@ -29,7 +29,7 @@ func TestObservabilityLoading(t *testing.T) {
 		t.Setenv(key, value)
 	}
 	reader = envconfig.NewReader(os.Environ())
-	got = Load(reader, ":9090").Observability
+	got = Load(reader, false).Observability
 	want = ObservabilityConfig{
 		LogLevel: slog.LevelDebug, LogLevelFromEnvironment: true, LogFormat: "text", MetricsAddr: "", EnableReflection: false,
 		Version: "test", Commit: "commit", EnablePprof: true, MutexProfileFraction: 7, BlockProfileRate: 123,
@@ -56,7 +56,7 @@ func TestLogLevelSourceReflectsParsedInput(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := envconfig.NewReader(tc.input)
-			got := loadObservability(reader, "")
+			got := loadObservability(reader, false)
 			if got.LogLevel != tc.level || got.LogLevelFromEnvironment != tc.explicit || (len(reader.Findings()) != 0) != tc.malformed {
 				t.Fatalf("level/source/findings = %v/%v/%v", got.LogLevel, got.LogLevelFromEnvironment, reader.Findings())
 			}
@@ -85,7 +85,7 @@ func TestTracingEnvironmentPrecedence(t *testing.T) {
 			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", tc.protocol)
 			t.Setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", tc.traceProtocol)
 			reader := envconfig.NewReader(os.Environ())
-			if got := Load(reader, ":9090").Tracing; got != tc.want {
+			if got := Load(reader, false).Tracing; got != tc.want {
 				t.Fatalf("tracing values = %+v, want %+v", got, tc.want)
 			}
 		})

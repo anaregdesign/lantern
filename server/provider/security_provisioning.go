@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -41,12 +40,12 @@ type provisionedSecurityPeer struct {
 
 // ProvisionSecurity resolves intent once. It never opens native time, a
 // listener, serving custody, or existing trust, including across target OSes.
-func ProvisionSecurity(ctx context.Context, options SecurityProvisionOptions) error {
-	return provisionSecurityWithWriter(ctx, options, writePrivateNewFile)
+func ProvisionSecurity(ctx context.Context, options SecurityProvisionOptions, environment []string) error {
+	return provisionSecurityWithWriter(ctx, options, writePrivateNewFile, environment)
 }
 
-func provisionSecurityWithWriter(ctx context.Context, options SecurityProvisionOptions, write func(string, []byte) error) error {
-	reader := envconfig.NewReader(os.Environ())
+func provisionSecurityWithWriter(ctx context.Context, options SecurityProvisionOptions, write func(string, []byte) error, environment []string) error {
+	reader := envconfig.NewReader(environment)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -217,8 +216,7 @@ func validateSecurityInput(config SecurityConfig) error {
 	if !found {
 		return errors.New("security configuration must select one explicit fixed node")
 	}
-	for _, setting := range config.environment.Environ() {
-		name, _, _ := strings.Cut(setting, "=")
+	for name := range config.environment.Names() {
 		upper := strings.ToUpper(name)
 		if strings.HasPrefix(upper, "LANTERN_PEER_") || upper == "LANTERN_PEERS" || strings.HasPrefix(upper, "LANTERN_GRAPH_SNAPSHOT_SPOOL_") || strings.HasPrefix(upper, "LANTERN_CDC_") {
 			return errors.New("security JSON cannot be combined with separate peer, Snapshot or CDC settings")

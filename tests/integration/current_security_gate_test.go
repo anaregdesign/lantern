@@ -203,7 +203,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		}
 		consumedPublicSlots[slot] = true
 		t.Logf("current_public_adoption node=%d mode=%s slot=%d address=%s", id, mode, slot, s.Listener.Addr())
-		startup, err := provider.NewConfig()
+		startup, err := provider.NewConfig(os.Environ())
 		if err != nil {
 			t.Fatal("captured operational startup values", id, err)
 		}
@@ -1542,7 +1542,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			// This is the existing controlled-source restart, not another normal
 			// configured-source owner. Parse an actual conflicting env input.
 			t.Setenv("LANTERN_LOG_LEVEL", "debug")
-			startup, err := provider.NewConfig()
+			startup, err := provider.NewConfig(os.Environ())
 			if err != nil || startup.Observability.LogLevel != slog.LevelDebug || !startup.Observability.LogLevelFromEnvironment {
 				t.Fatal("conflicting startup log environment was not loaded", err)
 			}
@@ -1554,7 +1554,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if managedRateGeneration != 0 {
 			t.Setenv("LANTERN_RATE_LIMIT_RPS", "42")
 			t.Setenv("LANTERN_RATE_LIMIT_BURST", "64")
-			startup, err := provider.NewConfig()
+			startup, err := provider.NewConfig(os.Environ())
 			if err != nil || startup.RateLimit.RPS != 42 || startup.RateLimit.Burst != 64 {
 				t.Fatal("conflicting startup rate environment was not loaded", err)
 			}

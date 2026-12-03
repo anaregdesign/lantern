@@ -69,7 +69,7 @@ func TestAuthModePreflight(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			// Use captured inputs so ambient settings and earlier loads cannot
 			// hide a present-empty, unknown, partial or case-variant setting.
-			err := validateAuthMode(envconfig.NewReader(test.env))
+			_, err := readAuthMode(envconfig.NewReader(test.env))
 			if (err != nil) != test.wantError {
 				t.Fatalf("preflight = %v, want error %v", err, test.wantError)
 			}

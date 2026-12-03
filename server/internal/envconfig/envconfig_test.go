@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -192,22 +193,6 @@ func TestLevel(t *testing.T) {
 	}
 }
 
-func TestLogLevel(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		want  slog.Level
-	}{
-		{"debug", slog.LevelDebug}, {"DEBUG", slog.LevelDebug}, {" info ", slog.LevelInfo},
-		{"warn", slog.LevelWarn}, {"warning", slog.LevelWarn}, {"error", slog.LevelError}, {"", slog.LevelInfo}, {"verbose", slog.LevelInfo},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			if got := LogLevel(tc.input); got != tc.want {
-				t.Fatalf("LogLevel = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestRegistryAndFindings(t *testing.T) {
 	reader := NewReader([]string{"LANTERN_SET=9", "LANTERN_EMPTY=  ", "LANTERN_BAD=abc"})
 	reader.Int("LANTERN_SET", 1)
@@ -278,8 +263,10 @@ func TestReaderSnapshot(t *testing.T) {
 	input := []string{"LANTERN_VALUE=first", "LANTERN_VALUE=second", "EMPTY=", "WITH_EQUALS=a=b", "invalid"}
 	reader := NewReader(input)
 	input[0] = "LANTERN_VALUE=mutated"
-	output := reader.Environ()
-	output[0] = "LANTERN_VALUE=mutated-again"
+
+	if want := []string{"LANTERN_VALUE", "LANTERN_VALUE", "EMPTY", "WITH_EQUALS", "invalid"}; !slices.Equal(slices.Collect(reader.Names()), want) {
+		t.Fatalf("captured names = %v, want %v", slices.Collect(reader.Names()), want)
+	}
 	if value, present := reader.LookupEnv("LANTERN_VALUE"); !present || value != "first" {
 		t.Fatalf("snapshot lookup = %q, %t", value, present)
 	}

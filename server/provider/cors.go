@@ -42,7 +42,7 @@ func NewCORSConfig(c *Config) CORSConfig { return c.CORS }
 //     only the explicit origins (safer default than silently expanding to
 //     any origin)
 func loadCORSConfig(reader *envconfig.Reader) CORSConfig {
-	raw := reader.String("LANTERN_CORS_ALLOWED_ORIGINS", "")
+	raw := envconfig.CORSAllowedOrigins.Read(reader)
 	if raw == "" {
 		return CORSConfig{}
 	}

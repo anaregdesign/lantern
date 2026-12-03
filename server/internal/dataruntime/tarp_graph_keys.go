@@ -28,7 +28,7 @@ func tarpMutationKeys(m *pb.Mutation) (graphcache.StorageKeys[string], error) {
 	contribution := func(tail, head string, id []byte) {
 		edge(tail, head)
 		keys.Contributions = append(keys.Contributions, graphcache.EdgeContributionKey[string]{
-			Tail: tail, Head: head, ContribID: contribIDFromBytes(id),
+			Tail: tail, Head: head, ContribID: graphcache.ContribIDFromBytes(id),
 		})
 	}
 	switch op := m.GetOp().GetOp().(type) {

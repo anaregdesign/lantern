@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
 // Validate checks operational value relationships only. It does not certify
@@ -38,25 +40,25 @@ func validateSearchConfig(c SearchConfig) error {
 		name  string
 		value int64
 	}{
-		{"LANTERN_SEARCH_TIMEOUT_MS", c.Timeout.Milliseconds()},
-		{"LANTERN_SEARCH_MAX_QUERY_BYTES", int64(c.MaxQueryBytes)},
-		{"LANTERN_SEARCH_MAX_QUERY_TERMS", int64(c.MaxQueryTerms)},
-		{"LANTERN_SEARCH_MAX_DICTIONARY_VISITS", int64(c.MaxDictionaryVisits)},
-		{"LANTERN_SEARCH_MAX_POSTING_VISITS", int64(c.MaxPostingVisits)},
-		{"LANTERN_SEARCH_MAX_POSITION_VISITS", int64(c.MaxPositionVisits)},
-		{"LANTERN_SEARCH_MAX_EXPIRATION_VISITS", int64(c.MaxExpirationVisits)},
-		{"LANTERN_SEARCH_MAX_IN_FLIGHT", int64(c.MaxInFlight)},
-		{"LANTERN_SEARCH_CURSOR_TTL_SECONDS", int64(c.CursorTTL / time.Second)},
-		{"LANTERN_SEARCH_MAX_SESSIONS", int64(c.MaxSessions)},
-		{"LANTERN_SEARCH_MAX_SESSION_HITS", int64(c.MaxSessionHits)},
-		{"LANTERN_SEARCH_MAX_SESSION_BYTES", c.MaxSessionBytes},
-		{"LANTERN_SEARCH_MAX_DOCUMENT_BYTES", int64(c.AnalysisLimits.MaxDocumentBytes)},
-		{"LANTERN_SEARCH_MAX_DOCUMENT_TOKENS", int64(c.AnalysisLimits.MaxDocumentTokens)},
-		{"LANTERN_SEARCH_MAX_DOCUMENT_TERMS", int64(c.AnalysisLimits.MaxDocumentTerms)},
-		{"LANTERN_SEARCH_MAX_LIVE_TERMS", int64(c.AnalysisLimits.MaxLiveTerms)},
-		{"LANTERN_SEARCH_MAX_LIVE_POSTINGS", c.AnalysisLimits.MaxLivePostings},
-		{"LANTERN_SEARCH_MAX_POSITION_ENTRIES", c.AnalysisLimits.MaxPositionEntries},
-		{"LANTERN_SEARCH_COMPACTION_MIN_RETIRED", int64(c.AnalysisLimits.CompactionMinRetired)},
+		{envconfig.SearchTimeoutMS.Key(), c.Timeout.Milliseconds()},
+		{envconfig.SearchMaxQueryBytes.Key(), int64(c.MaxQueryBytes)},
+		{envconfig.SearchMaxQueryTerms.Key(), int64(c.MaxQueryTerms)},
+		{envconfig.SearchMaxDictionaryVisits.Key(), int64(c.MaxDictionaryVisits)},
+		{envconfig.SearchMaxPostingVisits.Key(), int64(c.MaxPostingVisits)},
+		{envconfig.SearchMaxPositionVisits.Key(), int64(c.MaxPositionVisits)},
+		{envconfig.SearchMaxExpirationVisits.Key(), int64(c.MaxExpirationVisits)},
+		{envconfig.SearchMaxInFlight.Key(), int64(c.MaxInFlight)},
+		{envconfig.SearchCursorTTLSeconds.Key(), int64(c.CursorTTL / time.Second)},
+		{envconfig.SearchMaxSessions.Key(), int64(c.MaxSessions)},
+		{envconfig.SearchMaxSessionHits.Key(), int64(c.MaxSessionHits)},
+		{envconfig.SearchMaxSessionBytes.Key(), c.MaxSessionBytes},
+		{envconfig.SearchMaxDocumentBytes.Key(), int64(c.AnalysisLimits.MaxDocumentBytes)},
+		{envconfig.SearchMaxDocumentTokens.Key(), int64(c.AnalysisLimits.MaxDocumentTokens)},
+		{envconfig.SearchMaxDocumentTerms.Key(), int64(c.AnalysisLimits.MaxDocumentTerms)},
+		{envconfig.SearchMaxLiveTerms.Key(), int64(c.AnalysisLimits.MaxLiveTerms)},
+		{envconfig.SearchMaxLivePostings.Key(), c.AnalysisLimits.MaxLivePostings},
+		{envconfig.SearchMaxPositionEntries.Key(), c.AnalysisLimits.MaxPositionEntries},
+		{envconfig.SearchCompactionMinRetired.Key(), int64(c.AnalysisLimits.CompactionMinRetired)},
 	}
 	if c.AnalysisLimits.CompactionRatio <= 1 || math.IsNaN(c.AnalysisLimits.CompactionRatio) || math.IsInf(c.AnalysisLimits.CompactionRatio, 0) {
 		return fmt.Errorf("LANTERN_SEARCH_COMPACTION_RATIO must be greater than 1")

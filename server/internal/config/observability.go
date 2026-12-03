@@ -48,20 +48,20 @@ type ObservabilityConfig struct {
 	BlockProfileRate        int
 }
 
-func loadObservability(reader *envconfig.Reader, metricsDefault string) ObservabilityConfig {
-	level, explicit := reader.LevelWithSource("LANTERN_LOG_LEVEL", slog.LevelInfo)
+func loadObservability(reader *envconfig.Reader, oidc bool) ObservabilityConfig {
+	level, explicit := envconfig.ReadLogLevel(reader)
 	return ObservabilityConfig{
 		LogLevel:                level,
 		LogLevelFromEnvironment: explicit,
-		LogFormat:               reader.String("LANTERN_LOG_FORMAT", "json"),
-		MetricsAddr:             reader.String("LANTERN_METRICS_ADDR", metricsDefault),
-		EnableReflection:        reader.Bool("LANTERN_REFLECTION", true),
-		Version:                 reader.String("LANTERN_VERSION", ""),
-		Commit:                  reader.String("LANTERN_COMMIT", ""),
-		SlowRPCThreshold:        time.Duration(reader.Int("LANTERN_SLOW_RPC_THRESHOLD_MS", 500)) * time.Millisecond,
-		EnablePprof:             reader.Bool("LANTERN_PPROF_ENABLED", false),
-		MutexProfileFraction:    reader.Int("LANTERN_MUTEX_PROFILE_FRACTION", 0),
-		BlockProfileRate:        reader.Int("LANTERN_BLOCK_PROFILE_RATE", 0),
+		LogFormat:               envconfig.LogFormat.Read(reader),
+		MetricsAddr:             envconfig.ReadMetricsAddr(reader, oidc),
+		EnableReflection:        envconfig.Reflection.Read(reader),
+		Version:                 envconfig.Version.Read(reader),
+		Commit:                  envconfig.Commit.Read(reader),
+		SlowRPCThreshold:        time.Duration(envconfig.SlowRPCThresholdMS.Read(reader)) * time.Millisecond,
+		EnablePprof:             envconfig.PprofEnabled.Read(reader),
+		MutexProfileFraction:    envconfig.MutexProfileFraction.Read(reader),
+		BlockProfileRate:        envconfig.BlockProfileRate.Read(reader),
 	}
 }
 
@@ -75,8 +75,8 @@ type TracingConfig struct {
 
 func loadTracing(reader *envconfig.Reader) TracingConfig {
 	return TracingConfig{
-		Enabled:  firstNonEmpty(rawValue(reader, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), rawValue(reader, "OTEL_EXPORTER_OTLP_ENDPOINT")) != "",
-		Protocol: firstNonEmpty(rawValue(reader, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"), rawValue(reader, "OTEL_EXPORTER_OTLP_PROTOCOL"), "grpc"),
+		Enabled:  firstNonEmpty(rawValue(reader, envconfig.OTLPTracesEndpoint), rawValue(reader, envconfig.OTLPEndpoint)) != "",
+		Protocol: firstNonEmpty(rawValue(reader, envconfig.OTLPTracesProtocol), rawValue(reader, envconfig.OTLPProtocol), "grpc"),
 	}
 }
 

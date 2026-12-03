@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -75,7 +76,7 @@ func (e *graphMutationEnvelope) replicationFrameSize() (int, error) {
 }
 
 func graphMutationDigest(item *pb.GraphMutationItem, namespace string) ([32]byte, mutationreceipt.Kind, error) {
-	if item == nil || nilOneofWrapper(item.GetOperation()) || rejectProtoUnknownFields(item.ProtoReflect()) != nil {
+	if item == nil || protoschema.IsNilPointer(item.GetOperation()) || protoschema.RejectUnknownFields(item.ProtoReflect()) != nil {
 		return [32]byte{}, 0, errGraphMutation
 	}
 	var digest [32]byte
@@ -151,8 +152,8 @@ func graphMutationResource(item *pb.GraphMutationItem, namespace string) (mutati
 }
 
 func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
-	if m == nil || m.GetOp() == nil || nilOneofWrapper(m.GetOp().GetOp()) || m.GetOp().GetNoEndpointCreation() || m.GetTombstoneExpiration() != nil ||
-		rejectProtoUnknownFields(m.ProtoReflect()) != nil || validateDataFormat(m.GetNamespaceFormat()) != nil ||
+	if m == nil || m.GetOp() == nil || protoschema.IsNilPointer(m.GetOp().GetOp()) || m.GetOp().GetNoEndpointCreation() || m.GetTombstoneExpiration() != nil ||
+		protoschema.RejectUnknownFields(m.ProtoReflect()) != nil || validateDataFormat(m.GetNamespaceFormat()) != nil ||
 		proto.Size(m) > graphMutationMaxBytes-receiptWALUnionHeaderSize || m.GetSeq() == 0 || len(m.GetOrigin()) != 16 ||
 		m.GetHlc() == nil || m.GetHlc().GetWallNs() <= 0 || !bytes.Equal(m.GetOrigin(), m.GetHlc().GetNodeId()) {
 		return nil, errGraphMutation
@@ -272,7 +273,7 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 func (e *graphMutationEnvelope) validateProjection(projection []*pb.GraphMutationProjection) error {
 	previous := -1
 	for _, effect := range projection {
-		if effect == nil || nilOneofWrapper(effect.GetEffect()) {
+		if effect == nil || protoschema.IsNilPointer(effect.GetEffect()) {
 			return errGraphMutation
 		}
 		i := int(effect.GetItemIndex())
@@ -282,7 +283,7 @@ func (e *graphMutationEnvelope) validateProjection(projection []*pb.GraphMutatio
 		previous = i
 		switch applied := effect.GetEffect().(type) {
 		case *pb.GraphMutationProjection_PutVertex:
-			if e.Receipts[i].Kind != mutationreceipt.PutVertex || applied.PutVertex == nil || nilOneofWrapper(applied.PutVertex.GetOutcome()) {
+			if e.Receipts[i].Kind != mutationreceipt.PutVertex || applied.PutVertex == nil || protoschema.IsNilPointer(applied.PutVertex.GetOutcome()) {
 				return errGraphMutation
 			}
 			outcome := pb.PutOutcome(e.Receipts[i].Result[0])

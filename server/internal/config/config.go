@@ -21,14 +21,14 @@ type Config struct {
 }
 
 // Load reads operational environment values and records primitive parser
-// findings using reader. The composition root supplies the metrics default
-// after it has resolved the authentication mode. Call CheckEnvironment only
+// findings using reader. The authentication mode selects the metrics default.
+// Call CheckEnvironment only
 // after every other Server loader has registered its settings, then Validate.
-func Load(reader *envconfig.Reader, metricsDefault string) Config {
+func Load(reader *envconfig.Reader, oidc bool) Config {
 	return Config{
 		Net:           loadNetwork(reader),
 		RateLimit:     loadRateLimit(reader),
-		Observability: loadObservability(reader, metricsDefault),
+		Observability: loadObservability(reader, oidc),
 		Cache:         loadCache(reader),
 		Shutdown:      loadShutdown(reader),
 		Validation:    loadValidation(reader),

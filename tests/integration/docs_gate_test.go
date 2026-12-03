@@ -154,18 +154,18 @@ func TestPrivateAuthExampleEnvironmentGate(t *testing.T) {
 				t.Setenv(name, strings.Trim(value, "'"))
 			}
 			if mode == "off" {
-				c, err := provider.LoadSecurityConfig()
+				c, err := provider.LoadSecurityConfig(os.Environ())
 				if err != nil || c.Mode != "off" || !reflect.DeepEqual(c, provider.SecurityConfig{Mode: "off"}) {
 					t.Fatal("OFF example must need no authentication provisioning")
 				}
 				if err := os.Unsetenv("LANTERN_AUTH_MODE"); err != nil {
 					t.Fatal(err)
 				}
-				if c, err := provider.LoadSecurityConfig(); err != nil || c.Mode != "off" {
+				if c, err := provider.LoadSecurityConfig(os.Environ()); err != nil || c.Mode != "off" {
 					t.Fatal("omitted mode must preserve default OFF", err)
 				}
 				t.Setenv("LANTERN_SECURITY_CONFIG_JSON", "{}")
-				if _, err := provider.LoadSecurityConfig(); err == nil {
+				if _, err := provider.LoadSecurityConfig(os.Environ()); err == nil {
 					t.Fatal("OFF silently ignored supplied OIDC configuration")
 				}
 				if err := os.Unsetenv("LANTERN_SECURITY_CONFIG_JSON"); err != nil {
@@ -219,13 +219,13 @@ func TestPrivateAuthExampleEnvironmentGate(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Setenv("LANTERN_SECURITY_CONFIG_JSON", string(configured))
-				if _, err := provider.LoadSecurityConfig(); err == nil {
+				if _, err := provider.LoadSecurityConfig(os.Environ()); err == nil {
 					t.Fatal("ordinary OIDC loading initialized absent identity material")
 				}
-				if err := provider.ProvisionSecurity(t.Context(), provider.SecurityProvisionOptions{OperatorDirectory: filepath.Join(root, "operator"), ValidFor: time.Hour}); err != nil {
+				if err := provider.ProvisionSecurity(t.Context(), provider.SecurityProvisionOptions{OperatorDirectory: filepath.Join(root, "operator"), ValidFor: time.Hour}, os.Environ()); err != nil {
 					t.Fatal("documented JSON could not provision disposable private material", err)
 				}
-				c, err := provider.LoadSecurityConfig()
+				c, err := provider.LoadSecurityConfig(os.Environ())
 				if err != nil || c.Mode != "oidc" || c.MaterialRoot != input["material_root"] || c.PersistenceRoot != state || len(c.AuthorityJSON) == 0 || c.HistoricalImage == nil || len(c.Issuers) != 1 || c.Issuers[0].URL != "https://accounts.google.com" || c.TLS.CertPEM == "" || len(c.SecretBindings) != 1 {
 					t.Fatal("same current JSON did not load its separately provisioned identity", err)
 				}
@@ -240,13 +240,13 @@ func TestPrivateAuthExampleEnvironmentGate(t *testing.T) {
 				if err := os.Unsetenv("LANTERN_SECURITY_CONFIG_JSON"); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := provider.LoadSecurityConfig(); err == nil {
+				if _, err := provider.LoadSecurityConfig(os.Environ()); err == nil {
 					t.Fatal("OIDC used persisted material as a missing-config fallback")
 				}
 				t.Setenv("LANTERN_SECURITY_CONFIG_JSON", string(configured))
 			}
 			t.Setenv("LANTERN_SECURITY_PROFILE", "")
-			if _, err := provider.LoadSecurityConfig(); err == nil {
+			if _, err := provider.LoadSecurityConfig(os.Environ()); err == nil {
 				t.Fatal("retired profile must be rejected even when empty")
 			}
 		})

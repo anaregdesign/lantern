@@ -711,7 +711,7 @@ func TestDurableReceiptBackupSchedule_RealConnectWire(t *testing.T) {
 	t.Setenv("LANTERN_BACKUP_INSTANCE_ID", "receipt-wire-owner")
 	t.Setenv("LANTERN_BACKUP_RESTORE_ON_START", "false")
 
-	cfg, err := provider.NewConfig()
+	cfg, err := provider.NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -831,7 +831,7 @@ func TestReceiptProviderGraphMutationPreservesSearchRollbackAndRestart_RealConne
 	t.Setenv("LANTERN_RECEIPT_MAX_ENTRIES", "32")
 	t.Setenv("LANTERN_RECEIPT_MAX_BYTES", "1048576")
 	t.Setenv("LANTERN_NODE_ID", strings.Repeat("51", 16))
-	cfg, err := provider.NewConfig()
+	cfg, err := provider.NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1045,7 +1045,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 			rcfg := clusterRecoveryReceiptConfig(directory, node)
 			t.Setenv("LANTERN_NODE_ID", hex.EncodeToString(node[:]))
 			t.Setenv("LANTERN_RECEIPT_EPOCH", hex.EncodeToString(rcfg.Receipt.Epoch[:]))
-			cfg, err := provider.NewConfig()
+			cfg, err := provider.NewConfig(os.Environ())
 			if err != nil {
 				return nil, err
 			}

@@ -23,7 +23,7 @@ func TestCheckEnvironment(t *testing.T) {
 			t.Setenv("LANTERN_PORT", "not-a-number")
 			t.Setenv("LANTERN_PROT", "do-not-log-this-value")
 			reader := envconfig.NewReader(os.Environ())
-			cfg := Load(reader, ":9090")
+			cfg := Load(reader, false)
 			if cfg.Net.Port != 6380 {
 				t.Fatalf("malformed port = %d, want default", cfg.Net.Port)
 			}
@@ -51,7 +51,7 @@ func TestCheckEnvironment(t *testing.T) {
 		t.Setenv("LANTERN_MCP_AGENT_ID", "agent")
 		t.Setenv("LANTERN_TOKEN", "client-secret")
 		reader := envconfig.NewReader(os.Environ())
-		Load(reader, ":9090")
+		Load(reader, false)
 		var output bytes.Buffer
 		if err := CheckEnvironment(reader, slog.New(slog.NewJSONHandler(&output, nil))); err != nil {
 			t.Fatalf("foreign settings rejected: %v", err)

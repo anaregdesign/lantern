@@ -191,7 +191,7 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 			if len(raw) != 0 && len(raw) != len(id) {
 				return false
 			}
-			id = contribIDFromBytes(raw)
+			id = graphcache.ContribIDFromBytes(raw)
 		}
 		if id.IsZero() {
 			if count != 1 {

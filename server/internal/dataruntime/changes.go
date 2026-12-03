@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
@@ -67,7 +68,7 @@ func (h *ChangeService) Watch(ctx context.Context, req *pb.WatchChangesRequest, 
 }
 
 func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, stream Sender[pb.WatchChangesResponse]) (resultErr error) {
-	if req == nil || rejectProtoUnknownFields(req.ProtoReflect()) != nil || len(req.GetPrefix()) > 1024 || !utf8.ValidString(req.GetPrefix()) ||
+	if req == nil || protoschema.RejectUnknownFields(req.ProtoReflect()) != nil || len(req.GetPrefix()) > 1024 || !utf8.ValidString(req.GetPrefix()) ||
 		(req.GetProjection() != pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY && req.GetProjection() != pb.ChangeProjection_CHANGE_PROJECTION_VALUE) ||
 		(req.GetBootstrap() == (len(req.GetCursor()) != 0)) {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid change request"))

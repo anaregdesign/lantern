@@ -10,12 +10,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"github.com/anaregdesign/lantern/server/internal/membershippublisher"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/server/internal/membershippublisher"
 
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
@@ -37,7 +38,7 @@ func TestProvisionedDataTrustRejectsSignedSubstitutionBeforeInitialization(t *te
 				}
 				intent, _ := json.Marshal(setup)
 				t.Setenv("LANTERN_SECURITY_CONFIG_JSON", string(intent))
-				if err := ProvisionSecurity(t.Context(), options); err != nil {
+				if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 					t.Fatal(err)
 				}
 				node := filepath.Join(provisioningTestMaterialRoot(t), "nodes", "node-1")
@@ -146,7 +147,7 @@ func TestProvisionedDataTrustRejectsSignedSubstitutionBeforeInitialization(t *te
 
 func TestProvisionedDataTrustAllowsOnlySameOriginalTrustRenewal(t *testing.T) {
 	options := provisioningTestOptions(t)
-	if err := ProvisionSecurity(t.Context(), options); err != nil {
+	if err := ProvisionSecurity(t.Context(), options, os.Environ()); err != nil {
 		t.Fatal(err)
 	}
 	config, err := loadSecurityConfigJSON(testEnvironmentReader(), os.Getenv("LANTERN_SECURITY_CONFIG_JSON"))

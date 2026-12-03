@@ -308,7 +308,7 @@ func TestAuth_ModePreflightAndAnonymousConnect(t *testing.T) {
 			if explicit {
 				t.Setenv("LANTERN_AUTH_MODE", "off")
 			}
-			cfg, err := provider.NewConfig()
+			cfg, err := provider.NewConfig(os.Environ())
 			if err != nil || cfg.Security.Mode != "off" {
 				t.Fatalf("anonymous config: %v", err)
 			}
@@ -330,11 +330,11 @@ func TestAuth_ModePreflightAndAnonymousConnect(t *testing.T) {
 	}
 	t.Run("OIDC settings never fall through to OFF", func(t *testing.T) {
 		t.Setenv("LANTERN_OIDC_ADMIN_ISSUER", "https://idp.example")
-		if cfg, err := provider.NewConfig(); err == nil || cfg != nil {
+		if cfg, err := provider.NewConfig(os.Environ()); err == nil || cfg != nil {
 			t.Fatal("partial OIDC configuration produced an anonymous serving config")
 		}
 		t.Setenv("LANTERN_AUTH_MODE", "oidc")
-		if cfg, err := provider.NewConfig(); err == nil || cfg != nil {
+		if cfg, err := provider.NewConfig(os.Environ()); err == nil || cfg != nil {
 			t.Fatalf("incomplete OIDC configuration: %v", err)
 		}
 	})

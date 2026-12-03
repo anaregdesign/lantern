@@ -21,7 +21,7 @@ var foreignEnvPrefixes = []string{"LANTERN_MCP_", "LANTERN_TOKEN"}
 // the complete env contract at this point. It reports through the bootstrap
 // logger supplied by the composition root and fails only under LANTERN_STRICT_CONFIG.
 func CheckEnvironment(reader *envconfig.Reader, log *slog.Logger) error {
-	strict := reader.Bool("LANTERN_STRICT_CONFIG", false)
+	strict := envconfig.StrictConfig.Read(reader)
 
 	findings := reader.Findings()
 	for _, f := range findings {

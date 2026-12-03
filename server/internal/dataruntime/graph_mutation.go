@@ -11,6 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,7 +27,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	observation.mark(ctx, "operation_budget")
-	if request == nil || request.GetReceiptContext() == nil || proto.Size(request) > graphMutationMaxBytes || rejectProtoUnknownFields(request.ProtoReflect()) != nil {
+	if request == nil || request.GetReceiptContext() == nil || proto.Size(request) > graphMutationMaxBytes || protoschema.RejectUnknownFields(request.ProtoReflect()) != nil {
 		return nil, invalidReceiptRequest(errGraphMutation)
 	}
 	vertexCount, err := validateGraphMutationItems(request.GetItems(), s.namespaceFormat, nil)

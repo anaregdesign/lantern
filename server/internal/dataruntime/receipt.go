@@ -13,6 +13,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
@@ -116,7 +117,7 @@ func (s *Executor) GetReceiptCapability(ctx context.Context, req *pb.GetReceiptC
 	if req == nil {
 		req = &pb.GetReceiptCapabilityRequest{}
 	}
-	if err := rejectProtoUnknownFields(req.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(req.ProtoReflect()); err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
 	runtime, release, err := s.acquirePublicReceiptRuntime()
@@ -172,7 +173,7 @@ func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptSta
 	if req == nil {
 		req = &pb.GetReceiptStatusesRequest{}
 	}
-	if err := rejectProtoUnknownFields(req.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(req.ProtoReflect()); err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
 	rawIDs := req.GetOperationIds()
@@ -369,7 +370,7 @@ func (s *Executor) GetReceiptStatus(ctx context.Context, req *pb.GetReceiptStatu
 	if req == nil {
 		req = &pb.GetReceiptStatusRequest{}
 	}
-	if err := rejectProtoUnknownFields(req.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(req.ProtoReflect()); err != nil {
 		return nil, invalidReceiptRequest(err)
 	}
 	resp, err := s.GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{

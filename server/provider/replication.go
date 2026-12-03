@@ -59,17 +59,17 @@ func NewReplicationConfig(c *Config) ReplicationConfig { return c.Replication }
 // from NewConfig so all env reads remain colocated.
 func loadMutationLogConfig(reader *envconfig.Reader) MutationLogConfig {
 	return MutationLogConfig{
-		Capacity:         reader.Int("LANTERN_MUTATION_LOG_CAPACITY", 100_000),
-		SubscriberBuffer: reader.Int("LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER", 512),
+		Capacity:         envconfig.MutationLogCapacity.Read(reader),
+		SubscriberBuffer: envconfig.MutationLogSubscriberBuffer.Read(reader),
 	}
 }
 
 // loadReplicationConfig reads ReplicationConfig from the environment. Called
 // from NewConfig so all env reads remain colocated.
 func loadReplicationConfig(reader *envconfig.Reader) ReplicationConfig {
-	ttl := reader.Duration("LANTERN_TOMBSTONE_TTL", 365*24*time.Hour) // 1 year
+	ttl := envconfig.TombstoneTTL.Read(reader) // 1 year
 	var id hlc.NodeID
-	raw := strings.TrimSpace(reader.String("LANTERN_NODE_ID", ""))
+	raw := strings.TrimSpace(envconfig.NodeID.Read(reader))
 	cfg := ReplicationConfig{TombstoneTTL: ttl, nodeIDExplicit: raw != ""}
 	if raw != "" {
 		b, err := hex.DecodeString(strings.TrimPrefix(raw, "0x"))
@@ -77,7 +77,7 @@ func loadReplicationConfig(reader *envconfig.Reader) ReplicationConfig {
 			copy(cfg.NodeID[:], b)
 		}
 		if cfg.NodeID == (hlc.NodeID{}) {
-			reader.Malformed("LANTERN_NODE_ID", raw, "must be 32 hex characters and nonzero")
+			reader.Malformed(envconfig.NodeID.Key(), raw, "must be 32 hex characters and nonzero")
 		}
 	}
 	return cfg

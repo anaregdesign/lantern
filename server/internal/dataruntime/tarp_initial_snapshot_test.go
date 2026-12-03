@@ -3837,7 +3837,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 				t.Fatalf("sender did not seal the Reset's implicit causal barrier: %v", barrier)
 			}
 			wire := edge.GetContributions()[0]
-			if !contribIDFromBytes(wire.GetContribId()).IsZero() || hlcFromProto(wire.GetHlc()) != after.HLC ||
+			if !graphcache.ContribIDFromBytes(wire.GetContribId()).IsZero() || hlcFromProto(wire.GetHlc()) != after.HLC ||
 				math.Float32bits(wire.GetWeight()) != math.Float32bits(after.Weight) {
 				t.Fatalf("wrong protected Reset wire identity: %v", wire)
 			}

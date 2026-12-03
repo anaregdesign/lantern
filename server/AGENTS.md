@@ -35,10 +35,12 @@ in the root module instead of under `server/`.
   `NewListener` takes `NetConfig` plus the private runtime-certification
   marker), not the aggregate `*Config`. Keep that SRP invariant when
   adding providers; only `App`/`main` may hold `*Config` because they observe multiple
-  slices. Ordinary operational values, defaults and semantic validation live in
-  `internal/config/`; primitive parsing, immutable input snapshots and per-load diagnostics live
-  in `internal/envconfig/`. `provider.NewConfig` completes all loaders before the
-  unknown-key/strict sweep. Runtime material and private ownership certification
+  slices. `cmd/commandenv/environment.go` captures the live process input.
+  `internal/envconfig/schema.go` owns setting names, parser kinds, defaults, and
+  operator descriptions. The same package owns immutable snapshots and per-load
+  diagnostics. `internal/config` owns typed operational values and semantic
+  validation. `provider.NewConfig` takes explicit input and completes all
+  loaders before the unknown-key/strict sweep. Runtime material and private ownership certification
   remain provider/security concerns, including the cache namespace selection.
 - `provider.NewServingRuntime` opens the node-owned Tarp database in graph-only
   or receipt mode. Restore the active graph generation, derived indexes, relay

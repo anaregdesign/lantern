@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -29,7 +30,7 @@ type tarpSnapshotReader struct {
 	format    pb.SnapshotFormat
 	maxFrame  int
 	namespace string
-	bounds    receiptSnapshotCausalBounds
+	bounds    receiptsnapshot.CausalBounds
 }
 
 func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
@@ -46,7 +47,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		maxFrame = s.frames.maxBytes
 	}
 	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-		maxFrame = min(maxFrame, receiptSnapshotMaxFrameBytes)
+		maxFrame = min(maxFrame, receiptsnapshot.MaxFrameBytes)
 	}
 	if requestedFrameBytes > 0 {
 		maxFrame = int(min(uint64(maxFrame), uint64(requestedFrameBytes)))
@@ -116,11 +117,12 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err = ledger.prepareFrames(ctx, &header, footer, origins); err != nil {
 			return err
 		}
-		reader.bounds.cutoff = hlcFromProto(header.CutoffHlc)
-		reader.bounds.originLast, err = validateReceiptSnapshotOrigins(&header, origins, reader.bounds.cutoff)
+		cutoff := hlcFromProto(header.CutoffHlc)
+		originLast, err := validateReceiptSnapshotOrigins(&header, origins, cutoff)
 		if err != nil {
 			return err
 		}
+		reader.bounds = receiptsnapshot.NewCausalBounds(cutoff, originLast)
 		// Fail before the header on invalid stored graph rows. The second
 		// pass walks exactly the same immutable rows and expiry sample.
 		if err = reader.body(ctx, func(*pb.SnapshotResponse) error { return nil }); err != nil {
@@ -213,7 +215,7 @@ func (r *tarpSnapshotReader) body(ctx context.Context, send func(*pb.SnapshotRes
 			}
 			k, h := row.Key, hlcToProto(row.Floor.HLC)
 			if r.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-				if _, ok := r.bounds.parse(h); !ok {
+				if _, ok := r.bounds.Parse(h); !ok {
 					return errors.New("invalid Snapshot floor HLC")
 				}
 			}
@@ -289,11 +291,11 @@ func (r *tarpSnapshotReader) sendVertices(ctx context.Context, emit func(*pb.Sna
 		data := snapshotVertexValue(row.Key, v.Value, v.Expiration)
 		item := &pb.SnapshotVertex{Vertex: data, Hlc: hlcToProto(v.HLC)}
 		if r.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-			if !validReceiptSnapshotVertexValue(data) || !validOptionalReceiptSnapshotTimestamp(data.GetExpiration()) {
+			if !receiptsnapshot.ValidVertex(data) {
 				return errors.New("invalid stored Snapshot Vertex")
 			}
 			if item.Hlc != nil {
-				if _, ok := r.bounds.parse(item.Hlc); !ok {
+				if _, ok := r.bounds.Parse(item.Hlc); !ok {
 					return errors.New("invalid stored Snapshot Vertex HLC")
 				}
 			}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 )
 
@@ -57,7 +58,7 @@ func prepareListenerLaunch(ctx context.Context, cancel context.CancelFunc) (*lis
 	}
 	// The complete launch environment replaces inherited Lantern settings;
 	// application env validation and every existing certification still run.
-	for _, entry := range os.Environ() {
+	for _, entry := range commandenv.Capture() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(strings.ToUpper(key), "LANTERN_") {
 			_ = os.Unsetenv(key)

@@ -40,7 +40,7 @@ func TestNewConfigOperationalComposition(t *testing.T) {
 		} {
 			t.Setenv(key, value)
 		}
-		cfg, err := NewConfig()
+		cfg, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("valid settings from both layers were rejected: %v", err)
 		}
@@ -62,7 +62,7 @@ func TestNewConfigOperationalComposition(t *testing.T) {
 		if err := os.Unsetenv("LANTERN_METRICS_ADDR"); err != nil {
 			t.Fatal(err)
 		}
-		off, err := NewConfig()
+		off, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("OFF config: %v", err)
 		}
@@ -72,7 +72,7 @@ func TestNewConfigOperationalComposition(t *testing.T) {
 		for _, address := range []string{"", "127.0.0.1:9393"} {
 			t.Setenv("LANTERN_METRICS_ADDR", address)
 
-			cfg, err := NewConfig()
+			cfg, err := NewConfig(os.Environ())
 			if err != nil {
 				t.Fatalf("explicit metrics setting: %v", err)
 			}
@@ -92,7 +92,7 @@ func TestNewConfigValidation(t *testing.T) {
 	t.Run("GC edge budget loads and rejects a negative value", func(t *testing.T) {
 
 		t.Setenv("LANTERN_GC_EDGE_BUDGET", "5000")
-		cfg, err := NewConfig()
+		cfg, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("NewConfig: %v", err)
 		}
@@ -101,7 +101,7 @@ func TestNewConfigValidation(t *testing.T) {
 		}
 
 		t.Setenv("LANTERN_GC_EDGE_BUDGET", "-1")
-		if _, err := NewConfig(); err == nil || !strings.Contains(err.Error(), "LANTERN_GC_EDGE_BUDGET") {
+		if _, err := NewConfig(os.Environ()); err == nil || !strings.Contains(err.Error(), "LANTERN_GC_EDGE_BUDGET") {
 			t.Fatalf("NewConfig error = %v, want negative-budget rejection", err)
 		}
 	})
@@ -145,7 +145,7 @@ func TestNewConfigValidation(t *testing.T) {
 		} {
 			t.Setenv(key, "")
 		}
-		cfg, err := NewConfig()
+		cfg, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("NewConfig: %v", err)
 		}
@@ -167,7 +167,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_STRICT_CONFIG", "false")
 		t.Setenv("LANTERN_PORT", "not-a-number")
-		cfg, err := NewConfig()
+		cfg, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("NewConfig: %v", err)
 		}
@@ -180,7 +180,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_MAX_VERTEX_CAUSAL_ENTRIES", "123")
 		t.Setenv("LANTERN_MAX_EDGE_CAUSAL_ENTRIES", "456")
-		cfg, err := NewConfig()
+		cfg, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("NewConfig: %v", err)
 		}
@@ -190,7 +190,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_MAX_VERTEX_CAUSAL_ENTRIES", "")
 		t.Setenv("LANTERN_MAX_EDGE_CAUSAL_ENTRIES", "")
-		defaults, err := NewConfig()
+		defaults, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("NewConfig defaults: %v", err)
 		}
@@ -206,7 +206,7 @@ func TestNewConfigValidation(t *testing.T) {
 		t.Run("causal metadata budget rejects negative "+key, func(t *testing.T) {
 
 			t.Setenv(key, "-1")
-			_, err := NewConfig()
+			_, err := NewConfig(os.Environ())
 			if err == nil || !strings.Contains(err.Error(), key) {
 				t.Fatalf("NewConfig error = %v, want unconditional rejection naming %s", err, key)
 			}
@@ -217,7 +217,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_STRICT_CONFIG", "true")
 		t.Setenv("LANTERN_PORT", "not-a-number")
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil {
 			t.Fatal("NewConfig accepted a malformed value under strict mode")
 		}
@@ -230,7 +230,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_STRICT_CONFIG", "true")
 		t.Setenv("LANTERN_PROT", "6381") // typo of LANTERN_PORT
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil {
 			t.Fatal("NewConfig accepted an unknown LANTERN_* variable under strict mode")
 		}
@@ -246,7 +246,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_STRICT_CONFIG", "true")
 		t.Setenv("LANTERN_MCP_AGENT_ID", "agent-a")
-		if _, err := NewConfig(); err != nil {
+		if _, err := NewConfig(os.Environ()); err != nil {
 			t.Fatalf("NewConfig rejected a foreign-namespace variable: %v", err)
 		}
 	})
@@ -255,7 +255,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_STRICT_CONFIG", "true")
 		t.Setenv("LANTERN_NODE_ID", "zz-not-hex")
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil {
 			t.Fatal("NewConfig accepted a malformed LANTERN_NODE_ID under strict mode")
 		}
@@ -271,7 +271,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_STRICT_CONFIG", "false")
 		t.Setenv("LANTERN_SEARCH_DEFAULT_MODE", "min_shold") // typo of min-should
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil {
 			t.Fatal("NewConfig accepted an unrecognised LANTERN_SEARCH_DEFAULT_MODE")
 		}
@@ -287,7 +287,7 @@ func TestNewConfigValidation(t *testing.T) {
 		for _, mode := range []string{"any", "all", "min-should", "minshould", "min_should", "ALL", ""} {
 
 			t.Setenv("LANTERN_SEARCH_DEFAULT_MODE", mode)
-			if _, err := NewConfig(); err != nil {
+			if _, err := NewConfig(os.Environ()); err != nil {
 				t.Fatalf("NewConfig rejected DEFAULT_MODE=%q: %v", mode, err)
 			}
 		}
@@ -295,7 +295,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 	t.Run("search work limits default to finite positive values", func(t *testing.T) {
 
-		cfg, err := NewConfig()
+		cfg, err := NewConfig(os.Environ())
 		if err != nil {
 			t.Fatalf("NewConfig: %v", err)
 		}
@@ -336,7 +336,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 			t.Setenv("LANTERN_STRICT_CONFIG", "false")
 			t.Setenv(key, "0")
-			_, err := NewConfig()
+			_, err := NewConfig(os.Environ())
 			if err == nil || !strings.Contains(err.Error(), key) {
 				t.Fatalf("NewConfig error = %v, want unconditional rejection naming %s", err, key)
 			}
@@ -346,7 +346,7 @@ func TestNewConfigValidation(t *testing.T) {
 	t.Run("search compaction ratio must exceed one", func(t *testing.T) {
 
 		t.Setenv("LANTERN_SEARCH_COMPACTION_RATIO", "1")
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil || !strings.Contains(err.Error(), "LANTERN_SEARCH_COMPACTION_RATIO") {
 			t.Fatalf("NewConfig error = %v", err)
 		}
@@ -356,7 +356,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_SEARCH_MAX_QUERY_BYTES", "4")
 		t.Setenv("LANTERN_SEARCH_MAX_QUERY_TERMS", "5")
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil || !strings.Contains(err.Error(), "MAX_QUERY_TERMS") || !strings.Contains(err.Error(), "MAX_QUERY_BYTES") {
 			t.Fatalf("NewConfig error = %v, want cap-relationship rejection", err)
 		}
@@ -366,7 +366,7 @@ func TestNewConfigValidation(t *testing.T) {
 
 		t.Setenv("LANTERN_SEARCH_MAX_LIMIT", "100")
 		t.Setenv("LANTERN_SEARCH_MAX_SESSION_HITS", "100")
-		_, err := NewConfig()
+		_, err := NewConfig(os.Environ())
 		if err == nil || !strings.Contains(err.Error(), "MAX_SESSION_HITS") || !strings.Contains(err.Error(), "MAX_LIMIT") {
 			t.Fatalf("NewConfig error = %v, want session/page relationship rejection", err)
 		}
@@ -429,5 +429,17 @@ func TestLoadConfigIndependentContexts(t *testing.T) {
 				t.Fatalf("independent load = %v, error = %v, findings = %v", cfg, err, reader.Findings())
 			}
 		})
+	}
+}
+
+func TestNewConfigUsesOnlyCapturedSettings(t *testing.T) {
+	t.Setenv("LANTERN_PORT", "7001")
+	t.Setenv("LANTERN_UNRECOGNIZED_PROCESS_SETTING", "1")
+	cfg, err := NewConfig([]string{"LANTERN_PORT=7002", "LANTERN_STRICT_CONFIG=true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Net.Port; got != 7002 {
+		t.Fatalf("port = %d, want the captured input 7002", got)
 	}
 }

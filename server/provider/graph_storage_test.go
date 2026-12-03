@@ -32,7 +32,7 @@ func TestGraphStoreRequiredRestoreNeedsInitializedLanternManifest(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Setenv("LANTERN_DATA_DIR", dir)
-	config, err := NewConfig()
+	config, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestGraphStoreRequiredRestoreNeedsInitializedLanternManifest(t *testing.T) 
 func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
 	t.Setenv("LANTERN_NODE_ID", "")
-	config, err := NewConfig()
+	config, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 func TestGraphStoreProductionSearchReopensWithoutRAMPostings(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "graph")
 	t.Setenv("LANTERN_DATA_DIR", dir)
-	config, err := NewConfig()
+	config, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -90,59 +90,53 @@ type ValidationLimits struct {
 
 func loadCache(reader *envconfig.Reader) CacheConfig {
 	return CacheConfig{
-		DataDir:                reader.String("LANTERN_DATA_DIR", "tarp.db"),
-		TTL:                    time.Duration(reader.Int("LANTERN_DEFAULT_TTL_SECONDS", 60)) * time.Second,
-		GCInterval:             time.Duration(reader.Int("LANTERN_GC_INTERVAL_SECONDS", 60)) * time.Second,
-		GCEdgeBudget:           reader.Int("LANTERN_GC_EDGE_BUDGET", 0),
-		MaxVertices:            reader.Int("LANTERN_MAX_VERTICES", 0),
-		MaxEdges:               reader.Int("LANTERN_MAX_EDGES", 0),
-		MaxVertexCausalEntries: reader.Int("LANTERN_MAX_VERTEX_CAUSAL_ENTRIES", 0),
-		MaxEdgeCausalEntries:   reader.Int("LANTERN_MAX_EDGE_CAUSAL_ENTRIES", 0),
+		DataDir:                envconfig.DataDir.Read(reader),
+		TTL:                    time.Duration(envconfig.DefaultTTLSeconds.Read(reader)) * time.Second,
+		GCInterval:             time.Duration(envconfig.GCIntervalSeconds.Read(reader)) * time.Second,
+		GCEdgeBudget:           envconfig.GCEdgeBudget.Read(reader),
+		MaxVertices:            envconfig.MaxVertices.Read(reader),
+		MaxEdges:               envconfig.MaxEdges.Read(reader),
+		MaxVertexCausalEntries: envconfig.MaxVertexCausalEntries.Read(reader),
+		MaxEdgeCausalEntries:   envconfig.MaxEdgeCausalEntries.Read(reader),
 	}
 }
 
 func loadValidation(reader *envconfig.Reader) ValidationLimits {
 	return ValidationLimits{
-		MaxKeyLen:         reader.Int("LANTERN_MAX_KEY_LEN", 1024),
-		MaxBatchSize:      reader.Int("LANTERN_MAX_BATCH_SIZE", 10000),
-		IlluminateMaxStep: reader.Int("LANTERN_ILLUMINATE_MAX_STEP", 16),
-		IlluminateMaxK:    reader.Int("LANTERN_ILLUMINATE_MAX_K", 1024),
+		MaxKeyLen:         envconfig.MaxKeyLen.Read(reader),
+		MaxBatchSize:      envconfig.MaxBatchSize.Read(reader),
+		IlluminateMaxStep: envconfig.IlluminateMaxStep.Read(reader),
+		IlluminateMaxK:    envconfig.IlluminateMaxK.Read(reader),
 	}
 }
 
 func loadScan(reader *envconfig.Reader) ScanConfig {
 	return ScanConfig{
-		ScanDefaultLimit:           reader.Uint32("LANTERN_SCAN_DEFAULT_LIMIT", 1000),
-		ScanMaxLimit:               reader.Uint32("LANTERN_SCAN_MAX_LIMIT", 10000),
-		DeleteByPrefixDefaultLimit: reader.Uint32("LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT", 10000),
-		DeleteByPrefixMaxLimit:     reader.Uint32("LANTERN_DELETE_BY_PREFIX_MAX_LIMIT", 100000),
+		ScanDefaultLimit:           envconfig.ScanDefaultLimit.Read(reader),
+		ScanMaxLimit:               envconfig.ScanMaxLimit.Read(reader),
+		DeleteByPrefixDefaultLimit: envconfig.DeleteByPrefixDefaultLimit.Read(reader),
+		DeleteByPrefixMaxLimit:     envconfig.DeleteByPrefixMaxLimit.Read(reader),
 	}
 }
 
 func loadTraversal(reader *envconfig.Reader) TraversalConfig {
-	const (
-		defaultTimeoutMS      = 5_000
-		defaultMaxPushes      = 1_000_000
-		defaultMaxTouchedEdge = 10_000_000
-		defaultMaxResults     = 1_024
-	)
-	timeoutMS := reader.Int("LANTERN_TRAVERSAL_TIMEOUT_MS", defaultTimeoutMS)
+	timeoutMS := envconfig.TraversalTimeoutMS.Read(reader)
 	if timeoutMS < 0 {
-		reader.Malformed("LANTERN_TRAVERSAL_TIMEOUT_MS", fmt.Sprint(timeoutMS), "must be zero or a positive millisecond duration")
-		timeoutMS = defaultTimeoutMS
+		reader.Malformed(envconfig.TraversalTimeoutMS.Key(), fmt.Sprint(timeoutMS), "must be zero or a positive millisecond duration")
+		timeoutMS = envconfig.TraversalTimeoutMS.Default()
 	}
-	positive := func(key string, def int) int {
-		v := reader.Int(key, def)
+	positive := func(setting envconfig.Setting[int]) int {
+		v := setting.Read(reader)
 		if v <= 0 {
-			reader.Malformed(key, fmt.Sprint(v), "must be positive")
-			return def
+			reader.Malformed(setting.Key(), fmt.Sprint(v), "must be positive")
+			return setting.Default()
 		}
 		return v
 	}
 	return TraversalConfig{
 		Timeout:         time.Duration(timeoutMS) * time.Millisecond,
-		MaxPushes:       positive("LANTERN_TRAVERSAL_MAX_PUSHES", defaultMaxPushes),
-		MaxTouchedEdges: positive("LANTERN_TRAVERSAL_MAX_TOUCHED_EDGES", defaultMaxTouchedEdge),
-		MaxResults:      positive("LANTERN_TRAVERSAL_MAX_RESULTS", defaultMaxResults),
+		MaxPushes:       positive(envconfig.TraversalMaxPushes),
+		MaxTouchedEdges: positive(envconfig.TraversalMaxTouchedEdges),
+		MaxResults:      positive(envconfig.TraversalMaxResults),
 	}
 }

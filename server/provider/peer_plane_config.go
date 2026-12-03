@@ -21,25 +21,26 @@ type PeerPlaneConfig struct {
 }
 
 func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy PeerConfig) (PeerPlaneConfig, error) {
-	known := map[string]bool{}
-	names := []string{"LANTERN_PEER_LISTEN_ADDR", "LANTERN_PEER_DEPLOYMENT", "LANTERN_PEER_MEMBERSHIP_MODE", "LANTERN_PEER_MEMBERSHIP_FILE", "LANTERN_PEER_MEMBERSHIP_STATE_FILE", "LANTERN_PEER_OPERATOR_PUBLIC_KEY_FILE", "LANTERN_PEER_WORKLOAD_ID", "LANTERN_PEER_CERT_FILE", "LANTERN_PEER_KEY_FILE", "LANTERN_PEER_TRUST_CA_FILE"}
-	values := make(map[string]string, len(names))
+	settings := []envconfig.Setting[string]{
+		envconfig.PeerListenAddr, envconfig.PeerDeployment, envconfig.PeerMembershipMode,
+		envconfig.PeerMembershipFile, envconfig.PeerMembershipStateFile, envconfig.PeerOperatorPublicKeyFile,
+		envconfig.PeerWorkloadID, envconfig.PeerCertFile, envconfig.PeerKeyFile, envconfig.PeerTrustCAFile,
+	}
+	values := make(map[string]string, len(settings))
 	configured := false
-	for _, name := range names {
-		known[name] = true
-		values[name] = reader.String(name, "")
-		if _, set := reader.LookupEnv(name); set {
+	for _, setting := range settings {
+		values[setting.Key()] = setting.Read(reader)
+		if _, set := reader.LookupEnv(setting.Key()); set {
 			configured = true
 		}
 	}
-	for _, setting := range reader.Environ() {
-		name, _, _ := strings.Cut(setting, "=")
+	for name := range reader.Names() {
 		upper := strings.ToUpper(name)
 		if auth.ProvisionedPeer != nil && (strings.HasPrefix(upper, "LANTERN_PEER_") || upper == "LANTERN_PEERS") {
 			return PeerPlaneConfig{}, errors.New("provisioned peer trust cannot be combined with peer environment settings")
 		}
 		if strings.HasPrefix(upper, "LANTERN_PEER_MEMBERSHIP_") || strings.HasPrefix(upper, "LANTERN_PEER_WORKLOAD_") || strings.HasPrefix(upper, "LANTERN_PEER_OPERATOR_") || strings.HasPrefix(upper, "LANTERN_PEER_TRUST_") {
-			if !known[name] {
+			if _, known := values[name]; !known {
 				return PeerPlaneConfig{}, errors.New("unknown private peer setting")
 			}
 		}
@@ -68,21 +69,21 @@ func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy P
 	if legacyPeerConfigured(legacy) {
 		return PeerPlaneConfig{}, errors.New("signed membership cannot be combined with legacy peer origins, discovery or credentials")
 	}
-	for _, name := range names {
-		if values[name] == "" {
+	for _, setting := range settings {
+		if values[setting.Key()] == "" {
 			return PeerPlaneConfig{}, errors.New("private peer configuration must be complete")
 		}
 	}
-	raw := values["LANTERN_PEER_DEPLOYMENT"]
+	raw := values[envconfig.PeerDeployment.Key()]
 	id, err := hex.DecodeString(raw)
 	if err != nil || len(id) != 16 || raw != hex.EncodeToString(id) {
 		return PeerPlaneConfig{}, errors.New("peer deployment must be 32 lowercase hexadecimal characters")
 	}
-	cfg := PeerPlaneConfig{ListenAddress: values["LANTERN_PEER_LISTEN_ADDR"], Identity: PeerIdentityConfig{
+	cfg := PeerPlaneConfig{ListenAddress: values[envconfig.PeerListenAddr.Key()], Identity: PeerIdentityConfig{
 		AuthMode:  auth.Mode,
-		StateMode: values["LANTERN_PEER_MEMBERSHIP_MODE"], StateFile: values["LANTERN_PEER_MEMBERSHIP_STATE_FILE"],
-		ManifestFile: values["LANTERN_PEER_MEMBERSHIP_FILE"], OperatorKeyFile: values["LANTERN_PEER_OPERATOR_PUBLIC_KEY_FILE"],
-		SelfIdentity: values["LANTERN_PEER_WORKLOAD_ID"], CertFile: values["LANTERN_PEER_CERT_FILE"], KeyFile: values["LANTERN_PEER_KEY_FILE"], CAFile: values["LANTERN_PEER_TRUST_CA_FILE"],
+		StateMode: values[envconfig.PeerMembershipMode.Key()], StateFile: values[envconfig.PeerMembershipStateFile.Key()],
+		ManifestFile: values[envconfig.PeerMembershipFile.Key()], OperatorKeyFile: values[envconfig.PeerOperatorPublicKeyFile.Key()],
+		SelfIdentity: values[envconfig.PeerWorkloadID.Key()], CertFile: values[envconfig.PeerCertFile.Key()], KeyFile: values[envconfig.PeerKeyFile.Key()], CAFile: values[envconfig.PeerTrustCAFile.Key()],
 	}}
 	copy(cfg.Identity.Deployment[:], id)
 	return bindPeerPlaneAuthority(auth, cfg)

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 )
 
 // fixtureProcess owns a production child and its private diagnostic log.
@@ -73,8 +74,9 @@ func fixtureEnvironment(node fixtureNode, overrides map[string]string) ([]string
 		}
 		native[key] = value
 	}
-	result := make([]string, 0, len(os.Environ())+len(native))
-	for _, entry := range os.Environ() {
+	environment := commandenv.Capture()
+	result := make([]string, 0, len(environment)+len(native))
+	for _, entry := range environment {
 		key, _, _ := strings.Cut(entry, "=")
 		if !strings.HasPrefix(strings.ToUpper(key), "LANTERN_") {
 			result = append(result, entry)

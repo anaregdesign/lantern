@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/edgeweight"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -92,7 +93,7 @@ func receiptEdgeAddDigest(edge *pb.Edge, contribID graphcache.ContribID, namespa
 	if err := validateDurableGraphExpiration("Edge Add", edge.GetExpiration()); err != nil {
 		return [32]byte{}, err
 	}
-	if err := rejectProtoUnknownFields(edge.ProtoReflect()); err != nil {
+	if err := protoschema.RejectUnknownFields(edge.ProtoReflect()); err != nil {
 		return [32]byte{}, fmt.Errorf("edge Add %w", err)
 	}
 	canonical := make([]byte, 0, 66+len(edge.GetTail())+len(edge.GetHead()))
