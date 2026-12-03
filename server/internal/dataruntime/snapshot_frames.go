@@ -18,6 +18,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 )
 
 // PrepareReceiptSnapshotFrames converts one detached publication cut into a
@@ -376,6 +377,7 @@ func DecodeOwnedReceiptSnapshotFrames(
 type sealedReceiptSnapshotInput struct {
 	graph         ReceiptBaselineGraphSource
 	rows          func(context.Context) iter.Seq2[*pb.SnapshotResponse, error]
+	origins       *snapshotorigin.Spool
 	scratchDir    string
 	receiptFrames uint64
 }
@@ -396,11 +398,28 @@ func DecodeSealedReceiptSnapshot(
 	scratchDir string,
 	receiptFrames uint64,
 ) (ReceiptWholeStateCapture, error) {
+	return DecodeSealedReceiptSnapshotWithOrigins(ctx, envelope, rows, source, expected, retiredConfig, scratchDir, receiptFrames, nil)
+}
+
+// DecodeSealedReceiptSnapshotWithOrigins accepts the counted native Frontier
+// from the collector's sealed spool. The spool stays open through installation.
+// Passing nil requires the original inline header format.
+func DecodeSealedReceiptSnapshotWithOrigins(
+	ctx context.Context,
+	envelope [2]*pb.SnapshotResponse,
+	rows func(context.Context) iter.Seq2[*pb.SnapshotResponse, error],
+	source ReceiptBaselineGraphSource,
+	expected mutationreceipt.Config,
+	retiredConfig mutationreceipt.RetiredCatalogConfig,
+	scratchDir string,
+	receiptFrames uint64,
+	origins *snapshotorigin.Spool,
+) (ReceiptWholeStateCapture, error) {
 	if source == nil || rows == nil || scratchDir == "" {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires receipt and graph sources and a scratch directory")
 	}
 	return decodeReceiptSnapshotFrames(ctx, envelope[:], expected, retiredConfig, receiptSnapshotTakeFrames,
-		&sealedReceiptSnapshotInput{graph: source, rows: rows, scratchDir: scratchDir, receiptFrames: receiptFrames})
+		&sealedReceiptSnapshotInput{graph: source, rows: rows, origins: origins, scratchDir: scratchDir, receiptFrames: receiptFrames})
 }
 
 func validateCanonicalReceiptEnvelope(ctx context.Context, capture ReceiptWholeStateCapture, frames []*pb.SnapshotResponse, bodyStart int) error {
@@ -469,6 +488,13 @@ func decodeReceiptSnapshotFrames(
 	}
 
 	metadata := header.GetReceiptMetadata()
+	originSection := metadata.GetOriginSection()
+	withOriginSpool := sealed != nil && sealed.origins != nil
+	if (originSection != nil) != withOriginSpool ||
+		(withOriginSpool && (header.GetNamespaceFormat() == "" ||
+			len(header.GetCutoffSeqPerOrigin()) != 0 || len(metadata.GetOriginCutoffs()) != 0)) {
+		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot Origin section and header mode differ: %w", snapshotorigin.ErrInvalid)
+	}
 	config, state, err := receiptSnapshotStoreState(
 		metadata.GetActivePolicy(),
 		metadata.GetClockHighWaterUnixMs(),
@@ -518,14 +544,25 @@ func decodeReceiptSnapshotFrames(
 		retiredConfig.MaxEntries = min(retiredConfig.MaxEntries, config.MaxEntries)
 		retiredConfig.MaxBytes = min(retiredConfig.MaxBytes, config.MaxBytes)
 	}
-	var originSource *SealedReceiptOriginSource
-	if sealed != nil && header.GetNamespaceFormat() != "" {
-		wire := metadata.GetOriginCutoffs()
-		originSource = &SealedReceiptOriginSource{
-			graph: sealed.graph, count: uint64(len(wire)), rows: receiptSnapshotHeaderOrigins(header, cutoff),
+	var (
+		originSource *SealedReceiptOriginSource
+		bounds       receiptsnapshot.CausalBounds
+		origins      []OriginState
+		lookup       receiptSnapshotOriginLookup
+	)
+	if withOriginSpool {
+		originSource, err = sealReceiptSpoolOrigins(ctx, sealed.graph, sealed.origins, originSection, cutoff)
+		lookup.spool = sealed.origins
+		bounds = lookup.bounds(ctx, cutoff)
+	} else {
+		if sealed != nil && header.GetNamespaceFormat() != "" {
+			wire := metadata.GetOriginCutoffs()
+			originSource = &SealedReceiptOriginSource{
+				graph: sealed.graph, count: uint64(len(wire)), rows: receiptSnapshotHeaderOrigins(header, cutoff),
+			}
 		}
+		bounds, origins, err = checkReceiptSnapshotWireOrigins(ctx, header, cutoff, originSource == nil && mode != receiptSnapshotValidate, originSource)
 	}
-	bounds, origins, err := checkReceiptSnapshotWireOrigins(ctx, header, cutoff, originSource == nil && mode != receiptSnapshotValidate, originSource)
 	if err != nil {
 		return ReceiptWholeStateCapture{}, err
 	}
@@ -643,20 +680,28 @@ func decodeReceiptSnapshotFrames(
 	} else if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(retiredConfig, retiredState); err != nil {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
 	}
+	originCount := uint64(len(metadata.GetOriginCutoffs()))
+	if originSource != nil {
+		originCount = originSource.Count()
+	}
 	if activeReceiptCount != footer.GetActiveReceiptCount() ||
 		retiredReceiptCount != footer.GetRetiredReceiptCount() ||
 		uint64(len(retiredState.Epochs)) != footer.GetRetiredEpochCount() ||
-		uint64(len(metadata.GetOriginCutoffs())) != footer.GetOriginCount() {
+		originCount != footer.GetOriginCount() {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot footer count mismatch")
 	}
-	if err := receiptsnapshot.ValidateGraph(
+	err = receiptsnapshot.ValidateGraph(
 		ctx,
 		body,
 		source,
 		footer,
 		bounds,
 		header.GetNamespaceFormat(), true,
-	); err != nil {
+	)
+	if lookup.err != nil {
+		return ReceiptWholeStateCapture{}, lookup.err
+	}
+	if err != nil {
 		return ReceiptWholeStateCapture{}, err
 	}
 	capture := ReceiptWholeStateCapture{
@@ -704,6 +749,7 @@ func decodeReceiptSnapshotFrames(
 			// cutoffs before sealing the exact Origin record digest.
 			policies := receiptSnapshotPolicies(envelope)
 			policies.OriginCutoffs = metadata.GetOriginCutoffs()
+			policies.OriginSection = originSection
 			canonicalHeader = proto.Equal(policies, metadata)
 		} else {
 			canonicalHeader = proto.Equal(receiptSnapshotHeaderFrame(envelope), frames[0])
@@ -936,7 +982,7 @@ func checkReceiptSnapshotWireOrigins(
 	var previous hlc.NodeID
 	var origins []OriginState
 	h := sha256.New()
-	var scratch [52]byte
+	var scratch [snapshotorigin.RowBytes]byte
 	var hexKey [2 * len(hlc.NodeID{})]byte
 	if retainRows {
 		origins = make([]OriginState, 0, len(rows))

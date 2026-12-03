@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"hash"
@@ -13,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 )
 
 var errSealedReceiptOrigins = errors.New("receipt Snapshot Origin rows differ from the verified cut")
@@ -20,13 +20,18 @@ var errSealedReceiptOrigins = errors.New("receipt Snapshot Origin rows differ fr
 // SealedReceiptOriginSource replays the verified Frontier for an owned native
 // receipt Snapshot. The Graph body and Origin reader belong to the same cut.
 type SealedReceiptOriginSource struct {
-	graph  ReceiptBaselineGraphSource
-	count  uint64
-	digest [sha256.Size]byte
-	rows   func(context.Context) iter.Seq2[OriginState, error]
+	graph   ReceiptBaselineGraphSource
+	count   uint64
+	digest  [sha256.Size]byte
+	rows    func(context.Context) iter.Seq2[OriginState, error]
+	counted bool
 }
 
 func (s *SealedReceiptOriginSource) Count() uint64 { return s.count }
+
+// UsesCountedHeader reports that the legacy cutoff map must be streamed
+// from Rows when constructing the canonical normalized archive header.
+func (s *SealedReceiptOriginSource) UsesCountedHeader() bool { return s.counted }
 
 func (s *SealedReceiptOriginSource) MatchesGraph(graph ReceiptBaselineGraphSource) bool {
 	return s.graph == graph
@@ -41,7 +46,7 @@ func (s *SealedReceiptOriginSource) Rows(ctx context.Context) iter.Seq2[OriginSt
 			return
 		}
 		h := sha256.New()
-		var scratch [52]byte
+		var scratch [snapshotorigin.RowBytes]byte
 		var previous hlc.NodeID
 		var count uint64
 		for row, err := range s.rows(ctx) {
@@ -73,13 +78,68 @@ func (s *SealedReceiptOriginSource) Rows(ctx context.Context) iter.Seq2[OriginSt
 
 // hashReceiptOrigin binds the exact payload of a canonical LANTARCH Origin
 // record, including the Origin and the HLC NodeID fields.
-func hashReceiptOrigin(h hash.Hash, raw *[52]byte, row OriginState) {
-	copy(raw[:16], row.Origin[:])
-	binary.BigEndian.PutUint64(raw[16:24], row.LastSeq)
-	binary.BigEndian.PutUint64(raw[24:32], uint64(row.LastHLC.WallNs))
-	binary.BigEndian.PutUint32(raw[32:36], row.LastHLC.Logical)
-	copy(raw[36:], row.LastHLC.NodeID[:])
-	h.Write(raw[:])
+func hashReceiptOrigin(h hash.Hash, raw *[snapshotorigin.RowBytes]byte, row OriginState) {
+	h.Write(snapshotorigin.AppendRow(raw[:0], snapshotorigin.Row(row)))
+}
+
+func sealReceiptSpoolOrigins(
+	ctx context.Context, graph ReceiptBaselineGraphSource, spool *snapshotorigin.Spool,
+	section *pb.SnapshotOriginSection, cutoff hlc.Timestamp,
+) (*SealedReceiptOriginSource, error) {
+	if len(section.GetSha256()) != sha256.Size {
+		return nil, snapshotorigin.ErrInvalid
+	}
+	proof := snapshotorigin.NewProof(cutoff)
+	var scratch [snapshotorigin.RowBytes]byte
+	for row, err := range spool.Rows(ctx) {
+		if err != nil {
+			return nil, err
+		}
+		if err := proof.Add(snapshotorigin.AppendRow(scratch[:0], row)); err != nil {
+			return nil, err
+		}
+	}
+	count, digest := proof.Witness()
+	if count != section.GetCount() || digest != [sha256.Size]byte(section.GetSha256()) {
+		return nil, snapshotorigin.ErrInvalid
+	}
+	return &SealedReceiptOriginSource{
+		graph: graph, count: count, digest: digest, counted: true,
+		rows: func(ctx context.Context) iter.Seq2[OriginState, error] {
+			return func(yield func(OriginState, error) bool) {
+				for row, err := range spool.Rows(ctx) {
+					if !yield(OriginState(row), err) || err != nil {
+						return
+					}
+				}
+			}
+		},
+	}, ctx.Err()
+}
+
+type receiptSnapshotOriginLookup struct {
+	spool *snapshotorigin.Spool
+	last  snapshotorigin.Row
+	err   error
+}
+
+func (l *receiptSnapshotOriginLookup) bounds(ctx context.Context, cutoff hlc.Timestamp) receiptsnapshot.CausalBounds {
+	return receiptsnapshot.NewCausalBoundsWithLookup(cutoff, func(origin hlc.NodeID) (hlc.Timestamp, bool) {
+		if l.err != nil {
+			return hlc.Timestamp{}, false
+		}
+		if l.last.Origin == origin {
+			return l.last.LastHLC, true
+		}
+		row, found, err := l.spool.Point(ctx, origin)
+		if err != nil {
+			l.err = err
+		}
+		if found {
+			l.last = row
+		}
+		return row.LastHLC, found
+	})
 }
 
 func originFromReceiptSnapshotRow(row *pb.OriginState) (OriginState, bool) {
