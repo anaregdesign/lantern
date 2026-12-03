@@ -56,7 +56,7 @@ func (c *GraphCache[S, T]) pinOmittedEdgeEndpointsLocked(buckets []edgeReadBucke
 			}
 			ctx := context.Background()
 			pending := c.capturePendingEndpointHeadersLocked(key)
-			row, present, err := c.readOmittedVertexOnCutLocked(ctx, read.view, key, nil, true, pending)
+			row, present, err := c.readOmittedVertexOnCutLocked(ctx, read.view, key, nil, true, pending, false)
 			// An Edge read can see a graph-first topology edit before its WAL.
 			if err != nil && !errors.Is(err, ErrStoredVertexPutPreimage) && !errors.Is(err, errStoredEndpointIncidenceMismatch) {
 				_ = store.fence(err)

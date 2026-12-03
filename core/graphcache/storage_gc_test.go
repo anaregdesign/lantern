@@ -320,6 +320,11 @@ func TestOnlineStorageExpiryCountsOmittedFiniteVertices(t *testing.T) {
 }
 
 func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing.T) {
+	t.Run("settled incidence", func(t *testing.T) { testExpiryOfOmittedConnectedFiniteVertex(t, false) })
+	t.Run("acknowledged Contribution retirement", func(t *testing.T) { testExpiryOfOmittedConnectedFiniteVertex(t, true) })
+}
+
+func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution bool) {
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
 	db, err := graphstore.Open(ctx, dir, node)
 	if err != nil {
@@ -332,9 +337,11 @@ func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	deadline := now.Add(time.Hour)
+	sourceDeadline := now.Add(time.Minute)
 	vertex := graphstore.Vertex[string]{Value: "finite endpoint", HLC: hlc.Timestamp{WallNs: 10}, Expiration: deadline}
 	anchor := EdgeKey[string]{Tail: "head", Head: "head"}
 	newEdge := EdgeKey[string]{Tail: "finite", Head: "head"}
+	masked := EdgeKey[string]{Tail: "head", Head: "finite"}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(
 			rows.PutVertex(w, gen, "finite", vertex),
@@ -377,9 +384,9 @@ func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing
 			return injected
 		})
 	}
-	retain := func(key EdgeKey[string], id byte, overPending bool) *StoredEdgeAddOwner[string, string] {
+	retain := func(key EdgeKey[string], id byte, expiration time.Time, overPending bool) *StoredEdgeAddOwner[string, string] {
 		t.Helper()
-		items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: ContribID{id}, Weight: 3, NoEndpointCreation: true}}
+		items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: ContribID{id}, Weight: 3, Expiration: expiration, NoEndpointCreation: true}}
 		stamp := hlc.Timestamp{WallNs: 20 + int64(id)}
 		var stage *EdgeAddTransaction[string, string]
 		var err error
@@ -406,12 +413,18 @@ func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing
 		stage.Commit()
 		return owner
 	}
-	first := retain(anchor, 1, false)
-	second := retain(newEdge, 2, true)
-	for _, repair := range []struct {
+	type edgeRepair struct {
 		owner *StoredEdgeAddOwner[string, string]
 		key   EdgeKey[string]
-	}{{first, anchor}, {second, newEdge}} {
+	}
+	repairs := []edgeRepair{
+		{retain(anchor, 1, time.Time{}, false), anchor},
+		{retain(newEdge, 2, time.Time{}, true), newEdge},
+	}
+	if retireContribution {
+		repairs = append(repairs, edgeRepair{retain(masked, 3, time.Time{}, true), masked}, edgeRepair{retain(masked, 4, sourceDeadline, true), masked})
+	}
+	for _, repair := range repairs {
 		if err := write(repair.owner, repair.key, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -420,21 +433,49 @@ func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing
 	if _, _, resident, _ := graph.vertices.PeekResident("finite"); resident || graph.VertexCount() != 2 {
 		t.Fatal("repaired protected Add did not leave the exact finite omission")
 	}
+	maintenance := func(commit func() error) error { return commit() }
+	if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, sourceDeadline.Add(-time.Nanosecond)); err != nil || vertices != 0 {
+		t.Fatalf("early expiry = %d/%v", vertices, err)
+	}
+	var wantRetiredEdges int
+	if retireContribution {
+		now = sourceDeadline
+		target := EdgeContributionKey[string]{Tail: masked.Tail, Head: masked.Head, ContribID: ContribID{3}}
+		outcomes, owner, err := graph.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{target},
+			hlc.Timestamp{WallNs: 30}, deadline.Add(time.Hour), false)
+		if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted || !outcomes[0].Existed {
+			t.Fatalf("mask Contribution = %+v/%v", outcomes, err)
+		}
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return owner.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{})
+		}, nil, expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.StorageContributionEdgeFloorsPublished(expected.Edge, published.Edge, owner); err != nil {
+			t.Fatal(err)
+		}
+		if graph.storage.pendingContributionDeletes[masked] != 0 || !graph.storage.contributionEdgeRetirements[masked].before.present ||
+			graph.edges.bucket(masked.Tail, masked.Head) != nil {
+			t.Fatal("fixture did not leave an acknowledged masked physical Edge")
+		}
+		wantRetiredEdges = 1
+	}
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
 	beforeCausal := graph.CausalMetadataStats()
-	maintenance := func(commit func() error) error { return commit() }
-	if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline.Add(-time.Nanosecond)); err != nil || vertices != 0 {
-		t.Fatalf("early expiry = %d/%v", vertices, err)
-	}
-	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); err != nil || vertices != 1 || edges != 0 || dangling != 0 {
+	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); err != nil || vertices != 1 || edges != wantRetiredEdges || dangling != 0 {
 		t.Fatalf("due connected expiry = %d/%d/%d/%v", vertices, edges, dangling, err)
 	}
 	if graph.VertexCount() != 1 || graph.EdgeCount() != 2 || graph.CausalMetadataStats() != beforeCausal || graph.StorageError() != nil {
 		t.Fatalf("applied expiry census = %d/%d/%+v/%v", graph.VertexCount(), graph.EdgeCount(), graph.CausalMetadataStats(), graph.StorageError())
+	}
+	if len(graph.storage.contributionEdgeRetirements) != 0 {
+		t.Fatal("expiring the Vertex obstructed physical Contribution retirement")
 	}
 	if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, "finite"); err != nil || !found || !got.Expiration.Equal(deadline) || got.HLC != vertex.HLC || got.Value != vertex.Value {
 		t.Fatalf("old pinned Vertex = %+v/%t/%v", got, found, err)

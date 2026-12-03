@@ -366,7 +366,10 @@ func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
 		if err != nil {
 			return false, err
 		}
-		if !found || header != retirement.before.header || c.edges.bucket(edge.Tail, edge.Head) != nil {
+		// The graph lock already holds topology stable. Vertex reads may
+		// also hold the resident cache latch, so avoid the edge cache lock.
+		tailID, headID, endpoints := c.edges.lookupIDs(edge.Tail, edge.Head)
+		if !found || header != retirement.before.header || endpoints && c.edges.tf[tailID].get(headID) != nil {
 			return false, fmt.Errorf("%w: settled Contribution retirement differs from Edge incidence", graphstore.ErrInvalidRow)
 		}
 		if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical); err != nil {

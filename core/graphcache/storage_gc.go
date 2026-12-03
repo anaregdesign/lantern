@@ -779,7 +779,10 @@ func (c *GraphCache[S, T]) checkConnectedVertexExpiryPreimagesLocked(ctx context
 				return err
 			}
 			before := storedVertexBefore{meta: effect.Metadata, present: true}
-			_, found, err := c.readOmittedVertexLocked(ctx, view, effect.Key, &before, true)
+			// Vertex expiry precedes Source and Edge expiry in the sweep.
+			// Acknowledge exactly proved, already-applied C2 incidence here
+			// so this chunk cannot obstruct its later physical retirement.
+			_, found, err := c.readOmittedVertexOnCutLocked(ctx, view, effect.Key, &before, true, nil, true)
 			if errors.Is(err, ErrStoredVertexPutPreimage) || err == nil && !found {
 				return fmt.Errorf("%w: expired connected Vertex has no certified applied preimage", graphstore.ErrInvalidRow)
 			}

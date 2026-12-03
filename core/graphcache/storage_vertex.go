@@ -214,7 +214,7 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 				}
 			}
 			allowConnected := mixedConnected || graphOnlyConnected || scope == vertexOmissionConnected && c.storage.topologyRequired
-			raw, omitted, err := c.readOmittedVertexLocked(ctx, view, key, &entry, allowConnected)
+			raw, omitted, err := c.readOmittedVertexOnCutLocked(ctx, view, key, &entry, allowConnected, nil, graphOnlyConnected)
 			if err != nil {
 				return nil, err
 			}

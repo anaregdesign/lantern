@@ -209,9 +209,25 @@ func TestSettledContributionRetirementChecksOnlyRequestedOmittedEndpoints(t *tes
 		t.Fatalf("disjoint omitted Vertex could not acquire its exact preimage: %v/%v", tx, err)
 	}
 	tx.Abort()
-	if tx, err := putVertex(shared.Tail); tx != nil || !errors.Is(err, ErrStoredVertexPutPreimage) || graph.StorageError() != nil {
-		t.Fatalf("overlapping omitted Vertex did not safely refuse: %v/%v", tx, err)
+	if value, found, err := graph.ReadVertex(shared.Tail); err != nil || !found || value != shared.Tail {
+		t.Fatalf("Vertex with acknowledged retirement = %q/%t/%v", value, found, err)
 	}
+	tx, err = putVertex(shared.Tail)
+	if err != nil || tx == nil {
+		t.Fatalf("overlapping omitted Vertex could not acquire its exact Put preimage: %v/%v", tx, err)
+	}
+	if got := tx.Result().Outcomes; len(got) != 1 || got[0] != PutOutcomeAppliedAndLive {
+		t.Errorf("Put outcome at overlapping Vertex = %v", got)
+	}
+	tx.Abort()
+	deleted, err := graph.BeginGraphOnlyVertexDelete(ctx, []string{shared.Tail}, stamp(4), time.Time{})
+	if err != nil || deleted == nil {
+		t.Fatalf("overlapping omitted Vertex could not acquire its exact Delete preimage: %v/%v", deleted, err)
+	}
+	if got := deleted.Result(); len(got) != 1 || !got[0].Accepted || !got[0].Existed {
+		t.Errorf("Delete outcome at overlapping Vertex = %v", got)
+	}
+	deleted.Abort()
 	putSharedEdge := func(protected bool) error {
 		_, _, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx,
 			[]EdgeItem[string]{{Tail: shared.Tail, Head: shared.Head, Weight: 3, NoEndpointCreation: protected}}, stamp(4), nil, true)

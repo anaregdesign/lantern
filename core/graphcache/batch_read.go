@@ -117,7 +117,7 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 				if pinErr != nil {
 					return c.storage.fence(pinErr)
 				}
-				raw, found, err := c.readOmittedVertexOnCutLocked(ctx, cut, key, nil, c.storage.topologyRequired, pending[key])
+				raw, found, err := c.readOmittedVertexOnCutLocked(ctx, cut, key, nil, c.storage.topologyRequired, pending[key], true)
 				if err != nil {
 					if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ctx.Err()) {
 						return err
