@@ -91,10 +91,15 @@ previously released frontier. A definite ordinary Graph WAL refusal can
 use the current durable Origin cut in GraphOnly and Receipt-enabled mode
 when every pending fault has its original proof. Independent Origin commits
 remain visible to the recovery cursor. Recovery paths that must return the
-exact frontier while storage refuses reads still own the last published
-Origin projection. Startup checks the retained relay against the ordered
-durable Origins and turns its private verification map into that recovery
-projection. Charge the retained state separately.
+exact frontier while storage refuses reads use an independently readable
+Origin image. Namespaced serving binds that image and its bounded delta to
+the last acknowledged relay tip, Origin count and proof root. Startup
+verifies the retained relay terminals against ordered durable Origins with
+bounded scratch. A write reserves delta space before applying Graph effects.
+The existing acknowledgement releases its exact Origin change, or selects a
+prepared image when installing a new generation. Image rotation streams the
+acknowledged rows into owner-local scratch. Embedded memory runtimes own
+their own Origin tracker.
 
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the

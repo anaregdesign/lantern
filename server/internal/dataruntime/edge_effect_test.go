@@ -147,8 +147,8 @@ func TestReceiptRuntimeOwnsExistingEdgeReset(t *testing.T) {
 			}}, origin
 	}
 	blocked, blockedOrigin := peerAdd(0x67, key)
-	if err := s.ApplyMutation(ctx, blocked); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(blockedOrigin) != 0 {
-		t.Fatalf("overlapping peer Add crossed the pending Receipt Reset: %v, Origin %d", err, s.LocalSeq(blockedOrigin))
+	if err := s.ApplyMutation(ctx, blocked); connect.CodeOf(err) != connect.CodeUnavailable || requireCommittedOriginSequence(t, s, blockedOrigin) != 0 {
+		t.Fatalf("overlapping peer Add crossed the pending Receipt Reset: %v, Origin %d", err, requireCommittedOriginSequence(t, s, blockedOrigin))
 	}
 	if queued := s.pendingMutations[blockedOrigin][1]; queued == nil || queued.applied || rt.graph.StorageError() != nil {
 		t.Fatalf("overlapping peer Add left state: %+v, fault %v", queued, rt.graph.StorageError())
@@ -158,8 +158,8 @@ func TestReceiptRuntimeOwnsExistingEdgeReset(t *testing.T) {
 	disjoint, disjointOrigin := peerAdd(0x68, graphstore.EdgeKey[string]{Tail: key.Head, Head: key.Tail})
 	err = s.ApplyMutation(ctx, disjoint)
 	rt.tarp.stage = resetStage
-	if err != nil || s.LocalSeq(disjointOrigin) != 1 || s.LocalSeq(cfg.NodeID) != sequence {
-		t.Fatalf("disjoint protected Add = %v, remote Origin %d, local Origin %d", err, s.LocalSeq(disjointOrigin), s.LocalSeq(cfg.NodeID))
+	if err != nil || requireCommittedOriginSequence(t, s, disjointOrigin) != 1 || s.LocalSeq(cfg.NodeID) != sequence {
+		t.Fatalf("disjoint protected Add = %v, remote Origin %d, local Origin %d", err, requireCommittedOriginSequence(t, s, disjointOrigin), s.LocalSeq(cfg.NodeID))
 	}
 	repair := func() error {
 		gate := s.lockPublicationGate("test_repair", false)
@@ -214,13 +214,13 @@ func TestReceiptRuntimeOwnsExistingEdgeReset(t *testing.T) {
 			NoEndpointCreation: true,
 			Op:                 &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 11}}},
 		}}
-	if err := reopened.ApplyMutation(ctx, remote); !errors.Is(err, refusal) || peerOwner == nil || reopened.LocalSeq(peer) != 0 {
-		t.Fatalf("refused peer Reset = %v, owned %t, peer Origin %d", err, peerOwner != nil, reopened.LocalSeq(peer))
+	if err := reopened.ApplyMutation(ctx, remote); !errors.Is(err, refusal) || peerOwner == nil || requireCommittedOriginSequence(t, reopened, peer) != 0 {
+		t.Fatalf("refused peer Reset = %v, owned %t, peer Origin %d", err, peerOwner != nil, requireCommittedOriginSequence(t, reopened, peer))
 	}
 	err = reopened.ApplyMutation(ctx, remote)
 	reopenedRuntime.tarp.stage = peerStage
-	if err != nil || reopened.LocalSeq(peer) != 1 || reopened.LocalSeq(cfg.NodeID) != sequence+1 {
-		t.Fatalf("Receipt peer Reset = %v, peer Origin %d, local Origin %d", err, reopened.LocalSeq(peer), reopened.LocalSeq(cfg.NodeID))
+	if err != nil || requireCommittedOriginSequence(t, reopened, peer) != 1 || reopened.LocalSeq(cfg.NodeID) != sequence+1 {
+		t.Fatalf("Receipt peer Reset = %v, peer Origin %d, local Origin %d", err, requireCommittedOriginSequence(t, reopened, peer), reopened.LocalSeq(cfg.NodeID))
 	}
 	if err := reopenedRuntime.GraphStore().WithReadView(func(view *graphstore.ReadView) error { assertRows(view, 11, false); return nil }); err != nil {
 		t.Fatal(err)
