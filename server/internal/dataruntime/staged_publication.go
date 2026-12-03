@@ -97,7 +97,14 @@ func (p *stagedPublication) faultOnPanic(value any) {
 
 // Duplicate authorization precedes disclosure of the original result.
 func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutationreceipt.Tx, intents []mutationreceipt.Intent) ([]mutationreceipt.Receipt, error) {
-	classification, prior, err := store.Classify(intents)
+	var classification mutationreceipt.Classification
+	var prior []mutationreceipt.Receipt
+	var err error
+	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
+		classification, prior, err = runtime.tarp.classifyLocalReceipt(runtime.receipt, store, intents)
+	} else {
+		classification, prior, err = store.Classify(intents)
+	}
 	if err != nil {
 		return nil, receiptStoreError(err)
 	}

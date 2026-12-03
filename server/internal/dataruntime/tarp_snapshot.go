@@ -832,6 +832,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	projection.candidate = graph
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
+	activeGroups := make(map[mutationreceipt.GroupID]tarpReceiptGroupState)
 	writeReceipts := func(list []mutationreceipt.Receipt, retired *mutationreceipt.Epoch) error {
 		batch := target.NewBatch(ctx, 128, 1<<20)
 		for _, row := range list {
@@ -845,8 +846,19 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			var key []byte
 			if retired == nil {
 				key = tarpServiceKey(batch.ID(), tarpReceiptRow)
-				cut.count++
-				cut.toggleRow(raw)
+				if err := cut.addActiveReceipt(s.runtime.receipt.policy, row, raw); err != nil {
+					return err
+				}
+				group := activeGroups[row.Group]
+				if group.live == 0 {
+					group.count = row.Count
+				}
+				if group.count != row.Count || group.live >= group.count || row.Index >= group.count {
+					return errTarpReceiptIndex
+				}
+				group.live++
+				activeGroups[row.Group] = group
+				putTarpReceiptBindings(batch, batch.ID(), row)
 			} else {
 				identity := append(append([]byte(nil), retired[:]...), row.ID[:]...)
 				cut.addRetired(tarpRetiredRow, identity, raw)
@@ -857,6 +869,16 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		return batch.Flush()
 	}
 	if err = writeReceipts(active.Receipts, nil); err != nil {
+		return nil, err
+	}
+	groups := target.NewBatch(ctx, 128, 1<<20)
+	for id, group := range activeGroups {
+		groups.Put(receiptGroupKey(groups.ID(), id), group.encode())
+		if err = groups.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err = groups.Flush(); err != nil {
 		return nil, err
 	}
 	for _, member := range retired.Epochs {

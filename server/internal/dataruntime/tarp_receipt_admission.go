@@ -1,0 +1,311 @@
+package dataruntime
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/tarp"
+)
+
+const (
+	tarpReceiptGroup byte = 9 + iota
+	tarpReceiptGroupPosition
+	tarpReceiptContribution
+)
+
+var errTarpReceiptIndex = errors.New("Tarp active receipt admission index differs from its ledger")
+
+type tarpReceiptGroupState struct{ count, live uint32 }
+
+func (g tarpReceiptGroupState) encode() []byte {
+	return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, g.count), g.live)
+}
+
+func receiptGroupKey(gen uint64, group mutationreceipt.GroupID) []byte {
+	return append(tarpServiceKey(gen, tarpReceiptGroup), group[:]...)
+}
+func receiptGroupPositionKey(gen uint64, group mutationreceipt.GroupID, position uint32) []byte {
+	return binary.BigEndian.AppendUint32(append(tarpServiceKey(gen, tarpReceiptGroupPosition), group[:]...), position)
+}
+func receiptContributionKey(gen uint64, contrib mutationreceipt.ContribID) []byte {
+	return append(tarpServiceKey(gen, tarpReceiptContribution), contrib[:]...)
+}
+
+type tarpReceiptAdmission struct {
+	gen  uint64
+	snap *tarp.Snapshot
+}
+
+func (r tarpReceiptAdmission) readGroup(group mutationreceipt.GroupID) (tarpReceiptGroupState, bool, error) {
+	raw, err := r.snap.Get(receiptGroupKey(r.gen, group))
+	if errors.Is(err, tarp.ErrNotFound) {
+		return tarpReceiptGroupState{}, false, nil
+	}
+	if err != nil {
+		return tarpReceiptGroupState{}, false, err
+	}
+	if len(raw) != 8 {
+		return tarpReceiptGroupState{}, false, errTarpReceiptIndex
+	}
+	state := tarpReceiptGroupState{count: binary.BigEndian.Uint32(raw), live: binary.BigEndian.Uint32(raw[4:])}
+	if state.live == 0 || state.live > state.count {
+		return tarpReceiptGroupState{}, false, errTarpReceiptIndex
+	}
+	return state, true, nil
+}
+
+func (r tarpReceiptAdmission) Group(group mutationreceipt.GroupID) (uint32, bool, error) {
+	state, found, err := r.readGroup(group)
+	return state.count, found, err
+}
+
+func (r tarpReceiptAdmission) GroupPosition(group mutationreceipt.GroupID, position uint32) (mutationreceipt.ID, bool, error) {
+	return r.binding(receiptGroupPositionKey(r.gen, group, position))
+}
+
+func (r tarpReceiptAdmission) Contribution(contrib mutationreceipt.ContribID) (mutationreceipt.ID, bool, error) {
+	return r.binding(receiptContributionKey(r.gen, contrib))
+}
+
+func (r tarpReceiptAdmission) binding(key []byte) (mutationreceipt.ID, bool, error) {
+	raw, err := r.snap.Get(key)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return mutationreceipt.ID{}, false, nil
+	}
+	if err != nil {
+		return mutationreceipt.ID{}, false, err
+	}
+	id, err := mutationreceipt.DecodeID(raw)
+	if err != nil {
+		return mutationreceipt.ID{}, false, errTarpReceiptIndex
+	}
+	return id, true, nil
+}
+
+func (r tarpReceiptAdmission) Receipt(id mutationreceipt.ID) (mutationreceipt.Receipt, bool, error) {
+	raw, err := r.snap.Get(append(tarpServiceKey(r.gen, tarpReceiptRow), id[:]...))
+	if errors.Is(err, tarp.ErrNotFound) {
+		return mutationreceipt.Receipt{}, false, nil
+	}
+	if err != nil {
+		return mutationreceipt.Receipt{}, false, err
+	}
+	row, err := decodeTarpReceipt(raw, id[:])
+	if err != nil {
+		return mutationreceipt.Receipt{}, false, errTarpReceiptIndex
+	}
+	if err = r.checkRowBindings(row); err != nil {
+		return mutationreceipt.Receipt{}, false, err
+	}
+	return row, true, nil
+}
+
+func (r tarpReceiptAdmission) checkRowBindings(row mutationreceipt.Receipt) error {
+	count, present, err := r.Group(row.Group)
+	if err != nil {
+		return err
+	}
+	if !present || count != row.Count || row.Index >= count {
+		return errTarpReceiptIndex
+	}
+	bound, present, err := r.GroupPosition(row.Group, row.Index)
+	if err != nil {
+		return err
+	}
+	if !present || bound != row.ID {
+		return errTarpReceiptIndex
+	}
+	if row.HasContrib {
+		bound, present, err = r.Contribution(row.ContribID)
+		if err != nil {
+			return err
+		}
+		if !present || bound != row.ID {
+			return errTarpReceiptIndex
+		}
+	}
+	return nil
+}
+
+func (r *tarpRelay) classifyLocalReceipt(
+	runtime *receiptServingRuntime,
+	tx *mutationreceipt.Tx,
+	intents []mutationreceipt.Intent,
+) (class mutationreceipt.Classification, prior []mutationreceipt.Receipt, err error) {
+	highWater, err := tx.ClockHighWaterMillis()
+	if err != nil {
+		return 0, nil, err
+	}
+	err = r.db.WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
+			return errTarpReceiptIndex
+		}
+		class, prior, err = tx.ClassifyFrom(intents, tarpReceiptAdmission{view.Generation, view.Snapshot}, cut.count, cut.bytes)
+		return err
+	})
+	return class, prior, err
+}
+
+// Receipt records and their bindings share the graph/relay batch. Groups can
+// span rows in the batch, so use the most recent staged header for that group.
+type tarpReceiptIndexChanges struct {
+	tarpReceiptAdmission
+	writer graphstore.Writer
+	groups map[mutationreceipt.GroupID]tarpReceiptGroupState
+}
+
+func (c *tarpReceiptIndexChanges) group(row mutationreceipt.Receipt) (tarpReceiptGroupState, error) {
+	if group, staged := c.groups[row.Group]; staged {
+		return group, nil
+	}
+	group, _, err := c.readGroup(row.Group)
+	return group, err
+}
+
+func (c *tarpReceiptIndexChanges) setGroup(id mutationreceipt.GroupID, group tarpReceiptGroupState) {
+	if c.groups == nil {
+		c.groups = make(map[mutationreceipt.GroupID]tarpReceiptGroupState)
+	}
+	c.groups[id] = group
+}
+
+func (c *tarpReceiptIndexChanges) flushGroups() {
+	for id, group := range c.groups {
+		key := receiptGroupKey(c.gen, id)
+		if group.live == 0 {
+			c.writer.Delete(key)
+		} else {
+			c.writer.Put(key, group.encode())
+		}
+	}
+}
+
+func putTarpReceiptBindings(writer graphstore.Writer, gen uint64, row mutationreceipt.Receipt) {
+	writer.Put(receiptGroupPositionKey(gen, row.Group, row.Index), row.ID.Bytes())
+	if row.HasContrib {
+		writer.Put(receiptContributionKey(gen, row.ContribID), row.ID.Bytes())
+	}
+}
+
+func (c *tarpReceiptIndexChanges) add(row mutationreceipt.Receipt) error {
+	if _, present, err := c.GroupPosition(row.Group, row.Index); err != nil {
+		return err
+	} else if present {
+		return errTarpReceiptIndex
+	}
+	if row.HasContrib {
+		if _, present, err := c.Contribution(row.ContribID); err != nil {
+			return err
+		} else if present {
+			return errTarpReceiptIndex
+		}
+	}
+	group, err := c.group(row)
+	if err != nil {
+		return err
+	}
+	if group.live == 0 {
+		group.count = row.Count
+	}
+	if group.count != row.Count || group.live >= group.count || row.Index >= group.count {
+		return errTarpReceiptIndex
+	}
+	group.live++
+	c.setGroup(row.Group, group)
+	putTarpReceiptBindings(c.writer, c.gen, row)
+	return nil
+}
+
+func (c *tarpReceiptIndexChanges) remove(row mutationreceipt.Receipt) error {
+	if err := c.checkRowBindings(row); err != nil {
+		return err
+	}
+	group, err := c.group(row)
+	if err != nil {
+		return err
+	}
+	if group.live == 0 {
+		return errTarpReceiptIndex
+	}
+	group.live--
+	c.setGroup(row.Group, group)
+	c.writer.Delete(receiptGroupPositionKey(c.gen, row.Group, row.Index))
+	if row.HasContrib {
+		c.writer.Delete(receiptContributionKey(c.gen, row.ContribID))
+	}
+	return nil
+}
+
+// Reopen checks index values from every physical active row, including an
+// expired suffix left by an abrupt stop between bounded expiry batches.
+type tarpReceiptIndexVerifier struct {
+	tarpReceiptAdmission
+	groups                    map[mutationreceipt.GroupID]uint32
+	positionLimit             uint64
+	positions, contrib, bytes uint64
+}
+
+func (v *tarpReceiptIndexVerifier) check(row mutationreceipt.Receipt) error {
+	if v.positions >= v.positionLimit {
+		return errTarpReceiptIndex
+	}
+	if err := v.checkRowBindings(row); err != nil {
+		return err
+	}
+	v.groups[row.Group]++
+	v.positions++
+	if row.HasContrib {
+		v.contrib++
+	}
+	cost := row.LogicalBytes()
+	if v.bytes > ^uint64(0)-cost {
+		return errTarpReceiptIndex
+	}
+	v.bytes += cost
+	return nil
+}
+
+func (v *tarpReceiptIndexVerifier) finish(ctx context.Context, cut tarpReceiptCut) error {
+	if v.positions != cut.count || v.bytes != cut.bytes {
+		return errTarpReceiptIndex
+	}
+	for id, live := range v.groups {
+		group, found, err := v.readGroup(id)
+		if err != nil {
+			return err
+		}
+		if !found || group.live != live {
+			return errTarpReceiptIndex
+		}
+	}
+	for _, family := range []struct {
+		key   byte
+		count uint64
+	}{
+		{tarpReceiptGroup, uint64(len(v.groups))},
+		{tarpReceiptGroupPosition, v.positions},
+		{tarpReceiptContribution, v.contrib},
+	} {
+		count := family.count
+		for _, err := range v.snap.KeysPrefix(ctx, tarpServiceKey(v.gen, family.key)) {
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				return errTarpReceiptIndex
+			}
+			count--
+		}
+		if count != 0 {
+			return errTarpReceiptIndex
+		}
+	}
+	return ctx.Err()
+}

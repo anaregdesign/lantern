@@ -106,6 +106,10 @@ func (t *tarpReceiptTable) records(ctx context.Context, family byte) iter.Seq2[t
 // version byte is common and each ID starts with its deployment epoch, which
 // is also the leading component of retired row keys.
 func (t *tarpReceiptTable) scan(ctx context.Context, visit func(mutationreceipt.Epoch, mutationreceipt.Receipt) error) (map[mutationreceipt.Epoch]uint64, error) {
+	return t.scanChecked(ctx, nil, visit)
+}
+
+func (t *tarpReceiptTable) scanChecked(ctx context.Context, checkActive func(mutationreceipt.Receipt) error, visit func(mutationreceipt.Epoch, mutationreceipt.Receipt) error) (map[mutationreceipt.Epoch]uint64, error) {
 	w := t.policyWitness
 	nextA, closeA := iter.Pull2(t.records(ctx, tarpReceiptRow))
 	defer closeA()
@@ -137,6 +141,11 @@ func (t *tarpReceiptTable) scan(ctx context.Context, visit func(mutationreceipt.
 		} else {
 			w.count++
 			w.toggleRow(record.raw)
+			if checkActive != nil {
+				if err = checkActive(rec); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if rec.DeadlineMillis > t.cut.highWater {
 			counts[epoch]++

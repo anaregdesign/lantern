@@ -29,6 +29,14 @@ point and that binary. For graph-only transfers, export the public graph with
 the old binary and import it into a fresh directory. Receipt epochs, source identities and causal history
 require a private recovery point and a compatible binary.
 
+Receipt-enabled Tarp directories use the `LNRC2` ledger manifest. A committed
+active Receipt carries generation-local group and contribution bindings and
+contributes its original logical bytes to the ledger total. Node restart checks
+the exact index entries and totals before serving. Open `LNRC1` directories and
+physical backups with their original binary. To move Receipt state to a fresh
+`LNRC2` directory, transfer a complete private Receipt Snapshot through the
+verified baseline workflow.
+
 The first serving startup of a graph without a complete incoming Edge
 projection builds it from committed Edge keys in bounded batches. Allow disk
 space for one additional key per retained Edge and startup time for the scan

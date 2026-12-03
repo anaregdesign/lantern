@@ -98,6 +98,10 @@ type Receipt struct {
 	LifecycleReduction bool
 }
 
+// LogicalBytes returns the charged receipt size, including provenance and any
+// contribution binding. It is independent of the durable row encoding.
+func (r Receipt) LogicalBytes() uint64 { return r.cost() }
+
 func (r Receipt) cost() uint64 {
 	n := receiptFixedBytes + uint64(len(r.Result)) + r.Resource.cost()
 	if r.HasContrib {
@@ -293,7 +297,7 @@ func (s *Store) Begin(now time.Time) (*Tx, error) {
 		return nil, err
 	}
 	s.expireLocked(effective)
-	return &Tx{store: s, effectiveMS: effective}, nil
+	return &Tx{store: s, effectiveMS: effective, usedEntries: len(s.receipts), usedBytes: s.bytes}, nil
 }
 
 // ClockHighWaterMillis returns the monotonic wall sampled by Begin. The
@@ -485,6 +489,8 @@ func (s *Store) expireLocked(nowMS int64) {
 type Tx struct {
 	store       *Store
 	effectiveMS int64
+	usedEntries int
+	usedBytes   uint64
 	intents     []Intent
 	staged      []Receipt
 	applied     int
@@ -517,6 +523,10 @@ const (
 // a caller sends those without staging another graph mutation. For Fresh it
 // returns nil receipts; the caller may stage graph results and call Reserve.
 func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
+	return tx.classify(intents, memoryAdmissionReader{tx.store})
+}
+
+func (tx *Tx) classify(intents []Intent, source AdmissionReader) (Classification, []Receipt, error) {
 	if tx.closed || tx.mode != txUnclassified {
 		return 0, nil, ErrTransactionState
 	}
@@ -560,22 +570,34 @@ func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
 		if epoch != tx.store.epoch || issued+tx.store.retentionMS <= tx.effectiveMS {
 			return 0, nil, ErrNoLongerProvable
 		}
-		if r, ok := tx.store.receipts[item.ID]; ok {
+		r, ok, err := source.Receipt(item.ID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if ok {
 			if r.Intent != item {
 				return 0, nil, ErrIntentConflict
 			}
-			existing[i] = cloneReceipt(r)
+			existing[i] = r
 			known++
 		} else if tx.effectiveMS-issued > freshWindowMS {
 			stale = true
 		}
 	}
-	if rows := tx.store.groups[group]; rows != nil {
-		if rows.count != uint32(len(intents)) {
+	count, groupFound, err := source.Group(group)
+	if err != nil {
+		return 0, nil, err
+	}
+	if groupFound {
+		if count != uint32(len(intents)) {
 			return 0, nil, ErrIntentConflict
 		}
 		for i, item := range intents {
-			if priorID, exists := rows.get(uint32(i)); exists && priorID != item.ID {
+			priorID, exists, err := source.GroupPosition(group, uint32(i))
+			if err != nil {
+				return 0, nil, err
+			}
+			if exists && priorID != item.ID {
 				return 0, nil, ErrIntentConflict
 			}
 		}
@@ -590,11 +612,15 @@ func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
 	if known != 0 {
 		return 0, nil, ErrPartialEnvelope
 	}
-	if _, used := tx.store.groups[group]; used {
+	if groupFound {
 		return 0, nil, ErrIntentConflict
 	}
 	for contrib, id := range seenContrib {
-		if old, bound := tx.store.contributions[contrib]; bound && old != id {
+		old, bound, err := source.Contribution(contrib)
+		if err != nil {
+			return 0, nil, err
+		}
+		if bound && old != id {
 			return 0, nil, ErrContributionConflict
 		}
 	}
@@ -767,7 +793,7 @@ func (tx *Tx) Reserve(results [][]byte) error {
 		return ErrInvalidBatch
 	}
 	s := tx.store
-	if len(tx.intents) > s.maxEntries-len(s.receipts) {
+	if len(tx.intents) > s.maxEntries-tx.usedEntries {
 		s.admissionReject++
 		return ErrCapacity
 	}
@@ -776,17 +802,14 @@ func (tx *Tx) Reserve(results [][]byte) error {
 		if tx.intents[i].Kind == DeleteEdgeContribution && !validEdgeContributionDeleteResult(result) || tx.intents[i].Kind == CreateEdge && !validCreateEdgeResult(result) {
 			return ErrInvalidBatch
 		}
-		cost := receiptFixedBytes + uint64(len(result)) + tx.intents[i].Resource.cost()
-		if tx.intents[i].HasContrib {
-			cost += bindingBytes
-		}
+		cost := (Receipt{Intent: tx.intents[i], Result: result}).cost()
 		if cost > s.maxBytes || additional > s.maxBytes-cost {
 			s.admissionReject++
 			return ErrCapacity
 		}
 		additional += cost
 	}
-	if additional > s.maxBytes-s.bytes {
+	if additional > s.maxBytes-tx.usedBytes {
 		s.admissionReject++
 		return ErrCapacity
 	}

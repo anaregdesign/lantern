@@ -231,6 +231,16 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	if err != nil || w.ReceiptRetiredCount != 4 || w.ReceiptCount != 1 || w.ReceiptBaselineDigest != ref {
 		t.Fatalf("restored witness %+v, %v", w, err)
 	}
+	cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := image.capture.Receipts.Receipts[0]
+	reader := tarpReceiptAdmission{view.Generation, view.Snapshot}
+	row, found, err := reader.Receipt(want.ID)
+	if err != nil || !found || !bytes.Equal(row.Result, want.Result) || cut.bytes != want.LogicalBytes() {
+		t.Fatalf("selected baseline active proof = %+v, %t, %v, bytes %d", row, found, err, cut.bytes)
+	}
 	rep := rt.Replication()
 	stream := &replicationSnapshotRecorder{}
 	if err := rep.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, stream); err != nil {

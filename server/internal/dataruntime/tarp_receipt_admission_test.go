@@ -1,0 +1,251 @@
+package dataruntime
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestTarpLocalReceiptAdmissionUsesDurableDecisionAndCapacity(t *testing.T) {
+	runtime, svc, _ := newActivatedReceiptService(t, 8)
+	input := &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "durable-admission", Value: &pb.Vertex_Nil{Nil: true}}},
+		IfAbsent: true, ReceiptContext: publicReceiptContext(t, runtime, 0x61, 1),
+	}
+	first, err := svc.PutVertices(t.Context(), input)
+	if err != nil || first.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("first receipt = %v, %v", first, err)
+	}
+	id := input.GetReceiptContext().GetOperationIds()[0]
+	var group mutationreceipt.GroupID
+	err = runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readTarpReceiptCut(view, gen)
+		if err != nil {
+			return err
+		}
+		key := append(tarpServiceKey(gen, tarpReceiptRow), id...)
+		raw, err := view.Get(key)
+		if err != nil {
+			return err
+		}
+		row, err := decodeTarpReceipt(raw, id)
+		if err != nil {
+			return err
+		}
+		group = row.Group
+		row.Result = []byte{byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)}
+		replacement, err := encodeTarpReceipt(row)
+		if err != nil {
+			return err
+		}
+		cut.toggleRow(raw)
+		cut.toggleRow(replacement)
+		batch.Put(key, replacement)
+		batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := svc.PutVertices(t.Context(), input)
+	if err != nil || replay.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+		t.Fatalf("replay did not read durable proof: %v, %v", replay, err)
+	}
+	if err := runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readTarpReceiptCut(view, gen)
+		if err != nil {
+			return err
+		}
+		cut.bytes = runtime.receipt.policy.MaxBytes
+		batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "denied-by-durable-bytes", Value: &pb.Vertex_Nil{Nil: true}}},
+		IfAbsent: true, ReceiptContext: publicReceiptContext(t, runtime, 0x62, 1),
+	}
+	if _, err := svc.PutVertices(t.Context(), fresh); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("put with exhausted durable byte capacity = %v", err)
+	}
+	if err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		batch.Delete(receiptGroupPositionKey(gen, group, 0))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutVertices(t.Context(), input); connect.CodeOf(err) != connect.CodeInternal {
+		t.Fatalf("replay with missing durable group position = %v", err)
+	}
+	if seq, found := runtime.log.LastSeq(); !found || seq != 1 {
+		t.Fatalf("replay or rejected admission advanced the relay: %d, %t", seq, found)
+	}
+}
+
+func TestTarpReceiptGroupAndBytesPruneWithEachExpiredMember(t *testing.T) {
+	runtime, svc, _ := newActivatedReceiptService(t, 8)
+	issued := time.Now().Add(-2 * time.Minute).Truncate(time.Millisecond)
+	firstID := receiptOperationID(t, runtime.receipt.epoch, issued, 0x51)
+	secondID := receiptOperationID(t, runtime.receipt.epoch, issued.Add(time.Minute), 0x52)
+	ctx := publicReceiptContext(t, runtime, 0x53, 2)
+	ctx.OperationIds = [][]byte{firstID.Bytes(), secondID.Bytes()}
+	group, err := mutationreceipt.DecodeGroupID(ctx.GetLogicalCallId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutVertices(t.Context(), &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "first-expiring"}, {Key: "second-expiring"}},
+		IfAbsent: true, ReceiptContext: ctx,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	firstDeadline := issued.Add(runtime.receipt.policy.Retention)
+	for _, tc := range []struct {
+		at        time.Time
+		remaining bool
+	}{
+		{at: firstDeadline, remaining: true},
+		{at: firstDeadline.Add(time.Minute)},
+	} {
+		if _, _, err := runtime.receipt.store.ObserveMany(nil, tc.at); err != nil {
+			t.Fatal(err)
+		}
+		err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			reader := tarpReceiptAdmission{view.Generation, view.Snapshot}
+			if _, found, err := reader.GroupPosition(group, 0); found || err != nil {
+				t.Fatalf("expired first position = %t, %v", found, err)
+			}
+			head, found, err := reader.readGroup(group)
+			if err != nil || found != tc.remaining {
+				t.Fatalf("group after expiry = %+v, %t, %v", head, found, err)
+			}
+			row, found, err := reader.Receipt(secondID)
+			if err != nil || found != tc.remaining {
+				t.Fatalf("second row after expiry = %+v, %t, %v", row, found, err)
+			}
+			if tc.remaining {
+				if head != (tarpReceiptGroupState{count: 2, live: 1}) ||
+					cut.count != 1 || cut.bytes != row.LogicalBytes() {
+					t.Fatalf("partial expiry: group=%+v entries=%d bytes=%d", head, cut.count, cut.bytes)
+				}
+			} else if cut.count != 0 || cut.bytes != 0 {
+				t.Fatalf("complete expiry: entries=%d bytes=%d", cut.count, cut.bytes)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestTarpReceiptReopenCertifiesIndexesAndFinishesPruning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(uint64, *tarpReceiptCut, mutationreceipt.Receipt, *tarp.WriteBatch)
+		wantFail bool
+	}{
+		{
+			name: "pending expiry",
+			change: func(_ uint64, cut *tarpReceiptCut, row mutationreceipt.Receipt, _ *tarp.WriteBatch) {
+				cut.highWater = row.DeadlineMillis
+			},
+		},
+		{
+			name: "missing contribution binding",
+			change: func(gen uint64, _ *tarpReceiptCut, row mutationreceipt.Receipt, batch *tarp.WriteBatch) {
+				batch.Delete(receiptContributionKey(gen, row.ContribID))
+			},
+			wantFail: true,
+		},
+		{
+			name: "orphan group position",
+			change: func(gen uint64, _ *tarpReceiptCut, row mutationreceipt.Receipt, batch *tarp.WriteBatch) {
+				batch.Put(receiptGroupPositionKey(gen, row.Group, row.Index+1), row.ID.Bytes())
+			},
+			wantFail: true,
+		},
+		{
+			name: "incorrect byte accounting",
+			change: func(_ uint64, cut *tarpReceiptCut, _ mutationreceipt.Receipt, _ *tarp.WriteBatch) {
+				cut.bytes++
+			},
+			wantFail: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+			runtime, svc, _ := newActivatedReceiptServiceWithConfig(t, config)
+			input := publicReceiptEdgeAddRequest(t, runtime, 0x57, &pb.Edge{Tail: "recover", Head: "contrib", Weight: 3})
+			if _, err := svc.AddEdges(t.Context(), input); err != nil {
+				t.Fatal(err)
+			}
+			id := input.GetReceiptContext().GetOperationIds()[0]
+			var contribution mutationreceipt.ContribID
+			err := runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := readTarpReceiptCut(view, gen)
+				if err != nil {
+					return err
+				}
+				raw, err := view.Get(append(tarpServiceKey(gen, tarpReceiptRow), id...))
+				if err != nil {
+					return err
+				}
+				row, err := decodeTarpReceipt(raw, id)
+				if err != nil {
+					return err
+				}
+				contribution = row.ContribID
+				if !row.HasContrib || cut.bytes != row.LogicalBytes() {
+					t.Fatalf("durable Add accounting = %+v, %+v", row, cut)
+				}
+				tc.change(gen, &cut, row, batch)
+				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenReceiptDatabase(t.Context(), config, false)
+			if tc.wantFail {
+				if reopened != nil || !errors.Is(err, errTarpReceiptIndex) {
+					t.Fatalf("invalid ledger reopened = %v, %v", reopened, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			err = reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+				if err != nil {
+					return err
+				}
+				reader := tarpReceiptAdmission{view.Generation, view.Snapshot}
+				_, found, err := reader.Contribution(contribution)
+				if err != nil || found || cut.count != 0 || cut.bytes != 0 {
+					t.Fatalf("recovered pending expiry: bound=%t entries=%d bytes=%d err=%v", found, cut.count, cut.bytes, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
