@@ -2581,42 +2581,78 @@ func TestScan_BadCursorFiresValidationRejectHook(t *testing.T) {
 
 func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 	for _, profile := range []struct {
-		name string
-		ttl  time.Duration
-	}{{"causal", time.Hour}, {"floor-free", 0}} {
+		name      string
+		ttl       time.Duration
+		connected bool
+		corrupt   bool
+	}{
+		{name: "causal", ttl: time.Hour},
+		{name: "floor-free"},
+		{name: "connected causal", ttl: time.Hour, connected: true},
+		{name: "connected floor-free", connected: true},
+		{name: "reject inconsistent connected incidence", ttl: time.Hour, connected: true, corrupt: true},
+	} {
 		t.Run(profile.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
-			cfg := durableRuntimeTestConfig("")
+			cfg := durableRuntimeTestConfig(dir)
+			if profile.connected {
+				cfg.DefaultTTL = 0
+				cfg.NamespaceFormat = keyspace.Version
+			}
 			cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+				if profile.connected {
+					graph.RetainDanglingEdgeHistory()
+				}
 				graphcache.EnableStorageKeyPrefixIndex(graph)
 				return nil
 			}
 			rt, s := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, true, true)
-			s.WithTombstoneTTL(profile.ttl)
-			s.WithScanLimits(ScanLimits{DeleteByPrefixDefaultLimit: 1, DeleteByPrefixMaxLimit: 1})
 			rows, err := graphstorage.Rows()
 			if err != nil {
 				t.Fatal(err)
 			}
-			const excluded, victim, beyond = "p:0", "p:a", "p:b"
-			expires := time.Now().Add(30 * time.Minute)
-			items := []*pb.Vertex{{Key: excluded}, {Key: victim, Expiration: timestamppb.New(expires)}, {Key: beyond}}
+			prefix := "p:"
+			if profile.connected {
+				prefix = keyspace.DataPrefix + prefix
+			}
+			excluded, victim, beyond := prefix+"0", prefix+"a", prefix+"b"
+			items := []*pb.Vertex{{Key: excluded}, {Key: victim}, {Key: beyond}}
+			var expires time.Time
+			if !profile.connected {
+				expires = time.Now().Add(30 * time.Minute)
+				items[1].Expiration = timestamppb.New(expires)
+			}
 			if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{
 				Vertices: items, ReceiptContext: publicReceiptContext(t, rt, 0x6a, len(items)),
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if len(rt.graph.SnapshotVertices()) != 0 {
-				t.Fatal("fixture retained isolated Vertex descriptors")
+			if profile.connected {
+				if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "p:a", Head: "p:b", Weight: 2}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := rt.Close(); err != nil {
+					t.Fatal(err)
+				}
+				rt, s = openCertifiedReceiptGraph(t, cfg)
+				if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.EdgeCount() != 1 || rt.graph.ResidentEdgeCount() != 0 {
+					t.Fatal("fixture lacks a durable-only Edge")
+				}
 			}
-			view, err := graphcache.NewQueryView([]graphcache.KeyRange{{Lower: victim, Upper: "p:c"}}, nil)
+			s.WithTombstoneTTL(profile.ttl)
+			s.WithScanLimits(ScanLimits{DeleteByPrefixDefaultLimit: 1, DeleteByPrefixMaxLimit: 1})
+			if len(rt.graph.SnapshotVertices()) != 0 {
+				t.Fatal("fixture retained Vertex descriptors")
+			}
+			view, err := graphcache.NewQueryView([]graphcache.KeyRange{{Lower: victim, Upper: prefix + "c"}}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			scoped := graphcache.WithQueryView(ctx, view)
-			req := &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 2}
+			req := &pb.DeleteVerticesByPrefixRequest{Prefix: prefix, Limit: 2}
 			origin := rt.clock.NodeID()
 			seq := s.LocalSeq(origin)
+			beforeLog := rt.log.Len()
 			check := func(deleted bool) {
 				t.Helper()
 				for _, item := range items {
@@ -2641,6 +2677,39 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 					t.Error(err)
 				}
 			}()
+			if profile.corrupt {
+				// Bypass the owned topology writer to remove only the outgoing
+				// degree. Headers, Sources, Vertex rows and floor witnesses stay.
+				var degreeKey []byte
+				outgoing := make([]byte, 16)
+				outgoing[15] = 1
+				for row, err := range old.Rows().Records(ctx) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if row.Key[0] == 'G' && bytes.Equal(row.Value, outgoing) {
+						if degreeKey != nil {
+							t.Fatal("ambiguous outgoing degree fixture")
+						}
+						degreeKey = bytes.Clone(row.Key)
+					}
+				}
+				if degreeKey == nil {
+					t.Fatal("missing outgoing degree fixture")
+				}
+				if err := rt.GraphStore().Update(func(_ uint64, _ *tarp.Snapshot, writer *tarp.WriteBatch) error {
+					writer.Delete(degreeKey)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				revision := rt.GraphStore().CommittedRevision()
+				if got, err := s.DeleteVerticesByPrefix(scoped, req); got != nil || !errors.Is(err, graphstore.ErrInvalidRow) ||
+					rt.GraphStore().CommittedRevision() != revision || rt.log.Len() != beforeLog {
+					t.Fatalf("inconsistent connected preimage: result=%v, error=%v, revision=%d, relay length=%d", got, err, rt.GraphStore().CommittedRevision(), rt.log.Len())
+				}
+				return
+			}
 			write := rt.tarp.stage
 			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact prefix victims")}
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
@@ -2658,7 +2727,7 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 				t.Fatalf("definitely rejected prefix Delete = %v/%v", resp, err)
 			}
 			check(false)
-			if s.LocalSeq(origin) != seq || rt.graph.VertexCount() != 3 || rt.log.Len() != 1 ||
+			if s.LocalSeq(origin) != seq || rt.graph.VertexCount() != 3 || rt.log.Len() != beforeLog ||
 				rt.ReceiptStats().Entries != 3 || s.pendingLocalMutation != nil || s.receiptCommitFaulted {
 				t.Fatal("definite prefix rejection changed graph, receipt, relay, origin, or fault state")
 			}
@@ -2677,16 +2746,23 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 			if err := old.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if resp, err := s.DeleteVerticesByPrefix(scoped, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:z"}); err != nil ||
+			if resp, err := s.DeleteVerticesByPrefix(scoped, &pb.DeleteVerticesByPrefixRequest{Prefix: prefix + "z"}); err != nil ||
 				resp.GetDeleted() != 0 || s.LocalSeq(origin) != seq+1 {
 				t.Fatalf("empty prefix selection published an effect: %v/%v", resp, err)
 			}
 			if err := rt.Close(); err != nil {
 				t.Fatal(err)
 			}
-			rt, s = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
+			if profile.connected {
+				rt, s = openCertifiedReceiptGraph(t, cfg)
+				if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.EdgeCount() != 1 || rt.graph.ResidentEdgeCount() != 0 {
+					t.Fatal("prefix Delete changed retained dangling Edge residency")
+				}
+			} else {
+				rt, s = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
+			}
 			check(true)
-			if s.LocalSeq(origin) != seq+1 || rt.log.Len() != 2 || rt.graph.VertexCount() != 2 || rt.ReceiptStats().Entries != 3 {
+			if s.LocalSeq(origin) != seq+1 || rt.log.Len() != beforeLog+1 || rt.graph.VertexCount() != 2 || rt.ReceiptStats().Entries != 3 {
 				t.Fatal("reopened prefix Delete changed graph, Receipt, relay, or origin")
 			}
 			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
@@ -2694,6 +2770,13 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 				if err != nil || found != (profile.ttl > 0) ||
 					found && (!floor.Expiration.Equal(mutation.GetTombstoneExpiration().AsTime()) || floor.HLC != hlcFromProto(mutation.GetHlc())) {
 					t.Fatalf("prefix D4 after reopen = %v/%t/%v", floor, found, err)
+				}
+				if profile.connected {
+					edge := graphstore.EdgeKey[string]{Tail: victim, Head: beyond}
+					source, found, err := rows.GetSource(snap, gen, edge, graphstore.SourceID{})
+					if err != nil || !found || source.Weight != 2 {
+						t.Fatalf("prefix Delete changed retained dangling Source: %v/%t/%v", source, found, err)
+					}
 				}
 				return nil
 			}); err != nil {
