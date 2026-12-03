@@ -93,8 +93,8 @@ func (c *GraphCache[S, T]) readOmittedVertexLocked(ctx context.Context, cut *gra
 }
 
 // A connected slot may be omitted once both incidence and the settled Vertex
-// floors are certified. Only a logical read can borrow this proof. Mutations
-// that still require a resident preimage use their existing stricter route.
+// floors are certified. Logical reads and the explicitly scoped local Put
+// may borrow this proof from the same pinned storage cut.
 func (c *GraphCache[S, T]) checkConnectedVertexReadLocked(ctx context.Context, cut *graphstore.ReadView, key S) error {
 	_, barrierPending := c.vertexBarrierEdits[key]
 	_, tombstonePending := c.vertexTombstoneEdits[key]

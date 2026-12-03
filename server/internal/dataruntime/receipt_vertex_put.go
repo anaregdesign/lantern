@@ -381,7 +381,11 @@ func (c *receiptCoordinator) commitVertexPut(
 		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
-	graphTx, err := c.cache.BeginVertexPutContext(ctx, items, ts, call.IfAbsent, s.vertexWriteAdmission(ctx, items, s.namespaceFormat != ""))
+	begin := c.cache.BeginVertexPutContext
+	if s.cleanStoredGraphLocked() == c.cache && c.cache.OmitsPermanentIsolatedVertices() {
+		begin = c.cache.BeginStoredVertexPutContext
+	}
+	graphTx, err := begin(ctx, items, ts, call.IfAbsent, s.vertexWriteAdmission(ctx, items, s.namespaceFormat != ""))
 	if err != nil {
 		return nil, searchIndexWriteError(err)
 	}
