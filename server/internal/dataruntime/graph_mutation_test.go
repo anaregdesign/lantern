@@ -204,7 +204,7 @@ func TestGraphMutationMaximumItemsAndPreflightBytes(t *testing.T) {
 	} else if len(response.GetResults()) != 64 || response.Results[63].GetAddEdgeEffectiveWeight() != 124 {
 		t.Fatal(response)
 	}
-	if runtime.log.Len() != wantDecisions || runtime.receipt.store.Stats().Entries != wantEntries || svc.LocalSeq(svc.clock.NodeID()) != uint64(wantDecisions) {
+	if runtime.log.Len() != wantDecisions || runtime.ReceiptStats().Entries != wantEntries || svc.LocalSeq(svc.clock.NodeID()) != uint64(wantDecisions) {
 		t.Fatal("maximum-size call published an incomplete decision")
 	}
 	t.Logf("64-item call: decisions=%d receipts=%d", wantDecisions, wantEntries)
@@ -223,7 +223,7 @@ func TestGraphMutationMaximumItemsAndPreflightBytes(t *testing.T) {
 	if _, err := svc.MutateGraph(t.Context(), request); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatal("oversized request not rejected during preflight", err)
 	}
-	if runtime.log.Len() != wantDecisions || runtime.receipt.store.Stats().Entries != wantEntries {
+	if runtime.log.Len() != wantDecisions || runtime.ReceiptStats().Entries != wantEntries {
 		t.Fatal("preflight rejection published")
 	}
 }
@@ -246,7 +246,7 @@ func TestGraphMutationPublicRejectsBeforePublication(t *testing.T) {
 			if _, err := svc.MutateGraph(t.Context(), r); err == nil {
 				t.Fatal("accepted")
 			}
-			if runtime.graph.VertexCount() != 0 || runtime.log.Len() != 0 || runtime.receipt.store.Stats().Entries != 0 {
+			if runtime.graph.VertexCount() != 0 || runtime.log.Len() != 0 || runtime.ReceiptStats().Entries != 0 {
 				t.Fatal("rejection published state")
 			}
 		})
@@ -304,11 +304,11 @@ func TestGraphMutationCancellationDuringWALCannotAbortCommit(t *testing.T) {
 	beforeLog := f.log.RetainedEntries()
 	beforeEvicted := f.log.Evicted()
 	beforeOrigins := f.service.origins.States()
-	beforeReceipts, err := runtime.receipt.store.Snapshot()
+	beforeReceipts, err := captureTestActiveReceipts(runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeStats := runtime.receipt.store.Stats()
+	beforeStats := runtime.ReceiptStats()
 	beforeFaultCh := f.service.publicationFaultCh
 	lastHighWater := beforeStats.HighWaterMillis
 	// Core admission can refuse this fixture before its WAL precondition is
@@ -356,11 +356,11 @@ func TestGraphMutationCancellationDuringWALCannotAbortCommit(t *testing.T) {
 			!reflect.DeepEqual(beforeOrigins, f.service.origins.States()) {
 			t.Fatal("refusal published a log/origin decision")
 		}
-		receipts, snapshotErr := runtime.receipt.store.Snapshot()
+		receipts, snapshotErr := captureTestActiveReceipts(runtime)
 		if snapshotErr != nil {
 			t.Fatal("refusal left receipt state unavailable", snapshotErr)
 		}
-		stats := runtime.receipt.store.Stats()
+		stats := runtime.ReceiptStats()
 		if receipts.Version != beforeReceipts.Version || receipts.Epoch != beforeReceipts.Epoch ||
 			receipts.PolicyFingerprint != beforeReceipts.PolicyFingerprint ||
 			!reflect.DeepEqual(receipts.Receipts, beforeReceipts.Receipts) ||
@@ -410,7 +410,7 @@ func TestGraphMutationCancellationDuringWALCannotAbortCommit(t *testing.T) {
 	if walCalls != 1 || !cancelledInWAL || ctx.Err() != context.Canceled {
 		t.Fatal("cancellation was not inside exactly one WAL write", walCalls, cancelledInWAL, ctx.Err())
 	}
-	if err != nil || len(response.GetResults()) != 3 || f.log.Len() != 1 || runtime.receipt.store.Stats().Entries != 3 {
+	if err != nil || len(response.GetResults()) != 3 || f.log.Len() != 1 || runtime.ReceiptStats().Entries != 3 {
 		t.Fatal("successful WAL was rolled back after cancellation", response, err)
 	}
 	if f.service.LocalSeq(f.service.clock.NodeID()) != 1 || len(f.service.origins.States()) != 1 {
@@ -430,7 +430,7 @@ func TestGraphMutationExpiredCallerAbortObservation(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
 	response, err := svc.MutateGraph(ctx, graphMutationTestRequest(t, runtime, 0x75))
-	if response != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded || runtime.graph.VertexCount() != 0 || runtime.log.Len() != 0 || runtime.receipt.store.Stats().Entries != 0 {
+	if response != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded || runtime.graph.VertexCount() != 0 || runtime.log.Len() != 0 || runtime.ReceiptStats().Entries != 0 {
 		t.Fatal("expired call changed state", response, err)
 	}
 	stages := graphMutationDiagnosticStages(t, capture)

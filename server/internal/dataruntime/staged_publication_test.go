@@ -360,11 +360,11 @@ func stagedPublicationDefiniteGraphRetry(t *testing.T, ctx context.Context, f re
 	canonicalizeReceiptReplicationSnapshot(&beforeGraph)
 	beforeLog, beforeEvicted := f.log.RetainedEntries(), f.log.Evicted()
 	beforeOrigins := f.service.origins.States()
-	beforeReceipts, err := runtime.receipt.store.Snapshot()
+	beforeReceipts, err := captureTestActiveReceipts(runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeStats := runtime.receipt.store.Stats()
+	beforeStats := runtime.ReceiptStats()
 	beforeFaultCh := f.service.publicationFaultCh
 	beforeWALOp := walOp()
 	lastHighWater := beforeStats.HighWaterMillis
@@ -413,11 +413,11 @@ func stagedPublicationDefiniteGraphRetry(t *testing.T, ctx context.Context, f re
 		if !reflect.DeepEqual(beforeOrigins, f.service.origins.States()) {
 			t.Fatal("definite retry refusal published origin state")
 		}
-		receipts, snapshotErr := runtime.receipt.store.Snapshot()
+		receipts, snapshotErr := captureTestActiveReceipts(runtime)
 		if snapshotErr != nil {
 			t.Fatal("definite retry left receipt state unavailable", snapshotErr)
 		}
-		stats := runtime.receipt.store.Stats()
+		stats := runtime.ReceiptStats()
 		if receipts.Version != beforeReceipts.Version || receipts.Epoch != beforeReceipts.Epoch ||
 			receipts.PolicyFingerprint != beforeReceipts.PolicyFingerprint ||
 			!reflect.DeepEqual(receipts.Receipts, beforeReceipts.Receipts) ||

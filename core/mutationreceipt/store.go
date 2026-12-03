@@ -98,6 +98,10 @@ type Receipt struct {
 	LifecycleReduction bool
 }
 
+// LogicalBytes returns the charged receipt size, including provenance and any
+// contribution binding. It is independent of the durable row encoding.
+func (r Receipt) LogicalBytes() uint64 { return r.cost() }
+
 func (r Receipt) cost() uint64 {
 	n := receiptFixedBytes + uint64(len(r.Result)) + r.Resource.cost()
 	if r.HasContrib {
@@ -148,6 +152,7 @@ type Observation struct {
 // only unlocks. Do not attach this Store to a serving mutation path until its
 // outer server publication and recovery boundary is implemented.
 type Store struct {
+	externalAdmission        bool
 	mu                       sync.Mutex
 	epoch                    Epoch
 	retentionMS              int64
@@ -214,6 +219,10 @@ func (rows *groupReceiptRows) remove(index uint32) bool {
 }
 
 func New(config Config) (*Store, error) {
+	return newStore(config, false)
+}
+
+func newStore(config Config, externalAdmission bool) (*Store, error) {
 	if config.Epoch == (Epoch{}) || config.MaxEntries <= 0 || config.MaxBytes == 0 ||
 		config.Retention < minRetention || config.Retention > maxRetention ||
 		config.Retention%time.Millisecond != 0 {
@@ -236,18 +245,22 @@ func New(config Config) (*Store, error) {
 	_, _ = h.Write(fingerprintData[:])
 	var fingerprint [sha256.Size]byte
 	copy(fingerprint[:], h.Sum(nil))
-	return &Store{
-		epoch:         config.Epoch,
-		retentionMS:   retentionMS,
-		maxEntries:    config.MaxEntries,
-		maxBytes:      config.MaxBytes,
-		fingerprint:   fingerprint,
-		highWaterMS:   highWaterMS,
-		receipts:      make(map[ID]Receipt),
-		groups:        make(map[GroupID]*groupReceiptRows),
-		contributions: make(map[ContribID]ID),
-		deadlines:     newDeadlineIndex(),
-	}, nil
+	store := &Store{
+		externalAdmission: externalAdmission,
+		epoch:             config.Epoch,
+		retentionMS:       retentionMS,
+		maxEntries:        config.MaxEntries,
+		maxBytes:          config.MaxBytes,
+		fingerprint:       fingerprint,
+		highWaterMS:       highWaterMS,
+	}
+	if !externalAdmission {
+		store.receipts = make(map[ID]Receipt)
+		store.deadlines = newDeadlineIndex()
+		store.groups = make(map[GroupID]*groupReceiptRows)
+		store.contributions = make(map[ContribID]ID)
+	}
+	return store, nil
 }
 
 // NewWithClockHighWaterSink binds a synchronous persistence boundary before
@@ -293,7 +306,7 @@ func (s *Store) Begin(now time.Time) (*Tx, error) {
 		return nil, err
 	}
 	s.expireLocked(effective)
-	return &Tx{store: s, effectiveMS: effective}, nil
+	return &Tx{store: s, effectiveMS: effective, usedEntries: len(s.receipts), usedBytes: s.bytes}, nil
 }
 
 // ClockHighWaterMillis returns the monotonic wall sampled by Begin. The
@@ -324,6 +337,29 @@ func (s *Store) Lookup(id ID, now time.Time) (Status, Receipt, error) {
 // request-index-aligned observations. An empty ID list is valid and is used by
 // capability preflight to sample the authoritative clock.
 func (s *Store) ObserveMany(ids []ID, now time.Time) (time.Time, []Observation, error) {
+	if s.externalAdmission && len(ids) != 0 {
+		return time.Time{}, nil, ErrTransactionState
+	}
+	return s.ObserveManyFrom(ids, now, func(id ID, _ Epoch, _ int64, _ time.Time) (Receipt, bool, error) {
+		receipt, found := s.receipts[id]
+		if found {
+			receipt = cloneReceipt(receipt)
+		}
+		return receipt, found, nil
+	})
+}
+
+// ObserveManyFrom applies the Store's observation rules to receipts from a
+// caller-owned committed cut. The first lookup runs only after validating the
+// whole request and persisting its effective clock. All lookups run while the
+// Store lock is held, so the caller can pin one cut at that clock and read from
+// it without another Store clock advance. The callback must return owned
+// evidence and must not reenter the Store. The caller owns the pin's lifetime.
+func (s *Store) ObserveManyFrom(
+	ids []ID,
+	now time.Time,
+	lookup func(id ID, epoch Epoch, issuedMillis int64, effective time.Time) (Receipt, bool, error),
+) (time.Time, []Observation, error) {
 	type identity struct {
 		epoch  Epoch
 		issued int64
@@ -354,47 +390,70 @@ func (s *Store) ObserveMany(ids []ID, now time.Time) (time.Time, []Observation, 
 	}
 	s.expireLocked(effective)
 
+	clock := time.UnixMilli(effective)
 	observations := make([]Observation, len(ids))
+	var unknown uint64
 	for i, id := range ids {
-		// An exact retained receipt remains authoritative even after an epoch
-		// rollover. It carries its own original deadline; the new active epoch
-		// may have a different retention policy. Absence in a retired epoch
-		// must still never authorize execution of that ID.
-		if receipt, ok := s.receipts[id]; ok {
-			if receipt.DeadlineMillis > effective {
-				observations[i] = Observation{
-					Status: Confirmed, Receipt: cloneReceipt(receipt),
-				}
-				continue
-			}
-			s.unknownLookups++
-			observations[i].Status = NoLongerProvable
+		identity := identities[i]
+		receipt, found, err := lookup(id, identity.epoch, identity.issued, clock)
+		if err != nil {
+			return time.Time{}, nil, err
+		}
+		// Retained old-epoch evidence is authoritative through its own
+		// original deadline. Absence in an old epoch never permits execution.
+		if found && receipt.DeadlineMillis > effective {
+			observations[i] = Observation{Status: Confirmed, Receipt: receipt}
 			continue
 		}
-		identity := identities[i]
-		if identity.issued+s.retentionMS <= effective || identity.epoch != s.epoch {
-			s.unknownLookups++
+		if found || identity.issued+s.retentionMS <= effective || identity.epoch != s.epoch {
+			unknown++
 			observations[i].Status = NoLongerProvable
 			continue
 		}
 		observations[i].Status = NotYetObserved
 	}
-	return time.UnixMilli(effective), observations, nil
+	s.unknownLookups += unknown
+	return clock, observations, nil
+}
+
+// WithClock borrows the persisted high-water without advancing it. The caller
+// may pin matching committed evidence while the Store lock is held.
+func (s *Store) WithClock(read func(highWaterMillis int64) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.highWaterFault != nil {
+		return s.highWaterFault
+	}
+	return read(s.highWaterMS)
+}
+
+// WithStats borrows clock and counters so a durable owner can sample the
+// matching active ledger usage while the Store clock is held.
+func (s *Store) WithStats(read func(Stats) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.highWaterFault != nil {
+		return s.highWaterFault
+	}
+	return read(s.statsLocked())
 }
 
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stats := Stats{
+	return s.statsLocked()
+}
+
+func (s *Store) statsLocked() Stats {
+	return Stats{
 		Entries:                   len(s.receipts),
 		Bytes:                     s.bytes,
 		HighWaterMillis:           s.highWaterMS,
+		OldestDeadlineMillis:      s.deadlines.oldestMillis(),
 		LocalAdmissionRejects:     s.admissionReject,
 		ReplicationCapacityStalls: s.replicationCapacityStall,
 		NoLongerProvableLookups:   s.unknownLookups,
 	}
-	stats.OldestDeadlineMillis = s.deadlines.oldestMillis()
-	return stats
 }
 
 func (s *Store) advanceLocked(now time.Time) (int64, error) {
@@ -467,6 +526,8 @@ func (s *Store) expireLocked(nowMS int64) {
 type Tx struct {
 	store       *Store
 	effectiveMS int64
+	usedEntries int
+	usedBytes   uint64
 	intents     []Intent
 	staged      []Receipt
 	applied     int
@@ -483,6 +544,7 @@ const (
 	txDuplicate
 	txReserved
 	txStaged
+	txRejected
 )
 
 // Classification describes whether every item is fresh or every item is a
@@ -499,6 +561,13 @@ const (
 // a caller sends those without staging another graph mutation. For Fresh it
 // returns nil receipts; the caller may stage graph results and call Reserve.
 func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
+	if tx == nil || tx.closed || tx.store.externalAdmission {
+		return 0, nil, ErrTransactionState
+	}
+	return tx.classify(intents, memoryAdmissionReader{tx.store})
+}
+
+func (tx *Tx) classify(intents []Intent, source AdmissionReader) (Classification, []Receipt, error) {
 	if tx.closed || tx.mode != txUnclassified {
 		return 0, nil, ErrTransactionState
 	}
@@ -542,22 +611,34 @@ func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
 		if epoch != tx.store.epoch || issued+tx.store.retentionMS <= tx.effectiveMS {
 			return 0, nil, ErrNoLongerProvable
 		}
-		if r, ok := tx.store.receipts[item.ID]; ok {
+		r, ok, err := source.Receipt(item.ID)
+		if err != nil {
+			return 0, nil, err
+		}
+		if ok {
 			if r.Intent != item {
 				return 0, nil, ErrIntentConflict
 			}
-			existing[i] = cloneReceipt(r)
+			existing[i] = r
 			known++
 		} else if tx.effectiveMS-issued > freshWindowMS {
 			stale = true
 		}
 	}
-	if rows := tx.store.groups[group]; rows != nil {
-		if rows.count != uint32(len(intents)) {
+	count, groupFound, err := source.Group(group)
+	if err != nil {
+		return 0, nil, err
+	}
+	if groupFound {
+		if count != uint32(len(intents)) {
 			return 0, nil, ErrIntentConflict
 		}
 		for i, item := range intents {
-			if priorID, exists := rows.get(uint32(i)); exists && priorID != item.ID {
+			priorID, exists, err := source.GroupPosition(group, uint32(i))
+			if err != nil {
+				return 0, nil, err
+			}
+			if exists && priorID != item.ID {
 				return 0, nil, ErrIntentConflict
 			}
 		}
@@ -572,11 +653,15 @@ func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
 	if known != 0 {
 		return 0, nil, ErrPartialEnvelope
 	}
-	if _, used := tx.store.groups[group]; used {
+	if groupFound {
 		return 0, nil, ErrIntentConflict
 	}
 	for contrib, id := range seenContrib {
-		if old, bound := tx.store.contributions[contrib]; bound && old != id {
+		old, bound, err := source.Contribution(contrib)
+		if err != nil {
+			return 0, nil, err
+		}
+		if bound && old != id {
 			return 0, nil, ErrContributionConflict
 		}
 	}
@@ -605,7 +690,25 @@ func (tx *Tx) Classify(intents []Intent) (Classification, []Receipt, error) {
 // A successful call moves the transaction directly to the reserved state;
 // the caller must call Stage before its external WAL commit.
 func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error {
-	if tx.closed || tx.mode != txUnclassified {
+	if tx == nil || tx.closed || tx.store.externalAdmission {
+		return ErrTransactionState
+	}
+	return tx.prepareCommitted(receipts, acceptedAtMillis, nil)
+}
+
+// PrepareCommittedFrom validates accepted origin evidence and persists its
+// effective clock before borrowing the matching active ledger cut. Borrow
+// must call use once while it owns the cut and release the cut before return.
+// The Store clock remains locked throughout the attempt.
+func (tx *Tx) PrepareCommittedFrom(receipts []Receipt, acceptedAtMillis int64, borrow func(highWater int64, use func(AdmissionCut) error) error) error {
+	if borrow == nil {
+		return ErrTransactionState
+	}
+	return tx.prepareCommitted(receipts, acceptedAtMillis, borrow)
+}
+
+func (tx *Tx) prepareCommitted(receipts []Receipt, acceptedAtMillis int64, borrow func(int64, func(AdmissionCut) error) error) error {
+	if tx == nil || tx.closed || tx.mode != txUnclassified {
 		return ErrTransactionState
 	}
 	s := tx.store
@@ -619,6 +722,32 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 	}
 	tx.effectiveMS = effective
 	s.expireLocked(effective)
+	if borrow == nil {
+		return tx.reserveCommitted(receipts, group, seenContrib, AdmissionCut{
+			Reader: memoryAdmissionReader{s}, Entries: uint64(len(s.receipts)), Bytes: s.bytes,
+		})
+	}
+	if err := borrow(effective, func(cut AdmissionCut) error {
+		return tx.reserveCommitted(receipts, group, seenContrib, cut)
+	}); err != nil {
+		tx.mode = txRejected
+		return err
+	}
+	if tx.mode != txReserved {
+		tx.mode = txRejected
+		return ErrTransactionState
+	}
+	return nil
+}
+
+func (tx *Tx) reserveCommitted(receipts []Receipt, group GroupID, seenContrib map[ContribID]ID, cut AdmissionCut) error {
+	if tx.mode != txUnclassified {
+		return ErrTransactionState
+	}
+	if err := tx.validateAdmissionCut(cut); err != nil {
+		return err
+	}
+	s := tx.store
 	liveMissing := make([]Receipt, 0, len(receipts))
 	liveKnown := 0
 	for _, receipt := range receipts {
@@ -626,7 +755,11 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 		if receipt.DeadlineMillis <= tx.effectiveMS {
 			continue
 		}
-		if prior, ok := s.receipts[item.ID]; ok {
+		prior, found, err := cut.Reader.Receipt(item.ID)
+		if err != nil {
+			return err
+		}
+		if found {
 			if prior.Intent != item || prior.DeadlineMillis != receipt.DeadlineMillis || prior.LifecycleReduction != receipt.LifecycleReduction ||
 				!bytes.Equal(prior.Result, receipt.Result) {
 				return ErrIntentConflict
@@ -636,12 +769,20 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 		}
 		liveMissing = append(liveMissing, cloneReceipt(receipt))
 	}
-	if rows := s.groups[group]; rows != nil {
-		if rows.count != uint32(len(receipts)) {
+	count, groupFound, err := cut.Reader.Group(group)
+	if err != nil {
+		return err
+	}
+	if groupFound {
+		if count != uint32(len(receipts)) {
 			return ErrIntentConflict
 		}
 		for i, receipt := range receipts {
-			if boundID, exists := rows.get(uint32(i)); exists && boundID != receipt.ID {
+			boundID, exists, err := cut.Reader.GroupPosition(group, uint32(i))
+			if err != nil {
+				return err
+			}
+			if exists && boundID != receipt.ID {
 				return ErrIntentConflict
 			}
 		}
@@ -650,15 +791,19 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 		return ErrPartialEnvelope
 	}
 	if liveKnown == 0 && len(liveMissing) != 0 {
-		if _, used := s.groups[group]; used {
+		if groupFound {
 			return ErrIntentConflict
 		}
 		for contrib, id := range seenContrib {
-			if old, bound := s.contributions[contrib]; bound && old != id {
+			old, bound, err := cut.Reader.Contribution(contrib)
+			if err != nil {
+				return err
+			}
+			if bound && old != id {
 				return ErrContributionConflict
 			}
 		}
-		if len(liveMissing) > s.maxEntries-len(s.receipts) {
+		if len(liveMissing) > s.maxEntries-int(cut.Entries) {
 			s.replicationCapacityStall++
 			return ErrCapacity
 		}
@@ -671,7 +816,7 @@ func (tx *Tx) PrepareCommitted(receipts []Receipt, acceptedAtMillis int64) error
 			}
 			additional += cost
 		}
-		if additional > s.maxBytes-s.bytes {
+		if additional > s.maxBytes-cut.Bytes {
 			s.replicationCapacityStall++
 			return ErrCapacity
 		}
@@ -749,7 +894,7 @@ func (tx *Tx) Reserve(results [][]byte) error {
 		return ErrInvalidBatch
 	}
 	s := tx.store
-	if len(tx.intents) > s.maxEntries-len(s.receipts) {
+	if len(tx.intents) > s.maxEntries-tx.usedEntries {
 		s.admissionReject++
 		return ErrCapacity
 	}
@@ -758,17 +903,14 @@ func (tx *Tx) Reserve(results [][]byte) error {
 		if tx.intents[i].Kind == DeleteEdgeContribution && !validEdgeContributionDeleteResult(result) || tx.intents[i].Kind == CreateEdge && !validCreateEdgeResult(result) {
 			return ErrInvalidBatch
 		}
-		cost := receiptFixedBytes + uint64(len(result)) + tx.intents[i].Resource.cost()
-		if tx.intents[i].HasContrib {
-			cost += bindingBytes
-		}
+		cost := (Receipt{Intent: tx.intents[i], Result: result}).cost()
 		if cost > s.maxBytes || additional > s.maxBytes-cost {
 			s.admissionReject++
 			return ErrCapacity
 		}
 		additional += cost
 	}
-	if additional > s.maxBytes-s.bytes {
+	if additional > s.maxBytes-tx.usedBytes {
 		s.admissionReject++
 		return ErrCapacity
 	}
@@ -816,9 +958,9 @@ func (tx *Tx) ReservedReceipts() ([]Receipt, error) {
 	return cloneReceipts(tx.staged), nil
 }
 
-// Stage inserts all new receipts into the private, locked state before an
-// external WAL commit. It may allocate; no Store reader can see the rows while
-// the transaction holds mu. A failed WAL call must be followed by Abort.
+// Stage seals the reserved receipts for WAL. A memory owner also inserts the
+// new rows into its private locked ledger. A failed WAL call must be followed
+// by Abort.
 func (tx *Tx) Stage() error {
 	if tx.closed || tx.mode != txReserved {
 		return ErrTransactionState
@@ -828,9 +970,12 @@ func (tx *Tx) Stage() error {
 	if len(tx.staged) == 0 {
 		return nil
 	}
-	group := tx.staged[0].Group
+	if s.externalAdmission {
+		tx.applied = len(tx.staged)
+		return nil
+	}
 	rows := newGroupReceiptRows(tx.intents[0].Count, len(tx.staged))
-	s.groups[group] = rows
+	s.groups[tx.staged[0].Group] = rows
 	tx.groupAdded = true
 	for _, r := range tx.staged {
 		// Ledger updates happen before the potentially allocating index/map
@@ -890,7 +1035,7 @@ func (tx *Tx) Commit() {
 // is safe to defer and is idempotent after Commit.
 func (tx *Tx) Abort() {
 	if tx != nil && !tx.closed {
-		if tx.mode == txStaged {
+		if tx.mode == txStaged && !tx.store.externalAdmission {
 			s := tx.store
 			if tx.groupAdded {
 				delete(s.groups, tx.staged[0].Group)

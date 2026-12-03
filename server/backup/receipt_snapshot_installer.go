@@ -118,8 +118,8 @@ func (i *ReceiptSnapshotInstaller) Install(
 		return result, fmt.Errorf("backup: take validated RECEIPT candidate: %w", err)
 	}
 	header := candidate.Metadata().Header
-	// The target owns the capture, including the canonical active receipt rows,
-	// from handoff. Keep only the verified counts during staging and publication.
+	// The target borrows the verified receipt sections until the install
+	// returns. The candidate keeps the spool open.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
 	counts := replication.SnapshotGraphCounts{
 		Vertices:                   footer.GetVertexCount(),
@@ -165,6 +165,7 @@ type sealedReceiptGraph struct {
 	bodyStart       uint64
 	limits          ReceiptSnapshotCollectorLimits
 	full            receiptSpoolSection
+	receipts        receiptSpoolSection
 	floors          map[graphstore.FloorKind]receiptSpoolSection
 	retainsDangling bool
 	hasSourceParts  bool
@@ -199,9 +200,9 @@ func (g *sealedReceiptGraph) Floors(ctx context.Context, kind graphstore.FloorKi
 }
 
 func (g *sealedReceiptGraph) receiptRows(ctx context.Context) iter.Seq2[*pb.SnapshotResponse, error] {
-	// Only receipt frames are decoded. Integrity and EOF still cover the
-	// original complete spool, including the header, Graph and footer.
-	return decodeSealedReceiptRecords(g.records(ctx, g.full, math.MaxInt64, 1, g.bodyStart))
+	// The independent window is hashed from the same canonical bytes as
+	// the complete spool, which the Graph validation also verifies.
+	return decodeSealedReceiptRecords(g.records(ctx, g.receipts, int64(g.receipts.size), 0, g.receipts.frames))
 }
 
 var errStopReceiptGraphIteration = errors.New("stop receipt Graph iteration")

@@ -58,7 +58,9 @@ func tryAcquireExport(active *atomic.Int32, limit int32) bool {
 type certifiedReplicationFrames struct{ maxBytes int }
 
 type receiptLedger struct {
-	store   *mutationreceipt.Store
+	store *mutationreceipt.Store
+	// The detached, standalone executor may bind a memory catalog. Certified
+	// Tarp runtimes borrow retired evidence from the selected generation.
 	retired *retiredReceiptCatalogSlot
 }
 
@@ -70,6 +72,7 @@ type receiptServingRuntime struct {
 	committedBaseline       [32]byte
 	operationAdmission      *receiptOperationAdmission
 	baselineCodec           ReceiptBaselineArchiveCodec
+	retiredSpoolPath        string
 	defaultTTL              time.Duration
 	configureGraph          func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	installFault            func(receiptBaselineInstallFaultPoint) error
@@ -210,13 +213,22 @@ func (r *ServingRuntime) MutationLogStats() (length, capacity int, evicted uint6
 	return r.log.Len(), r.log.Cap(), r.log.Evicted()
 }
 
-// ReceiptStats samples the active bounded Store. A graph-only runtime returns
-// the zero value and never exposes receipt metrics as capability.
+// ReceiptStats samples the selected durable ledger with its Store counters.
+// A graph-only runtime returns the zero value.
 func (r *ServingRuntime) ReceiptStats() mutationreceipt.Stats {
 	if r == nil || r.receipt == nil || r.receipt.store == nil {
 		return mutationreceipt.Stats{}
 	}
 	stats := r.receipt.store.Stats()
+	if r.tarp != nil {
+		_ = r.receipt.store.WithStats(func(sample mutationreceipt.Stats) error {
+			if err := r.tarp.receiptUsage(r.receipt, &sample); err != nil {
+				return err
+			}
+			stats = sample
+			return nil
+		})
+	}
 	stats.NoLongerProvableLookups = r.receipt.noLongerProvableLookups.Load()
 	return stats
 }

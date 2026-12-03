@@ -202,7 +202,7 @@ func TestPublicReceiptEdgeAddPreservesFiniteOverflowResultBits(t *testing.T) {
 				math.Float32bits(weights[1]) != tc.bits {
 				t.Fatalf("finite Add sources returned %+v, want %v then result bits %08x", weights, tc.weight, tc.bits)
 			}
-			snapshot, err := runtime.receipt.store.Snapshot()
+			snapshot, err := captureTestActiveReceipts(runtime)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -242,7 +242,7 @@ func TestPublicReceiptEdgeAddPreservesNaNResultFromPriorGraph(t *testing.T) {
 		t.Fatalf("finite Add over prior NaN graph = %+v, %v", response, err)
 	}
 	originalBits := math.Float32bits(response.GetEffectiveWeights()[0])
-	snapshot, err := runtime.receipt.store.Snapshot()
+	snapshot, err := captureTestActiveReceipts(runtime)
 	if err != nil || len(snapshot.Receipts) != 1 || len(snapshot.Receipts[0].Result) != 4 ||
 		binary.BigEndian.Uint32(snapshot.Receipts[0].Result) != originalBits {
 		t.Fatalf("original NaN RESULT bits = %+v, %v, want %08x", snapshot.Receipts, err, originalBits)
@@ -386,7 +386,7 @@ func TestPublicReceiptAddEdgeRejectsInvalidEdge(t *testing.T) {
 	if _, err := svc.AddEdge(t.Context(), request); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("unknown singular receipt Add = %v, want InvalidArgument", err)
 	}
-	if svc.log.Len() != 0 || runtime.receipt.store.Stats().Entries != 0 {
+	if svc.log.Len() != 0 || runtime.ReceiptStats().Entries != 0 {
 		t.Fatal("invalid singular receipt Adds changed the log or Store")
 	}
 	if _, live := runtime.graph.GetWeight("unknown", "field"); live {
@@ -421,7 +421,7 @@ func TestPublicReceiptEdgeAddValidationAndConflicts(t *testing.T) {
 					t.Fatalf("AddEdges = %v, want InvalidArgument", err)
 				}
 				if _, live := runtime.graph.GetWeight("a", "b"); live || svc.log.Len() != 0 ||
-					runtime.receipt.store.Stats().Entries != 0 {
+					runtime.ReceiptStats().Entries != 0 {
 					t.Fatal("rejected request changed graph, log, or Store")
 				}
 			})
@@ -455,7 +455,7 @@ func TestPublicReceiptEdgeAddValidationAndConflicts(t *testing.T) {
 		if _, err := svc.AddEdges(context.Background(), request); connect.CodeOf(err) != connect.CodeInvalidArgument {
 			t.Fatalf("AddEdges = %v, want InvalidArgument", err)
 		}
-		if svc.log.Len() != 0 || runtime.receipt.store.Stats().Entries != 0 {
+		if svc.log.Len() != 0 || runtime.ReceiptStats().Entries != 0 {
 			t.Fatal("oversized request changed log or Store")
 		}
 	})
@@ -879,7 +879,7 @@ func TestReceiptEdgeAddCombinedBaselineSuffixRestart(t *testing.T) {
 	if weight, live := restarted.graph.GetWeight("baseline", "suffix"); !live || weight != 6 {
 		t.Fatalf("combined-baseline Add = (%v, %v), want (6, true)", weight, live)
 	}
-	status, receipt, err := restarted.receipt.store.Lookup(id, time.Now())
+	status, receipt, err := lookupTestActiveReceipt(restarted, id, time.Now())
 	if err != nil || status != mutationreceipt.Confirmed ||
 		!sameReceiptWALDecision(receipt, envelope.Receipts[0]) {
 		t.Fatalf("combined-baseline receipt = %v, %+v, %v", status, receipt, err)
@@ -978,12 +978,11 @@ func TestReceiptEdgeAddRetiredEpochStatusContinuity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	activeRuntime, active, _ := newActivatedReceiptService(t, 32)
-	highWater := max(
-		old.coordinator.store.Stats().HighWaterMillis,
-		activeRuntime.receipt.store.Stats().HighWaterMillis,
-	)
+	config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+	highWater := max(old.coordinator.store.Stats().HighWaterMillis, config.Now.UnixMilli())
 	effective := time.UnixMilli(highWater)
+	config.Now, config.Receipt.ClockHighWater = effective, effective
+	image := newReceiptBaselineTestImage(t, config)
 	if _, _, err := old.coordinator.store.ObserveMany(nil, effective); err != nil {
 		t.Fatal(err)
 	}
@@ -1002,13 +1001,12 @@ func TestReceiptEdgeAddRetiredEpochStatusContinuity(t *testing.T) {
 			State: oldState,
 		}},
 	}
-	mustReplaceRetiredCatalog(
-		t,
-		activeRuntime.receipt.retired,
-		activeRuntime.receipt.policy,
-		highWater,
-		retired,
-	)
+	setReceiptBaselineTestRetired(&image, retired)
+	config.BaselineCodec = image.codec
+	_, active, _ := newActivatedReceiptServiceWithConfig(t, config)
+	if err := active.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
 	status, err := active.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{
 		OperationId: call.Items[0].ID.Bytes(),
 	})

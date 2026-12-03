@@ -102,6 +102,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			if err != nil {
 				return err
 			}
+			if !ledger.matchesPublished(s.runtime.receipt) {
+				return errors.New("tarp Snapshot receipt ledger does not match the published identity")
+			}
 			if err = s.clock.RestoreFloor(hlc.Timestamp{WallNs: ledger.highWater * int64(time.Millisecond), NodeID: s.clock.NodeID()}); err != nil {
 				return err
 			}

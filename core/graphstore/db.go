@@ -202,6 +202,9 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 // NodeID returns the persistent identity bound to this directory.
 func (db *DB) NodeID() hlc.NodeID { return db.node }
 
+// Directory returns the resolved storage directory owned by this open database.
+func (db *DB) Directory() string { return db.planDir }
+
 // StorageObservation returns the Tarp accounting for this Graph handle.
 func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)

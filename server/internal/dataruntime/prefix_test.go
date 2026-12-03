@@ -1924,7 +1924,7 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 			}
 			check(false)
 			if s.LocalSeq(origin) != seq || rt.graph.VertexCount() != 3 || rt.log.Len() != 1 ||
-				rt.receipt.store.Stats().Entries != 3 || s.pendingLocalMutation != nil || s.receiptCommitFaulted {
+				rt.ReceiptStats().Entries != 3 || s.pendingLocalMutation != nil || s.receiptCommitFaulted {
 				t.Fatal("definite prefix rejection changed graph, receipt, relay, origin, or fault state")
 			}
 			if resp, err := s.DeleteVerticesByPrefix(scoped, req); err != nil || resp.GetDeleted() != 1 {
@@ -1951,7 +1951,7 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 			}
 			rt, s = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
 			check(true)
-			if s.LocalSeq(origin) != seq+1 || rt.log.Len() != 2 || rt.graph.VertexCount() != 2 || rt.receipt.store.Stats().Entries != 3 {
+			if s.LocalSeq(origin) != seq+1 || rt.log.Len() != 2 || rt.graph.VertexCount() != 2 || rt.ReceiptStats().Entries != 3 {
 				t.Fatal("reopened prefix Delete changed graph, Receipt, relay, or origin")
 			}
 			if err := rt.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {

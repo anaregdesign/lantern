@@ -376,6 +376,48 @@ func TestStoreObserveManyRejectsFutureIDBeforeClockAndEvidenceMutation(t *testin
 	}
 }
 
+func TestStoreObserveManyFromUsesOnePersistedClock(t *testing.T) {
+	var persisted int64
+	store, err := NewWithClockHighWaterSink(Config{
+		Epoch: Epoch{1}, Retention: time.Hour, MaxEntries: 2, MaxBytes: 1000,
+	}, func(highWater int64) error {
+		persisted = highWater
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := testIntent(t, 1, testStart, GroupID{1}, 0, 1)
+	future := testIntent(t, 2, testStart.Add(time.Hour), GroupID{2}, 0, 1).ID
+	effective := testStart.Add(time.Minute)
+	lookups := 0
+	lookup := func(id ID, epoch Epoch, issued int64, now time.Time) (Receipt, bool, error) {
+		lookups++
+		if store.mu.TryLock() {
+			store.mu.Unlock()
+			t.Fatal("lookup did not hold the Store clock authority")
+		}
+		if id != intent.ID || epoch != (Epoch{1}) || issued != testStart.UnixMilli() ||
+			!now.Equal(effective) || persisted != effective.UnixMilli() {
+			t.Fatalf("lookup got ID %x, epoch %x, issued %d, clock %v, persisted %d", id, epoch, issued, now, persisted)
+		}
+		row := Receipt{Intent: intent, DeadlineMillis: testStart.Add(time.Hour).UnixMilli(), Result: []byte{byte(lookups)}}
+		return row, true, nil
+	}
+	if _, _, err := store.ObserveManyFrom([]ID{intent.ID, future}, effective, lookup); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("future request error = %v", err)
+	}
+	if lookups != 0 || persisted != 0 {
+		t.Fatalf("future request performed %d lookups and persisted clock %d", lookups, persisted)
+	}
+	now, out, err := store.ObserveManyFrom([]ID{intent.ID, intent.ID}, effective, lookup)
+	if err != nil || !now.Equal(effective) || len(out) != 2 ||
+		out[0].Status != Confirmed || out[1].Status != Confirmed ||
+		!bytes.Equal(out[0].Receipt.Result, []byte{1}) || !bytes.Equal(out[1].Receipt.Result, []byte{2}) {
+		t.Fatalf("observations = %+v at %v, %v", out, now, err)
+	}
+}
+
 func TestStoreExpiryAndHighWaterPreventOldIDReexecution(t *testing.T) {
 	s := testStore(t, 1, 1000)
 	item := testIntent(t, 1, testStart, GroupID{1}, 0, 1)

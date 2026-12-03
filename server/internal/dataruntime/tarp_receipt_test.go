@@ -111,6 +111,86 @@ func TestTarpReceiptsSurviveRelayEvictionAndRestart(t *testing.T) {
 	}
 }
 
+func TestTarpReceiptStatusUsesOnlyDurableEvidence(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*testing.T, *tarp.WriteBatch, []byte, []byte) []byte
+		code   connect.Code
+		state  pb.MutationReceiptState
+	}{
+		{
+			name: "durable absence",
+			mutate: func(_ *testing.T, batch *tarp.WriteBatch, key, _ []byte) []byte {
+				batch.Delete(key)
+				return nil
+			},
+			state: pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED,
+		},
+		{
+			name: "invalid durable deadline",
+			mutate: func(t *testing.T, batch *tarp.WriteBatch, key, raw []byte) []byte {
+				row := new(pb.SnapshotReceipt)
+				if err := proto.Unmarshal(raw, row); err != nil {
+					t.Fatal(err)
+				}
+				row.DeadlineUnixMs++
+				replacement, err := proto.MarshalOptions{Deterministic: true}.Marshal(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Put(key, replacement)
+				return replacement
+			},
+			code: connect.CodeInternal,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime, svc, _ := newActivatedReceiptService(t, 8)
+			receiptContext := publicReceiptContext(t, runtime, 0x73, 1)
+			if _, err := svc.PutVertices(t.Context(), &pb.PutVerticesRequest{
+				Vertices: []*pb.Vertex{{Key: "durable", Value: &pb.Vertex_Nil{Nil: true}}},
+				IfAbsent: true, ReceiptContext: receiptContext,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			id := receiptContext.GetOperationIds()[0]
+			err := runtime.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := readTarpReceiptCut(snap, gen)
+				if err != nil {
+					return err
+				}
+				key := append(tarpServiceKey(gen, tarpReceiptRow), id...)
+				raw, err := snap.Get(key)
+				if err != nil {
+					return err
+				}
+				cut.toggleRow(raw)
+				if replacement := tc.mutate(t, batch, key, raw); replacement != nil {
+					cut.toggleRow(replacement)
+				} else {
+					cut.count--
+				}
+				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := svc.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: id})
+			if tc.code != 0 {
+				if connect.CodeOf(err) != tc.code || response != nil {
+					t.Fatalf("status = %v, %v, want %v", response, err, tc.code)
+				}
+				return
+			}
+			if err != nil || response.GetStatus().GetState() != tc.state || response.GetStatus().GetReceipt() != nil {
+				t.Fatalf("status = %v, %v, want %v without receipt", response, err, tc.state)
+			}
+		})
+	}
+}
+
 func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	config := baselineRuntimeTestConfig("")
@@ -153,6 +233,16 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	if err != nil || w.ReceiptRetiredCount != 4 || w.ReceiptCount != 1 || w.ReceiptBaselineDigest != ref {
 		t.Fatalf("restored witness %+v, %v", w, err)
 	}
+	cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := image.capture.Receipts.Receipts[0]
+	reader := tarpReceiptAdmission{view.Generation, view.Snapshot}
+	row, found, err := reader.Receipt(want.ID)
+	if err != nil || !found || !bytes.Equal(row.Result, want.Result) || cut.bytes != want.LogicalBytes() {
+		t.Fatalf("selected baseline active proof = %+v, %t, %v, bytes %d", row, found, err, cut.bytes)
+	}
 	rep := rt.Replication()
 	stream := &replicationSnapshotRecorder{}
 	if err := rep.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, stream); err != nil {
@@ -165,6 +255,113 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	}
 	if len(decoded.Receipts.Receipts) != 1 || len(decoded.Retired.Epochs) != 2 {
 		t.Fatalf("streamed %d active receipts and %d retired epochs", len(decoded.Receipts.Receipts), len(decoded.Retired.Epochs))
+	}
+}
+
+func TestTarpReceiptRetiredWitnessCorruptionRejectsCaptureAndRestart(t *testing.T) {
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	image := newReceiptBaselineTestImage(t, config)
+	retired, id := mustRetiredCatalogSnapshot(t, config.Receipt, image.capture.Receipts.ClockHighWaterMillis, 0x47)
+	setReceiptBaselineTestRetired(&image, retired)
+	config.BaselineCodec = image.codec
+	runtime, primary, replication := newActivatedReceiptServiceWithConfig(t, config)
+	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+		t.Fatal(err)
+	}
+	epoch := retired.Epochs[0].Policy.Epoch
+	err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := append(tarpServiceKey(gen, tarpRetiredRow), epoch[:]...)
+		batch.Delete(append(key, id[:]...))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, policy, err := runtime.ReceiptWholeStateBackupSource(primary, replication)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := source.Capture(t.Context(), policy)
+	if err == nil || len(capture.Graph) != 0 || len(capture.Retired.Epochs) != 0 {
+		t.Fatalf("corrupt retired evidence was captured: %+v, %v", capture, err)
+	}
+	stream := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, stream); err == nil || len(stream.frames) != 0 {
+		t.Fatalf("corrupt retired evidence was streamed: %d frames, %v", len(stream.frames), err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := OpenReceiptDatabase(t.Context(), config, false)
+	if restarted != nil {
+		_ = restarted.Close()
+	}
+	if err == nil || restarted != nil {
+		t.Fatalf("corrupt retired evidence enabled restart: %v, %v", restarted, err)
+	}
+}
+
+func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		conflictContribution bool
+	}{
+		{name: "group position"},
+		{name: "contribution owner", conflictContribution: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+			image := newReceiptBaselineTestImage(t, config)
+			highWater := image.capture.Receipts.ClockHighWaterMillis
+			retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x53)
+			member := &retired.Epochs[0]
+			row := &member.State.Receipts[0]
+			if tc.conflictContribution {
+				row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, mutationreceipt.ContribID{0x53}
+				row.Result = []byte{0x3f, 0x80, 0, 0}
+			}
+			setReceiptBaselineTestRetired(&image, retired)
+			config.BaselineCodec = image.codec
+			runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+			if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+				t.Fatal(err)
+			}
+			duplicate := *row
+			duplicate.ID = receiptOperationID(t, member.Policy.Epoch, time.UnixMilli(highWater), 0x54)
+			if tc.conflictContribution {
+				duplicate.Group = mutationreceipt.GroupID{0x54}
+			}
+			err := runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := readTarpReceiptCut(view, gen)
+				if err != nil {
+					return err
+				}
+				raw, err := encodeTarpReceipt(duplicate)
+				if err != nil {
+					return err
+				}
+				// The row and witness are internally consistent. Only the
+				// relationship with a different committed ID is invalid.
+				identity := append(append([]byte(nil), member.Policy.Epoch[:]...), duplicate.ID[:]...)
+				cut.addRetired(tarpRetiredRow, identity, raw)
+				batch.Put(append(tarpServiceKey(gen, tarpRetiredRow), identity...), raw)
+				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenReceiptDatabase(t.Context(), config, false)
+			if reopened != nil {
+				_ = reopened.Close()
+			}
+			if reopened != nil || !errors.Is(err, mutationreceipt.ErrInvalidSnapshot) {
+				t.Fatalf("restart with conflicting retired evidence = %v, %v", reopened, err)
+			}
+		})
 	}
 }
 
@@ -366,7 +563,7 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 					t.Fatalf("receipt count = %d, want %d", len(relayed), len(original))
 				}
 				for i, want := range original {
-					status, got, err := rt.receipt.store.Lookup(want.ID, time.Now())
+					status, got, err := lookupTestActiveReceipt(rt, want.ID, time.Now())
 					if err != nil || status != mutationreceipt.Confirmed || got.Intent != want.Intent ||
 						!sameReceiptWALDecision(got, want) || relayed[i].Intent != want.Intent || !sameReceiptWALDecision(relayed[i], want) {
 						t.Fatalf("receipt %d changed: stored=%+v status=%v relayed=%+v original=%+v err=%v", i, got, status, relayed[i], want, err)
@@ -375,7 +572,7 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 			}
 			retry := func(wire *pb.Mutation, unchanged map[string]string) []byte {
 				t.Helper()
-				previousEntries := rt.receipt.store.Stats().Entries
+				previousEntries := rt.ReceiptStats().Entries
 				previousLog := rt.log.Len()
 				previousCausal := rt.graph.CausalMetadataStats()
 				originID, seq := originCfg.NodeID, wire.GetSeq()
@@ -392,7 +589,7 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 				if !errors.Is(err, rejected) || connect.CodeOf(err) != connect.CodeUnavailable {
 					t.Fatalf("definite Vertex receipt rejection = %v", err)
 				}
-				if rt.receipt.store.Stats().Entries != previousEntries || rt.log.Len() != previousLog || rt.graph.CausalMetadataStats() != previousCausal ||
+				if rt.ReceiptStats().Entries != previousEntries || rt.log.Len() != previousLog || rt.graph.CausalMetadataStats() != previousCausal ||
 					target.LocalSeq(originID) != seq-1 || target.receiptCommitFaulted {
 					t.Fatal("definite rejection changed receipt entries, relay, origin, or fault state")
 				}

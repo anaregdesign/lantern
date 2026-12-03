@@ -20,7 +20,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
-	"google.golang.org/protobuf/proto"
 )
 
 // A failed attempt may have closed the publication gate before changing any
@@ -803,6 +802,22 @@ func tarpGenerationDigest(ctx context.Context, rows graphstore.GenerationRows, p
 // stageTarpReceiptBaseline stores only the detached, verified candidate.
 // The final cut rechecks receipt dominance, graph policy and origin continuity.
 func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedReceiptBaselineAttempt) (*tarpReceiptInstall, error) {
+	active := item.capture.Receipts
+	retired := item.capture.Retired
+	if active.ClockHighWaterMillis != retired.ClockHighWaterMillis {
+		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
+	}
+	if len(retired.Epochs) != 0 {
+		return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+	}
+	if spool := item.capture.RetiredSpool; spool != nil && spool.highWater != active.ClockHighWaterMillis {
+		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
+	}
+	activePolicy := s.runtime.receipt.policy
+	activePolicy.ClockHighWater = active.ClockHighWater()
+	if err := mutationreceipt.ValidateCanonicalSnapshot(activePolicy, active); err != nil {
+		return nil, fmt.Errorf("service: stage active receipt evidence: %w", err)
+	}
 	var cut tarpReceiptCut
 	target, err := s.runtime.tarp.db.BeginGeneration()
 	if err != nil {
@@ -874,52 +889,34 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		}
 	}
 	projection.candidate = graph
-	active := item.capture.Receipts
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
-	writeReceipts := func(list []mutationreceipt.Receipt, retired *mutationreceipt.Epoch) error {
-		batch := target.NewBatch(ctx, 128, 1<<20)
-		for _, row := range list {
-			if err := batch.Err(); err != nil {
-				return err
-			}
-			raw, err := encodeTarpReceipt(row)
-			if err != nil {
-				return err
-			}
-			var key []byte
-			if retired == nil {
-				key = tarpServiceKey(batch.ID(), tarpReceiptRow)
-				cut.count++
-				cut.toggleRow(raw)
-			} else {
-				identity := append(append([]byte(nil), retired[:]...), row.ID[:]...)
-				cut.addRetired(tarpRetiredRow, identity, raw)
-				key = append(tarpServiceKey(batch.ID(), tarpRetiredRow), retired[:]...)
-			}
-			batch.Put(append(key, row.ID[:]...), raw)
+	activeRows := target.NewBatch(ctx, 128, 1<<20)
+	for row, err := range receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource) {
+		if err != nil {
+			return nil, err
 		}
-		return batch.Flush()
+		if err := activeRows.Err(); err != nil {
+			return nil, err
+		}
+		raw, err := encodeTarpReceipt(row)
+		if err != nil {
+			return nil, err
+		}
+		if err := cut.addActiveReceipt(s.runtime.receipt.policy, row, raw); err != nil {
+			return nil, err
+		}
+		putTarpReceiptBindings(activeRows, activeRows.ID(), row)
+		activeRows.Put(append(tarpServiceKey(activeRows.ID(), tarpReceiptRow), row.ID[:]...), raw)
 	}
-	if err = writeReceipts(active.Receipts, nil); err != nil {
+	if err = activeRows.Flush(); err != nil {
 		return nil, err
 	}
-	for _, member := range item.capture.Retired.Epochs {
-		p := member.Policy
-		cfg := mutationreceipt.Config{Epoch: p.Epoch, Retention: p.Retention, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes}
-		wire := receiptSnapshotPolicy(cfg, member.State.PolicyFingerprint)
-		raw, e := proto.MarshalOptions{Deterministic: true}.Marshal(wire)
-		if e != nil {
-			return nil, e
-		}
-		if e = target.Apply(func(gen uint64, w graphstore.Writer) error {
-			cut.addRetired(tarpRetiredPolicy, p.Epoch[:], raw)
-			w.Put(append(tarpServiceKey(gen, tarpRetiredPolicy), p.Epoch[:]...), raw)
-			return nil
-		}); e != nil {
-			return nil, e
-		}
-		if e = writeReceipts(member.State.Receipts, &p.Epoch); e != nil {
-			return nil, e
+	if err = stageTarpReceiptGroups(ctx, target, cut.count); err != nil {
+		return nil, err
+	}
+	if spool := item.capture.RetiredSpool; spool != nil {
+		if err := spool.stage(ctx, target, &cut); err != nil {
+			return nil, err
 		}
 	}
 	if err = stageTarpOrigins(ctx, target, item.capture.Origins); err != nil {

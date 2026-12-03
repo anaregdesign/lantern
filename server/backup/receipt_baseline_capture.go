@@ -26,16 +26,21 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if capture.GraphSource != nil && ownership != dataruntime.OwnedGraphFrames {
 		return nil, nil, wholeStateArchiveError("sealed graph requires owned native installation")
 	}
+	if capture.RetiredSpool != nil {
+		return nil, nil, errReceiptCombinedBaseline
+	}
 	archive, retired, err := validateReceiptBaselineCapture(ctx, capture)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := writeRetiredCatalogArchive(ctx, io.Discard, capture.Policy, retired); err != nil {
+	if _, err := writeRetiredCatalogArchiveSource(ctx, io.Discard, capture.Policy, retired, retiredArchiveRows(capture)); err != nil {
 		return nil, nil, err
 	}
-	// The install candidate keeps independent receipt evidence. Digest and
-	// encoding calls only borrow the checked rows for their current pass.
-	retired = retired.Clone()
+	// A native candidate borrows the collector's sealed receipt sections.
+	// A detached Graph keeps independent evidence for the candidate.
+	if archive.graphSource == nil {
+		retired = retired.Clone()
+	}
 	frames := archive.Graph
 	if archive.graphSource == nil {
 		frames, err = prepareReceiptBaselineGraph(ctx, archive, ownership)
@@ -52,7 +57,10 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	return receiptBaselineCandidate(archive, stage, retired), frames, nil
+	candidate := receiptBaselineCandidate(archive, stage, retired)
+	candidate.ActiveSource = capture.ActiveSource
+	candidate.RetiredSource = capture.RetiredSource
+	return candidate, frames, nil
 }
 
 func prepareReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive, ownership dataruntime.ReceiptBaselineGraphOwnership) ([]*pb.SnapshotResponse, error) {
