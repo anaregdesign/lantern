@@ -416,7 +416,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				return
 			}
 		}
-		subscription, openErr = s.log.SubscribeStream(fromLocalSeq, s.cursorEntryFilter(cursor))
+		subscription, openErr = s.subscribeOrdinary(ctx, fromLocalSeq, cursor)
 		if openErr == nil {
 			ch, cancel = subscription.Entries(), subscription.Close
 		}
@@ -508,6 +508,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			default:
 			}
 			if !ok {
+				if pressure := replayBudgetRPCError(subscription.Err()); pressure != nil {
+					return pressure
+				}
 				// A closed channel may be a live-buffer overflow or a replay
 				// tail evicted while forwarding. The next cursor validation
 				// determines whether Snapshot is actually required.

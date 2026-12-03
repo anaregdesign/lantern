@@ -34,6 +34,7 @@ const (
 // the graph, receipt outcomes, or relay payloads in this owner.
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
+	ordinaryReplay      *mutationlog.ReplayBudget
 	acknowledgedOrigins atomic.Pointer[tarpAcknowledgedOrigins]
 	recoveryOrigins     tarpOriginRecovery
 	snapshotOrigins     tarpSnapshotOriginCut

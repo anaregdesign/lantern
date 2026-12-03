@@ -63,11 +63,17 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err := validateDataFormat(namespace); err != nil {
 		return nil, err
 	}
+	capacity := opts.EffectiveCapacity()
+	replay, err := newNativeReplayBudget(capacity)
+	if err != nil {
+		return nil, err
+	}
 	if err := reclaimOriginRecoveryScratch(ctx, db.Directory()); err != nil {
 		return nil, fmt.Errorf("reclaim interrupted Origin recovery scratch: %w", err)
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
-	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace, capacity: uint64(opts.EffectiveCapacity()), receiptPolicy: policy, fingerprint: fingerprint}
+	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
+		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay}
 	opts.WAL = relay
 	opts.Retained = relay
 	var resumed tarpRelayStartup
