@@ -7,23 +7,24 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/ranking"
 )
 
 // DegreeDirection selects which incident edges count toward a vertex's degree.
-type DegreeDirection = ranking.DegreeDirection
+type DegreeDirection = graph.DegreeDirection
 
 const (
 	// DegreeOut counts edges leaving the vertex.
-	DegreeOut = ranking.DegreeOut
+	DegreeOut = graph.DegreeOut
 	// DegreeIn counts edges entering the vertex.
-	DegreeIn = ranking.DegreeIn
+	DegreeIn = graph.DegreeIn
 	// DegreeBoth counts incoming and outgoing edges, including a self-loop twice.
-	DegreeBoth = ranking.DegreeBoth
+	DegreeBoth = graph.DegreeBoth
 )
 
 // DegreeEntry describes one ranked vertex and the sum of its live edge weights.
-type DegreeEntry[S comparable] = ranking.DegreeEntry[S]
+type DegreeEntry[S comparable] = graph.DegreeEntry[S]
 
 // TopVerticesByDegree ranks the live vertices whose projected key starts with
 // prefix by their degree in the requested direction and returns the top k in

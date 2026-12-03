@@ -388,7 +388,7 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 		return true, nil
 	}
 	db.pinMu.Lock()
-	pinned := db.pins[id] != 0
+	_, pinned := db.pins[id]
 	if pinned {
 		db.retiredPins[id] = true
 	}

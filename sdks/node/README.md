@@ -700,6 +700,13 @@ plain Add, conditional Put, and exact or prefix Delete are not generally
 result-safe to replay. For supported operations, persist a receipt context
 and recover the original result from the same certified endpoint instead.
 
+`addEdges` snapshots edge input and caller-supplied contribution bytes before
+dispatching its first chunk. Its relative TTLs share one clock sample for the
+logical batch. Lazy scan and Search iterators reject a repeated continuation
+cursor rather than issuing the same page again. Returning from a Backup,
+WatchChanges, or identity subscription iterator cancels its current RPC,
+including an outstanding frame read.
+
 `args.options` controls SDK settings such as `defaultTimeoutMs`,
 `batchChunkSize`, and `idempotentAdds`; use `args.interceptors` for custom
 request headers. Transport-specific knobs go in `transportOptions`. Setting

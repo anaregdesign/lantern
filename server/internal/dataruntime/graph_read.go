@@ -23,9 +23,11 @@ var diskRows = sync.OnceValues(graphstorage.Rows)
 // graphReadBackend supplies ordinary RAM batch reads and cursor pages. The
 // executor owns the publication cut while the callback receives values.
 type graphReadBackend interface {
+	graphQueryBackend
 	VisitVertices(context.Context, []string, func(string, *pb.Vertex, bool)) error
 	GetEdgeDetails([]graphcache.EdgeKey[string]) []graphcache.EdgeDetail
 	ScanByPrefixPage(ctx context.Context, prefix, after string, limit int, desc bool, fn func(projected string, key string, value *pb.Vertex) bool) (graphcache.PrefixScanResult, error)
+	CountByPrefixContext(ctx context.Context, prefix string) int
 	ScanEdgesByPrefixPage(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, limit int, fn func(tailProjected string, tail string, headProjected string, head string, weight float32, expiration time.Time) bool) (more, ok bool)
 }
 
@@ -50,31 +52,18 @@ func graphReadError(err error) error {
 	}
 }
 
-func (s *Executor) storedTraversalError(err error) error {
+func storedTraversalError(err error, redactWork bool) error {
 	if errors.Is(err, graphcache.ErrStoredTraversalBudgetExceeded) {
 		return connect.NewError(connect.CodeResourceExhausted, graphcache.ErrStoredTraversalBudgetExceeded)
 	}
 	if errors.Is(err, graphcache.ErrPPRWorkBudgetExceeded) {
-		return traversalToConnect(err, s.dataAuthorization)
+		return traversalToConnect(err, redactWork)
 	}
 	return graphReadError(err)
 }
 
 func (r graphRead) traversal(budget graphcache.PPRWorkBudget) *graphcache.StoredTraversal[*pb.Vertex] {
 	return graphcache.NewStoredTraversal(r.rows, r.cut, r.now, r.scope, budget)
-}
-
-func (s *Executor) withTraversal(ctx context.Context, weighting graphcache.EdgeWeighting, budget graphcache.PPRWorkBudget, cached func() error, stored func(*graphcache.StoredTraversal[*pb.Vertex]) error) error {
-	return s.withPriorGraphRows(ctx, func(read graphRead) error {
-		if read.cut == nil {
-			return cached()
-		}
-		traversal := read.traversal(budget)
-		if err := traversal.PrepareWeighting(weighting); err != nil {
-			return s.storedTraversalError(err)
-		}
-		return s.storedTraversalError(stored(traversal))
-	})
 }
 
 // Each attempt pins one generation behind the existing publication and
@@ -198,6 +187,33 @@ func (r graphRead) VisitVertexKeys(ctx context.Context, page graphread.KeyPage, 
 	return r.vertexPage(ctx, page.Prefix, page.After, page.Limit, page.Reverse, true, func(key string, _ *pb.Vertex) {
 		visit(key)
 	})
+}
+
+func (r graphRead) VisitVertexPage(ctx context.Context, page graphread.KeyPage, visit func(string, *pb.Vertex)) (bool, error) {
+	return r.vertexPage(ctx, page.Prefix, page.After, page.Limit, page.Reverse, false, visit)
+}
+
+func (r graphRead) CountVertices(ctx context.Context, prefix string, limit uint64) (uint64, error) {
+	if r.cut == nil {
+		count := uint64(r.backend.CountByPrefixContext(ctx, prefix))
+		if limit != 0 {
+			count = min(count, limit)
+		}
+		return count, rpcwire.ContextError(ctx.Err())
+	}
+	var count uint64
+	for interval := range r.scope.Ranges(prefix, false, false) {
+		for _, err := range r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false, true, r.now) {
+			if err != nil {
+				return 0, graphReadError(err)
+			}
+			count++
+			if count == limit {
+				return count, rpcwire.ContextError(ctx.Err())
+			}
+		}
+	}
+	return count, rpcwire.ContextError(ctx.Err())
 }
 
 func (r graphRead) VisitEdges(ctx context.Context, keys []graphcache.EdgeKey[string], visit func(graphcache.EdgeKey[string], graphcache.EdgeDetail)) error {

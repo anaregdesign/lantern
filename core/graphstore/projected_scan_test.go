@@ -62,7 +62,7 @@ func TestProjectedScansRetainPinnedGenerationAcrossPublish(t *testing.T) {
 	pins := func(id uint64) int {
 		db.pinMu.Lock()
 		defer db.pinMu.Unlock()
-		return db.pins[id]
+		return db.pins[id].count
 	}
 	var old GenerationRows
 	if err := db.WithReadView(func(view *ReadView) error {

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
@@ -23,11 +24,12 @@ func TestNetworkLoading(t *testing.T) {
 		t.Setenv("LANTERN_MAX_RECV_MSG_BYTES", "2048")
 		t.Setenv("LANTERN_MAX_SEND_MSG_BYTES", "4096")
 		t.Setenv("LANTERN_MAX_CONCURRENT_STREAMS", "0")
+		t.Setenv("LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME", "2h30m")
 		t.Setenv("LANTERN_RATE_LIMIT_RPS", "2.5")
 		t.Setenv("LANTERN_RATE_LIMIT_BURST", "-1")
 		reader := envconfig.NewReader(os.Environ())
 		cfg := Load(reader, false)
-		want := NetConfig{Port: 6381, MaxRecvMsgBytes: 2048, MaxSendMsgBytes: 4096, MaxConcurrentStreams: 0}
+		want := NetConfig{Port: 6381, MaxRecvMsgBytes: 2048, MaxSendMsgBytes: 4096, MaxConcurrentStreams: 0, BackupSnapshotMaxLifetime: 150 * time.Minute}
 		if cfg.Net != want || cfg.RateLimit.RPS != 2.5 || cfg.RateLimit.Burst != 5 {
 			t.Fatalf("network overrides = %+v, %+v", cfg.Net, cfg.RateLimit)
 		}
@@ -42,4 +44,20 @@ func TestNetworkLoading(t *testing.T) {
 			t.Fatalf("malformed network = %+v; findings = %+v", cfg.Net, reader.Findings())
 		}
 	})
+}
+
+func TestBackupSnapshotMaxLifetimeConfiguration(t *testing.T) {
+	key := envconfig.BackupSnapshotMaxLifetime.Key()
+	for _, value := range []string{"-1s", "2", "forever", "9223372036854775808ns"} {
+		t.Run(value, func(t *testing.T) {
+			cfg := Load(envconfig.NewReader([]string{key + "=" + value}), false)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("invalid %s accepted: %q", key, value)
+			}
+		})
+	}
+	cfg := Load(envconfig.NewReader([]string{key + "=0s"}), false)
+	if err := cfg.Validate(); err != nil || cfg.Net.BackupSnapshotMaxLifetime != 0 {
+		t.Fatalf("explicit unlimited lifetime = %v, %v", cfg.Net.BackupSnapshotMaxLifetime, err)
+	}
 }

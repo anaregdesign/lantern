@@ -22,6 +22,34 @@ func (b *statusBackend) CausalMetadataStats() graphcache.CausalMetadataStats {
 	return b.causalStats
 }
 
+type statusWithoutResidentEdgeCount struct{ executorReadBackend }
+
+func (statusWithoutResidentEdgeCount) EdgeCount() int {
+	panic("durable status consulted the resident Edge count")
+}
+
+func TestGetServerStatusUsesCommittedTopology(t *testing.T) {
+	_, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	ctx := t.Context()
+	executor.cache = statusWithoutResidentEdgeCount{executor.cache}
+	read := func(want uint64) {
+		t.Helper()
+		response, err := executor.GetServerStatus(ctx, &pb.GetServerStatusRequest{})
+		if err != nil || response.GetEdgeCount() != want {
+			t.Fatalf("retained Edge count = %d, error = %v, want %d", response.GetEdgeCount(), err, want)
+		}
+	}
+	read(0)
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "self", Head: "self", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	read(1)
+	if _, err := executor.DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: "self", Head: "self"}); err != nil {
+		t.Fatal(err)
+	}
+	read(0)
+}
+
 func TestLanternService_GetServerStatus(t *testing.T) {
 	t.Run("EchoesConfigAndLiveCounts", func(t *testing.T) {
 		deadline := time.Date(2027, 2, 3, 4, 5, 6, 0, time.UTC)

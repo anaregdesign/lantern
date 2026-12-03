@@ -2,12 +2,39 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
+
+// PeerSnapshotReceiver owns the outbound Snapshot slot shared by a runtime's
+// Pump and anti-entropy workers. Format validation and publication belong to
+// the selected installer, including its separate direct-install admission.
+type PeerSnapshotReceiver struct {
+	installer SnapshotInstaller
+	active    atomic.Bool
+}
+
+// NewPeerSnapshotReceiver binds the selected installer to one receive slot.
+func NewPeerSnapshotReceiver(installer SnapshotInstaller) *PeerSnapshotReceiver {
+	return &PeerSnapshotReceiver{installer: installer}
+}
+
+func (s *PeerSnapshotReceiver) RequiredFormat() pb.SnapshotFormat {
+	return s.installer.RequiredFormat()
+}
+
+func (s *PeerSnapshotReceiver) CompatibleFormat(format pb.SnapshotFormat) bool {
+	return s.installer.CompatibleFormat(format)
+}
+
+func (s *PeerSnapshotReceiver) Install(ctx context.Context, stream SnapshotStream) (SnapshotInstallResult, error) {
+	return s.installer.Install(ctx, stream)
+}
 
 type installedPeerSnapshot struct {
 	SnapshotInstallResult
@@ -23,6 +50,18 @@ func receivePeerSnapshot(
 	namespace string, installer SnapshotInstaller, reserveTail bool,
 	afterInstall func(context.Context, installedPeerSnapshot) error,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if owner, ok := installer.(*PeerSnapshotReceiver); ok {
+		if !owner.active.CompareAndSwap(false, true) {
+			return connect.NewError(connect.CodeResourceExhausted, errors.New("peer Snapshot receive already in progress"))
+		}
+		// Release only after the response closes, including when completion
+		// consumes the native tail or returns an error.
+		defer owner.active.Store(false)
+		installer = owner.installer
+	}
 	baseURL, err := peerURL(addr, transport)
 	if err != nil {
 		return err

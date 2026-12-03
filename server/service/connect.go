@@ -160,6 +160,13 @@ func (h *lanternServiceConnect) GetReceiptStatuses(ctx context.Context, req *con
 	return unary(ctx, req, h.svc.GetReceiptStatuses)
 }
 func (h *lanternServiceConnect) BackupSnapshot(ctx context.Context, req *connect.Request[pb.BackupSnapshotRequest], stream *connect.ServerStream[pb.BackupSnapshotResponse]) error {
+	ctx, cancel, err := streamcancel.BoundReadAndWrite(ctx)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("backup write deadline unavailable"))
+	}
+	if cancel != nil {
+		defer cancel()
+	}
 	return h.svc.BackupSnapshot(ctx, req.Msg, stream)
 }
 

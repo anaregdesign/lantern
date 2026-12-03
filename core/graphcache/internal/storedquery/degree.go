@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/ranking"
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
@@ -12,8 +13,8 @@ import (
 // Degree selects the highest live degrees in the admitted prefix. It only
 // keeps k ranking entries, including zero-degree candidates. IN and BOTH
 // require a complete incoming projection on this cut.
-func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, direction ranking.DegreeDirection, weighted bool) ([]ranking.DegreeEntry[string], error) {
-	if direction != ranking.DegreeOut {
+func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, direction graph.DegreeDirection, weighted bool) ([]graph.DegreeEntry[string], error) {
+	if direction != graph.DegreeOut {
 		if err := r.chargeStorageRow(10); err != nil {
 			return nil, err
 		}
@@ -41,7 +42,7 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 			if !present {
 				continue
 			}
-			candidate := ranking.DegreeEntry[string]{Key: tail}
+			candidate := graph.DegreeEntry[string]{Key: tail}
 			count := func(edges iter.Seq2[graphstore.FoldedEdge[string], error]) error {
 				for edge, err := range edges {
 					if err != nil {
@@ -52,12 +53,12 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 				}
 				return nil
 			}
-			if direction != ranking.DegreeIn {
+			if direction != graph.DegreeIn {
 				if err := count(r.outgoing(ctx, tail, "")); err != nil {
 					return nil, err
 				}
 			}
-			if direction != ranking.DegreeOut {
+			if direction != graph.DegreeOut {
 				if err := count(r.incoming(ctx, tail)); err != nil {
 					return nil, err
 				}

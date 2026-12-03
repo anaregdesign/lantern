@@ -139,7 +139,7 @@ func (r *Traversal[V]) vertex(key string) (V, bool, error) {
 // Edge. Degree checks the candidate Vertex before scanning either direction.
 func (r *Traversal[V]) edgeFromLiveEndpoint(ctx context.Context, key graphstore.EdgeKey[string], live string) (graphstore.FoldedEdge[string], error) {
 	left := maxStoredTraversalEdgeBytes
-	detail, err := r.rows.EdgeAtFromLiveEndpoint(ctx, r.cut.Rows(), key, live, r.now, func(bytes int) error {
+	detail, err := r.rows.OrderedEdgeAtFromLiveEndpoint(ctx, r.cut.Rows(), key, live, r.now, func(bytes int) error {
 		if bytes > left {
 			return &storedTraversalBudgetError{storedTraversalEdgeBytes, maxStoredTraversalEdgeBytes}
 		}

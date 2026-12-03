@@ -45,6 +45,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_BACKUP_RESTORE_ON_START` | bool | `true` | Allow graph-only startup to recover a missing data directory from this instance’s newest private point. Receipt restart requires an existing Tarp database. Use restore-graph-store with an independent final cut to recover a lost receipt volume. |
 | `LANTERN_BACKUP_RESTORE_REQUIRED` | bool | `false` | In graph-only mode, require an initialized Lantern database or restore a missing directory from its private recovery point. Receipt fresh initialization rejects required restore. |
 | `LANTERN_BACKUP_RETAIN` | int | `3` | How many valid backups owned by this instance to keep, newest first (0 keeps all). |
+| `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` | duration | `0s` | Maximum lifetime of a stored public logical BackupSnapshot, including blocked writes (0s = no server-imposed lifetime). |
 | `LANTERN_BLOCK_PROFILE_RATE` | int | `0` | runtime.SetBlockProfileRate in nanoseconds between samples (0 = disabled). |
 | `LANTERN_CDC_CURSOR_KEY_RING_FILE` | string | (empty) | Absolute private JSON key ring with current_version and up to four versioned 32-byte lowercase-hex AEAD keys. Required for protected or HA CDC and shared across its replicas. |
 | `LANTERN_CDC_ENABLED` | string | `true` | Exact true or false. Enables public scoped WatchChanges; never enables private Subscribe on the public listener. |

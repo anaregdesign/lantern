@@ -23,6 +23,26 @@ type executorReadBackend interface {
 	searchGraphBackend
 	GetVertex(key string) (*pb.Vertex, bool)
 
+	// SnapshotGraphContext materialises both vertices and edges under a SINGLE
+	// GraphCache lock (#689), so a whole-graph backup observes one
+	// point-in-time. Used by BackupSnapshot.
+	SnapshotGraphContext(ctx context.Context) (graphcache.GraphSnapshot[string, *pb.Vertex], error)
+
+	// VertexCount and EdgeCount return the current number of live entries
+	// in the underlying graph cache. Backed by index sizes — O(1) and
+	// safe to call from any RPC. Returned values are eventually-consistent
+	// snapshots (may include not-yet-GC'd expired entries, bounded by the
+	// LANTERN_GC_INTERVAL_SECONDS tick). Used by GetServerStatus (#314)
+	// to populate the admin UI's at-a-glance counters.
+	VertexCount() int
+	EdgeCount() int
+	CapacityFootprint() (vertices, edges int)
+	CausalMetadataStats() graphcache.CausalMetadataStats
+	SearchIndexMemoryStats() search.IndexMemoryStats
+}
+
+// graphQueryBackend serves Degree and Illuminate for the standalone profile.
+type graphQueryBackend interface {
 	// neighborhood traversal. selectSmallest steers the per-hop top-k
 	// pruning: the k smallest-weight edges are kept when true, the k
 	// largest when false (#560), so the caller's Objective governs which
@@ -85,9 +105,6 @@ type executorReadBackend interface {
 		budget graphcache.PPRWorkBudget,
 	) (*coregraph.Graph[string, *pb.Vertex], error)
 
-	// CountByPrefixContext counts only live matching vertices.
-	CountByPrefixContext(ctx context.Context, prefix string) int
-
 	// TopVerticesByDegreeContext ranks the live vertices whose key starts with
 	// prefix by their degree in dir and returns the top k in descending
 	// order of the ranking metric (weighted edge-weight sum when weighted,
@@ -97,23 +114,6 @@ type executorReadBackend interface {
 	// The handler enforces the non-empty-prefix guard and the k clamp; this
 	// method imposes neither.
 	TopVerticesByDegreeContext(ctx context.Context, prefix string, k int, dir graphcache.DegreeDirection, weighted bool) []graphcache.DegreeEntry[string]
-
-	// SnapshotGraphContext materialises both vertices and edges under a SINGLE
-	// GraphCache lock (#689), so a whole-graph backup observes one
-	// point-in-time. Used by BackupSnapshot.
-	SnapshotGraphContext(ctx context.Context) (graphcache.GraphSnapshot[string, *pb.Vertex], error)
-
-	// VertexCount and EdgeCount return the current number of live entries
-	// in the underlying graph cache. Backed by index sizes — O(1) and
-	// safe to call from any RPC. Returned values are eventually-consistent
-	// snapshots (may include not-yet-GC'd expired entries, bounded by the
-	// LANTERN_GC_INTERVAL_SECONDS tick). Used by GetServerStatus (#314)
-	// to populate the admin UI's at-a-glance counters.
-	VertexCount() int
-	EdgeCount() int
-	CapacityFootprint() (vertices, edges int)
-	CausalMetadataStats() graphcache.CausalMetadataStats
-	SearchIndexMemoryStats() search.IndexMemoryStats
 }
 
 // graphMutationBackend applies local writes and replicated graph effects.

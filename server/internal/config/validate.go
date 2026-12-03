@@ -11,6 +11,9 @@ import (
 // Validate checks operational value relationships only. It does not certify
 // runtime ownership, inspect material, report parser findings, or start resources.
 func (c Config) Validate() error {
+	if c.Net.invalidBackupSnapshotLifetime || c.Net.BackupSnapshotMaxLifetime < 0 {
+		return fmt.Errorf("%s must be zero (unlimited) or a positive duration", envconfig.BackupSnapshotMaxLifetime.Key())
+	}
 	if _, ok := ParseMatchMode(c.Search.DefaultMode); !ok {
 		return fmt.Errorf("LANTERN_SEARCH_DEFAULT_MODE=%q: must be one of any|all|min-should", c.Search.DefaultMode)
 	}

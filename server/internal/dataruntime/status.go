@@ -2,14 +2,17 @@ package dataruntime
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"runtime/debug"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -64,11 +67,8 @@ func (s *Executor) Uptime() time.Duration {
 }
 
 // GetServerStatus returns a snapshot of the server's identity, build
-// info, configuration ceilings, and current live vertex/edge counts. The
-// cache-count fields are read directly from the in-memory index — O(1)
-// and safe to call from any RPC. When WithStatusInfo was not wired (the
-// test path) every static field defaults to its zero value; the response
-// is still well-formed.
+// info, configuration ceilings and the retained graph counts. On durable
+// runtimes, the Edge total comes from the certified topology projection.
 func (s *Executor) GetServerStatus(ctx context.Context, _ *pb.GetServerStatusRequest) (*pb.GetServerStatusResponse, error) {
 	ctx = s.captureRequestPolicy(ctx)
 	if err := ctx.Err(); err != nil {
@@ -112,16 +112,43 @@ func (s *Executor) captureServerStatus(ctx context.Context, searchStats func() (
 		if err != nil {
 			return err
 		}
-		resp = s.serverStatusSnapshot(ctx, stats)
+		edges, err := s.statusEdgeCount()
+		if err != nil {
+			return err
+		}
+		resp = s.serverStatusSnapshot(ctx, stats, edges)
 		return nil
 	})
 	return resp, err
 }
 
+// statusEdgeCount runs inside the status publication cut.
+func (s *Executor) statusEdgeCount() (uint64, error) {
+	db := s.runtime.GraphStore()
+	if db == nil {
+		return uint64(s.cache.EdgeCount()), nil
+	}
+	rows, err := diskRows()
+	if err != nil {
+		return 0, graphReadError(err)
+	}
+	var stats graphstore.TopologyStats
+	err = db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		var found bool
+		var readErr error
+		stats, found, readErr = rows.GetTopologyStats(snap, gen)
+		if readErr == nil && !found {
+			return fmt.Errorf("%w: missing topology statistics", graphstore.ErrInvalidRow)
+		}
+		return readErr
+	})
+	return stats.Edges, graphReadError(err)
+}
+
 // serverStatusSnapshot pairs Graph and causal counters with the Search stats
 // sampled under the same committed view. A direct GetServerStatus caller never
 // observes a receipt publication midpoint.
-func (s *Executor) serverStatusSnapshot(ctx context.Context, searchStats search.IndexMemoryStats) *pb.GetServerStatusResponse {
+func (s *Executor) serverStatusSnapshot(ctx context.Context, searchStats search.IndexMemoryStats, edges uint64) *pb.GetServerStatusResponse {
 	info := s.statusInfo
 	if snapshot, ok := RequestPolicyFromContext(ctx); ok {
 		info.MaxBatchSize = nonnegativeRequestLimit(snapshot.Policy.Validation.MaxBatchSize)
@@ -141,7 +168,7 @@ func (s *Executor) serverStatusSnapshot(ctx context.Context, searchStats search.
 		TlsEnabled:         info.TLSEnabled,
 		ReplicationEnabled: info.ReplicationEnabled,
 		VertexCount:        uint64(s.cache.VertexCount()),
-		EdgeCount:          uint64(s.cache.EdgeCount()),
+		EdgeCount:          edges,
 		Search:             query.Capabilities(s.effectiveSearchEngine().Limits(), searchStats),
 		CausalMetadata:     causalMetadataStatus(s.cache.CausalMetadataStats()),
 	}

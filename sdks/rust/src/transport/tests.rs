@@ -537,6 +537,78 @@ async fn stream_budgets_cover_pending_auth_before_the_first_frame() {
     ));
 }
 
+#[tokio::test]
+async fn stream_lifetime_is_sent_to_server_and_late_receive_is_terminal() -> TestResult {
+    use tonic::service::interceptor::InterceptedService;
+    use tonic::transport::Server;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let incoming = futures_util::stream::unfold(listener, |listener| async {
+        let accepted = listener.accept().await.map(|(socket, _)| socket);
+        Some((accepted, listener))
+    });
+    let (reporter, health) = tonic_health::server::health_reporter();
+    reporter
+        .set_service_status(HEALTH_SERVICE, tonic_health::ServingStatus::Serving)
+        .await;
+    let (observed, mut headers) = tokio::sync::mpsc::unbounded_channel();
+    let service = InterceptedService::new(health, move |request: Request<()>| {
+        let _ = observed.send(request.metadata().get("grpc-timeout").cloned());
+        Ok(request)
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server =
+        tokio::spawn(
+            Server::builder().serve_with_incoming_shutdown(service, incoming, async {
+                let _ = stopped.await;
+            }),
+        );
+    let client = LanternClient::builder(&endpoint).connect().await?;
+    let window = Duration::from_secs(30);
+    for wire_deadline in [true, false] {
+        let options = if wire_deadline {
+            StreamOptions::default().with_lifetime(window)
+        } else {
+            StreamOptions::default().with_idle(window)
+        };
+        let mut stream = client
+            .raw_data_stream(
+                HealthCheckRequest {
+                    service: HEALTH_SERVICE.into(),
+                },
+                "/grpc.health.v1.Health/Watch",
+                options,
+            )
+            .await?;
+        assert_eq!(
+            headers
+                .recv()
+                .await
+                .expect("Health watch reached transport")
+                .is_some(),
+            wire_deadline
+        );
+
+        tokio::time::pause();
+        tokio::time::advance(window).await;
+        let result = stream.next().await;
+        assert!(
+            if wire_deadline {
+                matches!(result, Err(LanternError::DeadlineExceeded))
+            } else {
+                matches!(result, Err(LanternError::StreamIdleTimeout))
+            },
+            "late receive returned {result:?}"
+        );
+        assert!(stream.next().await?.is_none());
+        tokio::time::resume();
+    }
+    let _ = stop.send(());
+    server.await??;
+    Ok(())
+}
+
 fn slow_health_rpc<'a>(
     _: &'a mut HealthClient<Channel>,
     _: Request<HealthCheckRequest>,

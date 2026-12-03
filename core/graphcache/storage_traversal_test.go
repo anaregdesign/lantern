@@ -102,6 +102,9 @@ func TestStoredTraversalMatchesProtectedRAM(t *testing.T) {
 	if err := db.EnsureTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	view, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

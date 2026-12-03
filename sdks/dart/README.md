@@ -426,7 +426,9 @@ await subscription.cancel();
 
 The `*All` helpers remain page streams: they preserve page boundaries, fetch
 at most one page at a time, stop fetching while paused, and propagate stream
-cancellation to an active RPC. Prefer `scanVertexKeys` when values are not
+cancellation to an active RPC. They preserve the caller's per-RPC options,
+including an explicit opt-out from the default timeout, and reject a repeated
+continuation cursor. Prefer `scanVertexKeys` when values are not
 needed; it avoids transferring and decoding vertex payloads. Smaller pages
 reduce peak memory and cancellation latency, while larger pages reduce RPC
 overhead and may use more mobile data before a screen can render or stop.
@@ -473,8 +475,9 @@ the same `SearchOptions` with that cursor. Expired or evicted sessions throw a
 typed `LanternAbortedException` with `SearchErrorReason.searchCursorStale`;
 tamper or request/config/endpoint mismatch is a
 `LanternInvalidArgumentException` with `searchCursorInvalid`. Restart from page
-one explicitly. `searchVerticesStream` follows pages lazily and never builds an
-unbounded list; a bounded tail throws
+one explicitly. `searchVerticesStream` follows pages lazily, aborts an active
+page request when its subscription is canceled, and rejects a repeated
+continuation cursor. A bounded tail throws
 `LanternSearchContinuationLimitedException` after the final retained hit.
 
 `SearchProjection.keyScore` is the lightweight default.
