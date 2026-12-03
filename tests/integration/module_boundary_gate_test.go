@@ -71,6 +71,10 @@ func TestLanternModuleBoundaries(t *testing.T) {
 						(inPath(imported, tarp) || inPath(imported, lantern+"/core/graphstore") || inPath(imported, lantern+"/core/graphcache")) {
 						t.Errorf("%s imports %q from the graph rules package", source, imported)
 					}
+					if module.path == "core" && inPath(source, "mutationlog") && !strings.HasSuffix(source, "_test.go") &&
+						(inPath(imported, tarp) || inPath(imported, lantern+"/core/filewal")) {
+						t.Errorf("%s imports %q from the mutation stream package", source, imported)
+					}
 				}
 				return nil
 			})
