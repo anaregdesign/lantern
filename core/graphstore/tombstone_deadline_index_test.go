@@ -18,7 +18,7 @@ func TestContributionTombstoneDeadlineDiscoveryChecksWriterPreimage(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +45,7 @@ func TestContributionTombstoneDeadlineDiscoveryChecksWriterPreimage(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pinned.Close()
+	defer func() { _ = pinned.Close() }()
 	cursor := ExpiryCursor{generation: pinned.Generation, family: slices.Index(expiryFamilies[:], byte(ContributionTombstone))}
 	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
 	revisionAt := func(view *ReadView, want uint64) {
@@ -130,7 +130,7 @@ func TestContributionTombstoneDeadlineBuildAndSelectionRequireExactProjection(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestContributionTombstoneDeadlineBuildAndSelectionRequireExactProjection(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	raw, err := rows.floorKey(reopened.head.active, key)
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func TestContributionTombstoneDeadlinesCoPublishLargeEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)

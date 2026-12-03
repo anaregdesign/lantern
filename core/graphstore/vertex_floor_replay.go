@@ -342,6 +342,7 @@ func checkReplayBarrierPreimage(ctx context.Context, original, current *ReadView
 // OldestTombstone reports the exact effective minimum on one borrowed cut. Only
 // masked earlier deadlines and the leading visible index rows are read.
 func (o *VertexFloorReplayOverlay[K, V]) OldestTombstone(ctx context.Context) (oldest time.Time, err error) {
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
 	err = o.read(ctx, func(view *ReadView) error {
 		snap := view.Snapshot
 		scratchPrefix := vertexDeadlinePrefix(o.id, rowcodec.VertexTombstoneDeadlineFamily)
@@ -350,7 +351,7 @@ func (o *VertexFloorReplayOverlay[K, V]) OldestTombstone(ctx context.Context) (o
 			if err != nil {
 				return err
 			}
-			_, oldest, err = readVertexDeadline(ctx, snap, o.id, row)
+			_, oldest, err = index.readPrimary(ctx, snap, o.id, row)
 			if err != nil {
 				return err
 			}
@@ -362,7 +363,7 @@ func (o *VertexFloorReplayOverlay[K, V]) OldestTombstone(ctx context.Context) (o
 			if err != nil {
 				return err
 			}
-			primary, deadline, err := readVertexDeadline(ctx, snap, view.Generation, row)
+			primary, deadline, err := index.readPrimary(ctx, snap, view.Generation, row)
 			if err != nil {
 				return err
 			}

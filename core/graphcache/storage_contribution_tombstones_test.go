@@ -18,7 +18,7 @@ func TestDurableContributionTombstonesOwnSettledCapacityAndMinimum(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestDurableContributionTombstonesOwnSettledCapacityAndMinimum(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	renew(true)
 	if c.edgeContributionTombstones.Len() != 0 || !c.CausalMetadataStats().OldestEdgeRetentionDeadline.Equal(second) {
 		t.Fatal("a committed floor retained an applied heap entry")
