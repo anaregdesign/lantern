@@ -10,9 +10,10 @@ import (
 type tarpStorageSampler func() (graph, search tarpstorage.Observation)
 
 type tarpStorageCollector struct {
-	sample atomic.Pointer[tarpStorageSampler]
-	open   *prometheus.Desc
-	stats  []tarpStorageMetric
+	sample    atomic.Pointer[tarpStorageSampler]
+	open      *prometheus.Desc
+	stats     []tarpStorageMetric
+	graphPins []tarpStorageMetric
 }
 
 type tarpStorageMetric struct {
@@ -33,6 +34,12 @@ func newTarpStorageCollector() *tarpStorageCollector {
 	}
 	return &tarpStorageCollector{
 		open: desc("store_open", "Whether the serving runtime owns an open Tarp handle for this store. Search can open before its index serves queries."),
+		graphPins: []tarpStorageMetric{
+			gauge("graph_read_views", "Open GraphStore read views across selected and earlier graph generations.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphReadViews }),
+			gauge("graph_pinned_generations", "Distinct GraphStore physical generations held by open GraphStore read views.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphPinnedGenerations }),
+		},
 		stats: []tarpStorageMetric{
 			gauge("btree_memory_budget_bytes", "Tarp B+tree workspace budget including maintenance, in bytes.",
 				func(s tarpstorage.Observation) uint64 { return s.BTreeMemoryBudgetBytes }),
@@ -71,6 +78,9 @@ func (c *tarpStorageCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, m := range c.stats {
 		ch <- m.desc
 	}
+	for _, m := range c.graphPins {
+		ch <- m.desc
+	}
 }
 
 func (c *tarpStorageCollector) Collect(ch chan<- prometheus.Metric) {
@@ -89,6 +99,11 @@ func (c *tarpStorageCollector) collectStore(ch chan<- prometheus.Metric, store s
 	ch <- prometheus.MustNewConstMetric(c.open, prometheus.GaugeValue, 1, store)
 	for _, m := range c.stats {
 		ch <- prometheus.MustNewConstMetric(m.desc, m.kind, float64(m.value(sample)), store)
+	}
+	if store == "graph" {
+		for _, m := range c.graphPins {
+			ch <- prometheus.MustNewConstMetric(m.desc, m.kind, float64(m.value(sample)), store)
+		}
 	}
 }
 

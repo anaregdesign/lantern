@@ -18,12 +18,12 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 	m.BindTarpStorageSampler(func() (tarpstorage.Observation, tarpstorage.Observation) {
 		count++
 		return tarpstorage.Observation{
-			Open: true, BTreeMemoryBudgetBytes: 123, PinnedRetiredDataBytes: 456,
+			Open: true, BTreeMemoryBudgetBytes: 123, PinnedRetiredDataBytes: 456, GraphReadViews: 3, GraphPinnedGenerations: 2,
 			Engine: tarp.Stats{ValueCache: tarp.ValueCacheStats{UsedBytes: 789, Hits: 5}},
 		}, tarpstorage.Observation{}
 	})
 	families, err := reg.Gather()
-	if err != nil || count != 1 || len(families) != len(collector.stats)+1 {
+	if err != nil || count != 1 || len(families) != len(collector.stats)+len(collector.graphPins)+1 {
 		t.Fatalf("families=%d, samples=%d, err=%v", len(families), count, err)
 	}
 	seen := make(map[string]float64)
@@ -52,6 +52,8 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		"lantern_tarp_pinned_retired_data_bytes/graph": 456,
 		"lantern_tarp_value_cache_used_bytes/graph":    789,
 		"lantern_tarp_value_cache_hits_total/graph":    5,
+		"lantern_tarp_graph_read_views/graph":          3,
+		"lantern_tarp_graph_pinned_generations/graph":  2,
 	} {
 		if got, ok := seen[key]; !ok || got != want {
 			t.Errorf("%s = %g (present=%t), want %g", key, got, ok, want)

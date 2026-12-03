@@ -210,6 +210,7 @@ health metrics to track readiness.
 | `lantern_tarp_live_keys` / `_live_record_bytes` | gauge | Live index key count and encoded bytes of latest live Put records, including metadata and internal keys. |
 | `lantern_tarp_selected_segments` / `_selected_data_bytes` | gauge | DATA files in the selected catalog and their committed lengths, including headers. |
 | `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
+| `lantern_tarp_graph_read_views` / `lantern_tarp_graph_pinned_generations` | gauge | Open GraphStore read views and their distinct physical generations, including older selected cuts. Only the graph store exports these gauges. |
 | `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
 
 Each scrape reads one engine snapshot and the latest cleaner observation per

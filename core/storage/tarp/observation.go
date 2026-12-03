@@ -10,6 +10,8 @@ type Observation struct {
 	BTreeMemoryBudgetBytes uint64
 	Engine                 tarp.Stats
 	PinnedRetiredDataBytes uint64
+	GraphReadViews         uint64 // GraphStore-owned views, including old generations
+	GraphPinnedGenerations uint64
 }
 
 // Observe reads engine accounting and the last cleaner observation without

@@ -197,7 +197,14 @@ func (db *DB) NodeID() hlc.NodeID { return db.node }
 
 // StorageObservation returns the Tarp accounting for this Graph handle.
 func (db *DB) StorageObservation() tarpstorage.Observation {
-	return tarpstorage.Observe(db.raw, db.btreeBudget)
+	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
+	db.pinMu.Lock()
+	observation.GraphPinnedGenerations = uint64(len(db.pins))
+	for _, count := range db.pins {
+		observation.GraphReadViews += uint64(count)
+	}
+	db.pinMu.Unlock()
+	return observation
 }
 
 // CommittedRevision returns the last successful active application revision.
