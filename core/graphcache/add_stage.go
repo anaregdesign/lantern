@@ -221,29 +221,12 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 			c.edges.mu.Unlock()
 			continue
 		}
-
-		plan.tailID = c.dict.intern(plan.key.Tail)
-		plan.headID = c.dict.intern(plan.key.Head)
-		if len(s.omittedEndpoints) != 0 {
-			for _, key := range [...]S{plan.key.Tail, plan.key.Head} {
-				if before := s.omittedEndpoints[key]; before.present && !before.retainOmission {
-					s.promoteEndpointLocked(key, before.meta.Expiration)
-					delete(s.omittedEndpoints, key)
-				}
+		if s.storedAppend != nil {
+			if _, unprojected := s.storedAppend.unprojected[plan.key]; unprojected {
+				continue // The staged Source write does not change structural occupancy.
 			}
 		}
-		s.captureIncomingBefore(plan.headID)
-		c.edges.mu.Lock()
-		if c.edges.tf[plan.tailID].get(plan.headID) != nil {
-			c.edges.mu.Unlock()
-			panic("graphcache: staged Add edge bucket drift")
-		}
-		c.edges.insertBucketLocked(plan.tailID, plan.headID, plan.after)
-		c.edges.noteIncomingEdgeLocked(plan.headID)
-		c.edges.edgeCount++
-		c.edges.mu.Unlock()
-		plan.created = true
-		c.onEdgeAddedLocked(true, plan.tailID, plan.headID, plan.key.Head)
+		s.installNewEdgePlanLocked(plan)
 	}
 	if s.floorReads.causal != nil {
 		for _, plan := range s.plans {
@@ -253,6 +236,32 @@ func (s *stagedEdgeAdd[S, T]) applyEdgesLocked() {
 		}
 	}
 	complete = true
+}
+
+func (s *stagedEdgeAdd[S, T]) installNewEdgePlanLocked(plan *stagedEdgeAddPlan[S]) {
+	c := s.cache
+	plan.tailID = c.dict.intern(plan.key.Tail)
+	plan.headID = c.dict.intern(plan.key.Head)
+	if len(s.omittedEndpoints) != 0 {
+		for _, key := range [...]S{plan.key.Tail, plan.key.Head} {
+			if before := s.omittedEndpoints[key]; before.present && !before.retainOmission {
+				s.promoteEndpointLocked(key, before.meta.Expiration)
+				delete(s.omittedEndpoints, key)
+			}
+		}
+	}
+	s.captureIncomingBefore(plan.headID)
+	c.edges.mu.Lock()
+	if c.edges.tf[plan.tailID].get(plan.headID) != nil {
+		c.edges.mu.Unlock()
+		panic("graphcache: staged Add edge bucket drift")
+	}
+	c.edges.insertBucketLocked(plan.tailID, plan.headID, plan.after)
+	c.edges.noteIncomingEdgeLocked(plan.headID)
+	c.edges.edgeCount++
+	c.edges.mu.Unlock()
+	plan.created = true
+	c.onEdgeAddedLocked(true, plan.tailID, plan.headID, plan.key.Head)
 }
 
 func (s *stagedEdgeAdd[S, T]) captureIncomingBefore(head vertexID) {

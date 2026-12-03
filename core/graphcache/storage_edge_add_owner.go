@@ -236,7 +236,8 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 	token := &storedEdgeAddOwnership{}
 	// A mixed owner must keep every bucket repairable from its first
 	// rejection. A later peer may touch only one member of its row group.
-	token.isolated.Store(protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 || len(endpoints) != 0)
+	token.isolated.Store(protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 ||
+		len(endpoints) != 0 || len(s.storedAppend.unprojected) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
 	s.storedOwner.endpoints = endpoints
 }

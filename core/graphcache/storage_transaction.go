@@ -168,6 +168,17 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 
 func (s *stagedEdgeAdd[S, T]) storageFloorReads(keys StorageKeys[S]) (StorageKeys[S], AppliedEdgeRemovals[S]) {
 	if s.floorReads.causal == nil {
+		if s.storedAppend != nil && len(s.storedAppend.unprojected) != 0 {
+			// The typed append already owns these existing headers and their
+			// Sources. The generic writer cannot infer removal from slot absence.
+			edges := make([]EdgeKey[S], 0, len(keys.Edges))
+			for _, key := range keys.Edges {
+				if _, unprojected := s.storedAppend.unprojected[key]; !unprojected {
+					edges = append(edges, key)
+				}
+			}
+			keys.Edges = edges
+		}
 		return keys, EdgeAppendsPreservingCausalFloors[S]()
 	}
 	edges := make([]EdgeKey[S], 0, len(keys.Edges))
