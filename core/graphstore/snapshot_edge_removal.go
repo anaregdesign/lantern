@@ -15,11 +15,12 @@ import (
 // Its Source proof streams the old bucket; the plan retains only the header,
 // Source count and the new tombstone.
 type SnapshotEdgeRemoval[K comparable] struct {
-	key         EdgeKey[K]
-	header      Edge
-	tombstone   Floor
-	sourceCount int
-	staged      uint64
+	key             EdgeKey[K]
+	header          Edge
+	tombstone       Floor
+	sourceCount     int
+	staged          uint64
+	deadlineIndexed bool
 }
 
 // Bucket returns the exact prior bucket and its replacement Delete floor.
@@ -42,6 +43,23 @@ func (r *Rows[K, V]) VerifySnapshotEdgeRemoval(ctx context.Context, snap *tarp.S
 	}
 	if !found || floor.HLC != plan.tombstone.HLC || !floor.Expiration.Equal(plan.tombstone.Expiration) {
 		return ErrGenerationChanged
+	}
+	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+	indexed, err := index.ready(ctx, snap, gen)
+	if err != nil {
+		return err
+	}
+	if indexed != plan.deadlineIndexed {
+		return ErrGenerationChanged
+	}
+	if indexed {
+		primary, err := r.floorKey(gen, key)
+		if err != nil {
+			return err
+		}
+		if err := index.checkCompanion(ctx, snap, gen, primary, floor.Expiration); err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }
@@ -95,6 +113,16 @@ func (r *Rows[K, V]) compareSnapshotEdgeRemoval(
 		return nil, err
 	}
 	after[string(floorRaw)] = rowcodec.AppendMetadata(nil, tombstone.Expiration, tombstone.HLC)
+	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+	indexed, err := index.ready(ctx, staged.snapshot, staged.generation)
+	if err != nil {
+		return nil, err
+	}
+	if indexed {
+		// A certified Delete also introduces exactly one empty deadline
+		// companion. All other projected rows still participate in equality.
+		after[string(index.key(staged.generation, floorRaw, tombstone.Expiration))] = nil
+	}
 
 	source, err := r.edgeKey(active.generation, rowcodec.SourceFamily, key)
 	if err != nil {
@@ -113,7 +141,9 @@ func (r *Rows[K, V]) compareSnapshotEdgeRemoval(
 	if keyBytes > MaxSnapshotSourceAppendKeyBytes {
 		return nil, ctx.Err()
 	}
-	plan := &SnapshotEdgeRemoval[K]{key: key, header: header, tombstone: tombstone, staged: staged.generation}
+	plan := &SnapshotEdgeRemoval[K]{
+		key: key, header: header, tombstone: tombstone, staged: staged.generation, deadlineIndexed: indexed,
+	}
 	proof := snapshotRemovedSources{
 		snap: active.snapshot, sourcePrefix: source, orderPrefix: order,
 	}
