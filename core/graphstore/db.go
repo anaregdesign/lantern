@@ -96,6 +96,7 @@ type DB struct {
 	vertexFloorReplay    uint64
 	vertexFloorReplayPin *ReadView
 	edgeFloorReplay      uint64
+	edgeFloorReplayPin   *ReadView
 }
 
 type generationReadPins struct {
@@ -441,9 +442,14 @@ func (db *DB) Close() error {
 		db.interruptKeyOrder()
 		replayPin := db.vertexFloorReplayPin
 		db.vertexFloorReplayPin = nil
+		edgeReplayPin := db.edgeFloorReplayPin
+		db.edgeFloorReplayPin = nil
 		db.mu.Unlock()
 		if replayPin != nil {
 			_ = replayPin.Close()
+		}
+		if edgeReplayPin != nil {
+			_ = edgeReplayPin.Close()
 		}
 		if done != nil {
 			<-done

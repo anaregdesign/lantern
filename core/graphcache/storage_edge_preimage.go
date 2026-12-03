@@ -357,10 +357,11 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 	key EdgeKey[S], overlay edgeCausalOverlay, undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp],
 ) {
 	before, after := overlay.before, overlay.after
-	if !before.sameFloors(after) && c.storage != nil && c.storage.edgeFloorReplay != nil {
-		if !c.storeReplayedEdgeFloorsLocked(key,
+	retire := before.present && !after.present
+	if (retire || !before.sameFloors(after)) && c.hasEdgeFloorReplayLocked() {
+		if !c.storeReplayedEdgeTransitionLocked(key,
 			graphstore.EdgeCausalFloors{Barrier: before.barrier, Tombstone: before.tombstone.floor()},
-			graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}) {
+			graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}, retire) {
 			return
 		}
 	}

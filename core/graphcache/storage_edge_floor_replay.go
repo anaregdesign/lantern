@@ -44,18 +44,27 @@ func (c *GraphCache[S, T]) replayedEdgePreimageLocked(key EdgeKey[S]) (edgeCausa
 }
 
 func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before, after graphstore.EdgeCausalFloors) bool {
+	return c.storeReplayedEdgeTransitionLocked(key, before, after, false)
+}
+
+func (c *GraphCache[S, T]) storeReplayedEdgeTransitionLocked(key EdgeKey[S], before, after graphstore.EdgeCausalFloors, retire bool) bool {
 	if c.storage == nil || c.storage.edgeFloorReplay == nil {
 		return true
 	}
 	if c.StorageError() != nil {
 		return false
 	}
-	if err := c.storage.edgeFloorReplay.Replace(context.Background(), graphstore.EdgeKey[S](key), before, after); err != nil {
+	replay := c.storage.edgeFloorReplay
+	replace := replay.Replace
+	if retire {
+		replace = replay.Retire
+	}
+	if err := replace(context.Background(), graphstore.EdgeKey[S](key), before, after); err != nil {
 		_ = c.storage.fence(err)
 		return false
 	}
 	stats := &c.storage.edgeFloorReplayStats
-	if before != after {
+	if before != after || retire {
 		stats.revision++
 	}
 	stats.barriers += floorCountChange(before.Barrier, after.Barrier)
@@ -71,6 +80,46 @@ func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before,
 		stats.oldest = oldest
 	}
 	return true
+}
+
+// Visit the admitted Graph's complete Edge and Source membership. Resident
+// replay postimages replace their committed rows. Absence requires the exact
+// retirement stored by the accepted replay effect.
+func (c *GraphCache[S, T]) writeGraphOnlyReplayEdgeBase(ctx context.Context, rows *graphstore.Rows[S, T],
+	chunk *graphstore.GenerationBatch, source *graphstore.ReadView, at time.Time,
+) error {
+	store := c.storage
+	replay := store.edgeFloorReplay
+	if err := replay.ValidateExportBase(ctx, source); err != nil {
+		if errors.Is(err, graphstore.ErrGenerationChanged) {
+			return err
+		}
+		return c.onlineStorageError(ctx, err)
+	}
+	recovery := store.rows.Recovery(source.Rows())
+	for row, err := range recovery.Edges(ctx, time.Time{}) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		if err := store.rows.CheckIncomingEdge(source.Snapshot, source.Generation, row.Key); err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
+		if bucket == nil {
+			removed, found, err := replay.RemovedHeader(source, row.Key)
+			if err != nil {
+				return c.onlineStorageError(ctx, err)
+			}
+			if !found || removed != row.Edge {
+				return c.onlineStorageError(ctx, fmt.Errorf("%w: replay lost a committed Edge without its retirement", graphstore.ErrInvalidRow))
+			}
+			continue
+		}
+		if !c.stageStorageGenerationEdge(ctx, rows, chunk, source, row.Key, at, bucket, true) {
+			return chunk.Err()
+		}
+	}
+	return ctx.Err()
 }
 
 func (c *GraphCache[S, T]) writeStorageGenerationEdgeBarriers(

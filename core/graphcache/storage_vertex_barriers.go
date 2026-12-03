@@ -444,7 +444,7 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 		}
 		for key, retirement := range c.storage.contributionEdgeRetirements {
 			before, after := retirement.before, retirement.after
-			if err := edgeReplay.Replace(ctx, graphstore.EdgeKey[S](key),
+			if err := edgeReplay.Retire(ctx, graphstore.EdgeKey[S](key),
 				graphstore.EdgeCausalFloors{Barrier: before.barrier, Tombstone: before.tombstone.floor()},
 				graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}); err != nil {
 				return c.onlineStorageError(ctx, err)
