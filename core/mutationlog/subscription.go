@@ -133,16 +133,23 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 		}()
 		defer replay.close()
 		for {
-			for _, ref := range replay.entries {
+			for len(replay.entries) != 0 {
 				select {
 				case <-done:
 					return
 				default:
 				}
-				e, err := replay.read(ref)
+				e, err := replay.read(replay.entries[0])
 				if err != nil {
 					state.finish(err)
 					return
+				}
+				replay.entries[0] = Entry{}
+				replay.entries = replay.entries[1:]
+				if len(replay.entries) == 0 {
+					// Delivery owns the last decoded entry. A slow receiver
+					// no longer requires the historical storage cut.
+					replay.close()
 				}
 				if filter != nil && !filter(e) {
 					continue
@@ -153,7 +160,6 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 					return
 				}
 			}
-			replay.close()
 			if registered {
 				for {
 					select {
