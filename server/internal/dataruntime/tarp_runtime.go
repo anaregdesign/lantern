@@ -242,8 +242,9 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 	lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
 	pos := cut.first - 1
 	var digest [32]byte
-	relayOrigins := make(map[hlc.NodeID]originRow)
-	var retained []mutationlog.Entry
+	restored := tarpRelayStartup{cut: cut, origins: newOriginStateTracker()}
+	origins := restored.origins.m
+	var unmatchedRelayOrigins uint64
 	for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
 		if scanErr != nil {
 			return tarpRelayStartup{}, scanErr
@@ -274,48 +275,54 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayStartup, error) {
 			return tarpRelayStartup{}, e
 		}
 		id := hlc.NodeID(m.GetOrigin())
-		if previous := relayOrigins[id]; m.GetSeq() == 0 || (previous.seq != 0 && m.GetSeq() != previous.seq+1) {
+		previous, seen := origins[id]
+		if m.GetSeq() == 0 || seen && m.GetSeq() != previous.seq+1 {
 			return tarpRelayStartup{}, errors.New("relay has a noncontiguous origin sequence")
 		}
-		relayOrigins[id] = originRow{seq: m.GetSeq(), hlc: entry.HLC}
+		if !seen {
+			unmatchedRelayOrigins++
+		}
+		origins[id] = originRow{seq: m.GetSeq(), hlc: entry.HLC}
 		if cut.last-pos < r.capacity {
 			entry.Op = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: digest}
-			retained = append(retained, entry)
+			restored.entries = append(restored.entries, entry)
 		}
 	}
 	if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
 		return tarpRelayStartup{}, errors.New("relay tip differs from manifest")
 	}
 	// The retained suffix is contiguous per Origin. Its terminal sequence
-	// and HLC must agree with the certified primary even when the prefix was
-	// trimmed or a Snapshot supplied other origins with no retained entry.
-	restored := tarpRelayStartup{cut: cut, entries: retained, origins: newOriginStateTracker()}
+	// and HLC must agree with the certified primary. The proof visits each
+	// Origin exactly once, so the same private map can retain matched rows and
+	// add Origins from trimmed relay history or a Snapshot. The remaining
+	// count detects a missing terminal even when the primary's census is valid.
 	local := r.db.NodeID()
 	var frontierErr error
 	if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, func(row OriginState) {
 		if frontierErr != nil {
 			return
 		}
-		if frontier, exists := relayOrigins[row.Origin]; exists {
+		if frontier, exists := origins[row.Origin]; exists {
 			switch {
 			case frontier.seq != row.LastSeq:
 				frontierErr = errors.New("relay terminal sequence differs from origin frontier")
 			case !frontier.hlc.Equal(row.LastHLC):
 				frontierErr = errors.New("relay terminal HLC differs from origin frontier")
 			}
-			delete(relayOrigins, row.Origin)
+			unmatchedRelayOrigins--
+		} else {
+			origins[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
 		}
 		if row.Origin == local {
 			restored.localSeq = row.LastSeq
 		}
-		restored.origins.m[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
 	}); err != nil {
 		return tarpRelayStartup{}, err
 	}
 	if frontierErr != nil {
 		return tarpRelayStartup{}, frontierErr
 	}
-	if len(relayOrigins) != 0 {
+	if unmatchedRelayOrigins != 0 {
 		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
 	}
 	return restored, nil
