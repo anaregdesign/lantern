@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -360,35 +361,42 @@ func (r *tarpRelay) receiptUsage(runtime *receiptServingRuntime, stats *mutation
 }
 
 func receiptUsageOnView(ctx context.Context, view *graphstore.ReadView, cut tarpReceiptCut, policy mutationreceipt.Config, stats *mutationreceipt.Stats) error {
+	if cut.count > uint64(policy.MaxEntries) || cut.bytes > policy.MaxBytes {
+		return errTarpReceiptIndex
+	}
 	live, err := readTarpReceiptLiveUsage(ctx, view.Generation, view.Snapshot, cut)
 	if err != nil {
 		return err
 	}
-	if live.Usage != cut.deadlineWitness().Usage {
-		return errTarpReceiptIndex
-	}
-	if cut.count == 0 {
-		if cut.bytes != 0 {
-			return errTarpReceiptIndex
-		}
+	if live.Count == 0 {
+		stats.Entries, stats.Bytes, stats.OldestDeadlineMillis = 0, 0, 0
 		return nil
 	}
-	if cut.count > uint64(policy.MaxEntries) || cut.bytes > policy.MaxBytes {
+	if live.Oldest > math.MaxInt64 {
 		return errTarpReceiptIndex
 	}
-	// Active operation IDs sort by issue time within their fixed epoch
-	// and retention policy, so the first row has the oldest deadline.
-	lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpReceiptRow))
+	// Active IDs sort by issue time. Seek directly to the first possible
+	// member at the projected deadline, past any physical expiry debt.
+	issued := int64(live.Oldest) - policy.Retention.Milliseconds()
+	first, err := mutationreceipt.NewID(policy.Epoch, time.UnixMilli(issued), [24]byte{23: 1})
+	if err != nil {
+		return errors.Join(errTarpReceiptIndex, err)
+	}
+	prefix, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpReceiptRow))
+	lo := append(prefix, first[:]...)
 	for item, err := range view.Snapshot.ScanRange(ctx, lo, hi) {
 		if err != nil {
 			return err
 		}
-		row, err := decodeTarpReceipt(item.Value, item.Key[len(lo):])
+		row, err := decodeTarpReceipt(item.Value, item.Key[len(prefix):])
 		if err != nil {
 			return err
 		}
-		if row.DeadlineMillis <= cut.highWater || uint64(row.DeadlineMillis) != live.Oldest {
+		if uint64(row.DeadlineMillis) != live.Oldest {
 			return errTarpReceiptIndex
+		}
+		if err := mutationreceipt.ValidateActiveSnapshotRow(policy, cut.highWater, row); err != nil {
+			return errors.Join(errTarpReceiptIndex, err)
 		}
 		stats.Entries, stats.Bytes, stats.OldestDeadlineMillis = int(live.Count), live.Bytes, row.DeadlineMillis
 		return nil
@@ -397,6 +405,7 @@ func receiptUsageOnView(ctx context.Context, view *graphstore.ReadView, cut tarp
 }
 
 func (r *tarpRelay) classifyLocalReceipt(
+	ctx context.Context,
 	runtime *receiptServingRuntime,
 	tx *mutationreceipt.Tx,
 	intents []mutationreceipt.Intent,
@@ -405,7 +414,7 @@ func (r *tarpRelay) classifyLocalReceipt(
 	if err != nil {
 		return 0, nil, err
 	}
-	err = r.withReceiptAdmissionCut(runtime, highWater, func(cut mutationreceipt.AdmissionCut) error {
+	err = r.withDrainedReceiptAdmissionCut(ctx, runtime, highWater, func(cut mutationreceipt.AdmissionCut) error {
 		var err error
 		class, prior, err = tx.ClassifyFrom(intents, cut)
 		return err

@@ -101,11 +101,14 @@ func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutatio
 	var prior []mutationreceipt.Receipt
 	var err error
 	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
-		classification, prior, err = runtime.tarp.classifyLocalReceipt(runtime.receipt, store, intents)
+		classification, prior, err = runtime.tarp.classifyLocalReceipt(ctx, runtime.receipt, store, intents)
 	} else {
 		classification, prior, err = store.Classify(intents)
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, rpcwire.ContextError(ctxErr)
+		}
 		return nil, receiptStoreError(err)
 	}
 	if classification == mutationreceipt.Duplicate {
@@ -207,10 +210,7 @@ func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceip
 	var err error
 	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
 		err = p.store.PrepareCommittedFrom(rows, acceptedAtMillis, func(highWater int64, use func(mutationreceipt.AdmissionCut) error) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return runtime.tarp.withReceiptAdmissionCut(runtime.receipt, highWater, use)
+			return runtime.tarp.withDrainedReceiptAdmissionCut(ctx, runtime.receipt, highWater, use)
 		})
 	} else {
 		err = p.store.PrepareCommitted(rows, acceptedAtMillis)

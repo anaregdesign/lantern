@@ -42,9 +42,14 @@ Receipt-enabled Tarp directories use the `LNRC3` ledger manifest. It binds the
 active Receipt deadline index alongside group and contribution bindings and
 the original logical byte count. Reverse postings retain the original Receipt
 ID so expiry and later reuse of a binding can be verified independently.
-Restart verifies the primary rows and indexes before serving. The current
-binary rejects older Receipt manifests. Keep a
-verified physical recovery point and its matching binary for rollback. To
+Restart verifies the primary rows and indexes before serving. Status and
+capability observations persist the Receipt clock independently of cleanup.
+Expired rows can remain in a physical recovery point. Receipt status, live
+usage and private Snapshot evidence use the certified clock and omit expired
+results. Serving maintenance removes expired active rows in bounded turns at that clock.
+Receipt writers finish reclamation needed by physical capacity admission.
+The current binary rejects older Receipt manifests. Keep a verified physical
+recovery point and its matching binary for rollback. To
 move state between compatible graph versions, serve the old directory with
 its original binary and transfer a complete private Receipt Snapshot through
 the verified baseline workflow into a fresh `LNRC3` directory.

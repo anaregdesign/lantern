@@ -174,9 +174,14 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Abort()
-	class, _, err := runtime.tarp.classifyLocalReceipt(runtime.receipt, local, []mutationreceipt.Intent{replacement.Intent})
-	if err != nil || class != mutationreceipt.Fresh {
-		t.Fatalf("local reuse before physical cleanup = %v, %v", class, err)
+	if err := runtime.tarp.withReceiptAdmissionCut(runtime.receipt, reuseAt.UnixMilli(), func(cut mutationreceipt.AdmissionCut) error {
+		class, _, err := local.ClassifyFrom([]mutationreceipt.Intent{replacement.Intent}, cut)
+		if err != nil || class != mutationreceipt.Fresh {
+			t.Fatalf("local reuse before physical cleanup = %v, %v", class, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	local.Abort()
 
@@ -255,6 +260,9 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+	if err := reopened.Executor().pruneReceiptMaintenanceTurn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		checkReplacement(view, 1)
 		return nil
@@ -502,6 +510,17 @@ func TestTarpReceiptGroupAndBytesPruneWithEachExpiredMember(t *testing.T) {
 		if _, _, err := runtime.receipt.store.ObserveMany(nil, tc.at); err != nil {
 			t.Fatal(err)
 		}
+		stats := runtime.ReceiptStats()
+		if tc.remaining {
+			if stats.Entries != 1 || stats.OldestDeadlineMillis != firstDeadline.Add(time.Minute).UnixMilli() {
+				t.Fatalf("durable usage after partial expiry = %+v", stats)
+			}
+		} else if stats.Entries != 0 || stats.Bytes != 0 || stats.OldestDeadlineMillis != 0 {
+			t.Fatalf("durable usage after final expiry = %+v", stats)
+		}
+		if err := svc.pruneReceiptMaintenanceTurn(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 			cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
 			if err != nil {
@@ -532,14 +551,7 @@ func TestTarpReceiptGroupAndBytesPruneWithEachExpiredMember(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stats := runtime.ReceiptStats()
-		if tc.remaining {
-			if stats.Entries != 1 || stats.OldestDeadlineMillis != firstDeadline.Add(time.Minute).UnixMilli() {
-				t.Fatalf("durable usage after partial expiry = %+v", stats)
-			}
-		} else if stats.Entries != 0 || stats.Bytes != 0 || stats.OldestDeadlineMillis != 0 {
-			t.Fatalf("durable usage after final expiry = %+v", stats)
-		}
+
 	}
 }
 
@@ -662,6 +674,9 @@ func TestTarpReceiptReopenCertifiesIndexesAndFinishesPruning(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reopened.Close() })
+			if err := reopened.Executor().pruneReceiptMaintenanceTurn(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			err = reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
 				if err != nil {
