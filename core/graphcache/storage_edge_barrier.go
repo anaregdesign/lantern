@@ -115,14 +115,19 @@ func (c *GraphCache[S, T]) acknowledgedEdgeBarrierCutLocked(ctx context.Context,
 func (c *GraphCache[S, T]) streamStorageGenerationEdgeBarriers(ctx context.Context, source *graphstore.ReadView,
 	emit func(graphstore.EdgeKey[S], hlc.Timestamp) error,
 ) error {
-	cut, err := c.acknowledgedEdgeBarrierCutLocked(ctx, source)
-	if err != nil {
-		if errors.Is(err, graphstore.ErrGenerationChanged) {
-			return err
-		}
-		return c.onlineStorageError(ctx, err)
+	if err := c.StorageError(); err != nil {
+		return err
 	}
 	store := c.storage
+	if !c.readsCertifiedServingEdgeFloorsLocked() || store.checkReadView(source) != nil {
+		return graphstore.ErrGenerationChanged
+	}
+	// Generation export owns the current Graph publication cut. A changed
+	// floor witness on it signals an unacknowledged durable write.
+	if err := store.checkAppliedEdgeTombstoneCut(ctx, source); err != nil {
+		return c.onlineStorageError(ctx, err)
+	}
+	cut := store.edgeFloors.Load()
 	var edits map[graphstore.EdgeKey[S]]graphstore.EdgeBarrierEdit
 	if len(store.pendingEdgeFloors) != 0 || len(store.contributionEdgeRetirements) != 0 {
 		edits = make(map[graphstore.EdgeKey[S]]graphstore.EdgeBarrierEdit)
