@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -11,16 +12,6 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
-
-type storedContributionDelete[S comparable] struct {
-	generation uint64
-	buckets    map[EdgeKey[S]]*storedContributionBucket
-}
-
-type storedContributionBucket struct {
-	edgeCausalPreimage
-	removed map[graphstore.SourceID]graphstore.Source
-}
 
 func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Context, keys []EdgeContributionKey[S]) (err error) {
 	c := s.base.cache
@@ -57,7 +48,8 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			return err
 		}
 	}
-	s.stored = &storedContributionDelete[S]{generation: view.Generation, buckets: make(map[EdgeKey[S]]*storedContributionBucket)}
+	s.stored = make(map[EdgeKey[S]]map[graphstore.SourceID]graphstore.Source)
+	s.base.stored = &storedEdgeDeletes[S]{generation: view.Generation, edits: make(map[EdgeKey[S]]storedEdgeDeleteEdit[S])}
 	for index, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -73,8 +65,11 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		s.accepted = append(s.accepted, IndexedEdgeContributionDelete[S]{Index: index, Key: key})
 		pair := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 		physical := graphstore.EdgeKey[S](pair)
-		bucket := s.stored.buckets[pair]
-		if bucket == nil {
+		removed, planned := s.stored[pair]
+		if !planned {
+			if storage.pendingExistingEdgeAppends[pair].original.owner != nil {
+				return errStoredEdgeAddNeedsOwner
+			}
 			committed, err := c.readSettledEdgeWritePreimageLocked(ctx, view, pair)
 			if err != nil {
 				return err
@@ -83,17 +78,23 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
-			if err := committed.requireCompleteProjection(preimage); err != nil {
+			edit := storedEdgeDeleteEdit[S]{causal: edgeCausalOverlay{before: committed, after: committed}}
+			if committed.present && preimage.kind == appliedEdgeUnprojected && c.usesSettledUnprojectedEdgeHeadersLocked() {
+				if err := s.base.checkUnprojectedHeaderLocked(ctx, view, pair, committed.header); err != nil {
+					return err
+				}
+				edit.unprojected = true
+			} else if err := committed.requireCompleteProjection(preimage); err != nil {
 				return err
 			}
-			bucket = &storedContributionBucket{edgeCausalPreimage: committed}
-			s.stored.buckets[pair] = bucket
+			s.stored[pair] = nil
+			s.base.stored.edits[pair] = edit
 		}
-		if !bucket.present {
+		if !s.base.stored.edits[pair].causal.before.present {
 			continue
 		}
 		id := graphstore.SourceID{ContribID: key.ContribID}
-		if _, removed := bucket.removed[id]; removed {
+		if _, found := removed[id]; found {
 			continue
 		}
 		source, found, err := storage.rows.GetSource(view.Snapshot, view.Generation, physical, id)
@@ -101,35 +102,53 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			return err
 		}
 		if found {
-			if bucket.removed == nil {
-				bucket.removed = make(map[graphstore.SourceID]graphstore.Source)
+			if removed == nil {
+				removed = make(map[graphstore.SourceID]graphstore.Source)
+				s.stored[pair] = removed
 			}
-			bucket.removed[id] = source
+			removed[id] = source
 			s.base.outcomes[index].Existed = cache.IsLiveAt(source.Expiration, s.now)
 		}
 	}
-	for pair, bucket := range s.stored.buckets {
-		if len(bucket.removed) == 0 {
+	for pair, removed := range s.stored {
+		if len(removed) == 0 {
 			continue
 		}
+		edit := s.base.stored.edits[pair]
 		var committed *edgeCausalPreimage
 		if c.readsCertifiedServingEdgeFloorsLocked() {
-			committed = &bucket.edgeCausalPreimage
+			committed = &edit.causal.before
 		}
 		plan, err := s.base.planBucketLocked(pair, committed)
 		if err != nil {
 			return err
 		}
 		physical := graphstore.EdgeKey[S](pair)
-		keep := func(id graphstore.SourceID, _ graphstore.Source) bool {
-			_, removed := bucket.removed[id]
-			return !removed
+		var survives bool
+		if edit.unprojected {
+			survives, err = hasStoredContributionSurvivor(ctx, storage.rows, view, physical, removed)
+			if err != nil {
+				return err
+			}
+		} else {
+			header := edit.causal.before.header
+			summary, foldErr := storage.rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, header, s.now, func(id graphstore.SourceID, _ graphstore.Source) bool {
+				_, deleting := removed[id]
+				return !deleting
+			})
+			if foldErr != nil {
+				return foldErr
+			}
+			plan.after = projectStoredBucket(header, summary.Retained)
+			survives = plan.after != nil
 		}
-		summary, err := storage.rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, bucket.header, s.now, keep)
-		if err != nil {
-			return err
+		if !survives {
+			edit.causal = edit.causal.before.retireBucket()
+			if edit.unprojected {
+				s.base.stored.terminalUnprojected = append(s.base.stored.terminalUnprojected, physical)
+			}
 		}
-		plan.after = projectStoredBucket(bucket.header, summary.Retained)
+		s.base.stored.edits[pair] = edit
 		s.base.plans = append(s.base.plans, plan)
 	}
 	return s.base.planStoredDeleteTopology(ctx, view)
@@ -169,7 +188,7 @@ func contributionDeleteFloor[S comparable](key EdgeContributionKey[S]) graphstor
 func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64) error {
 	// The serving publication gate excludes intervening graph writes. Search
 	// can advance the application revision with service rows on the same cut.
-	if generation != s.stored.generation {
+	if generation != s.base.stored.generation {
 		return fmt.Errorf("%w: contribution Delete crossed a graph generation", graphstore.ErrInvalidRow)
 	}
 	if err := s.base.cache.StorageError(); err != nil {
@@ -200,6 +219,8 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer,
 ) error {
+	stored := s.base.stored
+	stored.endpointRelease = nil
 	if err := s.base.checkStoredDeleteTopology(ctx, rows, view); err != nil {
 		return err
 	}
@@ -209,15 +230,21 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 			return err
 		}
 		key := graphstore.EdgeKey[S](plan.key)
-		bucket := s.stored.buckets[plan.key]
+		removed := s.stored[plan.key]
+		edit := stored.edits[plan.key]
 		current, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
 		if err != nil {
 			return err
 		}
-		if !current.equal(bucket.edgeCausalPreimage) {
+		if !current.equal(edit.causal.before) {
 			return fmt.Errorf("%w: contribution Delete Edge predecessor changed before publication", graphstore.ErrInvalidRow)
 		}
-		for id, original := range bucket.removed {
+		if edit.unprojected {
+			if err := s.base.checkUnprojectedHeaderLocked(ctx, view, plan.key, current.header); err != nil {
+				return err
+			}
+		}
+		for id, original := range removed {
 			current, found, err := rows.GetSource(view.Snapshot, generation, key, id)
 			if err != nil {
 				return err
@@ -229,21 +256,31 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 				return err
 			}
 		}
-		if plan.after == nil {
-			survives, err := hasStoredContributionSurvivor(ctx, rows, view, key, bucket.removed)
+		if edit.unprojected || !edit.causal.after.present {
+			survives, err := hasStoredContributionSurvivor(ctx, rows, view, key, removed)
 			if err != nil {
 				return err
 			}
-			if survives {
-				return fmt.Errorf("%w: contribution Delete gained a surviving Source before publication", graphstore.ErrInvalidRow)
-			}
-			if err := rows.DeleteEdge(batch, generation, key); err != nil {
-				return err
-			}
-			if err := stageEdgeCausalFloors(rows, batch, generation, key, current.retireBucket()); err != nil {
-				return err
+			if survives != edit.causal.after.present {
+				return fmt.Errorf("%w: contribution Delete survivor changed before publication", graphstore.ErrInvalidRow)
 			}
 		}
+		if edit.causal.after.present {
+			continue
+		}
+		if err := rows.DeleteEdge(batch, generation, key); err != nil {
+			return err
+		}
+		if err := stageEdgeCausalFloors(rows, batch, generation, key, edit.causal); err != nil {
+			return err
+		}
+	}
+	if len(stored.terminalUnprojected) != 0 {
+		release, err := s.base.cache.planCertifiedTerminalEndpointReleaseLocked(ctx, view.Snapshot, generation, s.base.topology, slices.Values(stored.terminalUnprojected))
+		if err != nil {
+			return err
+		}
+		stored.endpointRelease = release
 	}
 	return ctx.Err()
 }

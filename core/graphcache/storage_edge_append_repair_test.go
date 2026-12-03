@@ -46,9 +46,16 @@ func TestPendingOrdinaryAddRebindsOnlyToAcknowledgedC2Retirement(t *testing.T) {
 		t.Fatal("expected a retained Vertex slot before test omission")
 	}
 	keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, EdgeRemovals: add.Floors, SkipImplicitVertices: true}
-	outcomes, c2, err := graph.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{
-		{Tail: key.Tail, Head: key.Head, ContribID: target.ContribID},
-	}, stamp(4), time.Now().Add(time.Hour), false)
+	deleteKeys := []EdgeContributionKey[string]{{Tail: key.Tail, Head: key.Head, ContribID: target.ContribID}}
+	expiration := time.Now().Add(time.Hour)
+	staged, err := graph.PrepareStoredEdgeContributionDelete(ctx, deleteKeys, stamp(4), expiration)
+	if staged != nil {
+		staged.Abort()
+	}
+	if staged != nil || !errors.Is(err, errStoredEdgeAddNeedsOwner) || graph.StorageError() != nil {
+		t.Fatalf("clean stage borrowed a pending Add owner's header: %v/%v (fault %v)", staged, err, graph.StorageError())
+	}
+	outcomes, c2, err := graph.ApplyContributionDeletesCapturingRows(deleteKeys, stamp(4), expiration, false)
 	if err != nil || len(outcomes) != 1 || !outcomes[0].Existed || c2 == nil {
 		t.Fatalf("independent C2 = %v/%v/%v", outcomes, c2, err)
 	}

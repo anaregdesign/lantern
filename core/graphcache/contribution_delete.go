@@ -245,7 +245,7 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeContributionTombstoneHLC(
 
 type stagedEdgeContributionDelete[S comparable, T any] struct {
 	base           *stagedEdgeDelete[S, T]
-	stored         *storedContributionDelete[S]
+	stored         map[EdgeKey[S]]map[graphstore.SourceID]graphstore.Source
 	accepted       []IndexedEdgeContributionDelete[S]
 	now            time.Time
 	original       map[EdgeContributionKey[S]]stagedValue[tombstoneEntry]
@@ -513,7 +513,10 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 	for _, plan := range base.plans {
 		after := plan.causalBefore.withBucket(plan.after)
 		base.applyBucketLocked(plan)
-		if plan.before != nil && plan.after == nil {
+		if base.stored != nil && base.stored.edits[plan.key].unprojected {
+			// A physically retained Source can own an entirely unprojected header.
+			after = base.stored.edits[plan.key].causal.after
+		} else if plan.before != nil && plan.after == nil {
 			after = plan.causalBefore.retireBucket().after
 		}
 		base.stageEdgeFloorProjectionLocked(plan, after)
