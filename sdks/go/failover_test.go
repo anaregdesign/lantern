@@ -33,8 +33,8 @@ func TestFailoverSearchPageCursorIsEndpointSticky(t *testing.T) {
 	if err != nil || string(page.NextCursor) != "sticky" {
 		t.Fatalf("first page = %+v, err=%v", page, err)
 	}
-	if firstCalls != 1 || secondCalls != 1 || f.cur.Load() != 1 {
-		t.Fatalf("first page calls = %d/%d current=%d", firstCalls, secondCalls, f.cur.Load())
+	if firstCalls != 1 || secondCalls != 1 || f.cur.Current(len(f.nodes)) != 1 {
+		t.Fatalf("first page calls = %d/%d current=%d", firstCalls, secondCalls, f.cur.Current(len(f.nodes)))
 	}
 	_, err = f.SearchVerticesPage(context.Background(), "alpha", WithSearchCursor(page.NextCursor))
 	if !errors.Is(err, ErrUnavailable) {
@@ -517,8 +517,8 @@ func TestFailover_ResultBearingWritesNeverReplay(t *testing.T) {
 				if err := tc.call(f); !errors.Is(err, ErrUnavailable) {
 					t.Fatalf("error = %v, want ambiguous ErrUnavailable", err)
 				}
-				if first != 1 || second != 0 || f.cur.Load() != 0 {
-					t.Fatalf("attempts=%d/%d current=%d, want one pinned attempt", first, second, f.cur.Load())
+				if first != 1 || second != 0 || f.cur.Current(len(f.nodes)) != 0 {
+					t.Fatalf("attempts=%d/%d current=%d, want one pinned attempt", first, second, f.cur.Current(len(f.nodes)))
 				}
 			})
 		}

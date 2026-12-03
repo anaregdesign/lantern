@@ -13,9 +13,8 @@ import (
 	"io"
 	"iter"
 
-	"connectrpc.com/connect"
-
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/sdks/go/internal/transport"
 )
 
 // ChangeOriginSize is the fixed byte width of every replication origin.
@@ -89,23 +88,16 @@ func (l *Lantern) Subscribe(ctx context.Context, cursor ChangeCursor) iter.Seq2[
 		for id, seq := range cursor {
 			wire[id.String()] = seq
 		}
-		stream, err := l.replicationClient.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{FromSeqPerOrigin: wire}))
-		if err != nil {
-			yield(nil, wrapConnectErr(err))
-			return
-		}
-		defer func() { _ = stream.Close() }()
-		for stream.Receive() {
-			mutation := stream.Msg().GetMutation()
+		request := &pb.SubscribeRequest{FromSeqPerOrigin: wire}
+		ended, err := transport.Stream(ctx, request, l.replicationClient.Subscribe, func(frame *pb.SubscribeResponse) bool {
+			mutation := frame.GetMutation()
 			if mutation == nil {
 				yield(nil, fmt.Errorf("%w: subscribe response missing mutation", ErrInvalidChangeEvent))
-				return
+				return false
 			}
-			if !yield(mutation, nil) {
-				return
-			}
-		}
-		if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
+			return yield(mutation, nil)
+		})
+		if err != nil && (!ended || !errors.Is(err, io.EOF)) {
 			yield(nil, wrapConnectErr(err))
 		}
 	}

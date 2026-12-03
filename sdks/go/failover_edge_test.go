@@ -77,8 +77,8 @@ func TestFailover_ResponseLossAfterAddAndInterveningDelete(t *testing.T) {
 	if weight, err := f.AddEdge(context.Background(), "a", "b", 1, time.Minute); !errors.Is(err, ErrUnavailable) || weight != 0 {
 		t.Fatalf("AddEdge = (%v, %v), want ambiguous ErrUnavailable", weight, err)
 	}
-	if firstCalls != 1 || secondCalls != 0 || live || f.cur.Load() != 0 {
-		t.Fatalf("response loss replayed Add: calls=%d/%d live=%t current=%d", firstCalls, secondCalls, live, f.cur.Load())
+	if firstCalls != 1 || secondCalls != 0 || live || f.cur.Current(len(f.nodes)) != 0 {
+		t.Fatalf("response loss replayed Add: calls=%d/%d live=%t current=%d", firstCalls, secondCalls, live, f.cur.Current(len(f.nodes)))
 	}
 }
 

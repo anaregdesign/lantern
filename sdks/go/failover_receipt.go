@@ -105,7 +105,7 @@ func (f *Failover) putVerticesWithReceipt(
 	if err != nil {
 		return nil, err
 	}
-	f.cur.Store(uint64(idx))
+	f.cur.Stick(idx)
 
 	method := "PutVerticesWithReceipt"
 	if ifAbsent {
@@ -225,7 +225,7 @@ func (f *Failover) DeleteVerticesWithReceipt(
 	if err != nil {
 		return nil, err
 	}
-	f.cur.Store(uint64(idx))
+	f.cur.Stick(idx)
 
 	var results []VertexDeleteReceiptResult
 	err = f.callNode(ctx, idx, "DeleteVerticesWithReceipt", func(node failoverNode) error {
@@ -275,7 +275,7 @@ func (f *Failover) DeleteEdgesWithReceipt(
 	if err != nil {
 		return nil, err
 	}
-	f.cur.Store(uint64(idx))
+	f.cur.Stick(idx)
 
 	var results []EdgeDeleteReceiptResult
 	err = f.callNode(ctx, idx, "DeleteEdgesWithReceipt", func(l failoverNode) error {
@@ -301,7 +301,7 @@ func (f *Failover) DeleteEdgeContributionsWithReceipt(
 	if err != nil {
 		return nil, err
 	}
-	f.cur.Store(uint64(idx))
+	f.cur.Stick(idx)
 
 	var results []EdgeContributionDeleteReceiptResult
 	err = f.callNode(ctx, idx, "DeleteEdgeContributionsWithReceipt", func(node failoverNode) error {
@@ -335,7 +335,7 @@ func (f *Failover) findReceiptNode(
 ) (int, error) {
 	var selected int
 	find := func() error {
-		start := int(f.cur.Load() % uint64(len(f.nodes)))
+		start := f.cur.Current(len(f.nodes))
 		var unavailable error
 		for i := range f.nodes {
 			idx := (start + i) % len(f.nodes)
@@ -413,7 +413,7 @@ func (f *Failover) AddEdgesWithReceipt(
 	if err != nil {
 		return nil, err
 	}
-	f.cur.Store(uint64(idx))
+	f.cur.Stick(idx)
 
 	var results []EdgeAddReceiptResult
 	err = f.callNode(ctx, idx, "AddEdgesWithReceipt", func(node failoverNode) error {

@@ -40,10 +40,10 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
+	"github.com/anaregdesign/lantern/sdks/go/internal/dispatch"
 	"github.com/anaregdesign/lantern/sdks/go/internal/replay"
 )
 
@@ -60,14 +60,12 @@ import (
 // every replica.
 type Failover struct {
 	nodes []failoverNode
-	cur   atomic.Uint64
+	cur   dispatch.Cursor
 	clock func() time.Time
 
 	// retry, when non-nil (WithRetry passed to NewLanternFailover), drives
-	// the ring walk through a bounded full-jitter backoff loop: each retry
-	// attempt re-runs try, resuming from the sticky cursor the previous
-	// attempt advanced on ErrUnavailable, so MaxAttempts is the cross-replica
-	// budget (#849). Only replay-eligible calls use it. The endpoints' own
+	// the ring walk through a bounded full-jitter backoff loop. Each attempt
+	// can walk the ring from the current sticky endpoint. The endpoints' own
 	// per-node unary retry is neutralised (clearNodeRetry) so the loop runs
 	// exactly once, here.
 	retry *replay.Policy
@@ -156,8 +154,8 @@ func NewLanternFailover(addrs []string, opts ...Option) (*Failover, error) {
 	// Resolve the retry policy and idempotent-adds setting once, at the
 	// failover level: the ring walk is the sole retry driver, so every
 	// per-endpoint *Lantern client is built with its own unary retry
-	// neutralised (clearNodeRetry appended last) to avoid nested MaxAttempts²
-	// backoff. Reading them off a throwaway options mirrors how NewLantern
+	// neutralised (clearNodeRetry appended last) to avoid nested retries.
+	// Reading them off a throwaway options mirrors how NewLantern
 	// applies opts.
 	var probe options
 	for _, apply := range opts {
@@ -216,30 +214,16 @@ func clearNodeRetry(o *options) { o.retry = nil }
 // new sticky current. If every endpoint is Unavailable the last error is
 // returned.
 func (f *Failover) try(fn func(failoverNode) error) error {
-	n := len(f.nodes)
-	start := int(f.cur.Load() % uint64(n))
-	var lastErr error
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		err := fn(f.nodes[idx])
-		if errors.Is(err, ErrUnavailable) {
-			lastErr = err
-			continue
-		}
-		// Success or a non-Unavailable application error: this endpoint
-		// answered. Stick to it and return the result verbatim.
-		f.cur.Store(uint64(idx))
-		return err
-	}
-	return lastErr
+	return f.cur.Walk(len(f.nodes), func(err error) bool {
+		return errors.Is(err, ErrUnavailable)
+	}, func(index int) error {
+		return fn(f.nodes[index])
+	})
 }
 
 // call wraps try in the retry policy when one is armed (WithRetry) and the
-// method is retry-eligible — retryableMethod consults the code-enforced
-// methodRetryClasses matrix. Each retry attempt re-runs the whole ring
-// walk, resuming from the cursor the previous attempt advanced on
-// ErrUnavailable, so retries spread across replicas with no second rotation
-// mechanism (#849); backoff sleeps honour ctx. Ineligible calls make one
+// method is retry-eligible. Each retry can walk the whole ring from its
+// current sticky endpoint. Backoff sleeps honour ctx. Ineligible calls make one
 // attempt on the current endpoint even without WithRetry: a ring walk
 // would itself replay an ambiguous write.
 func (f *Failover) call(ctx context.Context, method string, fn func(failoverNode) error) error {
@@ -256,7 +240,7 @@ func (f *Failover) call(ctx context.Context, method string, fn func(failoverNode
 // cursors are endpoint-sticky; rotating them would turn a transport outage
 // into a misleading cursor-invalid response from another process.
 func (f *Failover) callCurrent(ctx context.Context, method string, fn func(failoverNode) error) error {
-	idx := int(f.cur.Load() % uint64(len(f.nodes)))
+	idx := f.cur.Current(len(f.nodes))
 	return f.callNode(ctx, idx, method, fn)
 }
 
@@ -531,19 +515,11 @@ func (f *Failover) Illuminate(ctx context.Context, seed string, opts ...Illumina
 // first success, sticking to that endpoint. If every endpoint fails it
 // returns the last error.
 func (f *Failover) Ping(ctx context.Context) error {
-	n := len(f.nodes)
-	start := int(f.cur.Load() % uint64(n))
-	var lastErr error
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		if err := f.nodes[idx].Ping(ctx); err != nil {
-			lastErr = err
-			continue
-		}
-		f.cur.Store(uint64(idx))
-		return nil
-	}
-	return lastErr
+	return f.cur.Walk(len(f.nodes), func(err error) bool {
+		return err != nil
+	}, func(index int) error {
+		return f.nodes[index].Ping(ctx)
+	})
 }
 
 // Close releases every underlying endpoint's idle connections. It attempts

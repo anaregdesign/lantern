@@ -159,8 +159,8 @@ func TestFailoverReceiptDeleteRejectsMalformedContextBeforeDiscovery(t *testing.
 	if capabilityCalls != 0 {
 		t.Fatalf("capability calls = %d, want 0", capabilityCalls)
 	}
-	if f.cur.Load() != 0 {
-		t.Fatalf("cursor moved to %d", f.cur.Load())
+	if f.cur.Current(len(f.nodes)) != 0 {
+		t.Fatalf("cursor moved to %d", f.cur.Current(len(f.nodes)))
 	}
 }
 

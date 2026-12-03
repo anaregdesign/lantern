@@ -36,10 +36,11 @@ import (
 // RetryPolicy configures WithRetry. The zero value is normalised to
 // MaxAttempts=3, BaseDelay=100ms, MaxDelay=2s, RetryableCodes={Unavailable}.
 type RetryPolicy struct {
-	// MaxAttempts is the total number of tries including the first.
-	// Values < 1 normalise to 3. Under NewLanternFailover the attempts
-	// double as the cross-replica budget: an Unavailable attempt advances
-	// the sticky endpoint, so the next attempt hits the sibling.
+	// MaxAttempts is the number of retry rounds including the first.
+	// Values < 1 normalise to 3. For rotating NewLanternFailover calls a
+	// round can visit each configured endpoint once. One endpoint visit
+	// can send multiple chunks in a batched call. A pinned call stays with
+	// its selected endpoint for every round.
 	MaxAttempts int
 	// BaseDelay seeds the exponential backoff (default 100ms). The delay
 	// before attempt k (k >= 2) is uniformly random in

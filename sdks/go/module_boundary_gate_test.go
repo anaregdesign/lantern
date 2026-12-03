@@ -13,6 +13,7 @@ import (
 
 func TestModuleBoundaryGate(t *testing.T) {
 	const modulePrefix = "github.com/anaregdesign/lantern/"
+	const sdkPath = modulePrefix + "sdks/go"
 	forbidden := []string{modulePrefix + "core", modulePrefix + "server"}
 
 	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
@@ -42,6 +43,14 @@ func TestModuleBoundaryGate(t *testing.T) {
 				if importPath == prefix || strings.HasPrefix(importPath, prefix+"/") {
 					t.Errorf("%s imports forbidden Lantern module %q", path, importPath)
 				}
+			}
+			source := filepath.ToSlash(path)
+			isSDKImport := importPath == sdkPath || strings.HasPrefix(importPath, sdkPath+"/")
+			if strings.HasPrefix(source, "internal/transport/") && isSDKImport {
+				t.Errorf("%s imports SDK dispatch or feature code %q", path, importPath)
+			}
+			if strings.HasPrefix(source, "internal/dispatch/") && isSDKImport && importPath != sdkPath+"/internal/replay" {
+				t.Errorf("%s imports SDK code outside replay %q", path, importPath)
 			}
 		}
 		return nil

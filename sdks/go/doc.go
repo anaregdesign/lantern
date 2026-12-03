@@ -103,9 +103,10 @@
 // Unavailable; add ResourceExhausted via RetryPolicy.RetryableCodes to retry
 // through the server-side capacity cap / rate limiter.
 //
-// Under NewLanternFailover the policy normally drives the ring walk: each retry
-// attempt of a replay-eligible operation re-runs the failover rotation,
-// so MaxAttempts is the cross-replica budget. Plain Add, exact Delete,
+// Under NewLanternFailover the policy normally drives the ring walk.
+// MaxAttempts bounds rounds for a rotating call. Each round can visit
+// every configured endpoint once, and a batched call can send multiple
+// chunks at an endpoint. Plain Add, exact Delete,
 // conditional Put, and prefix Delete instead make one attempt on the current
 // endpoint even without WithRetry, and an unavailable result stays an error
 // requiring caller-controlled reconciliation. The per-endpoint clients' own

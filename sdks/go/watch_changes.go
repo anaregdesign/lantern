@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"iter"
 
-	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/sdks/go/internal/transport"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -81,32 +81,31 @@ func (l *Lantern) WatchChanges(ctx context.Context, options WatchChangesOptions)
 		if options.Projection == ChangeValue {
 			projection = pb.ChangeProjection_CHANGE_PROJECTION_VALUE
 		}
-		stream, err := l.changeClient.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{Prefix: options.Prefix, Projection: projection, Bootstrap: options.Bootstrap, Cursor: cursor}))
-		if err != nil {
-			yield(nil, wrapConnectErr(err))
-			return
-		}
-		defer func() { _ = stream.Close() }()
+		request := &pb.WatchChangesRequest{Prefix: options.Prefix, Projection: projection, Bootstrap: options.Bootstrap, Cursor: cursor}
 		bootstrapped := false
-		for stream.Receive() {
-			frame, err := decodeChangeFrame(stream.Msg(), options.Projection)
+		ended, err := transport.Stream(ctx, request, l.changeClient.WatchChanges, func(raw *pb.WatchChangesResponse) bool {
+			frame, err := decodeChangeFrame(raw, options.Projection)
 			if err == nil && (frame.Bootstrap && (!options.Bootstrap || bootstrapped) || !frame.Bootstrap && options.Bootstrap && !bootstrapped) {
 				err = fmt.Errorf("%w: unexpected bootstrap order", ErrChangeGap)
 			}
 			if err != nil {
 				yield(nil, err)
-				return
+				return false
 			}
 			bootstrapped = bootstrapped || frame.Bootstrap
-			if !yield(frame, nil) {
-				return
+			return yield(frame, nil)
+		})
+		if !ended {
+			if err != nil {
+				yield(nil, wrapConnectErr(err))
 			}
+			return
 		}
 		if err := ctx.Err(); err != nil {
 			yield(nil, err)
 			return
 		}
-		if err := stream.Err(); err != nil {
+		if err != nil {
 			yield(nil, wrapConnectErr(err))
 			return
 		}
