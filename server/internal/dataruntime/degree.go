@@ -7,8 +7,9 @@ import (
 
 	"connectrpc.com/connect"
 
-	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -46,17 +47,10 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	start := time.Now()
 	k := clampLimit(in.GetK(), scan.ScanDefaultLimit, scan.ScanMaxLimit)
 
-	dir := degreeDirection(in.GetDirection())
-	var ranked []graphcache.DegreeEntry[string]
-	if err := s.withGraphRows(ctx, func(read graphRead) error {
-		if read.cut != nil {
-			var err error
-			ranked, err = read.traversal(policy.Traversal.WorkBudget).Degree(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
-			return s.storedTraversalError(err)
-		}
-		ranked = s.cache.TopVerticesByDegreeContext(ctx, in.GetPrefix(), int(k), dir, in.GetWeighted())
-		return rpcwire.ContextError(ctx.Err())
-	}); err != nil {
+	ranked, err := graphread.TopVerticesByDegree(ctx, s.borrowDegreeRead(policy.Traversal.WorkBudget), graphread.DegreeQuery{
+		Prefix: in.GetPrefix(), Limit: int(k), Direction: degreeDirection(in.GetDirection()), Weighted: in.GetWeighted(),
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -75,13 +69,13 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 // degreeDirection maps the request Direction enum to the core degree axis,
 // treating DIRECTION_UNSPECIFIED as out-degree — the cheapest well-defined
 // default and the one the store's DocLen counter is framed around.
-func degreeDirection(d pb.TopVerticesByDegreeRequest_Direction) graphcache.DegreeDirection {
+func degreeDirection(d pb.TopVerticesByDegreeRequest_Direction) graph.DegreeDirection {
 	switch d {
 	case pb.TopVerticesByDegreeRequest_DIRECTION_IN:
-		return graphcache.DegreeIn
+		return graph.DegreeIn
 	case pb.TopVerticesByDegreeRequest_DIRECTION_BOTH:
-		return graphcache.DegreeBoth
+		return graph.DegreeBoth
 	default:
-		return graphcache.DegreeOut
+		return graph.DegreeOut
 	}
 }

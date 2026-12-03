@@ -17,6 +17,7 @@ type testView struct {
 	keys     []string
 	more     bool
 	lastPage KeyPage
+	count    uint64
 }
 
 func (v *testView) VisitVertices(_ context.Context, keys []string, visit func(string, *string, bool)) error {
@@ -33,6 +34,21 @@ func (v *testView) VisitVertexKeys(_ context.Context, page KeyPage, visit func(s
 		visit(key)
 	}
 	return v.more, nil
+}
+
+func (v *testView) VisitVertexPage(_ context.Context, page KeyPage, visit func(string, *string)) (bool, error) {
+	v.lastPage = page
+	for _, key := range v.keys {
+		visit(key, v.values[key])
+	}
+	return v.more, nil
+}
+
+func (v *testView) CountVertices(_ context.Context, _ string, limit uint64) (uint64, error) {
+	if limit != 0 {
+		return min(v.count, limit), nil
+	}
+	return v.count, nil
 }
 
 func TestGetVerticesUsesOnlyTheAdmittedAttempt(t *testing.T) {
@@ -91,6 +107,39 @@ func TestReadDiscardsResultsWhenTheCutFails(t *testing.T) {
 	}
 	if keys, next, err := ScanVertexKeys(t.Context(), borrow, KeyPage{Limit: 1}); keys != nil || next != "" || !errors.Is(err, fault) {
 		t.Fatalf("scan returned a page after a failed cut: %v, %q, %v", keys, next, err)
+	}
+	if values, next, err := ScanVertices(t.Context(), borrow, KeyPage{Limit: 1}, presentString); values != nil || next != "" || !errors.Is(err, fault) {
+		t.Fatalf("value scan returned a page after a failed cut: %v, %q, %v", values, next, err)
+	}
+	if count, err := CountVertices(t.Context(), borrow, "", 0); count != 0 || !errors.Is(err, fault) {
+		t.Fatalf("count returned %d after failure: %v", count, err)
+	}
+}
+
+func presentString(key string, value *string) *string {
+	if value == nil {
+		return &key
+	}
+	return value
+}
+
+func TestScanAndCountVerticesUseOnlyTheAdmittedAttempt(t *testing.T) {
+	before, after := "before", "after"
+	old := &testView{keys: []string{"p:c", "p:b"}, count: 2, more: true, values: map[string]*string{"p:c": &before}}
+	final := &testView{keys: []string{"p:a"}, count: 1, values: map[string]*string{"p:a": &after}}
+	borrow := func(_ context.Context, read func(VertexView[*string]) error) error {
+		if err := read(old); err != nil {
+			return err
+		}
+		return read(final)
+	}
+	page := KeyPage{Prefix: "p:", After: "p:d", Limit: 2, Reverse: true}
+	values, next, err := ScanVertices(t.Context(), borrow, page, presentString)
+	if err != nil || len(values) != 1 || *values[0] != after || next != "" || final.lastPage != page {
+		t.Fatalf("value scan returned %v, %q, %v", values, next, err)
+	}
+	if count, err := CountVertices(t.Context(), borrow, page.Prefix, 10); count != 1 || err != nil {
+		t.Fatalf("count returned %d, %v", count, err)
 	}
 }
 

@@ -60,30 +60,16 @@ func (s *Executor) ScanVertices(ctx context.Context, in *pb.ScanVerticesRequest)
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("scan vertices: cursor order does not match request order"))
 	}
-	desc := order == scanOrderDesc
-
-	// The cursor seek and page limit are pushed into the index walk (#836):
-	// the backend resumes strictly after cursor.LastKey and buffers at most
-	// one page, so a resumed page costs O(page), not O(matching set).
-	vertices := make([]*pb.Vertex, 0, limit)
-	var lastKey string
-	var more bool
-	if err := s.withGraphRows(ctx, func(read graphRead) error {
-		vertices = vertices[:0]
-		lastKey = ""
-		var readErr error
-		more, readErr = read.vertexPage(ctx, in.GetPrefix(), cursor.LastKey, int(limit), desc, false, func(key string, v *pb.Vertex) {
-			vertices = append(vertices, vertexReadResult(key, v))
-			lastKey = key
-		})
-		return readErr
-	}); err != nil {
+	vertices, after, err := graphread.ScanVertices(ctx, borrowVertexRead(s.withGraphRows), graphread.KeyPage{
+		Prefix: in.GetPrefix(), After: cursor.LastKey, Limit: int(limit), Reverse: order == scanOrderDesc,
+	}, vertexReadResult)
+	if err != nil {
 		return nil, err
 	}
 
 	resp := &pb.ScanVerticesResponse{Vertices: vertices}
-	if more && lastKey != "" {
-		resp.NextCursor = encodeCursor(scanCursor{LastKey: lastKey, Order: order})
+	if after != "" {
+		resp.NextCursor = encodeCursor(scanCursor{LastKey: after, Order: order})
 	}
 	s.metrics.OnScan("ScanVertices", len(vertices), time.Since(start))
 	return resp, nil
@@ -153,38 +139,12 @@ func (s *Executor) CountVerticesByPrefix(ctx context.Context, in *pb.CountVertic
 		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
-	n, err := s.countAdmittedVertices(ctx, in.GetPrefix(), 0)
+	n, err := graphread.CountVertices(ctx, borrowVertexRead(s.withGraphRows), in.GetPrefix(), 0)
 	if err != nil {
 		return nil, err
 	}
 	s.metrics.OnScan("CountVerticesByPrefix", int(n), time.Since(start))
 	return &pb.CountVerticesByPrefixResponse{Count: n}, nil
-}
-
-// A zero limit counts the entire range. A bounded dry run can stop as soon as
-// it finds enough live keys in the pinned metadata projection.
-func (s *Executor) countAdmittedVertices(ctx context.Context, prefix string, limit uint64) (uint64, error) {
-	var count uint64
-	err := s.withGraphRows(ctx, func(read graphRead) error {
-		if read.cut == nil {
-			count = uint64(s.cache.CountByPrefixContext(ctx, prefix))
-			return rpcwire.ContextError(ctx.Err())
-		}
-		count = 0
-		for bounds := range read.scope.Ranges(prefix, false, false) {
-			for _, err := range read.rows.LiveVertexRange(ctx, read.cut.Rows(), bounds.Lower, bounds.Upper, nil, false, true, read.now) {
-				if err != nil {
-					return graphReadError(err)
-				}
-				count++
-				if count == limit {
-					return rpcwire.ContextError(ctx.Err())
-				}
-			}
-		}
-		return rpcwire.ContextError(ctx.Err())
-	})
-	return count, err
 }
 
 // DeleteVerticesByPrefix removes vertices matching the request prefix, up
@@ -203,11 +163,10 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	limit := clampLimit(in.GetLimit(), scan.DeleteByPrefixDefaultLimit, scan.DeleteByPrefixMaxLimit)
 
 	if in.GetDryRun() {
-		n, err := s.countAdmittedVertices(ctx, in.GetPrefix(), uint64(limit))
+		n, err := graphread.CountVertices(ctx, borrowVertexRead(s.withGraphRows), in.GetPrefix(), uint64(limit))
 		if err != nil {
 			return nil, err
 		}
-		n = min(n, uint64(limit))
 		s.metrics.OnScan("DeleteVerticesByPrefix", int(n), time.Since(start))
 		return &pb.DeleteVerticesByPrefixResponse{Deleted: n}, nil
 	}
