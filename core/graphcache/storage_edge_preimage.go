@@ -79,6 +79,21 @@ func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreim
 	return before, true
 }
 
+// Admission uses the committed per-key cut plus the preceding accepted
+// slots of this operation. Other uncommitted overlays never enter this fold.
+func (c *GraphCache[S, T]) edgeAdmissionStateLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S]) causalState {
+	if owner != nil {
+		edit := owner.causal[key]
+		if edit.settled && edit.applied {
+			return edit.after.state()
+		}
+		if before, settled := owner.settledPreimage(key); settled {
+			return before.state()
+		}
+	}
+	return c.edgeCausalStateLocked(key.Tail, key.Head)
+}
+
 // prepareAppliedEdgeCausalEditsLocked captures the exact storage predecessor
 // before a graph-first operation can mutate the resident bucket and floors.
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(

@@ -113,7 +113,8 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == rowcodec.GraphDomain || (key[9] == vertexTombstoneRevisionFamily || key[9] == contributionTombstoneRevisionFamily || key[9] == edgeTombstoneRevisionFamily)
+	w.graph = w.graph || key[0] == rowcodec.GraphDomain || key[9] == vertexTombstoneRevisionFamily ||
+		key[9] == contributionTombstoneRevisionFamily || key[9] == edgeTombstoneRevisionFamily || key[9] == edgeFloorCensusFamily
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
@@ -233,19 +234,17 @@ func (g *Generation) tombstoneSelection(ctx context.Context,
 			}
 		}
 		if expected.Edge.Certified() {
-			index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
-			revision, err := index.revision(ctx, snap, active)
+			before, err := db.readEdgeFloorWitness(ctx, snap, active, db.lineage)
 			if err != nil {
 				return err
 			}
-			if db.edgeTombstoneWitness(db.lineage, revision) != expected.Edge {
-				return fmt.Errorf("%w: Edge tombstone selector cut differs from applied witness", ErrInvalidRow)
+			if before != expected.Edge {
+				return fmt.Errorf("%w: Edge floor selector cut differs from applied witness", ErrInvalidRow)
 			}
-			revision, err = index.revision(ctx, snap, staged)
+			selected.Edge, err = db.readEdgeFloorWitness(ctx, snap, staged, staged)
 			if err != nil {
 				return err
 			}
-			selected.Edge = db.edgeTombstoneWitness(staged, revision)
 			if !selected.Edge.Certified() {
 				return fmt.Errorf("%w: selected Graph has no Edge tombstone revision", ErrInvalidRow)
 			}

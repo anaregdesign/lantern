@@ -770,12 +770,20 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 			return
 		}
 		if clean && c.appliedEdgeTombstoneWitness().Certified() {
-			watermark, _ := c.edges.lastPutHLC(key.Tail, key.Head)
+			watermark, bucket := c.edges.lastPutHLC(key.Tail, key.Head)
 			if !current.matchesFloor(floor.Floor) || watermark != floor.RetainedEdgeWatermark ||
 				c.edgeCausalBarriers[edge] != floor.RetainedEdgeBarrier {
 				_ = c.storage.fence(fmt.Errorf("%w: reclaimed Edge causal preimage differs from the applied union", graphstore.ErrInvalidRow))
 				return
 			}
+			before := edgeCausalPreimage{
+				present: bucket, header: graphstore.Edge{HLC: floor.RetainedEdgeWatermark}, barrier: floor.RetainedEdgeBarrier,
+				tombstone: tombstoneEntry{ts: floor.Floor.HLC, expiration: floor.Floor.Expiration},
+			}
+			after := before
+			after.tombstone = tombstoneEntry{}
+			c.applyEdgeCausalOverlayLocked(edge, edgeCausalOverlay{before: before, after: after})
+			return
 		}
 		if current.matchesFloor(floor.Floor) {
 			c.clearEdgeTombstoneLocked(key.Tail, key.Head)

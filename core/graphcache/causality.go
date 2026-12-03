@@ -182,7 +182,7 @@ func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, exp
 
 func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S], removals *AppliedEdgeRemovals[S]) PutOutcome {
 	tail, head := item.Tail, item.Head
-	state := c.edgeCausalStateLocked(tail, head)
+	state := c.edgeAdmissionStateLocked(EdgeKey[S]{Tail: tail, Head: head}, removals)
 	effect := state.transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
 	switch effect {
 	case installPayload:

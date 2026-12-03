@@ -139,7 +139,7 @@ func (c *GraphCache[S, T]) validateEdgeLifecycleLocked(items []EdgeItem[S], acce
 	}
 	return nil
 }
-func (c *GraphCache[S, T]) validateEdgeHLCLifecycleLocked(items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission) error {
+func (c *GraphCache[S, T]) validateEdgeHLCLifecycleLocked(items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission, owner *AppliedEdgeRemovals[S]) error {
 	if admission == nil || len(admission.DenyLifecycleReduction) == 0 {
 		return nil
 	}
@@ -148,7 +148,8 @@ func (c *GraphCache[S, T]) validateEdgeHLCLifecycleLocked(items []EdgeItem[S], t
 	}
 	accepted := make([]int, 0, len(items))
 	for i, item := range items {
-		if c.edgeWriteAllowedLockedAt(resetWrite, item.Tail, item.Head, ts, now) {
+		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+		if c.edgeAdmissionStateLocked(key, owner).transition(resetWrite, ts, now) != supersededWrite {
 			accepted = append(accepted, i)
 		}
 	}

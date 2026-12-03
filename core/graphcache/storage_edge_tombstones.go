@@ -9,12 +9,17 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+type appliedEdgeFloorCut struct {
+	witness graphstore.EdgeTombstoneWitness
+	census  graphstore.EdgeFloorCensus
+}
+
 // CertifyStorageEdgeTombstones records the exact private startup cut after
 // normalizing expired rows and completing the ordered deadline projection.
 func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.storage == nil || c.storage.recoveryExpired || c.storage.graphSnapshotReplay || c.storage.edgeD4.Load() != nil {
+	if c.storage == nil || c.storage.recoveryExpired || c.storage.graphSnapshotReplay || c.storage.edgeFloors.Load() != nil {
 		return graphstore.ErrGenerationChanged
 	}
 	return c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
@@ -28,17 +33,21 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		if !witness.Certified() {
 			return fmt.Errorf("%w: applied Edge has no certified tombstone projection", graphstore.ErrInvalidRow)
 		}
-		if err := c.verifyEdgeCausalCensusLocked(ctx, view); err != nil {
+		census, err := view.EdgeFloorCensus(ctx)
+		if err != nil {
 			return err
 		}
-		c.storage.edgeD4.Store(&witness)
+		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census); err != nil {
+			return err
+		}
+		c.storage.edgeFloors.Store(&appliedEdgeFloorCut{witness: witness, census: census})
 		return nil
 	})
 }
 
 // verifyEdgeCausalCensusLocked checks both per-key projections and the
 // cardinality-independent usage that a storage-owning reader will rely on.
-func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView) error {
+func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView, census graphstore.EdgeFloorCensus) error {
 	var headers, barriers, tombstones, identities int
 	var usageBytes, deadlineBytes uint64
 	var oldest time.Time
@@ -75,7 +84,8 @@ func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, vie
 	}
 	if headers != c.edges.count() || barriers != len(c.edgeCausalBarriers) || tombstones != c.edgeTombstoneDeadlines.Len() ||
 		identities != c.edgeCausalIdentityCount || usageBytes != c.edgeCausalUsageBytes || deadlineBytes != c.edgeTombstoneDeadlineBytes ||
-		!oldest.Equal(c.edgeTombstoneMinimumLocked()) {
+		!oldest.Equal(c.edgeTombstoneMinimumLocked()) || uint64(barriers) != census.Barriers ||
+		uint64(tombstones) != census.Tombstones || !oldest.Equal(census.OldestDeadline) {
 		return fmt.Errorf("%w: selected Edge differs from the recovered causal census", graphstore.ErrInvalidRow)
 	}
 	return nil
@@ -93,15 +103,15 @@ func (c *GraphCache[S, T]) AppliedTombstoneWitnesses() graphstore.TombstoneWitne
 
 func (c *GraphCache[S, T]) appliedEdgeTombstoneWitness() graphstore.EdgeTombstoneWitness {
 	if c.storage != nil {
-		if witness := c.storage.edgeD4.Load(); witness != nil {
-			return *witness
+		if edge := c.storage.edgeFloors.Load(); edge != nil {
+			return edge.witness
 		}
 	}
 	return graphstore.EdgeTombstoneWitness{}
 }
 
 func (s *storageResidency[S, T]) checkAppliedEdgeTombstoneCut(ctx context.Context, view *graphstore.ReadView) error {
-	expected := s.edgeD4.Load()
+	expected := s.edgeFloors.Load()
 	if expected == nil {
 		return nil
 	}
@@ -109,8 +119,15 @@ func (s *storageResidency[S, T]) checkAppliedEdgeTombstoneCut(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	if found != *expected {
-		return fmt.Errorf("%w: selected Edge tombstone cut differs from the applied witness", graphstore.ErrInvalidRow)
+	if found != expected.witness {
+		return fmt.Errorf("%w: selected Edge floor cut differs from the applied witness", graphstore.ErrInvalidRow)
+	}
+	census, err := view.EdgeFloorCensus(ctx)
+	if err != nil {
+		return err
+	}
+	if census != expected.census {
+		return fmt.Errorf("%w: selected Edge floor census differs from the applied witness", graphstore.ErrInvalidRow)
 	}
 	return nil
 }
@@ -124,10 +141,33 @@ func (c *GraphCache[S, T]) StorageEdgeTombstonesPublished(previous, published gr
 	if c.storage == nil {
 		return graphstore.ErrGenerationChanged
 	}
-	current := c.storage.edgeD4.Load()
-	if current == nil || *current != previous || !published.Certified() ||
-		published != previous && !c.storage.edgeD4.CompareAndSwap(current, &published) {
-		return c.storage.fence(fmt.Errorf("%w: Edge tombstone publication does not acknowledge the applied cut", graphstore.ErrInvalidRow))
+	current := c.storage.edgeFloors.Load()
+	if current == nil || current.witness != previous || !published.Certified() {
+		return c.storage.fence(fmt.Errorf("%w: Edge floor publication does not acknowledge the applied cut", graphstore.ErrInvalidRow))
+	}
+	if published == previous {
+		return nil
+	}
+	ctx := context.Background()
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		witness, err := view.EdgeTombstoneWitness(ctx)
+		if err != nil {
+			return err
+		}
+		if witness != published {
+			return fmt.Errorf("%w: Edge floor publication no longer names the selected cut", graphstore.ErrInvalidRow)
+		}
+		census, err := view.EdgeFloorCensus(ctx)
+		if err != nil {
+			return err
+		}
+		if !c.storage.edgeFloors.CompareAndSwap(current, &appliedEdgeFloorCut{witness: witness, census: census}) {
+			return fmt.Errorf("%w: Edge floor publication does not acknowledge the applied cut", graphstore.ErrInvalidRow)
+		}
+		return nil
+	})
+	if err != nil {
+		return c.storage.fence(err)
 	}
 	return nil
 }

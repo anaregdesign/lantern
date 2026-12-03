@@ -316,13 +316,16 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
+	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals, now); err != nil {
+		return 0, nil, err
+	}
 	accepted := make([]EdgeKey[S], 0, len(keys))
 	var acceptedIndexes []int
 	if withOutcomes {
 		acceptedIndexes = make([]int, 0, len(keys))
 	}
 	for i, k := range keys {
-		if c.edgeWriteAllowedLockedAt(deleteWrite, k.Tail, k.Head, ts, now) {
+		if c.edgeAdmissionStateLocked(k, removals).transition(deleteWrite, ts, now) == installDelete {
 			accepted = append(accepted, k)
 			if withOutcomes {
 				acceptedIndexes = append(acceptedIndexes, i)
@@ -330,12 +333,9 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S]
 		}
 	}
 	if strict && ts != (hlc.Timestamp{}) {
-		if err := c.checkEdgeCausalCapacityLocked(accepted); err != nil {
+		if err := c.checkEdgeCausalCapacityOnCutLocked(accepted, removals); err != nil {
 			return 0, nil, err
 		}
-	}
-	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, accepted, removals, now); err != nil {
-		return 0, nil, err
 	}
 	n := 0
 	var outcomes DeleteOutcomes

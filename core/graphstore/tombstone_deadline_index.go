@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -211,11 +212,11 @@ func (i tombstoneDeadlineIndex) discover(ctx context.Context, snap *tarp.Snapsho
 // Verify both directions on a single cut. A full table or a table-sized
 // membership set need not be retained during startup or generation selection.
 func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot, gen uint64, hidden bool) error {
-	ready, err := i.ready(ctx, snap, gen)
+	revision, err := i.revision(ctx, snap, gen)
 	if err != nil {
 		return err
 	}
-	if !ready {
+	if revision == 0 {
 		// Interrupted active builds can resume on the next startup. An
 		// unpublished generation must either finish its build or have no
 		// projection rows before it becomes the selected generation.
@@ -226,6 +227,14 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 					return err
 				}
 				return fmt.Errorf("%w: %s tombstone revision without a deadline marker", ErrInvalidRow, i.name())
+			}
+			if i.kind == EdgeTombstone {
+				if _, err := snap.GetContext(ctx, edgeFloorCensusKey(gen)); !errors.Is(err, tarp.ErrNotFound) {
+					if err != nil {
+						return err
+					}
+					return fmt.Errorf("%w: Edge floor census without a deadline marker", ErrInvalidRow)
+				}
 			}
 			prefix := deadlineRowPrefix(gen, i.family)
 			for _, err := range snap.KeysPrefix(ctx, prefix) {
@@ -238,6 +247,7 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 		return ctx.Err()
 	}
 	primary := deadlineRowPrefix(gen, byte(i.kind))
+	var tombstones uint64
 	for row, err := range snap.ScanPrefix(ctx, primary) {
 		if err != nil {
 			return err
@@ -249,6 +259,7 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 		if err := i.checkCompanion(ctx, snap, gen, row.Key, floor.Expiration); err != nil {
 			return err
 		}
+		tombstones++
 	}
 	prefix := deadlineRowPrefix(gen, i.family)
 	lo, hi := tarp.PrefixRange(prefix)
@@ -258,6 +269,19 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 		}
 		if _, _, err := i.readPrimary(ctx, snap, gen, row); err != nil {
 			return err
+		}
+	}
+	if i.kind == EdgeTombstone {
+		census, err := readEdgeFloorCensus(ctx, snap, gen, revision)
+		if err != nil {
+			return err
+		}
+		barriers, err := countEdgeBarriers(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		if census.Barriers != barriers || census.Tombstones != tombstones {
+			return fmt.Errorf("%w: Edge floor census differs from the canonical rows", ErrInvalidRow)
 		}
 	}
 	return ctx.Err()
@@ -283,6 +307,7 @@ func (i tombstoneDeadlineIndex) build(ctx context.Context, snap *tarp.Snapshot, 
 		}
 	}
 	primary := deadlineRowPrefix(gen, byte(i.kind))
+	var tombstones uint64
 	for row, err := range snap.ScanPrefix(ctx, primary) {
 		if err != nil {
 			return err
@@ -295,6 +320,7 @@ func (i tombstoneDeadlineIndex) build(ctx context.Context, snap *tarp.Snapshot, 
 			return err
 		}
 		batch.Put(i.key(gen, row.Key, floor.Expiration), nil)
+		tombstones++
 		if err := batch.Err(); err != nil {
 			return err
 		}
@@ -307,25 +333,33 @@ func (i tombstoneDeadlineIndex) build(ctx context.Context, snap *tarp.Snapshot, 
 	if err := i.stageNextRevision(batch, gen, 0); err != nil {
 		return err
 	}
+	if i.kind == EdgeTombstone {
+		barriers, err := countEdgeBarriers(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		putEdgeFloorCensus(batch, gen, 1, EdgeFloorCensus{Barriers: barriers, Tombstones: tombstones})
+	}
 	batch.Put(prefix, []byte(i.marker))
 	return batch.Flush()
 }
 
 // Stage secondary edits from a final primary row and its exact writer
 // preimage. Distinct primary keys cannot produce the same secondary row.
-func (i tombstoneDeadlineIndex) stage(ctx context.Context, snap *tarp.Snapshot, gen uint64, writer Writer, key, value []byte, remove bool) (bool, error) {
+func (i tombstoneDeadlineIndex) stage(ctx context.Context, snap *tarp.Snapshot, gen uint64, writer Writer, key, value []byte, remove bool) (bool, int64, error) {
+	kind := FloorKind(key[9])
 	var next, old Floor
 	var err error
 	if !remove {
-		next, err = decodeFloor(i.kind, value)
+		next, err = decodeFloor(kind, value)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 	raw, err := snap.GetContext(ctx, key)
 	if err == nil {
-		old, err = decodeFloor(i.kind, raw)
-		if err == nil && i.kind != VertexTombstone {
+		old, err = decodeFloor(kind, raw)
+		if err == nil && kind != VertexTombstone && kind != EdgeBarrier {
 			// A stored Edge floor cannot silently repair a damaged
 			// certified companion while changing its primary row.
 			err = i.checkCompanion(ctx, snap, gen, key, old.Expiration)
@@ -334,10 +368,17 @@ func (i tombstoneDeadlineIndex) stage(ctx context.Context, snap *tarp.Snapshot, 
 		err = nil
 	}
 	if err != nil {
-		return false, err
+		return false, 0, err
+	}
+	var delta int64
+	if old.HLC != (hlc.Timestamp{}) {
+		delta--
+	}
+	if next.HLC != (hlc.Timestamp{}) {
+		delta++
 	}
 	if old.Expiration.Equal(next.Expiration) {
-		return old.HLC != next.HLC, nil
+		return old.HLC != next.HLC, delta, nil
 	}
 	if !old.Expiration.IsZero() {
 		writer.Delete(i.key(gen, key, old.Expiration))
@@ -345,7 +386,7 @@ func (i tombstoneDeadlineIndex) stage(ctx context.Context, snap *tarp.Snapshot, 
 	if !next.Expiration.IsZero() {
 		writer.Put(i.key(gen, key, next.Expiration), nil)
 	}
-	return true, nil
+	return true, delta, nil
 }
 
 // EnsureTombstoneDeadlines builds or verifies the serving graph's ordered

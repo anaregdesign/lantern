@@ -1146,26 +1146,27 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
 		return 0, err
 	}
-	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now, admission); err != nil {
-		return 0, err
-	}
-	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
-		keys := make([]EdgeKey[S], 0, len(items))
-		for _, it := range items {
-			if c.edgeWriteAllowedLockedAt(resetWrite, it.Tail, it.Head, ts, now) {
-				keys = append(keys, EdgeKey[S]{Tail: it.Tail, Head: it.Head})
-			}
-		}
-		if err := c.checkEdgeCausalCapacityLocked(keys); err != nil {
-			return 0, err
-		}
-	}
 	if removals != nil && c.storage != nil {
 		keys := make([]EdgeKey[S], 0, len(items))
 		for _, item := range items {
 			keys = append(keys, EdgeKey[S]{Tail: item.Tail, Head: item.Head})
 		}
 		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals, now); err != nil {
+			return 0, err
+		}
+	}
+	if err := c.validateEdgeHLCLifecycleLocked(items, ts, now, admission, removals); err != nil {
+		return 0, err
+	}
+	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
+		keys := make([]EdgeKey[S], 0, len(items))
+		for _, item := range items {
+			key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+			if c.edgeAdmissionStateLocked(key, removals).transition(resetWrite, ts, now) != supersededWrite {
+				keys = append(keys, key)
+			}
+		}
+		if err := c.checkEdgeCausalCapacityOnCutLocked(keys, removals); err != nil {
 			return 0, err
 		}
 	}

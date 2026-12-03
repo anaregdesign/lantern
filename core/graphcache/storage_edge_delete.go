@@ -158,7 +158,7 @@ func (s *stagedEdgeDelete[S, T]) checkCausalCapacityLocked() error {
 	for i, plan := range s.plans {
 		accepted[i] = plan.key
 	}
-	return s.cache.checkEdgeCausalCapacityLocked(accepted)
+	return s.cache.checkEdgeCausalCapacityOnCutLocked(accepted, &s.fallback)
 }
 
 func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64) error {

@@ -9,21 +9,25 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// EdgeTombstoneWitness identifies one certified Edge D4 cut. Validation and
+// EdgeTombstoneWitness identifies one certified Edge D3/D4 cut. Validation and
 // advancement are independent of Vertex and Contribution floor publication.
 type EdgeTombstoneWitness struct {
 	db                *DB
 	lineage, revision uint64
+	barriers          uint64
+	tombstones        uint64
 }
 
 // Certified reports whether this witness names a complete ordered projection.
 func (w EdgeTombstoneWitness) Certified() bool { return w.revision != 0 }
 
-func (db *DB) edgeTombstoneWitness(lineage, revision uint64) EdgeTombstoneWitness {
+func (db *DB) edgeTombstoneWitness(lineage, revision uint64, census EdgeFloorCensus) EdgeTombstoneWitness {
 	if revision == 0 {
 		return EdgeTombstoneWitness{}
 	}
-	return EdgeTombstoneWitness{db: db, lineage: lineage, revision: revision}
+	return EdgeTombstoneWitness{
+		db: db, lineage: lineage, revision: revision, barriers: census.Barriers, tombstones: census.Tombstones,
+	}
 }
 
 // EdgeTombstoneWitness returns the Edge witness on this exact pinned cut.
@@ -31,8 +35,19 @@ func (v *ReadView) EdgeTombstoneWitness(ctx context.Context) (EdgeTombstoneWitne
 	if v == nil || v.Snapshot == nil {
 		return EdgeTombstoneWitness{}, ErrGenerationChanged
 	}
-	revision, err := tombstoneDeadlineIndexes[edgeDeadlineIndex].revision(ctx, v.Snapshot, v.Generation)
-	return v.db.edgeTombstoneWitness(v.Lineage(), revision), err
+	return v.db.readEdgeFloorWitness(ctx, v.Snapshot, v.Generation, v.Lineage())
+}
+
+func (db *DB) readEdgeFloorWitness(ctx context.Context, snap *tarp.Snapshot, gen, lineage uint64) (EdgeTombstoneWitness, error) {
+	revision, err := tombstoneDeadlineIndexes[edgeDeadlineIndex].revision(ctx, snap, gen)
+	if err != nil || revision == 0 {
+		return EdgeTombstoneWitness{}, err
+	}
+	census, err := readEdgeFloorCensus(ctx, snap, gen, revision)
+	if err != nil {
+		return EdgeTombstoneWitness{}, err
+	}
+	return db.edgeTombstoneWitness(lineage, revision, census), nil
 }
 
 // EdgeCausalFloors contains the permanent D3 and retained D4 of one Edge.

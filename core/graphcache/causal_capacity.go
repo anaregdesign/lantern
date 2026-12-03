@@ -448,6 +448,10 @@ func (c *GraphCache[S, T]) checkVertexCausalIdentityGrowthLocked(requested int) 
 }
 
 func (c *GraphCache[S, T]) checkEdgeCausalCapacityLocked(keys []EdgeKey[S]) error {
+	return c.checkEdgeCausalCapacityOnCutLocked(keys, nil)
+}
+
+func (c *GraphCache[S, T]) checkEdgeCausalCapacityOnCutLocked(keys []EdgeKey[S], owner *AppliedEdgeRemovals[S]) error {
 	limit := c.causalLimits.MaxEdgeEntries
 	if limit <= 0 {
 		return nil
@@ -459,6 +463,14 @@ func (c *GraphCache[S, T]) checkEdgeCausalCapacityLocked(keys []EdgeKey[S]) erro
 			continue
 		}
 		seen[key] = struct{}{}
+		if owner != nil {
+			if before, settled := owner.settledPreimage(key); settled {
+				if !before.state().hasEdgeCausalIdentity() {
+					requested++
+				}
+				continue
+			}
+		}
 		if !c.edgeHasCausalStateLocked(key) {
 			requested++
 		}
