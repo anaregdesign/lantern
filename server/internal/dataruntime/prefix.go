@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -73,13 +74,7 @@ func (s *Executor) ScanVertices(ctx context.Context, in *pb.ScanVerticesRequest)
 		lastKey = ""
 		var readErr error
 		more, readErr = read.vertexPage(ctx, in.GetPrefix(), cursor.LastKey, int(limit), desc, false, func(key string, v *pb.Vertex) {
-			// Normalise nil-valued vertices the same way GetVertex does so
-			// callers see a uniform shape.
-			if v == nil {
-				vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}})
-			} else {
-				vertices = append(vertices, v)
-			}
+			vertices = append(vertices, vertexReadResult(key, v))
 			lastKey = key
 		})
 		return readErr
@@ -138,27 +133,16 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("scan vertex keys: cursor order does not match request order"))
 	}
-	desc := order == scanOrderDesc
-
-	keys := make([]string, 0, limit)
-	var lastKey string
-	var more bool
-	if err := s.withGraphRows(ctx, func(read graphRead) error {
-		keys = keys[:0]
-		lastKey = ""
-		var readErr error
-		more, readErr = read.vertexPage(ctx, in.GetPrefix(), cursor.LastKey, int(limit), desc, true, func(key string, _ *pb.Vertex) {
-			keys = append(keys, key)
-			lastKey = key
-		})
-		return readErr
-	}); err != nil {
+	keys, after, err := vertexread.ScanKeys(ctx, borrowVertexRead(s.withGraphRows), vertexread.KeyPage{
+		Prefix: in.GetPrefix(), After: cursor.LastKey, Limit: int(limit), Reverse: order == scanOrderDesc,
+	})
+	if err != nil {
 		return nil, err
 	}
 
 	resp := &pb.ScanVertexKeysResponse{Keys: keys}
-	if more && lastKey != "" {
-		resp.NextCursor = encodeKeysCursor(scanKeysCursor{LastKey: lastKey, Order: order})
+	if after != "" {
+		resp.NextCursor = encodeKeysCursor(scanKeysCursor{LastKey: after, Order: order})
 	}
 	s.metrics.OnScan("ScanVertexKeys", len(keys), time.Since(start))
 	return resp, nil

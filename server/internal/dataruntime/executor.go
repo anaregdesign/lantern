@@ -22,6 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -1028,27 +1029,12 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	}
 	keys := request.GetKeys()
 	s.metrics.OnBatch("GetVertices", len(keys))
-	resp := &pb.GetVerticesResponse{
-		Vertices: make([]*pb.Vertex, 0, len(keys)),
-	}
-	if err := s.withPriorGraphRows(ctx, func(read graphRead) error {
-		resp.Vertices = resp.Vertices[:0]
-		resp.Missing = resp.Missing[:0]
-		return read.visitOwnedVertices(ctx, keys, func(k string, v *pb.Vertex, found bool) {
-			switch {
-			case !found:
-				resp.Missing = append(resp.Missing, k)
-			case v == nil:
-				resp.Vertices = append(resp.Vertices, &pb.Vertex{Key: k, Value: &pb.Vertex_Nil{Nil: true}})
-			default:
-				resp.Vertices = append(resp.Vertices, v)
-			}
-		})
-	}); err != nil {
+	vertices, missing, err := vertexread.Get(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
+	if err != nil {
 		return nil, err
 	}
-	s.metrics.OnGetVertices(len(resp.Vertices), len(resp.Missing))
-	return resp, nil
+	s.metrics.OnGetVertices(len(vertices), len(missing))
+	return &pb.GetVerticesResponse{Vertices: vertices, Missing: missing}, nil
 }
 
 func (s *Executor) PutVertex(ctx context.Context, request *pb.PutVertexRequest) (*pb.PutVertexResponse, error) {
