@@ -237,7 +237,7 @@ func (b *decodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor, depth
 					if err := b.take(); err != nil {
 						return 0, err
 					}
-					size := currentPackedScalar(payload, field.Kind())
+					size := PackedScalarSize(payload, field.Kind())
 					if size < 0 {
 						return 0, ErrInvalidRequestFraming
 					}
@@ -266,7 +266,9 @@ func (b *decodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor, depth
 	return start, nil
 }
 
-func currentPackedScalar(raw []byte, kind protoreflect.Kind) int {
+// PackedScalarSize returns the wire bytes in one element of a packable
+// scalar field, or the negative protowire result for a malformed element.
+func PackedScalarSize(raw []byte, kind protoreflect.Kind) int {
 	switch kind {
 	case protoreflect.FloatKind, protoreflect.Fixed32Kind, protoreflect.Sfixed32Kind:
 		_, n := protowire.ConsumeFixed32(raw)
