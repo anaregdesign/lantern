@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
 func TestNormalizeLimits(t *testing.T) {
@@ -29,33 +28,6 @@ func TestConfigFingerprintPreservesCapabilityContract(t *testing.T) {
 	const want = "25467ce187496aec2c3076d65570f8216a6b1c7a05ef48a1b0192a5671babb39"
 	if got := ConfigFingerprint(DefaultLimits()); got != want {
 		t.Fatalf("default capability fingerprint = %q, want %q", got, want)
-	}
-}
-
-func TestCapabilities(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		enabled bool
-		health  search.IndexHealth
-		want    pb.SearchIndexHealth
-	}{
-		{"disabled", false, search.IndexHealthy, pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_DISABLED},
-		{"healthy", true, search.IndexHealthy, pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_HEALTHY},
-		{"incomplete", true, search.IndexIncomplete, pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_INCOMPLETE},
-		{"unknown", true, "", pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_UNSPECIFIED},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			limits := DefaultLimits()
-			limits.Enabled, limits.PositionsEnabled = tc.enabled, true
-			stats := search.IndexMemoryStats{Health: tc.health, Documents: 3, RebuildCount: 2, LastRebuildDuration: time.Second, ExpirationPurged: 1, LastExpirationPurge: time.Millisecond}
-			got := Capabilities(limits, stats)
-			if got.GetIndexStats().GetHealth() != tc.want || got.GetPositionsEnabled() != tc.enabled || got.GetIndexStats().GetDocuments() != 3 {
-				t.Fatalf("capabilities = %+v", got)
-			}
-			if got.GetConfigFingerprint() != ConfigFingerprint(limits) || got.GetIndexStats().GetLastRebuildDuration().AsDuration() != time.Second || got.GetIndexStats().GetLastExpirationPurgeDuration().AsDuration() != time.Millisecond {
-				t.Fatalf("configuration/sample binding changed: %+v", got)
-			}
-		})
 	}
 }
 

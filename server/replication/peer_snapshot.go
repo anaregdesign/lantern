@@ -3,12 +3,14 @@ package replication
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // PeerSnapshotReceiver owns the outbound Snapshot slot shared by a runtime's
@@ -66,13 +68,27 @@ func receivePeerSnapshot(
 	if err != nil {
 		return err
 	}
-	ctx, admittedClient := snapshotRequestContext(ctx, client, transport != nil && transport.approvedOrigin != nil)
-	cli, maxFrameBytes, err := newSnapshotClient(admittedClient, baseURL, installer)
+	native := transport != nil && transport.approvedOrigin != nil
+	ctx, admittedClient := snapshotRequestContext(ctx, client, native)
+	format := requiredSnapshotFormat(installer)
+	graphOriginsAllowed := native && namespace != "" && format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
+		(tailReservation == rpcwire.SnapshotTailReserveLive || tailReservation == rpcwire.SnapshotTailReserveFinite)
+	cli, limits, err := newSnapshotClient(admittedClient, baseURL, installer, graphOriginsAllowed)
 	if err != nil {
 		return err
 	}
+	receiptOrigins := transport != nil && namespace != "" && tailReservation != "" &&
+		format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT && limits.ReceiptOriginSection
+	graphOrigins := graphOriginsAllowed && limits.GraphOriginSection
+	if graphOrigins {
+		ctx = context.WithValue(ctx, graphSnapshotOriginRequestKey{}, true)
+	}
 	request := connect.NewRequest(&pb.SnapshotRequest{
-		RequiredFormat: requiredSnapshotFormat(installer), NamespaceFormat: namespace, MaxFrameBytes: maxFrameBytes,
+		RequiredFormat:       format,
+		NamespaceFormat:      namespace,
+		MaxFrameBytes:        uint32(min(uint64(limits.MaxFrameBytes), uint64(math.MaxUint32))),
+		ReceiptOriginSection: receiptOrigins,
+		GraphOriginSection:   graphOrigins,
 	})
 	if tailReservation != "" {
 		request.Header().Set(snapshotTailHeader, tailReservation)
@@ -85,7 +101,9 @@ func receivePeerSnapshot(
 
 	started := time.Now()
 	tail := &snapshotTailStream{stream: stream, require: tailReservation != ""}
-	result, err := installSnapshot(ctx, installer, &namespaceSnapshotStream{stream: tail, format: namespace})
+	result, err := installSnapshot(ctx, installer, &namespaceSnapshotStream{
+		stream: tail, format: namespace, receiptOriginSection: receiptOrigins, graphOriginSection: graphOrigins,
+	})
 	if err != nil {
 		return err
 	}

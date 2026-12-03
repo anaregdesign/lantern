@@ -9,12 +9,16 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -42,16 +46,27 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	r, s = openTarpTestRuntime(t, dir, 2)
 	checkRefs()
 	finalViews := make(chan uint64, 1)
-	st, err := r.log.SubscribeStream(1, func(entry mutationlog.Entry) bool {
+	refBytes := uint64(unsafe.Sizeof(relayOrigin{}))
+	budget, err := mutationlog.NewReplayBudget(2*(uint64(unsafe.Sizeof(mutationlog.Entry{}))+refBytes), refBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := r.log.SubscribeStreamWithReplayBudget(1, func(entry mutationlog.Entry) bool {
 		if entry.Seq == 2 {
 			finalViews <- r.GraphStore().StorageObservation().GraphReadViews
 		}
 		return true
-	})
+	}, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if _, err := r.log.SubscribeStreamWithReplayBudget(2, nil, budget); !errors.Is(err, mutationlog.ErrReplayBudgetExceeded) {
+		t.Fatalf("second replay under pressure = %v", err)
+	}
+	if views := r.GraphStore().StorageObservation().GraphReadViews; views != 1 {
+		t.Fatalf("refused replay left %d Graph views, want the original view only", views)
+	}
 	// No subscriber payload has been consumed. Evict the entire original
 	// physical suffix and retain its two records through the pin only.
 	for _, k := range []string{"c", "d", "e"} {
@@ -88,7 +103,7 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	if st.Err() != mutationlog.ErrGapped {
 		t.Fatalf("wanted actual post-window gap, got %v", st.Err())
 	}
-	canceled, err := r.log.SubscribeStream(4, nil)
+	canceled, err := r.log.SubscribeStreamWithReplayBudget(4, nil, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +143,188 @@ func TestTarpRetainedRelayReadErrorFencesServing(t *testing.T) {
 	}
 	if _, err = s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "original"}); err == nil {
 		t.Fatal("corrupt history left public reads open")
+	}
+}
+
+func TestNativeOrdinaryLiveTicketResolvesExactGraphAndReceipt(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		name := "Graph"
+		if receipt {
+			name = "Receipt"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			var runtime *ServingRuntime
+			var executor *Executor
+			if receipt {
+				cfg := durableRuntimeTestConfig("")
+				cfg.NamespaceFormat = keyspace.Version
+				runtime, executor = openTarpReceiptTestRuntime(t, dir, cfg, true)
+			} else {
+				runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+			}
+			ctx, _ := newSnapshotTailAdmissionFixture(t, 1).context(t, 0, 5*time.Second)
+			sub, err := runtime.Replication().subscribeOrdinary(ctx, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = sub.Close() }()
+			value := bytes.Repeat([]byte{0x8f}, 128<<10)
+			req := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "native", Value: &pb.Vertex_Bytes{Bytes: value}}}}
+			if receipt {
+				req.ReceiptContext = publicReceiptContext(t, runtime, 0x42, 1)
+			}
+			if _, err := executor.Public().PutVertices(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			var ticket mutationlog.Entry
+			select {
+			case ticket = <-sub.Entries():
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if _, ok := graphMutationFromLog(ticket.Op); ok || ticket.Seq != 1 {
+				t.Fatalf("ordinary native live queue delivered a full payload or wrong position: %T/%d", ticket.Op, ticket.Seq)
+			}
+			resolved, err := sub.ResolveLive(ctx, ticket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, ok := graphMutationFromLog(resolved.Op)
+			node := runtime.clock.NodeID()
+			if !ok || resolved.Seq != ticket.Seq || resolved.HLC != ticket.HLC ||
+				m.GetSeq() != 1 || !bytes.Equal(m.GetOrigin(), node[:]) || m.GetNamespaceFormat() != keyspace.Version {
+				t.Fatalf("ticket did not resolve the committed Origin/envelope: %+v/%v", resolved, ok)
+			}
+			if receipt {
+				items := m.GetOp().GetReplicatedReceiptVertexPut().GetItems()
+				if len(items) != 1 || !bytes.Equal(items[0].GetOriginal().GetBytes(), value) ||
+					!bytes.Equal(items[0].GetAccepted().GetLive().GetBytes(), value) ||
+					!bytes.Equal(items[0].GetReceipt().GetOperationId(), req.ReceiptContext.OperationIds[0]) {
+					t.Fatal("ticket resolution changed original, accepted or Receipt evidence")
+				}
+			} else {
+				items := m.GetOp().GetReplicatedPutVertices().GetEntries()
+				if len(items) != 1 || !bytes.Equal(items[0].GetLive().GetBytes(), value) {
+					t.Fatal("ticket resolution changed graph payload")
+				}
+			}
+			if views := runtime.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+				t.Fatalf("resolved payload retained %d storage pins", views)
+			}
+		})
+	}
+}
+
+type nativeLiveTicketHeldSender struct {
+	snapshotTailClaimSender
+	release <-chan struct{}
+}
+
+func (s *nativeLiveTicketHeldSender) Send(frame *pb.SubscribeResponse) error {
+	if err := s.snapshotTailClaimSender.Send(frame); err != nil {
+		return err
+	}
+	select {
+	case <-s.release:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+func TestNativeOrdinarySubscribeEvictedLiveTicketRequestsReconnect(t *testing.T) {
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 2)
+	ctx, cancel := newSnapshotTailAdmissionFixture(t, 1).context(t, 0, 5*time.Second)
+	defer cancel()
+	goAhead := make(chan struct{})
+	sender := &nativeLiveTicketHeldSender{
+		snapshotTailClaimSender: snapshotTailClaimSender{
+			ctx: ctx, ready: make(chan struct{}), frames: make(chan *pb.SubscribeResponse),
+		},
+		release: goAhead,
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- runtime.Replication().Subscribe(ctx, &pb.SubscribeRequest{FromLocalSeq: 1}, sender)
+	}()
+	select {
+	case <-sender.ready:
+	case err := <-done:
+		t.Fatalf("ordinary Subscribe refused: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	put := func(key string) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("one")
+	select {
+	case frame := <-sender.frames:
+		if frame.GetMutation().GetSeq() != 1 {
+			t.Fatalf("first live frame = %v", frame)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if views := runtime.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+		t.Fatalf("blocked Send retained %d storage pins", views)
+	}
+	put("two")
+	put("three")
+	put("four")
+	close(goAhead)
+	select {
+	case err := <-done:
+		if transient, detailErr := replicationstatus.IsTransientGap(err); detailErr != nil || !transient {
+			t.Fatalf("evicted ticket should only trigger reconnect: %v/%v", err, detailErr)
+		}
+	case <-sender.frames:
+		t.Fatal("stream skipped the evicted position and sent a later frame")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if runtime.tarp.replayReadFault.Load() != nil {
+		t.Fatal("normal relay eviction fenced the store")
+	}
+	if _, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "four"}); err != nil {
+		t.Fatalf("live relay eviction left the current graph unavailable: %v", err)
+	}
+}
+
+func TestNativeOrdinaryLiveTicketDetectsMissingRowInsideProvedRing(t *testing.T) {
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 2)
+	ctx := t.Context()
+	sub, err := runtime.log.SubscribeStreamWithLiveTickets(1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Close() }()
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "retained"}}); err != nil {
+		t.Fatal(err)
+	}
+	var ticket mutationlog.Entry
+	select {
+	case ticket = <-sub.Entries():
+	case <-time.After(time.Second):
+		t.Fatal("missing retained live ticket")
+	}
+	if err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		batch.Delete(tarpEntryKey(gen, ticket.Seq))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = sub.ResolveLive(ctx, ticket)
+	if !errors.Is(err, tarp.ErrNotFound) || runtime.tarp.replayReadFault.Load() == nil ||
+		connect.CodeOf(replicationLiveReadError(err)) != connect.CodeUnavailable {
+		t.Fatalf("missing proved relay row = %v, fault=%v", err, runtime.tarp.replayReadFault.Load())
+	}
+	if views := runtime.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+		t.Fatalf("failed relay lookup retained %d storage pins", views)
 	}
 }
 
@@ -184,7 +381,7 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 	dir := t.TempDir()
 	runtime, executor := openTarpTestRuntime(t, dir, 3)
 	runtime.tarp.trackSearch = true
-	stream, err := runtime.log.SubscribeStream(1, nil)
+	stream, err := runtime.log.SubscribeStreamWithLiveTickets(1, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +437,11 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 	var digest [32]byte
 	for i, origin := range []hlc.NodeID{runtime.clock.NodeID(), peer} {
 		select {
-		case entry := <-stream.Entries():
+		case ticket := <-stream.Entries():
+			entry, err := stream.ResolveLive(t.Context(), ticket)
+			if err != nil {
+				t.Fatal(err)
+			}
 			raw, err := encodeRelayRecord(entry.Op, 0)
 			if err != nil {
 				t.Fatalf("live dispatch did not carry the full operation: %v", err)

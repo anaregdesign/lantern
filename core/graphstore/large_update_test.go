@@ -81,6 +81,9 @@ func TestOversizedUpdateSurvivesReopenAsOneRevision(t *testing.T) {
 	if db.head.allocated != allocated || db.graphInput <= graphInput {
 		t.Fatalf("staged update allocation = %d and graph input = %d", db.head.allocated, db.graphInput)
 	}
+	if got := db.StorageObservation(); got.GraphReadViews != 1 || got.GraphRetiredReadViews != 0 || got.GraphRetiredPinnedGenerations != 0 {
+		t.Fatalf("same-generation staged Apply retired the pinned revision: %+v", got)
+	}
 	if v, err := old.Snapshot.Get(key(old.Generation, 1, 1)); err != nil || string(v) != "deleted" {
 		t.Fatal("original cut changed", err)
 	}
@@ -306,6 +309,15 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer old.Close()
+	checkRetired := func(views, generations uint64) {
+		t.Helper()
+		got := db.StorageObservation()
+		if got.GraphRetiredReadViews != views || got.GraphRetiredPinnedGenerations != generations || (got.GraphOldestRetiredPinAge != 0) != (views != 0) {
+			t.Fatalf("retired physical pins = %d views, %d generations, age %v; want %d views in %d generations",
+				got.GraphRetiredReadViews, got.GraphRetiredPinnedGenerations, got.GraphOldestRetiredPinAge, views, generations)
+		}
+	}
+	checkRetired(0, 0)
 	plan := newRowUpdate(ctx, old.Generation, db.planDir)
 	defer plan.sorter.Close()
 	for i := uint32(4); i <= 4096+4; i++ {
@@ -340,6 +352,14 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if copied.Generation == old.Generation || copied.Lineage() == 0 || copied.Lineage() != old.Lineage() || copied.Revision != old.Revision+1 {
 		t.Fatalf("copy lost lineage: old (%d,%d,%d) new (%d,%d,%d)", old.Generation, old.Revision, old.Lineage(), copied.Generation, copied.Revision, copied.Lineage())
 	}
+	checkRetired(1, 1)
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(old.Generation)); err != nil {
+		t.Fatal("reclamation removed the still-pinned physical generation", err)
+	}
+	checkRetired(1, 1)
 	for i, want := range map[uint32]string{1: "new", 2: "carry", 4096 + 4: "added"} {
 		got, err := copied.Snapshot.Get(key(copied.Generation, i))
 		if err != nil || string(got) != want {
@@ -361,6 +381,7 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if err := target.Publish(ctx, func(uint64, uint64, *tarp.Snapshot) error { return wantReject }); !errors.Is(err, wantReject) {
 		t.Fatal(err)
 	}
+	checkRetired(1, 1)
 	if err := db.WithReadView(func(view *ReadView) error {
 		if view.Lineage() != copied.Lineage() {
 			t.Fatalf("rejected publication changed lineage: %d", view.Lineage())
@@ -372,10 +393,112 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if err := target.Publish(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
+	checkRetired(2, 2)
 	if err := db.WithReadView(func(view *ReadView) error {
 		if view.Lineage() != target.ID() || view.Lineage() == copied.Lineage() || copied.Lineage() != old.Lineage() {
 			t.Fatalf("explicit publication did not change lineage: old %d, copied %d, new %d", old.Lineage(), copied.Lineage(), view.Lineage())
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkRetired(1, 1)
+	if err := copied.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkRetired(0, 0)
+}
+
+func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	key := func(gen uint64, index uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), index)
+	}
+	const tail = 513
+	large := bytes.Repeat([]byte{0xa5}, maxRecordBytes-len(key(1, 0))-48)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		writer.Put(key(gen, 0), large)
+		for i := uint32(1); i <= tail; i++ {
+			writer.Put(key(gen, i), []byte("small"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	if err := ReplaceRowsForOwnerTest(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	assertRows := func(view *ReadView) {
+		t.Helper()
+		got, err := view.Snapshot.Get(key(view.Generation, 0))
+		if err != nil || !bytes.Equal(got, large) {
+			t.Fatalf("largest row in generation %d: %d bytes, %v", view.Generation, len(got), err)
+		}
+		for i := uint32(1); i <= tail; i++ {
+			got, err := view.Snapshot.Get(key(view.Generation, i))
+			if err != nil || string(got) != "small" {
+				t.Fatalf("small row %d in generation %d: %q, %v", i, view.Generation, got, err)
+			}
+		}
+	}
+	var selected uint64
+	if err := db.WithReadView(func(view *ReadView) error {
+		selected = view.Generation
+		if selected == old.Generation || view.Revision != old.Revision+1 || view.Lineage() != old.Lineage() {
+			t.Fatal("replacement changed logical lineage or selected the wrong cut")
+		}
+		assertRows(view)
+		got, err := view.Rows().ServiceRecord(0x6f)
+		if err != nil || string(got) != "copy witness" {
+			t.Fatalf("copied mutation row = %q, %v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(old.Generation)); err != nil {
+		t.Fatal("old pin lost its physical generation", err)
+	}
+	assertRows(old)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(old.Generation)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("old generation marker survived release and reclaim", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != selected || view.Revision != old.Revision+1 {
+			t.Fatal("Full reopen moved the selected cut")
+		}
+		assertRows(view)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

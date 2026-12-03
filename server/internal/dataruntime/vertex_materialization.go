@@ -25,7 +25,7 @@ const (
 )
 
 type vertexMaterialization struct {
-	reserve  rpcwire.ResponseMaterialization
+	reserve  func(uint64) error
 	base     uint64
 	retained uint64
 }

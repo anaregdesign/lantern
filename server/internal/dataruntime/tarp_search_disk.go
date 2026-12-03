@@ -213,9 +213,9 @@ func (pinned *pinnedTarpDiskSearch) close() {
 
 // finish uses the admitted scope and captured time for ranking and detaching
 // full Vertices. It consumes the pin.
-func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) query.CaptureResult {
+func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) query.CaptureResult[*pb.SearchHit] {
 	defer pinned.close()
-	var result query.CaptureResult
+	var result query.CaptureResult[*pb.SearchHit]
 	reader, index, input := pinned.reader, pinned.index, pinned.input
 	now := input.source.Watermark
 	scope := graphcache.AdmittedQueryView(ctx)

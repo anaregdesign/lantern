@@ -349,3 +349,82 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStorageObservationKeepsAcknowledgedSelectionOnUncertainCommit(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	key := func(gen uint64) []byte { return append(ServicePrefix(gen), 1) }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(key(gen), []byte("original"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = original.Close() }()
+	staged, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.Abort()
+	if err := staged.Apply(func(gen uint64, w Writer) error {
+		w.Put(key(gen), []byte("candidate"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Model a selector already visible to Tarp readers before GraphStore
+	// learns the outcome. No GraphStore acknowledgment has run.
+	if err := func() error {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		next := db.head
+		next.active = staged.ID()
+		if err := next.advance(); err != nil {
+			return err
+		}
+		var batch tarp.WriteBatch
+		batch.Put([]byte(manifestKey), next.encode())
+		return db.raw.Apply(&batch)
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = candidate.Close() }()
+	if candidate.Generation != staged.ID() || candidate.Revision != original.Revision+1 {
+		t.Fatal("reader did not pin the visible candidate")
+	}
+	check := func() {
+		t.Helper()
+		got := db.StorageObservation()
+		if got.GraphReadViews != 2 || got.GraphPinnedGenerations != 2 || got.GraphRetiredReadViews != 0 ||
+			got.GraphRetiredPinnedGenerations != 0 || got.GraphOldestRetiredPinAge != 0 || db.CommittedRevision() != original.Revision {
+			t.Fatalf("observation moved before acknowledgment: %+v, revision %d", got, db.CommittedRevision())
+		}
+	}
+	check()
+	uncertain := &tarp.OpError{Operation: "apply", Phase: "publication", Outcome: tarp.Unknown, Err: tarp.ErrCommitUncertain}
+	if err := db.observeWrite(uncertain); err != uncertain {
+		t.Fatal("original commit outcome lost", err)
+	}
+	check()
+	if view, err := db.Read(); !errors.Is(err, tarp.ErrUnhealthy) {
+		if view != nil {
+			_ = view.Close()
+		}
+		t.Fatal("uncertain selector allowed a new pin", err)
+	}
+	if value, err := original.Snapshot.Get(key(original.Generation)); err != nil || string(value) != "original" {
+		t.Fatalf("uncertain selector altered the original pin: %q, %v", value, err)
+	}
+}

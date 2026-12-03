@@ -77,9 +77,7 @@ func TestSnapshotTailClaimBindsPeerCutAndSingleUse(t *testing.T) {
 			case "local cutoff":
 				req.FromLocalSeq++
 			case "origin cutoff":
-				for origin := range req.FromSeqPerOrigin {
-					delete(req.FromSeqPerOrigin, origin)
-				}
+				req.FromSeqPerOrigin = map[string]uint64{strings.Repeat("a", 32): 1}
 			case "namespace":
 				req.NamespaceFormat = "foreign-domain"
 			case "fault generation":
@@ -437,7 +435,7 @@ func TestSnapshotTailClaimRejectsTerminalSubscriptionBeforeWatcherCleanup(t *tes
 	// isolated removes a race where watcher cleanup could mask the Err check.
 	m := f.replica.snapshotTails
 	tail := &snapshotTail{manager: m, token: token, admission: owner.admission,
-		deadline: owner.deadline, local: owner.local, origins: owner.origins, fault: owner.fault,
+		deadline: owner.deadline, local: owner.local, fault: owner.fault,
 		subscription: owner.subscription, ready: true, opened: make(chan struct{}),
 		stop: make(chan struct{}), stopped: make(chan struct{}), released: make(chan struct{})}
 	close(tail.opened)
@@ -450,11 +448,7 @@ func TestSnapshotTailClaimRejectsTerminalSubscriptionBeforeWatcherCleanup(t *tes
 	}
 	current, _ := auth.context(t, 0, 5*time.Second)
 	req := snapshotTailSubscribeRequest(header)
-	cursor, err := parseOriginCursor(req.GetFromSeqPerOrigin())
-	if err != nil {
-		t.Fatal(err)
-	}
-	claimed, err := f.replica.claimSnapshotTail(current, token, req, cursor, tail.fault, nil)
+	claimed, err := f.replica.claimSnapshotTail(current, token, req, tail.fault, nil)
 	if err == nil || claimed != nil {
 		if claimed != nil {
 			claimed.Close()
@@ -659,30 +653,6 @@ func TestSnapshotTailBudgetPrecedesAllocatingProjection(t *testing.T) {
 	}
 }
 
-func TestSnapshotTailOriginMetadataBoundRejectsBeforeReservation(t *testing.T) {
-	f := newSnapshotTailServiceFixture(t, 16)
-	auth := newSnapshotTailAdmissionFixture(t, 1)
-	ctx, _ := auth.context(t, 0, time.Second)
-	origins := make(map[string]uint64, maxSnapshotTailOrigins+1)
-	for n := range maxSnapshotTailOrigins + 1 {
-		origins[fmt.Sprintf("%032x", n+1)] = 1
-	}
-	var tail *snapshotTail
-	var openErr error
-	if err := f.primary.withReplicationSnapshotCut(func() {
-		tail, openErr = f.replica.openSnapshotTail(ctx, 8, origins, f.primary.publicationFaultCh, false)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if tail != nil || connect.CodeOf(openErr) != connect.CodeResourceExhausted {
-		if tail != nil {
-			tail.Close()
-		}
-		t.Fatalf("oversized origin metadata retained reservation: tail=%v err=%v", tail != nil, openErr)
-	}
-	assertSnapshotTailEmpty(t, f.replica)
-}
-
 func assertSnapshotTailDiagnostic(t *testing.T, err error, stage, guard string, terminal snapshotTailReason) {
 	t.Helper()
 	var diagnostic *snapshotTailDiagnostic
@@ -788,7 +758,7 @@ func TestSnapshotTailDiagnosticClaimGuardsRemainFailClosed(t *testing.T) {
 			case "local_cursor_mismatch":
 				req.FromLocalSeq++
 			case "origin_cursor_mismatch":
-				req.FromSeqPerOrigin = nil
+				req.FromSeqPerOrigin = map[string]uint64{strings.Repeat("a", 32): 1}
 			case "generation_mismatch":
 				fault = make(chan struct{})
 			case "not_ready":
@@ -796,11 +766,7 @@ func TestSnapshotTailDiagnosticClaimGuardsRemainFailClosed(t *testing.T) {
 				tail.ready = false
 				f.replica.snapshotTails.mu.Unlock()
 			}
-			cursor, err := parseOriginCursor(req.GetFromSeqPerOrigin())
-			if err != nil {
-				t.Fatal(err)
-			}
-			claimed, err := f.replica.claimSnapshotTail(current, token, req, cursor, fault, nil)
+			claimed, err := f.replica.claimSnapshotTail(current, token, req, fault, nil)
 			if claimed != nil {
 				claimed.Close()
 				t.Fatal("invalid claim took ownership")

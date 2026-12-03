@@ -162,11 +162,10 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 		return connect.NewError(connect.CodeUnavailable, errors.New("identity subscription requires a publication-cut provider"))
 	}
 	var (
-		faultCh    <-chan struct{}
-		ch         <-chan mutationlog.Entry
-		cancel     func() error
-		openErr    error
-		checkpoint map[string]uint64
+		faultCh      <-chan struct{}
+		subscription *mutationlog.Subscription
+		openErr      error
+		checkpoint   map[string]uint64
 	)
 	cutErr := cut.withReplicationSubscribeCut(func(generation <-chan struct{}) {
 		faultCh = generation
@@ -193,7 +192,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 		if openErr != nil {
 			return
 		}
-		ch, cancel, openErr = s.log.SubscribeFiltered(fromLocal, s.cursorEntryFilter(cursor))
+		subscription, openErr = s.subscribeOrdinary(ctx, fromLocal, cursor)
 	})
 	if cutErr != nil {
 		s.metrics.OnSubscribeDropped("gapped")
@@ -208,7 +207,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 		}
 		return openErr
 	}
-	defer func() { _ = cancel() }()
+	defer func() { _ = subscription.Close() }()
 	s.metrics.OnSubscribeStarted()
 	defer s.metrics.OnSubscribeEnded()
 	if req.GetBootstrap() {
@@ -228,7 +227,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 		case <-faultCh:
 			s.metrics.OnSubscribeDropped("gapped")
 			return publicationGapError()
-		case entry, open := <-ch:
+		case entry, open := <-subscription.Entries():
 			select {
 			case <-faultCh:
 				s.metrics.OnSubscribeDropped("gapped")
@@ -236,11 +235,18 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 			default:
 			}
 			if !open {
+				if pressure := replayBudgetRPCError(subscription.Err()); pressure != nil {
+					return pressure
+				}
 				s.metrics.OnSubscribeDropped("gapped")
 				return replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed,
 					errors.New("gapped: identity subscriber stream closed; reconnect from committed cursor"))
 			}
-			m, ok := graphMutationFromLog(entry.Op)
+			resolved, readErr := subscription.ResolveLive(ctx, entry)
+			if readErr != nil {
+				return replicationLiveReadError(readErr)
+			}
+			m, ok := graphMutationFromLog(resolved.Op)
 			if !ok {
 				return connect.NewError(connect.CodeInternal, fmt.Errorf("identity subscription found non-Mutation log entry %d", entry.Seq))
 			}

@@ -728,7 +728,15 @@ func TestReceiptVertexPutWireRequiresCanonicalAcceptedEffects(t *testing.T) {
 }
 
 func TestDecodeReceiptVertexPutMutationOwnsWire(t *testing.T) {
-	wire, err := wireReceiptVertexPutFixture(t).ReplicationMutation()
+	source := wireReceiptVertexPutFixture(t)
+	source.Original[0].Value = &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{'v'}, 64<<10)}
+	source.Accepted[0].Item.Value = proto.Clone(source.Original[0]).(*pb.Vertex)
+	digest, err := vertexPutDigest(source.Original[0], source.IfAbsent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Receipts[0].Digest = digest
+	wire, err := source.ReplicationMutation()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,12 +744,34 @@ func TestDecodeReceiptVertexPutMutationOwnsWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if envelope.Accepted[0].Item.Value != envelope.Original[0] {
+		t.Fatal("decoded exact live decision retains another Vertex value")
+	}
+	outbound, err := envelope.ReplicationMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marshal := proto.MarshalOptions{Deterministic: true}
+	want, err := marshal.Marshal(outbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := encodeReceiptVertexPutWAL(envelope)
+	if err != nil || !bytes.Equal(raw, want) {
+		t.Fatalf("borrowed WAL encoding differs from detached wire encoding: %v", err)
+	}
+	outItem := outbound.GetOp().GetReplicatedReceiptVertexPut().Items[0]
+	outItem.Accepted.GetLive().GetBytes()[0] = 'x'
+	if outItem.Original.GetBytes()[0] != 'v' || envelope.Accepted[0].Item.Value.GetBytes()[0] != 'v' {
+		t.Fatal("outbound accepted field aliases Original or the decoded evidence")
+	}
 	wire.Origin[0] ^= 1
 	item := wire.GetOp().GetReplicatedReceiptVertexPut().Items[0]
-	item.Original.GetValue().(*pb.Vertex_String_).String_ = "caller-mutated"
+	item.Original.GetBytes()[0] = 'x'
 	item.Accepted.GetLive().Key = "caller-mutated"
+	item.Accepted.GetLive().GetBytes()[0] = 'x'
 	item.Receipt.OperationId[0] ^= 1
-	if envelope.Origin[0] != 0x41 || envelope.Original[0].GetString_() != "value" ||
+	if envelope.Origin[0] != 0x41 || envelope.Original[0].GetBytes()[0] != 'v' ||
 		envelope.Accepted[0].Item.Key != "accepted" || envelope.Receipts[0].ID[0] != 1 {
 		t.Fatalf("decoded envelope aliases caller wire: %+v", envelope)
 	}

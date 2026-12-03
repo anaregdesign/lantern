@@ -46,9 +46,8 @@ func TestChangesBootstrapRetentionGapAndAdmission(t *testing.T) {
 	if !errors.Is(err, stop) || len(checkpoint) == 0 {
 		t.Fatal(err)
 	}
-	for i := 1; i <= 2; i++ {
-		m := &pb.Mutation{Origin: append([]byte{1}, bytes.Repeat([]byte{0}, 15)...), Seq: uint64(i), Hlc: &pb.HLCTimestamp{NodeId: append([]byte{1}, bytes.Repeat([]byte{0}, 15)...)}, Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{"data:orders:1"}}}}}
-		if _, err := log.Append(m, clock.Now()); err != nil {
+	for range 2 {
+		if _, err := svc.Public().PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "orders:1"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -94,8 +93,8 @@ func TestChangesMetricsOnlyCountAcceptedRegisteredStreams(t *testing.T) {
 		t.Fatal("canceled stream sent a checkpoint")
 		return nil
 	}))
-	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("canceled admission changed its public error: %v", err)
+	if connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("canceled admission did not preserve cancellation: %v", err)
 	}
 	if metrics.started != 0 || metrics.ended != 0 {
 		t.Fatal("rejected stream counted")
@@ -269,7 +268,7 @@ func TestNativeChangesStreamsBootstrapAndRetainedResumeCut(t *testing.T) {
 			t.Fatalf("uncertified Origin exposed a CDC frame: %v", frame)
 			return nil
 		}))
-		if connect.CodeOf(err) != connect.CodeFailedPrecondition || err.Error() != changeGapError().Error() {
+		if connect.CodeOf(err) != connect.CodeDataLoss || err.Error() != changeInvalidSource().Error() {
 			t.Fatalf("uncertified Origin leaked details: %v", err)
 		}
 	}

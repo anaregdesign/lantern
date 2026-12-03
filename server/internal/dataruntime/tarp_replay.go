@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
 	"errors"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -53,13 +54,17 @@ func (r *tarpRelay) Pin() (mutationlog.RetainedReader, error) {
 
 func (r *tarpReplayView) Close() error { return r.view.Close() }
 
-func (r *tarpReplayView) Read(ref mutationlog.Entry) (result mutationlog.Entry, readErr error) {
+func (r *tarpReplayView) Read(ref mutationlog.Entry) (mutationlog.Entry, error) {
+	return r.ReadContext(context.Background(), ref)
+}
+
+func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry) (result mutationlog.Entry, readErr error) {
 	defer func() {
-		if readErr != nil {
+		if readErr != nil && !errors.Is(readErr, context.Canceled) && !errors.Is(readErr, context.DeadlineExceeded) {
 			r.owner.replayReadFault.CompareAndSwap(nil, &readErr)
 		}
 	}()
-	raw, err := r.view.Snapshot.Get(tarpEntryKey(r.view.Generation, ref.Seq))
+	raw, err := r.view.Snapshot.GetContext(ctx, tarpEntryKey(r.view.Generation, ref.Seq))
 	if err != nil {
 		return mutationlog.Entry{}, err
 	}

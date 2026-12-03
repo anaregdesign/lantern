@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -1739,5 +1740,178 @@ func TestOFFQualifiedPrivateRPCOriginalBudgetOverTLS(t *testing.T) {
 	mu.Unlock()
 	if f.runtimes[0].CheckWorkload(t.Context()) == nil {
 		t.Fatal("self expiry equality admitted")
+	}
+}
+
+func TestOFFPrivatePostBodyReleasesOnOriginalBudgetOverTLS(t *testing.T) {
+	for _, major := range []int{1, 2} {
+		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
+			var mu sync.Mutex
+			base := time.Now().UTC().Add(2 * time.Second)
+			elapsed := time.Duration(0)
+			owner := new(byte)
+			observe := func() (provider.PeerTimeObservation, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return peerWireObservation{owner, base, base, elapsed}, nil
+			}
+			entered := make(chan error, 1)
+			finished := make(chan error, 1)
+			const path = "/body-lifetime"
+			fixture := newPeerSecurityFixture(t, peerSecurityOptions{
+				Now: func() time.Time { return base }, Time: observe, IssuedBefore: 2 * time.Minute,
+				Mount: func(_ *peerSecurityFixture, i int, _ *service.ServingRuntime, mux *http.ServeMux) {
+					if i != 1 {
+						return
+					}
+					mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Test-Request") == "blocked" {
+							var first, last [1]byte
+							_, err := io.ReadFull(r.Body, first[:])
+							entered <- err
+							if err == nil {
+								_, err = io.ReadFull(r.Body, last[:])
+							}
+							finished <- err
+							return
+						}
+						body, err := io.ReadAll(r.Body)
+						if err != nil || string(body) != "ok" || r.Context().Err() != nil {
+							t.Errorf("healthy peer lost request body or admission: %q, %v, %v", body, err, r.Context().Err())
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						if r.Header.Get("Test-Request") == "exhausted" {
+							_ = connect.NewErrorWriter().Write(w, r, connect.NewError(connect.CodeResourceExhausted, errors.New("fixture capacity")))
+							return
+						}
+						_, _ = io.WriteString(w, "ok")
+					})
+				},
+			})
+			domain, err := json.Marshal(fixture.manifest.Domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(append([]byte("lantern.peer.domain.v1\x00"), domain...))
+			protocols := new(http.Protocols)
+			protocols.SetHTTP1(major == 1)
+			protocols.SetHTTP2(major == 2)
+			transport := &http.Transport{Protocols: protocols, TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS13, RootCAs: fixture.roots, Certificates: []tls.Certificate{fixture.certs[0]},
+			}}
+			t.Cleanup(transport.CloseIdleConnections)
+			// The real peer client has its own deadline watcher. A plain native
+			// TLS client proves the server releases the read independently.
+			client := &http.Client{Transport: transport}
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			makeRequest := func(ctx context.Context, name string, body io.Reader) *http.Request {
+				t.Helper()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, fixture.servers[1].URL+path, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Lantern-Peer-Domain", hex.EncodeToString(digest[:]))
+				req.Header.Set("Content-Type", "application/proto")
+				req.Header.Set("Test-Request", name)
+				return req
+			}
+			complete := func(name string, status int, reuse bool) {
+				t.Helper()
+				var reused atomic.Bool
+				traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+					reused.Store(info.Reused)
+				}})
+				response, err := client.Do(makeRequest(traced, name, bytes.NewBufferString("ok")))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = response.Body.Close() }()
+				payload, err := io.ReadAll(response.Body)
+				if err != nil || response.ProtoMajor != major || response.StatusCode != status || reuse && !reused.Load() {
+					t.Fatalf("request %s: protocol=%s status=%d reused=%t body=%q err=%v", name, response.Proto, response.StatusCode, reused.Load(), payload, err)
+				}
+				if status == http.StatusTooManyRequests && !bytes.Contains(payload, []byte(`"code":"resource_exhausted"`)) {
+					t.Fatalf("live admission changed exhaustion status: %s", payload)
+				}
+			}
+			complete("initial", http.StatusOK, false)
+			complete("exhausted", http.StatusTooManyRequests, true)
+			complete("refreshed", http.StatusOK, true)
+
+			returned := make(chan error, 1)
+			if major == 1 {
+				// Go's HTTP/1 client can still be joining its own upload while
+				// the application keeps its Body open. Observe the TLS socket
+				// directly so that cannot mask the server's release.
+				request := makeRequest(ctx, "blocked", nil)
+				config := transport.TLSClientConfig.Clone()
+				config.NextProtos = []string{"http/1.1"}
+				dialer := tls.Dialer{Config: config}
+				conn, err := dialer.DialContext(ctx, "tcp", request.URL.Host)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = conn.Close() }()
+				deadline, _ := ctx.Deadline()
+				if err := conn.SetDeadline(deadline); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nLantern-Peer-Domain: %s\r\nContent-Type: application/proto\r\nContent-Length: 2\r\nTest-Request: blocked\r\n\r\nx", path, request.URL.Host, hex.EncodeToString(digest[:])); err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					response, err := http.ReadResponse(bufio.NewReader(conn), request)
+					if response != nil {
+						_ = response.Body.Close()
+					}
+					returned <- err
+				}()
+			} else {
+				body, upload := io.Pipe()
+				defer func() { _ = upload.Close() }()
+				request := makeRequest(ctx, "blocked", body)
+				request.ContentLength = 2
+				go func() {
+					response, err := client.Do(request)
+					if response != nil {
+						_ = response.Body.Close()
+					}
+					returned <- err
+				}()
+				go func() { _, _ = upload.Write([]byte{1}) }()
+			}
+			select {
+			case err := <-entered:
+				if err != nil {
+					t.Fatal("valid TLS peer did not deliver the initial byte", err)
+				}
+			case err := <-returned:
+				t.Fatal("RPC ended before the stalled body was admitted", err)
+			case <-ctx.Done():
+				t.Fatal("stalled body never reached the private handler", ctx.Err())
+			}
+			mu.Lock()
+			elapsed = 30 * time.Second
+			mu.Unlock()
+			select {
+			case err := <-finished:
+				if err == nil || major == 1 && !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("stalled native read was not interrupted by the authority deadline", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("original peer budget did not release the blocked body read")
+			}
+			select {
+			case err := <-returned:
+				if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("withdrawn admission did not close the native transport", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("original budget did not finish the private transport", ctx.Err())
+			}
+			complete("new admission", http.StatusOK, false)
+		})
 	}
 }

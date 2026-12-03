@@ -289,12 +289,11 @@ func encodeGraphPutEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxBody := walwire.MaxRecordBytes - walwire.RecordHeaderSize
-	if len(graph) > math.MaxUint32 || len(e.Accepted) > math.MaxUint32 ||
-		uint64(len(graph))+graphPutEffectWALHeaderSize+graphPutEffectWALItemSize*uint64(len(e.Accepted)) > uint64(maxBody) {
-		return nil, walwire.Invalidf("graph Put effect exceeds relay record limit")
+	bodySize, err := graphEffectBodySize("Put", len(graph), graphPutEffectWALHeaderSize, graphPutEffectWALItemSize, len(e.Accepted))
+	if err != nil {
+		return nil, err
 	}
-	out := make([]byte, graphPutEffectWALHeaderSize+len(graph)+graphPutEffectWALItemSize*len(e.Accepted))
+	out := make([]byte, bodySize)
 	copy(out[:8], graphPutEffectWALMagic)
 	binary.BigEndian.PutUint32(out[8:12], uint32(len(graph)))
 	binary.BigEndian.PutUint32(out[12:16], uint32(len(e.Accepted)))

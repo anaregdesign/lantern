@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"time"
 
@@ -43,6 +42,15 @@ type ReceiptWholeStateCapture struct {
 	RetiredSpool *RetiredBaselineSpool
 	Policy       mutationreceipt.Config
 	Origins      []OriginState
+	// OriginSource borrows the verified native Frontier instead of Origins.
+	OriginSource *SealedReceiptOriginSource
+}
+
+func (c ReceiptWholeStateCapture) OriginCount() uint64 {
+	if c.OriginSource != nil {
+		return c.OriginSource.Count()
+	}
+	return uint64(len(c.Origins))
 }
 
 // ReceiptWholeStateSource binds a logical replication image to a single
@@ -112,7 +120,7 @@ func (c *ReceiptWholeStateSource) captureReceiptWholeState(
 func (c *ReceiptWholeStateSource) captureWithTail(
 	ctx context.Context,
 	policy mutationreceipt.Config,
-	atCut func(uint64, map[string]uint64, <-chan struct{}) error,
+	atCut func(uint64, <-chan struct{}) error,
 ) (ReceiptWholeStateCapture, error) {
 	if err := ctx.Err(); err != nil {
 		return ReceiptWholeStateCapture{}, rpcwire.ContextError(err)
@@ -234,7 +242,7 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			return rpcwire.ContextError(err)
 		}
 		if atCut != nil {
-			if err := atCut(image.CutoffLocalSeq, maps.Clone(image.CutoffPerOrigin), s.publicationFaultCh); err != nil {
+			if err := atCut(image.CutoffLocalSeq, s.publicationFaultCh); err != nil {
 				return err
 			}
 		}

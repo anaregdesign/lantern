@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,14 +16,22 @@ import (
 
 type deadlineResponse struct {
 	*httptest.ResponseRecorder
-	mu       sync.Mutex
-	deadline time.Time
+	mu           sync.Mutex
+	readDeadline time.Time
+	deadline     time.Time
 }
 
 func (w *deadlineResponse) SetWriteDeadline(deadline time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.deadline = deadline
+	return nil
+}
+
+func (w *deadlineResponse) SetReadDeadline(deadline time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.readDeadline = deadline
 	return nil
 }
 
@@ -92,7 +101,7 @@ func TestHandlerRemovalCancelsEstablishedRequest(t *testing.T) {
 		<-req.Context().Done()
 		close(cancelled)
 	}))
-	req := httptest.NewRequest(http.MethodPost, "/peer", nil)
+	req := httptest.NewRequest(http.MethodPost, "/peer", strings.NewReader("peer"))
 	digest := m.Domain.Digest()
 	req.Header.Set(DomainHeader, hex.EncodeToString(digest[:]))
 	req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
@@ -117,7 +126,7 @@ func TestHandlerRemovalCancelsEstablishedRequest(t *testing.T) {
 	<-done
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.deadline.IsZero() {
-		t.Fatal("transport deadline left on reused response")
+	if w.deadline.IsZero() || w.readDeadline.IsZero() || time.Until(w.deadline) > 0 || time.Until(w.readDeadline) > 0 {
+		t.Fatal("removed member still owns a readable or writable transport", w.readDeadline, w.deadline)
 	}
 }

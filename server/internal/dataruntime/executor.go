@@ -60,7 +60,7 @@ type Executor struct {
 	runtime                *ServingRuntime
 	scan                   ScanLimits
 	requestPolicies        RequestPolicySource
-	search                 *query.Engine
+	search                 *searchEngine
 	searchPolicies         *SearchPolicyOwner
 	log                    *mutationlog.Log
 	clock                  *hlc.Clock
@@ -212,7 +212,7 @@ func NewExecutor(cache Backend) *Executor {
 		cache:               cache,
 		mutations:           cache,
 		scan:                defaultScanLimits(),
-		search:              query.New(query.DefaultLimits()),
+		search:              newSearchEngine(query.DefaultLimits()),
 		origins:             newOriginStateTracker(),
 		publicationFaultCh:  make(chan struct{}),
 		metrics:             noopHotPathMetrics{},
@@ -238,7 +238,7 @@ func (s *Executor) WithScanLimits(l ScanLimits) *Executor {
 // unit tests that construct Executor directly get the FAILED_PRECONDITION
 // path until they opt in.
 func (s *Executor) WithSearchLimits(l SearchLimits) *Executor {
-	s.search = query.New(l)
+	s.search = newSearchEngine(l)
 	return s
 }
 
@@ -789,11 +789,11 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 	if tarpSnapshot {
 		attempt := s.activeSnapshotInstall.Load()
 		if !s.snapshotInstallFaulted || attempt == nil || attempt.watermarks != nil || s.snapshotGenerationAttempted {
-			return errors.New("Tarp snapshot cutoffs require an active install without staged cutoffs")
+			return errTarpSnapshotCutoffState
 		}
 		for _, item := range validated {
 			if item.seq != 0 && (ts.WallNs <= 0 || ts.NodeID == (hlc.NodeID{})) {
-				return errors.New("Tarp snapshot cutoff has no valid timestamp")
+				return errTarpSnapshotCutoffStamp
 			}
 		}
 		attempt.watermarks = watermarks
@@ -1261,11 +1261,11 @@ func writeError(err error) error {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if errors.Is(err, search.ErrIndexIncomplete) {
-		return query.PreconditionError(pb.SearchErrorReason_SEARCH_INDEX_INCOMPLETE, err)
+		return searchStatusError(connect.CodeFailedPrecondition, pb.SearchErrorReason_SEARCH_INDEX_INCOMPLETE, "", err)
 	}
 	var limit *search.AnalysisLimitError
 	if errors.As(err, &limit) {
-		return query.ResourceError(pb.SearchErrorReason_SEARCH_INDEX_BUDGET_EXHAUSTED, string(limit.Kind), err)
+		return searchStatusError(connect.CodeResourceExhausted, pb.SearchErrorReason_SEARCH_INDEX_BUDGET_EXHAUSTED, string(limit.Kind), err)
 	}
 	return connect.NewError(connect.CodeInternal, err)
 }

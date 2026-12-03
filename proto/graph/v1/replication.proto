@@ -400,6 +400,10 @@ message SnapshotRequest {
   // Optional receiving limit for the encoded bytes of a SnapshotResponse.
   // The donor uses the smaller of this limit and its serving limit.
   uint32 max_frame_bytes = 3;
+  // Require a counted Origin section before the body of a native RECEIPT Snapshot.
+  bool receipt_origin_section = 4;
+  // Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+  bool graph_origin_section = 5;
 }
 
 // Receipt metadata for one RECEIPT publication cut. This message is
@@ -418,6 +422,24 @@ message SnapshotReceiptMetadata {
   uint64 clock_high_water_unix_ms = 2;
   repeated OriginState origin_cutoffs = 3;
   repeated ReceiptPolicy retired_policies = 4;
+  // When present, Origin rows follow the header in ordered chunks. Both
+  // origin_cutoffs and SnapshotHeader.cutoff_seq_per_origin are then empty.
+  SnapshotOriginSection origin_section = 5;
+}
+
+message SnapshotOriginSection {
+  uint64 count = 1;
+  bytes sha256 = 2; // Digest of the concatenated canonical rows.
+}
+
+// Origin rows are strictly ordered by their raw identity across all chunks.
+// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+// Integers are big-endian.
+message SnapshotOriginChunk {
+  uint64 start = 1; // Zero-based position of the first row in this chunk.
+  bytes rows = 2;
 }
 
 // SnapshotHeader is always the FIRST SnapshotResponse on the wire. It
@@ -427,18 +449,15 @@ message SnapshotReceiptMetadata {
 // A bootstrapping graph-only peer advances the cutoffs only after a verified
 // footer. A RECEIPT receiver must stage and atomically install its graph,
 // active Store, retired catalog, epoch policies, and clock image before
-// advancing these cutoffs. It then resumes Subscribe against the SAME
-// responder with both
-// `from_seq_per_origin = {origin: seq+1 for each (origin, seq) in
-// cutoff_seq_per_origin}` and `from_local_seq = cutoff_local_seq+1` so the
-// snapshot and the live tail stitch without gap or overlap.
+// advancing these cutoffs. A reserved tail resumes against the same
+// responder with `from_local_seq = cutoff_local_seq+1`. An ordinary
+// reconnect uses the portable per-origin cursor.
 //
 // Keys in `cutoff_seq_per_origin` are 32-char lowercase hex of the
 // 16-byte HLC NodeID, matching `SubscribeRequest.from_seq_per_origin`.
 // Values are the local seq of the last entry the server had applied
-// from each origin when the snapshot started. An empty map indicates
-// the server has not yet applied any origin (cold cluster) and the
-// resume Subscribe should pass an empty cursor.
+// from each origin when the snapshot started. The map is empty for an
+// empty frontier and when the header declares a separate Origin section.
 //
 // RECEIPT is strict: every frame and recursively nested message must have
 // no unknown protobuf fields or typed-nil oneof wrapper. Every nonzero graph
@@ -459,6 +478,9 @@ message SnapshotHeader {
   // Deployment epochs and policy fingerprints are carried inside the active
   // and retired policies.
   SnapshotReceiptMetadata receipt_metadata = 5;
+  // GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+  // cutoff_seq_per_origin map is empty in this case.
+  SnapshotOriginSection graph_origin_section = 6;
 }
 
 // SnapshotFooter is always the LAST SnapshotResponse on the wire. It carries
@@ -662,6 +684,7 @@ message SnapshotResponse {
     SnapshotEdgeTombstone edge_tombstone = 8;
     SnapshotReceipt receipt = 9;
     SnapshotEdgeContributionTombstone edge_contribution_tombstone = 10;
+    SnapshotOriginChunk origin_chunk = 11;
   }
 }
 

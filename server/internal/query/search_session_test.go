@@ -13,14 +13,14 @@ import (
 )
 
 func TestSearchSessionStore(t *testing.T) {
-	newStore := func(maxCount, maxHits int, maxBytes int64) (*searchSessionStore, *time.Time) {
+	newStore := func(maxCount, maxHits int, maxBytes int64) (*testSearchSessionStore, *time.Time) {
 		limits := Limits{
 			CursorTTL:       time.Minute,
 			MaxSessions:     maxCount,
 			MaxSessionHits:  maxHits,
 			MaxSessionBytes: maxBytes,
 		}
-		store := newSearchSessionStore(limits, &searchSessionWorkspace{})
+		store := newTestSearchSessionStore(limits, &searchSessionWorkspace{})
 		now := time.Unix(10_000, 0)
 		store.now = func() time.Time { return now }
 		return store, &now
@@ -174,7 +174,7 @@ func TestSearchSessionStore(t *testing.T) {
 		first, second := create(), create()
 		refused := errors.New("response credit exhausted")
 		reserve := func(bytes uint64) error {
-			if bytes <= uint64(SearchSessionHitBytes(hits(4)[1])) {
+			if bytes <= uint64(testSearchHits.Bytes(hits(4)[1])) {
 				t.Fatal("page did not include clone scratch")
 			}
 			return refused
@@ -291,7 +291,7 @@ func TestSearchSessionStore(t *testing.T) {
 }
 
 func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
-	store := newSearchSessionStore(Limits{CursorTTL: time.Minute, MaxSessions: 1, MaxSessionHits: 8, MaxSessionBytes: 1 << 20}, &searchSessionWorkspace{})
+	store := newTestSearchSessionStore(Limits{CursorTTL: time.Minute, MaxSessions: 1, MaxSessionHits: 8, MaxSessionBytes: 1 << 20}, &searchSessionWorkspace{})
 	store.now = func() time.Time { return time.Unix(1000, 0) }
 	hash := sha256.Sum256([]byte("paged query"))
 	input := make([]*pb.SearchHit, 5)
@@ -352,7 +352,7 @@ func TestConcurrentSearchPagesSurviveEviction(t *testing.T) {
 // One session at a time fits in the LRU. Pages already admitted can finish
 // while the writer evicts their session and publishes its next signed cursor.
 func BenchmarkSearchPageWithEviction(b *testing.B) {
-	store := newSearchSessionStore(Limits{CursorTTL: time.Hour, MaxSessions: 1, MaxSessionHits: 64, MaxSessionBytes: 4 << 20}, &searchSessionWorkspace{})
+	store := newTestSearchSessionStore(Limits{CursorTTL: time.Hour, MaxSessions: 1, MaxSessionHits: 64, MaxSessionBytes: 4 << 20}, &searchSessionWorkspace{})
 	input := make([]*pb.SearchHit, 64)
 	for i := range input {
 		input[i] = &pb.SearchHit{Vertex: &pb.Vertex{Value: &pb.Vertex_Bytes{Bytes: make([]byte, 32<<10)}}}
@@ -398,7 +398,7 @@ func BenchmarkSearchPageWithEviction(b *testing.B) {
 }
 
 func FuzzSearchCursorDecode(f *testing.F) {
-	store := newSearchSessionStore(Limits{
+	store := newTestSearchSessionStore(Limits{
 		CursorTTL:       time.Minute,
 		MaxSessions:     2,
 		MaxSessionHits:  10,
@@ -415,8 +415,8 @@ func TestSearchSessionPolicyRetirementSharesPublicationBudget(t *testing.T) {
 	sessionBytes := int64(proto.Size(hits[0])+proto.Size(hits[1])) + 48
 	limits := Limits{MaxSessions: 2, MaxSessionHits: 2, MaxSessionBytes: sessionBytes, CursorTTL: time.Minute}
 	workspace := &searchSessionWorkspace{}
-	old := newSearchSessionStore(limits, workspace)
-	next := newSearchSessionStore(limits, workspace)
+	old := newTestSearchSessionStore(limits, workspace)
+	next := newTestSearchSessionStore(limits, workspace)
 	hash := [32]byte{1}
 	oldCursor, admitted, err := old.create(hash, "old", hits, false, 1)
 	if err != nil || !admitted {

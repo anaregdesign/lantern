@@ -15,7 +15,8 @@ const membershipCheckInterval = 250 * time.Millisecond
 
 // ProtectHandler wraps only a private peer mux. Every request, including one
 // over a reused TLS connection, needs current membership and domain agreement.
-// Transport deadlines also stop a blocked write after admission is withdrawn.
+// Transport deadlines stop blocked data POST reads and writes after admission
+// is withdrawn, including reads before the RPC decoder can check its context.
 func (s *Store) ProtectHandler(next http.Handler, options ...connect.HandlerOption) http.Handler {
 	errors := connect.NewErrorWriter(options...)
 	refuse := func(w http.ResponseWriter, req *http.Request) {
@@ -49,16 +50,35 @@ func (s *Store) ProtectHandler(next http.Handler, options ...connect.HandlerOpti
 			refuse(w, req)
 			return
 		}
+		dataPost := header == DomainHeader && req.Method == http.MethodPost
+		if earlier, ok := req.Context().Deadline(); dataPost && ok && earlier.Before(deadline) {
+			deadline = earlier
+		}
 		controller := http.NewResponseController(w)
 		if controller.SetWriteDeadline(deadline) != nil {
 			refuse(w, req)
 			return
 		}
+		boundedRead := dataPost && req.Body != nil && req.Body != http.NoBody
+		if boundedRead && controller.SetReadDeadline(deadline) != nil {
+			if req.ProtoMajor == 1 {
+				w.Header().Set("Connection", "close")
+			}
+			refuse(w, req)
+			return
+		}
 		ctx, cancel := context.WithDeadline(WithAdmission(req.Context(), admission), deadline)
-		// The HTTP owner retains the write-deadline watcher and joins it below.
+		// The HTTP owner retains the deadline watcher and joins it below.
 		// A stream may withdraw this admission to interrupt an already blocked
 		// Send; it cannot replace or extend the original request's bounds.
 		ctx = streamcancel.WithInterrupt(ctx, cancel)
+		interruptIO := func() {
+			now := time.Now()
+			_ = controller.SetWriteDeadline(now)
+			if boundedRead {
+				_ = controller.SetReadDeadline(now)
+			}
+		}
 		stop, stopped := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(stopped)
@@ -69,12 +89,12 @@ func (s *Store) ProtectHandler(next http.Handler, options ...connect.HandlerOpti
 				case <-stop:
 					return
 				case <-ctx.Done():
-					_ = controller.SetWriteDeadline(time.Now())
+					interruptIO()
 					return
 				case <-ticker.C:
 					if admission.Check(ctx) != nil {
 						cancel()
-						_ = controller.SetWriteDeadline(time.Now())
+						interruptIO()
 						return
 					}
 				}
@@ -84,7 +104,13 @@ func (s *Store) ProtectHandler(next http.Handler, options ...connect.HandlerOpti
 			close(stop)
 			<-stopped
 			cancel()
-			_ = controller.SetWriteDeadline(time.Time{})
+			// Data POSTs can still flush trailers and finish body cleanup after
+			// ServeHTTP returns. net/http releases these deadlines before HTTP/1
+			// connection reuse or on HTTP/2 stream close. The control listener
+			// retains its own configured HTTP timeout ownership.
+			if !dataPost {
+				_ = controller.SetWriteDeadline(time.Time{})
+			}
 		}()
 		if admission.Check(ctx) != nil {
 			refuse(w, req)

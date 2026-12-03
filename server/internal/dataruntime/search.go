@@ -21,14 +21,12 @@ type SearchObservation = query.Observation
 // SearchVertices delegates bounded execution and paging to query. The service
 // retains graph publication cuts, namespace handling and authorization scopes.
 func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
-	// The stored hydration and its detached continuation use the transport
-	// reservation. RAM Search keeps its own existing bounded path.
-	if rt := s.runtime; (rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil) && rpcwire.ResponseMaterializationFrom(ctx) != nil {
-		ctx = rpcwire.WithResponseMaterialization(ctx, nil)
-	}
-	record := func(observation query.Observation) {
-		s.metrics.OnSearchExecution(observation)
-		recordSearchSpan(ctx, observation)
+	var reserveOutput func(uint64) error
+	if rt := s.runtime; in.GetProjection() == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX &&
+		rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil {
+		if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil {
+			reserveOutput = func(bytes uint64) error { return searchOutputRefusal(reserve(bytes)) }
+		}
 	}
 	if s.searchPolicies != nil {
 		var captureErr error
@@ -36,19 +34,29 @@ func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequ
 		if captureErr != nil {
 			return nil, captureErr
 		}
-		response, err := s.searchEngineForRequest(ctx).SearchVertices(ctx, in, searchReader{service: s}, record)
-		// Refuse output if authority or effective engine changed during the
-		// capture/page. Existing PublicAPI ACL/output checks still run too.
+	}
+	record := func(observation query.Observation) {
+		s.metrics.OnSearchExecution(observation)
+		recordSearchSpan(ctx, observation)
+	}
+	page, err := s.searchEngineForRequest(ctx).SearchVertices(ctx, searchRequestFromProto(in), searchReader{service: s}, reserveOutput, record)
+	// PublicAPI also checks the original data authority before output.
+	if s.searchPolicies != nil {
 		if checkErr := checkSearchPolicyOutput(ctx); checkErr != nil {
 			return nil, checkErr
 		}
-		return response, err
 	}
-	return s.search.SearchVertices(ctx, in, searchReader{service: s}, record)
+	if err != nil {
+		return nil, searchRPCError(err)
+	}
+	return &pb.SearchVerticesResponse{
+		Hits: page.Hits, NextCursor: page.NextCursor, EffectiveLimit: page.EffectiveLimit,
+		Truncated: page.Truncated, ContinuationLimited: page.ContinuationLimited,
+	}, nil
 }
 
 // The caller captures the managed Search policy before reserving or executing.
-func (s *Executor) searchEngineForRequest(ctx context.Context) *query.Engine {
+func (s *Executor) searchEngineForRequest(ctx context.Context) *searchEngine {
 	if s.searchPolicies != nil {
 		return ctx.Value(searchPolicyContextKey{}).(searchPolicyLease).effective.engine
 	}
@@ -93,45 +101,47 @@ type searchGraphBackend interface {
 	SearchVerticesSnapshotContext(ctx context.Context, query string, limit int, keyPrefix string, opts search.MatchOptions, phrase bool, budget search.Budget) ([]graphcache.SearchSnapshotHit[string, *pb.Vertex], search.Stats, error)
 }
 
-func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.CaptureResult, error) {
+func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.CaptureResult[*pb.SearchHit], error) {
 	s := r.service
 	rt := s.runtime
 	if rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil {
-		var captured query.CaptureResult
+		var captured query.CaptureResult[*pb.SearchHit]
 		err := s.withPublicGraphReadRetry(ctx, func() error {
 			// Keep backend failures separate from Graph publication failures.
 			captured = captureRAMSearch(ctx, s.cache, spec)
 			return nil
 		})
 		if err != nil {
-			return query.CaptureResult{}, err
+			return query.CaptureResult[*pb.SearchHit]{}, err
 		}
+		captured.BackendError = searchOutputRefusal(captured.BackendError)
 		return captured, nil
 	}
 	disk, db := rt.tarp.diskSearch, rt.tarp.db
 	for {
 		select {
 		case <-searchPolicyInvalidated(ctx):
-			return query.CaptureResult{}, checkSearchPolicyOutput(ctx)
+			return query.CaptureResult[*pb.SearchHit]{}, checkSearchPolicyOutput(ctx)
 		default:
 		}
 		captured, err := s.capturePinnedDiskSearch(ctx, disk, db, spec)
 		switch err {
 		case nil:
+			captured.BackendError = searchOutputRefusal(captured.BackendError)
 			return captured, nil
 		case errDiskSearchPublishing:
 			// Wait outside the Graph and Snapshot latches, then recapture.
 			if rt.closed.Load() {
-				return query.CaptureResult{BackendError: search.ErrIndexIncomplete}, nil
+				return query.CaptureResult[*pb.SearchHit]{BackendError: search.ErrIndexIncomplete}, nil
 			}
 			if err := disk.waitForPublication(ctx); err != nil {
 				if ctx.Err() != nil {
-					return query.CaptureResult{BackendError: ctx.Err()}, nil
+					return query.CaptureResult[*pb.SearchHit]{BackendError: ctx.Err()}, nil
 				}
-				return query.CaptureResult{}, err
+				return query.CaptureResult[*pb.SearchHit]{}, err
 			}
 		default:
-			return query.CaptureResult{}, err
+			return query.CaptureResult[*pb.SearchHit]{}, err
 		}
 	}
 }
@@ -139,13 +149,13 @@ func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.Captu
 // Certify one exact Graph and Search pin under the publication gate.
 // A successful later write leaves the pinned results valid. A fault, even
 // one repaired before completion, still refuses the output.
-func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSearchReader, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
+func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSearchReader, db *graphstore.DB, spec query.Spec) (query.CaptureResult[*pb.SearchHit], error) {
 	s.snapshotReadCutMu.RLock()
 	defer s.snapshotReadCutMu.RUnlock()
 	var pinned pinnedTarpDiskSearch
 	defer pinned.close()
 	var faulted <-chan struct{}
-	var captured query.CaptureResult
+	var captured query.CaptureResult[*pb.SearchHit]
 	err := s.withCommittedView(func() error {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
@@ -160,7 +170,7 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 		return nil
 	})
 	if err != nil {
-		return query.CaptureResult{}, err
+		return query.CaptureResult[*pb.SearchHit]{}, err
 	}
 	if pinned.view == nil {
 		return captured, nil
@@ -171,26 +181,26 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 	gate := s.lockPublicationGate("generation_probe", true)
 	defer gate.Unlock()
 	if fault := s.storageFault(); fault != nil {
-		return query.CaptureResult{}, graphReadError(fault)
+		return query.CaptureResult[*pb.SearchHit]{}, graphReadError(fault)
 	}
 	select {
 	case <-faulted:
-		return query.CaptureResult{}, publicationGapError()
+		return query.CaptureResult[*pb.SearchHit]{}, publicationGapError()
 	default:
 	}
 	if s.publicGraphFaultLocked() {
-		return query.CaptureResult{}, publicationGapError()
+		return query.CaptureResult[*pb.SearchHit]{}, publicationGapError()
 	}
 	if captured.BackendError == nil && ctx.Err() != nil {
-		return query.CaptureResult{BackendError: ctx.Err()}, nil
+		return query.CaptureResult[*pb.SearchHit]{BackendError: ctx.Err()}, nil
 	}
 	return captured, nil
 }
 
 // captureRAMSearch runs under the publication cut and detaches full Vertices
 // before returning them to the query engine.
-func captureRAMSearch(ctx context.Context, backend searchGraphBackend, spec query.Spec) query.CaptureResult {
-	var captured query.CaptureResult
+func captureRAMSearch(ctx context.Context, backend searchGraphBackend, spec query.Spec) query.CaptureResult[*pb.SearchHit] {
+	var captured query.CaptureResult[*pb.SearchHit]
 	if spec.FullVertex {
 		snapshot, stats, err := backend.SearchVerticesSnapshotContext(ctx, spec.Query, spec.Limit, spec.Prefix, spec.Options, spec.Phrase, spec.Budget)
 		captured.Stats, captured.BackendError = stats, err

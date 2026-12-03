@@ -1300,6 +1300,20 @@ const SnapshotRequest$json = {
     },
     {'1': 'namespace_format', '3': 2, '4': 1, '5': 9, '10': 'namespaceFormat'},
     {'1': 'max_frame_bytes', '3': 3, '4': 1, '5': 13, '10': 'maxFrameBytes'},
+    {
+      '1': 'receipt_origin_section',
+      '3': 4,
+      '4': 1,
+      '5': 8,
+      '10': 'receiptOriginSection'
+    },
+    {
+      '1': 'graph_origin_section',
+      '3': 5,
+      '4': 1,
+      '5': 8,
+      '10': 'graphOriginSection'
+    },
   ],
 };
 
@@ -1308,7 +1322,8 @@ final $typed_data.Uint8List snapshotRequestDescriptor = $convert.base64Decode(
     'Cg9TbmFwc2hvdFJlcXVlc3QSQQoPcmVxdWlyZWRfZm9ybWF0GAEgASgOMhguZ3JhcGgudjEuU2'
     '5hcHNob3RGb3JtYXRSDnJlcXVpcmVkRm9ybWF0EikKEG5hbWVzcGFjZV9mb3JtYXQYAiABKAlS'
     'D25hbWVzcGFjZUZvcm1hdBImCg9tYXhfZnJhbWVfYnl0ZXMYAyABKA1SDW1heEZyYW1lQnl0ZX'
-    'M=');
+    'MSNAoWcmVjZWlwdF9vcmlnaW5fc2VjdGlvbhgEIAEoCFIUcmVjZWlwdE9yaWdpblNlY3Rpb24S'
+    'MAoUZ3JhcGhfb3JpZ2luX3NlY3Rpb24YBSABKAhSEmdyYXBoT3JpZ2luU2VjdGlvbg==');
 
 @$core.Deprecated('Use snapshotReceiptMetadataDescriptor instead')
 const SnapshotReceiptMetadata$json = {
@@ -1345,6 +1360,14 @@ const SnapshotReceiptMetadata$json = {
       '6': '.graph.v1.ReceiptPolicy',
       '10': 'retiredPolicies'
     },
+    {
+      '1': 'origin_section',
+      '3': 5,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.SnapshotOriginSection',
+      '10': 'originSection'
+    },
   ],
 };
 
@@ -1354,7 +1377,37 @@ final $typed_data.Uint8List snapshotReceiptMetadataDescriptor = $convert.base64D
     'gudjEuUmVjZWlwdFBvbGljeVIMYWN0aXZlUG9saWN5EjYKGGNsb2NrX2hpZ2hfd2F0ZXJfdW5p'
     'eF9tcxgCIAEoBFIUY2xvY2tIaWdoV2F0ZXJVbml4TXMSPAoOb3JpZ2luX2N1dG9mZnMYAyADKA'
     'syFS5ncmFwaC52MS5PcmlnaW5TdGF0ZVINb3JpZ2luQ3V0b2ZmcxJCChByZXRpcmVkX3BvbGlj'
-    'aWVzGAQgAygLMhcuZ3JhcGgudjEuUmVjZWlwdFBvbGljeVIPcmV0aXJlZFBvbGljaWVz');
+    'aWVzGAQgAygLMhcuZ3JhcGgudjEuUmVjZWlwdFBvbGljeVIPcmV0aXJlZFBvbGljaWVzEkYKDm'
+    '9yaWdpbl9zZWN0aW9uGAUgASgLMh8uZ3JhcGgudjEuU25hcHNob3RPcmlnaW5TZWN0aW9uUg1v'
+    'cmlnaW5TZWN0aW9u');
+
+@$core.Deprecated('Use snapshotOriginSectionDescriptor instead')
+const SnapshotOriginSection$json = {
+  '1': 'SnapshotOriginSection',
+  '2': [
+    {'1': 'count', '3': 1, '4': 1, '5': 4, '10': 'count'},
+    {'1': 'sha256', '3': 2, '4': 1, '5': 12, '10': 'sha256'},
+  ],
+};
+
+/// Descriptor for `SnapshotOriginSection`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List snapshotOriginSectionDescriptor = $convert.base64Decode(
+    'ChVTbmFwc2hvdE9yaWdpblNlY3Rpb24SFAoFY291bnQYASABKARSBWNvdW50EhYKBnNoYTI1Nh'
+    'gCIAEoDFIGc2hhMjU2');
+
+@$core.Deprecated('Use snapshotOriginChunkDescriptor instead')
+const SnapshotOriginChunk$json = {
+  '1': 'SnapshotOriginChunk',
+  '2': [
+    {'1': 'start', '3': 1, '4': 1, '5': 4, '10': 'start'},
+    {'1': 'rows', '3': 2, '4': 1, '5': 12, '10': 'rows'},
+  ],
+};
+
+/// Descriptor for `SnapshotOriginChunk`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List snapshotOriginChunkDescriptor = $convert.base64Decode(
+    'ChNTbmFwc2hvdE9yaWdpbkNodW5rEhQKBXN0YXJ0GAEgASgEUgVzdGFydBISCgRyb3dzGAIgAS'
+    'gMUgRyb3dz');
 
 @$core.Deprecated('Use snapshotHeaderDescriptor instead')
 const SnapshotHeader$json = {
@@ -1394,6 +1447,14 @@ const SnapshotHeader$json = {
       '6': '.graph.v1.SnapshotReceiptMetadata',
       '10': 'receiptMetadata'
     },
+    {
+      '1': 'graph_origin_section',
+      '3': 6,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.SnapshotOriginSection',
+      '10': 'graphOriginSection'
+    },
   ],
   '3': [SnapshotHeader_CutoffSeqPerOriginEntry$json],
 };
@@ -1416,9 +1477,10 @@ final $typed_data.Uint8List snapshotHeaderDescriptor = $convert.base64Decode(
     'RvZmZfaGxjGAIgASgLMhYuZ3JhcGgudjEuSExDVGltZXN0YW1wUgljdXRvZmZIbGMSKAoQY3V0'
     'b2ZmX2xvY2FsX3NlcRgDIAEoBFIOY3V0b2ZmTG9jYWxTZXESMAoGZm9ybWF0GAQgASgOMhguZ3'
     'JhcGgudjEuU25hcHNob3RGb3JtYXRSBmZvcm1hdBJMChByZWNlaXB0X21ldGFkYXRhGAUgASgL'
-    'MiEuZ3JhcGgudjEuU25hcHNob3RSZWNlaXB0TWV0YWRhdGFSD3JlY2VpcHRNZXRhZGF0YRpFCh'
-    'dDdXRvZmZTZXFQZXJPcmlnaW5FbnRyeRIQCgNrZXkYASABKAlSA2tleRIUCgV2YWx1ZRgCIAEo'
-    'BFIFdmFsdWU6AjgB');
+    'MiEuZ3JhcGgudjEuU25hcHNob3RSZWNlaXB0TWV0YWRhdGFSD3JlY2VpcHRNZXRhZGF0YRJRCh'
+    'RncmFwaF9vcmlnaW5fc2VjdGlvbhgGIAEoCzIfLmdyYXBoLnYxLlNuYXBzaG90T3JpZ2luU2Vj'
+    'dGlvblISZ3JhcGhPcmlnaW5TZWN0aW9uGkUKF0N1dG9mZlNlcVBlck9yaWdpbkVudHJ5EhAKA2'
+    'tleRgBIAEoCVIDa2V5EhQKBXZhbHVlGAIgASgEUgV2YWx1ZToCOAE=');
 
 @$core.Deprecated('Use snapshotFooterDescriptor instead')
 const SnapshotFooter$json = {
@@ -1963,6 +2025,15 @@ const SnapshotResponse$json = {
       '9': 0,
       '10': 'edgeContributionTombstone'
     },
+    {
+      '1': 'origin_chunk',
+      '3': 11,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.SnapshotOriginChunk',
+      '9': 0,
+      '10': 'originChunk'
+    },
   ],
   '8': [
     {'1': 'entry'},
@@ -1983,8 +2054,9 @@ final $typed_data.Uint8List snapshotResponseDescriptor = $convert.base64Decode(
     'ggASgLMh8uZ3JhcGgudjEuU25hcHNob3RFZGdlVG9tYnN0b25lSABSDWVkZ2VUb21ic3RvbmUS'
     'NQoHcmVjZWlwdBgJIAEoCzIZLmdyYXBoLnYxLlNuYXBzaG90UmVjZWlwdEgAUgdyZWNlaXB0Em'
     '0KG2VkZ2VfY29udHJpYnV0aW9uX3RvbWJzdG9uZRgKIAEoCzIrLmdyYXBoLnYxLlNuYXBzaG90'
-    'RWRnZUNvbnRyaWJ1dGlvblRvbWJzdG9uZUgAUhllZGdlQ29udHJpYnV0aW9uVG9tYnN0b25lQg'
-    'cKBWVudHJ5');
+    'RWRnZUNvbnRyaWJ1dGlvblRvbWJzdG9uZUgAUhllZGdlQ29udHJpYnV0aW9uVG9tYnN0b25lEk'
+    'IKDG9yaWdpbl9jaHVuaxgLIAEoCzIdLmdyYXBoLnYxLlNuYXBzaG90T3JpZ2luQ2h1bmtIAFIL'
+    'b3JpZ2luQ2h1bmtCBwoFZW50cnk=');
 
 @$core.Deprecated('Use peerStatusRequestDescriptor instead')
 const PeerStatusRequest$json = {
@@ -2177,6 +2249,7 @@ const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
   '.graph.v1.SnapshotReceiptMetadata': SnapshotReceiptMetadata$json,
   '.graph.v1.ReceiptPolicy': $0.ReceiptPolicy$json,
   '.graph.v1.OriginState': OriginState$json,
+  '.graph.v1.SnapshotOriginSection': SnapshotOriginSection$json,
   '.graph.v1.SnapshotVertex': SnapshotVertex$json,
   '.graph.v1.SnapshotEdge': SnapshotEdge$json,
   '.graph.v1.SnapshotEdgeContribution': SnapshotEdgeContribution$json,
@@ -2191,6 +2264,7 @@ const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
   '.graph.v1.SnapshotReceiptResource': SnapshotReceiptResource$json,
   '.graph.v1.SnapshotEdgeContributionTombstone':
       SnapshotEdgeContributionTombstone$json,
+  '.graph.v1.SnapshotOriginChunk': SnapshotOriginChunk$json,
   '.graph.v1.PeerStatusRequest': PeerStatusRequest$json,
   '.graph.v1.PeerStatusResponse': PeerStatusResponse$json,
 };

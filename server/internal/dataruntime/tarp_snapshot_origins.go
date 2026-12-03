@@ -5,21 +5,30 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"math/bits"
 	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 )
 
 const tarpOriginChunkRows = 256
 
+var (
+	errTarpSnapshotCutoffStamp = errors.New("tarp snapshot cutoff has no valid timestamp")
+	errTarpSnapshotCutoffState = errors.New("tarp snapshot cutoffs require an active install without staged cutoffs")
+)
+
 type tarpGraphOriginUnion struct {
 	count    uint64
+	stamp    hlc.Timestamp
 	cutoffs  []snapshotOriginCutoff
 	advances snapshotOriginSelection
+	pending  map[hlc.NodeID]snapshotPendingOrigin
 	base     tarpGraphOriginBase
 	proof    tarpOriginProofRef
 	seal     tarpSealedOrigins
@@ -38,7 +47,21 @@ func (b *tarpGraphOriginBase) matches(cut tarpPublishedOriginCut) bool {
 		cut.acknowledged != nil && cut.acknowledged.tarpOriginWitness == b.witness
 }
 
+// The pending proof is limited to Origins already admitted in the mutation
+// queue. Its incoming cutoff can discard a queued effect even if the selected
+// local cutoff was higher; it proves an applied repair only when it advanced.
+type snapshotPendingOrigin struct {
+	cutoff   uint64
+	advanced bool
+}
+
 func (u tarpGraphOriginUnion) advance(id hlc.NodeID) (uint64, bool) {
+	if cutoff, ok := u.pending[id]; ok {
+		if cutoff.advanced {
+			return cutoff.cutoff, true
+		}
+		return 0, false
+	}
 	index, found := slices.BinarySearchFunc(u.cutoffs, id, func(row snapshotOriginCutoff, id hlc.NodeID) int {
 		return bytes.Compare(row.origin[:], id[:])
 	})
@@ -89,11 +112,71 @@ func newGraphSnapshotWatermarks(cutoffs []snapshotOriginCutoff, stamp hlc.Timest
 	return &graphSnapshotWatermarks{cutoffs: cutoffs, stamp: stamp}
 }
 
+// ApplySnapshotOriginWatermarks owns the signed, sealed Origin section on the
+// current native GraphOnly install. No point or row proof outlives that install.
+func (s *Executor) ApplySnapshotOriginWatermarks(ctx context.Context, source *replication.GraphSnapshotOriginSource, stamp hlc.Timestamp) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if source == nil || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
+		!s.runtime.tarp.requiresOriginRecovery() {
+		return errors.New("counted Origin cutoffs require native namespaced GraphOnly storage")
+	}
+	if source.Count() != 0 && (stamp.WallNs <= 0 || stamp.NodeID == (hlc.NodeID{})) {
+		return errTarpSnapshotCutoffStamp
+	}
+
+	s.replicationCutMu.Lock()
+	defer s.replicationCutMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	attempt := s.activeSnapshotInstall.Load()
+	if !s.snapshotInstallFaulted || attempt == nil || attempt.watermarks != nil || s.snapshotGenerationAttempted {
+		return errTarpSnapshotCutoffState
+	}
+	if pending := s.pendingLocalMutation; pending != nil {
+		local := s.clock.NodeID()
+		cutoff, found, err := source.Point(ctx, local)
+		if err != nil {
+			return err
+		}
+		if found && cutoff >= pending.mutation.GetSeq() {
+			return fmt.Errorf("snapshot cutoff for local origin %x would skip unpublished seq %d", local, pending.mutation.GetSeq())
+		}
+	}
+	attempt.watermarks = &graphSnapshotWatermarks{source: source, stamp: stamp}
+	return nil
+}
+
+func (w *graphSnapshotWatermarks) rows(ctx context.Context) iter.Seq2[snapshotOriginCutoff, error] {
+	return func(yield func(snapshotOriginCutoff, error) bool) {
+		if w == nil {
+			return
+		}
+		if w.source != nil {
+			for row, err := range w.source.Rows(ctx) {
+				if !yield(snapshotOriginCutoff{origin: row.Origin, seq: row.LastSeq}, err) || err != nil {
+					return
+				}
+			}
+			return
+		}
+		for _, row := range w.cutoffs {
+			if !yield(row, nil) {
+				return
+			}
+		}
+	}
+}
+
 // stageGraphOriginUnion inherits the reserved physical cut. It borrows the
-// attempt's normalized input and adds only its advance bits, a fixed-size
-// read page, and bounded proof and write workspace.
-func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstore.Generation, watermarks *graphSnapshotWatermarks) (tarpGraphOriginUnion, error) {
-	var union tarpGraphOriginUnion
+// attempt's ordered input and keeps a fixed-size read page and proof workspace.
+// The counted input records only cutoffs for already admitted pending Origins.
+func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstore.Generation,
+	watermarks *graphSnapshotWatermarks, pending map[hlc.NodeID]snapshotPendingOrigin,
+) (tarpGraphOriginUnion, error) {
+	union := tarpGraphOriginUnion{pending: pending}
 	view, err := target.PinBase(ctx)
 	if err != nil {
 		return union, err
@@ -110,12 +193,23 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
 		witness: cut.originWitness(),
 	}
-	var stamp hlc.Timestamp
 	if watermarks != nil {
-		stamp = watermarks.stamp
+		union.stamp = watermarks.stamp
 		union.cutoffs = watermarks.cutoffs
 	}
-	var incoming int
+	next, stop := iter.Pull2(watermarks.rows(ctx))
+	defer stop()
+	var index int
+	var incoming snapshotOriginCutoff
+	var more bool
+	readNext := func() error {
+		var err error
+		incoming, err, more = next()
+		return err
+	}
+	if err := readNext(); err != nil {
+		return union, err
+	}
 
 	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
 	prefixLen := len(lower)
@@ -127,16 +221,25 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		return staged.add(row)
 	}
 	apply := func(row OriginState) error {
-		cutoff := union.cutoffs[incoming]
-		if cutoff.seq > row.LastSeq {
-			union.advances.mark(incoming, len(union.cutoffs))
-			row.LastSeq, row.LastHLC = cutoff.seq, stamp
+		advanced := incoming.seq > row.LastSeq
+		if _, queued := pending[row.Origin]; queued {
+			pending[row.Origin] = snapshotPendingOrigin{cutoff: incoming.seq, advanced: advanced}
 		}
-		incoming++
-		if row.LastSeq == 0 {
-			return nil
+		if union.cutoffs != nil {
+			if advanced {
+				union.advances.mark(index, len(union.cutoffs))
+			}
+			index++
 		}
-		return write(row)
+		if advanced {
+			row.LastSeq, row.LastHLC = incoming.seq, union.stamp
+		}
+		if row.LastSeq != 0 {
+			if err := write(row); err != nil {
+				return err
+			}
+		}
+		return readNext()
 	}
 	var activeCount uint64
 	for {
@@ -162,13 +265,13 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		}
 		activeCount += uint64(len(page))
 		for _, row := range page {
-			for incoming < len(union.cutoffs) && bytes.Compare(union.cutoffs[incoming].origin[:], row.Origin[:]) < 0 {
-				if err := apply(OriginState{Origin: union.cutoffs[incoming].origin}); err != nil {
+			for more && bytes.Compare(incoming.origin[:], row.Origin[:]) < 0 {
+				if err := apply(OriginState{Origin: incoming.origin}); err != nil {
 					return union, err
 				}
 			}
 			var err error
-			if incoming < len(union.cutoffs) && union.cutoffs[incoming].origin == row.Origin {
+			if more && incoming.origin == row.Origin {
 				err = apply(row)
 			} else {
 				err = write(row)
@@ -191,8 +294,8 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if root != cut.originProof {
 		return union, errInvalidTarpOriginProof
 	}
-	for incoming < len(union.cutoffs) {
-		if err := apply(OriginState{Origin: union.cutoffs[incoming].origin}); err != nil {
+	for more {
+		if err := apply(OriginState{Origin: incoming.origin}); err != nil {
 			return union, err
 		}
 	}

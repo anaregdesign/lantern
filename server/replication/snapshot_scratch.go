@@ -127,6 +127,12 @@ func (s *snapshotScratch) checkLocked() error {
 }
 
 func (s *snapshotScratch) create() (*snapshotScratchFile, error) {
+	return s.createForSize(0)
+}
+
+// createForSize rejects a declared file size that cannot fit before opening
+// the slot. The ordinary per-write accounting still owns the bytes written.
+func (s *snapshotScratch) createForSize(size uint64) (*snapshotScratchFile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkLocked(); err != nil {
@@ -139,7 +145,12 @@ func (s *snapshotScratch) create() (*snapshotScratchFile, error) {
 			break
 		}
 	}
-	if slot < 0 || snapshotScratchMetadataBytes > s.config.MaxDiskBytes-s.usedBytes {
+	if size > math.MaxInt64-(snapshotScratchBlockBytes-1) {
+		return nil, s.failLocked(snapshotScratchQuotaError())
+	}
+	extent := ((size + snapshotScratchBlockBytes - 1) / snapshotScratchBlockBytes) * snapshotScratchBlockBytes
+	remaining := s.config.MaxDiskBytes - s.usedBytes
+	if slot < 0 || snapshotScratchMetadataBytes > remaining || extent > remaining-snapshotScratchMetadataBytes {
 		return nil, s.failLocked(snapshotScratchQuotaError())
 	}
 	// Reserve metadata before creating even an empty file.

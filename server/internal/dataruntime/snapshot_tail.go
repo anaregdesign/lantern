@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"maps"
 	"math"
 	"net/http"
 	"sync"
@@ -58,7 +57,6 @@ const (
 	maxSnapshotTailBytes    = 16 << 20
 	maxSnapshotTotalEntries = 4096
 	maxSnapshotTotalBytes   = 64 << 20
-	maxSnapshotTailOrigins  = 4096
 )
 
 type snapshotTailManager struct {
@@ -77,7 +75,6 @@ type snapshotTail struct {
 	requestDone  <-chan struct{}
 	local        uint64
 	finite       bool
-	origins      map[string]uint64
 	fault        <-chan struct{}
 	subscription *mutationlog.Subscription
 	opened       chan struct{}
@@ -220,13 +217,7 @@ func (s *Replication) snapshotTailRequest(ctx context.Context) (bool, replicatio
 }
 
 // Called inside the same graph/receipt publication cut that captures Snapshot.
-func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, origins map[string]uint64, fault <-chan struct{}, finite bool) (*snapshotTail, error) {
-	if finite {
-		origins = nil
-	}
-	if len(origins) > maxSnapshotTailOrigins {
-		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("Snapshot tail origin limit"))
-	}
+func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, fault <-chan struct{}, finite bool) (*snapshotTail, error) {
 	admission, ok := peerauth.AdmissionFromContext(ctx)
 	deadline, hasDeadline := ctx.Deadline()
 	if !ok {
@@ -258,7 +249,7 @@ func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, origin
 	}
 	m := s.snapshotTails
 	tail := &snapshotTail{manager: m, token: hex.EncodeToString(random[:]), admission: admission,
-		deadline: deadline, requestDone: ctx.Done(), local: local, origins: maps.Clone(origins), fault: fault,
+		deadline: deadline, requestDone: ctx.Done(), local: local, fault: fault,
 		finite: finite, opened: make(chan struct{}), stop: make(chan struct{}), stopped: make(chan struct{}), released: make(chan struct{})}
 	tail.updated = make(chan struct{}, 1)
 	m.mu.Lock()

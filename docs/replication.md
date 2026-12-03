@@ -669,6 +669,16 @@ append failed. A publication fault rejects new Subscribe/Snapshot attempts
 until repair, and closes every stream from the previous generation even if
 repair completes quickly.
 
+Authenticated private Subscribe shares a replay-reference budget equal to two
+full configured relay windows. The server reserves the actual retained suffix
+before copying its references or opening the Tarp read view, and releases the
+reservation after the last historical entry is decoded or the window is
+abandoned. If the budget is full, Subscribe returns `RESOURCE_EXHAUSTED` and
+the peer can retry its committed cursor. This pressure does not trigger a
+Snapshot. Live-only Subscribe, Snapshot export, and reserved Snapshot tails
+use their existing admission paths. The budget covers retained references.
+Frame limits and Tarp's retained DATA observations remain independent.
+
 **Snapshot tail handoff (#1840).** Native Pump and anti-entropy request
 `Lantern-Snapshot-Tail: reserve` on Snapshot. The responder opens an owned,
 tail-only subscription at `cutoff_local_seq + 1` inside the same graph or

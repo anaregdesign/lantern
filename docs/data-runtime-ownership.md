@@ -175,6 +175,32 @@ Receipt-backed writes retain only the affected ownership evidence, and a native
 selection can carry the topology witness into the replacement generation while
 admitted readers finish on their old cuts.
 
+Native anti-entropy can reserve a finite tail before installation. Its token
+binds the admitted peer and the responder's local position at the Snapshot.
+On claim the responder compares the committed relay tip with the acknowledged
+Tarp witness. It sends every local position through that declared tip and
+finishes with explicit completion on the same private stream. The receiver
+checks the range length and the committed Origin of each applied mutation.
+Both reserved tail modes start from the same responder’s exact local cut
+and omit the Origin vector. Their delivery queue reserves bytes until the
+send completes, including when a reserved mutation has left the relay ring.
+An ordinary reconnect uses the portable Origin cursor across responders.
+
+A signed native Snapshot sends the frontier in ordered chunks from the same
+certified read view as its Graph rows. GraphOnly sends sequence watermarks.
+Receipt also carries the authoritative HLC for each Origin. The receiver
+checks order, count and digest before accepting the body. It lends the sealed
+scratch rows to the hidden generation writer and retains only the advance
+evidence needed by already-admitted pending mutations. Receipt archive
+normalization preserves the checked archive representation.
+
+An ordinary native private subscription queues positions in the committed
+relay. A full delivery opens the exact retained cut, reads one mutation and
+releases its pin before sending. Identity delivery projects the same committed
+position without loading the value. Eviction between queuing and delivery
+ends the stream with a retryable error. The next cursor admission decides
+whether the peer needs a Snapshot.
+
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
 use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as

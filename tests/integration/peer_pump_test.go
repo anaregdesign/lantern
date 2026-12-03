@@ -3,6 +3,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -3001,7 +3002,10 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			}
 			put("seed")
 			client := graphv1connect.NewLanternReplicationServiceClient(fixture.runtimes[1].HTTPClient(), fixture.servers[0].URL)
-			request := connect.NewRequest(&pb.SnapshotRequest{NamespaceFormat: "namespaced-v1", RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1})
+			request := connect.NewRequest(&pb.SnapshotRequest{
+				NamespaceFormat: "namespaced-v1", RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				GraphOriginSection: test.finite,
+			})
 			if test.finite {
 				request.Header().Set(service.SnapshotTailHeader, "reserve-finite")
 			} else if test.reserve {
@@ -3018,8 +3022,19 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			header := proto.Clone(stream.Msg().GetHeader()).(*pb.SnapshotHeader)
 			sourceID := hlc.NodeID{3}
 			origin := hex.EncodeToString(sourceID[:])
-			if header.GetCutoffLocalSeq() != 8 || header.GetCutoffSeqPerOrigin()[origin] != 8 {
+			if header.GetCutoffLocalSeq() != 8 {
 				t.Fatalf("unexpected native Snapshot cut: %+v", header)
+			}
+			frontier := header.GetGraphOriginSection()
+			row := binary.BigEndian.AppendUint64(append([]byte(nil), sourceID[:]...), 8)
+			digest := sha256.Sum256(row)
+			if test.finite {
+				if frontier.GetCount() != 1 || !bytes.Equal(frontier.GetSha256(), digest[:]) ||
+					len(header.GetCutoffSeqPerOrigin()) != 0 {
+					t.Fatalf("finite Snapshot changed the counted Origin cut: %v", header)
+				}
+			} else if frontier != nil || header.GetCutoffSeqPerOrigin()[origin] != 8 {
+				t.Fatalf("unexpected inline native Snapshot origin: %v", header)
 			}
 			token := stream.ResponseHeader().Get(service.SnapshotTailHeader)
 			if (token != "") != test.reserve {
@@ -3049,6 +3064,12 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 					t.Fatal("native Snapshot has a frame after its footer")
 				}
 				switch frame := stream.Msg().GetEntry().(type) {
+				case *pb.SnapshotResponse_OriginChunk:
+					if !test.finite || counts.GetVertexCount() != 0 || counts.GetOriginCount() != 0 ||
+						frame.OriginChunk.GetStart() != 0 || !bytes.Equal(frame.OriginChunk.GetRows(), row) {
+						t.Fatalf("unexpected signed Origin chunk: %v", frame.OriginChunk)
+					}
+					counts.OriginCount++
 				case *pb.SnapshotResponse_Vertex:
 					vertex := frame.Vertex.GetVertex()
 					if !strings.HasPrefix(vertex.GetKey(), "data:seed-") || seen[vertex.GetKey()] || vertex.GetString_() != "value" {
@@ -3067,7 +3088,8 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
 				t.Fatal("native Snapshot did not complete", err)
 			}
-			if counts.GetVertexCount() != 8 || footer == nil || !proto.Equal(footer, counts) {
+			if counts.GetVertexCount() != 8 || counts.GetOriginCount() != frontier.GetCount() ||
+				footer == nil || !proto.Equal(footer, counts) {
 				t.Fatalf("native Snapshot count mismatch: observed=%+v footer=%+v", counts, footer)
 			}
 			_ = stream.Close()
@@ -3076,6 +3098,7 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 				subscribe.Msg.FromSeqPerOrigin = nil
 				subscribe.Header().Set(service.SnapshotTailHeader, "finite."+token)
 			} else if test.reserve {
+				subscribe.Msg.FromSeqPerOrigin = nil
 				subscribe.Header().Set(service.SnapshotTailHeader, token)
 			}
 			feed, err := client.Subscribe(ctx, subscribe)
@@ -5708,6 +5731,7 @@ func TestPeerPump_SignedSnapshotEdgeSourceContinuations(t *testing.T) {
 func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	t.Helper()
 	const frameCap, count, batchSize, transportBytes = 1024, 56, 8, 16 << 20
+	const receiptExtraOrigins, graphExtraOrigins = 24, 52
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	const namespace, tail, head = "namespaced-v1", "parts-tail", "parts-head"
@@ -5779,7 +5803,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		receipt = receiptProtocolContext(t, receiptProtocolCapability(t, donor), 0x73, 1, now)
 		installer = newDurableReceiptSnapshotInstallerWithTargetLimits(t, configs[1], f.primary[1], backup.ReceiptSnapshotCollectorLimits{
 			MaxFrameBytes: frameCap, MaxFrames: 162, MaxTransportBytes: transportBytes, MaxCanonicalSpoolBytes: transportBytes,
-			MaxActiveReceipts: 32, MaxRetiredEpochs: 32, MaxRetiredReceipts: 32, MaxOrigins: 16, MaxGraphFrames: 96,
+			MaxActiveReceipts: 32, MaxRetiredEpochs: 32, MaxRetiredReceipts: 32, MaxOrigins: 32, MaxGraphFrames: 96,
 		})
 	} else {
 		sender = graphv1connect.NewLanternServiceClient(h2cClient(), newConnectTestServer(t, f.primary[0], nil).url)
@@ -5936,6 +5960,26 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			t.Fatal(err)
 		}
 	}
+	extraOrigins := graphExtraOrigins
+	if receipts {
+		extraOrigins = receiptExtraOrigins
+	}
+	// Both inline frontiers would exceed the negotiated 1 KiB frame.
+	// These new Origins cannot be present on the previously pinned receiver.
+	origins := make([]hlc.NodeID, 0, extraOrigins)
+	for i := range extraOrigins {
+		origin := hlc.NodeID{0x80, byte(i)}
+		origins = append(origins, origin)
+		if err := f.primary[0].ApplyMutation(ctx, &pb.Mutation{
+			NamespaceFormat: namespace, Seq: 1, Origin: origin[:],
+			Hlc: &pb.HLCTimestamp{WallNs: now.Add(-time.Second).UnixNano(), NodeId: origin[:]},
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: fmt.Sprintf("data:parts-origin-%d", i)},
+			}}},
+		}); err != nil {
+			t.Fatalf("seed Origin %x: %v", origin, err)
+		}
+	}
 	witness := &signedSourcePartInstaller{SnapshotInstaller: installer, done: make(chan signedSourcePartInstall, 1)}
 	stop := start(witness)
 	defer stop()
@@ -5951,8 +5995,16 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		t.Fatalf("negotiated multipart Snapshot did not preserve one complete Edge: %+v", installed)
 	}
 	cutoff := requireOriginSequence(t, f.primary[0], senderID)
-	if seq := installed.result.Header.GetCutoffSeqPerOrigin()[hex.EncodeToString(senderID[:])]; seq != cutoff {
-		t.Fatalf("multipart Header origin frontier = %d, want %d", seq, cutoff)
+	header := installed.result.Header
+	section, rowBytes := header.GetGraphOriginSection(), 24
+	if receipts {
+		section, rowBytes = header.GetReceiptMetadata().GetOriginSection(), 52
+	}
+	if section.GetCount() != uint64(extraOrigins+1) || len(section.GetSha256()) != sha256.Size ||
+		len(header.GetCutoffSeqPerOrigin()) != 0 || len(header.GetReceiptMetadata().GetOriginCutoffs()) != 0 ||
+		installed.originChunks < 2 || installed.originBytes != rowBytes*(extraOrigins+1) {
+		t.Fatalf("signed Origin section did not replace the inline frontier: header=%v chunks=%d bytes=%d",
+			header, installed.originChunks, installed.originBytes)
 	}
 	if _, err := sender.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "parts-resumed-tail"}})); err != nil {
 		t.Fatal(err)
@@ -5987,6 +6039,11 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 				t.Fatal("Receipt provider retained the settled Edge descriptor")
 			}
 		}
+		for _, origin := range origins {
+			if got := requireOriginSequence(t, runtime.Executor(), origin); got != 1 {
+				t.Fatalf("installed frontier for Origin %x = %d, want 1", origin, got)
+			}
+		}
 		if err := runtime.GraphStore().WithReadView(func(receiver *graphstore.ReadView) error {
 			return f.data[0].GraphStore().WithReadView(func(donor *graphstore.ReadView) error {
 				if equal, err := receiver.Rows().EqualGraph(ctx, donor.Rows()); err != nil || !equal {
@@ -6004,8 +6061,48 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		}
 	}
 	check(f.data[1])
-	if receipts && !proto.Equal(status(receiver), original) {
-		t.Fatal("selected original Receipt changed")
+	if receipts {
+		if !proto.Equal(status(receiver), original) {
+			t.Fatal("selected original Receipt changed")
+		}
+	} else {
+		// A receiver that installed a GraphOnly cut can immediately be a
+		// donor. Its durable rows have the earlier header's HLC, including
+		// that responder's NodeID, so the next wire section uses only seq.
+		donor := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[0].HTTPClient(), f.servers[1].URL, connect.WithReadMaxBytes(frameCap))
+		request := connect.NewRequest(&pb.SnapshotRequest{
+			NamespaceFormat: namespace, RequiredFormat: installer.RequiredFormat(), MaxFrameBytes: frameCap, GraphOriginSection: true,
+		})
+		request.Header().Set(service.SnapshotTailHeader, "reserve")
+		stream, err := donor.Snapshot(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		if !stream.Receive() || stream.Msg().GetHeader() == nil {
+			t.Fatal("second-hop GraphOnly Snapshot did not send a header", stream.Err())
+		}
+		second := stream.Msg().GetHeader().GetGraphOriginSection()
+		if second.GetCount() != uint64(extraOrigins+1) || len(stream.Msg().GetHeader().GetCutoffSeqPerOrigin()) != 0 {
+			t.Fatalf("second-hop GraphOnly frontier header = %v", stream.Msg().GetHeader())
+		}
+		expected := binary.BigEndian.AppendUint64(append([]byte(nil), senderID[:]...), cutoff+1)
+		for _, origin := range origins {
+			expected = binary.BigEndian.AppendUint64(append(expected, origin[:]...), 1)
+		}
+		hash := sha256.Sum256(expected)
+		var received []byte
+		for stream.Receive() {
+			if chunk := stream.Msg().GetOriginChunk(); chunk != nil {
+				received = append(received, chunk.GetRows()...)
+			}
+		}
+		if err := stream.Err(); err != nil || !bytes.Equal(received, expected) || !bytes.Equal(second.GetSha256(), hash[:]) {
+			t.Fatalf("second-hop GraphOnly frontier changed sequence evidence: rows=%d, err=%v", len(received)/24, err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := f.data[1].Close(); err != nil {
 		t.Fatal(err)
@@ -6037,6 +6134,7 @@ type signedSourcePartInstall struct {
 	result                                 replication.SnapshotInstallResult
 	err                                    error
 	parts, sources, maxBytes, unsplitBytes int
+	originChunks, originBytes              int
 	lastPart                               uint32
 	footerEdges                            uint64
 }
@@ -6077,6 +6175,10 @@ func (s *signedSourcePartStream) Receive() bool {
 	}
 	s.frame = s.SnapshotStream.Msg()
 	s.audit.maxBytes = max(s.audit.maxBytes, proto.Size(s.frame))
+	if chunk := s.frame.GetOriginChunk(); chunk != nil {
+		s.audit.originChunks++
+		s.audit.originBytes += len(chunk.GetRows())
+	}
 	if edge := s.frame.GetEdge(); edge != nil {
 		s.audit.parts++
 		if s.audit.parts == 1 {

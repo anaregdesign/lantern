@@ -3409,9 +3409,9 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 				func() {
 					header := sink.frames[0].GetHeader()
 					initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, header: header}
-					owners, covered := receiver.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd)
-					if !covered || len(owners) != len(pendingRequest.GetEdges()) {
-						t.Fatalf("complete owner proof = %t/%d", covered, len(owners))
+					owners, covered, err := receiver.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd)
+					if err != nil || !covered || len(owners) != len(pendingRequest.GetEdges()) {
+						t.Fatalf("complete owner proof = %t/%d, %v", covered, len(owners), err)
 					}
 					initial.pendingAdds = owners
 					if err := initial.certifyColdBase(ctx, target.GraphStore(), target.graph); err != nil {

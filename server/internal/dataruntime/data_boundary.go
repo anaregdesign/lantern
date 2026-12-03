@@ -13,7 +13,6 @@ import (
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
-	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -171,9 +170,9 @@ func dataCursorBinding(request proto.Message) ([]byte, error) {
 func dataCursorError(request proto.Message, stale bool, cause error) error {
 	if _, search := request.(*pb.SearchVerticesRequest); search {
 		if stale {
-			return query.StaleCursorError(pb.SearchErrorReason_SEARCH_CURSOR_STALE, cause)
+			return searchStatusError(connect.CodeAborted, pb.SearchErrorReason_SEARCH_CURSOR_STALE, "", cause)
 		}
-		return query.InvalidCursorError(pb.SearchErrorReason_SEARCH_CURSOR_INVALID, cause)
+		return searchStatusError(connect.CodeInvalidArgument, pb.SearchErrorReason_SEARCH_CURSOR_INVALID, "", cause)
 	}
 	code := connect.CodeInvalidArgument
 	if stale {
@@ -234,9 +233,9 @@ func (s *Executor) mapDataRequest(request proto.Message, scope ...[32]byte) (pro
 }
 
 func (s *Executor) mapDataResponse(response proto.Message, binding []byte) (proto.Message, error) {
-	// Both initial and cursor Search pages detach their hit tree in query.
-	// Transfer it directly through namespace mapping. Other responses can
-	// still contain shared message envelopes.
+	// Search already owns the detached page and transfers it directly
+	// through namespace mapping. Other responses can still contain
+	// shared message envelopes.
 	if _, owned := response.(*pb.SearchVerticesResponse); !owned {
 		response = cloneDataEnvelope(response.ProtoReflect()).Interface()
 	}
@@ -278,7 +277,7 @@ func invokePublic[Req, Resp any](ctx context.Context, req *Req, svc *Executor, f
 		completion := svc.activeSnapshotInstall.Load()
 		if completion != nil {
 			var release func()
-			ctx, release, err = svc.searchEngineForRequest(ctx).ReserveFreshSearchWait(ctx, searchRequest)
+			ctx, release, err = svc.searchEngineForRequest(ctx).ReserveFreshSearchWait(ctx, searchRequestFromProto(searchRequest))
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return nil, rpcwire.ContextError(ctxErr)
@@ -294,7 +293,7 @@ func invokePublic[Req, Resp any](ctx context.Context, req *Req, svc *Executor, f
 				if policyErr := checkSearchPolicyOutput(ctx); policyErr != nil {
 					return nil, policyErr
 				}
-				return nil, err
+				return nil, searchRPCError(err)
 			}
 			if release != nil {
 				defer release()

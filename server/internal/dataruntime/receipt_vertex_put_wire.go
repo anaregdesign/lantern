@@ -146,32 +146,37 @@ func (e *vertexPutReceiptEnvelope) replicationFrameSize() (int, error) {
 }
 
 func receiptVertexPutReplicationMutation(e *vertexPutReceiptEnvelope) *pb.Mutation {
-	accepted := make(map[int]*pb.ReplicatedPutVertex, len(e.Accepted))
-	for _, item := range e.Accepted {
-		switch item.Outcome {
-		case graphcache.PutOutcomeAppliedAndLive:
-			accepted[item.Index] = &pb.ReplicatedPutVertex{
-				Outcome: &pb.ReplicatedPutVertex_Live{Live: proto.Clone(item.Item.Value).(*pb.Vertex)},
-			}
-		case graphcache.PutOutcomeExpired:
-			accepted[item.Index] = &pb.ReplicatedPutVertex{
-				Outcome: &pb.ReplicatedPutVertex_CausalBarrier{
-					CausalBarrier: &pb.VertexCausalBarrier{Key: item.Item.Key},
-				},
-			}
+	return projectReceiptVertexPutMutation(e, true)
+}
+
+// A projection with detach=false borrows immutable fields and must stay
+// within synchronous WAL encoding.
+func projectReceiptVertexPutMutation(e *vertexPutReceiptEnvelope, detach bool) *pb.Mutation {
+	vertexValue := func(v *pb.Vertex) *pb.Vertex {
+		if detach {
+			return proto.Clone(v).(*pb.Vertex)
 		}
+		return v
+	}
+	receiptBytes := func(value []byte) []byte {
+		if detach {
+			return bytes.Clone(value)
+		}
+		return value
 	}
 	items := make([]*pb.ReplicatedReceiptVertexPutItem, len(e.Receipts))
-	group := e.Receipts[0].Group
-	for i, receipt := range e.Receipts {
-		items[i] = &pb.ReplicatedReceiptVertexPutItem{
-			Original:         proto.Clone(e.Original[i]).(*pb.Vertex),
+	group := e.Receipts[0].Group[:]
+	next := 0
+	for i := range e.Receipts {
+		receipt := &e.Receipts[i]
+		item := &pb.ReplicatedReceiptVertexPutItem{
+			Original:         vertexValue(e.Original[i]),
 			LifecycleReduced: receipt.LifecycleReduction,
 			Receipt: &pb.MutationReceipt{
-				OperationId:   append([]byte(nil), receipt.ID[:]...),
-				LogicalCallId: append([]byte(nil), group[:]...),
+				OperationId:   receiptBytes(receipt.ID[:]),
+				LogicalCallId: receiptBytes(group),
 				ItemIndex:     receipt.Index, ItemCount: receipt.Count,
-				IntentSha256:   append([]byte(nil), receipt.Digest[:]...),
+				IntentSha256:   receiptBytes(receipt.Digest[:]),
 				DeadlineUnixMs: uint64(receipt.DeadlineMillis),
 				OriginalResult: &pb.ReceiptResult{
 					Result: &pb.ReceiptResult_PutVertexOutcome{
@@ -179,16 +184,32 @@ func receiptVertexPutReplicationMutation(e *vertexPutReceiptEnvelope) *pb.Mutati
 					},
 				},
 			},
-			Accepted: accepted[i],
 		}
+		if next < len(e.Accepted) && e.Accepted[next].Index == i {
+			accepted := e.Accepted[next]
+			switch accepted.Outcome {
+			case graphcache.PutOutcomeAppliedAndLive:
+				item.Accepted = &pb.ReplicatedPutVertex{
+					Outcome: &pb.ReplicatedPutVertex_Live{Live: vertexValue(accepted.Item.Value)},
+				}
+			case graphcache.PutOutcomeExpired:
+				item.Accepted = &pb.ReplicatedPutVertex{
+					Outcome: &pb.ReplicatedPutVertex_CausalBarrier{
+						CausalBarrier: &pb.VertexCausalBarrier{Key: accepted.Item.Key},
+					},
+				}
+			}
+			next++
+		}
+		items[i] = item
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
-		Seq:             e.OriginSeq, Origin: append([]byte(nil), e.Origin[:]...), Hlc: prototime.EncodeHLC(e.HLC),
+		Seq:             e.OriginSeq, Origin: receiptBytes(e.Origin[:]), Hlc: prototime.EncodeHLC(e.HLC),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedReceiptVertexPut{
 			ReplicatedReceiptVertexPut: &pb.ReplicatedReceiptVertexPut{
-				DeploymentEpoch:   append([]byte(nil), e.Epoch[:]...),
-				PolicyFingerprint: append([]byte(nil), e.PolicyFingerprint[:]...),
+				DeploymentEpoch:   receiptBytes(e.Epoch[:]),
+				PolicyFingerprint: receiptBytes(e.PolicyFingerprint[:]),
 				IfAbsent:          e.IfAbsent, Items: items,
 			},
 		}},
@@ -362,7 +383,7 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 			}
 			accepted.Outcome = graphcache.PutOutcomeAppliedAndLive
 			accepted.Item = graphcache.VertexItem[string, *pb.Vertex]{
-				Key: effect.Live.GetKey(), Value: proto.Clone(effect.Live).(*pb.Vertex),
+				Key: effect.Live.GetKey(), Value: effect.Live,
 				Expiration: prototime.Expiration(effect.Live.GetExpiration()),
 			}
 		case *pb.ReplicatedPutVertex_CausalBarrier:
@@ -382,7 +403,19 @@ func decodeReceiptVertexPutMutation(m *pb.Mutation) (*vertexPutReceiptEnvelope, 
 	if _, err := validateReceiptVertexPutWALEnvelope(e); err != nil {
 		return nil, err
 	}
+	e.useOriginalLiveValues()
 	return e, nil
+}
+
+// A live accepted effect has the original canonical value. Only share its
+// payload after validating the incoming effect or deriving it from that value.
+func (e *vertexPutReceiptEnvelope) useOriginalLiveValues() {
+	for i := range e.Accepted {
+		effect := &e.Accepted[i]
+		if effect.Outcome == graphcache.PutOutcomeAppliedAndLive {
+			effect.Item.Value = e.Original[effect.Index]
+		}
+	}
 }
 
 func encodeReceiptVertexPutWAL(op mutationlog.MutationOp) ([]byte, error) {
@@ -390,11 +423,10 @@ func encodeReceiptVertexPutWAL(op mutationlog.MutationOp) ([]byte, error) {
 	if !ok {
 		return nil, receiptVertexPutWALError("unexpected operation type %T", op)
 	}
-	mutation, err := envelope.ReplicationMutation()
-	if err != nil {
+	if _, err := validateReceiptVertexPutWALEnvelope(envelope); err != nil {
 		return nil, err
 	}
-	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(mutation)
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(projectReceiptVertexPutMutation(envelope, false))
 	if err != nil {
 		return nil, receiptVertexPutWALError("marshal: %v", err)
 	}

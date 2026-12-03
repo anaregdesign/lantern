@@ -161,7 +161,7 @@ func (t *snapshotTail) unclaimedReplayLost() bool {
 
 // claim runs inside the current publication cut, and bypasses only ring replay
 // admission. It never bypasses per-frame validation or receiver ApplyMutation.
-func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *pb.SubscribeRequest, cursor map[string]uint64, fault <-chan struct{}, finite *finiteSnapshotTail) (*snapshotTail, error) {
+func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *pb.SubscribeRequest, fault <-chan struct{}, finite *finiteSnapshotTail) (*snapshotTail, error) {
 	current, ok := peerauth.AdmissionFromContext(ctx)
 	if !ok || current.Check(ctx) != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership)
@@ -204,6 +204,8 @@ func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *
 		guard = "deadline_expired"
 	case req.GetFromLocalSeq() != tail.local+1:
 		guard = "local_cursor_mismatch"
+	case len(req.GetFromSeqPerOrigin()) != 0:
+		guard = "origin_cursor_mismatch"
 	}
 	if guard != "" {
 		err := tail.diagnosticLocked("claim", guard, "")
@@ -216,20 +218,6 @@ func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *
 		m.mu.Unlock()
 		return nil, err
 	default:
-	}
-	if finite == nil {
-		for origin, cutoff := range tail.origins {
-			if cutoff == math.MaxUint64 {
-				err := tail.diagnosticLocked("claim", "origin_exhausted", "")
-				m.mu.Unlock()
-				return nil, err
-			}
-			if cursor[origin] < cutoff+1 {
-				err := tail.diagnosticLocked("claim", "origin_cursor_mismatch", "")
-				m.mu.Unlock()
-				return nil, err
-			}
-		}
 	}
 	replay := tail.ringReplay
 	m.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -34,42 +35,118 @@ func CheckGraphSchema() error {
 	return graphSchemaError()
 }
 
-// EncodeGraph writes a checked Protobuf graph body with its nil-slot sidecar.
-// validate is the owning mutation validation, invoked before serialization.
-func EncodeGraph(m *pb.Mutation, validate func(*pb.Mutation) error) ([]byte, error) {
+type graphEncoding struct {
+	arm       repeatedArm
+	protoSize int
+	nilCount  int
+}
+
+func (e graphEncoding) headerSize() int { return GraphHeaderSize + e.nilCount*4 }
+
+func prepareGraphEncoding(m *pb.Mutation, validate func(*pb.Mutation) error) (graphEncoding, error) {
 	if err := validate(m); err != nil {
-		return nil, err
+		return graphEncoding{}, err
 	}
 	arm, err := graphArm(m)
 	if err != nil {
-		return nil, err
+		return graphEncoding{}, err
 	}
-	var nilIndexes []uint32
+	layout := graphEncoding{arm: arm, protoSize: proto.Size(m)}
 	for i := 0; i < arm.count; i++ {
 		if nilProtoMessage(arm.at(i)) {
-			nilIndexes = append(nilIndexes, uint32(i))
+			layout.nilCount++
 		}
 	}
 	maxBody := MaxRecordBytes - RecordHeaderSize
-	size := proto.Size(m)
-	if len(nilIndexes) > (maxBody-GraphHeaderSize)/4 || size > maxBody-GraphHeaderSize-len(nilIndexes)*4 {
-		return nil, Invalidf("graph mutation exceeds relay frame limit")
+	if layout.nilCount > (maxBody-GraphHeaderSize)/4 || layout.protoSize < 0 ||
+		layout.protoSize > maxBody-layout.headerSize() {
+		return graphEncoding{}, Invalidf("graph mutation exceeds relay frame limit")
 	}
-	header := GraphHeaderSize + len(nilIndexes)*4
-	body, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(make([]byte, header, header+size), m)
+	return layout, nil
+}
+
+// GraphEncodedSize checks the graph body and returns the exact deterministic
+// encoded size including its nil-slot sidecar, without serializing the graph.
+func GraphEncodedSize(m *pb.Mutation, validate func(*pb.Mutation) error) (int, error) {
+	layout, err := prepareGraphEncoding(m, validate)
+	if err != nil {
+		return 0, err
+	}
+	if invalid := invalidGraphString(m.ProtoReflect()); invalid != "" {
+		return 0, Invalidf("marshal graph mutation: field %s contains invalid UTF-8", invalid)
+	}
+	return layout.headerSize() + layout.protoSize, nil
+}
+
+// EncodeGraph writes a checked Protobuf graph body with its nil-slot sidecar.
+// validate is the owning mutation validation, invoked before serialization.
+func EncodeGraph(m *pb.Mutation, validate func(*pb.Mutation) error) ([]byte, error) {
+	layout, err := prepareGraphEncoding(m, validate)
+	if err != nil {
+		return nil, err
+	}
+	header := layout.headerSize()
+	size := header + layout.protoSize
+	body, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(make([]byte, header, size), m)
 	if err != nil {
 		return nil, fmt.Errorf("%w: marshal graph mutation: %w", ErrInvalidRecord, err)
 	}
-	if len(body) > maxBody {
-		return nil, Invalidf("encoded graph mutation exceeds relay frame limit")
+	if len(body) != size {
+		return nil, Invalidf("encoded graph mutation differs from checked size")
 	}
-	binary.BigEndian.PutUint32(body[:4], uint32(len(body)-header))
-	binary.BigEndian.PutUint32(body[4:8], uint32(arm.count))
-	binary.BigEndian.PutUint32(body[8:12], uint32(len(nilIndexes)))
-	for i, index := range nilIndexes {
-		binary.BigEndian.PutUint32(body[GraphHeaderSize+i*4:], index)
+	binary.BigEndian.PutUint32(body[:4], uint32(layout.protoSize))
+	binary.BigEndian.PutUint32(body[4:8], uint32(layout.arm.count))
+	binary.BigEndian.PutUint32(body[8:12], uint32(layout.nilCount))
+	offset := GraphHeaderSize
+	for i := 0; i < layout.arm.count; i++ {
+		if nilProtoMessage(layout.arm.at(i)) {
+			binary.BigEndian.PutUint32(body[offset:offset+4], uint32(i))
+			offset += 4
+		}
 	}
 	return body, nil
+}
+
+// The pinned graph messages use proto3 strings. Deterministic Marshal
+// validates UTF-8, whereas proto.Size only counts encoded field lengths.
+func invalidGraphString(m protoreflect.Message) protoreflect.FullName {
+	if !m.IsValid() {
+		return ""
+	}
+	var invalid protoreflect.FullName
+	m.Range(func(fd protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		switch {
+		case fd.IsList():
+			list := value.List()
+			for i := 0; i < list.Len() && invalid == ""; i++ {
+				invalid = invalidGraphStringValue(fd, list.Get(i))
+			}
+		case fd.IsMap():
+			value.Map().Range(func(key protoreflect.MapKey, item protoreflect.Value) bool {
+				invalid = invalidGraphStringValue(fd.MapKey(), key.Value())
+				if invalid == "" {
+					invalid = invalidGraphStringValue(fd.MapValue(), item)
+				}
+				return invalid == ""
+			})
+		default:
+			invalid = invalidGraphStringValue(fd, value)
+		}
+		return invalid == ""
+	})
+	return invalid
+}
+
+func invalidGraphStringValue(fd protoreflect.FieldDescriptor, value protoreflect.Value) protoreflect.FullName {
+	switch fd.Kind() {
+	case protoreflect.StringKind:
+		if !utf8.ValidString(value.String()) {
+			return fd.FullName()
+		}
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		return invalidGraphString(value.Message())
+	}
+	return ""
 }
 
 // DecodeGraph checks raw wire fields, runs the owning mutation validation

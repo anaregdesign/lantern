@@ -66,8 +66,9 @@ func (i *ReceiptSnapshotInstaller) SnapshotTransportLimits() replication.Snapsho
 	}
 	limits := i.collector.config.Limits
 	return replication.SnapshotTransportLimits{
-		MaxFrameBytes:  int(limits.MaxFrameBytes),
-		MaxStreamBytes: limits.MaxTransportBytes,
+		MaxFrameBytes:        int(limits.MaxFrameBytes),
+		MaxStreamBytes:       limits.MaxTransportBytes,
+		ReceiptOriginSection: true,
 	}
 }
 
@@ -117,7 +118,6 @@ func (i *ReceiptSnapshotInstaller) Install(
 	if err != nil {
 		return result, fmt.Errorf("backup: take validated RECEIPT candidate: %w", err)
 	}
-	header := candidate.Metadata().Header
 	// The target borrows the verified receipt sections until the install
 	// returns. The candidate keeps the spool open.
 	footer := capture.Graph[len(capture.Graph)-1].GetFooter()
@@ -134,7 +134,7 @@ func (i *ReceiptSnapshotInstaller) Install(
 		return result, fmt.Errorf("backup: install RECEIPT baseline: %w", err)
 	}
 	committed = true
-	return replication.SnapshotInstallResult{Header: header, Graph: counts}, nil
+	return replication.SnapshotInstallResult{Header: candidate.Metadata().Header, Graph: counts}, nil
 }
 
 func (c *ReceiptSnapshotCandidate) takeGraphSource(ctx context.Context) (dataruntime.ReceiptWholeStateCapture, error) {

@@ -1084,7 +1084,7 @@ func TestSnapshotTransportLimitsFollowExplicitSpoolQuota(t *testing.T) {
 			}
 			// Constructing the Connect client must accept the same explicit
 			// limits. It neither sends a request nor allocates a quota-sized body.
-			if _, _, err := newSnapshotClient(defaultH2CClient(), "http://snapshot.invalid", installer); err != nil {
+			if _, _, err := newSnapshotClient(defaultH2CClient(), "http://snapshot.invalid", installer, false); err != nil {
 				t.Fatalf("Snapshot client retained an obsolete hard ceiling: %v", err)
 			}
 		})
@@ -2554,7 +2554,7 @@ func TestPumpSnapshotTailMetadata(t *testing.T) {
 				t.Fatalf("Subscribe tail metadata = %v", peer.subscribeTailMetadata)
 			}
 			resume := peer.subscribeRequests[1]
-			if resume.GetFromLocalSeq() != 21 || resume.GetFromSeqPerOrigin()[key] != 8 || installer.installCount() != 1 {
+			if resume.GetFromLocalSeq() != 21 || len(resume.GetFromSeqPerOrigin()) != 0 || installer.installCount() != 1 {
 				t.Fatalf("reserved tail resume=%v installs=%d", resume, installer.installCount())
 			}
 		})

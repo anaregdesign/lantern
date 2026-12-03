@@ -179,6 +179,11 @@ type SnapshotInstaller interface {
 type SnapshotTransportLimits struct {
 	MaxFrameBytes  int
 	MaxStreamBytes uint64
+
+	// ReceiptOriginSection allows counted Origin rows on a signed native Receipt cut.
+	ReceiptOriginSection bool
+	// GraphOriginSection allows counted cutoffs on a signed native GraphOnly cut.
+	GraphOriginSection bool
 }
 
 type snapshotTransportLimiter interface {
@@ -212,8 +217,9 @@ func snapshotTransportLimitsFor(
 }
 
 type boundedSnapshotProtoCodec struct {
-	mu        sync.Mutex
-	remaining uint64
+	mu          sync.Mutex
+	remaining   uint64
+	graphOrigin bool
 }
 
 func (*boundedSnapshotProtoCodec) Name() string { return "proto" }
@@ -244,31 +250,40 @@ func (c *boundedSnapshotProtoCodec) Unmarshal(data []byte, message any) error {
 	}
 	c.remaining -= size
 	c.mu.Unlock()
-	return proto.Unmarshal(data, value)
+	if err := proto.Unmarshal(data, value); err != nil {
+		return err
+	}
+	if frame, ok := value.(*pb.SnapshotResponse); c.graphOrigin && ok {
+		return validateGraphSnapshotOriginWire(data, frame)
+	}
+	return nil
 }
 
 func newSnapshotClient(
 	httpClient connect.HTTPClient,
 	baseURL string,
 	installer SnapshotInstaller,
-) (graphv1connect.LanternReplicationServiceClient, uint32, error) {
+	graphOriginsAllowed bool,
+) (graphv1connect.LanternReplicationServiceClient, SnapshotTransportLimits, error) {
 	limits, bounded, err := snapshotTransportLimitsFor(installer)
 	if err != nil {
-		return nil, 0, err
+		return nil, SnapshotTransportLimits{}, err
 	}
 	options := make([]connect.ClientOption, 0, 2)
 	if bounded {
 		options = append(
 			options,
 			connect.WithReadMaxBytes(limits.MaxFrameBytes),
-			connect.WithCodec(&boundedSnapshotProtoCodec{remaining: limits.MaxStreamBytes}),
+			connect.WithCodec(&boundedSnapshotProtoCodec{
+				remaining: limits.MaxStreamBytes, graphOrigin: graphOriginsAllowed && limits.GraphOriginSection,
+			}),
 		)
 	}
 	return graphv1connect.NewLanternReplicationServiceClient(
 		httpClient,
 		baseURL,
 		options...,
-	), uint32(min(uint64(limits.MaxFrameBytes), uint64(math.MaxUint32))), nil
+	), limits, nil
 }
 
 type searchIndexRecovery interface {
@@ -278,6 +293,10 @@ type searchIndexRecovery interface {
 
 type snapshotWatermarkApplier interface {
 	ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Timestamp) error
+}
+
+type graphSnapshotOriginWatermarkApplier interface {
+	ApplySnapshotOriginWatermarks(context.Context, *GraphSnapshotOriginSource, hlc.Timestamp) error
 }
 
 // A peer Snapshot can change the graph without emitting each mutation into
@@ -323,6 +342,7 @@ type graphOnlySnapshotInstaller struct {
 	apply         MutationApplier
 	snap          SnapshotApplier
 	marks         snapshotWatermarkApplier
+	originMarks   graphSnapshotOriginWatermarkApplier
 	initialTarget InitialGraphSnapshotTarget
 
 	stageMu            sync.Mutex
@@ -355,10 +375,14 @@ func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, 
 	} else {
 		installer.configurationError = errors.New("graph Snapshot recovery requires explicit private spool configuration")
 	}
-	if marks, ok := apply.(snapshotWatermarkApplier); ok {
-		installer.marks = marks
-	}
+	installer.marks, _ = apply.(snapshotWatermarkApplier)
+	installer.originMarks, _ = apply.(graphSnapshotOriginWatermarkApplier)
 	return installer
+}
+
+func (i *graphOnlySnapshotInstaller) supportsCountedGraphOrigins() bool {
+	_, guarded := i.apply.(snapshotInstallGuard)
+	return i.initialTarget != nil && i.originMarks != nil && guarded
 }
 
 func (*graphOnlySnapshotInstaller) RequiredFormat() pb.SnapshotFormat {
@@ -768,7 +792,7 @@ func walkSnapshotEdgeRows(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) err
 	return nil
 }
 
-func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream SnapshotStream, publish bool, identities *snapshotIdentityIndex, initial *initialGraphSnapshotEligibility, diagnostic *snapshotInstallDiagnostic) (_ SnapshotInstallResult, resultErr error) {
+func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream *graphSnapshotStage, publish bool, identities *snapshotIdentityIndex, initial *initialGraphSnapshotEligibility, diagnostic *snapshotInstallDiagnostic) (_ SnapshotInstallResult, resultErr error) {
 	var started atomic.Bool
 	if publish {
 		ctx = context.WithValue(ctx, snapshotReplayKey{}, &started)
@@ -947,8 +971,14 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 				return SnapshotInstallResult{}, err
 			}
 			cutoff, err := snapshotFloorHLC(replay.header.GetCutoffHlc())
-			if err != nil || cutoff.Less(ts) ||
-				replay.header.GetCutoffSeqPerOrigin()[hex.EncodeToString(ts.NodeID[:])] == 0 {
+			if err != nil || cutoff.Less(ts) {
+				return SnapshotInstallResult{}, snapshotProtocolError("edge contribution tombstone exceeds snapshot causal cutoff or has an unknown origin")
+			}
+			known, err := graphSnapshotOriginKnown(ctx, replay.header, stream.origins, ts.NodeID)
+			if err != nil {
+				return SnapshotInstallResult{}, err
+			}
+			if !known {
 				return SnapshotInstallResult{}, snapshotProtocolError("edge contribution tombstone exceeds snapshot causal cutoff or has an unknown origin")
 			}
 			key := graphcache.EdgeContributionKey[string]{
@@ -1058,6 +1088,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err := replay.acceptFooter(e.Footer); err != nil {
 				return SnapshotInstallResult{}, err
 			}
+			if stream.origins != nil && e.Footer.GetOriginCount() != stream.origins.Count() {
+				return SnapshotInstallResult{}, snapshotProtocolError("GraphOnly Snapshot footer Origin count differs from its section")
+			}
 		default:
 			return SnapshotInstallResult{}, snapshotProtocolError("unknown or empty response frame %T", e)
 		}
@@ -1090,7 +1123,12 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 		return SnapshotInstallResult{}, err
 	}
 	diagnostic.enter("watermarks")
-	if i.marks != nil {
+	if stream.origins != nil {
+		started.Store(true)
+		if err := i.originMarks.ApplySnapshotOriginWatermarks(ctx, stream.origins, snapshotHLC(replay.header.GetCutoffHlc())); err != nil {
+			return SnapshotInstallResult{}, err
+		}
+	} else if i.marks != nil {
 		started.Store(true)
 		if err := i.marks.ApplySnapshotWatermarks(
 			replay.header.GetCutoffSeqPerOrigin(),
@@ -1109,6 +1147,9 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 		if err := finish(true); err != nil {
 			return SnapshotInstallResult{}, err
 		}
+	}
+	if stream.origins != nil && !stream.origins.released {
+		return SnapshotInstallResult{}, snapshotProtocolError("GraphOnly Snapshot replay did not release sealed Origin scratch")
 	}
 	return SnapshotInstallResult{
 		Header:         proto.Clone(replay.header).(*pb.SnapshotHeader),
@@ -1507,37 +1548,47 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		if err := ctx.Err(); err != nil {
 			return disconnect(err)
 		}
-		resume := resumeAfterSnapshot(header)
-		skipSelf := false
-		fresh, found, cursorErr := committedResumeCursor(ctx, p.apply)
-		if cursorErr != nil {
-			return disconnect(fmt.Errorf("local Subscribe cursor after Snapshot: %w", cursorErr))
-		}
-		if found {
-			// Another peer may already have committed an origin beyond this
-			// Snapshot's cutoff; do not request its evicted prefix again.
-			if resume.origins == nil {
-				resume.origins = make(map[string]uint64, len(fresh))
+		if tailToken != "" {
+			from := header.GetCutoffLocalSeq() + 1
+			if from == 0 {
+				return disconnect(connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted")))
 			}
-			for origin, next := range fresh {
-				if err := ctx.Err(); err != nil {
-					return disconnect(err)
+			if err := p.checkOwnOriginAfterSnapshot(ctx, status.Msg); err != nil {
+				return disconnect(err)
+			}
+			err = p.subscribeWithTail(ctx, cli, addr, nil, from, false, tailToken)
+		} else {
+			resume := resumeAfterSnapshot(header)
+			skipSelf := false
+			fresh, found, cursorErr := committedResumeCursor(ctx, p.apply)
+			if cursorErr != nil {
+				return disconnect(fmt.Errorf("local Subscribe cursor after Snapshot: %w", cursorErr))
+			}
+			if found {
+				// Another peer may already have committed past this Snapshot.
+				if resume.origins == nil {
+					resume.origins = make(map[string]uint64, len(fresh))
 				}
-				if next > resume.origins[origin] {
-					resume.origins[origin] = next
+				for origin, next := range fresh {
+					if err := ctx.Err(); err != nil {
+						return disconnect(err)
+					}
+					if next > resume.origins[origin] {
+						resume.origins[origin] = next
+					}
 				}
+				own, planErr := p.selfEchoResume(status.Msg, fresh)
+				if planErr != nil {
+					return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
+				}
+				if own.needsSnapshot {
+					return disconnect(connect.NewError(connect.CodeFailedPrecondition,
+						errors.New("gapped: Snapshot did not cover peer's committed local-origin history")))
+				}
+				skipSelf = own.skip
 			}
-			own, planErr := p.selfEchoResume(status.Msg, fresh)
-			if planErr != nil {
-				return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
-			}
-			if own.needsSnapshot {
-				return disconnect(connect.NewError(connect.CodeFailedPrecondition,
-					errors.New("gapped: Snapshot did not cover peer's committed local-origin history")))
-			}
-			skipSelf = own.skip
+			err = p.subscribe(ctx, cli, addr, resume.origins, resume.local, skipSelf)
 		}
-		err = p.subscribeWithTail(ctx, cli, addr, resume.origins, resume.local, skipSelf, tailToken)
 		if err == nil {
 			p.cfg.Metrics.OnPumpDisconnect(addr, "clean")
 			log.Info("replication pump: peer transition",
@@ -1568,6 +1619,27 @@ var errSelfEchoUpgrade = errors.New("reopen Subscribe to filter committed self-o
 type selfEchoResumePlan struct {
 	skip          bool
 	needsSnapshot bool
+}
+
+func (p *Pump) checkOwnOriginAfterSnapshot(ctx context.Context, status *pb.PeerStatusResponse) error {
+	if p.cfg.NodeID == (hlc.NodeID{}) {
+		return nil
+	}
+	seq, known, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
+	if err != nil || !known {
+		return err
+	}
+	if seq == math.MaxUint64 {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("local Origin sequence exhausted"))
+	}
+	own, err := p.selfEchoResume(status, map[string]uint64{hex.EncodeToString(p.cfg.NodeID[:]): seq + 1})
+	if err != nil {
+		return err
+	}
+	if own.needsSnapshot {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: Snapshot did not cover peer's committed local-origin history"))
+	}
+	return nil
 }
 
 func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, cursor map[string]uint64) (selfEchoResumePlan, error) {

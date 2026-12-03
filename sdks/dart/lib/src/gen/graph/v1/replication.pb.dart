@@ -3175,11 +3175,17 @@ class SnapshotRequest extends $pb.GeneratedMessage {
     SnapshotFormat? requiredFormat,
     $core.String? namespaceFormat,
     $core.int? maxFrameBytes,
+    $core.bool? receiptOriginSection,
+    $core.bool? graphOriginSection,
   }) {
     final result = create();
     if (requiredFormat != null) result.requiredFormat = requiredFormat;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
     if (maxFrameBytes != null) result.maxFrameBytes = maxFrameBytes;
+    if (receiptOriginSection != null)
+      result.receiptOriginSection = receiptOriginSection;
+    if (graphOriginSection != null)
+      result.graphOriginSection = graphOriginSection;
     return result;
   }
 
@@ -3204,6 +3210,8 @@ class SnapshotRequest extends $pb.GeneratedMessage {
     ..aOS(2, _omitFieldNames ? '' : 'namespaceFormat')
     ..a<$core.int>(
         3, _omitFieldNames ? '' : 'maxFrameBytes', $pb.PbFieldType.OU3)
+    ..aOB(4, _omitFieldNames ? '' : 'receiptOriginSection')
+    ..aOB(5, _omitFieldNames ? '' : 'graphOriginSection')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3255,6 +3263,26 @@ class SnapshotRequest extends $pb.GeneratedMessage {
   $core.bool hasMaxFrameBytes() => $_has(2);
   @$pb.TagNumber(3)
   void clearMaxFrameBytes() => $_clearField(3);
+
+  /// Require a counted Origin section before the body of a native RECEIPT Snapshot.
+  @$pb.TagNumber(4)
+  $core.bool get receiptOriginSection => $_getBF(3);
+  @$pb.TagNumber(4)
+  set receiptOriginSection($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasReceiptOriginSection() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearReceiptOriginSection() => $_clearField(4);
+
+  /// Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+  @$pb.TagNumber(5)
+  $core.bool get graphOriginSection => $_getBF(4);
+  @$pb.TagNumber(5)
+  set graphOriginSection($core.bool value) => $_setBool(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasGraphOriginSection() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearGraphOriginSection() => $_clearField(5);
 }
 
 /// Receipt metadata for one RECEIPT publication cut. This message is
@@ -3274,6 +3302,7 @@ class SnapshotReceiptMetadata extends $pb.GeneratedMessage {
     $fixnum.Int64? clockHighWaterUnixMs,
     $core.Iterable<OriginState>? originCutoffs,
     $core.Iterable<$0.ReceiptPolicy>? retiredPolicies,
+    SnapshotOriginSection? originSection,
   }) {
     final result = create();
     if (activePolicy != null) result.activePolicy = activePolicy;
@@ -3281,6 +3310,7 @@ class SnapshotReceiptMetadata extends $pb.GeneratedMessage {
       result.clockHighWaterUnixMs = clockHighWaterUnixMs;
     if (originCutoffs != null) result.originCutoffs.addAll(originCutoffs);
     if (retiredPolicies != null) result.retiredPolicies.addAll(retiredPolicies);
+    if (originSection != null) result.originSection = originSection;
     return result;
   }
 
@@ -3308,6 +3338,8 @@ class SnapshotReceiptMetadata extends $pb.GeneratedMessage {
     ..pc<$0.ReceiptPolicy>(
         4, _omitFieldNames ? '' : 'retiredPolicies', $pb.PbFieldType.PM,
         subBuilder: $0.ReceiptPolicy.create)
+    ..aOM<SnapshotOriginSection>(5, _omitFieldNames ? '' : 'originSection',
+        subBuilder: SnapshotOriginSection.create)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3358,6 +3390,166 @@ class SnapshotReceiptMetadata extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(4)
   $pb.PbList<$0.ReceiptPolicy> get retiredPolicies => $_getList(3);
+
+  /// When present, Origin rows follow the header in ordered chunks. Both
+  /// origin_cutoffs and SnapshotHeader.cutoff_seq_per_origin are then empty.
+  @$pb.TagNumber(5)
+  SnapshotOriginSection get originSection => $_getN(4);
+  @$pb.TagNumber(5)
+  set originSection(SnapshotOriginSection value) => $_setField(5, value);
+  @$pb.TagNumber(5)
+  $core.bool hasOriginSection() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearOriginSection() => $_clearField(5);
+  @$pb.TagNumber(5)
+  SnapshotOriginSection ensureOriginSection() => $_ensure(4);
+}
+
+class SnapshotOriginSection extends $pb.GeneratedMessage {
+  factory SnapshotOriginSection({
+    $fixnum.Int64? count,
+    $core.List<$core.int>? sha256,
+  }) {
+    final result = create();
+    if (count != null) result.count = count;
+    if (sha256 != null) result.sha256 = sha256;
+    return result;
+  }
+
+  SnapshotOriginSection._();
+
+  factory SnapshotOriginSection.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SnapshotOriginSection.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SnapshotOriginSection',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'count', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        2, _omitFieldNames ? '' : 'sha256', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotOriginSection clone() =>
+      SnapshotOriginSection()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotOriginSection copyWith(
+          void Function(SnapshotOriginSection) updates) =>
+      super.copyWith((message) => updates(message as SnapshotOriginSection))
+          as SnapshotOriginSection;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SnapshotOriginSection create() => SnapshotOriginSection._();
+  @$core.override
+  SnapshotOriginSection createEmptyInstance() => create();
+  static $pb.PbList<SnapshotOriginSection> createRepeated() =>
+      $pb.PbList<SnapshotOriginSection>();
+  @$core.pragma('dart2js:noInline')
+  static SnapshotOriginSection getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SnapshotOriginSection>(create);
+  static SnapshotOriginSection? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get count => $_getI64(0);
+  @$pb.TagNumber(1)
+  set count($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasCount() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearCount() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.List<$core.int> get sha256 => $_getN(1);
+  @$pb.TagNumber(2)
+  set sha256($core.List<$core.int> value) => $_setBytes(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSha256() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSha256() => $_clearField(2);
+}
+
+/// Origin rows are strictly ordered by their raw identity across all chunks.
+/// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+/// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+/// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+/// Integers are big-endian.
+class SnapshotOriginChunk extends $pb.GeneratedMessage {
+  factory SnapshotOriginChunk({
+    $fixnum.Int64? start,
+    $core.List<$core.int>? rows,
+  }) {
+    final result = create();
+    if (start != null) result.start = start;
+    if (rows != null) result.rows = rows;
+    return result;
+  }
+
+  SnapshotOriginChunk._();
+
+  factory SnapshotOriginChunk.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SnapshotOriginChunk.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SnapshotOriginChunk',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'start', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        2, _omitFieldNames ? '' : 'rows', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotOriginChunk clone() => SnapshotOriginChunk()..mergeFromMessage(this);
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotOriginChunk copyWith(void Function(SnapshotOriginChunk) updates) =>
+      super.copyWith((message) => updates(message as SnapshotOriginChunk))
+          as SnapshotOriginChunk;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SnapshotOriginChunk create() => SnapshotOriginChunk._();
+  @$core.override
+  SnapshotOriginChunk createEmptyInstance() => create();
+  static $pb.PbList<SnapshotOriginChunk> createRepeated() =>
+      $pb.PbList<SnapshotOriginChunk>();
+  @$core.pragma('dart2js:noInline')
+  static SnapshotOriginChunk getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SnapshotOriginChunk>(create);
+  static SnapshotOriginChunk? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get start => $_getI64(0);
+  @$pb.TagNumber(1)
+  set start($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasStart() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearStart() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.List<$core.int> get rows => $_getN(1);
+  @$pb.TagNumber(2)
+  set rows($core.List<$core.int> value) => $_setBytes(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasRows() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearRows() => $_clearField(2);
 }
 
 /// SnapshotHeader is always the FIRST SnapshotResponse on the wire. It
@@ -3367,18 +3559,15 @@ class SnapshotReceiptMetadata extends $pb.GeneratedMessage {
 /// A bootstrapping graph-only peer advances the cutoffs only after a verified
 /// footer. A RECEIPT receiver must stage and atomically install its graph,
 /// active Store, retired catalog, epoch policies, and clock image before
-/// advancing these cutoffs. It then resumes Subscribe against the SAME
-/// responder with both
-/// `from_seq_per_origin = {origin: seq+1 for each (origin, seq) in
-/// cutoff_seq_per_origin}` and `from_local_seq = cutoff_local_seq+1` so the
-/// snapshot and the live tail stitch without gap or overlap.
+/// advancing these cutoffs. A reserved tail resumes against the same
+/// responder with `from_local_seq = cutoff_local_seq+1`. An ordinary
+/// reconnect uses the portable per-origin cursor.
 ///
 /// Keys in `cutoff_seq_per_origin` are 32-char lowercase hex of the
 /// 16-byte HLC NodeID, matching `SubscribeRequest.from_seq_per_origin`.
 /// Values are the local seq of the last entry the server had applied
-/// from each origin when the snapshot started. An empty map indicates
-/// the server has not yet applied any origin (cold cluster) and the
-/// resume Subscribe should pass an empty cursor.
+/// from each origin when the snapshot started. The map is empty for an
+/// empty frontier and when the header declares a separate Origin section.
 ///
 /// RECEIPT is strict: every frame and recursively nested message must have
 /// no unknown protobuf fields or typed-nil oneof wrapper. Every nonzero graph
@@ -3392,6 +3581,7 @@ class SnapshotHeader extends $pb.GeneratedMessage {
     $fixnum.Int64? cutoffLocalSeq,
     SnapshotFormat? format,
     SnapshotReceiptMetadata? receiptMetadata,
+    SnapshotOriginSection? graphOriginSection,
     $core.String? namespaceFormat,
   }) {
     final result = create();
@@ -3401,6 +3591,8 @@ class SnapshotHeader extends $pb.GeneratedMessage {
     if (cutoffLocalSeq != null) result.cutoffLocalSeq = cutoffLocalSeq;
     if (format != null) result.format = format;
     if (receiptMetadata != null) result.receiptMetadata = receiptMetadata;
+    if (graphOriginSection != null)
+      result.graphOriginSection = graphOriginSection;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
     return result;
   }
@@ -3435,6 +3627,8 @@ class SnapshotHeader extends $pb.GeneratedMessage {
         enumValues: SnapshotFormat.values)
     ..aOM<SnapshotReceiptMetadata>(5, _omitFieldNames ? '' : 'receiptMetadata',
         subBuilder: SnapshotReceiptMetadata.create)
+    ..aOM<SnapshotOriginSection>(6, _omitFieldNames ? '' : 'graphOriginSection',
+        subBuilder: SnapshotOriginSection.create)
     ..aOS(20, _omitFieldNames ? '' : 'namespaceFormat')
     ..hasRequiredFields = false;
 
@@ -3510,12 +3704,25 @@ class SnapshotHeader extends $pb.GeneratedMessage {
   @$pb.TagNumber(5)
   SnapshotReceiptMetadata ensureReceiptMetadata() => $_ensure(4);
 
+  /// GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+  /// cutoff_seq_per_origin map is empty in this case.
+  @$pb.TagNumber(6)
+  SnapshotOriginSection get graphOriginSection => $_getN(5);
+  @$pb.TagNumber(6)
+  set graphOriginSection(SnapshotOriginSection value) => $_setField(6, value);
+  @$pb.TagNumber(6)
+  $core.bool hasGraphOriginSection() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearGraphOriginSection() => $_clearField(6);
+  @$pb.TagNumber(6)
+  SnapshotOriginSection ensureGraphOriginSection() => $_ensure(5);
+
   @$pb.TagNumber(20)
-  $core.String get namespaceFormat => $_getSZ(5);
+  $core.String get namespaceFormat => $_getSZ(6);
   @$pb.TagNumber(20)
-  set namespaceFormat($core.String value) => $_setString(5, value);
+  set namespaceFormat($core.String value) => $_setString(6, value);
   @$pb.TagNumber(20)
-  $core.bool hasNamespaceFormat() => $_has(5);
+  $core.bool hasNamespaceFormat() => $_has(6);
   @$pb.TagNumber(20)
   void clearNamespaceFormat() => $_clearField(20);
 }
@@ -5000,6 +5207,7 @@ enum SnapshotResponse_Entry {
   edgeTombstone,
   receipt,
   edgeContributionTombstone,
+  originChunk,
   notSet
 }
 
@@ -5024,6 +5232,7 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     SnapshotEdgeTombstone? edgeTombstone,
     SnapshotReceipt? receipt,
     SnapshotEdgeContributionTombstone? edgeContributionTombstone,
+    SnapshotOriginChunk? originChunk,
   }) {
     final result = create();
     if (header != null) result.header = header;
@@ -5038,6 +5247,7 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     if (receipt != null) result.receipt = receipt;
     if (edgeContributionTombstone != null)
       result.edgeContributionTombstone = edgeContributionTombstone;
+    if (originChunk != null) result.originChunk = originChunk;
     return result;
   }
 
@@ -5062,13 +5272,14 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     8: SnapshotResponse_Entry.edgeTombstone,
     9: SnapshotResponse_Entry.receipt,
     10: SnapshotResponse_Entry.edgeContributionTombstone,
+    11: SnapshotResponse_Entry.originChunk,
     0: SnapshotResponse_Entry.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
       _omitMessageNames ? '' : 'SnapshotResponse',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
       createEmptyInstance: create)
-    ..oo(0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    ..oo(0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
     ..aOM<SnapshotHeader>(1, _omitFieldNames ? '' : 'header',
         subBuilder: SnapshotHeader.create)
     ..aOM<SnapshotVertex>(2, _omitFieldNames ? '' : 'vertex',
@@ -5092,6 +5303,8 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     ..aOM<SnapshotEdgeContributionTombstone>(
         10, _omitFieldNames ? '' : 'edgeContributionTombstone',
         subBuilder: SnapshotEdgeContributionTombstone.create)
+    ..aOM<SnapshotOriginChunk>(11, _omitFieldNames ? '' : 'originChunk',
+        subBuilder: SnapshotOriginChunk.create)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -5232,6 +5445,17 @@ class SnapshotResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(10)
   SnapshotEdgeContributionTombstone ensureEdgeContributionTombstone() =>
       $_ensure(9);
+
+  @$pb.TagNumber(11)
+  SnapshotOriginChunk get originChunk => $_getN(10);
+  @$pb.TagNumber(11)
+  set originChunk(SnapshotOriginChunk value) => $_setField(11, value);
+  @$pb.TagNumber(11)
+  $core.bool hasOriginChunk() => $_has(10);
+  @$pb.TagNumber(11)
+  void clearOriginChunk() => $_clearField(11);
+  @$pb.TagNumber(11)
+  SnapshotOriginChunk ensureOriginChunk() => $_ensure(10);
 }
 
 enum PeerStatusRequest_OriginScope { responderOriginOnly, origin, notSet }

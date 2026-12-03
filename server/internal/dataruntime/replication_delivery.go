@@ -35,18 +35,29 @@ func newReplicationDelivery(ctx context.Context, sender Sender[pb.SubscribeRespo
 	d.stop, d.stopped = make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(d.stopped)
-		abort := false
-		select {
-		case <-subscription.Done():
-			abort = subscription.Err() != nil
-		case <-fault:
-			abort = true
-		case <-ctx.Done():
-			abort = true
-		case <-d.stop:
-		}
-		if abort && d.sending.Load() {
-			interrupt.Interrupt()
+		done := subscription.Done()
+		for {
+			abort := false
+			select {
+			case <-done:
+				err := subscription.Err()
+				if errors.Is(err, mutationlog.ErrReplayBudgetExceeded) {
+					// Let an in-flight send finish within its signed
+					// lifetime while still watching authority and faults.
+					done = nil
+					continue
+				}
+				abort = err != nil
+			case <-fault:
+				abort = true
+			case <-ctx.Done():
+				abort = true
+			case <-d.stop:
+			}
+			if abort && d.sending.Load() {
+				interrupt.Interrupt()
+			}
+			return
 		}
 	}()
 	return d
@@ -64,6 +75,9 @@ func (d *replicationDelivery) ready() error {
 	default:
 	}
 	if err := d.subscription.Err(); err != nil {
+		if pressure := replayBudgetRPCError(err); pressure != nil {
+			return pressure
+		}
 		if errors.Is(err, context.Canceled) && d.ctx.Err() != nil {
 			return rpcwire.ContextError(d.ctx.Err())
 		}

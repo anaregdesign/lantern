@@ -1,7 +1,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,7 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
 func startPeerPlaneRequest(t *testing.T, handler http.Handler, configure ...func(*PeerPlaneServer)) (context.CancelFunc, <-chan error, <-chan struct{}) {
@@ -279,4 +293,168 @@ func TestPeerPlaneDisabledClosesSnapshotTails(t *testing.T) {
 	if err := server.Run(ctx); err != nil || !closed {
 		t.Fatalf("disabled private lifecycle did not close tails: closed=%v, err=%v", closed, err)
 	}
+}
+
+func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testing.T) {
+	const relayCapacity = 3
+	peerConfig, _, _ := generatedPeerIdentityFixture(t, 1)
+	peer, closePeer, err := NewPeerIdentityRuntime(peerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closePeer)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: relayCapacity}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	replication := runtime.Replication()
+	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
+	certified, err := NewRuntimeCertified(runtime, runtime.Executor(), replication, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep the first response larger than the HTTP/2 receive window even
+	// with compression. The two unread responses then hold their replay pins.
+	payload := make([]byte, 256<<10)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []string{"first", "second", "third"} {
+		value := []byte(key)
+		if i == 0 {
+			value = payload
+		}
+		if _, err := runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: value}},
+		}); err != nil {
+			t.Fatalf("seed %s: %v", key, err)
+		}
+	}
+	server, cleanup, err := NewPeerPlaneServer(PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}, peer, replication, limits,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), certified, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		defer cleanup()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	transport := &http.Transport{
+		Protocols: protocols,
+		HTTP2:     &http.HTTP2Config{MaxReceiveBufferPerStream: 16 << 10},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13, RootCAs: peer.roots.Clone(),
+			Certificates: []tls.Certificate{peer.certificate}, Time: peerConfig.Now,
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := graphv1connect.NewLanternReplicationServiceClient(&http.Client{Transport: transport}, "https://"+server.listener.Addr().String())
+	digest := peer.store.Domain().Digest()
+	domain := hex.EncodeToString(digest[:])
+	subscribe := func(ctx context.Context, from uint64, projection pb.SubscribeProjection, authenticate bool) (*connect.ServerStreamForClient[pb.SubscribeResponse], error) {
+		req := connect.NewRequest(&pb.SubscribeRequest{FromLocalSeq: from, NamespaceFormat: keyspace.Version, Projection: projection})
+		if authenticate {
+			req.Header().Set(peerauth.DomainHeader, domain)
+		}
+		return client.Subscribe(ctx, req)
+	}
+	const full = pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION
+	const identity = pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY
+	open := func(from uint64) (*connect.ServerStreamForClient[pb.SubscribeResponse], context.CancelFunc) {
+		t.Helper()
+		child, stop := context.WithCancel(ctx)
+		t.Cleanup(stop)
+		stream, err := subscribe(child, from, full, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream, stop
+	}
+	waitPins := func(want uint64) {
+		t.Helper()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			got := db.StorageObservation().GraphReadViews
+			if got == want {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("native replay pins = %d, want %d: %v", got, want, ctx.Err())
+			case <-ticker.C:
+			}
+		}
+	}
+	assertRefused := func(from uint64, projection pb.SubscribeProjection, authenticate bool, want connect.Code) {
+		t.Helper()
+		stream, err := subscribe(ctx, from, projection, authenticate)
+		if err == nil {
+			defer func() { _ = stream.Close() }()
+			if stream.Receive() {
+				t.Fatal("refused Subscribe sent a frame")
+			}
+			err = stream.Err()
+		}
+		if got := connect.CodeOf(err); got != want {
+			t.Fatalf("Subscribe refusal = %v (%v), want %v", err, got, want)
+		}
+	}
+
+	first, cancelFirst := open(1)
+	second, cancelSecond := open(1)
+	waitPins(2)
+	assertRefused(1, full, false, connect.CodeUnavailable)
+	assertRefused(1, full, true, connect.CodeResourceExhausted)
+	assertRefused(0, identity, true, connect.CodeResourceExhausted)
+	waitPins(2)
+
+	live, cancelLive := open(relayCapacity + 1)
+	if header := live.ResponseHeader(); header.Get("Content-Type") == "" {
+		t.Fatal("live-only Subscribe did not complete its handshake")
+	}
+	cancelLive()
+	_ = live.Close()
+	waitPins(2)
+
+	cancelFirst()
+	_ = first.Close()
+	waitPins(1)
+	retry, cancelRetry := open(1)
+	if !retry.Receive() {
+		t.Fatalf("historical retry did not resume: %v", retry.Err())
+	}
+	entries := retry.Msg().GetMutation().GetOp().GetReplicatedPutVertices().GetEntries()
+	if len(entries) != 1 || !bytes.Equal(entries[0].GetLive().GetBytes(), payload) {
+		t.Fatal("historical retry did not replay the original first value")
+	}
+	cancelSecond()
+	_ = second.Close()
+	cancelRetry()
+	_ = retry.Close()
+	waitPins(0)
 }

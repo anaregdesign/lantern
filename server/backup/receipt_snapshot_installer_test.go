@@ -1072,6 +1072,32 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	installer.collector.config.ConfigureGraph = func(*graphcache.GraphCache[string, *pb.Vertex]) error {
 		return errors.New("protected native install unexpectedly constructed a validation GraphCache")
 	}
+	target := installer.target
+	var checkedFrontier bool
+	installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+		if capture.OriginSource == nil || capture.OriginCount() != 1 || len(capture.Origins) != 0 {
+			t.Fatal("namespaced native handoff did not keep only the sealed Frontier")
+		}
+		detached := capture
+		detached.OriginSource = nil
+		for origin, err := range capture.OriginSource.Rows(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			detached.Origins = append(detached.Origins, origin)
+		}
+		codec := ReceiptBaselineCodec{}
+		want, wantSize, err := codec.DigestCombinedReceiptBaseline(ctx, detached)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, gotSize, err := codec.DigestCombinedReceiptBaseline(ctx, capture)
+		if err != nil || got != want || gotSize != wantSize {
+			t.Fatalf("rewound Frontier changed the baseline digest or size: %x/%d/%v vs %x/%d", got, gotSize, err, want, wantSize)
+		}
+		checkedFrontier = true
+		return target.InstallOwnedReceiptBaseline(ctx, capture)
+	})
 	mismatched := cloneReceiptSnapshotCollectorFrames(frames)
 	mismatched[2].GetVertexCausalBarrier().Hlc.Logical--
 	if result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: mismatched, current: -1}); result.Header != nil || err == nil ||
@@ -1102,7 +1128,7 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 		t.Fatal("expired Edge reset published a partial graph")
 	}
 	result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
-	if err != nil || result.Graph.Vertices != footer.GetVertexCount() {
+	if err != nil || result.Graph.Vertices != footer.GetVertexCount() || !checkedFrontier {
 		t.Fatalf("certified native direct install = %+v, %v", result, err)
 	}
 	checkPublished := func(r *dataruntime.ServingRuntime) {

@@ -374,9 +374,13 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	default:
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unknown Subscribe projection %d", req.GetProjection()))
 	}
-	cursor, err := parseOriginCursor(req.GetFromSeqPerOrigin())
-	if err != nil {
-		return err
+	var cursor map[string]uint64
+	if token == "" {
+		var err error
+		cursor, err = parseOriginCursor(req.GetFromSeqPerOrigin())
+		if err != nil {
+			return err
+		}
 	}
 	fromLocalSeq := req.GetFromLocalSeq()
 	if fromLocalSeq == 0 {
@@ -394,7 +398,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	register := func(generation <-chan struct{}) {
 		faultCh = generation
 		if token != "" {
-			tail, openErr = s.claimSnapshotTail(ctx, token, req, cursor, generation, finite)
+			tail, openErr = s.claimSnapshotTail(ctx, token, req, generation, finite)
 			if openErr == nil {
 				subscription = tail.currentSubscription()
 				ch, cancel = subscription.Entries(), subscription.Close
@@ -412,7 +416,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				return
 			}
 		}
-		subscription, openErr = s.log.SubscribeStream(fromLocalSeq, s.cursorEntryFilter(cursor))
+		subscription, openErr = s.subscribeOrdinary(ctx, fromLocalSeq, cursor)
 		if openErr == nil {
 			ch, cancel = subscription.Entries(), subscription.Close
 		}
@@ -504,6 +508,9 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			default:
 			}
 			if !ok {
+				if pressure := replayBudgetRPCError(subscription.Err()); pressure != nil {
+					return pressure
+				}
 				// A closed channel may be a live-buffer overflow or a replay
 				// tail evicted while forwarding. The next cursor validation
 				// determines whether Snapshot is actually required.
@@ -512,6 +519,13 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			}
 			if finite != nil && entry.Seq != finite.next {
 				return snapshotTailError("send", "noncontiguous_local_range", "")
+			}
+			if tail == nil {
+				resolved, err := subscription.ResolveLive(ctx, entry)
+				if err != nil {
+					return replicationLiveReadError(err)
+				}
+				entry = resolved
 			}
 			frame, err := subscribeMutationFrame(entry.Op)
 			if err != nil {
@@ -608,9 +622,9 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 			tail.Close()
 		}
 	}()
-	openTail := func(local uint64, origins map[string]uint64, fault <-chan struct{}) error {
+	openTail := func(local uint64, fault <-chan struct{}) error {
 		var openErr error
-		tail, openErr = s.openSnapshotTail(ctx, local, origins, fault, metadata.finite)
+		tail, openErr = s.openSnapshotTail(ctx, local, fault, metadata.finite)
 		if openErr == nil {
 			metadata.header.Set(SnapshotTailHeader, tail.token)
 		}
@@ -631,12 +645,21 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	if s.backend == nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("snapshot is not enabled on this server"))
 	}
+	receiptOrigins, graphOrigins := req.GetReceiptOriginSection(), req.GetGraphOriginSection()
+	if receiptOrigins && (req.GetRequiredFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT ||
+		s.namespaceFormat == "" || s.runtime.GraphStore() == nil) {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("native namespaced Receipt Snapshot required for an Origin section"))
+	}
+	if graphOrigins && (req.GetRequiredFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 ||
+		s.namespaceFormat == "" || s.runtime.GraphStore() == nil || !reserveTail) {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("reserved native namespaced GraphOnly Snapshot required for an Origin section"))
+	}
 	streamTarp := func(format pb.SnapshotFormat) error {
-		var reserve func(uint64, map[string]uint64, <-chan struct{}) error
+		var reserve func(uint64, <-chan struct{}) error
 		if reserveTail {
 			reserve = openTail
 		}
-		if err := s.streamTarpSnapshot(ctx, format, req.GetMaxFrameBytes(), reserve, stream); err != nil {
+		if err := s.streamTarpSnapshot(ctx, format, req.GetMaxFrameBytes(), receiptOrigins || graphOrigins, reserve, stream); err != nil {
 			return err
 		}
 		return finishTail()
@@ -736,7 +759,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 			// A native reservation requires the production publication owner;
 			// its fault generation is sampled under this same cut.
 			owner := s.origins.(*Executor) // checked before native reservation
-			captureErr = openTail(cutoffLocalSeq, cutoffPerOrigin, owner.publicationFaultCh)
+			captureErr = openTail(cutoffLocalSeq, owner.publicationFaultCh)
 		}
 	}
 	if gate, ok := s.origins.(snapshotCutProvider); ok {

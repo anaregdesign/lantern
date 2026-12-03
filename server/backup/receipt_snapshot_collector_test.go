@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -21,6 +23,8 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 )
 
 type receiptSnapshotTestStream struct {
@@ -1177,5 +1181,285 @@ func TestVerifiedReceiptSnapshotSpoolReusesBoundedFrameStorage(t *testing.T) {
 	})
 	if err != nil || len(storage) != 2 {
 		t.Fatalf("visit returned %v with %d backing buffers, want two", err, len(storage))
+	}
+}
+
+func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
+	legacy, policy := receiptSnapshotCollectorFixture(t)
+	header := legacy[0].GetHeader()
+	header.NamespaceFormat = keyspace.Version
+	first := header.GetReceiptMetadata().GetOriginCutoffs()[0]
+	stamp, ok := archiveHLC(first.GetLastHlc())
+	if !ok {
+		t.Fatal("invalid fixture Origin cutoff")
+	}
+	second := stamp
+	second.NodeID[0]++
+	second.WallNs--
+	rows := []snapshotorigin.Row{
+		{Origin: stamp.NodeID, LastSeq: first.GetLastSeq(), LastHLC: stamp},
+		{Origin: second.NodeID, LastSeq: 2, LastHLC: second},
+	}
+	legacy[2].GetVertex().Vertex.Key = "data:head"
+	legacy[3].GetVertex().Vertex.Key = "data:tail"
+	edge := legacy[4].GetEdge()
+	edge.Head, edge.Tail, edge.NoEndpointCreation = "data:head", "data:tail", true
+	legacy[len(legacy)-1].GetFooter().OriginCount = uint64(len(rows))
+	header.CutoffSeqPerOrigin = nil
+	metadata := header.GetReceiptMetadata()
+	metadata.OriginCutoffs = nil
+	rawRows := snapshotorigin.AppendRow(nil, rows[0])
+	rawRows = snapshotorigin.AppendRow(rawRows, rows[1])
+	digest := sha256.Sum256(rawRows)
+	metadata.OriginSection = &pb.SnapshotOriginSection{Count: uint64(len(rows)), Sha256: digest[:]}
+	chunk := func(start uint64, raw []byte) *pb.SnapshotResponse {
+		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_OriginChunk{
+			OriginChunk: &pb.SnapshotOriginChunk{Start: start, Rows: raw},
+		}}
+	}
+	valid := slices.Insert(legacy, 1, chunk(0, rawRows[:snapshotorigin.RowBytes]), chunk(1, rawRows[snapshotorigin.RowBytes:]))
+	limits := receiptSnapshotCollectorLimits()
+	limits.MaxOrigins = uint64(len(rows))
+	limits.MaxGraphFrames = 3
+	limits.MaxActiveReceipts = 1
+	limits.MaxRetiredReceipts = 1
+	deriveReceiptSnapshotTestFrameLimit(&limits)
+	limits.MaxFrameBytes = 0
+	limits.MaxTransportBytes = 0
+	for _, frame := range valid {
+		size := uint64(proto.Size(frame))
+		limits.MaxFrameBytes = max(limits.MaxFrameBytes, size)
+		limits.MaxTransportBytes += size
+	}
+	scratch, ok := snapshotorigin.StorageBytes(uint64(len(rows)))
+	if !ok {
+		t.Fatal("invalid fixture Origin scratch size")
+	}
+	limits.MaxCanonicalSpoolBytes = limits.MaxTransportBytes + 4*uint64(len(valid)) + scratch
+
+	t.Run("checked sections and custody at exact limits", func(t *testing.T) {
+		dir := t.TempDir()
+		collector := newReceiptSnapshotTestCollector(t, dir, policy, limits)
+		candidate, err := collector.collect(t.Context(), &receiptSnapshotTestStream{frames: valid, current: -1}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = candidate.Close() })
+		meta := candidate.Metadata()
+		if meta.SpoolBytes+scratch != limits.MaxCanonicalSpoolBytes ||
+			!proto.Equal(meta.Header.GetReceiptMetadata().GetOriginSection(), metadata.GetOriginSection()) {
+			t.Fatalf("wrong canonical spool size or wire Origin descriptor: %d", meta.SpoolBytes)
+		}
+		capture, err := candidate.takeGraphSource(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if capture.OriginSource == nil || capture.OriginCount() != uint64(len(rows)) ||
+			len(capture.Origins) != 0 || capture.ActiveSource == nil || capture.ActiveSource.Count() != 1 {
+			t.Fatal("native handoff lost a section or materialized the Origin frontier")
+		}
+		var actual []snapshotorigin.Row
+		for origin, err := range capture.OriginSource.Rows(t.Context()) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual = append(actual, snapshotorigin.Row(origin))
+		}
+		if !slices.Equal(actual, rows) {
+			t.Fatalf("Origin rows = %v, want %v", actual, rows)
+		}
+		var graph []*pb.SnapshotResponse
+		for frame, err := range capture.GraphSource.Body(t.Context()) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			graph = append(graph, frame)
+		}
+		if capture.GraphSource.BodyCount() != 3 || !slices.EqualFunc(graph, valid[4:7], func(a, b *pb.SnapshotResponse) bool {
+			return proto.Equal(a, b)
+		}) {
+			t.Fatalf("malformed graph body: %v", graph)
+		}
+		if err := candidate.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertReceiptSnapshotTempDirEmpty(t, dir)
+		var readErr error
+		for _, readErr = range capture.OriginSource.Rows(t.Context()) {
+			break
+		}
+		if readErr == nil {
+			t.Fatal("closed candidate left the Origin reader usable")
+		}
+	})
+
+	t.Run("native installer publishes the selected frontier", func(t *testing.T) {
+		ctx := t.Context()
+		installer, runtime := newReceiptSnapshotInstallerFixture(t, valid, limits)
+		result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: valid, current: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Graph.Vertices != 2 || result.Graph.Edges != 1 ||
+			!proto.Equal(result.Header.GetReceiptMetadata().GetOriginSection(), metadata.GetOriginSection()) {
+			t.Fatalf("selected result = %+v", result)
+		}
+		status, err := runtime.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version})
+		if err != nil || len(status.GetOrigins()) != len(rows) {
+			t.Fatalf("selected frontier = %v, %v", status, err)
+		}
+		for i, row := range status.GetOrigins() {
+			history, ok := archiveHLC(row.GetLastHlc())
+			if !ok || !bytes.Equal(row.GetOrigin(), rows[i].Origin[:]) ||
+				row.GetLastSeq() != rows[i].LastSeq || history != rows[i].LastHLC {
+				t.Fatalf("selected Origin row = %v, want %+v", row, rows[i])
+			}
+		}
+		files, err := os.ReadDir(installer.collector.config.TempDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if strings.HasPrefix(file.Name(), "lantern-snapshot-origins-") ||
+				strings.HasPrefix(file.Name(), ".lantern-receipt-snapshot-") {
+				t.Fatalf("native installation leaked scratch: %q", file.Name())
+			}
+		}
+	})
+
+	t.Run("empty Origin section seals without chunks", func(t *testing.T) {
+		dir := t.TempDir()
+		empty := proto.CloneOf(valid[0])
+		empty.GetHeader().CutoffLocalSeq = 0
+		emptyDigest := sha256.Sum256(nil)
+		empty.GetHeader().GetReceiptMetadata().OriginSection = &pb.SnapshotOriginSection{Sha256: emptyDigest[:]}
+		frames := []*pb.SnapshotResponse{empty, {Entry: &pb.SnapshotResponse_Footer{Footer: &pb.SnapshotFooter{}}}}
+		collector := newReceiptSnapshotTestCollector(t, dir, policy, receiptSnapshotCollectorLimits())
+		candidate, err := collector.collect(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = candidate.Close() })
+		capture, err := candidate.takeGraphSource(t.Context())
+		if err != nil || capture.OriginSource == nil || capture.OriginCount() != 0 || capture.GraphSource.BodyCount() != 0 {
+			t.Fatalf("empty counted capture = %+v, %v", capture, err)
+		}
+		if err := candidate.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertReceiptSnapshotTempDirEmpty(t, dir)
+	})
+
+	for _, name := range []string{
+		"absent descriptor", "inline frontier", "chunk moved after receipt", "chunk after footer",
+		"ordinal gap", "row order", "duplicate Origin", "empty chunk", "partial row", "malformed digest", "wrong digest",
+		"short Origin section", "excess rows", "declared Origin limit", "footer Origin count",
+		"noncanonical wire", "scratch plus raw byte limit", "transport byte limit",
+		"canceled after chunk", "dropped after chunk", "detached archive",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			frames := cloneReceiptSnapshotCollectorFrames(valid)
+			stream := &receiptSnapshotTestStream{current: -1}
+			tight := limits
+			tight.MaxTransportBytes = 4 << 20
+			tight.MaxCanonicalSpoolBytes = 4 << 20
+			meta := frames[0].GetHeader().GetReceiptMetadata()
+			section := meta.GetOriginSection()
+			native := true
+			switch name {
+			case "absent descriptor":
+				meta.OriginSection = nil
+			case "inline frontier":
+				frames[0].GetHeader().CutoffSeqPerOrigin = map[string]uint64{"35000000000000000000000000000000": 7}
+			case "chunk moved after receipt":
+				frames[2], frames[3] = frames[3], frames[2]
+			case "chunk after footer":
+				frames = append(frames, proto.CloneOf(frames[2]))
+			case "ordinal gap":
+				frames[2].GetOriginChunk().Start++
+			case "row order":
+				frames[1].GetOriginChunk().Rows, frames[2].GetOriginChunk().Rows = frames[2].GetOriginChunk().Rows, frames[1].GetOriginChunk().Rows
+			case "duplicate Origin":
+				frames[2].GetOriginChunk().Rows = frames[1].GetOriginChunk().Rows
+			case "empty chunk":
+				frames[2].GetOriginChunk().Rows = nil
+			case "partial row":
+				part := frames[2].GetOriginChunk()
+				part.Rows = part.Rows[:len(part.Rows)-1]
+			case "malformed digest":
+				section.Sha256 = section.Sha256[:sha256.Size-1]
+			case "wrong digest":
+				section.Sha256[0] ^= 1
+			case "short Origin section":
+				frames = slices.Delete(frames, 2, 3)
+			case "excess rows":
+				section.Count--
+			case "declared Origin limit":
+				tight.MaxOrigins--
+			case "footer Origin count":
+				frames[len(frames)-1].GetFooter().OriginCount--
+			case "noncanonical wire":
+				wire := proto.MarshalOptions{Deterministic: true}
+				header, err := wire.Marshal(frames[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				chunk, err := wire.Marshal(frames[1].GetOriginChunk())
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 0)
+				raw := protowire.AppendBytes(protowire.AppendTag(nil, 11, protowire.BytesType), append(start, chunk...))
+				stream.raw = [][]byte{header, raw}
+			case "scratch plus raw byte limit":
+				tight.MaxCanonicalSpoolBytes = limits.MaxCanonicalSpoolBytes - 1
+			case "transport byte limit":
+				tight.MaxTransportBytes = limits.MaxTransportBytes - 1
+			case "canceled after chunk":
+				stream.before = func(i int) {
+					if i == 2 {
+						cancel()
+					}
+				}
+			case "dropped after chunk":
+				frames, stream.err = frames[:2], io.ErrUnexpectedEOF
+			case "detached archive":
+				native = false
+			}
+			// Malformed encodings get enough frame space to reach their
+			// structural check. The two aggregate limit cases use the exact caps.
+			if name != "transport byte limit" && name != "scratch plus raw byte limit" {
+				tight.MaxFrameBytes = 1 << 20
+			}
+			stream.frames = frames
+			collector := newReceiptSnapshotTestCollector(t, dir, policy, tight)
+			candidate, err := collector.collect(ctx, stream, native)
+			if err == nil || candidate != nil {
+				_ = candidate.Close()
+				t.Fatal("invalid Origin section produced a candidate")
+			}
+			switch name {
+			case "wrong digest":
+				if stream.next != 3 || !errors.Is(err, snapshotorigin.ErrInvalid) {
+					t.Fatalf("failed digest must stop before receiving the Receipt body: frame %d, %v", stream.next, err)
+				}
+			case "scratch plus raw byte limit":
+				if !strings.Contains(err.Error(), "canonical spool byte limit") {
+					t.Fatalf("expected raw and scratch to exhaust shared spool budget: %v", err)
+				}
+			case "transport byte limit":
+				if !strings.Contains(err.Error(), "transport byte limit") {
+					t.Fatalf("expected transport limit to fail independently: %v", err)
+				}
+			case "canceled after chunk":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation = %v", err)
+				}
+			}
+			assertReceiptSnapshotTempDirEmpty(t, dir)
+		})
 	}
 }

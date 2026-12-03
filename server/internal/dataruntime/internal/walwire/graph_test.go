@@ -1,6 +1,8 @@
 package walwire
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -72,6 +74,14 @@ func TestGraphBodyPreservesNilSlots(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			size, err := GraphEncodedSize(want, ValidateGraphShape)
+			if err != nil || size != len(raw) {
+				t.Fatalf("planned nil-slot body size = %d/%v, encoded %d", size, err, len(raw))
+			}
+			canonical, err := (proto.MarshalOptions{Deterministic: true}).Marshal(want)
+			if err != nil || !bytes.Equal(raw[GraphHeaderSize+2*4:], canonical) {
+				t.Fatalf("nil-slot body differs from deterministic protobuf: %v", err)
+			}
 			got, err := DecodeGraph(raw, false, ValidateGraphShape)
 			if err != nil {
 				t.Fatal(err)
@@ -83,6 +93,47 @@ func TestGraphBodyPreservesNilSlots(t *testing.T) {
 			if gotArm.count != 4 || !nilProtoMessage(gotArm.at(0)) || nilProtoMessage(gotArm.at(1)) ||
 				proto.Size(gotArm.at(1)) != 0 || nilProtoMessage(gotArm.at(2)) || !nilProtoMessage(gotArm.at(3)) {
 				t.Fatalf("nil slots were lost: %+v", got.Op)
+			}
+		})
+	}
+}
+
+func TestGraphEncodedSizeMatchesMarshalUTF8(t *testing.T) {
+	invalid := string([]byte{0xff})
+	for _, tc := range []struct {
+		name      string
+		op        *pb.MutationOp
+		wantValid bool
+	}{
+		{name: "string oneof", op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+			PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "value", Value: &pb.Vertex_String_{String_: invalid}}},
+		}}},
+		{name: "repeated strings", op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{
+			DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{"valid", invalid}},
+		}}},
+		{name: "nested repeated messages", op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{
+			AddEdges: &pb.AddEdgesRequest{Edges: []*pb.Edge{nil, {Tail: "valid", Head: invalid}}},
+		}}},
+		{name: "arbitrary bytes", wantValid: true, op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+			PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "値", Value: &pb.Vertex_Bytes{Bytes: []byte(invalid)}}},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := hlc.NodeID{1}
+			m := &pb.Mutation{Seq: 7, Origin: origin[:], Op: tc.op,
+				Hlc: &pb.HLCTimestamp{WallNs: 1, NodeId: origin[:]},
+			}
+			_, marshalErr := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+			size, sizeErr := GraphEncodedSize(m, ValidateGraphShape)
+			raw, encodeErr := EncodeGraph(m, ValidateGraphShape)
+			if tc.wantValid {
+				if marshalErr != nil || sizeErr != nil || encodeErr != nil || len(raw) != size {
+					t.Fatalf("valid field marshal/size/encode = %v/%v/%v, size %d/%d", marshalErr, sizeErr, encodeErr, size, len(raw))
+				}
+				return
+			}
+			if marshalErr == nil || !errors.Is(sizeErr, ErrInvalidRecord) || !errors.Is(encodeErr, ErrInvalidRecord) || size != 0 || raw != nil {
+				t.Fatalf("invalid field marshal/size/encode = %v/%v/%v, size %d/%d", marshalErr, sizeErr, encodeErr, size, len(raw))
 			}
 		})
 	}

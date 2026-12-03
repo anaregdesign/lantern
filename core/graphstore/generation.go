@@ -449,6 +449,8 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 	}
 	var batch tarp.WriteBatch
 	var total uint64
+	complete := true
+scan:
 	for _, family := range []byte{'G', 'S'} {
 		prefix := binary.BigEndian.AppendUint64([]byte{family}, id)
 		for key, err := range db.raw.KeysPrefix(ctx, prefix) {
@@ -460,15 +462,19 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 			}
 			cost := uint64(len(key)) + 48
 			if batch.Len() > 0 && (batch.Len() >= 256 || total+cost > 1<<20) {
-				return false, db.apply(&batch)
+				complete = false
+				break scan
 			}
 			total += cost
 			batch.Delete(key)
 		}
 	}
-	// The marker is last, even when there are no rows.
-	batch.Delete(generationMarker(id))
-	return true, db.apply(&batch)
+	// Release the index iterator before applying deletes. The writer gate
+	// still owns the chunk. Remove the marker only after the final row.
+	if complete {
+		batch.Delete(generationMarker(id))
+	}
+	return complete, db.apply(&batch)
 }
 
 // StartMaintenance starts generation cleanup and idle key-ordered compaction

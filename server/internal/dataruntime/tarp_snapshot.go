@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"time"
 
@@ -115,31 +116,31 @@ func hasElapsedSnapshotAdd(owners snapshotAddOwners, at time.Time) bool {
 // additionally require seed and final row proofs.
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
-func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool) (snapshotAddOwners, bool) {
+func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(context.Context, hlc.NodeID, uint64, hlc.Timestamp, originRow) (bool, error)) (snapshotAddOwners, bool, error) {
 	return s.coveredSnapshotAddRepairsOn(ctx, nil, covers)
 }
 
 func (s *Executor) coveredSnapshotAddRepairsOn(ctx context.Context, base *tarpGraphOriginBase,
-	covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool,
-) (snapshotAddOwners, bool) {
+	covers func(context.Context, hlc.NodeID, uint64, hlc.Timestamp, originRow) (bool, error),
+) (snapshotAddOwners, bool, error) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
 		s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	cut, err := s.pinPublishedOrigins(ctx)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	defer cut.close()
 	if base != nil && !base.matches(cut) {
-		return nil, false
+		return nil, false, nil
 	}
 	owners := 0
 	var sourceOwners snapshotAddOwners
 	for origin, queue := range s.pendingMutations {
 		for seq, pending := range queue {
 			if pending.receipt != nil || pending.localReceipt != nil {
-				return nil, false
+				return nil, false, nil
 			}
 			if !pending.applied && !pending.faulted {
 				continue
@@ -147,34 +148,37 @@ func (s *Executor) coveredSnapshotAddRepairsOn(ctx context.Context, base *tarpGr
 			add, ok := pending.walOp.(*graphAddEffectEnvelope)
 			if !pending.applied || !pending.faulted ||
 				!ok || add == nil || add.receiptBearing() || add.GraphMutation() != pending.mutation {
-				return nil, false
+				return nil, false, nil
 			}
 			previous, err := cut.origin(ctx, origin)
-			if err != nil || !nextContiguousOriginSeq(seq, previous, previous.seq != 0) ||
-				!covers(origin, seq, hlcFromProto(pending.mutation.GetHlc()), previous) {
-				return nil, false
+			if err != nil || !nextContiguousOriginSeq(seq, previous, previous.seq != 0) {
+				return nil, false, nil
+			}
+			covered, err := covers(ctx, origin, seq, hlcFromProto(pending.mutation.GetHlc()), previous)
+			if err != nil || !covered {
+				return nil, false, err
 			}
 			if proof := pending.originProof; proof != nil && proof.err == nil && proof.previous != previous {
-				return nil, false
+				return nil, false, nil
 			}
 			if !add.ownedRows.WALOnly() {
 				if sourceOwners == nil {
 					sourceOwners = make(snapshotAddOwners)
 				}
 				if !add.collectSnapshotSources(sourceOwners) {
-					return nil, false
+					return nil, false, nil
 				}
 			}
 			owners++
 		}
 	}
 	if owners == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	if s.snapshotInstallFaulted {
 		owners++ // The detached install owns the other accounted fault.
 	}
-	return sourceOwners, s.publicationFaultCount == owners
+	return sourceOwners, s.publicationFaultCount == owners, nil
 }
 
 // collectSnapshotSources accounts for every original wire slot of a graph
@@ -250,7 +254,6 @@ type preparedTarpGraphSnapshot struct {
 	projection         snapshotProjectionSelection
 	relay              tarpRelayCut
 	origins            tarpGraphOriginUnion
-	watermarks         *graphSnapshotWatermarks
 	pendingAdds        snapshotAddOwners
 	pendingAddsAt      time.Time
 	walOnlyAddRepairs  int
@@ -259,6 +262,7 @@ type preparedTarpGraphSnapshot struct {
 
 type graphSnapshotWatermarks struct {
 	cutoffs []snapshotOriginCutoff
+	source  *replication.GraphSnapshotOriginSource
 	stamp   hlc.Timestamp
 }
 
@@ -407,8 +411,17 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if attempt := s.activeSnapshotInstall.Load(); attempt != nil {
 		watermarks = attempt.watermarks
 	}
+	// The Snapshot fault rejects peer admission until publication. Only the
+	// already admitted, bounded queue can need cutoff or repair evidence.
+	var pending map[hlc.NodeID]snapshotPendingOrigin
+	if watermarks != nil && watermarks.source != nil && len(s.pendingMutations) != 0 {
+		pending = make(map[hlc.NodeID]snapshotPendingOrigin, len(s.pendingMutations))
+		for origin := range s.pendingMutations {
+			pending[origin] = snapshotPendingOrigin{}
+		}
+	}
 	s.replicationCutMu.RUnlock()
-	origins, err := s.runtime.tarp.stageGraphOriginUnion(ctx, target, watermarks)
+	origins, err := s.runtime.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -431,9 +444,14 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			return nil, err
 		}
 	}
+	if watermarks != nil && watermarks.source != nil {
+		if err := watermarks.source.ReleaseAfterReplay(); err != nil {
+			return nil, err
+		}
+	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof}
 	keepRecovery = true
-	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks, tombstoneAdmission: tombstoneAdmission}, nil
+	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, tombstoneAdmission: tombstoneAdmission}, nil
 }
 
 func (s *Executor) prepareInitialSnapshotProjection(
@@ -589,10 +607,6 @@ func (s *Executor) publishTarpGraphSnapshot(
 		}
 	}
 	next := prepared.relay
-	var remote hlc.Timestamp
-	if prepared.watermarks != nil {
-		remote = prepared.watermarks.stamp
-	}
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	projection := prepared.projection
@@ -640,10 +654,10 @@ func (s *Executor) publishTarpGraphSnapshot(
 	}()
 	var originStage *graphOriginProjectionStage
 	if !r.requiresOriginRecovery() {
-		originStage = s.origins.stageGraphOriginProjection(prepared.origins, remote)
+		originStage = s.origins.stageGraphOriginProjection(prepared.origins, prepared.origins.stamp)
 		defer originStage.Abort()
 	}
-	clockStage := s.clock.BeginSnapshotCut(remote)
+	clockStage := s.clock.BeginSnapshotCut(prepared.origins.stamp)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
 	if err := projection.target.Apply(func(gen uint64, b graphstore.Writer) error {
@@ -706,14 +720,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if originStage != nil {
 			originStage.Commit()
 		}
-		if prepared.watermarks != nil {
-			for _, cutoff := range prepared.watermarks.cutoffs {
-				for seq := range s.pendingMutations[cutoff.origin] {
-					if seq <= cutoff.seq {
-						s.dropPending(cutoff.origin, seq)
-					}
-				}
-			}
+		for _, cutoff := range prepared.origins.cutoffs {
+			s.dropSnapshotPending(cutoff.origin, cutoff.seq)
+		}
+		for origin, evidence := range prepared.origins.pending {
+			s.dropSnapshotPending(origin, evidence.cutoff)
 		}
 		clockStage.Commit()
 		retiredRecoveryImage = prepared.origins.seal.publishRecovery(&r.recoveryOrigins, originWitness)
@@ -736,6 +747,14 @@ func (s *Executor) publishTarpGraphSnapshot(
 		err = d4.acknowledge()
 	}
 	return nil, err
+}
+
+func (s *Executor) dropSnapshotPending(origin hlc.NodeID, cutoff uint64) {
+	for seq := range s.pendingMutations[origin] {
+		if seq <= cutoff {
+			s.dropPending(origin, seq)
+		}
+	}
 }
 
 func verifySnapshotPendingSource(ctx context.Context, snap *tarp.Snapshot, generation uint64, owner snapshotAddSource, at time.Time) error {
@@ -982,12 +1001,13 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			return nil, err
 		}
 	}
-	originProof, err := stageTarpOrigins(ctx, target, item.capture.Origins)
+	originRows := receiptBaselineOriginRows(ctx, item.capture.Origins, item.capture.OriginSource)
+	originProof, err := stageTarpOrigins(ctx, target, originRows)
 	if err != nil {
 		return nil, err
 	}
 	origins, err := sealStagedTarpOrigins(ctx, target, tarpRelayCut{
-		receipts: true, origins: uint64(len(item.capture.Origins)), originProof: originProof,
+		receipts: true, origins: item.capture.OriginCount(), originProof: originProof,
 	}, s.runtime.tarp.requiresOriginRecovery())
 	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
@@ -1187,10 +1207,10 @@ func (s *Executor) snapshotGraphReuseProbeError(ctx context.Context, err error) 
 	return s.storageFault()
 }
 
-func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins []OriginState) (tarpOriginProofRef, error) {
+func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origins iter.Seq2[OriginState, error]) (tarpOriginProofRef, error) {
 	stage := newTarpOriginStage(ctx, target)
-	for _, state := range origins {
-		if err := ctx.Err(); err != nil {
+	for state, err := range origins {
+		if err != nil {
 			return tarpOriginProofRef{}, err
 		}
 		if err := stage.add(state); err != nil {

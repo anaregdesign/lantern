@@ -2675,8 +2675,12 @@ type SnapshotRequest struct {
 	// Optional receiving limit for the encoded bytes of a SnapshotResponse.
 	// The donor uses the smaller of this limit and its serving limit.
 	MaxFrameBytes uint32 `protobuf:"varint,3,opt,name=max_frame_bytes,json=maxFrameBytes,proto3" json:"max_frame_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Require a counted Origin section before the body of a native RECEIPT Snapshot.
+	ReceiptOriginSection bool `protobuf:"varint,4,opt,name=receipt_origin_section,json=receiptOriginSection,proto3" json:"receipt_origin_section,omitempty"`
+	// Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+	GraphOriginSection bool `protobuf:"varint,5,opt,name=graph_origin_section,json=graphOriginSection,proto3" json:"graph_origin_section,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *SnapshotRequest) Reset() {
@@ -2730,6 +2734,20 @@ func (x *SnapshotRequest) GetMaxFrameBytes() uint32 {
 	return 0
 }
 
+func (x *SnapshotRequest) GetReceiptOriginSection() bool {
+	if x != nil {
+		return x.ReceiptOriginSection
+	}
+	return false
+}
+
+func (x *SnapshotRequest) GetGraphOriginSection() bool {
+	if x != nil {
+		return x.GraphOriginSection
+	}
+	return false
+}
+
 // Receipt metadata for one RECEIPT publication cut. This message is
 // required exactly when an RPC Snapshot header's format is RECEIPT and is
 // absent from GRAPH_ONLY_V1. active_policy names the writable Store epoch.
@@ -2747,8 +2765,11 @@ type SnapshotReceiptMetadata struct {
 	ClockHighWaterUnixMs uint64                 `protobuf:"varint,2,opt,name=clock_high_water_unix_ms,json=clockHighWaterUnixMs,proto3" json:"clock_high_water_unix_ms,omitempty"`
 	OriginCutoffs        []*OriginState         `protobuf:"bytes,3,rep,name=origin_cutoffs,json=originCutoffs,proto3" json:"origin_cutoffs,omitempty"`
 	RetiredPolicies      []*ReceiptPolicy       `protobuf:"bytes,4,rep,name=retired_policies,json=retiredPolicies,proto3" json:"retired_policies,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// When present, Origin rows follow the header in ordered chunks. Both
+	// origin_cutoffs and SnapshotHeader.cutoff_seq_per_origin are then empty.
+	OriginSection *SnapshotOriginSection `protobuf:"bytes,5,opt,name=origin_section,json=originSection,proto3" json:"origin_section,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SnapshotReceiptMetadata) Reset() {
@@ -2809,6 +2830,122 @@ func (x *SnapshotReceiptMetadata) GetRetiredPolicies() []*ReceiptPolicy {
 	return nil
 }
 
+func (x *SnapshotReceiptMetadata) GetOriginSection() *SnapshotOriginSection {
+	if x != nil {
+		return x.OriginSection
+	}
+	return nil
+}
+
+type SnapshotOriginSection struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Count         uint64                 `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"`
+	Sha256        []byte                 `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"` // Digest of the concatenated canonical rows.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotOriginSection) Reset() {
+	*x = SnapshotOriginSection{}
+	mi := &file_graph_v1_replication_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotOriginSection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotOriginSection) ProtoMessage() {}
+
+func (x *SnapshotOriginSection) ProtoReflect() protoreflect.Message {
+	mi := &file_graph_v1_replication_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotOriginSection.ProtoReflect.Descriptor instead.
+func (*SnapshotOriginSection) Descriptor() ([]byte, []int) {
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *SnapshotOriginSection) GetCount() uint64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+func (x *SnapshotOriginSection) GetSha256() []byte {
+	if x != nil {
+		return x.Sha256
+	}
+	return nil
+}
+
+// Origin rows are strictly ordered by their raw identity across all chunks.
+// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+// Integers are big-endian.
+type SnapshotOriginChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Start         uint64                 `protobuf:"varint,1,opt,name=start,proto3" json:"start,omitempty"` // Zero-based position of the first row in this chunk.
+	Rows          []byte                 `protobuf:"bytes,2,opt,name=rows,proto3" json:"rows,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotOriginChunk) Reset() {
+	*x = SnapshotOriginChunk{}
+	mi := &file_graph_v1_replication_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotOriginChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotOriginChunk) ProtoMessage() {}
+
+func (x *SnapshotOriginChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_graph_v1_replication_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotOriginChunk.ProtoReflect.Descriptor instead.
+func (*SnapshotOriginChunk) Descriptor() ([]byte, []int) {
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *SnapshotOriginChunk) GetStart() uint64 {
+	if x != nil {
+		return x.Start
+	}
+	return 0
+}
+
+func (x *SnapshotOriginChunk) GetRows() []byte {
+	if x != nil {
+		return x.Rows
+	}
+	return nil
+}
+
 // SnapshotHeader is always the FIRST SnapshotResponse on the wire. It
 // freezes the per-origin watermark and the snapshot-open HLC the server
 // used to materialise the snapshot.
@@ -2816,18 +2953,15 @@ func (x *SnapshotReceiptMetadata) GetRetiredPolicies() []*ReceiptPolicy {
 // A bootstrapping graph-only peer advances the cutoffs only after a verified
 // footer. A RECEIPT receiver must stage and atomically install its graph,
 // active Store, retired catalog, epoch policies, and clock image before
-// advancing these cutoffs. It then resumes Subscribe against the SAME
-// responder with both
-// `from_seq_per_origin = {origin: seq+1 for each (origin, seq) in
-// cutoff_seq_per_origin}` and `from_local_seq = cutoff_local_seq+1` so the
-// snapshot and the live tail stitch without gap or overlap.
+// advancing these cutoffs. A reserved tail resumes against the same
+// responder with `from_local_seq = cutoff_local_seq+1`. An ordinary
+// reconnect uses the portable per-origin cursor.
 //
 // Keys in `cutoff_seq_per_origin` are 32-char lowercase hex of the
 // 16-byte HLC NodeID, matching `SubscribeRequest.from_seq_per_origin`.
 // Values are the local seq of the last entry the server had applied
-// from each origin when the snapshot started. An empty map indicates
-// the server has not yet applied any origin (cold cluster) and the
-// resume Subscribe should pass an empty cursor.
+// from each origin when the snapshot started. The map is empty for an
+// empty frontier and when the header declares a separate Origin section.
 //
 // RECEIPT is strict: every frame and recursively nested message must have
 // no unknown protobuf fields or typed-nil oneof wrapper. Every nonzero graph
@@ -2849,13 +2983,16 @@ type SnapshotHeader struct {
 	// Deployment epochs and policy fingerprints are carried inside the active
 	// and retired policies.
 	ReceiptMetadata *SnapshotReceiptMetadata `protobuf:"bytes,5,opt,name=receipt_metadata,json=receiptMetadata,proto3" json:"receipt_metadata,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+	// cutoff_seq_per_origin map is empty in this case.
+	GraphOriginSection *SnapshotOriginSection `protobuf:"bytes,6,opt,name=graph_origin_section,json=graphOriginSection,proto3" json:"graph_origin_section,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *SnapshotHeader) Reset() {
 	*x = SnapshotHeader{}
-	mi := &file_graph_v1_replication_proto_msgTypes[30]
+	mi := &file_graph_v1_replication_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2867,7 +3004,7 @@ func (x *SnapshotHeader) String() string {
 func (*SnapshotHeader) ProtoMessage() {}
 
 func (x *SnapshotHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[30]
+	mi := &file_graph_v1_replication_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2880,7 +3017,7 @@ func (x *SnapshotHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotHeader.ProtoReflect.Descriptor instead.
 func (*SnapshotHeader) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{30}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *SnapshotHeader) GetNamespaceFormat() string {
@@ -2925,6 +3062,13 @@ func (x *SnapshotHeader) GetReceiptMetadata() *SnapshotReceiptMetadata {
 	return nil
 }
 
+func (x *SnapshotHeader) GetGraphOriginSection() *SnapshotOriginSection {
+	if x != nil {
+		return x.GraphOriginSection
+	}
+	return nil
+}
+
 // SnapshotFooter is always the LAST SnapshotResponse on the wire. It carries
 // the running counts the server actually streamed so receivers can detect
 // truncation (channel-close, send-error mid-stream) without re-walking
@@ -2951,7 +3095,7 @@ type SnapshotFooter struct {
 
 func (x *SnapshotFooter) Reset() {
 	*x = SnapshotFooter{}
-	mi := &file_graph_v1_replication_proto_msgTypes[31]
+	mi := &file_graph_v1_replication_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2963,7 +3107,7 @@ func (x *SnapshotFooter) String() string {
 func (*SnapshotFooter) ProtoMessage() {}
 
 func (x *SnapshotFooter) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[31]
+	mi := &file_graph_v1_replication_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2976,7 +3120,7 @@ func (x *SnapshotFooter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotFooter.ProtoReflect.Descriptor instead.
 func (*SnapshotFooter) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{31}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *SnapshotFooter) GetVertexCount() uint64 {
@@ -3068,7 +3212,7 @@ type SnapshotReceiptContribution struct {
 
 func (x *SnapshotReceiptContribution) Reset() {
 	*x = SnapshotReceiptContribution{}
-	mi := &file_graph_v1_replication_proto_msgTypes[32]
+	mi := &file_graph_v1_replication_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3080,7 +3224,7 @@ func (x *SnapshotReceiptContribution) String() string {
 func (*SnapshotReceiptContribution) ProtoMessage() {}
 
 func (x *SnapshotReceiptContribution) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[32]
+	mi := &file_graph_v1_replication_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3093,7 +3237,7 @@ func (x *SnapshotReceiptContribution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotReceiptContribution.ProtoReflect.Descriptor instead.
 func (*SnapshotReceiptContribution) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{32}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *SnapshotReceiptContribution) GetContributionId() []byte {
@@ -3120,7 +3264,7 @@ type SnapshotReceiptResource struct {
 
 func (x *SnapshotReceiptResource) Reset() {
 	*x = SnapshotReceiptResource{}
-	mi := &file_graph_v1_replication_proto_msgTypes[33]
+	mi := &file_graph_v1_replication_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3132,7 +3276,7 @@ func (x *SnapshotReceiptResource) String() string {
 func (*SnapshotReceiptResource) ProtoMessage() {}
 
 func (x *SnapshotReceiptResource) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[33]
+	mi := &file_graph_v1_replication_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3145,7 +3289,7 @@ func (x *SnapshotReceiptResource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotReceiptResource.ProtoReflect.Descriptor instead.
 func (*SnapshotReceiptResource) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{33}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SnapshotReceiptResource) GetLogicalKey() string {
@@ -3181,7 +3325,7 @@ type SnapshotReceipt struct {
 
 func (x *SnapshotReceipt) Reset() {
 	*x = SnapshotReceipt{}
-	mi := &file_graph_v1_replication_proto_msgTypes[34]
+	mi := &file_graph_v1_replication_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3193,7 +3337,7 @@ func (x *SnapshotReceipt) String() string {
 func (*SnapshotReceipt) ProtoMessage() {}
 
 func (x *SnapshotReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[34]
+	mi := &file_graph_v1_replication_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3206,7 +3350,7 @@ func (x *SnapshotReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotReceipt.ProtoReflect.Descriptor instead.
 func (*SnapshotReceipt) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{34}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *SnapshotReceipt) GetOperationId() []byte {
@@ -3302,7 +3446,7 @@ type SnapshotVertex struct {
 
 func (x *SnapshotVertex) Reset() {
 	*x = SnapshotVertex{}
-	mi := &file_graph_v1_replication_proto_msgTypes[35]
+	mi := &file_graph_v1_replication_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3314,7 +3458,7 @@ func (x *SnapshotVertex) String() string {
 func (*SnapshotVertex) ProtoMessage() {}
 
 func (x *SnapshotVertex) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[35]
+	mi := &file_graph_v1_replication_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3327,7 +3471,7 @@ func (x *SnapshotVertex) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotVertex.ProtoReflect.Descriptor instead.
 func (*SnapshotVertex) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{35}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SnapshotVertex) GetVertex() *Vertex {
@@ -3358,7 +3502,7 @@ type SnapshotVertexCausalBarrier struct {
 
 func (x *SnapshotVertexCausalBarrier) Reset() {
 	*x = SnapshotVertexCausalBarrier{}
-	mi := &file_graph_v1_replication_proto_msgTypes[36]
+	mi := &file_graph_v1_replication_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3370,7 +3514,7 @@ func (x *SnapshotVertexCausalBarrier) String() string {
 func (*SnapshotVertexCausalBarrier) ProtoMessage() {}
 
 func (x *SnapshotVertexCausalBarrier) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[36]
+	mi := &file_graph_v1_replication_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3383,7 +3527,7 @@ func (x *SnapshotVertexCausalBarrier) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotVertexCausalBarrier.ProtoReflect.Descriptor instead.
 func (*SnapshotVertexCausalBarrier) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{36}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SnapshotVertexCausalBarrier) GetKey() string {
@@ -3424,7 +3568,7 @@ type SnapshotEdgeContribution struct {
 
 func (x *SnapshotEdgeContribution) Reset() {
 	*x = SnapshotEdgeContribution{}
-	mi := &file_graph_v1_replication_proto_msgTypes[37]
+	mi := &file_graph_v1_replication_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3436,7 +3580,7 @@ func (x *SnapshotEdgeContribution) String() string {
 func (*SnapshotEdgeContribution) ProtoMessage() {}
 
 func (x *SnapshotEdgeContribution) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[37]
+	mi := &file_graph_v1_replication_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3449,7 +3593,7 @@ func (x *SnapshotEdgeContribution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotEdgeContribution.ProtoReflect.Descriptor instead.
 func (*SnapshotEdgeContribution) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{37}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SnapshotEdgeContribution) GetWeight() float32 {
@@ -3498,7 +3642,7 @@ type SnapshotEdgeDerivedAggregate struct {
 
 func (x *SnapshotEdgeDerivedAggregate) Reset() {
 	*x = SnapshotEdgeDerivedAggregate{}
-	mi := &file_graph_v1_replication_proto_msgTypes[38]
+	mi := &file_graph_v1_replication_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3510,7 +3654,7 @@ func (x *SnapshotEdgeDerivedAggregate) String() string {
 func (*SnapshotEdgeDerivedAggregate) ProtoMessage() {}
 
 func (x *SnapshotEdgeDerivedAggregate) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[38]
+	mi := &file_graph_v1_replication_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3523,7 +3667,7 @@ func (x *SnapshotEdgeDerivedAggregate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotEdgeDerivedAggregate.ProtoReflect.Descriptor instead.
 func (*SnapshotEdgeDerivedAggregate) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{38}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *SnapshotEdgeDerivedAggregate) GetWeight() float32 {
@@ -3579,7 +3723,7 @@ type SnapshotEdge struct {
 
 func (x *SnapshotEdge) Reset() {
 	*x = SnapshotEdge{}
-	mi := &file_graph_v1_replication_proto_msgTypes[39]
+	mi := &file_graph_v1_replication_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3591,7 +3735,7 @@ func (x *SnapshotEdge) String() string {
 func (*SnapshotEdge) ProtoMessage() {}
 
 func (x *SnapshotEdge) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[39]
+	mi := &file_graph_v1_replication_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3604,7 +3748,7 @@ func (x *SnapshotEdge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotEdge.ProtoReflect.Descriptor instead.
 func (*SnapshotEdge) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{39}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *SnapshotEdge) GetTail() string {
@@ -3677,7 +3821,7 @@ type SnapshotEdgeCausalBarrier struct {
 
 func (x *SnapshotEdgeCausalBarrier) Reset() {
 	*x = SnapshotEdgeCausalBarrier{}
-	mi := &file_graph_v1_replication_proto_msgTypes[40]
+	mi := &file_graph_v1_replication_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3689,7 +3833,7 @@ func (x *SnapshotEdgeCausalBarrier) String() string {
 func (*SnapshotEdgeCausalBarrier) ProtoMessage() {}
 
 func (x *SnapshotEdgeCausalBarrier) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[40]
+	mi := &file_graph_v1_replication_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3702,7 +3846,7 @@ func (x *SnapshotEdgeCausalBarrier) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotEdgeCausalBarrier.ProtoReflect.Descriptor instead.
 func (*SnapshotEdgeCausalBarrier) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{40}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *SnapshotEdgeCausalBarrier) GetTail() string {
@@ -3740,7 +3884,7 @@ type SnapshotVertexTombstone struct {
 
 func (x *SnapshotVertexTombstone) Reset() {
 	*x = SnapshotVertexTombstone{}
-	mi := &file_graph_v1_replication_proto_msgTypes[41]
+	mi := &file_graph_v1_replication_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3752,7 +3896,7 @@ func (x *SnapshotVertexTombstone) String() string {
 func (*SnapshotVertexTombstone) ProtoMessage() {}
 
 func (x *SnapshotVertexTombstone) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[41]
+	mi := &file_graph_v1_replication_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3765,7 +3909,7 @@ func (x *SnapshotVertexTombstone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotVertexTombstone.ProtoReflect.Descriptor instead.
 func (*SnapshotVertexTombstone) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{41}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *SnapshotVertexTombstone) GetKey() string {
@@ -3801,7 +3945,7 @@ type SnapshotEdgeTombstone struct {
 
 func (x *SnapshotEdgeTombstone) Reset() {
 	*x = SnapshotEdgeTombstone{}
-	mi := &file_graph_v1_replication_proto_msgTypes[42]
+	mi := &file_graph_v1_replication_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3813,7 +3957,7 @@ func (x *SnapshotEdgeTombstone) String() string {
 func (*SnapshotEdgeTombstone) ProtoMessage() {}
 
 func (x *SnapshotEdgeTombstone) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[42]
+	mi := &file_graph_v1_replication_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3826,7 +3970,7 @@ func (x *SnapshotEdgeTombstone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotEdgeTombstone.ProtoReflect.Descriptor instead.
 func (*SnapshotEdgeTombstone) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{42}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *SnapshotEdgeTombstone) GetTail() string {
@@ -3872,7 +4016,7 @@ type SnapshotEdgeContributionTombstone struct {
 
 func (x *SnapshotEdgeContributionTombstone) Reset() {
 	*x = SnapshotEdgeContributionTombstone{}
-	mi := &file_graph_v1_replication_proto_msgTypes[43]
+	mi := &file_graph_v1_replication_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3884,7 +4028,7 @@ func (x *SnapshotEdgeContributionTombstone) String() string {
 func (*SnapshotEdgeContributionTombstone) ProtoMessage() {}
 
 func (x *SnapshotEdgeContributionTombstone) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[43]
+	mi := &file_graph_v1_replication_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3897,7 +4041,7 @@ func (x *SnapshotEdgeContributionTombstone) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use SnapshotEdgeContributionTombstone.ProtoReflect.Descriptor instead.
 func (*SnapshotEdgeContributionTombstone) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{43}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *SnapshotEdgeContributionTombstone) GetTail() string {
@@ -3958,6 +4102,7 @@ type SnapshotResponse struct {
 	//	*SnapshotResponse_EdgeTombstone
 	//	*SnapshotResponse_Receipt
 	//	*SnapshotResponse_EdgeContributionTombstone
+	//	*SnapshotResponse_OriginChunk
 	Entry         isSnapshotResponse_Entry `protobuf_oneof:"entry"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3965,7 +4110,7 @@ type SnapshotResponse struct {
 
 func (x *SnapshotResponse) Reset() {
 	*x = SnapshotResponse{}
-	mi := &file_graph_v1_replication_proto_msgTypes[44]
+	mi := &file_graph_v1_replication_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3977,7 +4122,7 @@ func (x *SnapshotResponse) String() string {
 func (*SnapshotResponse) ProtoMessage() {}
 
 func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[44]
+	mi := &file_graph_v1_replication_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3990,7 +4135,7 @@ func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{44}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *SnapshotResponse) GetEntry() isSnapshotResponse_Entry {
@@ -4090,6 +4235,15 @@ func (x *SnapshotResponse) GetEdgeContributionTombstone() *SnapshotEdgeContribut
 	return nil
 }
 
+func (x *SnapshotResponse) GetOriginChunk() *SnapshotOriginChunk {
+	if x != nil {
+		if x, ok := x.Entry.(*SnapshotResponse_OriginChunk); ok {
+			return x.OriginChunk
+		}
+	}
+	return nil
+}
+
 type isSnapshotResponse_Entry interface {
 	isSnapshotResponse_Entry()
 }
@@ -4134,6 +4288,10 @@ type SnapshotResponse_EdgeContributionTombstone struct {
 	EdgeContributionTombstone *SnapshotEdgeContributionTombstone `protobuf:"bytes,10,opt,name=edge_contribution_tombstone,json=edgeContributionTombstone,proto3,oneof"`
 }
 
+type SnapshotResponse_OriginChunk struct {
+	OriginChunk *SnapshotOriginChunk `protobuf:"bytes,11,opt,name=origin_chunk,json=originChunk,proto3,oneof"`
+}
+
 func (*SnapshotResponse_Header) isSnapshotResponse_Entry() {}
 
 func (*SnapshotResponse_Vertex) isSnapshotResponse_Entry() {}
@@ -4154,6 +4312,8 @@ func (*SnapshotResponse_Receipt) isSnapshotResponse_Entry() {}
 
 func (*SnapshotResponse_EdgeContributionTombstone) isSnapshotResponse_Entry() {}
 
+func (*SnapshotResponse_OriginChunk) isSnapshotResponse_Entry() {}
+
 // PeerStatusRequest selects the full committed vector when origin_scope is
 // absent. An explicit point selection returns at most one OriginState.
 type PeerStatusRequest struct {
@@ -4170,7 +4330,7 @@ type PeerStatusRequest struct {
 
 func (x *PeerStatusRequest) Reset() {
 	*x = PeerStatusRequest{}
-	mi := &file_graph_v1_replication_proto_msgTypes[45]
+	mi := &file_graph_v1_replication_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4182,7 +4342,7 @@ func (x *PeerStatusRequest) String() string {
 func (*PeerStatusRequest) ProtoMessage() {}
 
 func (x *PeerStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[45]
+	mi := &file_graph_v1_replication_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4195,7 +4355,7 @@ func (x *PeerStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerStatusRequest.ProtoReflect.Descriptor instead.
 func (*PeerStatusRequest) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{45}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *PeerStatusRequest) GetNamespaceFormat() string {
@@ -4264,7 +4424,7 @@ type OriginState struct {
 
 func (x *OriginState) Reset() {
 	*x = OriginState{}
-	mi := &file_graph_v1_replication_proto_msgTypes[46]
+	mi := &file_graph_v1_replication_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4276,7 +4436,7 @@ func (x *OriginState) String() string {
 func (*OriginState) ProtoMessage() {}
 
 func (x *OriginState) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[46]
+	mi := &file_graph_v1_replication_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4289,7 +4449,7 @@ func (x *OriginState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OriginState.ProtoReflect.Descriptor instead.
 func (*OriginState) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{46}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *OriginState) GetOrigin() []byte {
@@ -4339,7 +4499,7 @@ type PeerStatusResponse struct {
 
 func (x *PeerStatusResponse) Reset() {
 	*x = PeerStatusResponse{}
-	mi := &file_graph_v1_replication_proto_msgTypes[47]
+	mi := &file_graph_v1_replication_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4351,7 +4511,7 @@ func (x *PeerStatusResponse) String() string {
 func (*PeerStatusResponse) ProtoMessage() {}
 
 func (x *PeerStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_graph_v1_replication_proto_msgTypes[47]
+	mi := &file_graph_v1_replication_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4364,7 +4524,7 @@ func (x *PeerStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerStatusResponse.ProtoReflect.Descriptor instead.
 func (*PeerStatusResponse) Descriptor() ([]byte, []int) {
-	return file_graph_v1_replication_proto_rawDescGZIP(), []int{47}
+	return file_graph_v1_replication_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *PeerStatusResponse) GetNamespaceFormat() string {
@@ -4576,16 +4736,25 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"checkpoint\x18\x02 \x01(\v2\x1c.graph.v1.IdentityCheckpointH\x00R\n" +
 	"checkpoint\x12@\n" +
 	"\x0eidentity_chunk\x18\x03 \x01(\v2\x17.graph.v1.IdentityChunkH\x00R\ridentityChunkB\a\n" +
-	"\x05event\"\xa7\x01\n" +
+	"\x05event\"\x8f\x02\n" +
 	"\x0fSnapshotRequest\x12A\n" +
 	"\x0frequired_format\x18\x01 \x01(\x0e2\x18.graph.v1.SnapshotFormatR\x0erequiredFormat\x12)\n" +
 	"\x10namespace_format\x18\x02 \x01(\tR\x0fnamespaceFormat\x12&\n" +
-	"\x0fmax_frame_bytes\x18\x03 \x01(\rR\rmaxFrameBytes\"\x91\x02\n" +
+	"\x0fmax_frame_bytes\x18\x03 \x01(\rR\rmaxFrameBytes\x124\n" +
+	"\x16receipt_origin_section\x18\x04 \x01(\bR\x14receiptOriginSection\x120\n" +
+	"\x14graph_origin_section\x18\x05 \x01(\bR\x12graphOriginSection\"\xd9\x02\n" +
 	"\x17SnapshotReceiptMetadata\x12<\n" +
 	"\ractive_policy\x18\x01 \x01(\v2\x17.graph.v1.ReceiptPolicyR\factivePolicy\x126\n" +
 	"\x18clock_high_water_unix_ms\x18\x02 \x01(\x04R\x14clockHighWaterUnixMs\x12<\n" +
 	"\x0eorigin_cutoffs\x18\x03 \x03(\v2\x15.graph.v1.OriginStateR\roriginCutoffs\x12B\n" +
-	"\x10retired_policies\x18\x04 \x03(\v2\x17.graph.v1.ReceiptPolicyR\x0fretiredPolicies\"\xc8\x03\n" +
+	"\x10retired_policies\x18\x04 \x03(\v2\x17.graph.v1.ReceiptPolicyR\x0fretiredPolicies\x12F\n" +
+	"\x0eorigin_section\x18\x05 \x01(\v2\x1f.graph.v1.SnapshotOriginSectionR\roriginSection\"E\n" +
+	"\x15SnapshotOriginSection\x12\x14\n" +
+	"\x05count\x18\x01 \x01(\x04R\x05count\x12\x16\n" +
+	"\x06sha256\x18\x02 \x01(\fR\x06sha256\"?\n" +
+	"\x13SnapshotOriginChunk\x12\x14\n" +
+	"\x05start\x18\x01 \x01(\x04R\x05start\x12\x12\n" +
+	"\x04rows\x18\x02 \x01(\fR\x04rows\"\x9b\x04\n" +
 	"\x0eSnapshotHeader\x12)\n" +
 	"\x10namespace_format\x18\x14 \x01(\tR\x0fnamespaceFormat\x12c\n" +
 	"\x15cutoff_seq_per_origin\x18\x01 \x03(\v20.graph.v1.SnapshotHeader.CutoffSeqPerOriginEntryR\x12cutoffSeqPerOrigin\x125\n" +
@@ -4593,7 +4762,8 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"cutoff_hlc\x18\x02 \x01(\v2\x16.graph.v1.HLCTimestampR\tcutoffHlc\x12(\n" +
 	"\x10cutoff_local_seq\x18\x03 \x01(\x04R\x0ecutoffLocalSeq\x120\n" +
 	"\x06format\x18\x04 \x01(\x0e2\x18.graph.v1.SnapshotFormatR\x06format\x12L\n" +
-	"\x10receipt_metadata\x18\x05 \x01(\v2!.graph.v1.SnapshotReceiptMetadataR\x0freceiptMetadata\x1aE\n" +
+	"\x10receipt_metadata\x18\x05 \x01(\v2!.graph.v1.SnapshotReceiptMetadataR\x0freceiptMetadata\x12Q\n" +
+	"\x14graph_origin_section\x18\x06 \x01(\v2\x1f.graph.v1.SnapshotOriginSectionR\x12graphOriginSection\x1aE\n" +
 	"\x17CutoffSeqPerOriginEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xb8\x04\n" +
@@ -4687,7 +4857,7 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"\x03hlc\x18\x04 \x01(\v2\x16.graph.v1.HLCTimestampR\x03hlc\x12:\n" +
 	"\n" +
 	"expiration\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expiration\"\xd9\x05\n" +
+	"expiration\"\x9d\x06\n" +
 	"\x10SnapshotResponse\x122\n" +
 	"\x06header\x18\x01 \x01(\v2\x18.graph.v1.SnapshotHeaderH\x00R\x06header\x122\n" +
 	"\x06vertex\x18\x02 \x01(\v2\x18.graph.v1.SnapshotVertexH\x00R\x06vertex\x12,\n" +
@@ -4699,7 +4869,8 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"\x0eedge_tombstone\x18\b \x01(\v2\x1f.graph.v1.SnapshotEdgeTombstoneH\x00R\redgeTombstone\x125\n" +
 	"\areceipt\x18\t \x01(\v2\x19.graph.v1.SnapshotReceiptH\x00R\areceipt\x12m\n" +
 	"\x1bedge_contribution_tombstone\x18\n" +
-	" \x01(\v2+.graph.v1.SnapshotEdgeContributionTombstoneH\x00R\x19edgeContributionTombstoneB\a\n" +
+	" \x01(\v2+.graph.v1.SnapshotEdgeContributionTombstoneH\x00R\x19edgeContributionTombstone\x12B\n" +
+	"\forigin_chunk\x18\v \x01(\v2\x1d.graph.v1.SnapshotOriginChunkH\x00R\voriginChunkB\a\n" +
 	"\x05entry\"\x9e\x01\n" +
 	"\x11PeerStatusRequest\x12)\n" +
 	"\x10namespace_format\x18\x01 \x01(\tR\x0fnamespaceFormat\x124\n" +
@@ -4763,7 +4934,7 @@ func file_graph_v1_replication_proto_rawDescGZIP() []byte {
 }
 
 var file_graph_v1_replication_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_graph_v1_replication_proto_msgTypes = make([]protoimpl.MessageInfo, 51)
+var file_graph_v1_replication_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
 var file_graph_v1_replication_proto_goTypes = []any{
 	(SubscribeProjection)(0),                            // 0: graph.v1.SubscribeProjection
 	(IdentityOperation)(0),                              // 1: graph.v1.IdentityOperation
@@ -4799,172 +4970,177 @@ var file_graph_v1_replication_proto_goTypes = []any{
 	(*SubscribeResponse)(nil),                           // 31: graph.v1.SubscribeResponse
 	(*SnapshotRequest)(nil),                             // 32: graph.v1.SnapshotRequest
 	(*SnapshotReceiptMetadata)(nil),                     // 33: graph.v1.SnapshotReceiptMetadata
-	(*SnapshotHeader)(nil),                              // 34: graph.v1.SnapshotHeader
-	(*SnapshotFooter)(nil),                              // 35: graph.v1.SnapshotFooter
-	(*SnapshotReceiptContribution)(nil),                 // 36: graph.v1.SnapshotReceiptContribution
-	(*SnapshotReceiptResource)(nil),                     // 37: graph.v1.SnapshotReceiptResource
-	(*SnapshotReceipt)(nil),                             // 38: graph.v1.SnapshotReceipt
-	(*SnapshotVertex)(nil),                              // 39: graph.v1.SnapshotVertex
-	(*SnapshotVertexCausalBarrier)(nil),                 // 40: graph.v1.SnapshotVertexCausalBarrier
-	(*SnapshotEdgeContribution)(nil),                    // 41: graph.v1.SnapshotEdgeContribution
-	(*SnapshotEdgeDerivedAggregate)(nil),                // 42: graph.v1.SnapshotEdgeDerivedAggregate
-	(*SnapshotEdge)(nil),                                // 43: graph.v1.SnapshotEdge
-	(*SnapshotEdgeCausalBarrier)(nil),                   // 44: graph.v1.SnapshotEdgeCausalBarrier
-	(*SnapshotVertexTombstone)(nil),                     // 45: graph.v1.SnapshotVertexTombstone
-	(*SnapshotEdgeTombstone)(nil),                       // 46: graph.v1.SnapshotEdgeTombstone
-	(*SnapshotEdgeContributionTombstone)(nil),           // 47: graph.v1.SnapshotEdgeContributionTombstone
-	(*SnapshotResponse)(nil),                            // 48: graph.v1.SnapshotResponse
-	(*PeerStatusRequest)(nil),                           // 49: graph.v1.PeerStatusRequest
-	(*OriginState)(nil),                                 // 50: graph.v1.OriginState
-	(*PeerStatusResponse)(nil),                          // 51: graph.v1.PeerStatusResponse
-	nil,                                                 // 52: graph.v1.SubscribeRequest.FromSeqPerOriginEntry
-	nil,                                                 // 53: graph.v1.IdentityCheckpoint.LastSeqPerOriginEntry
-	nil,                                                 // 54: graph.v1.SnapshotHeader.CutoffSeqPerOriginEntry
-	(*PutVertexRequest)(nil),                            // 55: graph.v1.PutVertexRequest
-	(*PutVerticesRequest)(nil),                          // 56: graph.v1.PutVerticesRequest
-	(*DeleteVertexRequest)(nil),                         // 57: graph.v1.DeleteVertexRequest
-	(*DeleteVerticesRequest)(nil),                       // 58: graph.v1.DeleteVerticesRequest
-	(*DeleteVerticesByPrefixRequest)(nil),               // 59: graph.v1.DeleteVerticesByPrefixRequest
-	(*AddEdgeRequest)(nil),                              // 60: graph.v1.AddEdgeRequest
-	(*AddEdgesRequest)(nil),                             // 61: graph.v1.AddEdgesRequest
-	(*PutEdgeRequest)(nil),                              // 62: graph.v1.PutEdgeRequest
-	(*PutEdgesRequest)(nil),                             // 63: graph.v1.PutEdgesRequest
-	(*DeleteEdgeRequest)(nil),                           // 64: graph.v1.DeleteEdgeRequest
-	(*DeleteEdgesRequest)(nil),                          // 65: graph.v1.DeleteEdgesRequest
-	(*DeleteEdgesByPrefixRequest)(nil),                  // 66: graph.v1.DeleteEdgesByPrefixRequest
-	(*DeleteEdgeContributionRequest)(nil),               // 67: graph.v1.DeleteEdgeContributionRequest
-	(*DeleteEdgeContributionsRequest)(nil),              // 68: graph.v1.DeleteEdgeContributionsRequest
-	(*GraphMutationItem)(nil),                           // 69: graph.v1.GraphMutationItem
-	(*MutationReceipt)(nil),                             // 70: graph.v1.MutationReceipt
-	(*Edge)(nil),                                        // 71: graph.v1.Edge
-	(CreateEdgeOutcome)(0),                              // 72: graph.v1.CreateEdgeOutcome
-	(*EdgeKey)(nil),                                     // 73: graph.v1.EdgeKey
-	(*timestamppb.Timestamp)(nil),                       // 74: google.protobuf.Timestamp
-	(*EdgeContributionKey)(nil),                         // 75: graph.v1.EdgeContributionKey
-	(*Vertex)(nil),                                      // 76: graph.v1.Vertex
-	(*ReceiptPolicy)(nil),                               // 77: graph.v1.ReceiptPolicy
+	(*SnapshotOriginSection)(nil),                       // 34: graph.v1.SnapshotOriginSection
+	(*SnapshotOriginChunk)(nil),                         // 35: graph.v1.SnapshotOriginChunk
+	(*SnapshotHeader)(nil),                              // 36: graph.v1.SnapshotHeader
+	(*SnapshotFooter)(nil),                              // 37: graph.v1.SnapshotFooter
+	(*SnapshotReceiptContribution)(nil),                 // 38: graph.v1.SnapshotReceiptContribution
+	(*SnapshotReceiptResource)(nil),                     // 39: graph.v1.SnapshotReceiptResource
+	(*SnapshotReceipt)(nil),                             // 40: graph.v1.SnapshotReceipt
+	(*SnapshotVertex)(nil),                              // 41: graph.v1.SnapshotVertex
+	(*SnapshotVertexCausalBarrier)(nil),                 // 42: graph.v1.SnapshotVertexCausalBarrier
+	(*SnapshotEdgeContribution)(nil),                    // 43: graph.v1.SnapshotEdgeContribution
+	(*SnapshotEdgeDerivedAggregate)(nil),                // 44: graph.v1.SnapshotEdgeDerivedAggregate
+	(*SnapshotEdge)(nil),                                // 45: graph.v1.SnapshotEdge
+	(*SnapshotEdgeCausalBarrier)(nil),                   // 46: graph.v1.SnapshotEdgeCausalBarrier
+	(*SnapshotVertexTombstone)(nil),                     // 47: graph.v1.SnapshotVertexTombstone
+	(*SnapshotEdgeTombstone)(nil),                       // 48: graph.v1.SnapshotEdgeTombstone
+	(*SnapshotEdgeContributionTombstone)(nil),           // 49: graph.v1.SnapshotEdgeContributionTombstone
+	(*SnapshotResponse)(nil),                            // 50: graph.v1.SnapshotResponse
+	(*PeerStatusRequest)(nil),                           // 51: graph.v1.PeerStatusRequest
+	(*OriginState)(nil),                                 // 52: graph.v1.OriginState
+	(*PeerStatusResponse)(nil),                          // 53: graph.v1.PeerStatusResponse
+	nil,                                                 // 54: graph.v1.SubscribeRequest.FromSeqPerOriginEntry
+	nil,                                                 // 55: graph.v1.IdentityCheckpoint.LastSeqPerOriginEntry
+	nil,                                                 // 56: graph.v1.SnapshotHeader.CutoffSeqPerOriginEntry
+	(*PutVertexRequest)(nil),                            // 57: graph.v1.PutVertexRequest
+	(*PutVerticesRequest)(nil),                          // 58: graph.v1.PutVerticesRequest
+	(*DeleteVertexRequest)(nil),                         // 59: graph.v1.DeleteVertexRequest
+	(*DeleteVerticesRequest)(nil),                       // 60: graph.v1.DeleteVerticesRequest
+	(*DeleteVerticesByPrefixRequest)(nil),               // 61: graph.v1.DeleteVerticesByPrefixRequest
+	(*AddEdgeRequest)(nil),                              // 62: graph.v1.AddEdgeRequest
+	(*AddEdgesRequest)(nil),                             // 63: graph.v1.AddEdgesRequest
+	(*PutEdgeRequest)(nil),                              // 64: graph.v1.PutEdgeRequest
+	(*PutEdgesRequest)(nil),                             // 65: graph.v1.PutEdgesRequest
+	(*DeleteEdgeRequest)(nil),                           // 66: graph.v1.DeleteEdgeRequest
+	(*DeleteEdgesRequest)(nil),                          // 67: graph.v1.DeleteEdgesRequest
+	(*DeleteEdgesByPrefixRequest)(nil),                  // 68: graph.v1.DeleteEdgesByPrefixRequest
+	(*DeleteEdgeContributionRequest)(nil),               // 69: graph.v1.DeleteEdgeContributionRequest
+	(*DeleteEdgeContributionsRequest)(nil),              // 70: graph.v1.DeleteEdgeContributionsRequest
+	(*GraphMutationItem)(nil),                           // 71: graph.v1.GraphMutationItem
+	(*MutationReceipt)(nil),                             // 72: graph.v1.MutationReceipt
+	(*Edge)(nil),                                        // 73: graph.v1.Edge
+	(CreateEdgeOutcome)(0),                              // 74: graph.v1.CreateEdgeOutcome
+	(*EdgeKey)(nil),                                     // 75: graph.v1.EdgeKey
+	(*timestamppb.Timestamp)(nil),                       // 76: google.protobuf.Timestamp
+	(*EdgeContributionKey)(nil),                         // 77: graph.v1.EdgeContributionKey
+	(*Vertex)(nil),                                      // 78: graph.v1.Vertex
+	(*ReceiptPolicy)(nil),                               // 79: graph.v1.ReceiptPolicy
 }
 var file_graph_v1_replication_proto_depIdxs = []int32{
-	55,  // 0: graph.v1.MutationOp.put_vertex:type_name -> graph.v1.PutVertexRequest
-	56,  // 1: graph.v1.MutationOp.put_vertices:type_name -> graph.v1.PutVerticesRequest
-	57,  // 2: graph.v1.MutationOp.delete_vertex:type_name -> graph.v1.DeleteVertexRequest
-	58,  // 3: graph.v1.MutationOp.delete_vertices:type_name -> graph.v1.DeleteVerticesRequest
-	59,  // 4: graph.v1.MutationOp.delete_vertices_by_prefix:type_name -> graph.v1.DeleteVerticesByPrefixRequest
-	60,  // 5: graph.v1.MutationOp.add_edge:type_name -> graph.v1.AddEdgeRequest
-	61,  // 6: graph.v1.MutationOp.add_edges:type_name -> graph.v1.AddEdgesRequest
-	62,  // 7: graph.v1.MutationOp.put_edge:type_name -> graph.v1.PutEdgeRequest
-	63,  // 8: graph.v1.MutationOp.put_edges:type_name -> graph.v1.PutEdgesRequest
-	64,  // 9: graph.v1.MutationOp.delete_edge:type_name -> graph.v1.DeleteEdgeRequest
-	65,  // 10: graph.v1.MutationOp.delete_edges:type_name -> graph.v1.DeleteEdgesRequest
-	66,  // 11: graph.v1.MutationOp.delete_edges_by_prefix:type_name -> graph.v1.DeleteEdgesByPrefixRequest
+	57,  // 0: graph.v1.MutationOp.put_vertex:type_name -> graph.v1.PutVertexRequest
+	58,  // 1: graph.v1.MutationOp.put_vertices:type_name -> graph.v1.PutVerticesRequest
+	59,  // 2: graph.v1.MutationOp.delete_vertex:type_name -> graph.v1.DeleteVertexRequest
+	60,  // 3: graph.v1.MutationOp.delete_vertices:type_name -> graph.v1.DeleteVerticesRequest
+	61,  // 4: graph.v1.MutationOp.delete_vertices_by_prefix:type_name -> graph.v1.DeleteVerticesByPrefixRequest
+	62,  // 5: graph.v1.MutationOp.add_edge:type_name -> graph.v1.AddEdgeRequest
+	63,  // 6: graph.v1.MutationOp.add_edges:type_name -> graph.v1.AddEdgesRequest
+	64,  // 7: graph.v1.MutationOp.put_edge:type_name -> graph.v1.PutEdgeRequest
+	65,  // 8: graph.v1.MutationOp.put_edges:type_name -> graph.v1.PutEdgesRequest
+	66,  // 9: graph.v1.MutationOp.delete_edge:type_name -> graph.v1.DeleteEdgeRequest
+	67,  // 10: graph.v1.MutationOp.delete_edges:type_name -> graph.v1.DeleteEdgesRequest
+	68,  // 11: graph.v1.MutationOp.delete_edges_by_prefix:type_name -> graph.v1.DeleteEdgesByPrefixRequest
 	23,  // 12: graph.v1.MutationOp.replicated_put_vertices:type_name -> graph.v1.ReplicatedPutVertices
 	26,  // 13: graph.v1.MutationOp.replicated_put_edges:type_name -> graph.v1.ReplicatedPutEdges
 	12,  // 14: graph.v1.MutationOp.replicated_receipt_edge_delete:type_name -> graph.v1.ReplicatedReceiptEdgeDelete
 	16,  // 15: graph.v1.MutationOp.replicated_receipt_vertex_put:type_name -> graph.v1.ReplicatedReceiptVertexPut
 	18,  // 16: graph.v1.MutationOp.replicated_receipt_vertex_delete:type_name -> graph.v1.ReplicatedReceiptVertexDelete
 	20,  // 17: graph.v1.MutationOp.replicated_receipt_edge_add:type_name -> graph.v1.ReplicatedReceiptEdgeAdd
-	67,  // 18: graph.v1.MutationOp.delete_edge_contribution:type_name -> graph.v1.DeleteEdgeContributionRequest
-	68,  // 19: graph.v1.MutationOp.delete_edge_contributions:type_name -> graph.v1.DeleteEdgeContributionsRequest
+	69,  // 18: graph.v1.MutationOp.delete_edge_contribution:type_name -> graph.v1.DeleteEdgeContributionRequest
+	70,  // 19: graph.v1.MutationOp.delete_edge_contributions:type_name -> graph.v1.DeleteEdgeContributionsRequest
 	14,  // 20: graph.v1.MutationOp.replicated_receipt_edge_contribution_delete:type_name -> graph.v1.ReplicatedReceiptEdgeContributionDelete
 	10,  // 21: graph.v1.MutationOp.edge_create_effect:type_name -> graph.v1.EdgeCreateEffect
 	8,   // 22: graph.v1.MutationOp.graph_mutation:type_name -> graph.v1.ReplicatedGraphMutation
-	69,  // 23: graph.v1.ReplicatedGraphMutationItem.original:type_name -> graph.v1.GraphMutationItem
-	70,  // 24: graph.v1.ReplicatedGraphMutationItem.receipt:type_name -> graph.v1.MutationReceipt
+	71,  // 23: graph.v1.ReplicatedGraphMutationItem.original:type_name -> graph.v1.GraphMutationItem
+	72,  // 24: graph.v1.ReplicatedGraphMutationItem.receipt:type_name -> graph.v1.MutationReceipt
 	22,  // 25: graph.v1.GraphMutationProjection.put_vertex:type_name -> graph.v1.ReplicatedPutVertex
 	6,   // 26: graph.v1.ReplicatedGraphMutation.items:type_name -> graph.v1.ReplicatedGraphMutationItem
 	7,   // 27: graph.v1.ReplicatedGraphMutation.projection:type_name -> graph.v1.GraphMutationProjection
-	71,  // 28: graph.v1.EdgeCreateEffectItem.original:type_name -> graph.v1.Edge
-	72,  // 29: graph.v1.EdgeCreateEffectItem.outcome:type_name -> graph.v1.CreateEdgeOutcome
-	70,  // 30: graph.v1.EdgeCreateEffectItem.receipt:type_name -> graph.v1.MutationReceipt
+	73,  // 28: graph.v1.EdgeCreateEffectItem.original:type_name -> graph.v1.Edge
+	74,  // 29: graph.v1.EdgeCreateEffectItem.outcome:type_name -> graph.v1.CreateEdgeOutcome
+	72,  // 30: graph.v1.EdgeCreateEffectItem.receipt:type_name -> graph.v1.MutationReceipt
 	9,   // 31: graph.v1.EdgeCreateEffect.items:type_name -> graph.v1.EdgeCreateEffectItem
-	73,  // 32: graph.v1.ReplicatedReceiptEdgeDeleteItem.key:type_name -> graph.v1.EdgeKey
-	70,  // 33: graph.v1.ReplicatedReceiptEdgeDeleteItem.receipt:type_name -> graph.v1.MutationReceipt
-	74,  // 34: graph.v1.ReplicatedReceiptEdgeDelete.tombstone_expiration:type_name -> google.protobuf.Timestamp
+	75,  // 32: graph.v1.ReplicatedReceiptEdgeDeleteItem.key:type_name -> graph.v1.EdgeKey
+	72,  // 33: graph.v1.ReplicatedReceiptEdgeDeleteItem.receipt:type_name -> graph.v1.MutationReceipt
+	76,  // 34: graph.v1.ReplicatedReceiptEdgeDelete.tombstone_expiration:type_name -> google.protobuf.Timestamp
 	11,  // 35: graph.v1.ReplicatedReceiptEdgeDelete.items:type_name -> graph.v1.ReplicatedReceiptEdgeDeleteItem
-	75,  // 36: graph.v1.ReplicatedReceiptEdgeContributionDeleteItem.key:type_name -> graph.v1.EdgeContributionKey
-	70,  // 37: graph.v1.ReplicatedReceiptEdgeContributionDeleteItem.receipt:type_name -> graph.v1.MutationReceipt
-	74,  // 38: graph.v1.ReplicatedReceiptEdgeContributionDelete.tombstone_expiration:type_name -> google.protobuf.Timestamp
+	77,  // 36: graph.v1.ReplicatedReceiptEdgeContributionDeleteItem.key:type_name -> graph.v1.EdgeContributionKey
+	72,  // 37: graph.v1.ReplicatedReceiptEdgeContributionDeleteItem.receipt:type_name -> graph.v1.MutationReceipt
+	76,  // 38: graph.v1.ReplicatedReceiptEdgeContributionDelete.tombstone_expiration:type_name -> google.protobuf.Timestamp
 	13,  // 39: graph.v1.ReplicatedReceiptEdgeContributionDelete.items:type_name -> graph.v1.ReplicatedReceiptEdgeContributionDeleteItem
-	76,  // 40: graph.v1.ReplicatedReceiptVertexPutItem.original:type_name -> graph.v1.Vertex
-	70,  // 41: graph.v1.ReplicatedReceiptVertexPutItem.receipt:type_name -> graph.v1.MutationReceipt
+	78,  // 40: graph.v1.ReplicatedReceiptVertexPutItem.original:type_name -> graph.v1.Vertex
+	72,  // 41: graph.v1.ReplicatedReceiptVertexPutItem.receipt:type_name -> graph.v1.MutationReceipt
 	22,  // 42: graph.v1.ReplicatedReceiptVertexPutItem.accepted:type_name -> graph.v1.ReplicatedPutVertex
 	15,  // 43: graph.v1.ReplicatedReceiptVertexPut.items:type_name -> graph.v1.ReplicatedReceiptVertexPutItem
-	70,  // 44: graph.v1.ReplicatedReceiptVertexDeleteItem.receipt:type_name -> graph.v1.MutationReceipt
-	74,  // 45: graph.v1.ReplicatedReceiptVertexDelete.tombstone_expiration:type_name -> google.protobuf.Timestamp
+	72,  // 44: graph.v1.ReplicatedReceiptVertexDeleteItem.receipt:type_name -> graph.v1.MutationReceipt
+	76,  // 45: graph.v1.ReplicatedReceiptVertexDelete.tombstone_expiration:type_name -> google.protobuf.Timestamp
 	17,  // 46: graph.v1.ReplicatedReceiptVertexDelete.items:type_name -> graph.v1.ReplicatedReceiptVertexDeleteItem
-	71,  // 47: graph.v1.ReplicatedReceiptEdgeAddItem.original:type_name -> graph.v1.Edge
-	70,  // 48: graph.v1.ReplicatedReceiptEdgeAddItem.receipt:type_name -> graph.v1.MutationReceipt
+	73,  // 47: graph.v1.ReplicatedReceiptEdgeAddItem.original:type_name -> graph.v1.Edge
+	72,  // 48: graph.v1.ReplicatedReceiptEdgeAddItem.receipt:type_name -> graph.v1.MutationReceipt
 	19,  // 49: graph.v1.ReplicatedReceiptEdgeAdd.items:type_name -> graph.v1.ReplicatedReceiptEdgeAddItem
-	76,  // 50: graph.v1.ReplicatedPutVertex.live:type_name -> graph.v1.Vertex
+	78,  // 50: graph.v1.ReplicatedPutVertex.live:type_name -> graph.v1.Vertex
 	21,  // 51: graph.v1.ReplicatedPutVertex.causal_barrier:type_name -> graph.v1.VertexCausalBarrier
 	22,  // 52: graph.v1.ReplicatedPutVertices.entries:type_name -> graph.v1.ReplicatedPutVertex
-	71,  // 53: graph.v1.ReplicatedPutEdge.live:type_name -> graph.v1.Edge
+	73,  // 53: graph.v1.ReplicatedPutEdge.live:type_name -> graph.v1.Edge
 	24,  // 54: graph.v1.ReplicatedPutEdge.causal_barrier:type_name -> graph.v1.EdgeCausalBarrier
 	25,  // 55: graph.v1.ReplicatedPutEdges.entries:type_name -> graph.v1.ReplicatedPutEdge
 	4,   // 56: graph.v1.Mutation.hlc:type_name -> graph.v1.HLCTimestamp
 	5,   // 57: graph.v1.Mutation.op:type_name -> graph.v1.MutationOp
-	74,  // 58: graph.v1.Mutation.tombstone_expiration:type_name -> google.protobuf.Timestamp
-	52,  // 59: graph.v1.SubscribeRequest.from_seq_per_origin:type_name -> graph.v1.SubscribeRequest.FromSeqPerOriginEntry
+	76,  // 58: graph.v1.Mutation.tombstone_expiration:type_name -> google.protobuf.Timestamp
+	54,  // 59: graph.v1.SubscribeRequest.from_seq_per_origin:type_name -> graph.v1.SubscribeRequest.FromSeqPerOriginEntry
 	0,   // 60: graph.v1.SubscribeRequest.projection:type_name -> graph.v1.SubscribeProjection
-	53,  // 61: graph.v1.IdentityCheckpoint.last_seq_per_origin:type_name -> graph.v1.IdentityCheckpoint.LastSeqPerOriginEntry
+	55,  // 61: graph.v1.IdentityCheckpoint.last_seq_per_origin:type_name -> graph.v1.IdentityCheckpoint.LastSeqPerOriginEntry
 	4,   // 62: graph.v1.IdentityChunk.hlc:type_name -> graph.v1.HLCTimestamp
 	1,   // 63: graph.v1.IdentityChunk.operation:type_name -> graph.v1.IdentityOperation
-	73,  // 64: graph.v1.IdentityChunk.edge_keys:type_name -> graph.v1.EdgeKey
+	75,  // 64: graph.v1.IdentityChunk.edge_keys:type_name -> graph.v1.EdgeKey
 	27,  // 65: graph.v1.SubscribeResponse.mutation:type_name -> graph.v1.Mutation
 	29,  // 66: graph.v1.SubscribeResponse.checkpoint:type_name -> graph.v1.IdentityCheckpoint
 	30,  // 67: graph.v1.SubscribeResponse.identity_chunk:type_name -> graph.v1.IdentityChunk
 	2,   // 68: graph.v1.SnapshotRequest.required_format:type_name -> graph.v1.SnapshotFormat
-	77,  // 69: graph.v1.SnapshotReceiptMetadata.active_policy:type_name -> graph.v1.ReceiptPolicy
-	50,  // 70: graph.v1.SnapshotReceiptMetadata.origin_cutoffs:type_name -> graph.v1.OriginState
-	77,  // 71: graph.v1.SnapshotReceiptMetadata.retired_policies:type_name -> graph.v1.ReceiptPolicy
-	54,  // 72: graph.v1.SnapshotHeader.cutoff_seq_per_origin:type_name -> graph.v1.SnapshotHeader.CutoffSeqPerOriginEntry
-	4,   // 73: graph.v1.SnapshotHeader.cutoff_hlc:type_name -> graph.v1.HLCTimestamp
-	2,   // 74: graph.v1.SnapshotHeader.format:type_name -> graph.v1.SnapshotFormat
-	33,  // 75: graph.v1.SnapshotHeader.receipt_metadata:type_name -> graph.v1.SnapshotReceiptMetadata
-	3,   // 76: graph.v1.SnapshotReceipt.kind:type_name -> graph.v1.SnapshotReceiptKind
-	36,  // 77: graph.v1.SnapshotReceipt.contribution:type_name -> graph.v1.SnapshotReceiptContribution
-	37,  // 78: graph.v1.SnapshotReceipt.resource:type_name -> graph.v1.SnapshotReceiptResource
-	76,  // 79: graph.v1.SnapshotVertex.vertex:type_name -> graph.v1.Vertex
-	4,   // 80: graph.v1.SnapshotVertex.hlc:type_name -> graph.v1.HLCTimestamp
-	4,   // 81: graph.v1.SnapshotVertexCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
-	74,  // 82: graph.v1.SnapshotEdgeContribution.expiration:type_name -> google.protobuf.Timestamp
-	4,   // 83: graph.v1.SnapshotEdgeContribution.hlc:type_name -> graph.v1.HLCTimestamp
-	74,  // 84: graph.v1.SnapshotEdgeDerivedAggregate.expiration:type_name -> google.protobuf.Timestamp
-	41,  // 85: graph.v1.SnapshotEdgeDerivedAggregate.adds:type_name -> graph.v1.SnapshotEdgeContribution
-	4,   // 86: graph.v1.SnapshotEdge.hlc:type_name -> graph.v1.HLCTimestamp
-	41,  // 87: graph.v1.SnapshotEdge.contributions:type_name -> graph.v1.SnapshotEdgeContribution
-	42,  // 88: graph.v1.SnapshotEdge.derived_aggregate:type_name -> graph.v1.SnapshotEdgeDerivedAggregate
-	4,   // 89: graph.v1.SnapshotEdgeCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
-	4,   // 90: graph.v1.SnapshotVertexTombstone.hlc:type_name -> graph.v1.HLCTimestamp
-	74,  // 91: graph.v1.SnapshotVertexTombstone.expiration:type_name -> google.protobuf.Timestamp
-	4,   // 92: graph.v1.SnapshotEdgeTombstone.hlc:type_name -> graph.v1.HLCTimestamp
-	74,  // 93: graph.v1.SnapshotEdgeTombstone.expiration:type_name -> google.protobuf.Timestamp
-	4,   // 94: graph.v1.SnapshotEdgeContributionTombstone.hlc:type_name -> graph.v1.HLCTimestamp
-	74,  // 95: graph.v1.SnapshotEdgeContributionTombstone.expiration:type_name -> google.protobuf.Timestamp
-	34,  // 96: graph.v1.SnapshotResponse.header:type_name -> graph.v1.SnapshotHeader
-	39,  // 97: graph.v1.SnapshotResponse.vertex:type_name -> graph.v1.SnapshotVertex
-	43,  // 98: graph.v1.SnapshotResponse.edge:type_name -> graph.v1.SnapshotEdge
-	35,  // 99: graph.v1.SnapshotResponse.footer:type_name -> graph.v1.SnapshotFooter
-	40,  // 100: graph.v1.SnapshotResponse.vertex_causal_barrier:type_name -> graph.v1.SnapshotVertexCausalBarrier
-	44,  // 101: graph.v1.SnapshotResponse.edge_causal_barrier:type_name -> graph.v1.SnapshotEdgeCausalBarrier
-	45,  // 102: graph.v1.SnapshotResponse.vertex_tombstone:type_name -> graph.v1.SnapshotVertexTombstone
-	46,  // 103: graph.v1.SnapshotResponse.edge_tombstone:type_name -> graph.v1.SnapshotEdgeTombstone
-	38,  // 104: graph.v1.SnapshotResponse.receipt:type_name -> graph.v1.SnapshotReceipt
-	47,  // 105: graph.v1.SnapshotResponse.edge_contribution_tombstone:type_name -> graph.v1.SnapshotEdgeContributionTombstone
-	4,   // 106: graph.v1.OriginState.last_hlc:type_name -> graph.v1.HLCTimestamp
-	50,  // 107: graph.v1.PeerStatusResponse.origins:type_name -> graph.v1.OriginState
-	2,   // 108: graph.v1.PeerStatusResponse.required_snapshot_format:type_name -> graph.v1.SnapshotFormat
-	28,  // 109: graph.v1.LanternReplicationService.Subscribe:input_type -> graph.v1.SubscribeRequest
-	32,  // 110: graph.v1.LanternReplicationService.Snapshot:input_type -> graph.v1.SnapshotRequest
-	49,  // 111: graph.v1.LanternReplicationService.PeerStatus:input_type -> graph.v1.PeerStatusRequest
-	31,  // 112: graph.v1.LanternReplicationService.Subscribe:output_type -> graph.v1.SubscribeResponse
-	48,  // 113: graph.v1.LanternReplicationService.Snapshot:output_type -> graph.v1.SnapshotResponse
-	51,  // 114: graph.v1.LanternReplicationService.PeerStatus:output_type -> graph.v1.PeerStatusResponse
-	112, // [112:115] is the sub-list for method output_type
-	109, // [109:112] is the sub-list for method input_type
-	109, // [109:109] is the sub-list for extension type_name
-	109, // [109:109] is the sub-list for extension extendee
-	0,   // [0:109] is the sub-list for field type_name
+	79,  // 69: graph.v1.SnapshotReceiptMetadata.active_policy:type_name -> graph.v1.ReceiptPolicy
+	52,  // 70: graph.v1.SnapshotReceiptMetadata.origin_cutoffs:type_name -> graph.v1.OriginState
+	79,  // 71: graph.v1.SnapshotReceiptMetadata.retired_policies:type_name -> graph.v1.ReceiptPolicy
+	34,  // 72: graph.v1.SnapshotReceiptMetadata.origin_section:type_name -> graph.v1.SnapshotOriginSection
+	56,  // 73: graph.v1.SnapshotHeader.cutoff_seq_per_origin:type_name -> graph.v1.SnapshotHeader.CutoffSeqPerOriginEntry
+	4,   // 74: graph.v1.SnapshotHeader.cutoff_hlc:type_name -> graph.v1.HLCTimestamp
+	2,   // 75: graph.v1.SnapshotHeader.format:type_name -> graph.v1.SnapshotFormat
+	33,  // 76: graph.v1.SnapshotHeader.receipt_metadata:type_name -> graph.v1.SnapshotReceiptMetadata
+	34,  // 77: graph.v1.SnapshotHeader.graph_origin_section:type_name -> graph.v1.SnapshotOriginSection
+	3,   // 78: graph.v1.SnapshotReceipt.kind:type_name -> graph.v1.SnapshotReceiptKind
+	38,  // 79: graph.v1.SnapshotReceipt.contribution:type_name -> graph.v1.SnapshotReceiptContribution
+	39,  // 80: graph.v1.SnapshotReceipt.resource:type_name -> graph.v1.SnapshotReceiptResource
+	78,  // 81: graph.v1.SnapshotVertex.vertex:type_name -> graph.v1.Vertex
+	4,   // 82: graph.v1.SnapshotVertex.hlc:type_name -> graph.v1.HLCTimestamp
+	4,   // 83: graph.v1.SnapshotVertexCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 84: graph.v1.SnapshotEdgeContribution.expiration:type_name -> google.protobuf.Timestamp
+	4,   // 85: graph.v1.SnapshotEdgeContribution.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 86: graph.v1.SnapshotEdgeDerivedAggregate.expiration:type_name -> google.protobuf.Timestamp
+	43,  // 87: graph.v1.SnapshotEdgeDerivedAggregate.adds:type_name -> graph.v1.SnapshotEdgeContribution
+	4,   // 88: graph.v1.SnapshotEdge.hlc:type_name -> graph.v1.HLCTimestamp
+	43,  // 89: graph.v1.SnapshotEdge.contributions:type_name -> graph.v1.SnapshotEdgeContribution
+	44,  // 90: graph.v1.SnapshotEdge.derived_aggregate:type_name -> graph.v1.SnapshotEdgeDerivedAggregate
+	4,   // 91: graph.v1.SnapshotEdgeCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
+	4,   // 92: graph.v1.SnapshotVertexTombstone.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 93: graph.v1.SnapshotVertexTombstone.expiration:type_name -> google.protobuf.Timestamp
+	4,   // 94: graph.v1.SnapshotEdgeTombstone.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 95: graph.v1.SnapshotEdgeTombstone.expiration:type_name -> google.protobuf.Timestamp
+	4,   // 96: graph.v1.SnapshotEdgeContributionTombstone.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 97: graph.v1.SnapshotEdgeContributionTombstone.expiration:type_name -> google.protobuf.Timestamp
+	36,  // 98: graph.v1.SnapshotResponse.header:type_name -> graph.v1.SnapshotHeader
+	41,  // 99: graph.v1.SnapshotResponse.vertex:type_name -> graph.v1.SnapshotVertex
+	45,  // 100: graph.v1.SnapshotResponse.edge:type_name -> graph.v1.SnapshotEdge
+	37,  // 101: graph.v1.SnapshotResponse.footer:type_name -> graph.v1.SnapshotFooter
+	42,  // 102: graph.v1.SnapshotResponse.vertex_causal_barrier:type_name -> graph.v1.SnapshotVertexCausalBarrier
+	46,  // 103: graph.v1.SnapshotResponse.edge_causal_barrier:type_name -> graph.v1.SnapshotEdgeCausalBarrier
+	47,  // 104: graph.v1.SnapshotResponse.vertex_tombstone:type_name -> graph.v1.SnapshotVertexTombstone
+	48,  // 105: graph.v1.SnapshotResponse.edge_tombstone:type_name -> graph.v1.SnapshotEdgeTombstone
+	40,  // 106: graph.v1.SnapshotResponse.receipt:type_name -> graph.v1.SnapshotReceipt
+	49,  // 107: graph.v1.SnapshotResponse.edge_contribution_tombstone:type_name -> graph.v1.SnapshotEdgeContributionTombstone
+	35,  // 108: graph.v1.SnapshotResponse.origin_chunk:type_name -> graph.v1.SnapshotOriginChunk
+	4,   // 109: graph.v1.OriginState.last_hlc:type_name -> graph.v1.HLCTimestamp
+	52,  // 110: graph.v1.PeerStatusResponse.origins:type_name -> graph.v1.OriginState
+	2,   // 111: graph.v1.PeerStatusResponse.required_snapshot_format:type_name -> graph.v1.SnapshotFormat
+	28,  // 112: graph.v1.LanternReplicationService.Subscribe:input_type -> graph.v1.SubscribeRequest
+	32,  // 113: graph.v1.LanternReplicationService.Snapshot:input_type -> graph.v1.SnapshotRequest
+	51,  // 114: graph.v1.LanternReplicationService.PeerStatus:input_type -> graph.v1.PeerStatusRequest
+	31,  // 115: graph.v1.LanternReplicationService.Subscribe:output_type -> graph.v1.SubscribeResponse
+	50,  // 116: graph.v1.LanternReplicationService.Snapshot:output_type -> graph.v1.SnapshotResponse
+	53,  // 117: graph.v1.LanternReplicationService.PeerStatus:output_type -> graph.v1.PeerStatusResponse
+	115, // [115:118] is the sub-list for method output_type
+	112, // [112:115] is the sub-list for method input_type
+	112, // [112:112] is the sub-list for extension type_name
+	112, // [112:112] is the sub-list for extension extendee
+	0,   // [0:112] is the sub-list for field type_name
 }
 
 func init() { file_graph_v1_replication_proto_init() }
@@ -5015,7 +5191,7 @@ func file_graph_v1_replication_proto_init() {
 		(*SubscribeResponse_Checkpoint)(nil),
 		(*SubscribeResponse_IdentityChunk)(nil),
 	}
-	file_graph_v1_replication_proto_msgTypes[44].OneofWrappers = []any{
+	file_graph_v1_replication_proto_msgTypes[46].OneofWrappers = []any{
 		(*SnapshotResponse_Header)(nil),
 		(*SnapshotResponse_Vertex)(nil),
 		(*SnapshotResponse_Edge)(nil),
@@ -5026,8 +5202,9 @@ func file_graph_v1_replication_proto_init() {
 		(*SnapshotResponse_EdgeTombstone)(nil),
 		(*SnapshotResponse_Receipt)(nil),
 		(*SnapshotResponse_EdgeContributionTombstone)(nil),
+		(*SnapshotResponse_OriginChunk)(nil),
 	}
-	file_graph_v1_replication_proto_msgTypes[45].OneofWrappers = []any{
+	file_graph_v1_replication_proto_msgTypes[47].OneofWrappers = []any{
 		(*PeerStatusRequest_ResponderOriginOnly)(nil),
 		(*PeerStatusRequest_Origin)(nil),
 	}
@@ -5037,7 +5214,7 @@ func file_graph_v1_replication_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_graph_v1_replication_proto_rawDesc), len(file_graph_v1_replication_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   51,
+			NumMessages:   53,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

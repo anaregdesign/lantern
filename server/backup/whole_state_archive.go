@@ -53,6 +53,7 @@ type wholeStateArchive struct {
 	Graph          []*pb.SnapshotResponse
 	graphSource    dataruntime.ReceiptBaselineGraphSource
 	activeSource   *dataruntime.SealedActiveReceiptSource
+	originSource   *dataruntime.SealedReceiptOriginSource
 	nativeIdentity bool
 	Receipts       mutationreceipt.Snapshot
 	Policy         mutationreceipt.Config
@@ -105,15 +106,41 @@ func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeSt
 	if a.activeSource != nil {
 		activeCount = a.activeSource.Count()
 	}
-	counts := []uint64{uint64(graphCount), activeCount, uint64(len(a.Origins))}
-	return writeArchiveSection(ctx, w, header.Bytes(), counts, func(visit func(byte, []byte) error) error {
-		return visitWholeStateArchiveRecords(ctx, a, visit)
+	originCount := uint64(len(a.Origins))
+	if a.originSource != nil {
+		originCount = a.originSource.Count()
+	}
+	counts := []uint64{uint64(graphCount), activeCount, originCount}
+	var streamedHeader *archiveStreamRecord
+	if a.hasCountedOriginHeader() {
+		var err error
+		streamedHeader, err = orderedOriginArchiveHeader(ctx, a.Graph[0], a.originSource)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return writeArchiveSectionWithHeader(ctx, w, header.Bytes(), counts, streamedHeader, func(visit func(byte, []byte) error) error {
+		return visitWholeStateArchiveRecordsAfterHeader(ctx, a, visit, streamedHeader != nil)
 	})
 }
 
 // writeArchiveSection emits one canonical section with a digest over its header
 // and body. The sink can be a hash when an installer only needs the identity.
 func writeArchiveSection(ctx context.Context, w io.Writer, header []byte, counts []uint64, records func(func(byte, []byte) error) error) (int, error) {
+	return writeArchiveSectionWithHeader(ctx, w, header, counts, nil, records)
+}
+
+// archiveStreamRecord projects the legacy first Graph record in bounded
+// fragments. The archive prefixes it with the same previously checked length.
+type archiveStreamRecord struct {
+	size  int
+	parts func(func([]byte) error) error
+}
+
+func writeArchiveSectionWithHeader(
+	ctx context.Context, w io.Writer, header []byte, counts []uint64, first *archiveStreamRecord,
+	records func(func(byte, []byte) error) error,
+) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -123,6 +150,32 @@ func writeArchiveSection(ctx context.Context, w io.Writer, header []byte, counts
 		return 0, err
 	}
 	size := len(header)
+	if first != nil {
+		var err error
+		size, err = checkedArchiveRecordSize(size, first.size)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeArchiveRecordPrefix(body, wholeStateGraphRecord, first.size); err != nil {
+			return 0, err
+		}
+		remaining := first.size
+		if err := first.parts(func(part []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(part) > remaining {
+				return wholeStateArchiveError("streamed Graph header exceeds its framed size")
+			}
+			remaining -= len(part)
+			return writeArchiveBytes(body, part)
+		}); err != nil {
+			return 0, err
+		}
+		if remaining != 0 {
+			return 0, wholeStateArchiveError("streamed Graph header is shorter than its framed size")
+		}
+	}
 	if err := records(func(kind byte, payload []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -155,13 +208,17 @@ func writeArchiveSection(ctx context.Context, w io.Writer, header []byte, counts
 }
 
 func writeArchiveRecordBytes(w io.Writer, kind byte, payload []byte) error {
-	var prefix [5]byte
-	prefix[0] = kind
-	binary.BigEndian.PutUint32(prefix[1:], uint32(len(payload)))
-	if err := writeArchiveBytes(w, prefix[:]); err != nil {
+	if err := writeArchiveRecordPrefix(w, kind, len(payload)); err != nil {
 		return err
 	}
 	return writeArchiveBytes(w, payload)
+}
+
+func writeArchiveRecordPrefix(w io.Writer, kind byte, size int) error {
+	var prefix [5]byte
+	prefix[0] = kind
+	binary.BigEndian.PutUint32(prefix[1:], uint32(size))
+	return writeArchiveBytes(w, prefix[:])
 }
 
 func writeArchiveBytes(w io.Writer, p []byte) error {
@@ -201,6 +258,15 @@ func validateWholeStateArchiveEncoding(ctx context.Context, a wholeStateArchive)
 // The visitor consumes each payload before returning. The graph encoder
 // reuses a single frame buffer across validation, digest and archive writes.
 func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, visit func(byte, []byte) error) error {
+	return visitWholeStateArchiveRecordsAfterHeader(ctx, a, visit, false)
+}
+
+func visitWholeStateArchiveRecordsAfterHeader(
+	ctx context.Context, a wholeStateArchive, visit func(byte, []byte) error, firstWritten bool,
+) error {
+	if a.hasCountedOriginHeader() != firstWritten {
+		return wholeStateArchiveError("counted Origin source requires its streamed Graph header")
+	}
 	var scratch []byte
 	writeGraphFrame := func(frame *pb.SnapshotResponse) error {
 		payload, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch[:0], frame)
@@ -217,8 +283,10 @@ func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, vis
 		return nil
 	}
 	if a.graphSource != nil {
-		if err := writeGraphFrame(a.Graph[0]); err != nil {
-			return err
+		if !firstWritten {
+			if err := writeGraphFrame(a.Graph[0]); err != nil {
+				return err
+			}
 		}
 		validateWire := validateArchiveGraphFrameWire
 		if a.nativeIdentity {
@@ -266,13 +334,31 @@ func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, vis
 			}
 		}
 	}
-	for _, origin := range a.Origins {
+	writeOrigin := func(origin dataruntime.OriginState) error {
 		payload := encodeArchiveOrigin(origin)
-		if err := visit(wholeStateOriginRecord, payload); err != nil {
-			return err
+		return visit(wholeStateOriginRecord, payload)
+	}
+	if a.originSource != nil {
+		for origin, err := range a.originSource.Rows(ctx) {
+			if err != nil {
+				return err
+			}
+			if err := writeOrigin(origin); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, origin := range a.Origins {
+			if err := writeOrigin(origin); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func (a wholeStateArchive) hasCountedOriginHeader() bool {
+	return a.originSource != nil && a.originSource.UsesCountedHeader()
 }
 
 // decodeWholeStateArchive returns no partial state. It rejects missing,
@@ -396,6 +482,9 @@ func validateWholeStateArchive(a wholeStateArchive) error {
 	if a.activeSource != nil && (a.graphSource == nil || !a.activeSource.Matches(a.graphSource, a.Receipts) ||
 		a.activeSource.Count() > uint64(a.Policy.MaxEntries)) {
 		return wholeStateArchiveError("active receipt source differs from its sealed cut")
+	}
+	if a.originSource != nil && (a.graphSource == nil || len(a.Origins) != 0 || !a.originSource.MatchesGraph(a.graphSource)) {
+		return wholeStateArchiveError("Origin source differs from its sealed cut")
 	}
 	validateReceipts := mutationreceipt.ValidateSnapshot
 	if a.graphSource != nil {

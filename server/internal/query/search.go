@@ -2,18 +2,12 @@ package query
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
 	"time"
 
-	"connectrpc.com/connect"
-
 	"github.com/anaregdesign/lantern/core/search"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
-	"google.golang.org/protobuf/proto"
 )
 
 // errSearchDisabled is the FAILED_PRECONDITION payload returned when the
@@ -59,7 +53,7 @@ type Observation struct {
 // clamped limit because the cache applies it after its liveness and prefix
 // filters. An empty or unanalysable query yields zero hits (not an error).
 // Prefix, when non-empty, scopes hits to vertices whose key carries it.
-func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest, reader Reader, observe func(Observation)) (*pb.SearchVerticesResponse, error) {
+func (s *Engine[Hit]) SearchVertices(ctx context.Context, in Request, reader Reader[Hit], reserveOutput func(uint64) error, observe func(Observation)) (Page[Hit], error) {
 	start := time.Now()
 	observation := searchObservationForRequest(in)
 	defer func() {
@@ -70,51 +64,51 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	}()
 	if err := ctx.Err(); err != nil {
 		observation.Outcome, observation.Reason = searchContextOutcome(err)
-		return nil, contextError(err)
+		return Page[Hit]{}, searchFailure(ContextFailure, err)
 	}
 	projection, opts, phrase, err := s.validateSearch(in, &observation)
 	if err != nil {
-		return nil, err
+		return Page[Hit]{}, err
 	}
-	limit := clampLimit(in.GetLimit(), s.limits.DefaultLimit, s.limits.MaxLimit)
+	limit := clampLimit(in.Limit, s.limits.DefaultLimit, s.limits.MaxLimit)
 	configFingerprint := s.ConfigFingerprint()
-	if len(in.GetCursor()) > 0 {
-		requestHash, hashErr := searchRequestHash(in, limit, projection)
+	if len(in.Cursor) > 0 {
+		requestHash, hashErr := in.cursorHash(limit, projection)
 		if hashErr != nil {
 			observation.Outcome, observation.Reason = "internal", "internal"
-			return nil, connect.NewError(connect.CodeInternal, hashErr)
+			return Page[Hit]{}, searchFailure(InternalFailure, hashErr)
 		}
-		var hits []*pb.SearchHit
+		var hits []Hit
 		var next []byte
 		var truncated, limited bool
 		var pageErr error
-		var reserve rpcwire.ResponseMaterialization
-		if projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
-			reserve = rpcwire.ResponseMaterializationFrom(ctx)
+		var reserve func(uint64) error
+		if projection == ProjectionFullVertex {
+			reserve = reserveOutput
 		}
 		if viewErr := reader.ReadPage(func() error {
-			hits, next, truncated, limited, pageErr = s.sessions.page(in.GetCursor(), requestHash, configFingerprint, int(limit), reserve)
+			hits, next, truncated, limited, pageErr = s.sessions.page(in.Cursor, requestHash, configFingerprint, int(limit), reserve)
 			return nil
 		}); viewErr != nil {
 			observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
-			return nil, viewErr
+			return Page[Hit]{}, viewErr
 		}
 		if pageErr != nil {
 			if failure := searchResponseAdmissionError(pageErr, &observation); failure != nil {
-				return nil, failure
+				return Page[Hit]{}, failure
 			}
 			switch {
 			case errors.Is(pageErr, errSearchCursorStale):
 				observation.Outcome, observation.Reason = "aborted", "cursor_stale"
-				return nil, StaleCursorError(pb.SearchErrorReason_SEARCH_CURSOR_STALE, pageErr)
+				return Page[Hit]{}, searchFailure(StaleCursor, pageErr)
 			default:
 				observation.Outcome, observation.Reason = "invalid_argument", "cursor_invalid"
-				return nil, InvalidCursorError(pb.SearchErrorReason_SEARCH_CURSOR_INVALID, pageErr)
+				return Page[Hit]{}, searchFailure(InvalidCursor, pageErr)
 			}
 		}
 		observation.Results = len(hits)
 		observation.Outcome, observation.Reason = "ok", "none"
-		return &pb.SearchVerticesResponse{
+		return Page[Hit]{
 			Hits:                hits,
 			NextCursor:          next,
 			EffectiveLimit:      limit,
@@ -130,7 +124,7 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	if s.gate != nil && !s.claimFreshSearchWait(ctx) {
 		if !s.gate.TryAcquire(1) {
 			observation.Outcome, observation.Reason = "resource_exhausted", "admission"
-			return nil, searchAdmissionSaturated()
+			return Page[Hit]{}, searchAdmissionSaturated()
 		}
 		defer s.gate.Release(1)
 	}
@@ -139,9 +133,13 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		retainedLimit = int(limit)
 	}
 	queryLimit := retainedLimit + 1
+	fullVertex := projection == ProjectionFullVertex
+	if !fullVertex {
+		reserveOutput = nil
+	}
 	captured, viewErr := reader.Capture(ctx, Spec{
-		Query:                 in.GetQuery(),
-		Prefix:                in.GetPrefix(),
+		Query:                 in.Query,
+		Prefix:                in.Prefix,
 		Limit:                 queryLimit,
 		FirstPageLimit:        int(limit),
 		ContinuationByteLimit: s.limits.MaxSessionBytes,
@@ -149,11 +147,12 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		Phrase:                phrase,
 		Budget:                s.limits.WorkBudget,
 		MaxQueryBytes:         s.limits.MaxQueryBytes,
-		FullVertex:            projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+		FullVertex:            fullVertex,
+		ReserveOutput:         reserveOutput,
 	})
 	if viewErr != nil {
 		observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
-		return nil, viewErr
+		return Page[Hit]{}, viewErr
 	}
 	hits := captured.Hits
 	observation.Stats = captured.Stats
@@ -161,26 +160,22 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	if err != nil {
 		if errors.Is(err, search.ErrIndexIncomplete) {
 			observation.Outcome, observation.Reason = "failed_precondition", "index_incomplete"
-			return nil, PreconditionError(pb.SearchErrorReason_SEARCH_INDEX_INCOMPLETE, err)
+			return Page[Hit]{}, searchFailure(IndexIncomplete, err)
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			observation.Outcome, observation.Reason = searchContextOutcome(err)
-			return nil, contextError(err)
+			return Page[Hit]{}, searchFailure(ContextFailure, err)
 		}
 		var exhausted *search.BudgetExceededError
 		if errors.As(err, &exhausted) {
 			observation.Outcome, observation.Reason = "resource_exhausted", string(exhausted.Kind)
-			return nil, ResourceError(
-				pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED,
-				string(exhausted.Kind),
-				err,
-			)
+			return Page[Hit]{}, &Failure{Kind: WorkBudgetExhausted, WorkKind: string(exhausted.Kind), Cause: err}
 		}
 		if failure := searchResponseAdmissionError(err, &observation); failure != nil {
-			return nil, failure
+			return Page[Hit]{}, failure
 		}
 		observation.Outcome, observation.Reason = "internal", "internal"
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return Page[Hit]{}, searchFailure(InternalFailure, err)
 	}
 	limited := captured.More || len(hits) > retainedLimit
 	if len(hits) > retainedLimit {
@@ -197,16 +192,16 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	var next []byte
 	continuationLimited := limited
 	if pageEnd < len(hits) {
-		requestHash, hashErr := searchRequestHash(in, limit, projection)
+		requestHash, hashErr := in.cursorHash(limit, projection)
 		if hashErr != nil {
 			observation.Outcome, observation.Reason = "internal", "internal"
-			return nil, connect.NewError(connect.CodeInternal, hashErr)
+			return Page[Hit]{}, searchFailure(InternalFailure, hashErr)
 		}
 		var admitted bool
 		next, admitted, err = s.sessions.create(requestHash, configFingerprint, hits, limited, pageEnd)
 		if err != nil {
 			observation.Outcome, observation.Reason = "internal", "internal"
-			return nil, connect.NewError(connect.CodeInternal, err)
+			return Page[Hit]{}, searchFailure(InternalFailure, err)
 		}
 		if !admitted {
 			continuationLimited = true
@@ -219,7 +214,7 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	} else {
 		observation.Reason = "none"
 	}
-	return &pb.SearchVerticesResponse{
+	return Page[Hit]{
 		Hits:                pageHits,
 		NextCursor:          next,
 		EffectiveLimit:      limit,
@@ -228,71 +223,62 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 	}, nil
 }
 
-// Preserve the transport budget's typed status rather than treating it as
-// cursor corruption or a backend Search failure.
+// Preserve the caller's response admission failure and its distinct telemetry.
 func searchResponseAdmissionError(err error, observation *Observation) error {
-	var status *connect.Error
+	var status *OutputRefusal
 	if !errors.As(err, &status) {
 		return nil
 	}
-	switch status.Code() {
-	case connect.CodeResourceExhausted, connect.CodeUnavailable:
-		observation.Outcome, observation.Reason = status.Code().String(), "admission"
-	case connect.CodeCanceled, connect.CodeDeadlineExceeded:
+	switch status.Outcome {
+	case OutputExhausted:
+		observation.Outcome, observation.Reason = "resource_exhausted", "admission"
+	case OutputUnavailable:
+		observation.Outcome, observation.Reason = "unavailable", "admission"
+	case OutputInterrupted:
 		observation.Outcome, observation.Reason = searchContextOutcome(err)
 	default:
 		return nil
 	}
-	return status
+	return status.Status
 }
 
-func normalizeSearchProjection(projection pb.SearchProjection) (pb.SearchProjection, error) {
+func normalizeSearchProjection(projection Projection) (Projection, error) {
 	switch projection {
-	case pb.SearchProjection_SEARCH_PROJECTION_UNSPECIFIED,
-		pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE:
-		return pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE, nil
-	case pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX:
+	case ProjectionDefault,
+		ProjectionKeyScore:
+		return ProjectionKeyScore, nil
+	case ProjectionFullVertex:
 		return projection, nil
 	default:
 		return 0, fmt.Errorf("search projection %d is not recognized", projection)
 	}
 }
 
-func searchRequestHash(in *pb.SearchVerticesRequest, limit uint32, projection pb.SearchProjection) ([32]byte, error) {
-	canonical := proto.Clone(in).(*pb.SearchVerticesRequest)
-	canonical.Cursor = nil
-	canonical.Limit = limit
-	canonical.Projection = projection
-	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(canonical)
-	if err != nil {
-		return [32]byte{}, fmt.Errorf("marshal search cursor request: %w", err)
+func searchObservationForRequest(in Request) Observation {
+	var o Options
+	if in.Options != nil {
+		o = *in.Options
 	}
-	return sha256.Sum256(raw), nil
-}
-
-func searchObservationForRequest(in *pb.SearchVerticesRequest) Observation {
-	o := in.GetOptions()
 	return Observation{
-		Mode:          searchModeLabel(o),
-		Phrase:        o.GetPhrase(),
-		Fuzziness:     o.GetFuzziness(),
-		PrefixTerms:   o.GetPrefixTerms(),
-		PrefixPresent: in.GetPrefix() != "",
+		Mode:          searchModeLabel(o.MatchMode),
+		Phrase:        o.Phrase,
+		Fuzziness:     o.Fuzziness,
+		PrefixTerms:   o.PrefixTerms,
+		PrefixPresent: in.Prefix != "",
 		Outcome:       "internal",
 		Reason:        "internal",
 	}
 }
 
-func searchModeLabel(o *pb.SearchOptions) string {
-	if o == nil || o.GetMatchMode() == pb.MatchMode_MATCH_MODE_UNSPECIFIED {
+func searchModeLabel(mode MatchMode) string {
+	switch mode {
+	case MatchDefault:
 		return "server"
-	}
-	switch o.GetMatchMode() {
-	case pb.MatchMode_MATCH_MODE_ANY:
+	case MatchAny:
 		return "any"
-	case pb.MatchMode_MATCH_MODE_ALL:
+	case MatchAll:
 		return "all"
-	case pb.MatchMode_MATCH_MODE_MIN_SHOULD:
+	case MatchMinShould:
 		return "min_should"
 	default:
 		return "unknown"
@@ -301,7 +287,7 @@ func searchModeLabel(o *pb.SearchOptions) string {
 
 // FuzzinessLabel bounds telemetry even when a request is rejected.
 func (o Observation) FuzzinessLabel() string {
-	if o.Fuzziness <= searchMaxFuzziness {
+	if o.Fuzziness <= MaxFuzziness {
 		return fmt.Sprintf("%d", o.Fuzziness)
 	}
 	return "other"
@@ -317,113 +303,68 @@ func searchContextOutcome(err error) (outcome, reason string) {
 // validateSearchOptions is the authoritative request-boundary decision table
 // for SearchOptions. It rejects values that the backend would otherwise ignore
 // or reinterpret, so every accepted field has one observable meaning (#1055).
-func validateSearchOptions(o *pb.SearchOptions) error {
+func validateSearchOptions(o *Options) error {
 	if o == nil {
 		return nil
 	}
-	switch o.GetMatchMode() {
-	case pb.MatchMode_MATCH_MODE_UNSPECIFIED,
-		pb.MatchMode_MATCH_MODE_ANY,
-		pb.MatchMode_MATCH_MODE_ALL,
-		pb.MatchMode_MATCH_MODE_MIN_SHOULD:
+	switch o.MatchMode {
+	case MatchDefault,
+		MatchAny,
+		MatchAll,
+		MatchMinShould:
 	default:
-		return fmt.Errorf("search match_mode %d is not recognized", o.GetMatchMode())
+		return fmt.Errorf("search match_mode %d is not recognized", o.MatchMode)
 	}
-	if o.GetMinShouldMatch() != 0 && o.GetMatchMode() != pb.MatchMode_MATCH_MODE_MIN_SHOULD {
+	if o.MinShouldMatch != 0 && o.MatchMode != MatchMinShould {
 		return errors.New("search min_should_match requires match_mode MATCH_MODE_MIN_SHOULD")
 	}
-	if o.GetFuzziness() > searchMaxFuzziness {
-		return fmt.Errorf("search fuzziness must be at most %d", searchMaxFuzziness)
+	if o.Fuzziness > MaxFuzziness {
+		return fmt.Errorf("search fuzziness must be at most %d", MaxFuzziness)
 	}
-	if !o.GetPhrase() {
+	if !o.Phrase {
 		return nil
 	}
-	if o.GetMatchMode() != pb.MatchMode_MATCH_MODE_UNSPECIFIED {
+	if o.MatchMode != MatchDefault {
 		return errors.New("search phrase cannot be combined with an explicit match_mode")
 	}
-	if o.GetMinShouldMatch() != 0 {
+	if o.MinShouldMatch != 0 {
 		return errors.New("search phrase cannot be combined with min_should_match")
 	}
-	if o.GetFuzziness() != 0 {
+	if o.Fuzziness != 0 {
 		return errors.New("search phrase cannot be combined with fuzziness")
 	}
-	if o.GetPrefixTerms() {
+	if o.PrefixTerms {
 		return errors.New("search phrase cannot be combined with prefix_terms")
 	}
 	return nil
 }
 
-// PreconditionError preserves typed search failures for queries and index writes.
-func PreconditionError(reason pb.SearchErrorReason, cause error) error {
-	err := connect.NewError(connect.CodeFailedPrecondition, cause)
-	detail, detailErr := rpcwire.BoundedErrorDetail(&pb.SearchErrorDetail{Reason: reason})
-	if detailErr != nil {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("marshal SearchErrorDetail: %w", detailErr))
-	}
-	err.AddDetail(detail)
-	return err
-}
-
-// ResourceError reports the bounded search work or index limit that failed.
-func ResourceError(reason pb.SearchErrorReason, workKind string, cause error) error {
-	err := connect.NewError(connect.CodeResourceExhausted, cause)
-	detail, detailErr := rpcwire.BoundedErrorDetail(&pb.SearchErrorDetail{Reason: reason, WorkKind: workKind})
-	if detailErr != nil {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("marshal SearchErrorDetail: %w", detailErr))
-	}
-	err.AddDetail(detail)
-	return err
-}
-
-// InvalidCursorError is shared with the outer authorized namespace cursor.
-func InvalidCursorError(reason pb.SearchErrorReason, cause error) error {
-	err := connect.NewError(connect.CodeInvalidArgument, cause)
-	detail, detailErr := rpcwire.BoundedErrorDetail(&pb.SearchErrorDetail{Reason: reason})
-	if detailErr != nil {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("marshal SearchErrorDetail: %w", detailErr))
-	}
-	err.AddDetail(detail)
-	return err
-}
-
-// StaleCursorError is shared with the outer authorized namespace cursor.
-func StaleCursorError(reason pb.SearchErrorReason, cause error) error {
-	err := connect.NewError(connect.CodeAborted, cause)
-	detail, detailErr := rpcwire.BoundedErrorDetail(&pb.SearchErrorDetail{Reason: reason})
-	if detailErr != nil {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("marshal SearchErrorDetail: %w", detailErr))
-	}
-	err.AddDetail(detail)
-	return err
-}
-
-func (s *Engine) validateSearch(in *pb.SearchVerticesRequest, observation *Observation) (pb.SearchProjection, search.MatchOptions, bool, error) {
-	if err := validateSearchOptions(in.GetOptions()); err != nil {
+func (s *Engine[Hit]) validateSearch(in Request, observation *Observation) (Projection, search.MatchOptions, bool, error) {
+	if err := validateSearchOptions(in.Options); err != nil {
 		observation.Outcome, observation.Reason = "invalid_argument", "invalid_options"
-		return 0, search.MatchOptions{}, false, connect.NewError(connect.CodeInvalidArgument, err)
+		return 0, search.MatchOptions{}, false, searchFailure(InvalidRequest, err)
 	}
-	projection, err := normalizeSearchProjection(in.GetProjection())
+	projection, err := normalizeSearchProjection(in.Projection)
 	if err != nil {
 		observation.Outcome, observation.Reason = "invalid_argument", "invalid_projection"
-		return 0, search.MatchOptions{}, false, connect.NewError(connect.CodeInvalidArgument, err)
+		return 0, search.MatchOptions{}, false, searchFailure(InvalidRequest, err)
 	}
 	if !s.limits.Enabled {
 		observation.Outcome, observation.Reason = "failed_precondition", "disabled"
-		return 0, search.MatchOptions{}, false, PreconditionError(pb.SearchErrorReason_SEARCH_DISABLED, errSearchDisabled)
+		return 0, search.MatchOptions{}, false, searchFailure(Disabled, errSearchDisabled)
 	}
-	if s.limits.MaxQueryBytes > 0 && len(in.GetQuery()) > s.limits.MaxQueryBytes {
-		observation.Stats.QueryBytes = int64(len(in.GetQuery()))
+	if s.limits.MaxQueryBytes > 0 && len(in.Query) > s.limits.MaxQueryBytes {
+		observation.Stats.QueryBytes = int64(len(in.Query))
 		observation.Outcome, observation.Reason = "resource_exhausted", "query_bytes"
-		return 0, search.MatchOptions{}, false, ResourceError(
-			pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED,
-			"query_bytes",
-			fmt.Errorf("search query exceeds %d bytes", s.limits.MaxQueryBytes),
-		)
+		return 0, search.MatchOptions{}, false, &Failure{
+			Kind: WorkBudgetExhausted, WorkKind: "query_bytes",
+			Cause: fmt.Errorf("search query exceeds %d bytes", s.limits.MaxQueryBytes),
+		}
 	}
-	opts, phrase := s.resolveSearchOptions(in.GetOptions())
+	opts, phrase := s.resolveSearchOptions(in.Options)
 	if phrase && !s.limits.PositionsEnabled {
 		observation.Outcome, observation.Reason = "failed_precondition", "positions_disabled"
-		return 0, search.MatchOptions{}, false, PreconditionError(pb.SearchErrorReason_SEARCH_POSITIONS_DISABLED, errSearchPositionsDisabled)
+		return 0, search.MatchOptions{}, false, searchFailure(PositionsDisabled, errSearchPositionsDisabled)
 	}
 	return projection, opts, phrase, nil
 }
@@ -435,33 +376,20 @@ func (s *Engine) validateSearch(in *pb.SearchVerticesRequest, observation *Obser
 // zero fuzziness or false prefix_terms means off, so a client can turn any
 // option off. validateSearchOptions has already rejected combinations the core
 // backend cannot compose.
-func (s *Engine) resolveSearchOptions(o *pb.SearchOptions) (search.MatchOptions, bool) {
+func (s *Engine[Hit]) resolveSearchOptions(o *Options) (search.MatchOptions, bool) {
 	if o == nil {
 		return search.MatchOptions{Mode: s.limits.DefaultMode, MinShouldMatch: int(s.limits.DefaultMinShould)}, false
 	}
 	opts := search.MatchOptions{
-		Mode:           matchModeFromPB(o.GetMatchMode(), s.limits.DefaultMode),
-		MinShouldMatch: int(o.GetMinShouldMatch()),
-		Fuzziness:      int(o.GetFuzziness()),
-		PrefixTerms:    o.GetPrefixTerms(),
+		Mode:           resolveMatchMode(o.MatchMode, s.limits.DefaultMode),
+		MinShouldMatch: int(o.MinShouldMatch),
+		Fuzziness:      int(o.Fuzziness),
+		PrefixTerms:    o.PrefixTerms,
 	}
 	if opts.Mode == search.MatchMinShould && opts.MinShouldMatch == 0 {
 		opts.MinShouldMatch = int(s.limits.DefaultMinShould)
 	}
-	return opts, o.GetPhrase()
-}
-
-// contextError preserves the request's cancellation cause while assigning the
-// Connect code used by the public search contract.
-func contextError(err error) error {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return connect.NewError(connect.CodeCanceled, err)
-	case errors.Is(err, context.DeadlineExceeded):
-		return connect.NewError(connect.CodeDeadlineExceeded, err)
-	default:
-		return err
-	}
+	return opts, o.Phrase
 }
 
 func clampLimit(requested, def, maximum uint32) uint32 {

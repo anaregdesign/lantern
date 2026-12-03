@@ -641,7 +641,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 		return err
 	}
 	defer db.requestReclamation()
-	chunk := generationWriter{id: id}
+	// replaceRows already holds the writer gate. Use the same chunk owner as
+	// Snapshot staging without reacquiring the gate or retaining a large-row arena.
+	chunk := newGenerationBatch(ctx, id, 512, 1<<20, func(writer *generationWriter) error {
+		return db.apply(&writer.batch)
+	})
 	write := func(oldKey, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -655,17 +659,10 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 				return nil
 			}
 		}
-		if chunk.batch.Len() >= 512 || chunk.bytes+uint64(len(oldKey))+uint64(len(value))+48 > 1<<20 && chunk.batch.Len() != 0 {
-			if err := db.apply(&chunk.batch); err != nil {
-				return err
-			}
-			chunk.batch.Reset()
-			chunk.bytes = 0
-		}
 		key := bytes.Clone(oldKey)
 		binary.BigEndian.PutUint64(key[1:9], id)
 		chunk.Put(key, value)
-		return chunk.err
+		return chunk.Err()
 	}
 	readEdit, stop := iter.Pull2(p.sorter.Rows())
 	defer stop()
@@ -707,7 +704,7 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 	if err := writeEditsBefore(""); err != nil {
 		return err
 	}
-	if err := db.apply(&chunk.batch); err != nil {
+	if err := chunk.Flush(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

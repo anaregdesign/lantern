@@ -15,9 +15,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache/lru"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -42,9 +39,10 @@ type searchSessionWorkspace struct {
 // index generation cursor is intentionally not used: the production churn
 // scenario mutates the index hundreds of times per second, which would make a
 // strict cursor stale between virtually every pair of pages (#1065).
-type searchSessionStore struct {
+type searchSessionStore[Hit comparable] struct {
+	hits      HitOwnership[Hit]
 	workspace *searchSessionWorkspace
-	sessions  *lru.Cache[string, *searchSessionEntry] // nil after retirement
+	sessions  *lru.Cache[string, *searchSessionEntry[Hit]] // nil after retirement
 
 	ttl      time.Duration
 	maxHits  int
@@ -56,10 +54,10 @@ type searchSessionStore struct {
 }
 
 // Entries and their owned hit payloads are immutable after insertion.
-type searchSessionEntry struct {
+type searchSessionEntry[Hit comparable] struct {
 	id          string
 	requestHash [32]byte
-	hits        []*pb.SearchHit
+	hits        []Hit
 	firstOffset int
 	limited     bool
 	expiresAt   time.Time
@@ -75,10 +73,11 @@ type searchCursorPayload struct {
 	ExpiresUnixNano     int64  `json:"x"`
 }
 
-func newSearchSessionStore(limits Limits, workspace *searchSessionWorkspace) *searchSessionStore {
-	store := &searchSessionStore{
+func newSearchSessionStore[Hit comparable](limits Limits, workspace *searchSessionWorkspace, hits HitOwnership[Hit]) *searchSessionStore[Hit] {
+	store := &searchSessionStore[Hit]{
+		hits:      hits,
 		workspace: workspace,
-		sessions:  lru.New[string, *searchSessionEntry](limits.MaxSessions, uint64(max(limits.MaxSessionBytes, 0))),
+		sessions:  lru.New[string, *searchSessionEntry[Hit]](limits.MaxSessions, uint64(max(limits.MaxSessionBytes, 0))),
 		ttl:       limits.CursorTTL,
 		maxHits:   limits.MaxSessionHits,
 		maxBytes:  limits.MaxSessionBytes,
@@ -95,7 +94,7 @@ func newSearchSessionStore(limits Limits, workspace *searchSessionWorkspace) *se
 	return store
 }
 
-func (s *searchSessionStore) maxRetainedHits() int {
+func (s *searchSessionStore[Hit]) maxRetainedHits() int {
 	if s == nil {
 		return 0
 	}
@@ -104,7 +103,7 @@ func (s *searchSessionStore) maxRetainedHits() int {
 
 // create takes ownership of the hits after the first page on success.
 // Admission charges the complete ranked window, including the first page.
-func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint string, hits []*pb.SearchHit, limited bool, firstOffset int) (cursor []byte, admitted bool, err error) {
+func (s *searchSessionStore[Hit]) create(requestHash [32]byte, configFingerprint string, hits []Hit, limited bool, firstOffset int) (cursor []byte, admitted bool, err error) {
 	if s == nil || firstOffset <= 0 || firstOffset >= len(hits) {
 		return nil, false, nil
 	}
@@ -112,13 +111,14 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		return nil, false, errors.New("search cursor signing key unavailable")
 	}
 	var size int64
+	var empty Hit
 	count := 0
 	for _, hit := range hits {
-		if hit == nil {
+		if hit == empty {
 			continue
 		}
 		count++
-		hitBytes := SearchSessionHitBytes(hit)
+		hitBytes := s.hits.Bytes(hit)
 		if count > s.maxHits || hitBytes > s.maxBytes-size {
 			return nil, false, nil
 		}
@@ -128,10 +128,10 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		return nil, false, nil
 	}
 	defer s.releaseSessionPublication(size)
-	owned := make([]*pb.SearchHit, 0, count-firstOffset)
+	owned := make([]Hit, 0, count-firstOffset)
 	skipped := 0
 	for _, hit := range hits {
-		if hit == nil {
+		if hit == empty {
 			continue
 		}
 		if skipped < firstOffset {
@@ -145,7 +145,7 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		return nil, false, fmt.Errorf("mint search session id: %w", err)
 	}
 	now := s.now()
-	entry := &searchSessionEntry{
+	entry := &searchSessionEntry[Hit]{
 		id:          base64.RawURLEncoding.EncodeToString(idBytes),
 		requestHash: requestHash,
 		hits:        owned,
@@ -175,7 +175,7 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 
 // page validates a continuation before touching the result snapshot, then
 // returns owned hit clones so direct in-process callers cannot mutate the LRU.
-func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFingerprint string, limit int, reserve rpcwire.ResponseMaterialization) (hits []*pb.SearchHit, next []byte, truncated, limited bool, err error) {
+func (s *searchSessionStore[Hit]) page(cursor []byte, requestHash [32]byte, configFingerprint string, limit int, reserve func(uint64) error) (hits []Hit, next []byte, truncated, limited bool, err error) {
 	if s == nil || limit <= 0 {
 		return nil, nil, false, false, errSearchCursorInvalid
 	}
@@ -209,7 +209,7 @@ func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFin
 
 // Acquire the clone slot before retaining any hit pointers. Queued readers
 // keep no evicted sessions alive, and create/remove never wait for a clone.
-func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int, reserve rpcwire.ResponseMaterialization) (hits []*pb.SearchHit, more, limited bool, err error) {
+func (s *searchSessionStore[Hit]) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int, reserve func(uint64) error) (hits []Hit, more, limited bool, err error) {
 	s.workspace.pageCloneMu.Lock()
 	defer s.workspace.pageCloneMu.Unlock()
 
@@ -240,7 +240,7 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 		const shellBytes = uint64(2 << 10)
 		bytes := shellBytes
 		for _, hit := range page {
-			bytes += 2*uint64(SearchSessionHitBytes(hit)) + shellBytes
+			bytes += 2*uint64(s.hits.Bytes(hit)) + shellBytes
 		}
 		if err := reserve(bytes); err != nil {
 			s.workspace.mu.Unlock()
@@ -256,12 +256,12 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 	s.workspace.mu.Unlock()
 
 	for i, hit := range hits {
-		hits[i] = proto.Clone(hit).(*pb.SearchHit)
+		hits[i] = s.hits.Clone(hit)
 	}
 	return hits, more, limited, nil
 }
 
-func (s *searchSessionStore) payload(entry *searchSessionEntry, offset int, configFingerprint string) searchCursorPayload {
+func (s *searchSessionStore[Hit]) payload(entry *searchSessionEntry[Hit], offset int, configFingerprint string) searchCursorPayload {
 	return searchCursorPayload{
 		Version:             searchCursorVersion,
 		SessionID:           entry.id,
@@ -273,7 +273,7 @@ func (s *searchSessionStore) payload(entry *searchSessionEntry, offset int, conf
 	}
 }
 
-func (s *searchSessionStore) encode(payload searchCursorPayload) ([]byte, error) {
+func (s *searchSessionStore[Hit]) encode(payload searchCursorPayload) ([]byte, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal search cursor: %w", err)
@@ -286,7 +286,7 @@ func (s *searchSessionStore) encode(payload searchCursorPayload) ([]byte, error)
 	return []byte(encodedPayload + "." + encodedSignature), nil
 }
 
-func (s *searchSessionStore) decode(cursor []byte) (searchCursorPayload, error) {
+func (s *searchSessionStore[Hit]) decode(cursor []byte) (searchCursorPayload, error) {
 	if len(cursor) == 0 || len(cursor) > maxSearchCursorSize {
 		return searchCursorPayload{}, fmt.Errorf("%w: empty or oversized", errSearchCursorInvalid)
 	}
@@ -317,19 +317,19 @@ func (s *searchSessionStore) decode(cursor []byte) (searchCursorPayload, error) 
 	return payload, nil
 }
 
-func (s *searchSessionStore) purgeExpiredLocked(now time.Time) {
-	s.sessions.DeleteIf(func(_ string, entry *searchSessionEntry) bool {
+func (s *searchSessionStore[Hit]) purgeExpiredLocked(now time.Time) {
+	s.sessions.DeleteIf(func(_ string, entry *searchSessionEntry[Hit]) bool {
 		return !entry.expiresAt.After(now)
 	})
 }
 
-func (s *searchSessionStore) retire() {
+func (s *searchSessionStore[Hit]) retire() {
 	s.workspace.mu.Lock()
 	s.sessions = nil
 	s.workspace.mu.Unlock()
 }
 
-func (s *searchSessionStore) remove(id string) {
+func (s *searchSessionStore[Hit]) remove(id string) {
 	s.workspace.mu.Lock()
 	if s.sessions != nil {
 		s.sessions.Delete(id)
@@ -337,7 +337,7 @@ func (s *searchSessionStore) remove(id string) {
 	s.workspace.mu.Unlock()
 }
 
-func (s *searchSessionStore) reserveSessionPublication(size int64) bool {
+func (s *searchSessionStore[Hit]) reserveSessionPublication(size int64) bool {
 	s.workspace.mu.Lock()
 	defer s.workspace.mu.Unlock()
 	if s.sessions == nil || size > s.maxBytes-s.workspace.publishingBytes {
@@ -347,7 +347,7 @@ func (s *searchSessionStore) reserveSessionPublication(size int64) bool {
 	return true
 }
 
-func (s *searchSessionStore) releaseSessionPublication(size int64) {
+func (s *searchSessionStore[Hit]) releaseSessionPublication(size int64) {
 	s.workspace.mu.Lock()
 	s.workspace.publishingBytes -= size
 	s.workspace.mu.Unlock()

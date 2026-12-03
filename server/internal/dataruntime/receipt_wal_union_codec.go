@@ -2,12 +2,68 @@ package dataruntime
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 )
+
+const graphEffectIndexBytes = 4
+
+// ordinaryGraphEffectRecordSize checks the same graph and accepted-effect
+// layout as the WAL writer without materializing the discarded record.
+func ordinaryGraphEffectRecordSize(op mutationlog.MutationOp) (int, error) {
+	var mutation *pb.Mutation
+	var name string
+	var fixedSize, itemSize, count int
+	switch e := op.(type) {
+	case *graphPutEffectEnvelope:
+		if err := validateGraphPutEffectEnvelope(e); err != nil {
+			return 0, err
+		}
+		mutation = e.Mutation
+		name, fixedSize, itemSize, count = "Put", graphPutEffectWALHeaderSize, graphPutEffectWALItemSize, len(e.Accepted)
+	case *graphAddEffectEnvelope:
+		if e != nil && e.receiptBearing() {
+			return 0, walwire.Invalidf("ordinary graph Add cannot carry receipt evidence")
+		}
+		if err := validateGraphAddEffectEnvelope(e); err != nil {
+			return 0, err
+		}
+		mutation = e.graphOnly
+		name, fixedSize, itemSize, count = "Add", graphAddEffectWALHeaderSize, graphEffectIndexBytes, len(e.AcceptedIndexes)
+	case *graphDeleteEffectEnvelope:
+		if err := validateGraphDeleteEffectEnvelope(e); err != nil {
+			return 0, err
+		}
+		mutation = e.Mutation
+		name, fixedSize, itemSize, count = "Delete", graphDeleteEffectWALHeaderSize, graphEffectIndexBytes, len(e.AcceptedIndexes)
+	default:
+		return 0, walwire.Invalidf("unexpected ordinary graph effect type %T", op)
+	}
+	graphSize, err := walwire.GraphEncodedSize(mutation, validateReceiptWALGraph)
+	if err != nil {
+		return 0, err
+	}
+	size, err := graphEffectBodySize(name, graphSize, fixedSize, itemSize, count)
+	if err != nil {
+		return 0, err
+	}
+	return walwire.RecordHeaderSize + size, nil
+}
+
+func graphEffectBodySize(name string, graphSize, fixedSize, itemSize, count int) (int, error) {
+	if uint64(graphSize) > math.MaxUint32 || uint64(count) > math.MaxUint32 {
+		return 0, walwire.Invalidf("graph %s effect exceeds relay record limit", name)
+	}
+	size := uint64(graphSize) + uint64(fixedSize) + uint64(itemSize)*uint64(count)
+	if size > walwire.MaxRecordBytes-walwire.RecordHeaderSize {
+		return 0, walwire.Invalidf("graph %s effect exceeds relay record limit", name)
+	}
+	return int(size), nil
+}
 
 // encodeReceiptWALUnion encodes a standalone relay envelope and rejects
 // operations with missing accepted-effect evidence.
