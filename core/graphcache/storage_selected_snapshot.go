@@ -152,6 +152,7 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	if err != nil {
 		return err
 	}
+	readsSettledEdgeBarriers := c.storage.readsSettledEdgeBarrierPoints
 	var omitEdgeDeadlines bool
 	if s.replayVertices != nil {
 		err = s.replayVertices.complete(ctx, view, omitConnected)
@@ -166,6 +167,8 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	}
 	if s.replayVertices == nil {
 		c.storage.omitsSettledEdgeTombstoneDeadlines = omitEdgeDeadlines
+		c.storage.readsSettledEdgeBarrierPoints = readsSettledEdgeBarriers && !s.candidate.storage.recoveryExpired &&
+			previous.Edge.Certified() && published.Edge.Certified() && c.readsCertifiedServingEdgeFloorsLocked()
 	}
 	completed = true
 	return nil

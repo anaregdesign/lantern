@@ -359,6 +359,9 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	if c.storage == nil {
 		return
 	}
+	// Whole-state publication can install locally normalized D3. Only an
+	// exact witnessed replacement can retain the durable point election.
+	c.storage.readsSettledEdgeBarrierPoints = false
 	if len(c.storage.pendingContributionDeletes) != 0 {
 		_ = c.storage.fence(fmt.Errorf("%w: graph selection left a pending contribution writer", graphstore.ErrGenerationChanged))
 		return

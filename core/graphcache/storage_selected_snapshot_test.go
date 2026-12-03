@@ -43,6 +43,8 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			}
 			at := time.Now().UTC()
 			pair := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			elapsedPair := graphstore.EdgeKey[string]{Tail: pair.Head, Head: pair.Tail}
+			barrierOnly := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "barrier", Head: "only"}
 			stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
 			original := graphstore.Vertex[string]{Value: "old", HLC: stamp}
 			head := graphstore.Vertex[string]{Value: "head", HLC: stamp, Expiration: at.Add(time.Hour)}
@@ -51,6 +53,7 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 					rows.PutVertex(w, gen, pair.Tail, tail),
 					rows.PutVertex(w, gen, pair.Head, head),
 					putTestResetEdge(rows, w, gen, pair, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 3}),
+					rows.PutFloor(w, gen, barrierOnly, graphstore.Floor{HLC: stamp}),
 					rows.MarkSourceOrder(w, gen),
 					rows.MarkIncomingEdgeIndex(w, gen),
 				)
@@ -89,6 +92,7 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
+			graph.storage.readsSettledEdgeBarrierPoints = true
 			if graph.vertices.Count() != 1 {
 				t.Fatal("certified startup retained the permanent descriptor")
 			}
@@ -135,7 +139,10 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 						return err
 					}
 					if tc.elapsedVertex {
-						return rows.PutVertex(w, gen, "zz-elapsed", graphstore.Vertex[string]{Value: "expired", HLC: stamp, Expiration: at})
+						return errors.Join(
+							rows.PutVertex(w, gen, "zz-elapsed", graphstore.Vertex[string]{Value: "expired", HLC: stamp, Expiration: at}),
+							putTestResetEdge(rows, w, gen, elapsedPair, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}),
+						)
 					}
 					return nil
 				}); err != nil {
@@ -163,7 +170,8 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
 				func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
 			stage.Abort()
-			if view != nil || selected || !errors.Is(err, refused) || graph.vertices != before || graph.StorageError() != nil {
+			if view != nil || selected || !errors.Is(err, refused) || graph.vertices != before || graph.StorageError() != nil ||
+				!graph.storage.readsSettledEdgeBarrierPoints {
 				t.Fatalf("refused selector altered projection: %v/%t/%v", view, selected, err)
 			}
 			stage, err = begin()
@@ -220,6 +228,27 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			}
 			if !tc.legacyWitness && graph.AppliedTombstoneWitnesses() != published {
 				t.Fatal("Graph locks released before acknowledging the selected witnesses")
+			}
+			wantPointReads := !tc.replay && !tc.legacyWitness && !tc.elapsedVertex
+			if graph.storage.readsSettledEdgeBarrierPoints != wantPointReads {
+				t.Fatalf("selected D3 point election = %t, want %t", graph.storage.readsSettledEdgeBarrierPoints, wantPointReads)
+			}
+			if wantPointReads {
+				delete(graph.edgeCausalBarriers, EdgeKey[string]{Tail: barrierOnly.Tail, Head: barrierOnly.Head})
+				graph.mu.Lock()
+				state := graph.edgeCausalStateLocked(barrierOnly.Tail, barrierOnly.Head)
+				graph.mu.Unlock()
+				if state.unavailable || state.barrier != stamp {
+					t.Fatalf("replacement lost the certified D3 point: %+v", state)
+				}
+			}
+			if tc.elapsedVertex {
+				graph.mu.Lock()
+				state := graph.edgeCausalStateLocked(elapsedPair.Tail, elapsedPair.Head)
+				graph.mu.Unlock()
+				if state.unavailable || state.barrier != stamp {
+					t.Fatalf("normalized replacement lost the applied Edge floor: %+v", state)
+				}
 			}
 		})
 	}
