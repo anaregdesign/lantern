@@ -471,7 +471,7 @@ func (s *Executor) storedEdgePrefixDeleteGraphLocked(ctx context.Context, in *pb
 		return nil, edgePrefixPendingOrder{}
 	}
 	floorFree := s.tombstoneTTL <= 0
-	if (floorFree && s.runtime.ReceiptsEnabled()) ||
+	if (floorFree && s.runtime.ReceiptsEnabled() && !graph.UsesSettledUnprojectedEdgeHeaders()) ||
 		((floorFree || pending.maskAbsences || pending.hasAdd) && !graph.AppliedTombstoneWitnesses().Edge.Certified()) {
 		return nil, edgePrefixPendingOrder{}
 	}
