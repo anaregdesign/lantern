@@ -21,9 +21,6 @@ const (
 	// pprCtxCheckInterval bounds cancellation latency both between pushes and
 	// while scanning a high-degree adjacency row.
 	pprCtxCheckInterval = 256
-	// pprQueueCompactThreshold avoids retaining a grow-only queue backing
-	// array after most of its entries have been consumed.
-	pprQueueCompactThreshold = 1024
 )
 
 // PPRWorkBudget bounds actual forward-push work, independently of response
@@ -110,14 +107,38 @@ func EdgesFromSlice[S comparable](edges []Edge[S]) iter.Seq2[Edge[S], error] {
 	}
 }
 
+// PageRankWorkspace lets callers admit retained keys and FIFO backing before
+// they allocate. ReserveState is called once for each retained key.
+// ResizeQueue is called while both the old and new backing can coexist.
+type PageRankWorkspace[S comparable] struct {
+	ReserveState func(S) error
+	ResizeQueue  func(oldSlots, newSlots int) error
+}
+
 // PushPageRank estimates PageRank from seed using ordered adjacency rows.
 // Callers supply normalized parameters and work limits. The reader receives
 // a charge callback to account for edge work before returning its row.
 func PushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon float64, budget PPRWorkBudget, maxStates int, read func(S, func(uint64) error) (Row[S], error)) (map[S]float64, error) {
+	return PushPageRankWithWorkspace(ctx, seed, alpha, epsilon, budget, maxStates, read, PageRankWorkspace[S]{})
+}
+
+// PushPageRankWithWorkspace also admits the solver's growing retained state.
+func PushPageRankWithWorkspace[S comparable](ctx context.Context, seed S, alpha, epsilon float64, budget PPRWorkBudget, maxStates int, read func(S, func(uint64) error) (Row[S], error), workspace PageRankWorkspace[S]) (map[S]float64, error) {
+	if workspace.ReserveState != nil {
+		if err := workspace.ReserveState(seed); err != nil {
+			return nil, err
+		}
+	}
+	var queue pageRankQueue[S]
+	if err := queue.push(seed, workspace.ResizeQueue); err != nil {
+		return nil, err
+	}
 	p := make(map[S]float64)
-	residual := map[S]float64{seed: 1}
-	queue := []S{seed}
-	inQueue := map[S]bool{seed: true}
+	type state struct {
+		residual float64
+		queued   bool
+	}
+	states := map[S]state{seed: {residual: 1, queued: true}}
 	pushes, touchedEdges := 0, 0
 	budgetError := func() *PPRWorkBudgetExceededError {
 		return &PPRWorkBudgetExceededError{Budget: budget, Pushes: pushes, TouchedEdges: touchedEdges}
@@ -137,21 +158,11 @@ func PushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon floa
 		}
 		return nil
 	}
-	compactQueue := func(qi int) ([]S, int) {
-		if qi < pprQueueCompactThreshold || qi*2 < len(queue) {
-			return queue, qi
-		}
-		active := append([]S(nil), queue[qi:]...)
-		return active, 0
-	}
-
-	for qi := 0; qi < len(queue); {
-		tail := queue[qi]
-		var zero S
-		queue[qi] = zero
-		qi++
-		inQueue[tail] = false
-		mass := residual[tail]
+	for queue.count != 0 {
+		tail := queue.pop()
+		current := states[tail]
+		current.queued = false
+		mass := current.residual
 
 		row, err := read(tail, visit)
 		if err != nil {
@@ -160,13 +171,13 @@ func PushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon floa
 		// Use a degree floor of 1 for sinks. Drain their alpha share into
 		// the result, so a nontrivial residual is not stranded forever.
 		if mass < epsilon*float64(max(row.Degree, 1)) {
-			queue, qi = compactQueue(qi)
+			states[tail] = current
 			continue
 		}
 		if pushes >= budget.MaxPushes {
 			return nil, budgetError()
 		}
-		residual[tail] = 0
+		states[tail] = state{}
 		p[tail] += alpha * mass
 		if row.Weight > 0 {
 			spread := (1 - alpha) * mass
@@ -174,16 +185,26 @@ func PushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon floa
 				if err != nil {
 					return nil, err
 				}
-				if maxStates > 0 && len(residual) >= maxStates {
-					if _, exists := residual[edge.Head]; !exists {
+				head := edge.Head
+				next, exists := states[head]
+				if !exists {
+					if maxStates > 0 && len(states) >= maxStates {
 						return nil, ErrRetainedStateLimit
 					}
+					if workspace.ReserveState != nil {
+						if err := workspace.ReserveState(head); err != nil {
+							return nil, err
+						}
+					}
 				}
-				residual[edge.Head] += spread * (edge.Weight / row.Weight)
-				if !inQueue[edge.Head] {
-					queue = append(queue, edge.Head)
-					inQueue[edge.Head] = true
+				next.residual += spread * (edge.Weight / row.Weight)
+				if !next.queued {
+					if err := queue.push(head, workspace.ResizeQueue); err != nil {
+						return nil, err
+					}
+					next.queued = true
 				}
+				states[head] = next
 			}
 		}
 
@@ -193,7 +214,43 @@ func PushPageRank[S comparable](ctx context.Context, seed S, alpha, epsilon floa
 				return nil, err
 			}
 		}
-		queue, qi = compactQueue(qi)
 	}
 	return p, nil
+}
+
+// A FIFO needs backing only for simultaneously pending keys. Repeated pushes
+// reuse the vacated slots without copying or retaining consumed keys.
+type pageRankQueue[S comparable] struct {
+	keys         []S
+	first, count int
+}
+
+func (q *pageRankQueue[S]) push(key S, reserve func(oldSlots, newSlots int) error) error {
+	if q.count == len(q.keys) {
+		if len(q.keys) > math.MaxInt/2 {
+			return ErrRetainedStateLimit
+		}
+		capacity := max(1, len(q.keys)*2)
+		if reserve != nil {
+			if err := reserve(len(q.keys), capacity); err != nil {
+				return err
+			}
+		}
+		keys := make([]S, capacity)
+		copied := copy(keys, q.keys[q.first:])
+		copy(keys[copied:], q.keys[:q.first])
+		q.keys, q.first = keys, 0
+	}
+	q.keys[(q.first+q.count)%len(q.keys)] = key
+	q.count++
+	return nil
+}
+
+func (q *pageRankQueue[S]) pop() S {
+	key := q.keys[q.first]
+	var zero S
+	q.keys[q.first] = zero
+	q.first = (q.first + 1) % len(q.keys)
+	q.count--
+	return key
 }

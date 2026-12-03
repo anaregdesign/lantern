@@ -159,15 +159,55 @@ func (r *Traversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix str
 	return row, nil
 }
 
+// Account for the retained key, residual state and potential result-mass
+// entry (including map overhead and table growth). FIFO slots are charged
+// separately against the actual selected capacity.
+const (
+	storedPPRStateBytes    = 256
+	storedPPRQueueKeyBytes = 16 // two native words on 64-bit builds
+)
+
+func storedPushWorkspace(ctx context.Context, reserve func(peak, retained uint64) error) traversal.PageRankWorkspace[string] {
+	if reserve == nil {
+		return traversal.PageRankWorkspace[string]{}
+	}
+	var statesBytes, queueBytes uint64
+	charge := func(peak, retained uint64) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return reserve(peak, retained)
+	}
+	return traversal.PageRankWorkspace[string]{
+		ReserveState: func(key string) error {
+			next := statesBytes + storedPPRStateBytes + uint64(len(key))
+			if err := charge(next+queueBytes, next+queueBytes); err != nil {
+				return err
+			}
+			statesBytes = next
+			return nil
+		},
+		ResizeQueue: func(oldSlots, newSlots int) error {
+			oldBytes, newBytes := uint64(oldSlots)*storedPPRQueueKeyBytes, uint64(newSlots)*storedPPRQueueKeyBytes
+			retained := statesBytes + newBytes
+			if err := charge(retained+oldBytes, retained); err != nil {
+				return err
+			}
+			queueBytes = newBytes
+			return nil
+		},
+	}
+}
+
 func (r *Traversal[V]) pageRankMass(ctx context.Context, seed, headPrefix string, alpha, epsilon float64) (map[string]float64, map[string]storedPPRRow, error) {
 	if err := r.loadTopology(); err != nil {
 		return nil, nil, err
 	}
 	// Scope these rows to this exact cut, weighting, head prefix and ACL.
 	cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}
-	mass, err := traversal.PushPageRank(ctx, seed, alpha, epsilon, r.budget, r.budget.MaxPushes, func(tail string, visit func(uint64) error) (traversal.Row[string], error) {
+	mass, err := traversal.PushPageRankWithWorkspace(ctx, seed, alpha, epsilon, r.budget, r.budget.MaxPushes, func(tail string, visit func(uint64) error) (traversal.Row[string], error) {
 		return r.readPageRankRow(ctx, tail, headPrefix, visit, &cache)
-	})
+	}, storedPushWorkspace(ctx, r.reservePushWork))
 	if err == traversal.ErrRetainedStateLimit {
 		err = &storedTraversalBudgetError{storedTraversalVertices, r.budget.MaxPushes}
 	}

@@ -16,15 +16,24 @@ const (
 type illuminateMaterialization struct {
 	reserve     rpcwire.ResponseMaterialization
 	vertexBytes uint64
+	pushBytes   uint64
 }
 
 func (m *illuminateMaterialization) reserveVertex(encodedBytes uint64) error {
 	const factor = vertexRetainedFactor + vertexFetchFactor
-	return m.reserve(m.vertexBytes + illuminateDecodedVertexShellBytes + factor*encodedBytes)
+	return m.reserve(m.vertexBytes + m.pushBytes + illuminateDecodedVertexShellBytes + factor*encodedBytes)
 }
 
 func (m *illuminateMaterialization) retainVertex(encodedBytes uint64) {
 	m.vertexBytes += illuminateDecodedVertexShellBytes + vertexRetainedFactor*encodedBytes
+}
+
+func (m *illuminateMaterialization) reservePushWorkspace(peak, retained uint64) error {
+	if err := m.reserve(m.vertexBytes + peak); err != nil {
+		return err
+	}
+	m.pushBytes = retained
+	return nil
 }
 
 func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb.Vertex]) error {

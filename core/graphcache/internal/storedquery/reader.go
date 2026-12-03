@@ -71,6 +71,7 @@ type Traversal[V any] struct {
 
 	reserveVertexRead func(uint64) error
 	retainVertexRead  func(uint64)
+	reservePushWork   func(peak, retained uint64) error
 }
 
 // NewTraversal binds traversal to the caller-owned cut and admitted scope.
@@ -142,6 +143,13 @@ func (r *Traversal[V]) loadTopology() error {
 // Reads still use the same row budget, attachment verification and liveness.
 func (r *Traversal[V]) WithVertexMaterialization(reserve func(uint64) error, retain func(uint64)) {
 	r.reserveVertexRead, r.retainVertexRead = reserve, retain
+}
+
+// WithPushWorkspace lends the caller's aggregate admission to the shared
+// forward-push solver. A growth can temporarily hold both FIFO backings.
+// The caller retains its high water after that allocation stops being live.
+func (r *Traversal[V]) WithPushWorkspace(reserve func(peak, retained uint64) error) {
+	r.reservePushWork = reserve
 }
 
 func (r *Traversal[V]) vertex(key string) (V, bool, error) {

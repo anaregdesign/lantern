@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -132,5 +133,29 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 	}
 	if _, err := reader.readPageRankRow(ctx, "small", "", visit, &cache); err != nil || len(cache.rows) != maxStoredPPRRows {
 		t.Fatalf("out of cache rows: %d retained rows, %v", len(cache.rows), err)
+	}
+}
+
+func TestStoredPushWorkspaceChargesOldAndNewFIFO(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var got [][2]uint64
+	work := storedPushWorkspace(ctx, func(peak, retained uint64) error {
+		got = append(got, [2]uint64{peak, retained})
+		return nil
+	})
+	if err := errors.Join(work.ReserveState("seed"), work.ResizeQueue(0, 1), work.ReserveState("head"), work.ResizeQueue(1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	seed := uint64(storedPPRStateBytes + len("seed"))
+	two := seed + storedPPRStateBytes + uint64(len("head"))
+	slot := uint64(storedPPRQueueKeyBytes)
+	want := [][2]uint64{{seed, seed}, {seed + slot, seed + slot}, {two + slot, two + slot}, {two + 3*slot, two + 2*slot}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("forward-push reservations = %v, want %v", got, want)
+	}
+	cancel()
+	if err := work.ReserveState("next"); !errors.Is(err, context.Canceled) || len(got) != len(want) {
+		t.Fatalf("canceled workspace reached the request owner: %v/%v", err, got)
 	}
 }

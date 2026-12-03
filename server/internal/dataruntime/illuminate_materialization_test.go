@@ -3,10 +3,12 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
@@ -56,5 +58,68 @@ func TestStoredIlluminateMaterializationUsesWinningAttempt(t *testing.T) {
 	want := illuminateDecodedVertexShellBytes + vertexRetainedFactor*encoded + vertexPositionBytes + illuminateWireItemShellBytes
 	if reservations[2] != want {
 		t.Fatalf("response assembly recharged the payload or missed its shell: got %d, want %d", reservations[2], want)
+	}
+}
+
+func TestStoredIlluminateForwardPushBorrowsRequestWorkspace(t *testing.T) {
+	ctx := t.Context()
+	_, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	const seed, head = "seed", "head"
+	old, newer := bytes.Repeat([]byte{1}, 32<<10), bytes.Repeat([]byte{2}, 64<<10)
+	put := func(value []byte) error {
+		_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: seed, Value: &pb.Vertex_Bytes{Bytes: value}}})
+		return err
+	}
+	if err := put(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: seed, Head: head, Weight: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.IlluminateRequest{Seed: seed, Params: &pb.IlluminateRequest_Ppr{Ppr: &pb.PprParams{TopN: 1}}}
+	var retry []uint64
+	response, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(n uint64) error {
+		retry = append(retry, n)
+		if len(retry) == 2 {
+			// The admitted seed was read, and this attempt is about to
+			// allocate the solver state. Replace its pinned predecessor.
+			return put(newer)
+		}
+		return nil
+	}), request)
+	if err != nil || len(response.GetGraph().GetVertices()) != 2 || len(response.GetGraph().GetEdges()) != 1 {
+		t.Fatalf("retry of stored PPR: %v/%v", response, err)
+	}
+	for _, vertex := range response.GetGraph().GetVertices() {
+		if vertex.GetKey() == seed && !bytes.Equal(vertex.GetBytes(), newer) {
+			t.Fatal("retry returned the predecessor Vertex")
+		}
+	}
+	var fresh []uint64
+	if _, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(n uint64) error {
+		fresh = append(fresh, n)
+		return nil
+	}), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh) < 6 || len(retry) <= len(fresh) || !slices.Equal(retry[len(retry)-len(fresh):], fresh) {
+		t.Fatalf("discarded solver state leaked into the replacement: retry %v fresh %v", retry, fresh)
+	}
+	refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("forward-push workspace unavailable"))
+	for _, request := range []*pb.IlluminateRequest{
+		request,
+		{Seed: seed, Params: &pb.IlluminateRequest_Community{Community: &pb.LocalCommunityParams{MaxSize: 2}}},
+	} {
+		calls := 0
+		response, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+			calls++
+			if calls == 2 {
+				return refusal
+			}
+			return nil
+		}), request)
+		if response != nil || !errors.Is(err, refusal) || calls != 2 {
+			t.Fatalf("%T rejected solver returned partial result or continued work: %v/%v, calls %d", request.GetParams(), response, err, calls)
+		}
 	}
 }
