@@ -225,12 +225,12 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 		return nil, false, false, fmt.Errorf("%w: session evicted or expired", errSearchCursorStale)
 	}
 	// The signed offset is absolute in the original ranked window.
-	start := payload.Offset - entry.firstOffset
 	if entry.requestHash != requestHash || entry.expiresAt.UnixNano() != payload.ExpiresUnixNano ||
-		payload.Offset < entry.firstOffset || start >= len(entry.hits) {
+		payload.Offset < entry.firstOffset || payload.Offset >= entry.firstOffset+len(entry.hits) {
 		s.workspace.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session position mismatch", errSearchCursorInvalid)
 	}
+	start := payload.Offset - entry.firstOffset
 	end := min(start+limit, len(entry.hits))
 	// Pin just this page. Eviction can release all its other hits during cloning.
 	hits = slices.Clone(entry.hits[start:end])
