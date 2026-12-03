@@ -377,48 +377,10 @@ func (db *DB) reclaimMarkerEnd(ctx context.Context) ([]byte, error) {
 	return upper, ctx.Err()
 }
 
-const reclaimMarkerPageSize = 64
-
 func (db *DB) reclaimMarkedGenerations(ctx context.Context, upper []byte) error {
-	lower := []byte{'M'}
-	var page [reclaimMarkerPageSize]uint64
+	pass := reclaimPass{db: db, upper: upper}
 	for {
-		ids := page[:0]
-		// A keys-only iterator borrows Tarp's index without pinning DATA.
-		// End the iterator before any write so its index view is no longer held.
-		for key, err := range db.raw.KeysRange(ctx, lower, upper) {
-			if err != nil {
-				return err
-			}
-			if len(key) != 9 {
-				return ErrInvalidManifest
-			}
-			ids = append(ids, binary.BigEndian.Uint64(key[1:]))
-			if len(ids) == len(page) {
-				break
-			}
-		}
-		for _, id := range ids {
-			if err := db.reclaimGeneration(ctx, id); err != nil {
-				return err
-			}
-		}
-		if len(ids) < len(page) {
-			return ctx.Err()
-		}
-		// Resume after exactly this key, including any invalid extension.
-		lower = append(generationMarker(ids[len(ids)-1]), 0)
-	}
-}
-
-func (db *DB) reclaimGeneration(ctx context.Context, id uint64) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		db.mu.Lock()
-		done, err := db.reclaimChunk(ctx, id)
-		db.mu.Unlock()
+		done, err := pass.step(ctx)
 		if done || err != nil {
 			return err
 		}
@@ -485,9 +447,10 @@ func (db *DB) StartMaintenance() {
 	db.StartMaintenanceWithApplicationTurn(nil)
 }
 
-// StartMaintenanceWithApplicationTurn also runs one application maintenance
-// turn on each idle tick. The caller must bound the work and honor cancellation.
-// The turn runs outside the GraphStore writer lock and shares its lifecycle.
+// StartMaintenanceWithApplicationTurn also runs application maintenance on
+// periodic ticks between reclaim chunks. The turn runs outside the GraphStore
+// writer lock and shares its lifecycle. The caller must bound the work and
+// honor cancellation.
 func (db *DB) StartMaintenanceWithApplicationTurn(turn func(context.Context)) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -517,27 +480,14 @@ func (db *DB) reclaimLoop(ctx context.Context, initial layoutSample, turn func(c
 	defer ticker.Stop()
 	const minLayoutInputBytes = 128 << 20
 	layout := newLayoutSchedule(initial, time.Now(), 2*time.Minute, minLayoutInputBytes)
-	for {
-		select {
-		case <-ctx.Done():
+	runReclaimWorker(ctx, db.reclaimSignal, ticker.C, db.startReclaimPass, func() {
+		if ctx.Err() != nil {
 			return
-		case <-ticker.C:
-			if turn != nil && ctx.Err() == nil {
-				turn(ctx)
-			}
-			// Reclamation can delay delivery. Date the actual observation.
-			db.maintainKeyOrder(ctx, time.Now(), &layout)
-			continue
-		case <-db.reclaimSignal:
 		}
-		if err := db.Reclaim(ctx); err != nil && ctx.Err() == nil {
-			// Disk space may be restored independently of new foreground work.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Minute):
-				db.requestReclamation()
-			}
+		if turn != nil {
+			turn(ctx)
 		}
-	}
+		// Date the actual observation after the application turn.
+		db.maintainKeyOrder(ctx, time.Now(), &layout)
+	})
 }
