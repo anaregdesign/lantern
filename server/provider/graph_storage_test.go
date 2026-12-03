@@ -66,6 +66,9 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRT()
+	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() || rt.GraphStore().CommittedRevision() != 1 {
+		t.Fatal("fresh provider did not elect durable topology at bootstrap")
+	}
 	if _, err := rt.GraphCache().SnapshotCausalBarriersContext(t.Context()); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
 		t.Fatalf("fresh Edge D3 cut must borrow certified rows: %v", err)
 	}
@@ -104,6 +107,9 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if reopened.NodeID() != id {
 		t.Fatal("restart changed node identity")
 	}
+	if !reopened.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("relay trimming changed the reopened provider's topology authority")
+	}
 	if _, err := reopened.GraphCache().SnapshotCausalBarriersContext(t.Context()); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {
 		t.Fatalf("reopened Edge D3 cut must borrow certified rows: %v", err)
 	}
@@ -133,6 +139,10 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	}
 	if _, barriers := reopened.GraphCache().CausalBarrierCounts(); barriers != 0 {
 		t.Fatalf("cleared Edge D3 still occupies %d live barriers", barriers)
+	}
+	edge, err := primary.GetEdge(ctx, &pb.GetEdgeRequest{Tail: pair.Tail, Head: pair.Head})
+	if err != nil || edge.GetEdge().GetWeight() != 3 || reopened.GraphCache().EdgeCount() != 1 {
+		t.Fatalf("published durable Edge = %v/%v, count %d", edge, err, reopened.GraphCache().EdgeCount())
 	}
 	if pinned, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || pinned != before {
 		t.Fatalf("later Edge Put changed the old pinned D3 = %+v/%v", pinned, err)
