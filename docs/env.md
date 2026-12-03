@@ -28,8 +28,9 @@ Snapshot keeps its independent bounded transport contract.
 In OFF mode, public API and browser Data requests reserve decoding credit
 before the handler reads the body. They share up to eight requests and 2 GiB
 of capacity for input buffers, decoding, response encoding and compression.
-Stored `GetVertex` and `GetVertices` also reserve from this pool before
-fetching Vertex attachments and making duplicate result copies.
+Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before
+fetching Vertex attachments. Point reads also reserve before making
+duplicate result copies.
 Each response reserves credit based on its uncompressed encoding size before
 encoding starts. The request retains its largest reservations through HTTP
 handler return. If Connect compresses a message, the configured send limit

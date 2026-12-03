@@ -28,6 +28,23 @@ func projectedBounds(prefix []byte, lower, upper string) scanBounds {
 // LiveVertexRange walks headers in order. Keys-only consumers never read
 // attachments. Value consumers verify both families on the same cut.
 func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse, keysOnly bool, now time.Time) iter.Seq2[VertexEntry[K, V], error] {
+	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, keysOnly, now, nil)
+}
+
+// LiveVertexRangeWithReadCharge produces full values in the same order as
+// LiveVertexRange. Before fetching each indexed attachment, including elapsed
+// rows, it gives the caller the matching header from that same cut. A refusal
+// ends the scan without fetching the attachment. Successful reads still verify
+// the pair before evaluating liveness or decoding the value.
+func (r *Rows[K, V]) LiveVertexRangeWithReadCharge(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse bool, now time.Time,
+	charge func(K, VertexHeader) error,
+) iter.Seq2[VertexEntry[K, V], error] {
+	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, false, now, charge)
+}
+
+func (r *Rows[K, V]) liveVertexRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse, keysOnly bool, now time.Time,
+	charge func(K, VertexHeader) error,
+) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
 		var zero VertexEntry[K, V]
 		rangeBounds := func(family byte, p []byte) (scanBounds, error) {
@@ -42,7 +59,7 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lo
 			return bounds, nil
 		}
 		if !keysOnly {
-			for row, err := range r.vertexRecordsInBounds(ctx, cut.snapshot, cut.generation, reverse, nil, rangeBounds) {
+			for row, err := range r.vertexRecordsInBounds(ctx, cut.snapshot, cut.generation, reverse, nil, rangeBounds, charge) {
 				if err != nil {
 					yield(zero, err)
 					return

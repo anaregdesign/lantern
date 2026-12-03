@@ -25,7 +25,7 @@ const (
 	publicDataEncodingScratch    = 1 << 20
 )
 
-// publicDataAdmission owns OFF data decode and response encoder reservations
+// publicDataAdmission owns OFF data decode and response reservations
 // through handler return. Browser and API requests share the same pool.
 type publicDataAdmission struct {
 	mu           sync.Mutex
@@ -69,7 +69,7 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		// Connect's codecs and buffer pools belong to this HTTP request's
 		// handler, as does the reservation they borrow.
 		switch req.URL.Path {
-		case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure:
+		case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure, graphv1connect.LanternServiceScanVerticesProcedure:
 			req = req.WithContext(rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization))
 		}
 		newDataRPCHandler(req.URL.Path, svc, owned...).ServeHTTP(w, req)

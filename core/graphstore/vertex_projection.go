@@ -130,15 +130,19 @@ func matchVertexAttachment(header VertexHeader, data []byte) (Vertex[[]byte], er
 }
 
 func matchVertexPair(attachment, header tarp.Entry, prefixBytes int) (Vertex[[]byte], error) {
-	if len(attachment.Key) <= prefixBytes || len(header.Key) <= prefixBytes ||
-		!bytes.Equal(attachment.Key[prefixBytes:], header.Key[prefixBytes:]) {
-		return Vertex[[]byte]{}, fmt.Errorf("%w: mismatched Vertex header key", ErrInvalidRow)
-	}
-	proof, err := parseVertexHeader(header.Value)
+	proof, err := matchVertexHeader(attachment.Key, header, prefixBytes)
 	if err != nil {
 		return Vertex[[]byte]{}, err
 	}
 	return matchVertexAttachment(proof, attachment.Value)
+}
+
+func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int) (VertexHeader, error) {
+	if len(attachmentKey) <= prefixBytes || len(header.Key) <= prefixBytes ||
+		!bytes.Equal(attachmentKey[prefixBytes:], header.Key[prefixBytes:]) {
+		return VertexHeader{}, fmt.Errorf("%w: mismatched Vertex header key", ErrInvalidRow)
+	}
+	return parseVertexHeader(header.Value)
 }
 
 // ScanRange reads DATA directly. Use the ordered key iterator and the same
@@ -203,13 +207,13 @@ func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *ta
 			}
 		}
 		return prefixBounds(prefix), nil
-	})
+	}, nil)
 }
 
-// Scan each family once on the same snapshot. Keeping the narrow header as
-// the pulled iterator avoids holding two large payloads while advancing it.
+// Pair ordered keys from each family on the same snapshot. Keeping the header
+// as the pulled iterator avoids holding two large payloads while advancing it.
 func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
-	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error),
+	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), charge func(K, VertexHeader) error,
 ) iter.Seq2[verifiedVertexRecord[K], error] {
 	return func(yield func(verifiedVertexRecord[K], error) bool) {
 		var zero verifiedVertexRecord[K]
@@ -237,7 +241,17 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 		metadataRows := r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper, options...), includes)
 		next, stop := iter.Pull2(metadataRows)
 		defer stop()
-		for row, err := range snap.ScanRange(ctx, vertices.lower, vertices.upper, options...) {
+		attachments := snap.ScanRange(ctx, vertices.lower, vertices.upper, options...)
+		if charge != nil {
+			attachments = func(yield func(tarp.Entry, error) bool) {
+				for key, err := range snap.KeysRange(ctx, vertices.lower, vertices.upper, options...) {
+					if !yield(tarp.Entry{Key: key}, err) || err != nil {
+						return
+					}
+				}
+			}
+		}
+		for row, err := range attachments {
 			if err != nil {
 				yield(zero, err)
 				return
@@ -259,7 +273,23 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 				yield(zero, fmt.Errorf("%w: missing vertex projection", ErrInvalidRow))
 				return
 			}
-			vertex, err := matchVertexPair(row, meta, len(first))
+			header, err := matchVertexHeader(row.Key, meta, len(first))
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if charge != nil {
+				if err := charge(k, header); err != nil {
+					yield(zero, err)
+					return
+				}
+				row.Value, err = scanVertexAttachment(ctx, snap, row.Key)
+				if err != nil {
+					yield(zero, err)
+					return
+				}
+			}
+			vertex, err := matchVertexAttachment(header, row.Value)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -276,6 +306,16 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 			yield(zero, fmt.Errorf("%w: unowned vertex projection", ErrInvalidRow))
 		}
 	}
+}
+
+// Read the one admitted key through the same authoritative DATA scan as an
+// uncharged range. A cached point value is insufficient for this validation.
+func scanVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key []byte) ([]byte, error) {
+	upper := append(bytes.Clone(key), 0)
+	for row, err := range snap.ScanRange(ctx, key, upper) {
+		return row.Value, err
+	}
+	return nil, fmt.Errorf("%w: missing indexed Vertex attachment", ErrInvalidRow)
 }
 
 func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], includes func(K) bool) iter.Seq2[tarp.Entry, error] {

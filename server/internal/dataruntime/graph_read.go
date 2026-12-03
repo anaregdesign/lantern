@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -274,6 +275,9 @@ func (r graphRead) visitEdgePositions(ctx context.Context, keys []graphcache.Edg
 // vertexPage gives emit ownership of each decoded or copied Vertex.
 func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit int, reverse, keysOnly bool, emit func(string, *pb.Vertex)) (bool, error) {
 	if r.cut == nil {
+		if !keysOnly && r.vertexMaterialization != nil {
+			return false, graphReadError(graphstore.ErrGenerationChanged)
+		}
 		result, err := r.backend.ScanByPrefixPage(ctx, prefix, after, limit, reverse, func(_ string, key string, v *pb.Vertex) bool {
 			if keysOnly {
 				emit(key, nil)
@@ -296,8 +300,24 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 	}
 	n := 0
 	for interval := range r.scope.RangesFrom(prefix, graphcache.RangeCursor{Key: after}, false, reverse) {
-		for row, err := range r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now) {
+		rows := r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now)
+		var refused error
+		if !keysOnly && r.vertexMaterialization != nil {
+			rows = r.rows.LiveVertexRangeWithReadCharge(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, r.now,
+				func(key string, header graphstore.VertexHeader) error {
+					keep := n < limit && cache.IsLiveAt(header.Metadata.Expiration, r.now)
+					// An implicit Vertex uses this ordered key directly in
+					// the response because its attachment has no identity.
+					shell := vertexPositionBytes + uint64(len(key))
+					refused = r.vertexMaterialization.reserveAttachment(key, header, keep, shell)
+					return refused
+				})
+		}
+		for row, err := range rows {
 			if err != nil {
+				if refused != nil {
+					return false, refused
+				}
 				return false, graphReadError(err)
 			}
 			if n == limit {

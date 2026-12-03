@@ -400,6 +400,11 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 		{Key: "small", Value: &pb.Vertex_Bytes{Bytes: small}},
 		{Key: "tiny", Value: &pb.Vertex_String_{String_: "tiny"}},
 		{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{2}, 400<<10)}},
+		{Key: "window:a", Value: &pb.Vertex_Bytes{Bytes: small}},
+		{Key: "window:b", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{2}, 400<<10)}},
+		{Key: "scan:a", Value: &pb.Vertex_String_{String_: "a"}},
+		{Key: "scan:b", Value: &pb.Vertex_String_{String_: "b"}},
+		{Key: "scan:c", Value: &pb.Vertex_String_{String_: "c"}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -456,4 +461,33 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 		t.Fatalf("singular read did not reuse returned credit: %v", err)
 	}
 	waitReleased()
+	refusedPage, err := client.ScanVertices(ctx, connect.NewRequest(&pb.ScanVerticesRequest{Prefix: "window:", Limit: 1}))
+	if refusedPage != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("oversized look-ahead produced a partial or uncharged page: %t/%v", refusedPage != nil, err)
+	}
+	waitReleased()
+	keys, err := client.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "window:", Limit: 1}))
+	if err != nil || !slices.Equal(keys.Msg.GetKeys(), []string{"window:a"}) || len(keys.Msg.GetNextCursor()) == 0 {
+		t.Fatalf("keys-only scan did not get its original continuation: %v, %v", keys, err)
+	}
+	waitReleased()
+	for _, order := range []pb.ScanOrder{pb.ScanOrder_SCAN_ORDER_ASC, pb.ScanOrder_SCAN_ORDER_DESC} {
+		first, last := "scan:a", "scan:c"
+		if order == pb.ScanOrder_SCAN_ORDER_DESC {
+			first, last = last, first
+		}
+		request := &pb.ScanVerticesRequest{Prefix: "scan:", Limit: 2, Order: order}
+		page, err := client.ScanVertices(ctx, connect.NewRequest(request))
+		if err != nil || len(page.Msg.GetVertices()) != 2 || page.Msg.GetVertices()[0].GetKey() != first ||
+			page.Msg.GetVertices()[1].GetKey() != "scan:b" || len(page.Msg.GetNextCursor()) == 0 {
+			t.Fatalf("admitted first page (%v) failed: %v, %v", order, page, err)
+		}
+		waitReleased()
+		request.Cursor = page.Msg.GetNextCursor()
+		page, err = client.ScanVertices(ctx, connect.NewRequest(request))
+		if err != nil || len(page.Msg.GetVertices()) != 1 || page.Msg.GetVertices()[0].GetKey() != last || len(page.Msg.GetNextCursor()) != 0 {
+			t.Fatalf("admitted final page (%v) failed: %v, %v", order, page, err)
+		}
+		waitReleased()
+	}
 }

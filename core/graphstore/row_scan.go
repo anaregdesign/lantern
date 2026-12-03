@@ -60,7 +60,7 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 			}
 			return bounds, nil
 		}
-		for row, err := range r.vertexRecordsInBounds(ctx, snap, gen, reverse, nil, bounds) {
+		for row, err := range r.vertexRecordsInBounds(ctx, snap, gen, reverse, nil, bounds, nil) {
 			if err != nil {
 				yield(zero, err)
 				return
