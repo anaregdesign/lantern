@@ -398,6 +398,9 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	if err := c.StorageError(); err != nil {
 		return err
 	}
+	if c.storage.settledEdgeHeaderLineage != 0 {
+		return graphstore.ErrGenerationChanged
+	}
 	if c.storage.graphSnapshotReplay {
 		if replay := c.storage.edgeFloorReplay; replay != nil {
 			if err := replay.Validate(ctx); err != nil {

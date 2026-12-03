@@ -19,6 +19,7 @@ type SelectedStorageRebuild[S comparable, T any] struct {
 	target         *graphstore.Generation
 	at             time.Time
 	mode           storageRestoreMode
+	partitioned    bool
 	replayVertices *GraphOnlyReplayVertexProjection[S, T]
 	detached       *GraphOnlyDetachedProjection[S, T]
 }
@@ -131,7 +132,10 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 	if !empty {
 		return nil, graphstore.ErrGenerationChanged
 	}
-	stage, err := c.beginReusedStorageGenerationInstall(candidate, base, nil)
+	if !base.reuseDescriptors && base.edgePartition == nil {
+		return nil, fmt.Errorf("%w: selected rebuild has no certified storage projection", graphstore.ErrGenerationChanged)
+	}
+	stage, err := c.beginWholeStateInstall(candidate, base, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +148,17 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	return &SelectedStorageRebuild[S, T]{stage: stage, candidate: candidate, target: target, at: at, mode: mode | omission}, nil
+	partition := base.edgePartition
+	if partition != nil || c.storage.settledEdgeHeaderLineage != 0 {
+		if partition == nil || mode != restoreStorageGraphOnlySnapshot || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+			partition.lineage != c.storage.settledEdgeHeaderLineage ||
+			partition.unprojected != c.storage.unprojectedEdgeCount || partition.projected != c.edges.count() {
+			stage.Abort()
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	return &SelectedStorageRebuild[S, T]{stage: stage, candidate: candidate, target: target, at: at,
+		mode: mode | omission, partitioned: partition != nil}, nil
 }
 
 // Abort releases the held cut without touching the projection.
@@ -302,6 +316,10 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 		c.storage.readsSettledEdgeBarrierPoints = readsSettledEdgeBarriers && !s.candidate.storage.recoveryExpired &&
 			previous.Edge.Certified() && published.Edge.Certified() && c.readsCertifiedServingEdgeFloorsLocked()
 	}
+	if s.partitioned {
+		c.storage.settledEdgeHeaderLineage = s.candidate.storage.settledEdgeHeaderLineage
+		c.storage.unprojectedEdgeCount = s.candidate.storage.unprojectedEdgeCount
+	}
 	completed = true
 	return nil
 }
@@ -351,10 +369,24 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	}
 	rows := c.storage.rows
 	candidate := s.candidate
-	if err := candidate.bindStorage(rows, view.Database()); err != nil {
-		return false, false, err
+	var connectedCut *graphstore.ReadView
+	if omitConnected {
+		connectedCut = view
 	}
-	candidate.storage.expectedGeneration = view.Generation
+	mode := s.mode
+	var stats graphstore.TopologyStats
+	if s.partitioned {
+		if census == nil {
+			return false, false, fmt.Errorf("%w: selected Edge topology has no acknowledged floor cut", graphstore.ErrInvalidRow)
+		}
+		stats, err = view.Rows().VerifyTopology(ctx)
+		if err != nil {
+			return false, false, err
+		}
+		if omitConnected && deferFloors.barriers {
+			mode |= restoreStorageOmitSelectedEdgeHeaders
+		}
+	}
 	empty := candidate.wholeStateLocked()
 	empty.preserveLifetimeLocked(c)
 	empty.vertexHLCHighWater = max(empty.vertexHLCHighWater, len(c.vertexHLC))
@@ -362,12 +394,31 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	c.resetStorageGenerationMaintenanceLocked()
 	// All references reachable from the receiver now name the empty
 	// projection. The old durable Backup pins do not own its descriptors.
-	var connectedCut *graphstore.ReadView
-	if omitConnected {
-		connectedCut = view
+	restore := func(candidate *GraphCache[S, T], mode storageRestoreMode) error {
+		if err := candidate.bindStorage(rows, view.Database()); err != nil {
+			return err
+		}
+		candidate.storage.expectedGeneration = view.Generation
+		return candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, mode, nil, connectedCut, deferFloors)
 	}
-	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut, deferFloors); err != nil {
+	if err := restore(candidate, mode); err != nil {
 		return false, false, err
+	}
+	if mode&restoreStorageOmitSelectedEdgeHeaders != 0 {
+		if candidate.storage.recoveryExpired {
+			// Normalization may synthesize local floors or remove a physical
+			// header. Restore that compatibility postimage in a fresh cache.
+			candidate = candidate.NewStorageSnapshotCandidate()
+			s.candidate = candidate
+			if err := restore(candidate, s.mode); err != nil {
+				return false, false, err
+			}
+		} else {
+			if stats.Edges != uint64(candidate.storage.unprojectedEdgeCount) || candidate.edges.count() != 0 {
+				return false, false, fmt.Errorf("%w: selected unprojected Edge census differs from its topology", graphstore.ErrInvalidRow)
+			}
+			candidate.storage.settledEdgeHeaderLineage = view.Lineage()
+		}
 	}
 	omitBarriers = deferFloors.barriers && !candidate.storage.recoveryExpired && candidate.storage.sourceOrderVerified.Load()
 	omitDeadlines = deferFloors.deadlines && !candidate.storage.recoveryExpired
@@ -408,9 +459,14 @@ func (c *GraphCache[S, T]) restoreSelectedEdgeBarriers(ctx context.Context, cut 
 	if !omit {
 		return ctx.Err()
 	}
-	accounting, err := c.collectSelectedEdgeCausalAccounting(ctx, cut, census, at, func(record graphstore.EdgeCausalRecord[S]) bool {
+	unprojected := c.storage.settledEdgeHeaderLineage != 0
+	expectedHeaders := c.edges.count() + c.storage.unprojectedEdgeCount
+	accounting, err := c.collectSelectedEdgeCausalAccounting(ctx, cut, census, at, expectedHeaders, func(record graphstore.EdgeCausalRecord[S]) bool {
 		key := EdgeKey[S](record.Key)
 		header := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
+		if unprojected {
+			return header.kind == appliedEdgeUnprojected
+		}
 		return header.agreesWithCommitted(record.Header, record.HeaderPresent)
 	})
 	if err != nil {

@@ -314,6 +314,201 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 	}
 }
 
+func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
+	for _, normalize := range []bool{false, true} {
+		name := "sealed"
+		if normalize {
+			name = "materialized_normalization"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().UTC()
+			stamp := hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}
+			first := graphstore.EdgeKey[string]{Tail: "tail", Head: "finite"}
+			second := graphstore.EdgeKey[string]{Tail: "other", Head: "tail"}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, gen, "tail", graphstore.Vertex[string]{Value: "old", HLC: stamp}),
+					rows.PutVertex(w, gen, "other", graphstore.Vertex[string]{Value: "other"}),
+					rows.PutVertex(w, gen, "finite", graphstore.Vertex[string]{Value: "finite", Expiration: at.Add(time.Hour)}),
+					putTestResetEdge(rows, w, gen, first, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 7, HLC: stamp}),
+					putTestResetEdge(rows, w, gen, second, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 3, HLC: stamp}),
+					rows.MarkSourceOrder(w, gen),
+					rows.MarkIncomingEdgeIndex(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return at }
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			prepareTestUnprojectedEdges(t, graph, old, first)
+			certify := func() *ColdVertexSnapshotBase {
+				t.Helper()
+				certificate, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return certificate
+			}
+			graph.storage.unprojectedEdgeCount++
+			if certify() != nil {
+				t.Fatal("incorrect occupancy certified a cold Snapshot seed")
+			}
+			graph.storage.unprojectedEdgeCount--
+			graph.storage.settledEdgeHeaderLineage++
+			if certify() != nil {
+				t.Fatal("mismatched lineage certified a cold Snapshot seed")
+			}
+			graph.storage.settledEdgeHeaderLineage--
+			graph.storage.pendingExistingEdgeAppends = map[EdgeKey[string]]pendingExistingEdgeAppend{first: {}}
+			if certify() != nil {
+				t.Fatal("unqualified pending owner certified a cold Snapshot seed")
+			}
+			graph.storage.pendingExistingEdgeAppends = nil
+			if err := graph.BeginStorageGraphSnapshotReplay(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
+				t.Fatalf("unqualified replay over a partitioned projection: %v", err)
+			}
+			certificate := certify()
+			if !certificate.CanRebuildSelectedProjection(old) || certificate.CanReuseDescriptors(old) {
+				t.Fatal("partitioned storage should certify rebuild only")
+			}
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			seed, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, at, certificate)
+			if err != nil || !eligible {
+				t.Fatalf("certified Snapshot seed = %t/%v", eligible, err)
+			}
+			if err := seed.Seed(graph); err != nil {
+				t.Fatal(err)
+			}
+			next := hlc.Timestamp{WallNs: 2, NodeID: db.NodeID()}
+			if err := seed.Vertex(SnapshotVertex[string, string]{Key: "tail", Value: "selected", HLC: next}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.Finish(); err != nil {
+				t.Fatal(err)
+			}
+			if normalize {
+				if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+					return rows.PutVertex(w, gen, "elapsed", graphstore.Vertex[string]{Value: "expired", HLC: stamp, Expiration: at})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+				t.Fatal(err)
+			}
+			graph.storage.unprojectedEdgeCount++
+			unqualified, err := graph.BeginSelectedGraphOnlyStorageRebuild(certificate, target, at)
+			if unqualified != nil {
+				unqualified.Abort()
+			}
+			if unqualified != nil || !errors.Is(err, graphstore.ErrGenerationChanged) {
+				t.Fatalf("sealed replacement accepted a changed predecessor partition: %v/%v", unqualified, err)
+			}
+			graph.storage.unprojectedEdgeCount--
+			previous := graph.AppliedTombstoneWitnesses()
+			begin := func() *SelectedStorageRebuild[string, string] {
+				t.Helper()
+				stage, err := graph.BeginSelectedGraphOnlyStorageRebuild(certificate, target, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(stage.Abort)
+				return stage
+			}
+			stage := begin()
+			refused := errors.New("refuse partitioned selection")
+			view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
+				func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
+			stage.Abort()
+			if view != nil || selected || !errors.Is(err, refused) || graph.storage.unprojectedEdgeCount != 1 ||
+				graph.edges.count() != 1 || graph.storage.settledEdgeHeaderLineage != old.Lineage() {
+				t.Fatalf("refused selector changed the predecessor partition: %v/%t/%v", view, selected, err)
+			}
+			stage = begin()
+			view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, previous)
+			if err != nil || !selected {
+				t.Fatalf("select partitioned Graph = %t/%v", selected, err)
+			}
+			lineage := view.Lineage()
+			if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published); err != nil {
+				t.Fatal(err)
+			}
+			projected, unprojected := 0, 2
+			if normalize {
+				lineage = 0
+				projected, unprojected = 2, 0
+			}
+			if graph.edges.count() != projected || graph.storage.unprojectedEdgeCount != unprojected ||
+				graph.storage.settledEdgeHeaderLineage != lineage || graph.EdgeCount() != 2 {
+				t.Fatalf("selected partition = resident %d, durable-only %d, lineage %d, logical %d", graph.edges.count(),
+					graph.storage.unprojectedEdgeCount, graph.storage.settledEdgeHeaderLineage, graph.EdgeCount())
+			}
+			if _, _, found, _ := graph.vertices.PeekResident("finite"); !found {
+				t.Fatal("selected topology lost the finite connected endpoint slot")
+			}
+			if _, found := graph.dict.lookup("finite"); !normalize && found {
+				t.Fatal("durable-only headers retained dictionary occupancy")
+			}
+			if oldValue, found, err := rows.GetVertex(old.Snapshot, old.Generation, "tail"); err != nil || !found || oldValue.Value != "old" {
+				t.Fatalf("old pin changed = %+v/%t/%v", oldValue, found, err)
+			}
+			stale, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
+			if stale != nil || err != nil {
+				t.Fatalf("old pin certified the new selected projection: %v/%v", stale, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				source, found, err := rows.GetSource(view.Snapshot, view.Generation, first, graphstore.SourceID{})
+				if err != nil || !found || source.Weight != 7 {
+					t.Fatalf("selected seed lost durable-only Source = %+v/%t/%v", source, found, err)
+				}
+				if !normalize {
+					rebound, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, view)
+					if err != nil || !rebound.CanRebuildSelectedProjection(view) || rebound.CanReuseDescriptors(view) {
+						t.Fatalf("selected partition could not certify its next seed: %v/%v", rebound, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

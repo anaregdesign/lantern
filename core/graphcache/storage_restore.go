@@ -93,7 +93,7 @@ func (c *GraphCache[S, T]) RestoreReceiptStorageForServing(ctx context.Context, 
 	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageLimitOmittedPayload)
 }
 
-type storageRestoreMode uint8
+type storageRestoreMode uint16
 
 const (
 	restoreStorageStartup storageRestoreMode = 1 << iota
@@ -106,6 +106,8 @@ const (
 	restoreStorageOmitConnectedStartup
 	// Serving GraphOnly uses certified durable Edge barriers.
 	restoreStorageOmitEdgeBarriersStartup
+	// A clean sealed selection owns the complete Edge topology.
+	restoreStorageOmitSelectedEdgeHeaders
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -372,6 +374,10 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode,
 	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView, deferEdgeFloors restoreEdgeFloorDeferral,
 ) error {
+	omitEdgeHeaders := mode&restoreStorageOmitSelectedEdgeHeaders != 0
+	if omitEdgeHeaders && connectedCut == nil {
+		return graphstore.ErrGenerationChanged
+	}
 	c.storage.recoveryAt = now
 	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
 	startup := mode.startup()
@@ -397,7 +403,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		}
 		c.durableContributionTombstones.active = certified && (startup || oldest.IsZero() || now.Before(oldest))
 	}
-	if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0); err != nil {
+	if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0, omitEdgeHeaders); err != nil {
 		return err
 	}
 	var unnormalizedHiddenD4 bool
@@ -446,7 +452,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 			}
 		}
 	}
-	if connectedCut != nil {
+	if connectedCut != nil && !omitEdgeHeaders {
 		eligible, err := c.qualifiesConnectedOmissionAfterRestore(ctx, recovery, now, connectedCut, startup)
 		if err != nil {
 			return err
@@ -477,8 +483,20 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 			key = c.dict.canonicalKey(key)
 			c.storage.retainLargeVertexDescriptor(key, true)
 		}
-		omit := mode.sparse() && c.canOmitVertexDescriptorLocked(key, v.Expiration, mode.finite())
-		if !omit && connectedCut != nil && v.Expiration.IsZero() && !c.isolatedVertexLocked(key) {
+		var omit bool
+		if omitEdgeHeaders {
+			omit = v.Expiration.IsZero()
+			if !omit {
+				degree, err := c.storage.rows.GetTopologyDegree(connectedCut.Snapshot, connectedCut.Generation, key)
+				if err != nil {
+					return err
+				}
+				omit = mode.finite() && degree == (graphstore.TopologyDegree{})
+			}
+		} else {
+			omit = mode.sparse() && c.canOmitVertexDescriptorLocked(key, v.Expiration, mode.finite())
+		}
+		if !omitEdgeHeaders && !omit && connectedCut != nil && v.Expiration.IsZero() && !c.isolatedVertexLocked(key) {
 			// The paired Vertex/metadata walk has already verified this
 			// permanent primary on the exact same pin.
 			if err := c.checkRestoredConnectedIncidence(ctx, connectedCut, key); err != nil {
@@ -488,8 +506,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		}
 		if omit {
 			// The verified row contributes to the applied census and clock
-			// union without a descriptor. Restored Edge buckets already own
-			// their endpoints in the dictionary.
+			// union without a descriptor.
 			c.storage.vertexCount++
 		} else {
 			key = c.dict.canonicalKey(key)
@@ -587,12 +604,17 @@ func (c *GraphCache[S, T]) checkRestoredConnectedIncidence(ctx context.Context, 
 	return ctx.Err()
 }
 
-func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool) error {
+func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T],
+	now time.Time, keepEmptyEdges, omitHeaders bool,
+) error {
 	ordered, err := recovery.HasSourceOrder()
 	if err != nil {
 		return err
 	}
 	if !ordered {
+		if omitHeaders {
+			return graphstore.ErrGenerationChanged
+		}
 		return c.restoreLegacyStorageEdges(ctx, recovery, now)
 	}
 	for entry, err := range recovery.Edges(ctx, now) {
@@ -612,6 +634,10 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery gra
 			continue
 		}
 		c.storage.recoveryExpired = c.storage.recoveryExpired || entry.Expired
+		if omitHeaders {
+			c.storage.unprojectedEdgeCount++
+			continue
+		}
 		bucket := newStoredWeight(entry.Edge, entry.EdgeSummary)
 		bucket.makeCold()
 		c.installRecoveredBucket(entry.Key, bucket)

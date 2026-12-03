@@ -28,12 +28,37 @@ func (c *GraphCache[S, T]) MatchesCleanStorageGeneration(ctx context.Context, ro
 	return c.matchesStorageGeneration(ctx, rows, view, true, nil, nil, nil)
 }
 
+type coldSnapshotProjection struct {
+	vertices bool
+	topology *snapshotEdgePartition
+}
+
+type snapshotEdgePartition struct {
+	lineage     uint64
+	projected   int
+	unprojected int
+}
+
+func (c *GraphCache[S, T]) cleanUnprojectedEdgeSnapshotLocked() bool {
+	store := c.storage
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() || c.searchIndex != nil || !c.hasReusableVertexStorageLocked() ||
+		store.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() ||
+		len(store.pendingEdgeFloors) != 0 || len(store.pendingEdgeTopology.edits) != 0 ||
+		len(store.pendingExistingEdgeAppends) != 0 || len(store.pendingContributionDeletes) != 0 ||
+		len(store.contributionEdgeRetirements) != 0 {
+		return false
+	}
+	store.pendingProtectedIncidence.mu.RLock()
+	defer store.pendingProtectedIncidence.mu.RUnlock()
+	return len(store.pendingProtectedIncidence.byEndpoint) == 0
+}
+
 func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
 	clean bool, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T], reuse *coveredSnapshotAddReuse[S, T],
-	coldVertices *bool,
+	coldProjection *coldSnapshotProjection,
 ) (bool, error) {
-	if coldVertices != nil {
-		*coldVertices = false
+	if coldProjection != nil {
+		*coldProjection = coldSnapshotProjection{}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -97,8 +122,23 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, fmt.Errorf("%w: compared Edge census differs from the applied cut", graphstore.ErrInvalidRow)
 		}
 	}
+	var topology *snapshotEdgePartition
+	if clean && c.storage.settledEdgeHeaderLineage != 0 {
+		if len(adds) != 0 || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+			c.storage.settledEdgeHeaderLineage != view.Lineage() || c.storage.unprojectedEdgeCount < 0 {
+			return false, nil
+		}
+		stats, err := view.Rows().VerifyTopology(ctx)
+		if err != nil {
+			return false, err
+		}
+		topology = &snapshotEdgePartition{lineage: view.Lineage(), projected: c.edges.count(), unprojected: c.storage.unprojectedEdgeCount}
+		if stats.Edges != uint64(topology.projected)+uint64(topology.unprojected) {
+			return false, nil
+		}
+	}
 	var vertices, clocks int
-	allCold := coldVertices != nil && c.hasReusableVertexStorageLocked()
+	allCold := coldProjection != nil && c.hasReusableVertexStorageLocked()
 	for row, err := range rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
 		if err != nil {
 			return false, err
@@ -108,7 +148,16 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			if !c.storage.readsOmittedVertexSlots() {
 				return false, nil
 			}
-			if !c.canOmitVertexDescriptorLocked(row.Key, row.Vertex.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+			if topology != nil {
+				// The whole topology proof owns isolation even for keys that
+				// have no projected Edge or dictionary reference.
+				if !row.Vertex.Expiration.IsZero() {
+					degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, row.Key)
+					if err != nil || degree != (graphstore.TopologyDegree{}) {
+						return false, err
+					}
+				}
+			} else if !c.canOmitVertexDescriptorLocked(row.Key, row.Vertex.Expiration, c.storage.omitsFiniteIsolatedVertices) {
 				// Source-owning pending Adds can already have changed the
 				// applied incidence. Their separate reuse proof is narrower.
 				if len(adds) != 0 {
@@ -151,7 +200,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	var matched bool
 	var err error
 	if clean {
-		matched, err = c.matchesCleanStorageEdges(ctx, rows, view, adds, reuse)
+		matched, err = c.matchesCleanStorageEdges(ctx, rows, view, adds, reuse, topology)
 	} else {
 		matched, err = c.matchesStorageEdges(ctx, rows, view)
 	}
@@ -246,8 +295,8 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if coldVertices != nil {
-		*coldVertices = allCold
+	if coldProjection != nil {
+		*coldProjection = coldSnapshotProjection{vertices: allCold, topology: topology}
 	}
 	return true, nil
 }
@@ -256,7 +305,9 @@ func (c *GraphCache[S, T]) hasReusableVertexStorageLocked() bool {
 	return c.storage != nil && c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired && len(c.vertexHLC) == 0
 }
 
-func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T], reuse *coveredSnapshotAddReuse[S, T]) (bool, error) {
+func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,
+	adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T], reuse *coveredSnapshotAddReuse[S, T], topology *snapshotEdgePartition,
+) (bool, error) {
 	if !c.storage.ownsEdgeReaders(c.edges) {
 		return false, nil
 	}
@@ -283,14 +334,18 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 			matchedAdds++
 		}
 	}
-	var edges int
+	var edges, unprojected int
 	for row, err := range recovery.Edges(ctx, time.Time{}) {
 		if err != nil {
 			return false, err
 		}
 		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
 		if bucket == nil {
-			return false, nil
+			if topology == nil {
+				return false, nil
+			}
+			unprojected++
+			continue
 		}
 		bucket.mu.Lock()
 		matches := bucket.cold && bucket.reader == nil && len(bucket.changes) == 0 &&
@@ -305,6 +360,9 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 			return false, err
 		}
 		edges++
+	}
+	if topology != nil && (unprojected != topology.unprojected || edges != topology.projected) {
+		return false, nil
 	}
 	return edges+newBuckets == c.edges.count() && matchedAdds == len(adds), nil
 }

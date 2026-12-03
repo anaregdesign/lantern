@@ -411,6 +411,10 @@ func (c *GraphCache[S, T]) beginWholeStateInstall(candidate *GraphCache[S, T], e
 	switch {
 	case c.hasPendingVertexAbsencesLocked() || candidateHasAbsences:
 		err = ErrStoredVertexAbsencePending
+	case c.storage != nil && c.storage.settledEdgeHeaderLineage != 0 && (equivalent == nil || equivalent.edgePartition == nil):
+		// A partitioned Edge projection can move only through a selected
+		// rebuild that proves and rebinds its durable topology.
+		err = graphstore.ErrGenerationChanged
 	case c.retainDanglingEdgeHistory != candidateRetainsEdgeHistory ||
 		c.defaultTTL != candidateDefaultTTL ||
 		c.causalLimits != candidateCausalLimits ||

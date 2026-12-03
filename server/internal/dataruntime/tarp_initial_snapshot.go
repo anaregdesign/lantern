@@ -166,14 +166,15 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 		return false, nil, false, err
 	}
 	clean := i.coldBase.CanReuseDescriptors(base)
+	canRebuild := i.coldBase.CanRebuildSelectedProjection(base)
 	if i.refusedRevision != 0 {
-		return false, nil, clean && base.Revision == i.refusedRevision && len(i.pendingAdds) == 0, base.Close()
+		return false, nil, canRebuild && base.Revision == i.refusedRevision && len(i.pendingAdds) == 0, base.Close()
 	}
 	if i.walOnlyAddRepairs != 0 {
 		return false, nil, clean && len(i.pendingAdds) == 0, base.Close()
 	}
 	covered = i.coldBase.CoveredAddReuse(base, i.at)
-	return covered != nil || clean, covered, clean && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
+	return covered != nil || clean, covered, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
 }
 
 // An ordinary install can reserve a newer empty or Vertex-only cut after
@@ -200,7 +201,7 @@ func (i *initialTarpGraphSnapshot) recertifySelectedRebuildBase(ctx context.Cont
 		return false, err
 	}
 	certificate, err := live.CertifyColdVertexSnapshotBase(ctx, i.rows, base)
-	if err != nil || !certificate.CanReuseDescriptors(base) {
+	if err != nil || !certificate.CanRebuildSelectedProjection(base) {
 		return false, err
 	}
 	i.coldBase = certificate

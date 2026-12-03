@@ -192,7 +192,7 @@ func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context
 	if !matches {
 		return nil, fmt.Errorf("%w: staged Edge floors differ from GraphOnly replay", graphstore.ErrInvalidRow)
 	}
-	return c.collectSelectedEdgeCausalAccounting(ctx, staged, census, at, func(record graphstore.EdgeCausalRecord[S]) bool {
+	return c.collectSelectedEdgeCausalAccounting(ctx, staged, census, at, c.edges.count(), func(record graphstore.EdgeCausalRecord[S]) bool {
 		header, present := c.appliedEdgeBucketHeaderLocked(EdgeKey[S](record.Key))
 		return record.HeaderPresent == present && record.Header == header
 	})
@@ -201,7 +201,7 @@ func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context
 // The selected image owns Edge floor membership. The ordered merge counts
 // the union with bucket watermarks without retaining any floor keys.
 func (c *GraphCache[S, T]) collectSelectedEdgeCausalAccounting(ctx context.Context, cut graphstore.GenerationRows,
-	census graphstore.EdgeFloorCensus, at time.Time, checkHeader func(graphstore.EdgeCausalRecord[S]) bool,
+	census graphstore.EdgeFloorCensus, at time.Time, headersExpected int, checkHeader func(graphstore.EdgeCausalRecord[S]) bool,
 ) (*selectedEdgeCausalAccounting, error) {
 	accounting := &selectedEdgeCausalAccounting{at: at, census: census}
 	var headers int
@@ -233,7 +233,7 @@ func (c *GraphCache[S, T]) collectSelectedEdgeCausalAccounting(ctx context.Conte
 			accounting.identityBytes += causalEdgeEstimatedBytes(key)
 		}
 	}
-	if headers != c.edges.count() || derived.Barriers != census.Barriers || derived.Tombstones != census.Tombstones ||
+	if headers != headersExpected || derived.Barriers != census.Barriers || derived.Tombstones != census.Tombstones ||
 		!derived.OldestDeadline.Equal(census.OldestDeadline) {
 		return nil, fmt.Errorf("%w: selected Edge differs from the certified causal census", graphstore.ErrInvalidRow)
 	}

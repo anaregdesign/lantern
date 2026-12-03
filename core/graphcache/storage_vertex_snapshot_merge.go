@@ -21,6 +21,7 @@ type ColdVertexSnapshotBase struct {
 	reuseVertexReplacementDescriptors bool
 	reuseVertexMembershipDescriptors  bool
 	reuseSparseColdProjection         bool
+	edgePartition                     *snapshotEdgePartition
 	coveredAddReuse                   *CoveredSnapshotAddReuse
 	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
@@ -36,6 +37,12 @@ func (b *ColdVertexSnapshotBase) Matches(view *graphstore.ReadView) bool {
 // separately prove the entire staged Graph equals this cut.
 func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) bool {
 	return b.Matches(view) && b.reuseDescriptors
+}
+
+// CanRebuildSelectedProjection admits the old cut for a sealed replacement.
+// A partitioned Edge base requires a new selected topology proof and lineage.
+func (b *ColdVertexSnapshotBase) CanRebuildSelectedProjection(view *graphstore.ReadView) bool {
+	return b.Matches(view) && (b.reuseDescriptors || b.edgePartition != nil)
 }
 
 // CanReuseVertexReplacementDescriptors reports whether this active revision
@@ -128,8 +135,8 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		return nil, err
 	}
 	reuse := snapshotAddReuseCandidate(adds)
-	var coldVertices bool
-	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, adds, reuse, &coldVertices)
+	var coldProjection coldSnapshotProjection
+	matches, err := c.matchesStorageGeneration(ctx, rows, view, true, adds, reuse, &coldProjection)
 	if err != nil || !matches {
 		return nil, err
 	}
@@ -146,7 +153,7 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 	defer c.mu.RUnlock()
 	reusable := c.searchIndex == nil && c.storage != nil && c.storage.expectedGeneration == 0 &&
 		(!c.storage.omitsPermanentIsolatedVertices || !c.storage.graphSnapshotReplay)
-	coldPayloads := reusable && len(adds) == 0 && coldVertices && c.hasReusableVertexStorageLocked()
+	coldPayloads := reusable && len(adds) == 0 && coldProjection.vertices && c.hasReusableVertexStorageLocked()
 	sparse := c.storage.readsOmittedVertexSlots()
 	base := &ColdVertexSnapshotBase{
 		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
@@ -154,6 +161,13 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		reuseVertexReplacementDescriptors: coldPayloads && !sparse,
 		reuseVertexMembershipDescriptors:  !c.hasVertexDictionaryRefs(),
 		reuseSparseColdProjection:         coldPayloads && sparse,
+	}
+	if coldProjection.topology != nil {
+		base.edgePartition = coldProjection.topology
+		base.reuseDescriptors = false
+		base.reuseVertexReplacementDescriptors = false
+		base.reuseVertexMembershipDescriptors = false
+		base.reuseSparseColdProjection = false
 	}
 	if reusable && c.publicationGate != nil && c.storage.sourceOrderVerified.Load() && reuse != nil && reuse.ready(c) {
 		base.coveredAddReuse = &CoveredSnapshotAddReuse{

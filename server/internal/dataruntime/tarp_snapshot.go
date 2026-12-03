@@ -79,7 +79,7 @@ func (s *Executor) rememberDefiniteSnapshotRefusal(initial *initialTarpGraphSnap
 	if err != nil {
 		return
 	}
-	matches := initial.coldBase.CanReuseDescriptors(view)
+	matches := initial.coldBase.CanRebuildSelectedProjection(view)
 	revision := view.Revision
 	if err := view.Close(); err == nil && matches {
 		s.snapshotRefusedRevision = revision
