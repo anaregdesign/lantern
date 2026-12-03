@@ -27,10 +27,15 @@ func (c *GraphCache[S, T]) readsCertifiedServingEdgeFloorsLocked() bool {
 func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.storage == nil || c.storage.recoveryExpired || c.storage.startupEdgeFloors != nil || c.storage.graphSnapshotReplay || c.storage.edgeFloors.Load() != nil {
+	if c.storage == nil || c.storage.recoveryExpired || c.storage.graphSnapshotReplay || c.storage.edgeFloors.Load() != nil {
 		return graphstore.ErrGenerationChanged
 	}
-	return c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+	startup := c.storage.startupEdgeFloors
+	if startup != nil && startup.handoff == nil {
+		return graphstore.ErrGenerationChanged
+	}
+	var certified *appliedEdgeFloorCut
+	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if err := c.storage.checkReadView(view); err != nil {
 			return err
 		}
@@ -45,17 +50,28 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		if err != nil {
 			return err
 		}
-		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census); err != nil {
+		if startup != nil && (view.Generation != startup.handoff.generation || view.Snapshot.Sequence() != startup.handoff.sequence ||
+			witness != startup.witness || !sameEdgeFloorCensus(census, startup.normalized)) {
+			return fmt.Errorf("%w: omitted Edge deadline cut drifted after private recovery", graphstore.ErrInvalidRow)
+		}
+		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census, startup != nil); err != nil {
 			return err
 		}
-		c.storage.edgeFloors.Store(&appliedEdgeFloorCut{witness: witness, census: census, oldest: census.OldestDeadline})
+		certified = &appliedEdgeFloorCut{witness: witness, census: census, oldest: census.OldestDeadline}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	c.storage.omitsSettledEdgeTombstoneDeadlines = startup != nil
+	c.storage.startupEdgeFloors = nil
+	c.storage.edgeFloors.Store(certified)
+	return nil
 }
 
 // verifyEdgeCausalCensusLocked checks both per-key projections and the
 // cardinality-independent usage that a storage-owning reader will rely on.
-func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView, census graphstore.EdgeFloorCensus) error {
+func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView, census graphstore.EdgeFloorCensus, omitDeadlines bool) error {
 	var headers, barriers, tombstones, identities int
 	var usageBytes, deadlineBytes uint64
 	var oldest time.Time
@@ -69,7 +85,8 @@ func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, vie
 			tombstone: tombstoneEntry{ts: record.Floors.Tombstone.HLC, expiration: record.Floors.Tombstone.Expiration},
 		}
 		applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
-		if !applied.agreesWithCommitted(want.header, want.present) || !applied.equal(want) {
+		if !applied.agreesWithCommitted(want.header, want.present) || applied.barrier != want.barrier ||
+			!omitDeadlines && !applied.tombstone.matchesFloor(want.tombstone.floor()) {
 			return fmt.Errorf("%w: selected Edge differs from the recovered causal state", graphstore.ErrInvalidRow)
 		}
 		if want.present {
@@ -90,9 +107,14 @@ func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, vie
 			usageBytes += causalEdgeEstimatedBytes(key)
 		}
 	}
-	if headers != c.edges.count() || barriers != len(c.edgeCausalBarriers) || tombstones != c.edgeTombstoneDeadlines.Len() ||
+	deadlines := &c.edgeTombstoneDeadlines
+	deadlineProjectionMatches := deadlines.entries == nil && deadlines.positions == nil && deadlines.peak == 0
+	if !omitDeadlines {
+		deadlineProjectionMatches = tombstones == deadlines.Len() && oldest.Equal(c.edgeTombstoneMinimumLocked())
+	}
+	if headers != c.edges.count() || barriers != len(c.edgeCausalBarriers) || !deadlineProjectionMatches ||
 		identities != c.edgeCausalIdentityCount || usageBytes != c.edgeCausalUsageBytes || deadlineBytes != c.edgeTombstoneDeadlineBytes ||
-		!oldest.Equal(c.edgeTombstoneMinimumLocked()) || uint64(barriers) != census.Barriers ||
+		uint64(barriers) != census.Barriers ||
 		uint64(tombstones) != census.Tombstones || !oldest.Equal(census.OldestDeadline) {
 		return fmt.Errorf("%w: selected Edge differs from the recovered causal census", graphstore.ErrInvalidRow)
 	}

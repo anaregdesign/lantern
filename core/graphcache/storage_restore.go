@@ -90,6 +90,8 @@ const (
 	restoreStorageOmitPermanent
 	restoreStorageOmitFinite
 	restoreStorageLimitOmittedPayload
+	// Private startup certification. Serving readers still require migration.
+	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
 
 	restoreStorageDefault                 storageRestoreMode = 0
@@ -144,6 +146,10 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if view == nil {
 		return errors.New("graphcache: recovery requires an active read view")
 	}
+	omitEdgeDeadlines := mode&restoreStorageOmitEdgeDeadlinesStartup != 0
+	if omitEdgeDeadlines && !mode.startup() {
+		return graphstore.ErrGenerationChanged
+	}
 	connectedStartup := mode&restoreStorageOmitConnectedStartup != 0
 	if connectedStartup && view.Revision != view.Database().CommittedRevision() {
 		return graphstore.ErrGenerationChanged
@@ -157,7 +163,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.storage.trackVertexBarrierEdits = mode.startup()
 	recovery := rows.Recovery(view.Rows())
 	if mode.startup() {
-		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery); err != nil {
+		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery, omitEdgeDeadlines); err != nil {
 			return err
 		}
 	}
