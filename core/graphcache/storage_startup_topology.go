@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/tarp"
 )
 
 // The private startup rebuild retains no Edge buckets. It can publish that
@@ -26,7 +26,7 @@ func (p *startupEdgeTopology) matches(view *graphstore.ReadView) bool {
 }
 
 func (c *GraphCache[S, T]) qualifyStartupEdgeTopologyLocked(
-	ctx context.Context, view *graphstore.ReadView, recovery graphstore.RecoveryRows[S, T], at time.Time,
+	ctx context.Context, view *graphstore.ReadView,
 ) (*startupEdgeTopology, error) {
 	store := c.storage
 	floors := store.startupEdgeFloors
@@ -42,34 +42,12 @@ func (c *GraphCache[S, T]) qualifyStartupEdgeTopologyLocked(
 	if err != nil || !topology {
 		return nil, err
 	}
-	census, err := view.EdgeFloorCensus(ctx)
-	if err != nil || startupDeadlineElapsed(at, census.OldestDeadline) {
-		return nil, err
-	}
-	oldest, certified, err := recovery.OldestVertexTombstoneDeadline(ctx)
-	if err != nil || !certified || startupDeadlineElapsed(at, oldest) {
-		return nil, err
-	}
-	oldest, certified, err = recovery.OldestContributionTombstoneDeadline(ctx)
-	if err != nil || !certified || startupDeadlineElapsed(at, oldest) {
-		return nil, err
-	}
-	for _, err := range recovery.ExpiredVertices(ctx, at) {
-		return nil, err
-	}
-	var headers uint64
-	for entry, err := range recovery.Edges(ctx, at) {
-		if err != nil || entry.Expired || entry.Count == 0 {
-			return nil, err
-		}
-		headers++
-	}
 	stats, err := view.Rows().VerifyTopology(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if stats.Edges != headers || stats.Edges > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("%w: startup Edge rows differ from verified topology totals", graphstore.ErrInvalidRow)
+	if stats.Edges > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: startup Edge count exceeds the supported occupancy", graphstore.ErrInvalidRow)
 	}
 	vertex, err := view.VertexTombstoneWitness(ctx)
 	if err != nil || !vertex.Certified() {
@@ -85,10 +63,6 @@ func (c *GraphCache[S, T]) qualifyStartupEdgeTopologyLocked(
 	}, nil
 }
 
-func startupDeadlineElapsed(at, deadline time.Time) bool {
-	return !deadline.IsZero() && !at.Before(deadline)
-}
-
 func (c *GraphCache[S, T]) checkStartupEdgeTopologyHandoffLocked(view *graphstore.ReadView, topology *startupEdgeTopology) error {
 	store := c.storage
 	if !topology.matches(view) || !store.topologyRequired || !store.sourceOrderVerified.Load() ||
@@ -98,6 +72,83 @@ func (c *GraphCache[S, T]) checkStartupEdgeTopologyHandoffLocked(view *graphstor
 	if c.edges.count() != 0 || uint64(store.unprojectedEdgeCount) != topology.stats.Edges {
 		return fmt.Errorf("%w: startup Edge occupancy differs from verified topology", graphstore.ErrInvalidRow)
 	}
+	return nil
+}
+
+// Startup only counts headers that have a live Source at the fixed sample.
+// The expiry writer owns terminal physical headers; its selected degree can
+// release a cold finite descriptor that was connected on the original cut.
+func (c *GraphCache[S, T]) planStartupEndpointReleaseLocked(ctx context.Context, snap *tarp.Snapshot, gen uint64, edges []graphstore.EdgeExpiry[S]) ([]S, error) {
+	if len(edges) == 0 {
+		return nil, nil
+	}
+	terminal := func(yield func(graphstore.EdgeKey[S]) bool) {
+		for _, effect := range edges {
+			if !yield(effect.Key) {
+				return
+			}
+		}
+	}
+	topology, err := c.readTerminalEdgeTopology(ctx, snap, gen, terminal)
+	if err != nil {
+		return nil, err
+	}
+	var release []S
+	err = c.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) (err error) {
+		release, err = c.planCertifiedTerminalEndpointReleaseLocked(ctx, view, topology, terminal)
+		return err
+	})
+	return release, err
+}
+
+func (c *GraphCache[S, T]) advanceStartupExpiryCutLocked(ctx context.Context, startup *startupEdgeFloorRecovery, selected graphstore.TombstoneWitnesses, removed int) error {
+	return c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+		// A nonempty chunk advances one application revision, including
+		// when its writer replaces the physical generation.
+		if view.Revision != startup.writerCut.revision+1 {
+			return fmt.Errorf("%w: private Edge barrier recovery cut drifted after expiry", graphstore.ErrInvalidRow)
+		}
+		if topology := startup.topology; topology != nil {
+			if err := c.advanceStartupEdgeTopologyLocked(ctx, view, topology, selected, removed); err != nil {
+				return err
+			}
+		}
+		startup.writerCut = startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision}
+		return nil
+	})
+}
+
+func (c *GraphCache[S, T]) advanceStartupEdgeTopologyLocked(ctx context.Context, view *graphstore.ReadView,
+	topology *startupEdgeTopology, selected graphstore.TombstoneWitnesses, removed int,
+) error {
+	if view.Lineage() != topology.lineage || view.Snapshot.Sequence() <= topology.sequence {
+		return graphstore.ErrGenerationChanged
+	}
+	vertex, err := view.VertexTombstoneWitness(ctx)
+	if err != nil {
+		return err
+	}
+	contribution, err := view.ContributionTombstoneWitness(ctx)
+	if err != nil {
+		return err
+	}
+	edge, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return err
+	}
+	if (graphstore.TombstoneWitnesses{Vertex: vertex, Contribution: contribution, Edge: edge}) != selected {
+		return fmt.Errorf("%w: startup expiry floor publications differ from the selected cut", graphstore.ErrInvalidRow)
+	}
+	stats, ready, err := c.storage.rows.GetTopologyStats(view.Snapshot, view.Generation)
+	if err != nil {
+		return err
+	}
+	if !ready || uint64(removed) > topology.stats.Edges || stats.Edges != topology.stats.Edges-uint64(removed) {
+		return fmt.Errorf("%w: startup expiry did not publish its terminal Edge delta", graphstore.ErrInvalidRow)
+	}
+	topology.stats = stats
+	topology.generation, topology.revision, topology.sequence = view.Generation, view.Revision, view.Snapshot.Sequence()
+	topology.vertex, topology.contribution = vertex, contribution
 	return nil
 }
 

@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,12 +26,13 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 		{name: "topology not built", request: true, withoutTopology: true},
 		{name: "Source order not built", request: true, withoutSourceOrder: true},
 		{name: "deadlines not built", request: true, withoutDeadlines: true},
-		{name: "elapsed Source", request: true, normalize: "Source"},
-		{name: "empty Edge", request: true, normalize: "Edge"},
-		{name: "elapsed Vertex", request: true, normalize: "Vertex"},
-		{name: "elapsed Edge D4", request: true, normalize: "Edge D4"},
-		{name: "elapsed Vertex D4", request: true, normalize: "Vertex D4"},
-		{name: "elapsed Contribution D4", request: true, normalize: "Contribution D4"},
+		{name: "elapsed Source", request: true, want: true, normalize: "Source"},
+		{name: "empty Edge", request: true, want: true, normalize: "Edge"},
+		{name: "elapsed Vertex", request: true, want: true, normalize: "Vertex"},
+		{name: "elapsed Edge D4", request: true, want: true, normalize: "Edge D4"},
+		{name: "elapsed Vertex D4", request: true, want: true, normalize: "Vertex D4"},
+		{name: "elapsed Contribution D4", request: true, want: true, normalize: "Contribution D4"},
+		{name: "changed cut before expiry", request: true, want: true, normalize: "Source", drift: "expiry"},
 		{name: "changed cut before certification", request: true, want: true, drift: "application"},
 		{name: "changed Tarp sequence at the same revision", request: true, want: true, drift: "sequence"},
 	} {
@@ -136,6 +138,27 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 			} else if graph.storage.unprojectedEdgeCount != 0 || graph.edges.count() == 0 {
 				t.Fatal("unqualified startup did not retain the compatibility buckets")
 			}
+			if tc.drift == "expiry" {
+				if err := reopened.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					w.Put(append(graphstore.ServicePrefix(gen), 1), []byte("changed predecessor"))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); !errors.Is(err, graphstore.ErrInvalidRow) || graph.UsesSettledUnprojectedEdgeHeaders() {
+					t.Fatalf("expiry accepted an intervening publication: %v", err)
+				}
+				id := graphstore.SourceID{ContribID: ContribID{4}}
+				if err := reopened.WithReadView(func(current *graphstore.ReadView) error {
+					if _, found, err := rows.GetSource(current.Snapshot, current.Generation, edge, id); err != nil || !found {
+						t.Fatalf("refused startup removed an elapsed Source: %t/%v", found, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -197,8 +220,18 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 				return
 			}
 			causal := graph.CausalMetadataStats()
-			if reopened.CommittedRevision() != old.Revision || graph.storage.settledEdgeHeaderLineage != old.Lineage() ||
-				graph.EdgeCount() != 2 || graph.VertexCount() != 3 || causal.EdgeEntries != 3 {
+			wantVertices, wantCausalEdges := 3, 3
+			switch tc.normalize {
+			case "Vertex":
+				wantVertices--
+			case "Edge":
+				wantCausalEdges++
+			case "Contribution D4":
+				wantCausalEdges--
+			}
+			rewritten := reopened.CommittedRevision() > old.Revision
+			if rewritten != (tc.normalize != "") || graph.storage.settledEdgeHeaderLineage != old.Lineage() ||
+				graph.EdgeCount() != 2 || graph.VertexCount() != wantVertices || causal.EdgeEntries != wantCausalEdges {
 				t.Fatalf("certified revision %d/%d, lineage %d/%d, edges %d, vertices %d, causal edges %d",
 					reopened.CommittedRevision(), old.Revision, graph.storage.settledEdgeHeaderLineage, old.Lineage(),
 					graph.EdgeCount(), graph.VertexCount(), causal.EdgeEntries)
@@ -210,17 +243,135 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 				t.Fatal("startup rehydrated settled Edge causal rows")
 			}
 			for _, key := range []string{finite, permanent, isolated} {
-				if _, _, present, cold := graph.vertices.PeekResident(key); present != (key == finite) || present && !cold {
+				live := key != finite || tc.normalize != "Vertex"
+				if _, _, present, cold := graph.vertices.PeekResident(key); present != (key == finite && live) || present && !cold {
 					t.Fatalf("startup descriptor %q = %t/%t", key, present, cold)
 				}
-				if value, found, err := graph.ReadVertex(key); err != nil || !found || value != key {
+				if value, found, err := graph.ReadVertex(key); err != nil || found != live || live && value != key {
 					t.Fatalf("durable Vertex %q = %q/%t/%v", key, value, found, err)
 				}
 			}
-			if weight, found := graph.GetWeight(edge.Tail, edge.Head); !found || weight != 3 {
+			if weight, found := graph.GetWeight(edge.Tail, edge.Head); found != (tc.normalize != "Vertex") || found && weight != 3 {
 				t.Fatalf("durable Edge weight = %g/%t", weight, found)
 			}
 		})
+	}
+}
+
+func TestStartupExpiryTransfersDurableTopologyAcrossChunks(t *testing.T) {
+	ctx := t.Context()
+	dir, node := t.TempDir(), hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	stamp := hlc.Timestamp{WallNs: 9, NodeID: node}
+	const count = 129
+	const finite = "finite"
+	terminal := func(i int) graphstore.EdgeKey[string] {
+		return graphstore.EdgeKey[string]{Tail: finite, Head: fmt.Sprintf("expired:%03d", i)}
+	}
+	live := graphstore.EdgeKey[string]{Tail: "live", Head: "keep"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{live.Tail, live.Head} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		if err := rows.PutVertex(w, gen, finite, graphstore.Vertex[string]{Value: finite, Expiration: at.Add(time.Hour)}); err != nil {
+			return err
+		}
+		for i := range count {
+			if err := putTestResetEdge(rows, w, gen, terminal(i), graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(putTestResetEdge(rows, w, gen, live, graphstore.Edge{}, graphstore.Source{Weight: 8}), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	old, err := reopened.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return at }
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.restoreGraphOnlyConnectedStorage(ctx, rows, old, true); err != nil {
+		t.Fatal(err)
+	}
+	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != 1 || graph.storage.startupEdgeFloors.omittedHeaders != count {
+		t.Fatal("startup constructed a compatibility topology or lost its normalized header count")
+	}
+	if _, _, resident, cold := graph.vertices.PeekResident(finite); !resident || !cold {
+		t.Fatal("finite endpoint with selected incidence should retain a cold descriptor")
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if graph.storage.startupEdgeFloors.omittedHeaders != 0 || reopened.CommittedRevision() < old.Revision+4 {
+		t.Fatal("startup did not finish both bounded Source and terminal Edge passes")
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.edges.count() != 0 || graph.EdgeCount() != 1 ||
+		graph.storage.settledEdgeHeaderLineage != old.Lineage() || graph.CausalMetadataStats().EdgeEntries != count {
+		t.Fatal("normalized topology or transferred causal floors did not activate")
+	}
+	if _, _, resident, _ := graph.vertices.PeekResident(finite); resident {
+		t.Fatal("final terminal chunk left the now-isolated finite descriptor resident")
+	}
+	if value, found, err := graph.ReadVertex(finite); err != nil || !found || value != finite {
+		t.Fatalf("released finite Vertex could not be read: %q/%t/%v", value, found, err)
+	}
+	if weight, found := graph.GetWeight(live.Tail, live.Head); !found || weight != 8 {
+		t.Fatalf("live Edge = %g/%t", weight, found)
+	}
+	for _, i := range []int{0, 128} {
+		key := terminal(i)
+		if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found {
+			t.Fatalf("old pin lost an expired Edge %v: %t/%v", key, found, err)
+		}
+	}
+	if err := reopened.WithReadView(func(view *graphstore.ReadView) error {
+		for i := range count {
+			key := terminal(i)
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+				return err
+			}
+			floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head})
+			if err != nil || !found || floor.HLC != stamp {
+				t.Fatalf("retired Edge %v barrier = %+v/%t/%v", key, floor, found, err)
+			}
+		}
+		if stats, err := view.Rows().VerifyTopology(ctx); err != nil || stats != (graphstore.TopologyStats{Edges: 1, NonemptyTails: 1}) {
+			t.Fatalf("selected topology = %+v/%v", stats, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

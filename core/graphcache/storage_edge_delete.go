@@ -55,7 +55,7 @@ func (s *stagedEdgeDelete[S, T]) storageTerminalEdgesPublished() {
 	}
 	if s.stored != nil && s.cache.storage.settledEdgeHeaderLineage != 0 {
 		for _, endpoint := range s.stored.endpointRelease {
-			if expiry, eligible := s.cache.retirableStoredEndpointLocked(endpoint); eligible && s.cache.vertices.Detach(endpoint) {
+			if expiry, eligible := s.cache.retirableStoredEndpointLocked(endpoint, false); eligible && s.cache.vertices.Detach(endpoint) {
 				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
 			}
 		}

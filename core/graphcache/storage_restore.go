@@ -58,8 +58,8 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 }
 
 // RestoreGraphOnlyStorageWithConnectedOmission serves certified connected
-// Vertex primaries and settled Edge topology from durable rows after a
-// normalized startup cut has been verified.
+// Vertex primaries and settled Edge topology from durable rows after verifying
+// the private startup cut and completing any required expiry normalization.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
 	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, true)
 }
@@ -205,7 +205,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	}
 	now := c.applicationTime()
 	if mode&restoreStorageOmitStartupEdgeHeaders != 0 {
-		topology, err := c.qualifyStartupEdgeTopologyLocked(ctx, view, recovery, now)
+		topology, err := c.qualifyStartupEdgeTopologyLocked(ctx, view)
 		if err != nil {
 			return err
 		}
@@ -223,12 +223,9 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if err != nil {
 		return err
 	}
-	if startup := c.storage.startupEdgeFloors; startup != nil {
+	if c.storage.startupEdgeFloors != nil {
 		if err := c.prepareStartupEdgeFloorCensusLocked(ctx, view); err != nil {
 			return err
-		}
-		if startup.topology != nil && c.storage.recoveryExpired {
-			return fmt.Errorf("%w: qualified startup topology needs expiry normalization", graphstore.ErrInvalidRow)
 		}
 	}
 	if (connectedStartup || omitEdgeBarriers) && view.Revision != view.Database().CommittedRevision() {
@@ -444,12 +441,11 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		c.durableContributionTombstones.active = certified && (startup || oldest.IsZero() || now.Before(oldest))
 	}
 	if startup := c.storage.startupEdgeFloors; omitEdgeHeaders && startup != nil && startup.topology != nil {
-		// Qualification already exhausted the Source stream on this cut.
+		// The startup census will consume the ordered Sources once, while
+		// merging the header HLCs and D3/D4 at this same application sample.
 		if !startup.topology.matches(connectedCut) {
 			return graphstore.ErrGenerationChanged
 		}
-		c.storage.unprojectedEdgeCount = int(startup.topology.stats.Edges)
-		c.storage.sourceOrderVerified.Store(true)
 	} else if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0, omitEdgeHeaders); err != nil {
 		return err
 	}
