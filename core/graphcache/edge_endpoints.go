@@ -272,16 +272,17 @@ func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
 }
 
 // A normal stored Append can follow a protected original that attached a
-// disk-only finite Vertex. Borrow its settled physical incidence and keep
-// the compatibility promotion scoped to this Append.
+// disk-only finite Vertex. Borrow its settled physical incidence. A live
+// Receipt endpoint keeps its omission and lends its canonical header.
 func (c *GraphCache[S, T]) checkStoredAppendFirstBucketEndpointLocked(
 	ctx context.Context, view *graphstore.ReadView, key S, kind appliedVertexKind, before *storedEdgeEndpointBefore,
-	checkedVertex storedVertexBefore,
+	checkedVertex storedVertexBefore, allowReceiptFinite bool,
 ) error {
 	store := c.storage
+	receiptFinite := allowReceiptFinite && store.receiptVertexHeaders && store.omitsPermanentConnectedVertices && before.receiptHeader != nil
 	if kind == appliedVertexMissing && before.present && !before.meta.Expiration.IsZero() &&
 		store.readsOmittedVertexSlots() && store.omitsFiniteIsolatedVertices &&
-		c.usesSettledUnprojectedEdgeHeadersLocked() && !store.receiptVertexHeaders {
+		c.usesSettledUnprojectedEdgeHeadersLocked() && (!store.receiptVertexHeaders || receiptFinite) {
 		degree, err := store.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
 		if err != nil {
 			return err
@@ -301,6 +302,12 @@ func (c *GraphCache[S, T]) checkStoredAppendFirstBucketEndpointLocked(
 				return err
 			}
 			before.promotionDegree = &degree
+			if receiptFinite {
+				// readEndpoint obtained the header on this same pin. The
+				// writer checks it again with the exact degree before the WAL.
+				before.retainOmission = true
+				return nil
+			}
 			return checkStoredPromotedEndpoint(ctx, store.rows, view.Snapshot, view.Generation, key, *before)
 		}
 	}

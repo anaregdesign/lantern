@@ -48,7 +48,7 @@ var ErrStoredEdgeAddNeedsStagedEndpoints = errors.New("graphcache: stored Edge A
 type storedEdgeEndpointBefore struct {
 	meta            graphstore.VertexMetadata
 	present         bool
-	retainOmission  bool // The permanent connected endpoint needs no promotion.
+	retainOmission  bool // The checked endpoint needs no promotion.
 	promotionDegree *graphstore.TopologyDegree
 	receiptHeader   *graphstore.VertexHeader
 }
@@ -118,7 +118,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	if ts == (hlc.Timestamp{}) || c.storage.recoveryExpired || !c.storage.sourceOrderVerified.Load() {
 		return nil
 	}
-	if view == nil {
+	ownsCut := view == nil
+	if ownsCut {
 		view, err = c.storage.read()
 		if err != nil {
 			return c.storage.fence(err)
@@ -434,7 +435,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					}
 					before.promotionDegree = &degree
 					before.retainOmission = settledTopology
-				} else if err := c.checkStoredAppendFirstBucketEndpointLocked(ctx, view, endpoint, kind, &before, vertexPreimages[endpoint]); err != nil {
+				} else if err := c.checkStoredAppendFirstBucketEndpointLocked(ctx, view, endpoint, kind, &before, prior, ownsCut && live); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {
@@ -863,6 +864,11 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 	for key, before := range s.storedAppend.endpointPromotions {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if before.retainOmission && before.receiptHeader != nil && !before.meta.Expiration.IsZero() {
+			if err := s.cache.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+				return store.fence(err)
+			}
 		}
 		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
 		if err != nil {
