@@ -241,6 +241,13 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	// contains no application rows. Elect omission at certification.
 	c.storage.requestsSettledEdgeBarrierOmission = omitEdgeBarriers && (view.Revision == 0 || c.storage.startupEdgeFloors != nil)
 	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = connectedStartup && view.Revision == 0
+	if mode&restoreStorageOmitStartupEdgeHeaders != 0 && view.Revision == 0 && c.dict.edgeOnly && c.restoreDurableContributionTombstones {
+		if c.storage.recoveryExpired || c.vertexCountLocked() != 0 || c.edges.count() != 0 ||
+			c.vertexCausalIdentityCount != 0 || c.edgeCausalEntriesLocked() != 0 {
+			return fmt.Errorf("%w: uninitialized GraphOnly storage contains graph state", graphstore.ErrInvalidRow)
+		}
+		c.storage.startupEmptyEdgeTopology = &startupEmptyEdgeTopology{generation: view.Generation, lineage: view.Lineage()}
+	}
 	return nil
 }
 

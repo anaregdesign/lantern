@@ -223,3 +223,158 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphOnlyStartupCertifiesFreshDurableEdgeTopology(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		request         bool
+		nonempty        bool
+		anotherRevision bool
+	}{
+		{name: "native bootstrap", request: true},
+		{name: "provider default"},
+		{name: "graph data in first revision", request: true, nonempty: true},
+		{name: "unexpected subsequent revision", request: true, anotherRevision: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, node := t.TempDir(), hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now()
+			restore := func(db *graphstore.DB) *GraphCache[string, string] {
+				t.Helper()
+				graph := NewGraphCacheWithStaging[string, string](0)
+				graph.applicationClock = func() time.Time { return at }
+				EnableStorageKeyPrefixIndex(graph)
+				if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.restoreGraphOnlyConnectedStorage(ctx, rows, view, tc.request)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return graph
+			}
+			complete := func(graph *GraphCache[string, string], db *graphstore.DB) {
+				t.Helper()
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			graph := restore(db)
+			if db.CommittedRevision() != 0 || graph.UsesSettledUnprojectedEdgeHeaders() {
+				t.Fatal("private restore initialized or activated revision-zero storage")
+			}
+			if err := graph.CertifyStorageEdgeTombstones(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
+				t.Fatalf("uncertified revision-zero graph = %v", err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				// The runtime's normal initializer only writes service state.
+				w.Put(append(graphstore.ServicePrefix(gen), 0x55), []byte("bootstrap"))
+				if tc.nonempty {
+					return rows.PutVertex(w, gen, "unexpected", graphstore.Vertex[string]{Value: "unowned"})
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.anotherRevision {
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					w.Put(append(graphstore.ServicePrefix(gen), 0x56), []byte("later revision"))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			complete(graph, db)
+			err = graph.CertifyStorageEdgeTombstones(ctx)
+			switch {
+			case tc.nonempty:
+				if !errors.Is(err, graphstore.ErrInvalidRow) || graph.UsesSettledUnprojectedEdgeHeaders() {
+					t.Fatalf("certified graph data introduced during bootstrap: %v", err)
+				}
+				return
+			case tc.anotherRevision:
+				if !errors.Is(err, graphstore.ErrGenerationChanged) || graph.UsesSettledUnprojectedEdgeHeaders() {
+					t.Fatalf("certified a later application revision as bootstrap: %v", err)
+				}
+				return
+			case err != nil:
+				t.Fatal(err)
+			}
+			if db.CommittedRevision() != 1 || graph.UsesSettledUnprojectedEdgeHeaders() != tc.request {
+				t.Fatalf("bootstrap revision=%d topology=%t requested=%t", db.CommittedRevision(), graph.UsesSettledUnprojectedEdgeHeaders(), tc.request)
+			}
+			if !tc.request {
+				return
+			}
+
+			for i, key := range []EdgeKey[string]{{Tail: "first", Head: "second"}, {Tail: "second", Head: "third"}} {
+				stamp := hlc.Timestamp{WallNs: int64(i + 1), NodeID: node}
+				id := ContribID{byte(i + 1)}
+				tx, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: id, Weight: 3}}, stamp, nil)
+				if err != nil || tx == nil {
+					t.Fatalf("first Edge transaction = %v/%v", tx, err)
+				}
+				t.Cleanup(tx.Abort)
+				keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
+				expected := graph.AppliedTombstoneWitnesses()
+				published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+				}, nil, expected)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.StorageVerticesPublished(keys)
+				keys.SkipImplicitVertices = true
+				graph.StoragePublished(keys)
+				if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.StorageNewEdgesSettled(ctx); err != nil {
+					t.Fatal(err)
+				}
+				tx.Commit()
+				if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != i+1 || graph.EdgeCount() != i+1 {
+					t.Fatalf("published Edge left resident buckets or lost occupancy after %d writes", i+1)
+				}
+			}
+			before := db.CommittedRevision()
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := graphstore.OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			recovered := restore(reopened)
+			complete(recovered, reopened)
+			if err := recovered.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !recovered.UsesSettledUnprojectedEdgeHeaders() || recovered.edges.count() != 0 ||
+				recovered.EdgeCount() != 2 || recovered.VertexCount() != 3 || reopened.CommittedRevision() != before {
+				t.Fatal("ordinary reopen changed write occupancy or rehydrated Edge buckets")
+			}
+			if weight, found := recovered.GetWeight("second", "third"); !found || weight != 3 {
+				t.Fatalf("reopened Edge = %g/%t", weight, found)
+			}
+		})
+	}
+}

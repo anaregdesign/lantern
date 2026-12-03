@@ -100,3 +100,45 @@ func (c *GraphCache[S, T]) checkStartupEdgeTopologyHandoffLocked(view *graphstor
 	}
 	return nil
 }
+
+// Native initialization writes the first application revision on the same
+// generation and lineage. Its subsequent empty index builds are derived
+// writes. They need no new application transaction to certify the topology.
+type startupEmptyEdgeTopology struct {
+	generation, lineage uint64
+}
+
+func (c *GraphCache[S, T]) checkStartupEmptyEdgeTopologyLocked(ctx context.Context, view *graphstore.ReadView, topology *startupEmptyEdgeTopology) error {
+	store := c.storage
+	if view.Generation != topology.generation || view.Lineage() != topology.lineage || view.Revision != 1 ||
+		!store.topologyRequired || !store.sourceOrderVerified.Load() {
+		return graphstore.ErrGenerationChanged
+	}
+	vertex, err := view.VertexTombstoneWitness(ctx)
+	if err != nil {
+		return err
+	}
+	contribution, err := view.ContributionTombstoneWitness(ctx)
+	if err != nil {
+		return err
+	}
+	if !vertex.Certified() || vertex != c.AppliedVertexTombstoneWitness() ||
+		!contribution.Certified() || contribution != c.AppliedContributionTombstoneWitness() {
+		return graphstore.ErrGenerationChanged
+	}
+	stats, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view)
+	if err != nil {
+		return err
+	}
+	empty, err := view.Rows().EmptyGraph(ctx)
+	if err != nil {
+		return err
+	}
+	if !empty || stats != (graphstore.TopologyStats{}) || store.unprojectedEdgeCount != 0 ||
+		c.vertexCountLocked() != 0 || c.edgeCausalEntriesLocked() != 0 || c.vertexCausalIdentityCount != 0 ||
+		c.edgeCausalUsageBytes != 0 || c.edgeTombstoneDeadlineBytes != 0 || c.edgeCausalBarriers != nil ||
+		c.edgeTombstoneDeadlines.entries != nil || c.edgeTombstoneDeadlines.positions != nil || c.edgeTombstoneDeadlines.peak != 0 {
+		return fmt.Errorf("%w: bootstrap storage does not own empty Graph topology", graphstore.ErrInvalidRow)
+	}
+	return nil
+}

@@ -44,6 +44,7 @@ type storageResidency[S comparable, T any] struct {
 	recoveryAt                  time.Time
 	recoveryExpired             bool
 	startupEdgeFloors           *startupEdgeFloorRecovery
+	startupEmptyEdgeTopology    *startupEmptyEdgeTopology
 
 	// Graph lock. The startup policy persists across selected cuts that need
 	// the compatibility heap. Only a qualifying cut can omit that heap.

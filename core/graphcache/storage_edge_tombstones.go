@@ -37,15 +37,17 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 	freshBarrierOmission := startup == nil && c.storage.requestsSettledEdgeBarrierOmission
 	freshDeadlineOmission := startup == nil && c.storage.requestsSettledEdgeTombstoneDeadlineOmission
 	freshOmission := freshBarrierOmission || freshDeadlineOmission
+	emptyTopology := c.storage.startupEmptyEdgeTopology
 	if freshOmission {
 		if c.storage.db.CommittedRevision() == 0 {
 			return graphstore.ErrGenerationChanged
 		}
-		// Fresh restore leaves an empty Graph untouched until the Server
-		// initializes its application records. Seal Source order now, while
-		// the graph is still private and before certifying the writer cut.
-		if err := c.storage.rows.EnsureSourceOrder(ctx, c.storage.db); err != nil {
-			return err
+		// The empty topology path requires CompleteStorageRecovery and
+		// verifies its Source-order marker on the selected bootstrap cut.
+		if emptyTopology == nil {
+			if err := c.storage.rows.EnsureSourceOrder(ctx, c.storage.db); err != nil {
+				return err
+			}
 		}
 	}
 	omitBarriers := freshBarrierOmission || startup != nil && startup.omitBarriers
@@ -55,6 +57,7 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		topology = startup.topology
 	}
 	var certified *appliedEdgeFloorCut
+	var lineage uint64
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		if err := c.storage.checkReadView(view); err != nil {
 			return err
@@ -81,6 +84,15 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 			if err := c.checkStartupEdgeTopologyHandoffLocked(view, topology); err != nil {
 				return err
 			}
+			lineage = topology.lineage
+		} else if emptyTopology != nil {
+			if !freshBarrierOmission || !freshDeadlineOmission {
+				return graphstore.ErrGenerationChanged
+			}
+			if err := c.checkStartupEmptyEdgeTopologyLocked(ctx, view, emptyTopology); err != nil {
+				return err
+			}
+			lineage = emptyTopology.lineage
 		} else if c.storage.omitsPermanentConnectedVertices && c.storage.topologyRequired {
 			topology, err := view.Rows().VerifyTopology(ctx)
 			if err != nil {
@@ -90,8 +102,10 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 				return fmt.Errorf("%w: fresh Edge topology is not empty", graphstore.ErrInvalidRow)
 			}
 		}
-		if err := c.verifyEdgeCausalCensusLocked(ctx, view, census, omitBarriers, omitDeadlines, topology != nil); err != nil {
-			return err
+		if emptyTopology == nil {
+			if err := c.verifyEdgeCausalCensusLocked(ctx, view, census, omitBarriers, omitDeadlines, topology != nil); err != nil {
+				return err
+			}
 		}
 		certified = &appliedEdgeFloorCut{witness: witness, census: census, oldest: census.OldestDeadline}
 		return nil
@@ -104,9 +118,10 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 	c.storage.readsSettledEdgeBarrierPoints = omitBarriers
 	c.storage.omitsSettledEdgeBarriers = omitBarriers
 	c.storage.startupEdgeFloors = nil
+	c.storage.startupEmptyEdgeTopology = nil
 	c.storage.edgeFloors.Store(certified)
-	if topology != nil {
-		c.storage.settledEdgeHeaderLineage = topology.lineage
+	if lineage != 0 {
+		c.storage.settledEdgeHeaderLineage = lineage
 	}
 	return nil
 }
