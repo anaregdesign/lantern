@@ -136,6 +136,31 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	}
 }
 
+func TestMatchesSelectedReadRequiresGraphSeal(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != target.ID() || target.MatchesSelectedRead(view) {
+			t.Fatal("unsealed selection could authorize the verified rebuild")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 	ctx := t.Context()
 	db, rows := openGraphSealTestStore(t)

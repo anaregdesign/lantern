@@ -1006,14 +1006,14 @@ func (s *Executor) prepareSelectedReceiptGraph(
 	var planned *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, _ graphstore.GenerationRows) error {
 		empty, err := active.Rows().EmptyGraph(ctx)
-		if err != nil || empty {
+		if err != nil || empty && !s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
 			return err
 		}
 		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
 		if err != nil {
 			return s.snapshotShapeProbeError(ctx, err)
 		}
-		if certified.CanReuseDescriptors(active) {
+		if certified.CanRebuildSelectedProjection(active) {
 			planned = &snapshotProjectionSelection{
 				method: snapshotProjectionReceiptSelectedRebuild, coldBase: certified, rebuildAt: at,
 			}
@@ -1035,6 +1035,11 @@ func (s *Executor) prepareSelectedReceiptGraph(
 func (s *Executor) reusableReceiptGraph(
 	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time, verifiedNative bool,
 ) (*snapshotProjectionSelection, error) {
+	if verifiedNative && s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+		// An existing partition requires a selected rebuild. Skip the
+		// raw row comparison used to qualify descriptor reuse.
+		return nil, nil
+	}
 	var reused *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int

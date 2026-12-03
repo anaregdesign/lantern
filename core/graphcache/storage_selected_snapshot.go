@@ -14,14 +14,15 @@ import (
 // descriptors before allocating the new ones. The caller owns the serving
 // publication fence until the rebuild has completed.
 type SelectedStorageRebuild[S comparable, T any] struct {
-	stage          *WholeStateInstall[S, T]
-	candidate      *GraphCache[S, T]
-	target         *graphstore.Generation
-	at             time.Time
-	mode           storageRestoreMode
-	partitioned    bool
-	replayVertices *GraphOnlyReplayVertexProjection[S, T]
-	detached       *GraphOnlyDetachedProjection[S, T]
+	stage            *WholeStateInstall[S, T]
+	candidate        *GraphCache[S, T]
+	target           *graphstore.Generation
+	at               time.Time
+	mode             storageRestoreMode
+	partitioned      bool
+	receiptPartition bool
+	replayVertices   *GraphOnlyReplayVertexProjection[S, T]
+	detached         *GraphOnlyDetachedProjection[S, T]
 }
 
 // GraphOnlyDetachedProjection owns a sealed whole-state candidate without
@@ -193,16 +194,30 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 		return nil, graphstore.ErrGenerationChanged
 	}
 	partition := base.edgePartition
+	receiptPartition := partition != nil && mode == restoreStorageDefault
 	if partition != nil || c.storage.settledEdgeHeaderLineage != 0 {
-		if partition == nil || mode != restoreStorageGraphOnlySnapshot || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+		if partition == nil || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+			receiptPartition && !completeSelectedTopologyWitnesses(c.AppliedTombstoneWitnesses()) ||
 			partition.lineage != c.storage.settledEdgeHeaderLineage ||
 			partition.unprojected != c.storage.unprojectedEdgeCount || partition.projected != c.edges.count() {
 			stage.Abort()
 			return nil, graphstore.ErrGenerationChanged
 		}
 	}
+	if receiptPartition {
+		// The codec supplies an empty cache. Carry forward the receiver's
+		// verified Contribution-floor ownership into the private rebuild.
+		if err := candidate.EnableDurableContributionTombstoneRecovery(); err != nil {
+			stage.Abort()
+			return nil, err
+		}
+	}
 	return &SelectedStorageRebuild[S, T]{stage: stage, candidate: candidate, target: target, at: at,
-		mode: mode | omission, partitioned: partition != nil}, nil
+		mode: mode | omission, partitioned: partition != nil, receiptPartition: receiptPartition}, nil
+}
+
+func completeSelectedTopologyWitnesses(witnesses graphstore.TombstoneWitnesses) bool {
+	return witnesses.Vertex.Certified() && witnesses.Contribution.Certified() && witnesses.Edge.Certified()
 }
 
 // Abort releases the held cut without touching the projection.
@@ -282,6 +297,10 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.receiptPartition &&
+		(!completeSelectedTopologyWitnesses(previous) || !completeSelectedTopologyWitnesses(published)) {
+		return fmt.Errorf("%w: selected Receipt topology requires all floor witnesses", graphstore.ErrInvalidRow)
 	}
 	if previous.Certified() {
 		if previous != c.AppliedTombstoneWitnesses() {
@@ -389,14 +408,16 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	return nil
 }
 
-// Only the GraphOnly routes can borrow the startup's connected omission
-// policy. Every selection supplies its own co-published floor witnesses.
+// A GraphOnly replacement or a partitioned Receipt replacement may carry
+// forward the previously qualified connected omission policy. The selected
+// cut must supply its own co-published floor witnesses.
 func (s *SelectedStorageRebuild[S, T]) qualifySelectedConnectedCut(ctx context.Context, view *graphstore.ReadView,
 	previous, published graphstore.TombstoneWitnesses,
 ) (bool, error) {
 	store := s.stage.cache.storage
+	graphOnly := s.replayVertices != nil || s.mode&restoreStorageGraphOnlySnapshot != 0
 	if !store.omitsPermanentConnectedVertices || !store.omitsPermanentIsolatedVertices ||
-		(s.replayVertices == nil && s.mode&restoreStorageGraphOnlySnapshot == 0) ||
+		(!graphOnly && !s.receiptPartition) ||
 		!previous.Vertex.Certified() || !previous.Edge.Certified() || !published.Vertex.Certified() || !published.Edge.Certified() {
 		return false, nil
 	}
@@ -444,7 +465,17 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 		if census == nil {
 			return false, false, fmt.Errorf("%w: selected Edge topology has no acknowledged floor cut", graphstore.ErrInvalidRow)
 		}
-		stats, err = view.Rows().VerifyTopology(ctx)
+		if s.receiptPartition {
+			// The Receipt planner sealed the entire hidden Graph, including
+			// this topology, before the final Receipt/Origin selector.
+			var ready bool
+			stats, ready, err = rows.GetTopologyStats(view.Snapshot, view.Generation)
+			if err == nil && !ready {
+				err = fmt.Errorf("%w: sealed Receipt Graph has no topology stats", graphstore.ErrInvalidRow)
+			}
+		} else {
+			stats, err = view.Rows().VerifyTopology(ctx)
+		}
 		if err != nil {
 			return false, false, err
 		}
