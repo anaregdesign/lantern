@@ -108,23 +108,31 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	defer c.mu.RUnlock()
 	store := c.storage
 	if target == nil || at.IsZero() || store == nil || store.db != target.Database() ||
-		!store.graphSnapshotReplay || !store.omitsPermanentIsolatedVertices || c.hasPendingVertexAbsencesLocked() {
+		!store.graphSnapshotReplay || c.hasPendingVertexAbsencesLocked() {
 		return nil, graphstore.ErrGenerationChanged
 	}
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
-	finite := store.omitsFiniteIsolatedVertices
+	dense, finite := !store.omitsPermanentIsolatedVertices, store.omitsFiniteIsolatedVertices
 	if finite && (!store.trackVertexBarrierEdits || !c.vertexDeadlinesOwnMembership) {
 		return nil, graphstore.ErrGenerationChanged
 	}
 	projection := &GraphOnlyReplayVertexProjection[S, T]{
-		graph: c, store: store, target: target, before: c.vertices, vertices: cache.NewCache[S, T](c.defaultTTL),
+		graph: c, store: store, target: target, before: c.vertices,
 	}
-	projection.vertices.SetValueLoader(store.vertex)
+	if dense {
+		projection.vertices, projection.vertexCount = c.vertices, c.vertexCountLocked()
+	} else {
+		projection.vertices = cache.NewCache[S, T](c.defaultTTL)
+		projection.vertices.SetValueLoader(store.vertex)
+	}
 	restoreVertex := func(row graphstore.VertexEntry[S, T]) error {
 		if !cache.IsLiveAt(row.Vertex.Expiration, at) {
 			return fmt.Errorf("%w: elapsed Vertex after GraphOnly replay export", graphstore.ErrInvalidRow)
+		}
+		if dense {
+			return nil
 		}
 		if !c.isolatedVertexLocked(row.Key) || !finite && !row.Vertex.Expiration.IsZero() {
 			key := c.dict.canonicalKey(row.Key)
@@ -137,7 +145,7 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	}
 	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := store.rows.Recovery(staged)
-		if finite {
+		if dense || finite {
 			accounting, err := c.prepareReplayVertexCausalAccounting(ctx, recovery, at, restoreVertex)
 			projection.causal = accounting
 			return err
@@ -225,6 +233,7 @@ func (c *GraphCache[S, T]) installReplayVertexCausalAccountingLocked(p *replayVe
 		if oldest.deadline.After(p.at) {
 			break
 		}
+		delete(c.vertexTombstones, oldest.key)
 		c.updateVertexTombstoneDeadlineLocked(oldest.key, time.Time{}, false)
 	}
 	c.vertexBarrierCount = p.barriers
@@ -243,8 +252,9 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	graph.mu.Lock()
 	graph.publicationGate.Lock()
 	graph.searchCommitMu.Lock()
+	ownsCausalAccounting := !p.store.omitsPermanentIsolatedVertices || p.store.omitsFiniteIsolatedVertices
 	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
-		p.store.omitsFiniteIsolatedVertices != (p.causal != nil) || graph.StorageError() != nil {
+		ownsCausalAccounting != (p.causal != nil) || graph.StorageError() != nil {
 		graph.searchCommitMu.Unlock()
 		graph.publicationGate.Unlock()
 		graph.mu.Unlock()

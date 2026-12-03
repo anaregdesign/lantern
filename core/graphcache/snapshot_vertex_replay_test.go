@@ -472,3 +472,109 @@ func TestFiniteGraphOnlyReplaySelectsExactVertexAccounting(t *testing.T) {
 		t.Fatalf("reopen accounting differs: selected=%+v reopened=%+v", stats, current)
 	}
 }
+func TestDenseGraphOnlyReplayNormalizesD4OnlyAfterSelection(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(2000, 0).UTC()
+	first, second := now.Add(time.Minute), now.Add(2*time.Minute)
+	expiredKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "elapsed"}
+	keptKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "kept"}
+	stamp := hlc.Timestamp{WallNs: 1}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutFloor(w, gen, expiredKey, graphstore.Floor{HLC: stamp, Expiration: first}),
+			rows.PutFloor(w, gen, keptKey, graphstore.Floor{HLC: stamp, Expiration: second}),
+			rows.PutVertex(w, gen, keptKey.Key, graphstore.Vertex[string]{Value: "live", HLC: stamp}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	original, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	if err := graph.RestoreStorageForServing(ctx, rows, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	initial := graph.CausalMetadataStats()
+	if initial.VertexEntries != 2 || !initial.OldestVertexRetentionDeadline.Equal(first) {
+		t.Fatalf("initial D4 stats = %+v", initial)
+	}
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = first
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	at, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
+	if err != nil || !at.Equal(first) {
+		t.Fatalf("export time = %v/%v, want %v", at, err, first)
+	}
+	if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
+	if err != nil || projection.vertices != graph.vertices {
+		t.Fatalf("dense replay replaced its Vertex descriptors: %v", err)
+	}
+	stage, err := projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	denied := errors.New("definite selector refusal")
+	if err := target.Publish(ctx, func(uint64, uint64, *tarp.Snapshot) error { return denied }); !errors.Is(err, denied) {
+		t.Fatalf("refused marker = %v", err)
+	}
+	stage.Abort()
+	if got := graph.CausalMetadataStats(); got != initial || len(graph.vertexTombstones) != 2 {
+		t.Fatalf("selector refusal changed applied D4 = %+v, want %+v", got, initial)
+	}
+	stage, err = projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	expected := graph.AppliedVertexTombstoneWitness()
+	published, err := target.PublishWithVertexTombstoneWitness(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+		return graphstore.VerifyVertexTombstoneAdmission(ctx, snap, staged, at)
+	}, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	if err := graph.StorageVertexTombstoneGenerationPublished(expected, published); err != nil {
+		t.Fatal(err)
+	}
+	after := graph.CausalMetadataStats()
+	if after.VertexEntries != 1 || !after.OldestVertexRetentionDeadline.Equal(second) ||
+		graph.vertexTombstoneDeadlines.Len() != 0 || graph.vertexTombstones != nil {
+		t.Fatalf("selected dense replay D4 = %+v", after)
+	}
+	if floor, found, err := rows.GetFloor(original.Snapshot, original.Generation, expiredKey); err != nil || !found || !floor.Expiration.Equal(first) {
+		t.Fatalf("prior selected D4 changed: %+v/%t/%v", floor, found, err)
+	}
+}

@@ -254,12 +254,7 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 		return nil, err
 	}
 	graph := s.runtime.graph
-	var at time.Time
-	if graph.OmitsPermanentIsolatedVertices() {
-		at, err = graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
-	} else {
-		err = graph.WriteStorageGeneration(ctx, rows, target)
-	}
+	at, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
 	if err != nil {
 		return nil, err
 	}
@@ -267,8 +262,8 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	if err != nil {
 		return nil, err
 	}
-	if !at.IsZero() {
-		next.tombstoneAdmission = at
+	next.tombstoneAdmission = at
+	if graph.SupportsMutationStaging() {
 		next.projection.replayVertices, err = graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
 		if err != nil {
 			return nil, err
