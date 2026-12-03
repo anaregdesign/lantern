@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -307,7 +308,7 @@ func encodeGraphPutEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	return out, nil
 }
 
-func decodeGraphPutEffectWAL(body []byte) (*graphPutEffectEnvelope, error) {
+func decodeGraphPutEffectWAL(body []byte, delivery *relayDelivery) (*graphPutEffectEnvelope, error) {
 	if len(body) < graphPutEffectWALHeaderSize || string(body[:8]) != graphPutEffectWALMagic {
 		return nil, walwire.Invalidf("unknown or truncated graph Put effect version")
 	}
@@ -319,7 +320,18 @@ func decodeGraphPutEffectWAL(body []byte) (*graphPutEffectEnvelope, error) {
 		return nil, walwire.Invalidf("graph Put effect length mismatch")
 	}
 	graphEnd := graphPutEffectWALHeaderSize + int(graphSize)
-	m, err := decodeReceiptWALGraph(body[graphPutEffectWALHeaderSize:graphEnd])
+	var preflight func(walwire.GraphDecodeShape) error
+	if delivery != nil {
+		preflight = func(shape walwire.GraphDecodeShape) error {
+			// Validation allocates a single slot-kind slice after the inner
+			// decoder has matched the declared slot count. A singular Put
+			// has one slot even without a repeated-slot table.
+			acceptedBytes := int64(count) * int64(unsafe.Sizeof(graphPutAcceptedEffect{}))
+			slotBytes := int64(max(1, shape.DeclaredSlots)) * int64(unsafe.Sizeof(graphPutSlotKind(0)))
+			return delivery.reserveGraph(shape, acceptedBytes+slotBytes)
+		}
+	}
+	m, err := walwire.DecodeGraphWithPreflight(body[graphPutEffectWALHeaderSize:graphEnd], false, preflight, validateReceiptWALGraph)
 	if err != nil {
 		return nil, err
 	}

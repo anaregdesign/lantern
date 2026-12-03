@@ -49,7 +49,7 @@ func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64
 		return nil, rpcwire.ContextError(err)
 	}
 	relay := s.runtime.tarp
-	if relay.ordinaryReplay == nil || relay.peerLiveQueues == nil {
+	if relay.relayDeliveryBudget == nil || relay.ordinaryReplay == nil || relay.peerLiveQueues == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("native subscription budget unavailable"))
 	}
 	subscription, err := s.log.SubscribeStreamWithTickets(fromLocalSeq, filter, relay.ordinaryReplay, relay.peerLiveQueues.Reserve)
@@ -71,6 +71,8 @@ func replicationDeliveryReadError(err error) error {
 		return publicationGapError()
 	case errors.Is(err, mutationlog.ErrInvalidLiveTicket):
 		return connect.NewError(connect.CodeDataLoss, err)
+	case errors.Is(err, errRelayDeliveryBudget):
+		return connect.NewError(connect.CodeResourceExhausted, err)
 	default:
 		if pressure := replayBudgetRPCError(err); pressure != nil {
 			return pressure

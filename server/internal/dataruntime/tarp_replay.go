@@ -62,8 +62,23 @@ func (r *tarpReplayView) Read(ref mutationlog.Entry) (mutationlog.Entry, error) 
 }
 
 func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry) (result mutationlog.Entry, readErr error) {
+	delivery, _ := ctx.Value(relayDeliveryKey{}).(*relayDelivery)
+	if delivery != nil {
+		if err := delivery.reserveRaw(); err != nil {
+			return mutationlog.Entry{}, err
+		}
+		// The plain generated decoder owns every decoded string/byte slice.
+		// Complex/uncertified arms keep raw ownership until their consumer
+		// finishes because their validators and projections differ.
+		defer func() {
+			if !delivery.fallback {
+				delivery.releaseRaw()
+			}
+		}()
+	}
 	defer func() {
-		if readErr != nil && !errors.Is(readErr, context.Canceled) && !errors.Is(readErr, context.DeadlineExceeded) {
+		if readErr != nil && !errors.Is(readErr, context.Canceled) && !errors.Is(readErr, context.DeadlineExceeded) &&
+			!errors.Is(readErr, errRelayDeliveryBudget) {
 			r.owner.replayReadFault.CompareAndSwap(nil, &readErr)
 		}
 	}()
@@ -78,7 +93,7 @@ func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry)
 	if !ok || tarpEntryDigest([32]byte(raw[:32]), ref.Seq, raw[32:]) != identity.Digest {
 		return mutationlog.Entry{}, fmt.Errorf("%w: Tarp replay payload differs from committed digest", errInvalidRetainedRelay)
 	}
-	op, err := decodeReceiptWALUnion(raw[32:])
+	op, err := decodeReceiptWALUnionForDelivery(raw[32:], delivery)
 	if err != nil {
 		return mutationlog.Entry{}, errors.Join(errInvalidRetainedRelay, err)
 	}

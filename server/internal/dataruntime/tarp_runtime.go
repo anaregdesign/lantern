@@ -78,7 +78,7 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
 		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
-		publicLiveQueues: publicQueues, peerLiveQueues: peerQueues}
+		publicLiveQueues: publicQueues, peerLiveQueues: peerQueues, relayDeliveryBudget: newRelayDeliveryBudget()}
 	opts.WAL = relay
 	opts.Retained = relay
 	// Only the next full original waits for fan-out. The dispatcher still

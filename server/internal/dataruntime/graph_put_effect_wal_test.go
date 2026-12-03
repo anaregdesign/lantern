@@ -252,7 +252,7 @@ func TestGraphPutEffectWALRejectsMalformedEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := tc.mutate(append([]byte(nil), body...))
-			if _, err := decodeGraphPutEffectWAL(raw); !errors.Is(err, walwire.ErrInvalidRecord) {
+			if _, err := decodeGraphPutEffectWAL(raw, nil); !errors.Is(err, walwire.ErrInvalidRecord) {
 				t.Fatalf("malformed graph Put effect accepted: %v", err)
 			}
 		})

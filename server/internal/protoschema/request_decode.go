@@ -1,6 +1,7 @@
 package protoschema
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -37,7 +38,7 @@ func RequestDecodeCharge(read int) uint64 {
 	// 8*read covers decoded string/bytes/unknown backing storage, escape/base64
 	// scratch and simultaneous growth/copy storage, in addition to Connect's
 	// existing 4*read compressed/uncompressed buffers. Nodes are a separate cap.
-	return 8*uint64(read) + uint64(decodeNodeBytes*decodeNodes(read)+decodeFixedBytes)
+	return decodeCharge(uint64(read), uint64(decodeNodes(read)))
 }
 
 // RequestDecodeChargeForInput prices a verified smaller read bound without
@@ -46,7 +47,27 @@ func RequestDecodeCharge(read int) uint64 {
 // also consume their length or end tag.
 func RequestDecodeChargeForInput(limit, input int) uint64 {
 	nodes := min(decodeNodes(limit), input+1)
-	return 8*uint64(input) + uint64(decodeNodeBytes*nodes+decodeFixedBytes)
+	return decodeCharge(uint64(input), uint64(nodes))
+}
+
+func decodeCharge(encoded, nodes uint64) uint64 {
+	return 8*encoded + decodeNodeBytes*nodes + decodeFixedBytes
+}
+
+// CheckedBinaryDecodeCharge prices a complete, independently checked wire
+// shape for the same certified generated types used by the request decoder.
+// The caller supplies the number of message, field and repeated-item
+// occurrences and enforces its own protocol's framing and nesting rules.
+func CheckedBinaryDecodeCharge(m proto.Message, encoded, nodes uint64) (int64, bool) {
+	reflected := m.ProtoReflect()
+	if !reflected.IsValid() || decodeSchemas()[reflected.Descriptor()] != reflect.TypeOf(m) {
+		return 0, false
+	}
+	if encoded > (math.MaxInt64-decodeFixedBytes)/8 ||
+		nodes > (math.MaxInt64-decodeFixedBytes-8*encoded)/decodeNodeBytes {
+		return 0, false
+	}
+	return int64(decodeCharge(encoded, nodes)), true
 }
 
 // Built from linked generated descriptors, never from request data. Only the

@@ -223,10 +223,20 @@ func TestNativeOrdinaryTicketsResolveExactGraphAndReceipt(t *testing.T) {
 				if !proto.Equal(frame.GetMutation(), m) || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
 					t.Fatal("historical full Subscribe changed the live mutation or retained its read pin")
 				}
+				if receipt && runtime.tarp.relayDeliveryBudget.fallback.TryAcquire(1) {
+					runtime.tarp.relayDeliveryBudget.fallback.Release(1)
+					t.Fatal("Receipt history released its workspace before Send returned")
+				}
 				return stop
 			}))
 			if !errors.Is(err, stop) {
 				t.Fatalf("historical full Subscribe did not deliver: %v", err)
+			}
+			if receipt {
+				if !runtime.tarp.relayDeliveryBudget.fallback.TryAcquire(1) {
+					t.Fatal("failed Receipt Send did not release its workspace")
+				}
+				runtime.tarp.relayDeliveryBudget.fallback.Release(1)
 			}
 		})
 	}

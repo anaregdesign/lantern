@@ -473,6 +473,77 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	}
 
 	heldTailBytes := 0
+	sendEntry := func(entry mutationlog.Entry) error {
+		frame, err := subscribeMutationFrame(entry.Op)
+		if err != nil {
+			l := s.loggerOrDefault()
+			l.Warn("replication: unexpected mutation log entry type",
+				slog.String("type", "non-Mutation payload"),
+				slog.Uint64("seq", entry.Seq),
+				slog.Any("err", err))
+			return connect.NewError(connect.CodeInternal, fmt.Errorf(
+				"replication: malformed mutation log entry at seq=%d", entry.Seq))
+		}
+		mu := frame.GetMutation()
+		if mu.GetNamespaceFormat() != s.namespaceFormat {
+			return connect.NewError(connect.CodeInternal, errors.New("retained mutation namespace format differs"))
+		}
+		if s.namespaceFormat != "" {
+			if err := validatePhysicalDataIdentities(mu.ProtoReflect()); err != nil {
+				return connect.NewError(connect.CodeInternal, err)
+			}
+		}
+		if s.frames != nil {
+			// Charge the projected frame already owned by delivery. A
+			// reserved tail also retains the source frame's encoded bytes.
+			if err := checkReplicationFrameSize(max(proto.Size(frame), heldTailBytes), s.frames.maxBytes); err != nil {
+				l := s.loggerOrDefault()
+				l.Error("replication: certified mutation exceeds send limit",
+					slog.Uint64("seq", entry.Seq),
+					slog.Any("err", err))
+				return connect.NewError(connect.CodeInternal, fmt.Errorf(
+					"replication: certified mutation frame at seq=%d: %w", entry.Seq, err))
+			}
+		}
+		if receipt, err := validateSubscribeReceiptEnvelope(mu); receipt {
+			if mu.GetOp().GetGraphMutation() != nil && !req.GetAcceptGraphMutations() {
+				return connect.NewError(connect.CodeInvalidArgument, errors.New("full Subscribe consumer must explicitly accept graph mutations"))
+			}
+			if !req.GetAcceptReceiptEnvelopes() {
+				return connect.NewError(connect.CodeInvalidArgument,
+					errors.New("full Subscribe consumer must accept receipt envelopes before receiving them"))
+			}
+			if err != nil {
+				return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: malformed receipt envelope at seq=%d: %w", entry.Seq, err))
+			}
+		}
+		// Per-origin filter: skip entries whose origin watermark
+		// the consumer already covers. Origins absent from the
+		// cursor are NOT skipped — they are delivered from the
+		// oldest retained entry, matching the contract documented
+		// on pb.SubscribeRequest.
+		if want, present := cursor[hex.EncodeToString(mu.GetOrigin())]; present && mu.GetSeq() < want {
+			return nil
+		}
+		// Forward the mutation as stamped at the originating
+		// writer (mu.Seq = origin's seq). The relay does NOT
+		// overwrite Seq with entry.Seq (this replica's local
+		// log seq), because downstream consumers in the
+		// leaderless Subscribe contract (#415) key on
+		// (origin, origin_seq), not on the forwarding replica's
+		// local seq. Forwarding entry.Seq instead would make
+		// the same (origin, origin_seq) tuple appear with a
+		// different Seq value on every hop, breaking the
+		// per-origin dedup gate in ApplyMutation.
+		if err := delivery.Send(frame); err != nil {
+			s.metrics.OnSubscribeDropped("send_failed")
+			return err
+		}
+		if finite != nil {
+			finite.next++
+		}
+		return nil
+	}
 	for {
 		if heldTailBytes != 0 {
 			tail.release(heldTailBytes)
@@ -523,82 +594,11 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				return snapshotTailError("send", "noncontiguous_local_range", "")
 			}
 			if tail == nil {
-				resolved, deliver, err := subscription.ResolveDelivery(ctx, entry)
-				if err != nil {
-					return replicationDeliveryReadError(err)
+				if err := s.runtime.withRelayDelivery(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
+					return err
 				}
-				if !deliver {
-					continue
-				}
-				entry = resolved
-			}
-			frame, err := subscribeMutationFrame(entry.Op)
-			if err != nil {
-				l := s.loggerOrDefault()
-				l.Warn("replication: unexpected mutation log entry type",
-					slog.String("type", "non-Mutation payload"),
-					slog.Uint64("seq", entry.Seq),
-					slog.Any("err", err))
-				return connect.NewError(connect.CodeInternal, fmt.Errorf(
-					"replication: malformed mutation log entry at seq=%d", entry.Seq))
-			}
-			mu := frame.GetMutation()
-			if mu.GetNamespaceFormat() != s.namespaceFormat {
-				return connect.NewError(connect.CodeInternal, errors.New("retained mutation namespace format differs"))
-			}
-			if s.namespaceFormat != "" {
-				if err := validatePhysicalDataIdentities(mu.ProtoReflect()); err != nil {
-					return connect.NewError(connect.CodeInternal, err)
-				}
-			}
-			if s.frames != nil {
-				// Charge the projected frame already owned by delivery. A
-				// reserved tail also retains the source frame's encoded bytes.
-				if err := checkReplicationFrameSize(max(proto.Size(frame), heldTailBytes), s.frames.maxBytes); err != nil {
-					l := s.loggerOrDefault()
-					l.Error("replication: certified mutation exceeds send limit",
-						slog.Uint64("seq", entry.Seq),
-						slog.Any("err", err))
-					return connect.NewError(connect.CodeInternal, fmt.Errorf(
-						"replication: certified mutation frame at seq=%d: %w", entry.Seq, err))
-				}
-			}
-			if receipt, err := validateSubscribeReceiptEnvelope(mu); receipt {
-				if mu.GetOp().GetGraphMutation() != nil && !req.GetAcceptGraphMutations() {
-					return connect.NewError(connect.CodeInvalidArgument, errors.New("full Subscribe consumer must explicitly accept graph mutations"))
-				}
-				if !req.GetAcceptReceiptEnvelopes() {
-					return connect.NewError(connect.CodeInvalidArgument,
-						errors.New("full Subscribe consumer must accept receipt envelopes before receiving them"))
-				}
-				if err != nil {
-					return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: malformed receipt envelope at seq=%d: %w", entry.Seq, err))
-				}
-			}
-			// Per-origin filter: skip entries whose origin watermark
-			// the consumer already covers. Origins absent from the
-			// cursor are NOT skipped — they are delivered from the
-			// oldest retained entry, matching the contract documented
-			// on pb.SubscribeRequest.
-			if want, present := cursor[hex.EncodeToString(mu.GetOrigin())]; present && mu.GetSeq() < want {
-				continue
-			}
-			// Forward the mutation as stamped at the originating
-			// writer (mu.Seq = origin's seq). The relay does NOT
-			// overwrite Seq with entry.Seq (this replica's local
-			// log seq), because downstream consumers in the
-			// leaderless Subscribe contract (#415) key on
-			// (origin, origin_seq), not on the forwarding replica's
-			// local seq. Forwarding entry.Seq instead would make
-			// the same (origin, origin_seq) tuple appear with a
-			// different Seq value on every hop, breaking the
-			// per-origin dedup gate in ApplyMutation.
-			if err := delivery.Send(frame); err != nil {
-				s.metrics.OnSubscribeDropped("send_failed")
+			} else if err := sendEntry(entry); err != nil {
 				return err
-			}
-			if finite != nil {
-				finite.next++
 			}
 		}
 	}
