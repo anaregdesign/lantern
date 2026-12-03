@@ -14,6 +14,7 @@ import (
 // its request's changes and the ordered fold, even for a large base bucket.
 func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, owner *AppliedEdgeRemovals[S], outcomes EdgeAddOutcomes,
+	prepareEndpoints func(*graphstore.ReadView) error,
 ) ([]bool, error) {
 	keys := make([]EdgeKey[S], 0, len(items))
 	for _, item := range items {
@@ -21,6 +22,11 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 	}
 	var handled []bool
 	err := c.withAppliedEdgeWriteCutLocked(ctx, func(view *graphstore.ReadView) error {
+		if prepareEndpoints != nil {
+			if err := prepareEndpoints(view); err != nil {
+				return err
+			}
+		}
 		if err := c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, &now, true); err != nil {
 			return err
 		}

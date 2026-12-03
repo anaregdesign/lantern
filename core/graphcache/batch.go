@@ -1373,12 +1373,26 @@ func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S],
 		defer c.publicationGate.Unlock()
 	}
 	now := c.applicationTime()
-	omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
-	if err != nil {
-		return err
-	}
-	if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
-		return err
+	var omitted omittedEdgeEndpoints[S]
+	var prepareEndpoints func(*graphstore.ReadView) error
+	if projectsStoredEdges && !c.storage.receiptVertexHeaders &&
+		!slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.NoEndpointCreation }) {
+		prepareEndpoints = func(view *graphstore.ReadView) error {
+			var err error
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, &effects.Floors.disjointEndpointPreimages)
+			if err != nil {
+				return err
+			}
+			return c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted)
+		}
+	} else {
+		omitted, err = c.prepareOmittedEdgeEndpointsLocked(items)
+		if err != nil {
+			return err
+		}
+		if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
+			return err
+		}
 	}
 	var owner *AppliedEdgeRemovals[S]
 	var revivals *EdgeEndpointRevivals[S]
@@ -1386,7 +1400,7 @@ func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S],
 	if effects != nil {
 		owner, revivals = &effects.Floors, &effects.EndpointRevivals
 		if projectsStoredEdges {
-			storedSlots, err = c.prepareOrdinaryStoredEdgeAppendLocked(ctx, items, ts, now, owner, outcomes)
+			storedSlots, err = c.prepareOrdinaryStoredEdgeAppendLocked(ctx, items, ts, now, owner, outcomes, prepareEndpoints)
 			if err != nil {
 				return err
 			}

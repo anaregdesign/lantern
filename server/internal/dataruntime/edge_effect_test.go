@@ -5233,7 +5233,7 @@ func TestGraphOnlyDisjointOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testi
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if err := apply(); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "disjoint Edge Put Vertex preimage changed") {
+				if err := apply(); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "disjoint Edge write Vertex preimage changed") {
 					t.Fatalf("original Put accepted changed physical payload: %v", err)
 				}
 				if requireCommittedOriginSequence(t, executor, putOrigin) != 0 || requireCommittedOriginSequence(t, executor, origin) != 0 {
@@ -5302,6 +5302,208 @@ func TestGraphOnlyDisjointOrdinaryPutAfterProtectedFiniteEndpointRepair(t *testi
 				return view.Rows().VerifyGraphMetadata(ctx)
 			}); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestGraphOnlyDisjointOrdinaryAddAfterProtectedFiniteEndpointRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		refuse, peer bool
+	}{
+		{name: "public ordered outcomes"},
+		{name: "original local Add repairs first", refuse: true},
+		{name: "original peer Add repairs second", refuse: true, peer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+			executor := runtime.Executor()
+			public := executor.Public()
+			vertex := &pb.Vertex{Key: "finite", Value: &pb.Vertex_String_{String_: "exact original"}, Expiration: timestamppb.New(time.Now().Add(time.Minute))}
+			incident, incidentID, incidentStamp := repairProtectedAddsConnectingFiniteTestVertex(t, runtime, executor, vertex)
+			if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "queued", Head: "queued", Weight: 1}}); err != nil {
+				t.Fatal(err)
+			}
+			origin, addOrigin := hlc.NodeID{0xc1}, hlc.NodeID{0xc2}
+			queuedID := graphcache.ContribID{0xc3}
+			queued := graphstore.EdgeKey[string]{Tail: "data:queued", Head: "data:queued"}
+			wall := runtime.clock.Now().WallNs + 1
+			owner := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(wall, origin),
+				Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: queued.Tail, Head: queued.Head, Weight: 2}, ContribId: queuedID[:],
+				}}},
+			}
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original publication")}
+			restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refusal)
+			err := executor.ApplyMutation(ctx, owner)
+			restore()
+			if !errors.Is(err, refusal) || executor.provedPeerGraphOwner(origin) == nil || requireCommittedOriginSequence(t, executor, origin) != 0 {
+				t.Fatalf("unrelated protected Add = %v", err)
+			}
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, present, err := rows.GetVertex(old.Snapshot, old.Generation, incident.Tail)
+			if err != nil || !present {
+				t.Fatalf("prior Vertex = %+v/%t/%v", before, present, err)
+			}
+			key := graphstore.EdgeKey[string]{Tail: incident.Tail, Head: "data:fresh"}
+			ids := []graphcache.ContribID{{3}, {1}, {2}}
+			weights := []float32{1 << 30, -(1 << 30), 1}
+			expires := timestamppb.New(time.Now().Add(10 * time.Minute))
+			request := &pb.AddEdgesRequest{}
+			for i, id := range ids {
+				request.Edges = append(request.Edges, &pb.Edge{Tail: vertex.Key, Head: "fresh", Weight: weights[i], Expiration: expires})
+				request.ContribIds = append(request.ContribIds, append([]byte(nil), id[:]...))
+			}
+			peer := proto.CloneOf(request)
+			for _, edge := range peer.Edges {
+				edge.Tail, edge.Head = key.Tail, key.Head
+			}
+			mutation := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(wall+1, addOrigin),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: peer}},
+			}
+			stage := runtime.tarp.stage
+			if tc.refuse {
+				runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+					keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+				) error {
+					if writer != nil || !keys.EdgeRemovals.HasWriteScope() || len(keys.Edges) != len(ids) ||
+						slices.ContainsFunc(keys.Edges, func(edge graphcache.EdgeKey[string]) bool { return edge != graphcache.EdgeKey[string](key) }) {
+						t.Fatalf("unexpected ordinary Add writer = %T/%v", writer, keys.Edges)
+					}
+					if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+						return err
+					}
+					return refusal
+				}
+			}
+			local := executor.LocalSeq(runtime.NodeID())
+			var reply *pb.AddEdgesResponse
+			if tc.peer {
+				err = executor.ApplyMutation(ctx, mutation)
+			} else {
+				reply, err = public.AddEdges(ctx, request)
+			}
+			runtime.tarp.stage = stage
+			repairUnrelated := func() {
+				t.Helper()
+				if err := executor.ApplyMutation(ctx, owner); err != nil || requireCommittedOriginSequence(t, executor, origin) != 1 {
+					t.Fatalf("repair unrelated Add = %v", err)
+				}
+			}
+			var original []byte
+			if tc.refuse {
+				if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != old.Revision || executor.publicationFaultCount != 2 {
+					t.Fatalf("ordinary Add refusal did not retain two independent owners: %v", err)
+				}
+				pending := executor.pendingLocalMutation
+				if tc.peer {
+					pending = executor.provedPeerGraphOwner(addOrigin)
+				}
+				if pending == nil || !pending.applied || requireCommittedOriginSequence(t, executor, origin) != 0 {
+					t.Fatal("definite refusal lost one of the pending owners")
+				}
+				effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+				if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) {
+					t.Fatalf("original accepted Add scope = %v", pending.walOp)
+				}
+				original, err = encodeReceiptWALUnion(effect)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.peer {
+				repairUnrelated()
+				if requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
+					t.Fatal("repairing the unrelated Add selected the blocked Add")
+				}
+				if err := executor.ApplyMutation(ctx, mutation); err != nil || requireCommittedOriginSequence(t, executor, addOrigin) != 1 {
+					t.Fatalf("original peer Add repair = %v", err)
+				}
+			} else {
+				if tc.refuse {
+					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); err != nil ||
+						executor.LocalSeq(runtime.NodeID()) != local+2 {
+						t.Fatalf("original local Add repair = %v", err)
+					}
+				} else if err != nil || reply.GetWritten() != 3 || !slices.Equal(reply.GetEffectiveWeights(), []float32{1 << 30, 0, 0}) {
+					t.Fatalf("ordinary Add aligned fold = %v/%v", reply, err)
+				}
+				if requireCommittedOriginSequence(t, executor, origin) != 0 {
+					t.Fatal("ordinary Add selected unrelated protected Sources")
+				}
+				repairUnrelated()
+			}
+			wantOrigin, wantSeq := runtime.NodeID(), local+1
+			if tc.peer {
+				wantOrigin, wantSeq = addOrigin, 1
+			}
+			var selectedStamp hlc.Timestamp
+			if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
+				m, ok := graphMutationFromLog(entry.Op)
+				if !ok || !slices.Equal(m.GetOrigin(), wantOrigin[:]) || m.GetSeq() != wantSeq {
+					return nil
+				}
+				selectedStamp = hlcFromProto(m.GetHlc())
+				if tc.refuse {
+					raw, err := encodeReceiptWALUnion(entry.Op)
+					if err != nil || !bytes.Equal(raw, original) {
+						t.Fatalf("ordinary Add repair changed the original WAL: %v", err)
+					}
+				}
+				return nil
+			}); err != nil || selectedStamp == (hlc.Timestamp{}) || executor.publicationFaultCount != 0 {
+				t.Fatalf("selected Add/owner = %+v/%v, pending %d", selectedStamp, err, executor.publicationFaultCount)
+			}
+			if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
+				t.Fatalf("old pin acquired the new Add: %v", err)
+			}
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				got, present, err := rows.GetVertex(view.Snapshot, view.Generation, incident.Tail)
+				if err != nil || !present || got.HLC != before.HLC || !got.Expiration.Equal(before.Expiration) || !proto.Equal(got.Value, before.Value) {
+					t.Fatalf("unchanged finite Vertex = %+v/%t/%v", got, present, err)
+				}
+				protected, present, err := rows.GetSource(view.Snapshot, view.Generation, incident, incidentID)
+				if err != nil || !present || !protected.Equal(graphstore.Source{HLC: incidentStamp, Weight: 3}) {
+					t.Fatalf("protected original Source = %+v/%t/%v", protected, present, err)
+				}
+				header, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+				if err != nil || !present {
+					t.Fatalf("selected Edge header = %+v/%t/%v", header, present, err)
+				}
+				order := []int{1, 2, 0}
+				for source, err := range rows.Recovery(view.Rows()).OrderedSources(ctx, key, header) {
+					if err != nil || len(order) == 0 {
+						t.Fatalf("unexpected ordered Add Source = %+v/%v", source, err)
+					}
+					i := order[0]
+					order = order[1:]
+					if source.ID != (graphstore.SourceID{ContribID: ids[i]}) || !source.Source.Equal(graphstore.Source{HLC: selectedStamp, Weight: weights[i], Expiration: expires.AsTime()}) {
+						t.Fatalf("ordered Add Source = %+v, want slot %d", source, i)
+					}
+				}
+				if len(order) != 0 {
+					t.Fatal("selected Edge lost an accepted Add Source")
+				}
+				fold, err := rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, key, header, time.Now())
+				if err != nil || fold.Count != 3 || fold.Weight != 0 {
+					t.Fatalf("committed canonical fold = %+v/%v", fold, err)
+				}
+				return view.Rows().VerifyGraphMetadata(ctx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: vertex.Key, Head: "fresh"}); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("zero aggregate became public: %v", err)
 			}
 		})
 	}

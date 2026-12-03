@@ -215,6 +215,12 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		if stage.storedAppend != nil {
 			committed = stage.storedAppend.endpoints
 		} else {
+			if overPending {
+				// A declined overlap planner owns no endpoint preimage. The
+				// caller's remaining route must qualify its own publication.
+				unlockAll()
+				return nil, nil
+			}
 			if logicalProtected {
 				unlockAll()
 				return nil, ErrStoredVertexPutPreimage

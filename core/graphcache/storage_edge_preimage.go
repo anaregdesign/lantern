@@ -280,7 +280,7 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 			}
 		}
 		if owner.disjointEndpointPreimages != nil {
-			if err := c.checkStoredDisjointEdgePutEndpoints(ctx, view, keys, owner.disjointEndpointPreimages); err != nil {
+			if err := c.checkStoredDisjointEdgeEndpoints(ctx, view, keys, owner.disjointEndpointPreimages); err != nil {
 				return err
 			}
 		}
