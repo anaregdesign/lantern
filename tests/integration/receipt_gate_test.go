@@ -811,7 +811,7 @@ func TestDurableReceiptBackupSchedule_RealConnectWire(t *testing.T) {
 	}
 	defer closeRestore()
 	if graph := restoredRuntime.GraphCache(); !graph.OmitsPermanentIsolatedVertices() ||
-		graph.VertexCount() != 1 || len(graph.SnapshotReplication().Graph.Vertices) != 0 {
+		graph.VertexCount() != 1 || len(graph.SnapshotVertices()) != 0 {
 		t.Fatal("restart from the witnessed physical backup retained an isolated Vertex descriptor")
 	}
 	restoredService := restoredRuntime.Executor()
@@ -875,7 +875,7 @@ func TestReceiptProviderGraphMutationPreservesSearchRollbackAndRestart_RealConne
 		t.Fatal(err)
 	}
 	if graph := runtime.GraphCache(); !graph.OmitsPermanentIsolatedVertices() ||
-		graph.VertexCount() != 2 || len(graph.SnapshotReplication().Graph.Vertices) != 0 {
+		graph.VertexCount() != 2 || len(graph.SnapshotVertices()) != 0 {
 		t.Fatal("production Receipt provider did not omit the live finite isolated descriptors")
 	}
 	checkSearch := func(query string, want *pb.Vertex) {
@@ -1144,9 +1144,13 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != vertexCount {
 			t.Fatalf("signed sparse cut has %d physical Vertices, want %d", graph.VertexCount(), vertexCount)
 		}
-		projection := graph.SnapshotReplication().Graph.Vertices
+		projection := graph.SnapshotVertices()
 		if len(projection) != 2 {
 			t.Fatalf("signed cut retained %d descriptors, want two Edge endpoints", len(projection))
+		}
+		physical := graphcache.EdgeKey[string]{Tail: "data:" + left, Head: "data:" + right}
+		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{physical}) {
+			t.Fatal("signed cut retained an Edge descriptor")
 		}
 		got, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: island}))
 		if err != nil || got.Msg.GetVertex().GetString_() != value || !proto.Equal(got.Msg.GetVertex().GetExpiration(), expires) {
