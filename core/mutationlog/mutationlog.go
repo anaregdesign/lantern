@@ -220,6 +220,7 @@ type subscription struct {
 	// replay observes invalidation here but does not receive live fan-out yet.
 	project    func(Entry) (Entry, error)
 	directTail bool
+	wakeOnly   bool
 	replaying  bool
 	gapped     bool // set when a fan-out drop turned into a gap
 	stream     *Subscription
@@ -479,6 +480,13 @@ func (l *Log) fanout(entry Entry) {
 		// replay window during Subscribe; skip them to avoid duplicate
 		// delivery (#260).
 		if entry.Seq < sub.startSeq {
+			continue
+		}
+		if sub.wakeOnly {
+			select {
+			case sub.ch <- Entry{}:
+			default:
+			}
 			continue
 		}
 		if sub.filter != nil && !sub.filter(entry) {
