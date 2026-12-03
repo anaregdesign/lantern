@@ -72,22 +72,22 @@ func (h *ChangeService) readChangeStartAtCut(ctx context.Context, bootstrap bool
 	}
 	last, _ := h.svc.log.LastSeq()
 	fromLocal := last + 1
-	var check func(string, uint64) error
+	var check func(OriginState) error
 	var admissionErr error
 	switch {
 	case last == math.MaxUint64:
 		admissionErr = changeGapError()
 	case bootstrap:
 		next = make(map[string]uint64)
-		check = func(origin string, seq uint64) error {
-			if seq == math.MaxUint64 {
+		check = func(state OriginState) error {
+			if state.LastSeq == math.MaxUint64 {
 				return changeGapError()
 			}
-			next[origin] = seq + 1
+			next[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
 			return nil
 		}
 	default:
-		fromLocal, check, admissionErr = prepareRetainedResume(next, h.svc.log.RetainedEntries(), fromLocal)
+		fromLocal, check, admissionErr = prepareRetainedResume(ctx, next, retainedResumeEntries(h.svc.log, h.svc.runtime), fromLocal)
 	}
 
 	// A replay gap or cursor overflow cannot mask an unreadable Origin
@@ -99,7 +99,7 @@ func (h *ChangeService) readChangeStartAtCut(ctx context.Context, bootstrap bool
 		}
 		count++
 		if admissionErr == nil {
-			admissionErr = check(hex.EncodeToString(state.Origin[:]), state.LastSeq)
+			admissionErr = check(state)
 		}
 		return nil
 	}); err != nil {

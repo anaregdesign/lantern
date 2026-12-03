@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -157,10 +158,10 @@ func TestProjectMutationIdentities(t *testing.T) {
 	})
 }
 
-func visitTestOriginFrontier(frontier map[string]uint64) func(func(string, uint64) error) error {
-	return func(visit func(string, uint64) error) error {
+func visitTestOriginFrontier(frontier map[hlc.NodeID]uint64) func(func(OriginState) error) error {
+	return func(visit func(OriginState) error) error {
 		for origin, last := range frontier {
-			if err := visit(origin, last); err != nil {
+			if err := visit(OriginState{Origin: origin, LastSeq: last}); err != nil {
 				return err
 			}
 		}
@@ -170,14 +171,16 @@ func visitTestOriginFrontier(frontier map[string]uint64) func(func(string, uint6
 
 func TestRetainedResumeStart(t *testing.T) {
 	origin := "0102030405060708090a0b0c0d0e0f10"
+	originID := hlc.NodeID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	entry := func(seq uint64) mutationlog.Entry {
 		return mutationlog.Entry{Seq: seq, Op: testIdentityMutation(seq, &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{"x"}}}})}
 	}
-	frontier := map[string]uint64{origin: 3}
+	frontier := map[hlc.NodeID]uint64{originID: 3}
 	// The replica-local ring interleaves origins and uses different sequence
 	// numbers than either writer. The second origin is new to the consumer.
 	other := "02000000000000000000000000000000"
-	mixed := []mutationlog.Entry{entry(1), entry(2), {Op: relayOrigin{Origin: hlc.NodeID{2}, Seq: 1}}, entry(3)}
+	otherID := hlc.NodeID{2}
+	mixed := []mutationlog.Entry{entry(1), entry(2), {Op: relayOrigin{Origin: otherID, Seq: 1}}, entry(3)}
 	for i := range mixed {
 		mixed[i].Seq = uint64(40 + i)
 	}
@@ -189,15 +192,23 @@ func TestRetainedResumeStart(t *testing.T) {
 		{map[string]uint64{origin: 4}, 42},
 		{map[string]uint64{origin: 4, other: 2}, 44},
 	} {
-		got, err := retainedResumeStart(tc.cursor, mixed, 44, visitTestOriginFrontier(map[string]uint64{origin: 3, other: 1}))
+		got, err := retainedResumeStart(t.Context(), tc.cursor, slices.Values(mixed), 44, visitTestOriginFrontier(map[hlc.NodeID]uint64{originID: 3, otherID: 1}))
 		if err != nil || got != tc.start {
 			t.Fatalf("resume %v at %d, %v; want local seq %d", tc.cursor, got, err, tc.start)
 		}
 	}
 	for _, retained := range [][]mutationlog.Entry{{entry(1), entry(3)}, {entry(2)}} {
-		if _, err := retainedResumeStart(map[string]uint64{origin: 2}, retained, 4, visitTestOriginFrontier(frontier)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		if _, err := retainedResumeStart(t.Context(), map[string]uint64{origin: 2}, slices.Values(retained), 4, visitTestOriginFrontier(frontier)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("hole did not gap: %v", err)
 		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := retainedResumeStart(ctx, nil, slices.Values(mixed), 44, func(func(OriginState) error) error {
+		t.Fatal("canceled replay admission visited the frontier")
+		return nil
+	}); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("canceled replay admission = %v", err)
 	}
 	if _, err := parseOriginCursor(map[string]uint64{"ABC": 1}); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("malformed origin accepted: %v", err)

@@ -79,7 +79,8 @@ func (r *SecurityRuntime) serveBoundedChanges(w http.ResponseWriter, req *http.R
 		publicRPCError(w, req, connect.CodeUnavailable)
 		return
 	}
-	defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	// net/http flushes terminal trailers after ServeHTTP returns and clears
+	// the deadline when it completes the HTTP/1 response or HTTP/2 stream.
 	// Leave terminal-status delivery inside the existing authority window.
 	// If the context and transport expire together, HTTP/2 may reset a healthy
 	// stream before Connect sends its DeadlineExceeded trailer. Blocked writes

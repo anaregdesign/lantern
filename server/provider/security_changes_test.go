@@ -30,8 +30,8 @@ func TestSecurityChangesRequireTransportWriteDeadline(t *testing.T) {
 	})
 	w := &changeDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 	runtime.serveBoundedChanges(w, req, handler)
-	if !called || len(w.deadlines) != 2 || w.deadlines[0].IsZero() || !w.deadlines[1].IsZero() {
-		t.Fatal("transport deadline not installed/reset", w.deadlines)
+	if !called || len(w.deadlines) != 1 || w.deadlines[0].IsZero() {
+		t.Fatal("transport deadline must remain active for the final flush", w.deadlines)
 	}
 	called = false
 	unsupported := httptest.NewRecorder()
@@ -62,7 +62,7 @@ func TestSecurityChangesReserveTerminalTimeWithinOffWindow(t *testing.T) {
 			t.Fatal("OFF window extended or terminal budget lost")
 		}
 	}))
-	if len(writer.deadlines) != 2 || !writer.deadlines[1].IsZero() {
-		t.Fatal("transport deadline not reset")
+	if len(writer.deadlines) != 1 {
+		t.Fatal("transport deadline changed before the final flush", writer.deadlines)
 	}
 }
