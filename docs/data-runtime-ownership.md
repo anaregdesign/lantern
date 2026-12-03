@@ -101,6 +101,8 @@ The durable Degree and Illuminate adapters visit the ordered topology under
 the borrowed cut and require the certified Source fold for each live Edge they
 read. The admitted scope and work budget apply during the walk. Illuminate
 reduces the detached result after releasing the cut.
+On a durable runtime, Server status reads the retained Edge total from the
+certified topology projection under its committed view.
 
 The Executor still selects the certified prior or current cut for each
 operation, checks publication and Snapshot ownership, and closes the view.
