@@ -52,13 +52,11 @@ func (s *Replication) SubscribeCounted(ctx context.Context, upload *StagedResume
 		return invalidResumeUpload("invalid counted Resume serving options")
 	}
 	owner := s.origins.(*Executor)
-	anchor, err := captureCountedResumeCut(ctx, owner)
-	if err != nil {
-		return err
+	anchor, start, proofErr := s.prepareCountedResume(ctx, owner, upload)
+	if anchor.follower == nil {
+		return proofErr
 	}
 	defer anchor.follower.Close()
-	start, proofErr := proveCountedResume(ctx, upload, anchor.origins, anchor.follower, anchor.first, anchor.tip)
-	anchor.origins.close()
 	// Publication faults are distinct from a genuine proof of missing history.
 	// DataLoss and short-retention failures keep their original classifications.
 	if proofErr != nil && connect.CodeOf(proofErr) != connect.CodeFailedPrecondition {
@@ -79,6 +77,34 @@ func (s *Replication) SubscribeCounted(ctx context.Context, upload *StagedResume
 		return err
 	}
 	return s.deliverCountedResume(ctx, owner, anchor, start, options, upload, delivery)
+}
+
+func (s *Replication) prepareCountedResume(ctx context.Context, owner *Executor, upload *StagedResumeUpload) (anchor countedResumeCut, start countedResumeStart, err error) {
+	// The proof owns the temporary sort and its pinned Origin cut in the same
+	// slot. Cancellable waiting precedes any read pin or publication lock.
+	release, err := s.countedResumeProofs.reserveProof(ctx)
+	if err != nil {
+		return anchor, start, err
+	}
+	defer release()
+	if err := upload.Check(ctx); err != nil {
+		return anchor, start, err
+	}
+	anchor, err = captureCountedResumeCut(ctx, owner)
+	if err != nil {
+		return anchor, start, err
+	}
+	handoff := false
+	defer func() {
+		anchor.origins.close()
+		anchor.origins = tarpPublishedOriginCut{}
+		if !handoff {
+			anchor.follower.Close()
+		}
+	}()
+	start, err = proveCountedResume(ctx, upload, anchor.origins, anchor.follower, anchor.first, anchor.tip)
+	handoff = true
+	return anchor, start, err
 }
 
 func captureCountedResumeCut(ctx context.Context, owner *Executor) (anchor countedResumeCut, err error) {
@@ -191,7 +217,7 @@ func (s *Replication) deliverCountedResumeReference(ctx context.Context, owner *
 	if !s.receiptSnapshotRequired && seq < want {
 		return nil
 	}
-	release, err := s.countedResumeResponses.reserve(ctx, anchor, delivery)
+	release, err := s.countedResumeResponses.reserveResponse(ctx, anchor, delivery)
 	if err != nil {
 		return err
 	}
@@ -282,22 +308,41 @@ func (s *Replication) countedResumeFrame(options ResumeUploadOptions, entry muta
 	return frame, nil
 }
 
-// Bound response ownership separately from uploads and inactive live streams.
-// Waiting for a frame slot holds no relay pin, log lock or publication gate.
-type countedResumeResponseBudget struct {
+// Proof and frame slots are distinct. Neither wait holds a relay pin, log
+// lock or publication gate.
+type countedResumeSlots struct {
 	init   sync.Once
 	active chan struct{}
 }
 
-func (b *countedResumeResponseBudget) reserve(ctx context.Context, anchor countedResumeCut, delivery *replicationDelivery) (func(), error) {
+func (b *countedResumeSlots) slots() chan struct{} {
 	b.init.Do(func() { b.active = make(chan struct{}, 2) })
+	return b.active
+}
+
+func (b *countedResumeSlots) reserveProof(ctx context.Context) (func(), error) {
+	active := b.slots()
 	select {
-	case b.active <- struct{}{}:
+	case active <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-active
+			return nil, rpcwire.ContextError(err)
+		}
+		return func() { <-active }, nil
+	case <-ctx.Done():
+		return nil, rpcwire.ContextError(ctx.Err())
+	}
+}
+
+func (b *countedResumeSlots) reserveResponse(ctx context.Context, anchor countedResumeCut, delivery *replicationDelivery) (func(), error) {
+	active := b.slots()
+	select {
+	case active <- struct{}{}:
 		if err := delivery.ready(); err != nil {
-			<-b.active
+			<-active
 			return nil, err
 		}
-		return func() { <-b.active }, nil
+		return func() { <-active }, nil
 	case <-ctx.Done():
 		return nil, rpcwire.ContextError(ctx.Err())
 	case <-anchor.fault:

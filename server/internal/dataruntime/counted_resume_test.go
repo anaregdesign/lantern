@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,8 +147,8 @@ func TestCountedNativeResumeCorruptionDoesNotBecomeGap(t *testing.T) {
 	}); connect.CodeOf(err) != connect.CodeDataLoss {
 		t.Fatalf("corrupt Resume proof = %v", err)
 	}
-	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 {
-		t.Fatalf("corruption retained %d read views", got)
+	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 || len(replication.countedResumeProofs.active) != 0 {
+		t.Fatalf("corruption retained %d read views and %d proof slots", got, len(replication.countedResumeProofs.active))
 	}
 }
 
@@ -180,24 +181,24 @@ func TestCountedResumeResponseCreditWaitsBeforeBorrowingView(t *testing.T) {
 	defer follower.Close()
 	anchor := countedResumeCut{follower: follower}
 	delivery := newReplicationDelivery(ctx, nil, follower, nil)
-	budget := countedResumeResponseBudget{}
-	first, err := budget.reserve(ctx, anchor, delivery)
+	budget := countedResumeSlots{}
+	first, err := budget.reserveResponse(ctx, anchor, delivery)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := budget.reserve(ctx, anchor, delivery)
+	second, err := budget.reserveResponse(ctx, anchor, delivery)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second()
 	waitCtx, stop := context.WithCancel(ctx)
 	stop()
-	if release, err := budget.reserve(waitCtx, anchor, delivery); release != nil || !errors.Is(err, context.Canceled) {
+	if release, err := budget.reserveResponse(waitCtx, anchor, delivery); release != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled response credit wait = %v, %v", release == nil, err)
 	}
 	gained := make(chan error, 1)
 	go func() {
-		release, err := budget.reserve(ctx, anchor, delivery)
+		release, err := budget.reserveResponse(ctx, anchor, delivery)
 		if release != nil {
 			release()
 		}
@@ -252,4 +253,133 @@ func TestCountedNativeResumeRejectsMismatchedRetainedPayload(t *testing.T) {
 	if !flushed || connect.CodeOf(err) != connect.CodeDataLoss {
 		t.Fatalf("corrupt retained payload = %v, flushed %t", err, flushed)
 	}
+}
+
+func TestCountedResumeProofSlotsWaitBeforePinAndReleaseBeforeHandoff(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	replication := rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	target := hlc.NodeID{7}
+	commitResumeTarget(t, owner, target, 1)
+	proofs := &replication.countedResumeProofs
+	acquire := func() func() {
+		t.Helper()
+		release, err := proofs.reserveProof(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return release
+	}
+	first, second := acquire(), acquire()
+	defer second()
+
+	canceled, stop := context.WithCancel(ctx)
+	defer stop()
+	canceledUpload := countedResumeTestUpload(t, canceled, nil, false, func() {})
+	defer func() { _ = canceledUpload.Close() }()
+	cancelProbe := &countedResumeProofWaitContext{Context: canceled, waiting: make(chan struct{})}
+	waitCanceled := make(chan error, 1)
+	go func() {
+		waitCanceled <- replication.SubscribeCounted(cancelProbe, canceledUpload, func(*pb.Mutation) error {
+			return errors.New("canceled proof waiter reached Send")
+		})
+	}()
+	select {
+	case <-cancelProbe.waiting:
+	case result := <-waitCanceled:
+		t.Fatalf("proof wait returned before cancellation: %v", result)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 {
+		t.Fatalf("proof waiter acquired %d GraphStore views", got)
+	}
+	stop()
+	select {
+	case err := <-waitCanceled:
+		if !errors.Is(err, context.Canceled) || len(proofs.active) != 2 {
+			t.Fatalf("cancellation changed admitted proof slots: %v, used %d", err, len(proofs.active))
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled proof waiter did not terminate")
+	}
+
+	upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
+	defer func() { _ = upload.Close() }()
+	probe := &countedResumeProofWaitContext{Context: ctx, waiting: make(chan struct{})}
+	flush, continueSend := make(chan struct{}), make(chan struct{})
+	replies, done := make(chan *pb.Mutation, 2), make(chan error, 1)
+	go func() {
+		done <- replication.SubscribeCounted(probe, upload, func(m *pb.Mutation) error {
+			if m == nil {
+				close(flush)
+				select {
+				case <-continueSend:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return nil
+			}
+			replies <- m
+			return nil
+		})
+	}()
+	select {
+	case <-probe.waiting:
+	case err := <-done:
+		t.Fatalf("second proof waiter returned early: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The proof waiter must not hold either a publication gate or an old
+	// origin view. This append finishes while both proof slots remain busy.
+	commitResumeTarget(t, owner, target, 2)
+	first()
+	select {
+	case <-flush:
+	case err := <-done:
+		t.Fatalf("proof did not resume through the released slot: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 || len(proofs.active) != 1 {
+		t.Fatalf("handoff retained %d views and used %d proof slots", got, len(proofs.active))
+	}
+	available := acquire() // Another proof fits before this stream sends anything.
+	available()
+	close(continueSend)
+	for expected := range 2 {
+		select {
+		case mutation := <-replies:
+			if mutation.GetSeq() != uint64(expected+1) {
+				t.Fatalf("proof waiter used a stale cut: %v", mutation)
+			}
+		case err := <-done:
+			t.Fatalf("proof stream ended before delivery: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	available = acquire() // Idle live delivery holds no proof workspace.
+	available()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("counted Resume stop = %v", err)
+	}
+}
+
+type countedResumeProofWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *countedResumeProofWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
 }

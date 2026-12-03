@@ -188,7 +188,8 @@ type Replication struct {
 	receiptSnapshotSource   *ReceiptWholeStateSource
 	receiptSnapshotPolicy   mutationreceipt.Config
 	snapshotTails           *snapshotTailManager
-	countedResumeResponses  countedResumeResponseBudget
+	countedResumeProofs     countedResumeSlots
+	countedResumeResponses  countedResumeSlots
 }
 
 // NewReplication constructs the service. log MUST be the same
