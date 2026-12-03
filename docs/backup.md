@@ -72,6 +72,14 @@ If a foreground commit lands between the two captures, the producer retries
 once with writes held during the native copy. Size the volume for the staged
 copy and the recovery points selected by the retention policy.
 
+One physical backup or retention operation runs at a time. Manual production,
+retention cleanup retries and retention previews can share one waiting slot.
+Canceling a waiting call frees its slot. Further calls can retry after the
+active operation or waiter finishes. The Go backup API returns
+`ErrProductionBusy` when both slots are occupied, and the Settings retention
+preview reports `Unavailable`. The periodic and final shutdown attempts keep
+their own wait under the scheduler's existing context.
+
 To preserve a receipt epoch across loss of its data volume, stop admitting
 mutations to that node, drain accepted operations and quiesce incoming
 replication. Keep writers fenced, take a final backup and record its

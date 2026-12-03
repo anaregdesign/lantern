@@ -66,7 +66,7 @@ func NewGraphStore(svc *dataruntime.Executor, db *graphstore.DB, cfg Config, reg
 		logger = slog.Default()
 	}
 	return &Backupper{svc: svc, graphStore: db, cfg: cfg, metrics: newMetrics(reg), logger: logger, now: time.Now,
-		attempt: make(chan struct{}, 1), fs: newReceiptBackupFS(),
+		attempt: make(chan struct{}, 1), waiter: make(chan struct{}, 1), fs: newReceiptBackupFS(),
 		production: ProductionSnapshot{Config: ProductionConfig{Enabled: cfg.Enabled, Interval: cfg.Interval, Retain: cfg.Retain}},
 	}
 }
@@ -214,17 +214,15 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 
 // RetryRetention applies the current retention policy to existing recovery
 // points without capturing a new image. Publication and cleanup share the same
-// attempt guard.
+// attempt guard and may return ErrProductionBusy.
 func (b *Backupper) RetryRetention(ctx context.Context) error {
 	if b == nil || b.graphStore == nil {
 		return ErrProductionUnavailable
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case b.attempt <- struct{}{}:
+	if err := b.acquireAttempt(ctx, false); err != nil {
+		return err
 	}
-	defer func() { <-b.attempt }()
+	defer b.releaseAttempt()
 	retain := b.Production().Config.Retain
 	if retain == 0 {
 		return ctx.Err()
