@@ -89,7 +89,7 @@ func (c *GraphCache[S, T]) writeStorageGenerationEdgeBarriers(
 }
 
 func (c *GraphCache[S, T]) writeStorageGenerationEdgeTombstones(
-	ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, now time.Time,
+	ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time,
 ) error {
 	emit := func(key graphstore.EdgeKey[S], floor graphstore.Floor) error {
 		if floor.Expiration.After(now) {
@@ -98,8 +98,11 @@ func (c *GraphCache[S, T]) writeStorageGenerationEdgeTombstones(
 		}
 		return chunk.Err()
 	}
-	if c.storage != nil && c.storage.edgeFloorReplay != nil {
+	if c.hasEdgeFloorReplayLocked() {
 		return c.storage.edgeFloorReplay.VisitTombstones(ctx, emit)
+	}
+	if c.storage != nil && c.storage.omitsSettledEdgeTombstoneDeadlines {
+		return c.streamStorageGenerationEdgeTombstones(ctx, source, emit)
 	}
 	for _, entry := range c.edgeTombstoneDeadlines.entries {
 		floor := graphstore.Floor{HLC: entry.value, Expiration: entry.deadline}
