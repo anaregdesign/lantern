@@ -298,7 +298,8 @@ func TestTarpGraphSnapshotDiscardsPreparedGenerationOnAuthorityLoss(t *testing.T
 	remote := hlc.NodeID{2}
 	stamp := hlc.Timestamp{WallNs: 1000, NodeID: remote}
 	rt.graph.PutVertexWithExpirationHLC("hidden", &pb.Vertex{Key: "hidden"}, time.Time{}, stamp)
-	if err := service.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(remote[:]): 9}, stamp); err != nil {
+	local := rt.NodeID()
+	if err := service.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(remote[:]): 9, hex.EncodeToString(local[:]): 2}, stamp); err != nil {
 		t.Fatal(err)
 	}
 	finishing = true
@@ -310,6 +311,9 @@ func TestTarpGraphSnapshotDiscardsPreparedGenerationOnAuthorityLoss(t *testing.T
 	}
 	if got := service.LocalSeq(remote); got != 0 {
 		t.Fatalf("authority loss exposed uncommitted origin at %d", got)
+	}
+	if got := service.LocalSeq(local); got != 1 {
+		t.Fatalf("authority loss changed the existing origin to %d", got)
 	}
 	current, err := rt.tarp.db.Read()
 	if err != nil {

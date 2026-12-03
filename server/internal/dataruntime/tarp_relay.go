@@ -34,6 +34,7 @@ const (
 // the graph, receipt outcomes, or relay payloads in this owner.
 type tarpRelay struct {
 	replayReadFault atomic.Pointer[error]
+	snapshotOrigins tarpSnapshotOriginCut
 	graph           *graphcache.GraphCache[string, *pb.Vertex]
 	receiptPolicy   *mutationreceipt.Config
 	trackSearch     bool // fixed before the runtime admits requests

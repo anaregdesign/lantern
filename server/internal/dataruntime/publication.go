@@ -39,6 +39,7 @@ type pendingMutation struct {
 	localReceipt   receiptMutationEnvelope // receiver-accepted WAL record retained across retries
 	walOp          mutationlog.MutationOp
 	vertexApproval *localVertexWALApproval
+	originProof    *pendingOriginProof
 	size           int
 	applied        bool // graph committed; retry the log append without applying twice
 	faulted        bool // relay WAL failed after graph apply; all CDC streams are gapped
@@ -281,6 +282,17 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			return nil, publicationGapError()
 		}
 	}
+	var priorOrigins tarpPublishedOriginCut
+	defer func() { priorOrigins.close() }()
+	if s.runtime != nil && s.runtime.tarp != nil && !s.snapshotInstallFaulted {
+		priorOrigins, err = s.pinSnapshotPriorOrigins(ctx)
+		if err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
+		}
+	}
 	if initial != nil {
 		if s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
 			s.publicationFaultCount == 1 && !initial.supersedesAdds {
@@ -311,6 +323,15 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			s.snapshotInstallMu.Unlock()
 			return nil, writeError(err)
 		}
+	}
+	if priorOrigins.view != nil {
+		if err := s.runtime.tarp.snapshotOrigins.adopt(priorOrigins); err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
+		}
+		priorOrigins = tarpPublishedOriginCut{}
 	}
 	s.snapshotReplayStarted = replication.SnapshotReplayStarted(ctx)
 	s.snapshotGenerationAttempted = false
@@ -424,7 +445,10 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			if prepared != nil {
 				if initial != nil && initial.supersedesAdds {
 					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
-						return prepared.watermarks != nil && prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
+						// An unpublished next sequence must be covered by an
+						// actual advance from the committed durable origin row.
+						advance := prepared.origins.advances[origin]
+						return prepared.watermarks != nil && advance.seq >= seq && !prepared.watermarks.stamp.Less(stamp)
 					})
 					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
 						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {
@@ -555,6 +579,16 @@ func (s *Executor) markPublicationFault(pending *pendingMutation) {
 	s.publicationFaultCount++
 }
 
+func (s *Executor) markGraphWALPublicationFault(pending *pendingMutation, walErr error) {
+	if !pending.faulted && s.runtime != nil && s.runtime.tarp != nil && !s.receiptCommitFaulted {
+		var definite *mutationlog.DefiniteWALAbort
+		if errors.As(walErr, &definite) {
+			pending.originProof = s.provePendingOrigin(context.Background(), pending.mutation)
+		}
+	}
+	s.markPublicationFault(pending)
+}
+
 // clearPublicationFault must run under replicationCutMu after the original
 // mutation has been durably appended (or a verified remote snapshot has
 // superseded it). The old generation stays closed after a repair.
@@ -584,6 +618,9 @@ func (s *Executor) prepareLocalMutationLocked() error {
 		return err
 	}
 	if pending := s.pendingLocalMutation; pending != nil {
+		if err := s.verifyPendingOriginBeforeRepair(context.Background(), pending); err != nil {
+			return err
+		}
 		var writer *localVertexWALWriter
 		if pending.vertexApproval != nil {
 			writer = &localVertexWALWriter{
@@ -684,7 +721,7 @@ func (s *Executor) retainLocalGraphPublicationLocked(mutation *pb.Mutation, effe
 		size: proto.Size(mutation), applied: true,
 	}
 	s.pendingLocalMutation = pending
-	s.markPublicationFault(pending)
+	s.markGraphWALPublicationFault(pending, err)
 	logger := s.logger
 	if logger == nil {
 		logger = slog.Default()
@@ -1149,7 +1186,7 @@ func (s *Executor) publishRemoteMutation(
 	m *pb.Mutation,
 	receipt receiptMutationEnvelope,
 ) error {
-	cut, err := s.checkRemotePublicationAtCut(m, receipt)
+	cut, err := s.checkRemotePublicationAtCut(ctx, m, receipt)
 	if err != nil {
 		return err
 	}
@@ -1204,7 +1241,7 @@ func (s *Executor) publishRemoteMutation(
 		s.pendingCount++
 		s.pendingBytes += size
 	}
-	return s.drainRemoteOrigin(ctx, origin)
+	return s.drainRemoteOriginFrom(ctx, origin, committed)
 }
 
 // proto.Clone normalizes nil elements in repeated message fields into empty
@@ -1267,12 +1304,24 @@ func zeroNodeID(b []byte) bool {
 // the already-applied frontier queued and retryable, with no cursor advance.
 // The next delivery (including a duplicate) retries it before later seqs.
 func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) error {
+	if len(s.pendingMutations[origin]) == 0 {
+		return nil
+	}
+	committed, err := s.remoteOriginAtPublicationCut(ctx, origin)
+	if err != nil {
+		return err
+	}
+	return s.drainRemoteOriginFrom(ctx, origin, committed)
+}
+
+// The writer owns this origin's frontier through the entire drain. Each
+// successful graph or receipt publication commits the next contiguous row.
+func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID, committed uint64) error {
 	queue := s.pendingMutations[origin]
-	for len(queue) > 0 {
+	for seq := committed + 1; seq != 0 && len(queue) > 0; seq++ {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
 		}
-		seq := s.origins.LocalSeq(origin) + 1
 		pending := queue[seq]
 		if pending == nil {
 			return nil
@@ -1333,8 +1382,11 @@ func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) err
 		}
 		if storedOperation == "" {
 			if s.log != nil {
+				if err := s.verifyPendingOriginBeforeRepair(ctx, pending); err != nil {
+					return err
+				}
 				if err := s.appendGraphLog(pending.walOp, hlcFromProto(m.GetHlc())); err != nil {
-					s.markPublicationFault(pending)
+					s.markGraphWALPublicationFault(pending, err)
 					return connect.NewError(connect.CodeUnavailable, fmt.Errorf("replication: relay log append for origin %x seq %d: %w", origin, seq, err))
 				}
 			}

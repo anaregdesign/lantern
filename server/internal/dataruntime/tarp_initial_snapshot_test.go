@@ -4118,6 +4118,22 @@ func testSelectedGraphOnlyProjectionWindow(
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	origins := &receiver.runtime.tarp.snapshotOrigins
+	origins.mu.RLock()
+	originSelected, priorReleased := origins.selected, origins.prior.view == nil
+	origins.mu.RUnlock()
+	if !originSelected || !priorReleased {
+		t.Fatal("confirmed marker did not retire the prior Origin cut before the Graph rebuild")
+	}
+	cursor, err := receiver.SubscribeResumeCursor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, cutoff := range frames[0].GetHeader().GetCutoffSeqPerOrigin() {
+		if cursor[id] < cutoff+1 {
+			t.Fatalf("recovery cursor did not expose the selected cutoff for %s during rebuild: %v", id, cursor)
+		}
+	}
 	db := receiver.runtime.GraphStore()
 	wantRevision := old.Revision + 1
 	if disk != nil {

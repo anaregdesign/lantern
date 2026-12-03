@@ -2,6 +2,8 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 
 	"connectrpc.com/connect"
@@ -14,11 +16,116 @@ type remotePublicationCut struct {
 	committed uint64
 }
 
+type pendingOriginProof struct {
+	previous originRow
+	err      error
+}
+
+// Only a definite WAL refusal can prove its prior row after the attempt.
+// The publication writer still owns the Origin and the log did not advance.
+// Retain just that row with the effect. Other origins may keep publishing.
+func (s *Executor) provePendingOrigin(ctx context.Context, m *pb.Mutation) *pendingOriginProof {
+	proof := new(pendingOriginProof)
+	if len(m.GetOrigin()) != len(hlc.NodeID{}) {
+		proof.err = publicationGapError()
+		return proof
+	}
+	id := hlc.NodeID(m.GetOrigin())
+	previous, count := s.origins.rowAndCount(id)
+	if id == (hlc.NodeID{}) || !nextContiguousOriginSeq(m.GetSeq(), previous, previous.seq != 0) {
+		proof.err = connect.NewError(connect.CodeDataLoss, errors.New("refused WAL Origin differs from the published position"))
+		return proof
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		proof.err = err
+		return proof
+	}
+	defer cut.close()
+	if _, err := cut.origin(ctx, id, previous, count); err != nil {
+		proof.err = err
+		return proof
+	}
+	proof.previous = previous
+	return proof
+}
+
+func (s *Executor) originPendingWithProof(id hlc.NodeID) *pendingMutation {
+	if pending := s.pendingLocalMutation; pending != nil && pending.originProof != nil && bytes.Equal(pending.mutation.GetOrigin(), id[:]) {
+		return pending
+	}
+	// Only the first attempted row of an Origin can own a failed append.
+	for _, pending := range s.pendingMutations[id] {
+		if pending.originProof != nil {
+			return pending
+		}
+	}
+	return nil
+}
+
+// graphFirstResumeProofs accounts for the entire fault independently of the
+// committed Origin table. An unapplied queue entry owns no publication fault.
+// Receipt or Snapshot faults have different owners and keep their read paths.
+func (s *Executor) graphFirstResumeProofs() (map[hlc.NodeID]originRow, bool) {
+	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
+		s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
+		return nil, false
+	}
+	covered := make(map[hlc.NodeID]originRow)
+	record := func(id hlc.NodeID, seq uint64, pending *pendingMutation) bool {
+		if pending == nil {
+			return true
+		}
+		if !pending.faulted {
+			return !pending.applied
+		}
+		proof := pending.originProof
+		if !pending.applied || proof == nil || proof.err != nil || pending.walOp == nil ||
+			pending.receipt != nil || pending.localReceipt != nil || id == (hlc.NodeID{}) ||
+			!bytes.Equal(pending.mutation.GetOrigin(), id[:]) || pending.mutation.GetSeq() != seq ||
+			!nextContiguousOriginSeq(seq, proof.previous, proof.previous.seq != 0) {
+			return false
+		}
+		if _, duplicate := covered[id]; duplicate {
+			return false
+		}
+		covered[id] = proof.previous
+		return true
+	}
+	if local := s.pendingLocalMutation; local != nil {
+		if s.clock == nil || !record(s.clock.NodeID(), local.mutation.GetSeq(), local) {
+			return nil, false
+		}
+	}
+	for origin, queue := range s.pendingMutations {
+		for seq, pending := range queue {
+			if !record(origin, seq, pending) {
+				return nil, false
+			}
+		}
+	}
+	return covered, len(covered) == s.publicationFaultCount
+}
+
+func (s *Executor) verifyPendingOriginBeforeRepair(ctx context.Context, pending *pendingMutation) error {
+	if pending.originProof == nil {
+		return nil
+	}
+	current := s.provePendingOrigin(ctx, pending.mutation)
+	if current.err != nil {
+		return current.err
+	}
+	if pending.originProof.err == nil && pending.originProof.previous != current.previous {
+		return connect.NewError(connect.CodeDataLoss, errors.New("durable Origin repair preimage differs from its refused WAL cut"))
+	}
+	return nil
+}
+
 // Caller holds the publication read or write cut. This is the same ordered
 // validation owner for a duplicate proof and the refreshed exclusive path.
 // Public-read faults are intentionally broader: a legacy graph-first WAL
 // fault must still allow private pending retry and older committed duplicates.
-func (s *Executor) checkRemotePublicationAtCut(m *pb.Mutation, receipt receiptMutationEnvelope) (remotePublicationCut, error) {
+func (s *Executor) checkRemotePublicationAtCut(ctx context.Context, m *pb.Mutation, receipt receiptMutationEnvelope) (remotePublicationCut, error) {
 	var cut remotePublicationCut
 	if s.receiptCommitFaulted {
 		return cut, publicationGapError()
@@ -50,18 +157,71 @@ func (s *Executor) checkRemotePublicationAtCut(m *pb.Mutation, receipt receiptMu
 	} else if err := s.validateDurableRemoteHLC(hlcFromProto(m.GetHlc())); err != nil {
 		return cut, err
 	}
-	cut.committed = s.origins.LocalSeq(cut.origin)
-	return cut, nil
+	var err error
+	cut.committed, err = s.remoteOriginAtPublicationCut(ctx, cut.origin)
+	return cut, err
+}
+
+// The durable row witnesses healthy admission. The existing mirror proves
+// publication visibility and distinguishes a new origin from a missing row.
+// A graph-first append fault keeps its original in-process repair position.
+func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.NodeID) (uint64, error) {
+	if s.runtime == nil || s.runtime.tarp == nil {
+		return s.origins.LocalSeq(origin), nil
+	}
+	if err := s.storageFault(); err != nil {
+		return 0, graphReadError(err)
+	}
+	if s.publicationFaultCount != 0 && !s.snapshotInstallFaulted && !s.receiptCommitFaulted {
+		if pending := s.originPendingWithProof(origin); pending != nil {
+			proof := pending.originProof
+			if proof.err != nil {
+				proof = s.provePendingOrigin(ctx, pending.mutation)
+			}
+			return proof.previous.seq, proof.err
+		}
+	}
+	if s.snapshotInstallFaulted {
+		var seq uint64
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut, prior bool) error {
+			if prior {
+				manifest, err := cut.manifest(ctx)
+				if err != nil {
+					return err
+				}
+				row, err := cut.readOrigin(ctx, origin, manifest)
+				seq = row.seq
+				return err
+			}
+			expected, count := s.origins.rowAndCount(origin)
+			var err error
+			seq, err = cut.origin(ctx, origin, expected, count)
+			return err
+		})
+		if handled {
+			return seq, err
+		}
+	}
+	expected, count := s.origins.rowAndCount(origin)
+	if s.publicationFaultCount != 0 {
+		return expected.seq, nil
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer cut.close()
+	return cut.origin(ctx, origin, expected, count)
 }
 
 // One opportunistic read proof; a miss adds no queued reader and inspects no
 // protected state. A nonduplicate must be revalidated by the writer afterward.
-func (s *Executor) probeCommittedRemoteMutation(m *pb.Mutation, receipt receiptMutationEnvelope) (duplicate bool, pending int, err error) {
+func (s *Executor) probeCommittedRemoteMutation(ctx context.Context, m *pb.Mutation, receipt receiptMutationEnvelope) (duplicate bool, pending int, err error) {
 	if !s.replicationCutMu.TryRLock() {
 		return false, 0, nil
 	}
 	defer s.replicationCutMu.RUnlock()
-	cut, err := s.checkRemotePublicationAtCut(m, receipt)
+	cut, err := s.checkRemotePublicationAtCut(ctx, m, receipt)
 	if err != nil {
 		return false, 0, err
 	}

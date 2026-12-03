@@ -169,7 +169,7 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 		pending.applied = true
 		pending.opName = name
 		pending.walOp = retained
-		s.markPublicationFault(pending)
+		s.markGraphWALPublicationFault(pending, err)
 		return "", connect.NewError(connect.CodeUnavailable,
 			fmt.Errorf("replication: relay log append for origin %x seq %d: %w", m.GetOrigin(), m.GetSeq(), err))
 	}

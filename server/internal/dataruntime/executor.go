@@ -22,7 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/application/vertexread"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -584,14 +584,59 @@ func (s *Executor) OriginStates() []OriginState {
 // a Pump can only retry its unapplied log entry after reconnecting to a peer.
 func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 	cursor := make(map[string]uint64)
-	s.replicationCutMu.RLock()
-	defer s.replicationCutMu.RUnlock()
-	for _, state := range s.OriginStates() {
+	add := func(state OriginState) error {
 		if state.LastSeq == ^uint64(0) {
-			return nil, connect.NewError(connect.CodeResourceExhausted,
+			return connect.NewError(connect.CodeResourceExhausted,
 				fmt.Errorf("subscribe cursor exhausted for origin %x", state.Origin))
 		}
 		cursor[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
+		return nil
+	}
+	s.replicationCutMu.RLock()
+	if s.runtime != nil && s.runtime.tarp != nil && s.snapshotInstallFaulted {
+		ctx := context.Background()
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut, prior bool) error {
+			if prior {
+				return cut.visit(ctx, add)
+			}
+			return s.visitAcknowledgedOrigins(ctx, cut, nil, add)
+		})
+		if handled {
+			s.replicationCutMu.RUnlock()
+			if err != nil {
+				return nil, err
+			}
+			return cursor, nil
+		}
+	}
+	if s.runtime != nil && s.runtime.tarp != nil && !s.publicGraphFaultLocked() {
+		ctx := context.Background()
+		cut, err := s.pinPublishedOrigins(ctx)
+		s.replicationCutMu.RUnlock()
+		if err != nil {
+			return nil, err
+		}
+		defer cut.close()
+		if err := cut.visit(ctx, add); err != nil {
+			return nil, err
+		}
+		return cursor, nil
+	}
+	if handled, err := s.visitGraphFirstResumeOrigins(context.Background(), add); handled {
+		s.replicationCutMu.RUnlock()
+		if err != nil {
+			return nil, err
+		}
+		return cursor, nil
+	}
+	// An interrupted publication can have a durable postimage ahead of this
+	// process's published cut. Preserve the mirror's exact retry position.
+	states := s.OriginStates()
+	s.replicationCutMu.RUnlock()
+	for _, state := range states {
+		if err := add(state); err != nil {
+			return nil, err
+		}
 	}
 	return cursor, nil
 }
@@ -609,6 +654,20 @@ func (s *Executor) LocalSeq(origin hlc.NodeID) uint64 {
 		return 0
 	}
 	return s.origins.LocalSeq(origin)
+}
+
+// CommittedOriginSequence returns the exact published origin position for
+// replication decisions that can surface an invalid or unavailable cut.
+func (s *Executor) CommittedOriginSequence(ctx context.Context, origin hlc.NodeID) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, rpcwire.ContextError(err)
+	}
+	s.replicationCutMu.RLock()
+	defer s.replicationCutMu.RUnlock()
+	if s.origins == nil {
+		return 0, nil
+	}
+	return s.remoteOriginAtPublicationCut(ctx, origin)
 }
 
 type snapshotOriginCutoff struct {
@@ -636,9 +695,13 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 		}
 		validated = append(validated, snapshotOriginCutoff{origin: origin, seq: seq})
 	}
+	tarpSnapshot := s.runtime != nil && s.runtime.tarp != nil
+	var watermarks *graphSnapshotWatermarks
+	if tarpSnapshot {
+		watermarks = newGraphSnapshotWatermarks(validated, ts)
+	}
 	s.replicationCutMu.Lock()
 	defer s.replicationCutMu.Unlock()
-	tarpSnapshot := s.runtime != nil && s.runtime.tarp != nil
 	if s.pendingLocalMutation != nil {
 		local := s.clock.NodeID()
 		for _, item := range validated {
@@ -657,7 +720,7 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 				return errors.New("Tarp snapshot cutoff has no valid timestamp")
 			}
 		}
-		attempt.watermarks = &graphSnapshotWatermarks{cutoffs: validated, stamp: ts}
+		attempt.watermarks = watermarks
 		return nil
 	}
 	for _, item := range validated {
@@ -1043,7 +1106,7 @@ func (s *Executor) GetVertices(ctx context.Context, request *pb.GetVerticesReque
 	}
 	keys := request.GetKeys()
 	s.metrics.OnBatch("GetVertices", len(keys))
-	vertices, missing, err := vertexread.Get(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
+	vertices, missing, err := graphread.GetVertices(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult)
 	if err != nil {
 		return nil, err
 	}
@@ -1501,41 +1564,26 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("GetEdges", len(in))
-	resp := &pb.GetEdgesResponse{
-		Edges: make([]*pb.Edge, 0, len(in)),
+	keys := make([]coregraph.EdgeKey[string], len(in))
+	for i, key := range in {
+		keys[i] = coregraph.EdgeKey[string]{Tail: key.GetTail(), Head: key.GetHead()}
 	}
-	keys := make([]graphcache.EdgeKey[string], len(in))
-	for i, k := range in {
-		keys[i] = graphcache.EdgeKey[string]{Tail: k.GetTail(), Head: k.GetHead()}
-	}
-	if err := s.withPriorGraphRows(ctx, func(read graphRead) error {
-		resp.Edges = resp.Edges[:0]
-		resp.Missing = resp.Missing[:0]
-		details, err := read.edges(ctx, keys)
-		if err != nil {
-			return err
-		}
-		if len(details) != len(keys) {
-			return connect.NewError(connect.CodeInternal, fmt.Errorf("edge batch read returned %d results for %d keys", len(details), len(keys)))
-		}
-		for i, detail := range details {
-			k := keys[i]
-			if !detail.Found {
-				resp.Missing = append(resp.Missing, &pb.EdgeKey{Tail: k.Tail, Head: k.Head})
-				continue
-			}
-			edge := &pb.Edge{Tail: k.Tail, Head: k.Head, Weight: detail.Weight}
-			if !detail.Expiration.IsZero() {
-				edge.Expiration = timestamppb.New(detail.Expiration)
-			}
-			resp.Edges = append(resp.Edges, edge)
-		}
-		return nil
-	}); err != nil {
+	edges, missing, err := graphread.GetEdges(ctx, borrowEdgeRead(s.withPriorGraphRows), keys, edgeReadResult, func(key coregraph.EdgeKey[string]) *pb.EdgeKey {
+		return &pb.EdgeKey{Tail: key.Tail, Head: key.Head}
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.metrics.OnGetEdges(len(resp.Edges), len(resp.Missing))
-	return resp, nil
+	s.metrics.OnGetEdges(len(edges), len(missing))
+	return &pb.GetEdgesResponse{Edges: edges, Missing: missing}, nil
+}
+
+func edgeReadResult(key coregraph.EdgeKey[string], detail coregraph.EdgeDetail) *pb.Edge {
+	edge := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: detail.Weight}
+	if !detail.Expiration.IsZero() {
+		edge.Expiration = timestamppb.New(detail.Expiration)
+	}
+	return edge
 }
 
 func validatePublicEdgeSourceWeight(edge *pb.Edge, index int) error {

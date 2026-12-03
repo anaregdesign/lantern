@@ -234,18 +234,14 @@ func (r *tarpRelay) resume(ctx context.Context) (tarpRelayCut, []mutationlog.Ent
 		if scanErr != nil {
 			return cut, nil, nil, scanErr
 		}
-		if len(item.Key) != len(lower)+len(hlc.NodeID{}) {
-			return cut, nil, nil, errors.New("invalid Tarp origin key")
-		}
-		id := hlc.NodeID(item.Key[len(lower):])
-		row, e := readTarpOrigin(item.Value, id)
+		row, e := decodeTarpOriginEntry(item, len(lower))
 		if e != nil {
 			return cut, nil, nil, e
 		}
-		if cut.receipts && row.LastHLC.NodeID != id {
+		if cut.receipts && row.LastHLC.NodeID != row.Origin {
 			return cut, nil, nil, errors.New("stored receipt origin HLC identity mismatch")
 		}
-		origins.m[id] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
+		origins.m[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
 	}
 	if uint64(len(origins.m)) != cut.origins {
 		return cut, nil, nil, errors.New("Tarp origin table differs from committed cut")

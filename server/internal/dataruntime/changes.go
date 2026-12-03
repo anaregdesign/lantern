@@ -116,11 +116,14 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 	err = h.svc.withReplicationSubscribeCut(func(generation <-chan struct{}) {
 		fault = generation
 		frontier := make(map[string]uint64)
-		for _, state := range h.svc.OriginStates() {
+		openErr = visitOriginsAtCut(ctx, h.svc, func(state OriginState) error {
+			if len(frontier) == maxChangeOrigins {
+				return changeGapError()
+			}
 			frontier[hex.EncodeToString(state.Origin[:])] = state.LastSeq
-		}
-		if len(frontier) > maxChangeOrigins {
-			openErr = changeGapError()
+			return nil
+		})
+		if openErr != nil {
 			return
 		}
 		last, _ := h.svc.log.LastSeq()
@@ -139,7 +142,14 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 				next[origin] = seq + 1
 			}
 		} else {
-			fromLocal, openErr = retainedResumeStart(next, frontier, h.svc.log.RetainedEntries(), fromLocal)
+			fromLocal, openErr = retainedResumeStart(next, h.svc.log.RetainedEntries(), fromLocal, func(visit func(string, uint64) error) error {
+				for origin, last := range frontier {
+					if err := visit(origin, last); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
 			if openErr != nil {
 				openErr = changeGapError()
 				return

@@ -1,4 +1,4 @@
-package vertexread
+package graphread
 
 import (
 	"context"
@@ -35,15 +35,15 @@ func (v *testView) VisitVertexKeys(_ context.Context, page KeyPage, visit func(s
 	return v.more, nil
 }
 
-func TestGetUsesOnlyTheAdmittedAttempt(t *testing.T) {
+func TestGetVerticesUsesOnlyTheAdmittedAttempt(t *testing.T) {
 	before, after := "before", "after"
-	borrow := func(_ context.Context, read func(View[*string]) error) error {
+	borrow := func(_ context.Context, read func(VertexView[*string]) error) error {
 		if err := read(&testView{values: map[string]*string{"key": &before, "gone": &before}}); err != nil {
 			return err
 		}
 		return read(&testView{values: map[string]*string{"key": &after, "nil": nil}})
 	}
-	found, missing, err := Get(t.Context(), borrow, []string{"key", "gone", "nil", "key"}, func(key string, value *string) *string {
+	found, missing, err := GetVertices(t.Context(), borrow, []string{"key", "gone", "nil", "key"}, func(key string, value *string) *string {
 		if value == nil {
 			return &key
 		}
@@ -54,7 +54,7 @@ func TestGetUsesOnlyTheAdmittedAttempt(t *testing.T) {
 	}
 }
 
-func TestScanKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
+func TestScanVertexKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
 	page := KeyPage{Prefix: "p:", After: "p:e", Limit: 2, Reverse: true}
 	for _, tc := range []struct {
 		name string
@@ -66,13 +66,13 @@ func TestScanKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
 		{name: "empty page"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			borrow := func(_ context.Context, read func(View[*string]) error) error {
+			borrow := func(_ context.Context, read func(VertexView[*string]) error) error {
 				if err := read(&testView{keys: []string{"p:d", "p:c"}, more: true}); err != nil {
 					return err
 				}
 				return read(&tc.view)
 			}
-			keys, next, err := ScanKeys(t.Context(), borrow, page)
+			keys, next, err := ScanVertexKeys(t.Context(), borrow, page)
 			if err != nil || !slices.Equal(keys, tc.view.keys) || next != tc.next || tc.view.lastPage != page {
 				t.Fatalf("page %v returned %v, %q, %v", tc.view.lastPage, keys, next, err)
 			}
@@ -82,14 +82,14 @@ func TestScanKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {
 
 func TestReadDiscardsResultsWhenTheCutFails(t *testing.T) {
 	fault := errors.New("publication failed")
-	borrow := func(_ context.Context, read func(View[*string]) error) error {
+	borrow := func(_ context.Context, read func(VertexView[*string]) error) error {
 		_ = read(&testView{values: map[string]*string{"key": nil}, keys: []string{"key"}, more: true})
 		return fault
 	}
-	if found, missing, err := Get(t.Context(), borrow, []string{"key"}, func(_ string, value *string) *string { return value }); found != nil || missing != nil || !errors.Is(err, fault) {
+	if found, missing, err := GetVertices(t.Context(), borrow, []string{"key"}, func(_ string, value *string) *string { return value }); found != nil || missing != nil || !errors.Is(err, fault) {
 		t.Fatalf("get returned results after a failed cut: %v, %v, %v", found, missing, err)
 	}
-	if keys, next, err := ScanKeys(t.Context(), borrow, KeyPage{Limit: 1}); keys != nil || next != "" || !errors.Is(err, fault) {
+	if keys, next, err := ScanVertexKeys(t.Context(), borrow, KeyPage{Limit: 1}); keys != nil || next != "" || !errors.Is(err, fault) {
 		t.Fatalf("scan returned a page after a failed cut: %v, %q, %v", keys, next, err)
 	}
 }
@@ -114,7 +114,7 @@ func TestProductionImports(t *testing.T) {
 				t.Fatal(err)
 			}
 			first, _, _ := strings.Cut(path, "/")
-			if strings.Contains(first, ".") {
+			if strings.Contains(first, ".") && path != "github.com/anaregdesign/lantern/core/graph" {
 				t.Errorf("%s imports %q outside the read contract's allowed dependencies", name, path)
 			}
 		}

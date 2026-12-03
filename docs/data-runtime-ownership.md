@@ -70,6 +70,27 @@ Snapshot-read latch -> checked publication gate. Recheck original authority and
 context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
+Graph-only Snapshot stages its origin union by merging the incoming cutoffs
+with ordered origin rows from the reserved active Tarp cut. Two fixed-size
+row buffers bound its row workspace, and only actual frontier advances retain
+undo state. The serving origin tracker stages those advances before selector
+publication and releases them in the Log boundary callback. A refused selector
+restores the tracker to its prior values. Old readers retain their original pin.
+
+`PeerStatus` and a healthy local Subscribe resume cursor enumerate ordered
+Tarp origin rows from a pinned publication cut. The manifest must agree with
+the captured relay tip and the origin rows must satisfy its count and profile.
+During a publication fault, the local recovery cursor takes the last published
+positions from the serving origin tracker. This lets recovery retry an operation
+whose durable rows may already be ahead of process-visible publication.
+
+Healthy peer mutation admission proves the requested origin on that durable
+cut before acknowledging a duplicate or reserving pending work. The live
+mirror checks the durable position and distinguishes a new origin from a
+missing published row. Once admitted, a writer drains from the proved frontier
+and advances one position per successful publication. Graph-first WAL repair
+uses its original process-visible frontier until the append completes.
+
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
 shared committed fallback. Never replace pointer proof with numeric generation
@@ -89,13 +110,15 @@ Scrapes read atomic waiter counters without acquiring the publication gate.
 Capture callbacks cannot re-enter the owner or retain mutable state. Preserve
 existing callback ordering and resource shutdown joins.
 
-## Vertex read contract
+## Public graph read contract
 
-The public plural GetVertices and keys-only ScanVertexKeys paths use
-[vertexread](../server/internal/application/vertexread/). Its caller lends one
-admitted view per attempt, and the application code assembles detached results
-and the scan continuation position from the successful attempt. A retry clears
-the previous accumulation and any references it held.
+The public plural GetVertices, keys-only ScanVertexKeys, plural GetEdges and
+ScanEdges paths use [graphread](../server/internal/application/graphread/).
+Their caller lends one admitted view per attempt, and the application code
+assembles detached results and the scan continuation position from the
+successful attempt. A retry clears the previous accumulation and its references.
+The Edge adapter preserves the certified Source fold and the admitted endpoint
+scope during the borrowed cut.
 
 The Executor still selects the certified prior or current cut for each
 operation, checks publication and Snapshot ownership, and closes the view.
