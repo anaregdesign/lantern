@@ -91,3 +91,21 @@ func runBatchReadWithChunkSize[T any](
 	}
 	return nil
 }
+
+func chunkSlice[T any](s []T, size int) [][]T {
+	if size <= 0 {
+		size = defaultBatchChunkSize
+	}
+	if len(s) <= size {
+		return [][]T{s}
+	}
+	out := make([][]T, 0, (len(s)+size-1)/size)
+	for i := 0; i < len(s); i += size {
+		end := i + size
+		if end > len(s) {
+			end = len(s)
+		}
+		out = append(out, s[i:end])
+	}
+	return out
+}

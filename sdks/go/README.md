@@ -14,6 +14,25 @@ import client "github.com/anaregdesign/lantern/sdks/go"
 The package name is `client`, so once imported you call into it as
 `client.NewLantern(...)`, `client.Kind(v)`, etc.
 
+## Package layout and dependencies
+
+The public `client` package depends on the generated `pb` messages and
+Connect clients for RPCs. Its only internal package,
+[`internal/contribid`](internal/contribid), generates automatic Add
+contribution IDs for both client types using the standard library.
+The [example command](example) consumes the public package.
+
+| Files | Responsibility and dependencies |
+| --- | --- |
+| [`client.go`](client.go), [`options.go`](options.go), [`retry.go`](retry.go) | `Lantern` is the single-endpoint receiver. Its constructor builds the generated clients. Its unary helper applies the request-level retry policy and maps Connect errors. |
+| [`vertex.go`](vertex.go), [`edge.go`](edge.go), [`illuminate.go`](illuminate.go) | Feature methods and their request or result types. They use the unary helper, the batch helpers in [`batch.go`](batch.go), and the TTL conversion in [`expiration.go`](expiration.go). [`put_outcome.go`](put_outcome.go) owns Put result conversion and the shared liveness bound. |
+| [`failover.go`](failover.go), [`failover_edge.go`](failover_edge.go), [`failover_receipt.go`](failover_receipt.go) | `Failover` owns the fixed endpoint set and rotation. Its feature methods delegate through the endpoint contract. Receipt-bearing methods share request validation with `Lantern` and pin delivery to the endpoint identified by the persisted context. |
+| [`receipt_identity.go`](receipt_identity.go), [`receipt.go`](receipt.go), `receipt_*.go` | Identity and context validation feed each mutation's request builder. Receipt mutations share capability and continuity checks before going through the Connect transport helper. |
+| [`prefix.go`](prefix.go), [`edge_prefix.go`](edge_prefix.go), [`search.go`](search.go), [`search_incremental.go`](search_incremental.go) | Prefix scans and search build bounded requests and page through responses. Incremental search builds on the single-query request and response types. |
+| [`contribution_add.go`](contribution_add.go), [`contribution_delete.go`](contribution_delete.go), [`decay.go`](decay.go), [`create.go`](create.go), [`graph_mutation.go`](graph_mutation.go) | Contribution, decay, Create, and mixed mutation methods reuse the shared edge or receipt helpers according to the operation. |
+| [`backup.go`](backup.go), [`subscribe.go`](subscribe.go), [`subscribe_identity.go`](subscribe_identity.go), [`watch_changes.go`](watch_changes.go) | Snapshot and change-stream methods handle their generated streams directly and preserve each API's cursor or checkpoint contract. |
+| [`status.go`](status.go), [`replication_status.go`](replication_status.go), [`health.go`](health.go), [`security.go`](security.go) | Status and identity methods wrap their read-only service calls. Health owns the HTTP probe and uses the client's configured HTTP transport. |
+
 ## Quick start
 
 ```go

@@ -10,7 +10,7 @@ import (
 // ServerStatus is the snapshot returned by Lantern.GetServerStatus.
 // Exposed as a true Go alias of the generated proto type so callers can
 // freely pass it across SDK / pb boundaries without conversion — matches
-// the Vertex / Edge alias pattern already established in client.go.
+// the Vertex and Edge aliases in value.go and edge.go.
 type ServerStatus = pb.GetServerStatusResponse
 
 // SearchIndexHealth is the bounded consistency state published with status.

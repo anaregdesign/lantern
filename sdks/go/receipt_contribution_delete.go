@@ -91,14 +91,8 @@ func receiptContributionDeleteRequest(
 	if len(refs) == 0 || uint64(len(refs)) > math.MaxInt32 {
 		return nil, nil, ReceiptContext{}, invalidReceiptError("receipt contribution Delete item count must be between 1 and %d", int64(math.MaxInt32))
 	}
-	if err := receiptContext.Validate(len(refs)); err != nil {
+	if err := receiptContext.validateMutation(len(refs), ReceiptMutationDeleteEdgeContribution); err != nil {
 		return nil, nil, ReceiptContext{}, err
-	}
-	if receiptContext.Mutation != ReceiptMutationDeleteEdgeContribution {
-		return nil, nil, ReceiptContext{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation, ReceiptMutationDeleteEdgeContribution,
-		)
 	}
 	stableRefs := append([]EdgeContributionRef(nil), refs...)
 	keys, err := edgeContributionKeys(stableRefs)

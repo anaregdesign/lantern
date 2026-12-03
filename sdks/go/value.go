@@ -9,9 +9,10 @@ import (
 	"strconv"
 	"time"
 
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
 // ErrInvalidType is returned by a Vertex.*Value method when the underlying
@@ -32,14 +33,6 @@ type nativeVertex struct {
 	key        string
 	value      any
 	expiration time.Time
-}
-
-// A zero SDK expiration means the wire field is absent, not explicitly year one.
-func expirationTimestamp(expiration time.Time) *timestamppb.Timestamp {
-	if expiration.IsZero() {
-		return nil
-	}
-	return timestamppb.New(expiration)
 }
 
 func (v nativeVertex) asVertex() (*pb.Vertex, error) {

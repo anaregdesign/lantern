@@ -12,11 +12,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/sdks/go/internal/contribid"
 )
 
 const (
 	// ContribIDSize is the canonical Edge Add contribution-ID width.
-	ContribIDSize = 24
+	ContribIDSize = contribid.Size
 )
 
 // ContribID is a caller-owned Edge Add contribution identity. Persist it with
@@ -245,15 +246,8 @@ func receiptAddEdgesRequest(
 			int64(math.MaxInt32),
 		)
 	}
-	if err := receiptContext.Validate(len(inputs)); err != nil {
+	if err := receiptContext.validateMutation(len(inputs), ReceiptMutationAddEdge); err != nil {
 		return nil, nil, ReceiptContext{}, err
-	}
-	if receiptContext.Mutation != ReceiptMutationAddEdge {
-		return nil, nil, ReceiptContext{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation,
-			ReceiptMutationAddEdge,
-		)
 	}
 
 	stableInputs := append([]EdgeAddReceiptInput(nil), inputs...)
@@ -323,24 +317,10 @@ func receiptAddExpirationFromTTL(
 	receiptContext ReceiptContext,
 	ttl time.Duration,
 ) (time.Time, error) {
-	if err := receiptContext.Validate(1); err != nil {
-		return time.Time{}, err
+	expiration, err := receiptContext.expirationFromTTL(ReceiptMutationAddEdge, ttl)
+	if err != nil || ttl <= 0 {
+		return expiration, err
 	}
-	if receiptContext.Mutation != ReceiptMutationAddEdge {
-		return time.Time{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation,
-			ReceiptMutationAddEdge,
-		)
-	}
-	if ttl <= 0 {
-		return time.Time{}, nil
-	}
-	issuedAt, err := receiptContext.OperationIDs[0].IssuedAt()
-	if err != nil {
-		return time.Time{}, err
-	}
-	expiration := issuedAt.Add(ttl)
 	if err := timestamppb.New(expiration).CheckValid(); err != nil {
 		return time.Time{}, invalidReceiptError("Edge Add expiration: %v", err)
 	}

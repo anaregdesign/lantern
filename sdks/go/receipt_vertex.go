@@ -6,8 +6,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"google.golang.org/protobuf/proto"
+
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 )
 
 // VertexPutReceiptResult is one request-index-aligned exact Vertex Put result.
@@ -91,7 +92,7 @@ func (l *Lantern) PutVertexWithReceipt(
 	ttl time.Duration,
 	receiptContext ReceiptContext,
 ) (VertexPutReceiptResult, error) {
-	expiration, err := receiptPutExpirationFromTTL(receiptContext, ttl)
+	expiration, err := receiptContext.expirationFromTTL(ReceiptMutationPutVertex, ttl)
 	if err != nil {
 		return VertexPutReceiptResult{}, err
 	}
@@ -132,7 +133,7 @@ func (l *Lantern) PutVertexIfAbsentWithReceipt(
 	ttl time.Duration,
 	receiptContext ReceiptContext,
 ) (VertexPutReceiptResult, error) {
-	expiration, err := receiptPutExpirationFromTTL(receiptContext, ttl)
+	expiration, err := receiptContext.expirationFromTTL(ReceiptMutationPutVertex, ttl)
 	if err != nil {
 		return VertexPutReceiptResult{}, err
 	}
@@ -225,15 +226,8 @@ func receiptPutVerticesRequest(
 			uint64(math.MaxUint32),
 		)
 	}
-	if err := receiptContext.Validate(len(inputs)); err != nil {
+	if err := receiptContext.validateMutation(len(inputs), ReceiptMutationPutVertex); err != nil {
 		return nil, nil, ReceiptContext{}, err
-	}
-	if receiptContext.Mutation != ReceiptMutationPutVertex {
-		return nil, nil, ReceiptContext{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation,
-			ReceiptMutationPutVertex,
-		)
 	}
 	stableContext := receiptContext.Clone()
 	stableInputs := make([]VertexInput, len(inputs))
@@ -275,30 +269,6 @@ func receiptPutVerticesRequest(
 	}, stableInputs, stableContext, nil
 }
 
-func receiptPutExpirationFromTTL(
-	receiptContext ReceiptContext,
-	ttl time.Duration,
-) (time.Time, error) {
-	if err := receiptContext.Validate(1); err != nil {
-		return time.Time{}, err
-	}
-	if receiptContext.Mutation != ReceiptMutationPutVertex {
-		return time.Time{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation,
-			ReceiptMutationPutVertex,
-		)
-	}
-	if ttl <= 0 {
-		return time.Time{}, nil
-	}
-	issuedAt, err := receiptContext.OperationIDs[0].IssuedAt()
-	if err != nil {
-		return time.Time{}, err
-	}
-	return issuedAt.Add(ttl), nil
-}
-
 func receiptDeleteVerticesRequest(
 	keys []string,
 	receiptContext ReceiptContext,
@@ -309,15 +279,8 @@ func receiptDeleteVerticesRequest(
 			uint64(math.MaxUint32),
 		)
 	}
-	if err := receiptContext.Validate(len(keys)); err != nil {
+	if err := receiptContext.validateMutation(len(keys), ReceiptMutationDeleteVertex); err != nil {
 		return nil, nil, ReceiptContext{}, err
-	}
-	if receiptContext.Mutation != ReceiptMutationDeleteVertex {
-		return nil, nil, ReceiptContext{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation,
-			ReceiptMutationDeleteVertex,
-		)
 	}
 	stableContext := receiptContext.Clone()
 	stableKeys := append([]string(nil), keys...)

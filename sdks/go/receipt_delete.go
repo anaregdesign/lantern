@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"math"
 	"unicode/utf8"
 
@@ -74,15 +73,8 @@ func receiptDeleteRequest(refs []EdgeRef, receiptContext ReceiptContext) (*pb.De
 	if len(refs) == 0 || uint64(len(refs)) > math.MaxUint32 {
 		return nil, ReceiptContext{}, invalidReceiptError("receipt Edge Delete item count must be between 1 and %d", uint64(math.MaxUint32))
 	}
-	if err := receiptContext.Validate(len(refs)); err != nil {
+	if err := receiptContext.validateMutation(len(refs), ReceiptMutationDeleteEdge); err != nil {
 		return nil, ReceiptContext{}, err
-	}
-	if receiptContext.Mutation != ReceiptMutationDeleteEdge {
-		return nil, ReceiptContext{}, invalidReceiptError(
-			"receipt context mutation is %s, want %s",
-			receiptContext.Mutation,
-			ReceiptMutationDeleteEdge,
-		)
 	}
 	stableContext := receiptContext.Clone()
 	keys := make([]*pb.EdgeKey, len(refs))
@@ -96,80 +88,6 @@ func receiptDeleteRequest(refs []EdgeRef, receiptContext ReceiptContext) (*pb.De
 		Edges:          keys,
 		ReceiptContext: receiptContextToProto(stableContext),
 	}, stableContext, nil
-}
-
-func (l *Lantern) executeReceiptMutation(
-	ctx context.Context,
-	mutation ReceiptMutationKind,
-	expected ReceiptContinuity,
-	send func(context.Context) error,
-) error {
-	attempt := func() error {
-		if err := l.requireReceiptCapabilityOnce(ctx, expected, mutation); err != nil {
-			return err
-		}
-		err := send(ctx)
-		if err != nil && errors.Is(err, ErrFailedPrecondition) {
-			if capabilityErr := l.recheckReceiptCapability(ctx, expected, mutation); capabilityErr != nil {
-				return capabilityErr
-			}
-		}
-		return err
-	}
-	if l != nil && l.opts.retry != nil {
-		return l.opts.retry.run(ctx, attempt)
-	}
-	return attempt()
-}
-
-func (l *Lantern) requireReceiptCapabilityOnce(
-	ctx context.Context,
-	expected ReceiptContinuity,
-	mutation ReceiptMutationKind,
-) error {
-	capability, err := l.getReceiptCapabilityOnce(ctx)
-	if err != nil {
-		return err
-	}
-	if !capability.Enabled {
-		return &ReceiptReconciliationError{
-			Expected: expected,
-			Cause:    errors.Join(ErrFailedPrecondition, ErrReceiptsDisabled),
-		}
-	}
-	if capability.Continuity != expected {
-		observed := capability.Continuity
-		return &ReceiptReconciliationError{
-			Expected: expected,
-			Observed: &observed,
-			Cause:    ErrFailedPrecondition,
-		}
-	}
-	if !capability.Supports(mutation) {
-		observed := capability.Continuity
-		return &ReceiptReconciliationError{
-			Expected: expected,
-			Observed: &observed,
-			Cause: errors.Join(
-				ErrFailedPrecondition,
-				ErrReceiptMutationUnsupported,
-			),
-		}
-	}
-	return nil
-}
-
-func (l *Lantern) recheckReceiptCapability(
-	ctx context.Context,
-	expected ReceiptContinuity,
-	mutation ReceiptMutationKind,
-) error {
-	err := l.requireReceiptCapabilityOnce(ctx, expected, mutation)
-	var reconciliation *ReceiptReconciliationError
-	if errors.As(err, &reconciliation) {
-		return reconciliation
-	}
-	return nil
 }
 
 func edgeDeleteReceiptResults(
