@@ -387,9 +387,6 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}
-	if err = rt.tarp.trimRelay(ctx); err != nil {
-		return nil, errors.Join(err, rt.log.Close())
-	}
 	if err = graph.CompleteStorageRecovery(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
@@ -403,6 +400,11 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		return nil, errors.Join(err, rt.log.Close())
+	}
+	// Relay eviction advances the application revision. Finish and certify
+	// private Graph normalization before changing its witnessed startup cut.
+	if err = rt.tarp.trimRelay(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	ready = true
