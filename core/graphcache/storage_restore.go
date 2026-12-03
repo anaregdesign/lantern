@@ -57,9 +57,9 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
 }
 
-// RestoreGraphOnlyStorageWithConnectedOmission serves certified connected
-// Vertex primaries and settled Edge topology from durable rows after verifying
-// the private startup cut and completing any required expiry normalization.
+// RestoreGraphOnlyStorageWithConnectedOmission serves live Vertex primaries,
+// including finite connected Vertices, and settled Edge topology from a
+// certified durable cut. Startup owns any required expiry normalization.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
 	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, true)
 }
@@ -139,7 +139,7 @@ const (
 	restoreStorageOmitSelectedEdgeHeaders
 	// Startup qualification remains private until the serving owner elects it.
 	restoreStorageOmitStartupEdgeHeaders
-	// Experimental GraphOnly policy. Only a certified topology may use it.
+	// Serving GraphOnly policy for finite Vertices on a certified topology.
 	restoreStorageOmitFiniteConnected
 
 	restoreStorageDefault                 storageRestoreMode = 0

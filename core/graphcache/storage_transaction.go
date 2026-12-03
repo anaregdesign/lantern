@@ -290,8 +290,8 @@ func (c *GraphCache[S, T]) StorageImplicitAddEndpointsSettled(ctx context.Contex
 	return c.storageImplicitEdgeEndpointsSettled(ctx, keys, false)
 }
 
-// StorageImplicitPutEndpointsSettled releases endpoints from the original
-// ordered Put only in the experimental finite connected omission profile.
+// StorageImplicitPutEndpointsSettled releases eligible endpoints from the
+// original ordered Put in the certified GraphOnly projection.
 func (c *GraphCache[S, T]) StorageImplicitPutEndpointsSettled(ctx context.Context, keys StorageKeys[S]) error {
 	return c.storageImplicitEdgeEndpointsSettled(ctx, keys, true)
 }
