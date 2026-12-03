@@ -15,17 +15,19 @@ import (
 // Its caller must hold c.mu and publicationGate throughout preparation,
 // application, rollback, and the eventual WAL publication boundary.
 type stagedEdgeDelete[S comparable, T any] struct {
-	cache           *GraphCache[S, T]
-	plans           []*stagedEdgeDeletePlan[S]
-	outcomes        DeleteOutcomes
-	accepted        []IndexedEdgeDelete[S]
-	undo            stagedEdgeDeleteUndo[S]
-	ts              hlc.Timestamp
-	expireAt        time.Time
-	applied         bool
-	stored          *storedEdgeDeletes[S]
-	fallback        AppliedEdgeRemovals[S]
-	certifiedFloors bool
+	cache            *GraphCache[S, T]
+	plans            []*stagedEdgeDeletePlan[S]
+	outcomes         DeleteOutcomes
+	accepted         []IndexedEdgeDelete[S]
+	undo             stagedEdgeDeleteUndo[S]
+	ts               hlc.Timestamp
+	expireAt         time.Time
+	applied          bool
+	stored           *storedEdgeDeletes[S]
+	storedProjection bool
+	topology         map[S]storedEdgeDeleteDegree
+	fallback         AppliedEdgeRemovals[S]
+	certifiedFloors  bool
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
@@ -273,24 +275,31 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 			return nil, err
 		}
 	}
-	stage.captureUndoLocked()
+	if err := stage.captureBucketUndoLocked(); err != nil {
+		return nil, err
+	}
+	return stage, nil
+}
+
+func (s *stagedEdgeDelete[S, T]) captureBucketUndoLocked() error {
+	s.captureUndoLocked()
 	needed := make(map[vertexID]uint32)
-	for _, plan := range stage.plans {
+	for _, plan := range s.plans {
 		if plan.before != nil && plan.after == nil {
 			needed[plan.tailID]++
 			needed[plan.headID]++
 		}
 	}
 	for id, count := range needed {
-		current := stage.undo.dictRefs[id].count
+		current := s.undo.dictRefs[id].count
 		if current == freedRefcount || current < count {
-			return nil, errors.New("graphcache: staged edge dictionary refcount drift")
+			return errors.New("graphcache: staged edge dictionary refcount drift")
 		}
 	}
-	if stage.stored != nil && c.storage.omitsPermanentIsolatedVertices && len(needed) != 0 {
-		stage.undo.retiredEndpoints = make([]retiredEdgeEndpoint[S], 0, len(needed))
+	if s.storedProjection && s.cache.storage.omitsPermanentIsolatedVertices && len(needed) != 0 {
+		s.undo.retiredEndpoints = make([]retiredEdgeEndpoint[S], 0, len(needed))
 	}
-	return stage, nil
+	return nil
 }
 
 // A staged Delete owns only the retained buckets its accepted plans removed.
@@ -406,7 +415,7 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	c := s.cache
 	u := &s.undo
 	u.oldEdgeCount = c.edges.edgeCount
-	if s.stored == nil {
+	if !s.storedProjection {
 		u.tailsBefore = make(map[vertexID]edgeHeadSet)
 	}
 	if c.edges.df != nil {
@@ -482,7 +491,6 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 			s.rollbackLocked()
 		}
 	}()
-	c := s.cache
 	for _, plan := range s.plans {
 		before := plan.causalBefore
 		var after edgeCausalPreimage
@@ -491,36 +499,35 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 		} else {
 			after = s.stored.edits[plan.key].causal.after
 		}
-		if plan.before != nil {
-			if plan.after == nil {
-				deleted := func() bool {
-					c.edges.mu.Lock()
-					defer c.edges.mu.Unlock()
-					return c.edges.deleteLocked(plan.tailID, plan.headID) != nil
-				}()
-				if !deleted {
-					panic("graphcache: staged edge bucket drift")
-				}
-				plan.touched = true
-				if c.headByTail != nil {
-					index := c.headByTail[plan.tailID]
-					plan.removedIndex = true
-					if index.delete(plan.headID, c.prefixKeys.encode(plan.key.Head)) {
-						delete(c.headByTail, plan.tailID)
-					}
-				}
-			} else {
-				func() {
-					c.edges.mu.Lock()
-					defer c.edges.mu.Unlock()
-					c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
-				}()
-				plan.touched = true
-			}
-		}
+		s.applyBucketLocked(plan)
 		s.stageEdgeFloorProjectionLocked(plan, after)
 	}
 	complete = true
+}
+
+// The plan owns one adjacency change after the two visibility gates are held.
+func (s *stagedEdgeDelete[S, T]) applyBucketLocked(plan *stagedEdgeDeletePlan[S]) {
+	if plan.before == nil {
+		return
+	}
+	c := s.cache
+	func() {
+		c.edges.mu.Lock()
+		defer c.edges.mu.Unlock()
+		if plan.after != nil {
+			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
+		} else if c.edges.deleteLocked(plan.tailID, plan.headID) == nil {
+			panic("graphcache: staged Edge Delete bucket drift")
+		}
+		plan.touched = true
+	}()
+	if plan.after == nil && c.headByTail != nil {
+		index := c.headByTail[plan.tailID]
+		plan.removedIndex = true
+		if index.delete(plan.headID, c.prefixKeys.encode(plan.key.Head)) {
+			delete(c.headByTail, plan.tailID)
+		}
+	}
 }
 
 // The certified stage already owns the original rows. Its rollback needs
@@ -590,7 +597,7 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 		c.materializeOmittedEndpointLocked(endpoint.key, endpoint.expiration)
 	}
 	c.edges.mu.Lock()
-	if s.stored == nil {
+	if !s.storedProjection {
 		// Graph-first stages restore their original containers.
 		for tailID, heads := range u.tailsBefore {
 			c.edges.tf[tailID] = heads

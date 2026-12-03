@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -324,7 +325,10 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	t.Cleanup(func() { _ = oldView.Close() })
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	c.applicationClock = func() time.Time { return now }
-	if err := c.RestoreStorage(ctx, rows, oldView); err != nil {
+	if err := c.RestoreGraphOnlyStorageForServing(ctx, rows, oldView); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
@@ -337,7 +341,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	now = deadline
 	before := c.edges.bucket(pair.Tail, pair.Head)
 	before.reader = summaryOnlyReader{c.edges.edgeReader(pair.Tail, pair.Head).load(), t}
-	keys := []EdgeContributionKey[string]{requested, missing, requested, last}
+	keys := []EdgeContributionKey[string]{requested, missing, requested, last, last}
 	storageKeys := StorageKeys[string]{Contributions: keys}
 	prepare := func() *EdgeContributionDeleteTransaction[string, string] {
 		t.Helper()
@@ -347,13 +351,23 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		}
 		t.Cleanup(tx.Abort)
 		props := tx.Result()
-		if !slices.Equal(props.Existed(), []bool{true, false, false, true}) || len(props.AcceptedIndexes()) != len(keys) {
+		if !slices.Equal(props.Existed(), []bool{true, false, false, true, false}) || len(props.AcceptedIndexes()) != len(keys) {
 			t.Fatalf("stored contribution Delete = %+v", props)
 		}
 		if got := len(tx.stage.stored.buckets[EdgeKey[string](pair)].removed); got != 1 {
 			t.Fatalf("stored plan retained %d source rows for one identity", got)
 		}
+		base := tx.stage.base
+		head := base.topology[emptyPair.Head]
+		tail := base.topology[emptyPair.Tail]
+		if len(base.topology) != 2 || head.before != (graphstore.TopologyDegree{In: 1}) || head.before != head.removed ||
+			tail.before != (graphstore.TopologyDegree{Out: 2}) || tail.removed != (graphstore.TopologyDegree{Out: 1}) || base.undo.tailsBefore != nil {
+			t.Fatalf("terminal Source topology = %+v", base.topology)
+		}
 		tx.Apply()
+		if _, _, resident, _ := c.vertices.PeekResident(emptyPair.Head); !resident {
+			t.Fatal("tentative Contribution Delete released its endpoint")
+		}
 		return tx
 	}
 	failed := prepare()
@@ -402,6 +416,22 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	adjacent := graphstore.EdgeKey[string]{Tail: emptyPair.Tail, Head: "adjacent"}
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return putTestResetEdge(rows, w, g, adjacent, graphstore.Edge{}, graphstore.Source{Weight: 3})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
+		return failed.StoreRows(ctx, rows, s, w, g, storageKeys)
+	}); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "Edge Delete topology preimage changed before publication") {
+		t.Fatalf("stale adjacent degree = %v", err)
+	}
+	if err := db.UpdateRows(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.DeleteSources(ctx, s, w, g, adjacent), rows.DeleteEdge(w, g, adjacent))
+	}); err != nil {
+		t.Fatal(err)
+	}
 	rejected := errors.New("reject before publication")
 	if err := db.UpdateRows(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
 		if err := failed.StoreRows(ctx, rows, s, w, g, storageKeys); err != nil {
@@ -444,8 +474,17 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	if err := c.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
 		t.Fatal(err)
 	}
+	if err := committed.StorageContributionTombstonesPublished(expected.Contribution, published.Contribution, keys); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, resident, _ := c.vertices.PeekResident(emptyPair.Head); resident {
+		t.Fatal("terminal durable Contribution Delete retained an isolated endpoint")
+	}
+	if _, _, resident, _ := c.vertices.PeekResident(emptyPair.Tail); !resident {
+		t.Fatal("retained expired Sources lost their endpoint")
+	}
 	committed.Commit()
-	if committed.stage.stored != nil {
+	if committed.stage.stored != nil || committed.stage.base.topology != nil {
 		t.Fatal("committed contribution Delete retained its source edits")
 	}
 	kept := c.edges.bucket(pair.Tail, pair.Head)
@@ -482,6 +521,20 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		if stats, ready, err := rows.GetTopologyStats(s, g); err != nil || !ready || stats.Edges != 1 || stats.NonemptyTails != 1 {
 			t.Fatalf("committed topology: %+v, ready=%v, err=%v", stats, ready, err)
 		}
+		if before, found, err := rows.GetVertexBytes(oldView.Snapshot, oldView.Generation, emptyPair.Head); err != nil || !found {
+			t.Fatalf("old endpoint primary = %+v/%t/%v", before, found, err)
+		} else if after, found, err := rows.GetVertexBytes(s, g, emptyPair.Head); err != nil || !found || !slices.Equal(before.Value, after.Value) {
+			t.Fatalf("selected endpoint primary = %+v/%t/%v", after, found, err)
+		}
+		reopened := NewGraphCacheWithStaging[string, string](time.Hour)
+		reopened.applicationClock = func() time.Time { return deadline.Add(-time.Nanosecond) }
+		if err := reopened.RestoreGraphOnlyStorageForServing(ctx, rows, view); err != nil {
+			return err
+		}
+		if _, _, resident, _ := reopened.vertices.PeekResident(emptyPair.Head); resident || reopened.EdgeCount() != 1 || reopened.VertexCount() != 3 {
+			t.Fatal("reopen lost the retained topology or the omitted endpoint")
+		}
+
 		floor, present, err := rows.GetFloor(s, g, barrierKey)
 		if err != nil || !present || floor.HLC != stamp(1) {
 			t.Fatalf("last source lost its Put floor: %+v, %v, %v", floor, present, err)

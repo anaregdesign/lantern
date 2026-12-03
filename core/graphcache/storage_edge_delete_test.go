@@ -376,7 +376,7 @@ func testStoredTerminalEndpointRetirement(t *testing.T, finite, interrupt bool) 
 		if finite {
 			wantRemoved.In = 1
 		}
-		degree := tx.stage.stored.endpoints[terminal.Tail]
+		degree := tx.stage.topology[terminal.Tail]
 		if degree.before != wantRemoved || degree.removed != wantRemoved || tx.stage.undo.tailsBefore != nil {
 			t.Fatalf("terminal endpoint degree = %+v, want one removal of %+v", degree, wantRemoved)
 		}

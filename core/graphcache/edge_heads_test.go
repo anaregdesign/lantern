@@ -101,7 +101,7 @@ func TestStoredEdgeHeadSetAcrossWAL(t *testing.T) {
 			t.Fatalf("prepare terminal Delete = %v/%v", tx, err)
 		}
 		t.Cleanup(tx.Abort)
-		if len(tx.stage.stored.endpoints) == 0 || tx.stage.undo.tailsBefore != nil {
+		if len(tx.stage.topology) == 0 || tx.stage.undo.tailsBefore != nil {
 			t.Fatal("stored Delete did not use touched topology ownership")
 		}
 		tx.Apply()

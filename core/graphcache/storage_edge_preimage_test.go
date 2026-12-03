@@ -137,7 +137,7 @@ func TestStoredEdgeMutationsRequireMatchingSelectedProjection(t *testing.T) {
 			}
 			if err := test.plan(serving); !errors.Is(err, graphstore.ErrInvalidRow) {
 				t.Fatalf("missing descriptor in a complete projection matched a committed Edge: %v", err)
-			} else if test.name != "ContributionDelete" && !strings.Contains(err.Error(), "committed Edge has no applied topology descriptor") {
+			} else if !strings.Contains(err.Error(), "committed Edge has no applied topology descriptor") {
 				t.Fatalf("checked primary with no descriptor was not distinguished: %v", err)
 			}
 			if _, present, err := rows.GetEdge(active.Snapshot, active.Generation, physical); err != nil || !present {
