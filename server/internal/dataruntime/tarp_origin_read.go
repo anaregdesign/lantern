@@ -81,7 +81,7 @@ func (cut tarpPublishedOriginCut) origin(ctx context.Context, id hlc.NodeID, exp
 		return 0, connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
 	}
 	if (originRow{seq: row.LastSeq, hlc: row.LastHLC}) != expected {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin row differs from the published frontier"))
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
 	}
 	return row.LastSeq, nil
 }

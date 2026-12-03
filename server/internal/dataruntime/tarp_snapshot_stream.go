@@ -21,7 +21,7 @@ import (
 func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
-		return errors.New("Tarp Snapshot requires its serving publication owner")
+		return errors.New("serving publication owner required for Tarp Snapshot")
 	}
 	rows, err := diskRows()
 	if err != nil {

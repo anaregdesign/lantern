@@ -123,7 +123,7 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		}
 	}
 	if activeCount != union.baseCount {
-		return union, errors.New("Tarp origin table differs from Snapshot base")
+		return union, errors.New("selected Tarp origin table differs from Snapshot base")
 	}
 	for len(incoming) > 0 {
 		if err := apply(OriginState{Origin: incoming[0].origin}); err != nil {
