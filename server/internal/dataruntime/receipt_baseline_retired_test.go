@@ -94,7 +94,7 @@ func TestRetiredBaselineSpoolMatchesCanonicalUnion(t *testing.T) {
 				t.Fatalf("reference union error = %v, want %v", err, tc.wantErr)
 			}
 			table := retiredBaselineSelectedTable(t, selected)
-			spool, err := spoolRetiredBaselineUnion(t.Context(), filepath.Join(t.TempDir(), "spool"), policy, effective.UnixMilli(), incoming, table)
+			spool, err := spoolRetiredBaselineUnion(t.Context(), filepath.Join(t.TempDir(), "spool"), policy, effective.UnixMilli(), incoming, nil, table)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("spooled union error = %v, want %v", err, tc.wantErr)
 			}
@@ -137,7 +137,7 @@ func TestRetiredBaselineSpoolClosesAttempt(t *testing.T) {
 	policy := mutationreceipt.Config{Epoch: mutationreceipt.Epoch{0xf0}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20}
 	state, _ := mustRetiredCatalogSnapshot(t, policy, time.Now().UnixMilli(), 0x31)
 	table := retiredBaselineSelectedTable(t, state)
-	spool, err := spoolRetiredBaselineUnion(t.Context(), filepath.Join(t.TempDir(), "spool"), policy, state.ClockHighWaterMillis, state, table)
+	spool, err := spoolRetiredBaselineUnion(t.Context(), filepath.Join(t.TempDir(), "spool"), policy, state.ClockHighWaterMillis, state, nil, table)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"time"
 
@@ -51,10 +52,28 @@ type retiredCatalogArchiveMetadata struct {
 	MaxBytes             uint64
 }
 
+type retiredArchiveSource interface {
+	Metadata() (highWater int64, epochs, receipts uint64)
+	Epochs(context.Context) iter.Seq2[dataruntime.RetiredBaselineEpoch, error]
+}
+
+func retiredArchiveRows(capture dataruntime.ReceiptWholeStateCapture) retiredArchiveSource {
+	if capture.RetiredSource != nil {
+		return capture.RetiredSource
+	}
+	if capture.RetiredSpool != nil {
+		return capture.RetiredSpool
+	}
+	return nil
+}
+
 func (ReceiptBaselineCodec) EncodeCombinedReceiptBaseline(
 	ctx context.Context,
 	capture dataruntime.ReceiptWholeStateCapture,
 ) ([]byte, error) {
+	if capture.RetiredSource != nil {
+		return nil, errReceiptCombinedBaseline
+	}
 	active, retired, err := encodeReceiptBaselineSections(ctx, capture)
 	if err != nil {
 		return nil, err
@@ -92,7 +111,8 @@ func (ReceiptBaselineCodec) DigestCombinedReceiptBaseline(
 		return [32]byte{}, 0, err
 	}
 	retiredHash := sha256.New()
-	retiredSize, err := writeRetiredCatalogArchiveSource(ctx, retiredHash, capture.Policy, retired, capture.RetiredSpool)
+	source := retiredArchiveRows(capture)
+	retiredSize, err := writeRetiredCatalogArchiveSource(ctx, retiredHash, capture.Policy, retired, source)
 	if err != nil {
 		return [32]byte{}, 0, err
 	}
@@ -108,7 +128,7 @@ func (ReceiptBaselineCodec) DigestCombinedReceiptBaseline(
 	if _, err := writeValidatedWholeStateArchive(ctx, h, archive); err != nil {
 		return [32]byte{}, 0, err
 	}
-	if _, err := writeRetiredCatalogArchiveSource(ctx, h, capture.Policy, retired, capture.RetiredSpool); err != nil {
+	if _, err := writeRetiredCatalogArchiveSource(ctx, h, capture.Policy, retired, source); err != nil {
 		return [32]byte{}, 0, err
 	}
 	var digest [32]byte
@@ -141,8 +161,12 @@ func validateReceiptBaselineCapture(ctx context.Context, capture dataruntime.Rec
 	if err := validateWholeStateArchive(archive); err != nil {
 		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
-	if spool := capture.RetiredSpool; spool != nil {
-		highWater, epochs, receipts := spool.Metadata()
+	if capture.RetiredSource != nil &&
+		(capture.RetiredSpool != nil || capture.GraphSource == nil || !capture.RetiredSource.MatchesGraph(capture.GraphSource)) {
+		return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, errReceiptCombinedBaseline
+	}
+	if source := retiredArchiveRows(capture); source != nil {
+		highWater, epochs, receipts := source.Metadata()
 		if len(capture.Retired.Epochs) != 0 || highWater != capture.Retired.ClockHighWaterMillis ||
 			epochs > receipts || receipts > uint64(capture.Policy.MaxEntries) {
 			return wholeStateArchive{}, mutationreceipt.RetiredCatalogSnapshot{}, errReceiptCombinedBaseline
@@ -162,7 +186,7 @@ func encodeReceiptBaselineSections(ctx context.Context, capture dataruntime.Rece
 	if _, err := writeValidatedWholeStateArchive(ctx, &active, archive); err != nil {
 		return nil, nil, err
 	}
-	if _, err := writeRetiredCatalogArchiveSource(ctx, &retired, capture.Policy, capture.Retired, capture.RetiredSpool); err != nil {
+	if _, err := writeRetiredCatalogArchiveSource(ctx, &retired, capture.Policy, capture.Retired, retiredArchiveRows(capture)); err != nil {
 		return nil, nil, err
 	}
 	return active.Bytes(), retired.Bytes(), ctx.Err()
@@ -366,12 +390,12 @@ func writeRetiredCatalogArchive(ctx context.Context, w io.Writer, active mutatio
 
 func writeRetiredCatalogArchiveSource(
 	ctx context.Context, w io.Writer, active mutationreceipt.Config, state mutationreceipt.RetiredCatalogSnapshot,
-	spool *dataruntime.RetiredBaselineSpool,
+	source retiredArchiveSource,
 ) (int, error) {
 	epochCount := uint64(len(state.Epochs))
 	receiptCount := uint64(0)
-	if spool != nil {
-		_, epochCount, receiptCount = spool.Metadata()
+	if source != nil {
+		_, epochCount, receiptCount = source.Metadata()
 	} else {
 		for _, member := range state.Epochs {
 			if uint64(len(member.State.Receipts)) > math.MaxUint64-receiptCount {
@@ -406,8 +430,8 @@ func writeRetiredCatalogArchiveSource(
 			writeArchiveU64(&payload, count)
 			return visit(retiredCatalogEpochRecord, payload.Bytes())
 		}
-		if spool != nil {
-			for member, err := range spool.Epochs(ctx) {
+		if source != nil {
+			for member, err := range source.Epochs(ctx) {
 				if err != nil {
 					return err
 				}

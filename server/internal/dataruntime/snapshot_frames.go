@@ -24,6 +24,9 @@ import (
 // before the caller sends the header, so malformed source data cannot expose a
 // success-shaped partial image.
 func PrepareReceiptSnapshotFrames(capture ReceiptWholeStateCapture, requested mutationreceipt.Config) ([]*pb.SnapshotResponse, error) {
+	if capture.RetiredSource != nil || capture.RetiredSpool != nil {
+		return nil, fmt.Errorf("receipt Snapshot frames require detached retired evidence")
+	}
 	if err := validateReceiptSnapshotCapture(capture, requested); err != nil {
 		return nil, err
 	}
@@ -361,7 +364,7 @@ func DecodeOwnedReceiptSnapshotFrames(
 
 type sealedReceiptSnapshotInput struct {
 	graph ReceiptBaselineGraphSource
-	rows  iter.Seq2[*pb.SnapshotResponse, error]
+	rows  func(context.Context) iter.Seq2[*pb.SnapshotResponse, error]
 }
 
 // DecodeSealedReceiptSnapshot validates the native Snapshot with one receipt
@@ -370,7 +373,7 @@ type sealedReceiptSnapshotInput struct {
 func DecodeSealedReceiptSnapshot(
 	ctx context.Context,
 	envelope [2]*pb.SnapshotResponse,
-	rows iter.Seq2[*pb.SnapshotResponse, error],
+	rows func(context.Context) iter.Seq2[*pb.SnapshotResponse, error],
 	source ReceiptBaselineGraphSource,
 	expected mutationreceipt.Config,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
@@ -487,6 +490,19 @@ func decodeReceiptSnapshotFrames(
 	if err != nil {
 		return ReceiptWholeStateCapture{}, err
 	}
+	var retiredCounts []uint64
+	var retiredValidator *mutationreceipt.RetiredSnapshotValidator
+	if sealed != nil {
+		retiredCounts = make([]uint64, len(retiredState.Epochs))
+		// The wire collector and the active service policy independently
+		// limit retired evidence. The tighter aggregate limits apply.
+		retiredConfig.MaxEntries = min(retiredConfig.MaxEntries, config.MaxEntries)
+		retiredConfig.MaxBytes = min(retiredConfig.MaxBytes, config.MaxBytes)
+		retiredValidator, err = mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
+		if err != nil {
+			return ReceiptWholeStateCapture{}, err
+		}
+	}
 	originLast, origins, err := validateReceiptSnapshotWireOrigins(header, cutoff)
 	if err != nil {
 		return ReceiptWholeStateCapture{}, err
@@ -520,8 +536,15 @@ func decodeReceiptSnapshotFrames(
 			state.Receipts = append(state.Receipts, receipt)
 			activeReceiptCount++
 		} else if index, exists := retiredEpochs[epoch]; exists {
-			retiredState.Epochs[index].State.Receipts =
-				append(retiredState.Epochs[index].State.Receipts, receipt)
+			member := &retiredState.Epochs[index]
+			if retiredValidator != nil {
+				if err := retiredValidator.Add(member.Policy, receipt); err != nil {
+					return fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
+				}
+				retiredCounts[index]++
+			} else {
+				member.State.Receipts = append(member.State.Receipts, receipt)
+			}
 			retiredReceiptCount++
 		} else {
 			return fmt.Errorf("receipt Snapshot row belongs to an undeclared epoch")
@@ -531,7 +554,7 @@ func decodeReceiptSnapshotFrames(
 	var source ReceiptBaselineGraphSource
 	if sealed != nil {
 		source = sealed.graph
-		for frame, err := range sealed.rows {
+		for frame, err := range sealed.rows(ctx) {
 			if err != nil {
 				return ReceiptWholeStateCapture{}, err
 			}
@@ -568,10 +591,13 @@ func decodeReceiptSnapshotFrames(
 		}
 	}
 	body := frames[bodyStart : len(frames)-1]
-	// The row decoder already owns each opaque result with the canonical
-	// nil representation. Validate the exact wire receipt cut against the
-	// configured receiver budget without reconstructing an intermediate catalog.
-	if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(retiredConfig, retiredState); err != nil {
+	if retiredValidator != nil {
+		for _, count := range retiredCounts {
+			if count == 0 {
+				return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired policy has no rows: %w", mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
+			}
+		}
+	} else if err := mutationreceipt.ValidateCanonicalRetiredCatalogSnapshot(retiredConfig, retiredState); err != nil {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
 	}
 	if activeReceiptCount != footer.GetActiveReceiptCount() ||
@@ -594,6 +620,9 @@ func decodeReceiptSnapshotFrames(
 		Receipts: state, Policy: config,
 		Retired: retiredState, Origins: origins,
 	}
+	if sealed != nil {
+		capture.Retired.Epochs = []mutationreceipt.RetiredEpochSnapshot{}
+	}
 	// The wire pass already checked the graph body, origin cutoffs, namespace
 	// and high-water bound before normalizing the envelope. Only the reconstructed
 	// ledger still needs its independent lossless canonical check.
@@ -612,14 +641,22 @@ func decodeReceiptSnapshotFrames(
 	footerFrame.GetFooter().OriginCount = 0
 	if sealed != nil {
 		capture.Graph = []*pb.SnapshotResponse{headerFrame, footerFrame}
+		envelope := capture
+		envelope.Retired = retiredState
 		total := activeReceiptCount + retiredReceiptCount
 		if total > uint64(math.MaxInt) ||
-			!proto.Equal(receiptSnapshotHeaderFrame(capture), frames[0]) ||
-			!proto.Equal(receiptSnapshotFooterFrame(capture, int(total)), frames[len(frames)-1]) {
+			!proto.Equal(receiptSnapshotHeaderFrame(envelope), frames[0]) ||
+			!proto.Equal(receiptSnapshotFooterFrame(envelope, int(total)), frames[len(frames)-1]) {
 			return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot envelope is not canonical")
 		}
 		if err := ctx.Err(); err != nil {
 			return ReceiptWholeStateCapture{}, err
+		}
+		if retiredReceiptCount != 0 {
+			capture.RetiredSource = &SealedRetiredReceiptSource{
+				active: config.Epoch, graph: source, metadata: retiredState, counts: retiredCounts,
+				total: retiredReceiptCount, rows: sealed.rows,
+			}
 		}
 		return capture, nil
 	}

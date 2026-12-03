@@ -39,9 +39,9 @@ func (s *Executor) InstallReceiptBaseline(ctx context.Context, capture ReceiptWh
 	return s.installReceiptBaseline(ctx, capture, BorrowedGraphFrames)
 }
 
-// InstallOwnedReceiptBaseline consumes the private graph frames and receipt
-// rows decoded from a sealed native Snapshot. The caller relinquishes
-// access to that input for the lifetime of the install.
+// InstallOwnedReceiptBaseline consumes the private frames and active receipt
+// rows decoded from a sealed native Snapshot. The caller keeps the borrowed
+// retired source open until the install returns.
 func (s *Executor) InstallOwnedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) error {
 	return s.installReceiptBaseline(ctx, capture, OwnedGraphFrames)
 }
@@ -96,6 +96,9 @@ func (s *Executor) installReceiptBaseline(
 	}
 	if incoming == nil || (incoming.Graph == nil) == (incoming.PrepareGraph == nil) || incoming.Policy.Epoch != receiptRuntime.epoch {
 		return fmt.Errorf("%w: incomplete or mismatched baseline candidate", errReceiptBaselineMarker)
+	}
+	if incoming.RetiredSource != capture.RetiredSource || (incoming.RetiredSource != nil && incoming.PrepareGraph == nil) {
+		return fmt.Errorf("%w: baseline retired source differs from the native cut", errReceiptBaselineMarker)
 	}
 	incomingReceipts := capture.Receipts
 	if incoming.PrepareGraph != nil {
@@ -294,8 +297,8 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	retiredSnapshot := mutationreceipt.RetiredCatalogSnapshot{
 		Version: 1, ClockHighWaterMillis: effectiveHighWater, Epochs: []mutationreceipt.RetiredEpochSnapshot{},
 	}
-	if observed.hasRetired || len(incoming.Retired.Epochs) != 0 {
-		retiredSpool, err = spoolRetiredBaselineUnion(ctx, receiptRuntime.retiredSpoolPath, receiptRuntime.policy, effectiveHighWater, incoming.Retired, table)
+	if observed.hasRetired || incoming.RetiredSource != nil || len(incoming.Retired.Epochs) != 0 {
+		retiredSpool, err = spoolRetiredBaselineUnion(ctx, receiptRuntime.retiredSpoolPath, receiptRuntime.policy, effectiveHighWater, incoming.Retired, incoming.RetiredSource, table)
 	} else {
 		err = validateTarpRetiredReceiptState(receiptRuntime.policy, incoming.Retired)
 	}

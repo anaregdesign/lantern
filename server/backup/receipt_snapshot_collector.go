@@ -116,6 +116,26 @@ type receiptSpoolSectionWriter struct {
 	hash    hash.Hash
 }
 
+func (w *receiptSpoolSectionWriter) add(offset uint64, prefix, raw []byte) {
+	if w.hash == nil {
+		w.section.offset = offset
+		w.hash = sha256.New()
+	}
+	w.section.frames++
+	w.section.size += uint64(len(prefix) + len(raw))
+	w.hash.Write(prefix)
+	w.hash.Write(raw)
+}
+
+func (w *receiptSpoolSectionWriter) seal() receiptSpoolSection {
+	if w.hash == nil {
+		w.section.digest = sha256.Sum256(nil)
+	} else {
+		w.hash.Sum(w.section.digest[:0])
+	}
+	return w.section
+}
+
 // NewReceiptSnapshotCollector validates the bounded collector configuration.
 func NewReceiptSnapshotCollector(config ReceiptSnapshotCollectorConfig) (*ReceiptSnapshotCollector, error) {
 	if config.TempDir == "" {
@@ -207,6 +227,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	}()
 
 	received := sha256.New()
+	var receiptWriter receiptSpoolSectionWriter
 	floorWriters := make(map[graphstore.FloorKind]*receiptSpoolSectionWriter)
 	var retainsDangling, hasSourceParts bool
 	var (
@@ -264,16 +285,16 @@ func (c *ReceiptSnapshotCollector) collect(
 		}
 		received.Write(size[:])
 		received.Write(raw)
+		if nativeInstall && frame.GetReceipt() != nil {
+			receiptWriter.add(canonicalSpoolSize, size[:], raw)
+		}
 		if kind := receiptSpoolFloorKind(frame); kind != 0 {
 			w := floorWriters[kind]
 			if w == nil {
-				w = &receiptSpoolSectionWriter{section: receiptSpoolSection{offset: canonicalSpoolSize}, hash: sha256.New()}
+				w = &receiptSpoolSectionWriter{}
 				floorWriters[kind] = w
 			}
-			w.section.frames++
-			w.section.size += recordBytes
-			w.hash.Write(size[:])
-			w.hash.Write(raw)
+			w.add(canonicalSpoolSize, size[:], raw)
 		}
 		if edge := frame.GetEdge(); edge != nil {
 			retainsDangling = retainsDangling || edge.GetNoEndpointCreation()
@@ -314,14 +335,14 @@ func (c *ReceiptSnapshotCollector) collect(
 	sealed := &sealedReceiptGraph{
 		spool: spool, bodyStart: bodyStart, limits: c.config.Limits,
 		full:            receiptSpoolSection{size: canonicalSpoolSize, frames: frameCount, digest: digest},
+		receipts:        receiptWriter.seal(),
 		floors:          make(map[graphstore.FloorKind]receiptSpoolSection, len(floorWriters)),
 		retainsDangling: retainsDangling,
 		hasSourceParts:  hasSourceParts,
 		vertices:        vertexIndex,
 	}
 	for kind, writer := range floorWriters {
-		writer.hash.Sum(writer.section.digest[:0])
-		sealed.floors[kind] = writer.section
+		sealed.floors[kind] = writer.seal()
 	}
 	var wireHeader *pb.SnapshotHeader
 	retiredConfig := c.config.ExpectedRetiredConfig
@@ -329,7 +350,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	var capture dataruntime.ReceiptWholeStateCapture
 	if nativeInstall {
 		wireHeader = envelope[0].GetHeader()
-		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, envelope, sealed.receiptRows(ctx), sealed, c.config.ExpectedPolicy, retiredConfig)
+		capture, err = dataruntime.DecodeSealedReceiptSnapshot(ctx, envelope, sealed.receiptRows, sealed, c.config.ExpectedPolicy, retiredConfig)
 	} else {
 		frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
 		err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(_ uint64, raw []byte) error {
@@ -348,16 +369,21 @@ func (c *ReceiptSnapshotCollector) collect(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errReceiptSnapshotCollect, err)
 	}
-	var retiredReceipts uint64
-	for _, member := range capture.Retired.Epochs {
-		count := uint64(len(member.State.Receipts))
-		if count > c.config.Limits.MaxRetiredReceipts-retiredReceipts {
-			return nil, receiptSnapshotCollectError("decoded retired receipt count exceeds limit")
+	var retiredEpochs, retiredReceipts uint64
+	if capture.RetiredSource != nil {
+		_, retiredEpochs, retiredReceipts = capture.RetiredSource.Metadata()
+	} else {
+		retiredEpochs = uint64(len(capture.Retired.Epochs))
+		for _, member := range capture.Retired.Epochs {
+			count := uint64(len(member.State.Receipts))
+			if count > c.config.Limits.MaxRetiredReceipts-retiredReceipts {
+				return nil, receiptSnapshotCollectError("decoded retired receipt count exceeds limit")
+			}
+			retiredReceipts += count
 		}
-		retiredReceipts += count
 	}
 	if uint64(len(capture.Receipts.Receipts)) > c.config.Limits.MaxActiveReceipts ||
-		uint64(len(capture.Retired.Epochs)) > c.config.Limits.MaxRetiredEpochs ||
+		retiredEpochs > c.config.Limits.MaxRetiredEpochs ||
 		retiredReceipts > c.config.Limits.MaxRetiredReceipts ||
 		uint64(len(capture.Origins)) > c.config.Limits.MaxOrigins ||
 		uint64(sealed.BodyCount()) > c.config.Limits.MaxGraphFrames {

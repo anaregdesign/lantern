@@ -33,7 +33,7 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := writeRetiredCatalogArchive(ctx, io.Discard, capture.Policy, retired); err != nil {
+	if _, err := writeRetiredCatalogArchiveSource(ctx, io.Discard, capture.Policy, retired, retiredArchiveRows(capture)); err != nil {
 		return nil, nil, err
 	}
 	// The native collector already transferred its private rows along with
@@ -58,7 +58,9 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	return receiptBaselineCandidate(archive, stage, retired), frames, nil
+	candidate := receiptBaselineCandidate(archive, stage, retired)
+	candidate.RetiredSource = capture.RetiredSource
+	return candidate, frames, nil
 }
 
 func prepareReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive, ownership dataruntime.ReceiptBaselineGraphOwnership) ([]*pb.SnapshotResponse, error) {

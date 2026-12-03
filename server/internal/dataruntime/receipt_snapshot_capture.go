@@ -32,6 +32,8 @@ type ReceiptWholeStateCapture struct {
 	GraphSource ReceiptBaselineGraphSource
 	Receipts    mutationreceipt.Snapshot
 	Retired     mutationreceipt.RetiredCatalogSnapshot
+	// RetiredSource borrows the verified retired rows for native installation.
+	RetiredSource *SealedRetiredReceiptSource
 	// RetiredSpool replaces the detached retired section for an install
 	// attempt's digest and hidden generation write.
 	RetiredSpool *RetiredBaselineSpool

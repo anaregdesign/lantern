@@ -34,7 +34,8 @@ const (
 )
 
 // ReceiptBaselineGraphOwnership determines whether staging may consume graph
-// frames. An owned sealed capture also transfers its canonical receipt rows.
+// frames. An owned sealed capture also transfers its active receipt rows and
+// lends its retired source for the lifetime of the install.
 type ReceiptBaselineGraphOwnership bool
 
 const (
@@ -64,7 +65,8 @@ type ReceiptBaselineArchiveCodec interface {
 	) (*ReceiptBaselineCandidate, []*pb.SnapshotResponse, error)
 }
 
-// ReceiptBaselineCandidate is a fully validated detached archive image.
+// ReceiptBaselineCandidate is a validated install image. A native candidate
+// borrows its sealed source until the install completes.
 // Only ServingRuntime may install it into its identity-stable live objects.
 type ReceiptBaselineCandidate struct {
 	NamespaceFormat string
@@ -76,6 +78,7 @@ type ReceiptBaselineCandidate struct {
 	// Receipts is set for a materialized Graph candidate.
 	Receipts       *mutationreceipt.Store
 	Retired        mutationreceipt.RetiredCatalogSnapshot
+	RetiredSource  *SealedRetiredReceiptSource
 	Policy         mutationreceipt.Config
 	Origins        []OriginState
 	CutoffLocalSeq uint64

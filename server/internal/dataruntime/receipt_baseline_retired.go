@@ -477,13 +477,21 @@ func (w *retiredBaselineWriter) add(ctx context.Context, record retiredBaselineR
 
 func spoolRetiredBaselineUnion(
 	ctx context.Context, dir string, policy mutationreceipt.Config, highWater int64,
-	incoming mutationreceipt.RetiredCatalogSnapshot, selected *tarpReceiptTable,
+	incoming mutationreceipt.RetiredCatalogSnapshot, source *SealedRetiredReceiptSource, selected *tarpReceiptTable,
 ) (result *RetiredBaselineSpool, err error) {
 	if incoming.ClockHighWaterMillis < 0 || selected.cut.highWater < 0 {
 		return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
 	}
 	if incoming.ClockHighWaterMillis > highWater || selected.cut.highWater > highWater {
 		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
+	}
+	inputRows := retiredSnapshotRows(ctx, incoming)
+	if source != nil {
+		if incomingHighWater, _, total := source.Metadata(); incomingHighWater != incoming.ClockHighWaterMillis ||
+			total == 0 || len(incoming.Epochs) != 0 {
+			return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+		}
+		inputRows = source.records(ctx)
 	}
 	spool, err := newRetiredBaselineSpool(ctx, dir, highWater)
 	if err != nil {
@@ -494,7 +502,7 @@ func spoolRetiredBaselineUnion(
 			err = errors.Join(err, spool.close())
 		}
 	}()
-	nextIncoming, stopIncoming := iter.Pull2(retiredSnapshotRows(ctx, incoming))
+	nextIncoming, stopIncoming := iter.Pull2(inputRows)
 	defer stopIncoming()
 	nextSelected, stopSelected := iter.Pull2(selected.retiredBaselineRows(ctx))
 	defer stopSelected()

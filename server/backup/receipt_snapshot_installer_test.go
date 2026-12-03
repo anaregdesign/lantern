@@ -451,7 +451,7 @@ func TestReceiptSnapshotStreamedRowsVerifySealAfterLastReceipt(t *testing.T) {
 }
 
 func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *testing.T) {
-	frames, _ := receiptSnapshotCollectorFixture(t)
+	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
 	payload := bytes.Repeat([]byte{0x5a}, 512<<10)
 	var wantBytes int64
 	for _, frame := range frames {
@@ -483,6 +483,12 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 		if info.Size() != wantBytes || len(capture.Graph) != 2 || capture.GraphSource == nil {
 			t.Fatalf("target has %d spool bytes and %d resident graph frames", info.Size(), len(capture.Graph))
 		}
+		if capture.RetiredSource == nil || len(capture.Retired.Epochs) != 0 {
+			t.Fatal("native handoff detached retired evidence instead of borrowing the spool")
+		}
+		if _, epochs, receipts := capture.RetiredSource.Metadata(); epochs != 2 || receipts != 2 {
+			t.Fatalf("borrowed retired evidence = %d epochs, %d rows", epochs, receipts)
+		}
 		interrupt.Do(cancel)
 		return target.InstallOwnedReceiptBaseline(ctx, capture)
 	})
@@ -511,6 +517,88 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 		if !present || !bytes.Equal(vertex.GetBytes(), payload) {
 			t.Fatalf("restored payload for %q is incomplete", key)
 		}
+	}
+}
+
+func TestReceiptSnapshotInstallerRetiredCursorChecksTerminalSeal(t *testing.T) {
+	frames, policy := receiptSnapshotCollectorFixtureWithRetired(t)
+	installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	want, err := dataruntime.DecodeReceiptSnapshotFrames(frames, policy, receiptSnapshotRetiredConfig(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := installer.target
+	installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+		if capture.RetiredSource == nil {
+			t.Fatal("native handoff lost the retired cursor")
+		}
+		var restored []mutationreceipt.RetiredEpochSnapshot
+		for member, err := range capture.RetiredSource.Epochs(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := mutationreceipt.Snapshot{
+				Version: 1, Epoch: member.Policy.Epoch, PolicyFingerprint: member.Fingerprint,
+				ClockHighWaterMillis: capture.Receipts.ClockHighWaterMillis,
+			}
+			for row, err := range member.Rows {
+				if err != nil {
+					t.Fatal(err)
+				}
+				snapshot.Receipts = append(snapshot.Receipts, row)
+			}
+			restored = append(restored, mutationreceipt.RetiredEpochSnapshot{Policy: member.Policy, State: snapshot})
+		}
+		if !reflect.DeepEqual(restored, want.Retired.Epochs) {
+			t.Fatalf("retired cursor did not reproduce the detached catalog: %+v", restored)
+		}
+		codec := ReceiptBaselineCodec{}
+		nativeDigest, nativeSize, err := codec.DigestCombinedReceiptBaseline(ctx, capture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detachedDigest, detachedSize, err := codec.DigestCombinedReceiptBaseline(ctx, want)
+		if err != nil || nativeDigest != detachedDigest || nativeSize != detachedSize {
+			t.Fatalf("native and detached retired archive identities differ: %v", err)
+		}
+		sealed := capture.GraphSource.(*sealedReceiptGraph)
+		// The active epoch sorts after both retired epochs. Change the final
+		// receipt while preserving canonical frame length. The archive pass
+		// must still finish verifying the section after yielding retired rows.
+		last := proto.CloneOf(frames[sealed.bodyStart-1])
+		last.GetReceipt().OriginalResult[0] ^= 1
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sealed.spool.(*os.File).WriteAt(raw, int64(sealed.receipts.offset+sealed.receipts.size)-int64(len(raw))); err != nil {
+			t.Fatal(err)
+		}
+		return target.InstallOwnedReceiptBaseline(ctx, capture)
+	})
+	result, err := installer.Install(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
+	if result.Header != nil || err == nil || !strings.Contains(err.Error(), "canonical spool changed after validation") {
+		t.Fatalf("changed last receipt = %+v/%v", result, err)
+	}
+	if _, found := runtime.GraphCache().GetVertex("head"); found {
+		t.Fatal("damaged receipt spool published Graph state")
+	}
+	if paths, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-receipt-snapshot-*.stream")); err != nil || len(paths) != 0 {
+		t.Fatalf("failed install left spools: %v/%v", paths, err)
+	}
+}
+
+func TestReceiptSnapshotInstallerRetiredCursorChecksCatalogBudget(t *testing.T) {
+	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
+	installer, _ := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	installer.collector.config.ExpectedRetiredConfig.MaxEntries = 1
+	installer.target = receiptInstallTargetFunc(func(context.Context, dataruntime.ReceiptWholeStateCapture) error {
+		t.Fatal("over-capacity retired catalog reached the installer")
+		return nil
+	})
+	result, err := installer.Install(t.Context(), &receiptSnapshotTestStream{frames: frames, current: -1})
+	if result.Header != nil || !errors.Is(err, mutationreceipt.ErrRetiredCatalogCapacity) {
+		t.Fatalf("over-capacity retired catalog = %+v/%v", result, err)
 	}
 }
 
