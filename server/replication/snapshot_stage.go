@@ -16,7 +16,10 @@ import (
 )
 
 func (i *graphOnlySnapshotInstaller) SnapshotTransportLimits() SnapshotTransportLimits {
-	return SnapshotTransportLimits{MaxFrameBytes: i.spool.MaxFrameBytes, MaxStreamBytes: i.spool.MaxDiskBytes}
+	return SnapshotTransportLimits{
+		MaxFrameBytes: i.spool.MaxFrameBytes, MaxStreamBytes: i.spool.MaxDiskBytes,
+		GraphOriginSection: i.supportsCountedGraphOrigins(),
+	}
 }
 
 func graphSnapshotLimitError(dimension string) error {
@@ -42,6 +45,10 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 	if i.configurationError != nil {
 		return SnapshotInstallResult{}, connect.NewError(connect.CodeFailedPrecondition, i.configurationError)
 	}
+	countedOrigins, _ := ctx.Value(graphSnapshotOriginRequestKey{}).(bool)
+	if countedOrigins && !i.supportsCountedGraphOrigins() {
+		return SnapshotInstallResult{}, snapshotProtocolError("counted GraphOnly Snapshot requires a checked Origin publisher")
+	}
 	diagnostic.enter("flight_admission")
 	if !i.stageMu.TryLock() {
 		return SnapshotInstallResult{}, connect.NewError(connect.CodeUnavailable, errors.New("Snapshot staging already in progress"))
@@ -62,7 +69,11 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 	if err != nil {
 		return SnapshotInstallResult{}, err
 	}
-	stage := &graphSnapshotStage{ctx: ctx, source: stream, maxFrameBytes: i.spool.MaxFrameBytes, file: file, digest: sha256.New(), complete: scratch.Close, diagnostic: diagnostic}
+	stage := &graphSnapshotStage{
+		ctx: ctx, source: stream, maxFrameBytes: i.spool.MaxFrameBytes, file: file,
+		digest: sha256.New(), complete: scratch.Close, diagnostic: diagnostic,
+		scratch: scratch, allowOrigins: countedOrigins,
+	}
 	defer stage.release()
 	defer func() {
 		if err != nil {
@@ -105,8 +116,8 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 			return SnapshotInstallResult{}, err
 		}
 		if installed {
-			if !source.complete {
-				return SnapshotInstallResult{}, snapshotProtocolError("initial graph target did not complete sealed replay")
+			if !source.complete || stage.origins != nil && !stage.origins.released {
+				return SnapshotInstallResult{}, snapshotProtocolError("initial graph target did not complete sealed replay and cleanup")
 			}
 			capture.searchIndexErr = indexErr
 			return capture, nil
@@ -125,8 +136,8 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 // graphSnapshotStage retains no dataset-sized frame slice. Each frame is
 // encoded, length-prefixed and checksummed in the one owned spool. Replay holds
 // one encoded/decoded frame at a time. The configured frame budget bounds that
-// work. Protobuf amplification, the Header origin vector and the live graph
-// remain separate heap costs.
+// work. A negotiated Origin section uses a second slot under the same
+// scratch allowance. An inline legacy header retains its decoded vector.
 type graphSnapshotStage struct {
 	ctx           context.Context
 	source        SnapshotStream
@@ -142,6 +153,9 @@ type graphSnapshotStage struct {
 	failure       error
 	complete      func() error
 	diagnostic    *snapshotInstallDiagnostic
+	scratch       *snapshotScratch
+	origins       *GraphSnapshotOriginSource
+	allowOrigins  bool
 }
 
 func (s *graphSnapshotStage) Receive() bool {
@@ -161,23 +175,34 @@ func (s *graphSnapshotStage) Receive() bool {
 	if s.replaying {
 		return s.receiveStaged()
 	}
-	if !s.source.Receive() {
-		s.failure = s.source.Err()
-		if err := s.ctx.Err(); err != nil {
-			s.failure = err
-		} else if s.failure == nil || errors.Is(s.failure, io.EOF) {
-			s.failure = checkSnapshotContext(s.ctx)
+	for s.source.Receive() {
+		if s.failure = checkSnapshotContext(s.ctx); s.failure != nil {
+			return false
 		}
-		return false
+		frame := s.source.Msg()
+		if proto.Size(frame) > s.maxFrameBytes {
+			s.failure = graphSnapshotLimitError("frame bytes")
+			return false
+		}
+		chunk, err := s.admitGraphOrigins(frame)
+		if err != nil {
+			s.failure = err
+			return false
+		}
+		if !chunk {
+			return s.writeFrame(frame)
+		}
 	}
-	if s.failure = checkSnapshotContext(s.ctx); s.failure != nil {
-		return false
+	s.failure = s.source.Err()
+	if err := s.ctx.Err(); err != nil {
+		s.failure = err
+	} else if s.failure == nil || errors.Is(s.failure, io.EOF) {
+		s.failure = checkSnapshotContext(s.ctx)
 	}
-	frame := s.source.Msg()
-	if proto.Size(frame) > s.maxFrameBytes {
-		s.failure = graphSnapshotLimitError("frame bytes")
-		return false
-	}
+	return false
+}
+
+func (s *graphSnapshotStage) writeFrame(frame *pb.SnapshotResponse) bool {
 	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(frame)
 	if err != nil {
 		s.failure = err
@@ -218,14 +243,18 @@ func (s *graphSnapshotStage) receiveStaged() bool {
 		return false
 	}
 	if s.index == s.frameCount {
-		// All payload/index files and the owner lease/directory must close
-		// before verified finish. Original admission is checked again after
-		// this potentially blocking cleanup by the live validator.
+		// The graph frame file ends here. Counted Origin rows still belong
+		// to the hidden publication attempt, which closes the scratch before
+		// selection. Legacy replay has no remaining borrower.
 		s.failure = s.file.Close()
 		s.file = nil
 		s.raw = nil
-		if s.failure == nil && s.complete != nil {
-			s.failure = s.complete()
+		if s.failure == nil {
+			if s.origins != nil {
+				s.origins.replayed = true
+			} else if s.complete != nil {
+				s.failure = s.complete()
+			}
 		}
 		if s.failure != nil && s.diagnostic != nil {
 			s.diagnostic.cleanupFailed = true

@@ -44,6 +44,15 @@ func (s *InitialGraphSnapshotSource) Header() *pb.SnapshotHeader {
 	return proto.CloneOf(s.header)
 }
 
+// Origins borrows the verified counted cutoff section for this native
+// attempt. Inline legacy snapshots carry their cutoffs only in Header.
+func (s *InitialGraphSnapshotSource) Origins() *GraphSnapshotOriginSource {
+	if s == nil || s.stage == nil {
+		return nil
+	}
+	return s.stage.origins
+}
+
 // EarliestVertexDeadline is the minimum finite incoming Vertex expiry.
 func (s *InitialGraphSnapshotSource) EarliestVertexDeadline() time.Time { return s.vertexDeadline }
 

@@ -67,6 +67,25 @@ func TestNamespaceSnapshotBindsRequestedOriginSection(t *testing.T) {
 	}
 }
 
+func TestNamespaceSnapshotBindsRequestedGraphOriginSection(t *testing.T) {
+	for _, requested := range []bool{false, true} {
+		for _, included := range []bool{false, true} {
+			header := &pb.SnapshotHeader{NamespaceFormat: keyspace.Version, Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+			if included {
+				header.GraphOriginSection = &pb.SnapshotOriginSection{}
+			}
+			raw := &namespaceTestStream{frames: []*pb.SnapshotResponse{{Entry: &pb.SnapshotResponse_Header{Header: header}}}}
+			stream := &namespaceSnapshotStream{stream: raw, format: keyspace.Version, graphOriginSection: requested}
+			if accepted := stream.Receive(); accepted != (requested == included) {
+				t.Fatalf("Graph Origin section requested=%t included=%t accepted=%t", requested, included, accepted)
+			}
+			if requested != included && connect.CodeOf(stream.Err()) != connect.CodeFailedPrecondition {
+				t.Fatalf("Graph Origin request mismatch = %v", stream.Err())
+			}
+		}
+	}
+}
+
 func TestNamespaceMutationValidatesBeforeSelfEcho(t *testing.T) {
 	for _, key := range []string{"data:client", "sys:security:roles", "client"} {
 		mutation := &pb.Mutation{NamespaceFormat: keyspace.Version, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}}}}

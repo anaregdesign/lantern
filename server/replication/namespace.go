@@ -34,6 +34,7 @@ type namespaceSnapshotStream struct {
 	stream               SnapshotStream
 	format               string
 	receiptOriginSection bool
+	graphOriginSection   bool
 	failure              error
 }
 
@@ -48,11 +49,12 @@ func (s *namespaceSnapshotStream) Receive() bool {
 	}
 	if header := frame.GetHeader(); header != nil {
 		s.failure = compatibleDataNamespace(s.format, header.GetNamespaceFormat())
-		if s.failure == nil && s.receiptOriginSection != (header.GetReceiptMetadata().GetOriginSection() != nil) {
+		if s.failure == nil && (s.receiptOriginSection != (header.GetReceiptMetadata().GetOriginSection() != nil) ||
+			s.graphOriginSection != (header.GetGraphOriginSection() != nil)) {
 			s.failure = connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot Origin section does not match the request"))
 		}
 	}
-	if !s.receiptOriginSection && frame.GetOriginChunk() != nil {
+	if !s.receiptOriginSection && !s.graphOriginSection && frame.GetOriginChunk() != nil {
 		s.failure = connect.NewError(connect.CodeFailedPrecondition, errors.New("unexpected Snapshot Origin chunk"))
 	}
 	if s.failure == nil && s.format != "" {
