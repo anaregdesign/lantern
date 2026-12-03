@@ -105,7 +105,10 @@ func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error)
 // Each row contributes its canonical hash to the order-independent active
 // ledger checksum. Updates and removals change the checksum in the same batch.
 func (c *tarpReceiptCut) toggleRow(data []byte) {
-	hash := sha256.Sum256(data)
+	c.xorRowHash(sha256.Sum256(data))
+}
+
+func (c *tarpReceiptCut) xorRowHash(hash [sha256.Size]byte) {
 	for i, v := range hash {
 		c.digest[i] ^= v
 	}
@@ -484,7 +487,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		if err != nil {
 			return tarpReceiptCut{}, err
 		}
-		return t.cut, t.validateStartupRows(ctx, policy, retired)
+		return t.cut, t.validateStartupRows(ctx, retired)
 	}
 	if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
 		return tarpReceiptCut{}, err
@@ -496,7 +499,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 			if err != nil {
 				return err
 			}
-			return t.validateStartupRows(ctx, policy, retired)
+			return t.validateStartupRows(ctx, retired)
 		})
 	return t.cut, err
 }

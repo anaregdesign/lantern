@@ -369,8 +369,8 @@ func (c *tarpReceiptIndexChanges) remove(row mutationreceipt.Receipt) error {
 // expired suffix left by an abrupt stop between bounded expiry batches.
 type tarpReceiptIndexVerifier struct {
 	tarpReceiptAdmission
-	positionLimit             uint64
-	positions, contrib, bytes uint64
+	positionLimit      uint64
+	positions, contrib uint64
 }
 
 func (v *tarpReceiptIndexVerifier) check(row mutationreceipt.Receipt) error {
@@ -384,16 +384,11 @@ func (v *tarpReceiptIndexVerifier) check(row mutationreceipt.Receipt) error {
 	if row.HasContrib {
 		v.contrib++
 	}
-	cost := row.LogicalBytes()
-	if v.bytes > ^uint64(0)-cost {
-		return errTarpReceiptIndex
-	}
-	v.bytes += cost
 	return nil
 }
 
-func (v *tarpReceiptIndexVerifier) finish(ctx context.Context, cut tarpReceiptCut) error {
-	if v.positions != cut.count || v.bytes != cut.bytes {
+func (v *tarpReceiptIndexVerifier) finish(ctx context.Context) error {
+	if v.positions != v.positionLimit {
 		return errTarpReceiptIndex
 	}
 	if err := v.verifyGroupPositions(ctx); err != nil {

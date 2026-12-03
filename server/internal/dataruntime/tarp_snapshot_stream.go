@@ -123,13 +123,14 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	hdr := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: &header}}
 	end := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Footer{Footer: footer}}
 	var ledger *tarpReceiptTable
+	var activeReceiptWitness tarpActiveReceiptWitness
 	var bounds receiptsnapshot.CausalBounds
 	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, s.receiptSnapshotPolicy)
 		if err != nil {
 			return err
 		}
-		if err = ledger.prepareFrames(ctx, &header, footer, origins); err != nil {
+		if activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer, origins); err != nil {
 			return err
 		}
 		cutoff := hlcFromProto(header.CutoffHlc)
@@ -160,7 +161,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		return err
 	}
 	if ledger != nil {
-		_, err = ledger.scan(ctx, func(_ mutationreceipt.Epoch, rec mutationreceipt.Receipt) error {
+		emitted, err := ledger.scanAt(ctx, activeReceiptWitness.highWater, nil, func(_ mutationreceipt.Epoch, rec mutationreceipt.Receipt) error {
 			f, err := ledger.frame(rec)
 			if err != nil {
 				return err
@@ -169,6 +170,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		})
 		if err != nil {
 			return err
+		}
+		if emitted.active != activeReceiptWitness {
+			return errors.New("tarp Snapshot active receipts differ from preflight")
 		}
 	}
 	err = reader.Walk(ctx, func(frame *pb.SnapshotResponse) error {

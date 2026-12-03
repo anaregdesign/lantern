@@ -467,13 +467,29 @@ func validateRetainedReceiptDominance(candidate, current map[ID]Receipt, effecti
 // ValidateActiveSnapshotRow checks a live row against a certified policy and
 // clock. The caller verifies stream order, relationships and total capacity.
 func ValidateActiveSnapshotRow(policy Config, highWaterMillis int64, receipt Receipt) error {
+	if receipt.DeadlineMillis <= highWaterMillis {
+		return ErrInvalidSnapshot
+	}
+	return ValidateStoredActiveReceiptRow(policy, highWaterMillis, receipt)
+}
+
+// ValidateStoredActiveReceiptRow checks the shape and policy-derived deadline
+// of an active ledger row. Physical storage may still hold an expired row.
+func ValidateStoredActiveReceiptRow(policy Config, highWaterMillis int64, receipt Receipt) error {
 	if receipt.Result != nil && len(receipt.Result) == 0 {
 		return ErrInvalidSnapshot
 	}
-	return validateSnapshotReceipt(receipt, policy.Epoch, policy.Retention.Milliseconds(), highWaterMillis)
+	return validateStoredReceipt(receipt, policy.Epoch, policy.Retention.Milliseconds(), highWaterMillis)
 }
 
 func validateSnapshotReceipt(receipt Receipt, expectedEpoch Epoch, retentionMS, snapshotHighWater int64) error {
+	if receipt.DeadlineMillis <= snapshotHighWater {
+		return ErrInvalidSnapshot
+	}
+	return validateStoredReceipt(receipt, expectedEpoch, retentionMS, snapshotHighWater)
+}
+
+func validateStoredReceipt(receipt Receipt, expectedEpoch Epoch, retentionMS, snapshotHighWater int64) error {
 	item := receipt.Intent
 	epoch, issued, err := item.ID.parts()
 	if err != nil || epoch != expectedEpoch || issued > math.MaxInt64-retentionMS ||
@@ -484,8 +500,7 @@ func validateSnapshotReceipt(receipt Receipt, expectedEpoch Epoch, retentionMS, 
 		(item.HasContrib && item.ContribID == (ContribID{})) ||
 		(!item.HasContrib && item.ContribID != (ContribID{})) ||
 		(item.Kind == DeleteEdgeContribution && !validEdgeContributionDeleteResult(receipt.Result)) || (item.Kind == CreateEdge && !validCreateEdgeResult(receipt.Result)) || !validLifecycleReduction(receipt) ||
-		receipt.DeadlineMillis != issued+retentionMS ||
-		receipt.DeadlineMillis <= snapshotHighWater {
+		receipt.DeadlineMillis != issued+retentionMS {
 		return ErrInvalidSnapshot
 	}
 	return nil

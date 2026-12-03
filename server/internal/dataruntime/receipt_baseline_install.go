@@ -257,9 +257,6 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 			observed.hasRetired = true
 			return nil
 		}
-		if err := mutationreceipt.ValidateActiveSnapshotRow(receiptRuntime.policy, table.cut.highWater, row); err != nil {
-			return err
-		}
 		observed.hasActive = true
 		return dominance.retain(row)
 	}); err != nil {
