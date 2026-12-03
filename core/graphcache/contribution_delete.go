@@ -510,6 +510,7 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 			}
 		}
 	}
+	base.applyStoredOccupancyLocked()
 	for _, plan := range base.plans {
 		after := plan.causalBefore.withBucket(plan.after)
 		base.applyBucketLocked(plan)

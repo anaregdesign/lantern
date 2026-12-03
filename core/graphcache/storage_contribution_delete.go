@@ -151,6 +151,9 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		s.base.stored.edits[pair] = edit
 		s.base.plans = append(s.base.plans, plan)
 	}
+	if err := c.checkUnprojectedEdgeRetirementsLocked(len(s.base.stored.terminalUnprojected)); err != nil {
+		return err
+	}
 	return s.base.planStoredDeleteTopology(ctx, view)
 }
 

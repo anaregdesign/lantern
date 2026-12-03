@@ -501,9 +501,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 			s.rollbackLocked()
 		}
 	}()
-	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
-		s.cache.storage.unprojectedEdgeCount -= len(s.stored.terminalUnprojected)
-	}
+	s.applyStoredOccupancyLocked()
 	for _, plan := range s.plans {
 		before := plan.causalBefore
 		var after edgeCausalPreimage
@@ -516,6 +514,12 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 		s.stageEdgeFloorProjectionLocked(plan, after)
 	}
 	complete = true
+}
+
+func (s *stagedEdgeDelete[S, T]) applyStoredOccupancyLocked() {
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		s.cache.storage.unprojectedEdgeCount -= len(s.stored.terminalUnprojected)
+	}
 }
 
 // The plan owns one adjacency change after the two visibility gates are held.

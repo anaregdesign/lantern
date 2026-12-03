@@ -507,10 +507,13 @@ func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unproject
 	now = deadline
 	before := c.edges.bucket(pair.Tail, pair.Head)
 	if unprojected {
-		c.storage.settledEdgeHeaderLineage = oldView.Lineage()
-		if c.removeEdgeBucketLocked(pair.Tail, pair.Head) == nil ||
-			c.removeEdgeBucketLocked(emptyPair.Tail, emptyPair.Head) == nil ||
-			!c.storage.omitsSettledEdgeBarriers || !c.storage.omitsSettledEdgeTombstoneDeadlines {
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			prepareTestUnprojectedEdges(t, c, view, EdgeKey[string](pair), EdgeKey[string](emptyPair))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !c.storage.omitsSettledEdgeBarriers || !c.storage.omitsSettledEdgeTombstoneDeadlines {
 			t.Fatal("fixture did not omit the checked headers and floors")
 		}
 		before = nil
@@ -553,6 +556,9 @@ func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unproject
 			t.Fatalf("terminal Source topology = %+v", base.topology)
 		}
 		tx.Apply()
+		if unprojected && (c.edgeCountLocked() != 1 || c.storage.unprojectedEdgeCount != 1) {
+			t.Fatal("terminal contribution Delete changed occupancy by more than the removed header")
+		}
 		if _, _, resident, _ := c.vertices.PeekResident(emptyPair.Head); !resident {
 			t.Fatal("tentative Contribution Delete released its endpoint")
 		}
