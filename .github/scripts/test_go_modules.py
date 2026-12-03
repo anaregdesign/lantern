@@ -60,7 +60,7 @@ sys.exit(1 if f"{module}:{args[0]}" in os.environ['FAILURES'].split(',') else 0)
                 if args[0] == "test":
                     self.assertEqual(args[1:5], ["-race", "-shuffle=on", "-coverpkg=./...", "-covermode=atomic"])
                     self.assertEqual([arg for arg in args if arg.startswith("-timeout=")],
-                                     ["-timeout=15m"] if module == "server" else [])
+                                     ["-timeout=15m"] if module in (".", "server") else [])
             if "." in modules:
                 self.assertEqual((root / "coverage.out").read_bytes(), (root / "coverage/root.out").read_bytes())
             summary = (root / "summary.md").read_text()
