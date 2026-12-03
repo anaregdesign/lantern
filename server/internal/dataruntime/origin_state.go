@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"math"
 	"sort"
@@ -338,6 +339,34 @@ func (t *originStateTracker) States() []OriginState {
 	t.mu.RUnlock()
 	sortOriginStates(rows)
 	return rows
+}
+
+// appendResumeCursor visits the recovery projection under its read lock.
+// Only the final cursor is retained, and the first exhausted Origin is
+// selected in the same byte order as the standalone state export.
+func (t *originStateTracker) appendResumeCursor(cursor map[string]uint64) error {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var first hlc.NodeID
+	var exhausted bool
+	for id, row := range t.m {
+		if row.seq == math.MaxUint64 {
+			if !exhausted || bytes.Compare(id[:], first[:]) < 0 {
+				first, exhausted = id, true
+			}
+			continue
+		}
+		if !exhausted {
+			cursor[hex.EncodeToString(id[:])] = row.seq + 1
+		}
+	}
+	if exhausted {
+		return exhaustedOriginResumeCursor(first)
+	}
+	return nil
 }
 
 func copyOriginStates(rows map[hlc.NodeID]originRow) []OriginState {

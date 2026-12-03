@@ -584,8 +584,7 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 	cursor := make(map[string]uint64)
 	add := func(state OriginState) error {
 		if state.LastSeq == ^uint64(0) {
-			return connect.NewError(connect.CodeResourceExhausted,
-				fmt.Errorf("subscribe cursor exhausted for origin %x", state.Origin))
+			return exhaustedOriginResumeCursor(state.Origin)
 		}
 		cursor[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
 		return nil
@@ -644,14 +643,17 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 			}
 		}
 	}
-	states := s.OriginStates()
+	err := s.origins.appendResumeCursor(cursor)
 	s.replicationCutMu.RUnlock()
-	for _, state := range states {
-		if err := add(state); err != nil {
-			return nil, err
-		}
+	if err != nil {
+		return nil, err
 	}
 	return cursor, nil
+}
+
+func exhaustedOriginResumeCursor(origin hlc.NodeID) error {
+	return connect.NewError(connect.CodeResourceExhausted,
+		fmt.Errorf("subscribe cursor exhausted for origin %x", origin))
 }
 
 // LocalSeq reports the in-process committed cutoff for no-error callers.
