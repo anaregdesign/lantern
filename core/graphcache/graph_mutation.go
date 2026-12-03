@@ -145,6 +145,9 @@ func (m *stagedGraphMutation[S, T]) readStoredPreimagesLocked(c *GraphCache[S, T
 		return nil, nil, err
 	}
 	keys := m.unionKeys(vertices)
+	// The request's item cap also bounds the header proofs and the writer
+	// recheck to these unique keys. Receipt preparation never copies their
+	// retained payloads into the detached mutation workspace.
 	if err := m.reserveScratch(uint64(len(keys)) * 128); err != nil {
 		return nil, nil, err
 	}
@@ -268,7 +271,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	if m.stored {
 		// Slot membership and incidence belonged to the same pin before
 		// either family applied. Hold its bounded proof until the writer.
-		vertex.bindConnectedStoragePreimages(keys, before, cut.Lineage())
+		vertex.bindCheckedVertexPreimages(keys, before, cut.Lineage())
 	}
 	vertex.dict.capture(c.dict, keys, len(keys))
 	m.edgeStage = edges

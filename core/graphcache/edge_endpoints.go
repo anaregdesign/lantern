@@ -92,27 +92,24 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 			}
 			allowConnected := c.storage.topologyRequired && c.retainDanglingEdgeHistory
 			pending := c.capturePendingEndpointHeadersLocked(key)
-			row, present, err := c.readOmittedVertexOnCutLocked(context.Background(), view, key, nil, allowConnected, pending, false)
+			row, err := c.readOmittedEndpointPreimageLocked(context.Background(), view, key, nil, allowConnected, pending, false)
 			if errors.Is(err, ErrStoredVertexPutPreimage) {
 				return nil, err
 			}
 			if err != nil {
 				return nil, c.storage.fence(err)
 			}
-			if present && !row.Expiration.IsZero() {
+			if row.present && !row.meta.Expiration.IsZero() {
 				if err := checkStoredEndpointIsolation(c.storage.rows, view.Snapshot, view.Generation, key); err != nil {
 					return nil, c.storage.fence(err)
 				}
 			}
-			retainOmission := allowConnected && present && row.Expiration.IsZero()
+			retainOmission := allowConnected && row.present && row.meta.Expiration.IsZero()
 			if retainOmission && !c.usesSettledUnprojectedEdgeHeadersLocked() {
 				retainOmission = !c.isolatedVertexLocked(key)
 			}
-			omitted[key] = storedEdgeEndpointBefore{
-				meta:           graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration},
-				present:        present,
-				retainOmission: retainOmission,
-			}
+			row.retainOmission = retainOmission
+			omitted[key] = row
 		}
 	}
 	return omitted, nil
@@ -139,7 +136,7 @@ func (c *GraphCache[S, T]) materializeOmittedEndpointLocked(key S, expiration ti
 // Check whether one committed isolated Vertex may be missing its cache
 // descriptor before a newly retained bucket makes it an endpoint.
 func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
-	view *graphstore.ReadView, key S, kind appliedVertexKind, before storedEdgeEndpointBefore, checkedVertex storedVertexBefore,
+	ctx context.Context, view *graphstore.ReadView, key S, kind appliedVertexKind, before storedEdgeEndpointBefore, checkedVertex storedVertexBefore,
 ) error {
 	allowFinite := c.storage.omitsFiniteIsolatedVertices
 	if !c.storage.readsOmittedVertexSlots() || kind != appliedVertexMissing || !before.present ||
@@ -155,18 +152,18 @@ func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
 	if checkedVertex.omitted && before.matches(checkedVertex.meta, checkedVertex.present) {
 		return checkStoredEndpointIsolation(c.storage.rows, view.Snapshot, view.Generation, key)
 	}
-	return checkStoredPromotedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before, c.storage.limitOmittedVertexPayload)
+	return checkStoredPromotedEndpoint(ctx, c.storage.rows, view.Snapshot, view.Generation, key, before)
 }
 
 func checkStoredPromotedEndpoint[S comparable, T any](
-	rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, before storedEdgeEndpointBefore, limitPayload bool,
+	ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, before storedEdgeEndpointBefore,
 ) error {
-	vertex, err := readVertexPrimaryMatching(rows, snap, gen, key, before.meta, before.present)
-	if err != nil {
+	if before.receiptHeader != nil {
+		if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
+			return err
+		}
+	} else if _, err := readVertexPrimaryMatching(rows, snap, gen, key, before.meta, before.present); err != nil {
 		return err
-	}
-	if limitPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
-		return fmt.Errorf("%w: promoted Edge endpoint exceeds the omitted Vertex payload limit", graphstore.ErrInvalidRow)
 	}
 	if degree := before.promotionDegree; degree != nil {
 		return checkStoredEndpointDegree(rows, snap, gen, key, *degree)

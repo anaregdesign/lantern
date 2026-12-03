@@ -466,8 +466,8 @@ func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
 	}
 	t.Cleanup(tx.Abort)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
-		// Preserve the same small metadata while invalidating the primary.
-		return rows.PutVertex(&corruptVertexRowWriter{Writer: writer, corruptAt: 1}, gen, pair.Tail, vertex)
+		// Keep the admitted canonical header while removing its attachment key.
+		return rows.PutVertex(&dropMixedVertexAttachment{Writer: writer}, gen, pair.Tail, vertex)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -475,8 +475,8 @@ func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
 	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
 		return tx.StoreRows(ctx, rows, snap, writer, gen, keys)
 	})
-	if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
-		t.Fatalf("changed primary accepted at publication: %v, storage fault %v", err, c.StorageError())
+	if !errors.Is(err, ErrStoredVertexWriterPreimage) || !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("missing attachment accepted at publication: %v", err)
 	}
 	tx.Abort()
 	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
@@ -490,6 +490,20 @@ func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type dropMixedVertexAttachment struct {
+	graphstore.Writer
+	writes int
+}
+
+func (w *dropMixedVertexAttachment) Put(key, value []byte) {
+	w.writes++
+	if w.writes == 1 { // The typed writer emits the attachment before its header.
+		w.Delete(key)
+		return
+	}
+	w.Writer.Put(key, value)
 }
 
 func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
@@ -697,7 +711,7 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 				}
 			}
 			if _, _, _, cold := graph.vertices.PeekResident(large); !cold {
-				t.Fatal("oversized predecessor must retain its cold descriptor")
+				t.Fatal("Receipt startup must retain the connected predecessor descriptor")
 			}
 			old, err := db.Read()
 			if err != nil {
@@ -732,7 +746,7 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 					!slices.Equal(got.Edges, []EdgeAddOutcome{{Effective: 2, Accepted: true}, {Effective: 5, Accepted: true}, {Effective: 5, Accepted: true}}) {
 					t.Fatalf("mixed result = %+v", got)
 				}
-				proof := tx.vertex.stage.connectedBefore
+				proof := tx.vertex.stage.checkedVertexBefore
 				if len(proof) != 2 || proof[putKey].degree.Out != 1 || proof[endpoint].degree.Out != 1 ||
 					len(tx.edge.promotedEndpoints) != 0 || graph.vertexCountLocked() != 4 {
 					t.Fatalf("mixed custody: proofs=%v, promotions=%v, count=%d", proof, tx.edge.promotedEndpoints, graph.vertexCountLocked())

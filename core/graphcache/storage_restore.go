@@ -104,11 +104,11 @@ func (c *GraphCache[S, T]) restoreGraphOnlyStorageForServing(
 	return c.restoreActiveStorage(ctx, rows, view, mode)
 }
 
-// RestoreReceiptStorageForServing uses sparse descriptors without charging
-// pre-existing large payloads to the bounded mixed mutation's primary proof.
+// RestoreReceiptStorageForServing uses sparse descriptors and checks Vertex
+// mutation preimages using canonical headers on the bound Tarp cut.
 // CompleteStorageRecovery must succeed before the private cache can serve.
 func (c *GraphCache[S, T]) RestoreReceiptStorageForServing(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageLimitOmittedPayload)
+	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageReceiptVertexHeaders)
 }
 
 type storageRestoreMode uint16
@@ -118,7 +118,7 @@ const (
 	restoreStorageGraphOnlySnapshot
 	restoreStorageOmitPermanent
 	restoreStorageOmitFinite
-	restoreStorageLimitOmittedPayload
+	restoreStorageReceiptVertexHeaders
 	// Private startup certification. Serving readers still require migration.
 	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
@@ -153,8 +153,8 @@ func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
 		if s.omitsFiniteIsolatedVertices {
 			mode |= restoreStorageOmitFinite
 		}
-		if s.limitOmittedVertexPayload {
-			mode |= restoreStorageLimitOmittedPayload
+		if s.receiptVertexHeaders {
+			mode |= restoreStorageReceiptVertexHeaders
 		}
 	}
 	return mode
@@ -416,7 +416,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		return graphstore.ErrGenerationChanged
 	}
 	c.storage.recoveryAt = now
-	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
+	c.storage.receiptVertexHeaders = mode&restoreStorageReceiptVertexHeaders != 0
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
 		c.vertexDeadlinesOwnMembership = true
@@ -504,7 +504,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 			connectedCut = nil
 		}
 	}
-	err := recovery.VisitSizedVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], payloadSize int, hasBarrier bool) error {
+	err := recovery.VisitVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], hasBarrier bool) error {
 		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
@@ -522,10 +522,6 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 			return nil
 		}
 		key := entry.Key
-		if c.storage.limitOmittedVertexPayload && payloadSize > maxOmittedReceiptVertexPayload {
-			key = c.dict.canonicalKey(key)
-			c.storage.retainLargeVertexDescriptor(key, true)
-		}
 		var omit bool
 		if omitEdgeHeaders {
 			omit = v.Expiration.IsZero()

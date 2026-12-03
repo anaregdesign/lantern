@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,10 +14,14 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // A fixed-work diagnostic: 19 ordinary receipt RPCs per eight-item cycle,
@@ -174,6 +179,97 @@ func TestGraphMutationPublicOneDecision(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestGraphMutationUsesOmittedLargeReceiptVertex(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig(t.TempDir())
+	cfg.NamespaceFormat = keyspace.Version
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	open := func(fresh bool) (*ServingRuntime, *Executor) {
+		t.Helper()
+		db, err := graphstore.Open(ctx, cfg.Path, cfg.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+		if err := cfg.ConfigureGraph(graph); err != nil {
+			t.Fatal(err)
+		}
+		stage, err := RestoreReceiptStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		svc, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+		if err := rt.CertifyInstallation(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.CertifyReceiptBackup(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.ActivatePublicReceipts(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		return rt, svc
+	}
+	rt, svc := open(true)
+	large := &pb.Vertex{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0x51}, graphcache.GraphMutationMaxScratchBytes+1)},
+		Expiration: timestamppb.New(time.Now().Add(time.Hour))}
+	if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: large}); err != nil {
+		t.Fatal(err)
+	}
+	if rt.graph.VertexCount() != 1 || len(rt.graph.SnapshotVertices()) != 0 {
+		t.Fatal("ordinary Put retained a descriptor for the isolated large Vertex")
+	}
+	id := graphcache.ContribID{1}
+	request := &pb.MutateGraphRequest{ReceiptContext: publicReceiptContext(t, rt, 0x59, 2), Items: []*pb.GraphMutationItem{
+		{Operation: &pb.GraphMutationItem_PutVertex{PutVertex: &pb.Vertex{Key: "small", Value: &pb.Vertex_String_{String_: "new"}}}},
+		{Operation: &pb.GraphMutationItem_AddEdge{AddEdge: &pb.GraphMutationEdgeAdd{Edge: &pb.Edge{Tail: "large", Head: "small", Weight: 7}, ContribId: id[:]}}},
+	}}
+	write := rt.tarp.stage
+	rejectedByWriter := false
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := write(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		rejectedByWriter = true
+		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse mixed WAL")}
+	}
+	failed, publicationErr := svc.Public().MutateGraph(ctx, request)
+	rt.tarp.stage = write
+	if !rejectedByWriter || failed != nil || publicationErr == nil || svc.LocalSeq(cfg.NodeID) != 1 || rt.graph.VertexCount() != 1 ||
+		rt.graph.EdgeCount() != 0 || len(rt.graph.SnapshotVertices()) != 0 {
+		t.Fatalf("refused mixed write changed warm/cold projection: %v/%v, sequence %d", failed, publicationErr, svc.LocalSeq(cfg.NodeID))
+	}
+	result, err := svc.Public().MutateGraph(ctx, request)
+	if err != nil || len(result.GetResults()) != 2 || result.Results[0].GetPutVertex() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+		result.Results[1].GetAddEdgeEffectiveWeight() != 7 || svc.LocalSeq(cfg.NodeID) != 2 {
+		t.Fatalf("mixed publication = %v/%v, sequence %d", result, err, svc.LocalSeq(cfg.NodeID))
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, reopened := open(false)
+	duplicate, err := reopened.Public().MutateGraph(ctx, request)
+	if err != nil || !proto.Equal(result, duplicate) || reopened.LocalSeq(cfg.NodeID) != 2 {
+		t.Fatalf("mixed original receipt after reopen = %v/%v, sequence %d", duplicate, err, reopened.LocalSeq(cfg.NodeID))
+	}
+	vertex, err := reopened.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: large.Key})
+	if err != nil || !proto.Equal(vertex.GetVertex(), large) {
+		t.Fatalf("untouched large Vertex after replay: payload length %d, error %v", len(vertex.GetVertex().GetBytes()), err)
+	}
 }
 
 func TestGraphMutationMaximumItemsAndPreflightBytes(t *testing.T) {

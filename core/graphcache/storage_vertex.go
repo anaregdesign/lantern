@@ -2,7 +2,6 @@ package graphcache
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"time"
 
@@ -71,10 +70,11 @@ func (c *GraphCache[S, T]) vertexPreimageReader(ctx context.Context, keys []S) v
 }
 
 type storedVertexBefore struct {
-	meta      graphstore.VertexMetadata
-	present   bool
-	omitted   bool // A checked primary is present with no resident descriptor.
-	connected *storedConnectedVertexPreimage
+	meta          graphstore.VertexMetadata
+	present       bool
+	omitted       bool // A checked Vertex is present with no resident descriptor.
+	connected     *storedConnectedVertexPreimage
+	receiptHeader *graphstore.VertexHeader
 
 	// A pinned preimage may refer to a counted cold clock without requiring
 	// a resident watermark entry.
@@ -87,7 +87,12 @@ type storedVertexBefore struct {
 func (b storedVertexBefore) physicalOnly() storedVertexBefore {
 	b.omitted = false
 	b.connected = nil
+	b.receiptHeader = nil
 	return b
+}
+
+func (b storedVertexBefore) matchesMetadata(meta graphstore.VertexMetadata, present bool) bool {
+	return b.present == present && (!present || b.meta.HLC == meta.HLC && b.meta.Expiration.Equal(meta.Expiration))
 }
 
 func (b storedVertexBefore) causalState() causalState {
@@ -105,7 +110,7 @@ func (b storedVertexBefore) hasFloors() bool {
 // A connected omitted slot carries only its physical proof through the
 // stage. Mixed Add also retains incidence from before either family applies.
 type storedConnectedVertexPreimage struct {
-	payload [sha256.Size]byte
+	payload storedVertexPayloadIdentity
 	degree  graphstore.TopologyDegree
 }
 
@@ -296,7 +301,7 @@ const (
 )
 
 func (c *GraphCache[S, T]) isGraphOnlyPermanentConnectedVertexLocked(key S, expiration time.Time) bool {
-	return c.storage.topologyRequired && !c.storage.limitOmittedVertexPayload &&
+	return c.storage.topologyRequired && !c.storage.receiptVertexHeaders &&
 		expiration.IsZero() && !c.isolatedVertexLocked(key)
 }
 

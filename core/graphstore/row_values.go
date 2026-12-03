@@ -29,16 +29,6 @@ func (r *Rows[K, V]) encodeVertex(key K, v Vertex[V]) ([]byte, error) {
 	return rowcodec.EncodeVertexValue(v.Expiration, v.HLC, data)
 }
 
-// VertexPayloadSize reports the encoded payload length when the codec can
-// supply it without encoding. Unknown sizes can retain a cold descriptor.
-func (r *Rows[K, V]) VertexPayloadSize(value V) (int, bool) {
-	if codec, ok := r.values.(interface{ EncodedSize(V) int }); ok {
-		size := codec.EncodedSize(value)
-		return size, size >= 0
-	}
-	return 0, false
-}
-
 func (r *Rows[K, V]) decodeVertex(key K, data []byte) (Vertex[V], error) {
 	expiry, ts, err := rowcodec.ParseMetadata(data)
 	if err != nil {

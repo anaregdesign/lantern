@@ -490,7 +490,7 @@ func TestCommittedEndpointIncidenceWithoutAdjacencyProjection(t *testing.T) {
 			t.Fatalf("Vertex Put with an unprojected incoming Edge = %v/%v", put, err)
 		}
 		t.Cleanup(put.Abort)
-		if got, found := put.stage.connectedBefore["b"]; !found || got.degree != (graphstore.TopologyDegree{In: 1}) {
+		if got, found := put.stage.checkedVertexBefore["b"]; !found || got.degree != (graphstore.TopologyDegree{In: 1}) {
 			t.Fatalf("Vertex Put did not retain the checked incoming degree: %+v/%t", got, found)
 		}
 		return put

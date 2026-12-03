@@ -2393,7 +2393,7 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 }
 
 func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
-	for _, mode := range []string{"missing connected descriptor", "missing oversized Receipt descriptor", "detached owner"} {
+	for _, mode := range []string{"missing connected descriptor", "omitted large Receipt Vertex", "detached owner"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -2414,9 +2414,9 @@ func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
 				"head":      {Value: "head"},
 				"other":     {Value: "other"},
 			}
-			if mode == "missing oversized Receipt descriptor" {
+			if mode == "omitted large Receipt Vertex" {
 				seeds["due"] = graphstore.Vertex[string]{
-					Value: strings.Repeat("x", maxOmittedReceiptVertexPayload+1), HLC: stamp, Expiration: at,
+					Value: strings.Repeat("x", 16<<10), HLC: stamp, Expiration: at,
 				}
 			}
 			incident := graphstore.EdgeKey[string]{Tail: "due", Head: "head"}
@@ -2443,7 +2443,7 @@ func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
 			graph := NewGraphCacheWithStaging[string, string](0)
 			graph.applicationClock = func() time.Time { return now }
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				if mode == "missing oversized Receipt descriptor" {
+				if mode == "omitted large Receipt Vertex" {
 					return graph.RestoreReceiptStorageForServing(ctx, rows, view)
 				}
 				return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
@@ -2455,9 +2455,13 @@ func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
 			}
 			expected := graphstore.ErrInvalidRow
 			switch mode {
-			case "missing connected descriptor", "missing oversized Receipt descriptor":
+			case "missing connected descriptor":
 				if !graph.vertices.Detach("due") {
 					t.Fatal("fixture did not start with its required descriptor")
+				}
+			case "omitted large Receipt Vertex":
+				if _, _, found, _ := graph.vertices.PeekResident("due"); found {
+					t.Fatal("large isolated Receipt Vertex retained a descriptor")
 				}
 			case "detached owner":
 				bucket, _, _ := graph.edges.delete(owned.Tail, owned.Head)
@@ -2474,6 +2478,12 @@ func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
 				return commit()
 			}
 			now = at
+			if mode == "omitted large Receipt Vertex" {
+				if _, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil || graph.VertexCount() != beforeCount-2 {
+					t.Fatalf("large isolated Receipt expiry: count=%d, error=%v", graph.VertexCount(), err)
+				}
+				return
+			}
 			if count, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); !errors.Is(err, expected) ||
 				count != 0 || !errors.Is(graph.StorageError(), expected) || gates != 1 {
 				t.Fatalf("unproved expiry = %d/%v, fault=%v, gates=%d", count, err, graph.StorageError(), gates)

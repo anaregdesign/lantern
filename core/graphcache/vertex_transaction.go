@@ -216,7 +216,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if local && view.exactCommitted() && mixed == nil && c.supportsStagedVertexTerminalLocked() {
+		if view.exactCommitted() && mixed == nil && c.supportsStagedVertexTerminalLocked() && (local || c.storage.receiptVertexHeaders) {
 			capture = &cut
 		}
 		var before map[S]storedVertexBefore
@@ -347,8 +347,10 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
 		if capture != nil && (c.storage.omitsPermanentIsolatedVertices || hasTerminalVertexPut(applied, outcomes)) {
-			stage.bindConnectedStoragePreimages(stage.keys, before, cut.lineage)
-			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
+			stage.bindCheckedVertexPreimages(stage.keys, before, cut.lineage)
+			if local {
+				terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
+			}
 		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
 		if mixed != nil {
@@ -569,8 +571,10 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if strict && view.exactCommitted() && !expiration.IsZero() && c.supportsStagedVertexTerminalLocked() ||
-			withoutTombstones && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+		exactTerminal := view.exactCommitted() && c.supportsStagedVertexTerminalLocked()
+		captureTerminal := exactTerminal && strict && !expiration.IsZero() ||
+			withoutTombstones && c.storage != nil && c.storage.omitsPermanentIsolatedVertices
+		if captureTerminal || exactTerminal && c.storage.receiptVertexHeaders {
 			capture = &cut
 		}
 		before, err := c.vertexStagePreimagesLocked(ctx, keys, view, capture)
@@ -643,8 +647,10 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
 		if capture != nil {
-			stage.bindConnectedStoragePreimages(stage.keys, before, cut.lineage)
-			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
+			stage.bindCheckedVertexPreimages(stage.keys, before, cut.lineage)
+			if captureTerminal {
+				terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
+			}
 		}
 		if withoutTombstones {
 			owner, err := c.prepareStoredVertexAbsenceLocked(ctx, acceptedKeys, before, capture)

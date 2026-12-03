@@ -76,7 +76,7 @@ func (e pendingEdgeTopologyEdit) matchesTopology(other pendingEdgeTopologyEdit) 
 
 func (c *GraphCache[S, T]) recordsPendingEdgeTopologyLocked() bool {
 	s := c.storage
-	return s != nil && s.topologyRequired && s.omitsFiniteIsolatedVertices && !s.limitOmittedVertexPayload
+	return s != nil && s.topologyRequired && s.omitsFiniteIsolatedVertices && !s.receiptVertexHeaders
 }
 
 func (c *GraphCache[S, T]) verifyPublishedEdgeTopologyLocked(

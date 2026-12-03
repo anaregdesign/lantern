@@ -192,7 +192,7 @@ func (c *GraphCache[S, T]) snapshotInsertionEndpointLocked(ctx context.Context, 
 	}
 	if c.isolatedVertexLocked(endpoint) {
 		before := storedEdgeEndpointBefore{meta: meta, present: true}
-		if err := c.checkStoredFirstBucketEndpointLocked(active, endpoint, slot.kind, before, storedVertexBefore{}); err != nil {
+		if err := c.checkStoredFirstBucketEndpointLocked(ctx, active, endpoint, slot.kind, before, storedVertexBefore{}); err != nil {
 			return 0, err
 		}
 		return snapshotInsertionPromote, nil

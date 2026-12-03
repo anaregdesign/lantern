@@ -22,7 +22,7 @@ func (c *GraphCache[S, T]) UsesSettledUnprojectedEdgeHeaders() bool {
 func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
 	store := c.storage
 	return store != nil && store.settledEdgeHeaderLineage != 0 && store.topologyRequired &&
-		store.omitsFiniteIsolatedVertices && !store.limitOmittedVertexPayload &&
+		store.omitsFiniteIsolatedVertices && !store.receiptVertexHeaders &&
 		store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
 }
 

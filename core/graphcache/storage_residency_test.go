@@ -145,11 +145,7 @@ func TestSparsePublishedVertexDropsOnlyPermanentIsolatedDescriptor(t *testing.T)
 	retry.Abort()
 }
 
-type sizedReceiptVertexCodec struct{ tarp.StringCodec }
-
-func (sizedReceiptVertexCodec) EncodedSize(value string) int { return len(value) }
-
-func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
+func TestSparseReceiptOmitsLargeIsolatedVertexDescriptors(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	node := hlc.NodeID{1}
@@ -158,20 +154,20 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, sizedReceiptVertexCodec{})
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	deadline := now.Add(time.Hour)
-	atLimit := strings.Repeat("s", maxOmittedReceiptVertexPayload)
-	overLimit := strings.Repeat("m", maxOmittedReceiptVertexPayload+1)
+	small := strings.Repeat("s", 8<<10)
+	larger := strings.Repeat("m", 16<<10)
 	large := strings.Repeat("l", GraphMutationMaxScratchBytes+1)
 	alpha := hlc.Timestamp{WallNs: 10, NodeID: node}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(
 			rows.PutVertex(w, gen, "large", graphstore.Vertex[string]{Value: large, Expiration: deadline, HLC: alpha}),
-			rows.PutVertex(w, gen, "small", graphstore.Vertex[string]{Value: atLimit, Expiration: deadline, HLC: alpha}),
+			rows.PutVertex(w, gen, "small", graphstore.Vertex[string]{Value: small, Expiration: deadline, HLC: alpha}),
 			rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
@@ -192,24 +188,23 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 		return graph
 	}
 	graph := restore()
-	check := func(key string, resident, retained bool) {
+	check := func(key string, resident bool) {
 		t.Helper()
 		value, expiry, present, cold := graph.vertices.PeekResident(key)
-		_, large := graph.storage.largeVertexDescriptors[key]
-		if present != resident || cold != resident || large != retained || value != "" ||
+		if present != resident || cold != resident || value != "" ||
 			(present && !expiry.Equal(deadline)) {
-			t.Fatalf("Vertex %q slot present=%t cold=%t retained=%t value size=%d deadline=%v", key,
-				present, cold, large, len(value), expiry)
+			t.Fatalf("Vertex %q slot present=%t cold=%t value size=%d deadline=%v", key,
+				present, cold, len(value), expiry)
 		}
 	}
-	check("large", true, true)
-	check("small", false, false)
+	check("large", false)
+	check("small", false)
 	if graph.VertexCount() != 2 || graph.VertexHLCCount() != 0 {
 		t.Fatalf("startup count=%d, resident HLCs=%d", graph.VertexCount(), graph.VertexHLCCount())
 	}
 
 	// The old isolated tail by itself exceeds all mixed mutation scratch.
-	// The bound cold descriptor permits the existing metadata-only route.
+	// The checked Vertex header fits the existing mixed request workspace.
 	edge := EdgeKey[string]{Tail: "large", Head: "small"}
 	keys := StorageKeys[string]{Vertices: []string{"small"}, Edges: []EdgeKey[string]{edge}}
 	beforeCommit := errors.New("definite rejection")
@@ -221,22 +216,49 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 			return reject
 		})
 	}
-	for _, reject := range []error{beforeCommit, nil} {
+	writeLarge := func(value string) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, "large", graphstore.Vertex[string]{Value: value, Expiration: deadline, HLC: alpha})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, reject := range []error{beforeCommit, ErrStoredVertexWriterPreimage, nil} {
 		tx, err := graph.BeginStoredGraphMutation(ctx,
-			[]VertexItem[string, string]{{Key: "small", Value: atLimit, Expiration: deadline}},
+			[]VertexItem[string, string]{{Key: "small", Value: small, Expiration: deadline}},
 			[]EdgeItem[string]{{Tail: edge.Tail, Head: edge.Head, Weight: 2, ContribID: ContribID{1}}},
 			hlc.Timestamp{WallNs: 11, NodeID: node}, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(tx.Abort)
-		if err := publish(tx, keys, reject); !errors.Is(err, reject) {
+		refusal := reject
+		if reject == ErrStoredVertexWriterPreimage {
+			// Change only the committed digest. The mixed writer must
+			// reject this even when the size, expiration and clock match.
+			writeLarge("x" + large[1:])
+			refusal = nil
+		}
+		if reject == nil {
+			revision := db.CommittedRevision()
+			if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+				w.Put(append(graphstore.ServicePrefix(gen), 1), []byte("independent service update"))
+				return nil
+			}); err != nil || db.CommittedRevision() != revision+1 {
+				t.Fatalf("unrelated service update: revision %d, error %v", db.CommittedRevision(), err)
+			}
+		}
+		if err := publish(tx, keys, refusal); !errors.Is(err, reject) {
 			t.Fatalf("mixed selection=%v, want %v", err, reject)
 		}
 		if reject != nil {
 			tx.Abort()
-			check("large", true, true)
-			check("small", false, false)
+			if reject == ErrStoredVertexWriterPreimage {
+				writeLarge(large)
+			}
+			check("large", false)
+			check("small", false)
 			if _, found := graph.GetWeight(edge.Tail, edge.Head); found {
 				t.Fatal("rejection left the first Edge")
 			}
@@ -245,8 +267,8 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 		tx.StorageVerticesPublished(keys)
 		tx.Commit()
 	}
-	check("large", true, true)
-	check("small", true, false)
+	check("large", true)
+	check("small", true)
 	if weight, found := graph.GetWeight(edge.Tail, edge.Head); !found || weight != 2 {
 		t.Fatalf("mixed Edge=%v/%t", weight, found)
 	}
@@ -261,10 +283,10 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 	}
 	removeEdge.StorageEdgesPublished()
 	removeEdge.Commit()
-	check("large", true, true)
-	check("small", false, false)
+	check("large", false)
+	check("small", false)
 
-	for i, value := range []string{overLimit, atLimit} {
+	for i, value := range []string{larger, small} {
 		tx, err := graph.BeginVertexPut([]VertexItem[string, string]{{Key: "small", Value: value, Expiration: deadline}}, hlc.Timestamp{WallNs: int64(13 + i), NodeID: node}, false, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -276,8 +298,7 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 		}
 		tx.StorageVerticesPublished(keys)
 		tx.Commit()
-		over := len(value) > maxOmittedReceiptVertexPayload
-		check("small", over, over)
+		check("small", false)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -287,9 +308,9 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 		t.Fatal(err)
 	}
 	graph = restore()
-	check("large", true, true)
-	check("small", false, false)
-	for key, want := range map[string]string{"large": large, "small": atLimit} {
+	check("large", false)
+	check("small", false)
+	for key, want := range map[string]string{"large": large, "small": small} {
 		if value, found, err := graph.ReadVertex(key); err != nil || !found || value != want {
 			t.Fatalf("reopen %q payload size=%d, found=%t, err=%v", key, len(value), found, err)
 		}
@@ -306,13 +327,13 @@ func TestSparseReceiptRetainsLargeColdVertexDescriptors(t *testing.T) {
 		}
 		if reject != nil {
 			tx.Abort()
-			check("large", true, true)
+			check("large", false)
 			continue
 		}
 		tx.StorageVerticesPublished(remove)
 		tx.Commit()
 	}
-	check("large", false, false)
+	check("large", false)
 	if graph.VertexCount() != 1 || graph.VertexHLCCount() != 0 || graph.StorageError() != nil {
 		t.Fatalf("final count=%d, HLCs=%d, fault=%v", graph.VertexCount(), graph.VertexHLCCount(), graph.StorageError())
 	}

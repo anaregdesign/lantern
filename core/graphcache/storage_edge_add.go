@@ -44,6 +44,7 @@ type storedEdgeEndpointBefore struct {
 	present         bool
 	retainOmission  bool // The permanent connected endpoint needs no promotion.
 	promotionDegree *graphstore.TopologyDegree
+	receiptHeader   *graphstore.VertexHeader
 }
 
 func (b storedEdgeEndpointBefore) matches(meta graphstore.VertexMetadata, found bool) bool {
@@ -170,11 +171,20 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 		prior, checked := vertexPreimages[key]
 		metadata, found := prior.meta, prior.present
+		receiptHeader := prior.receiptHeader
 		if !checked {
-			var err error
-			metadata, found, err = rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-			if err != nil {
-				return false, err
+			if c.storage.receiptVertexHeaders && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
+				header, present, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+				if err != nil {
+					return false, err
+				}
+				metadata, found, receiptHeader = header.Metadata, present, &header
+			} else {
+				var err error
+				metadata, found, err = rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+				if err != nil {
+					return false, err
+				}
 			}
 		}
 		live := found && cache.IsLiveAt(metadata.Expiration, now)
@@ -186,7 +196,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if endpointPreimages == nil {
 				endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 			}
-			endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found}
+			endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found, receiptHeader: receiptHeader}
 		}
 		return live, nil
 	}
@@ -390,7 +400,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					before.present && before.meta.Expiration.IsZero() &&
 					(c.usesSettledUnprojectedEdgeHeadersLocked() || !c.isolatedVertexLocked(endpoint)) {
 					prior := storedVertexBefore{meta: before.meta, present: true}
-					if _, _, err := c.readOmittedVertexLocked(ctx, view, endpoint, &prior, true); err != nil {
+					if _, err := c.readOmittedEndpointPreimageLocked(ctx, view, endpoint, &prior, true, nil, false); err != nil {
 						return err
 					}
 					degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, endpoint)
@@ -399,7 +409,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					}
 					before.promotionDegree = &degree
 					before.retainOmission = c.usesSettledUnprojectedEdgeHeadersLocked()
-				} else if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
+				} else if err := c.checkStoredFirstBucketEndpointLocked(ctx, view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {
@@ -683,6 +693,12 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
 			return err
 		}
 		before := s.storedAppend.endpointPreimages[key]
+		if before.receiptHeader != nil {
+			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
+				return s.cache.storage.fence(err)
+			}
+			continue
+		}
 		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
 		if err != nil {
 			return s.cache.storage.fence(err)
@@ -823,7 +839,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 		if !before.matches(meta, found) {
 			return store.fence(fmt.Errorf("%w: promoted Edge endpoint changed before publication", graphstore.ErrInvalidRow))
 		}
-		if err := checkStoredPromotedEndpoint(rows, snap, gen, key, before, store.limitOmittedVertexPayload); err != nil {
+		if err := checkStoredPromotedEndpoint(ctx, rows, snap, gen, key, before); err != nil {
 			return store.fence(err)
 		}
 	}
@@ -854,12 +870,12 @@ func (s *stagedEdgeAdd[S, T]) checkStoredLogicalAppendEndpoints(ctx context.Cont
 		if proof.degree == nil {
 			continue
 		}
-		vertex, err := readVertexPrimaryMatching(rows, snap, gen, key, meta, present)
-		if err != nil {
+		if proof.before.receiptHeader != nil {
+			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, proof.before); err != nil {
+				return store.fence(err)
+			}
+		} else if _, err := readVertexPrimaryMatching(rows, snap, gen, key, meta, present); err != nil {
 			return store.fence(err)
-		}
-		if store.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
-			return store.fence(fmt.Errorf("%w: protected Edge Add endpoint exceeds omitted payload limit", graphstore.ErrInvalidRow))
 		}
 		ready, err := rows.HasTopologyStats(snap, gen)
 		if err != nil {

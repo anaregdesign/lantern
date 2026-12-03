@@ -91,6 +91,16 @@ exceed any of these internal bounds:
 - Two re-preparation retries, one admitted local mixed call without a waiter
   queue, a one-second pre-WAL budget and 25 ms of exclusive pre-WAL planning.
 
+On Receipt-enabled LGS4 storage, an untouched Vertex can be larger than the
+mixed scratch budget. Endpoint and causal checks use the fixed-size canonical
+Vertex header and verify that its attachment key exists on the same Tarp cut.
+The writer rechecks the captured header and causal floors for the affected keys.
+An unrelated service-row commit can advance the database revision while these
+preimages still match. Typed Vertex writes and deletes publish the header and
+attachment together. Reads that return the value, recovery, and physical backup
+check the attachment bytes against the header, so corruption confined to those
+bytes is detected when they are read.
+
 The budgets are checked at safe points. They do not bound scheduler delays,
 mutex waits or fsync. Once WAL is attempted, the existing durable-unknown
 fail-stop/recovery protocol takes precedence over cancellation. Receiver capacity

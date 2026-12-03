@@ -29,9 +29,14 @@ type storedVertexEarlierPut[T any] struct {
 	value T
 }
 
+type storedVertexPayloadIdentity struct {
+	digest [sha256.Size]byte
+	bytes  uint64
+}
+
 type storedVertexPhysicalRow struct {
 	preimage storedVertexBefore
-	payload  [sha256.Size]byte
+	payload  storedVertexPayloadIdentity
 }
 
 type storedVertexTerminalPreimage struct {
@@ -169,7 +174,7 @@ func (s *stagedVertexMutation[S, T]) captureOwnedVertexRow(ctx context.Context, 
 		return storedVertexPhysicalRow{}, err
 	}
 	key, before := s.keys[index], candidate.before[index]
-	physical, _, err := s.cache.storage.physicalVertexRowFromMetadata(view, key, before)
+	physical, err := s.cache.storage.checkedVertexRowFromMetadata(ctx, view, key, before)
 	if err == nil && before.connected != nil && physical.payload != before.connected.payload {
 		return storedVertexPhysicalRow{}, graphstore.ErrInvalidRow
 	}
@@ -373,7 +378,7 @@ func (c *GraphCache[S, T]) prepareStoredVertexAbsenceOnCutLocked(
 		if owner.owns(key) {
 			continue
 		}
-		physical, _, err := c.storage.physicalVertexRow(view, key)
+		physical, err := c.storage.checkedVertexRow(ctx, view, key)
 		if err != nil {
 			return nil, err
 		}
@@ -399,6 +404,32 @@ func (s *storageResidency[S, T]) physicalVertexRow(view *graphstore.ReadView, ke
 	return s.physicalVertexRowFromMetadata(view, key, before)
 }
 
+func (s *storageResidency[S, T]) checkedVertexRow(ctx context.Context, view *graphstore.ReadView, key S) (storedVertexPhysicalRow, error) {
+	before, err := s.readStoredVertexBefore(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return storedVertexPhysicalRow{}, err
+	}
+	return s.checkedVertexRowFromMetadata(ctx, view, key, before)
+}
+
+func (s *storageResidency[S, T]) checkedVertexRowFromMetadata(ctx context.Context, view *graphstore.ReadView, key S, before storedVertexBefore) (storedVertexPhysicalRow, error) {
+	if !s.receiptVertexHeaders {
+		row, _, err := s.physicalVertexRowFromMetadata(view, key, before)
+		return row, err
+	}
+	header, err := readVertexHeaderMatching(ctx, s.rows, view.Snapshot, view.Generation, key,
+		storedEdgeEndpointBefore{meta: before.meta, present: before.present, receiptHeader: before.receiptHeader})
+	if err != nil {
+		return storedVertexPhysicalRow{}, err
+	}
+	payload := storedVertexPayloadIdentity{digest: header.PayloadDigest, bytes: header.PayloadBytes}
+	if !before.present {
+		// Use the same canonical absent preimage as the full reader.
+		payload.digest = sha256.Sum256(nil)
+	}
+	return storedVertexPhysicalRow{preimage: before.physicalOnly(), payload: payload}, nil
+}
+
 // The primary bytes are for immediate verification on this cut. Owners keep
 // the compact preimage and digest after the pin scope ends.
 func (s *storageResidency[S, T]) physicalVertexRowFromMetadata(view *graphstore.ReadView, key S, before storedVertexBefore) (storedVertexPhysicalRow, []byte, error) {
@@ -409,7 +440,8 @@ func (s *storageResidency[S, T]) physicalVertexRowFromMetadata(view *graphstore.
 	if found != before.present || found && (vertex.HLC != before.meta.HLC || !vertex.Expiration.Equal(before.meta.Expiration)) {
 		return storedVertexPhysicalRow{}, nil, graphstore.ErrInvalidRow
 	}
-	return storedVertexPhysicalRow{preimage: before.physicalOnly(), payload: sha256.Sum256(vertex.Value)}, vertex.Value, nil
+	payload := storedVertexPayloadIdentity{digest: sha256.Sum256(vertex.Value), bytes: uint64(len(vertex.Value))}
+	return storedVertexPhysicalRow{preimage: before.physicalOnly(), payload: payload}, vertex.Value, nil
 }
 
 func (o *StoredVertexAbsence[S, T]) matchesCut(view *graphstore.ReadView) bool {
@@ -432,6 +464,14 @@ func (o *StoredVertexAbsence[S, T]) checkPinnedRow(ctx context.Context, view *gr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	earlier := o.earlierPut
+	if earlier == nil {
+		physical, err := o.storage.checkedVertexRow(ctx, view, key)
+		if err == nil && physical != expected {
+			return graphstore.ErrInvalidRow
+		}
+		return err
+	}
 	physical, value, err := o.storage.physicalVertexRow(view, key)
 	if err != nil {
 		return err
@@ -439,8 +479,7 @@ func (o *StoredVertexAbsence[S, T]) checkPinnedRow(ctx context.Context, view *gr
 	if physical == expected {
 		return nil
 	}
-	earlier := o.earlierPut
-	if earlier == nil || len(o.before) != 1 || !physical.preimage.present || physical.preimage.hasFloors() ||
+	if len(o.before) != 1 || !physical.preimage.present || physical.preimage.hasFloors() ||
 		physical.preimage.meta.HLC != earlier.meta.HLC || !physical.preimage.meta.Expiration.Equal(earlier.meta.Expiration) {
 		return graphstore.ErrInvalidRow
 	}
@@ -539,7 +578,7 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 		return
 	}
 	for key := range o.before {
-		after, _, err := o.storage.physicalVertexRow(view, key)
+		after, err := o.storage.checkedVertexRow(context.Background(), view, key)
 		want := o.afterFloors(key)
 		if err == nil && (after.preimage.present || !equalStoredVertexFloor(after.preimage.barrier, want.barrier) ||
 			!equalStoredVertexFloor(after.preimage.tombstone, want.tombstone)) {
@@ -556,9 +595,6 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 	}
 	for key := range o.before {
 		after := o.afterFloors(key)
-		if o.storage.limitOmittedVertexPayload {
-			o.storage.retainLargeVertexDescriptor(key, false)
-		}
 		o.cache.releaseVertexBarrierEditLocked(key, after.barrier.HLC)
 		if o.terminal.ts != (hlc.Timestamp{}) {
 			o.cache.releaseVertexTombstoneEditLocked(key, after.tombstone)

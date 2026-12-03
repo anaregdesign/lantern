@@ -15,7 +15,7 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+	if err := tx.stage.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{ownsVertexRemoval: tx.stage.ownsVertexRemoval})
@@ -25,7 +25,7 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+	if err := tx.stage.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}
 	if tx.stage.absence != nil {
@@ -35,52 +35,69 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 }
 
 // ErrStoredVertexWriterPreimage means the fresh stage has not written
-// anything because its connected predecessor could not be verified.
-var ErrStoredVertexWriterPreimage = errors.New("graphcache: connected Vertex writer preimage refused")
+// anything because its checked predecessor could not be verified.
+var ErrStoredVertexWriterPreimage = errors.New("graphcache: stored Vertex writer preimage refused")
 
-type storedConnectedVertexRow struct {
-	row    storedVertexPhysicalRow
-	degree graphstore.TopologyDegree
+type storedVertexWriterPreimage struct {
+	row           storedVertexPhysicalRow
+	degree        graphstore.TopologyDegree
+	receiptHeader *graphstore.VertexHeader
 }
 
 // Fresh stages check the same physical predecessor before writing rows.
 // An original GraphOnly WAL repair uses its own scoped owner.
-func (s *stagedVertexMutation[S, T]) bindConnectedStoragePreimages(keys []S, before map[S]storedVertexBefore, lineage uint64) {
+func (s *stagedVertexMutation[S, T]) bindCheckedVertexPreimages(keys []S, before map[S]storedVertexBefore, lineage uint64) {
 	for _, key := range keys {
 		row := before[key]
-		if row.connected == nil {
+		if row.connected == nil && row.receiptHeader == nil {
 			continue
 		}
-		if s.connectedBefore == nil {
-			s.connectedBefore = make(map[S]storedConnectedVertexRow)
-			s.connectedLineage = lineage
+		if s.checkedVertexBefore == nil {
+			s.checkedVertexBefore = make(map[S]storedVertexWriterPreimage)
+			s.checkedVertexLineage = lineage
 		}
-		s.connectedBefore[key] = storedConnectedVertexRow{
-			row:    storedVertexPhysicalRow{preimage: row.physicalOnly(), payload: row.connected.payload},
-			degree: row.connected.degree,
+		checked := storedVertexWriterPreimage{row: storedVertexPhysicalRow{preimage: row.physicalOnly()}, receiptHeader: row.receiptHeader}
+		if row.connected != nil {
+			checked.degree, checked.row.payload = row.connected.degree, row.connected.payload
 		}
+		s.checkedVertexBefore[key] = checked
 	}
 }
 
-func (s *stagedVertexMutation[S, T]) checkConnectedStoragePreimages(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
-	if len(s.connectedBefore) == 0 {
+func (s *stagedVertexMutation[S, T]) checkStoredVertexPreimages(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
+	if len(s.checkedVertexBefore) == 0 {
 		return nil
 	}
 	store := s.cache.storage
 	err := store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
-		if view.Lineage() != s.connectedLineage {
+		if view.Lineage() != s.checkedVertexLineage {
 			return graphstore.ErrGenerationChanged
 		}
-		for key, expected := range s.connectedBefore {
+		for key, expected := range s.checkedVertexBefore {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			physical, _, err := store.physicalVertexRow(view, key)
-			if err != nil {
-				return err
-			}
-			if physical != expected.row {
-				return graphstore.ErrInvalidRow
+			if expected.receiptHeader != nil {
+				prior := expected.row.preimage
+				if _, err := readVertexHeaderMatching(ctx, store.rows, view.Snapshot, view.Generation, key,
+					storedEdgeEndpointBefore{meta: prior.meta, present: prior.present, receiptHeader: expected.receiptHeader}); err != nil {
+					return err
+				}
+				before, err := store.readVertexFloors(view.Snapshot, view.Generation, key, prior)
+				if err != nil {
+					return err
+				}
+				if before != prior {
+					return graphstore.ErrInvalidRow
+				}
+			} else {
+				physical, _, err := store.physicalVertexRow(view, key)
+				if err != nil {
+					return err
+				}
+				if physical != expected.row {
+					return graphstore.ErrInvalidRow
+				}
 			}
 			if expected.degree != (graphstore.TopologyDegree{}) {
 				if err := checkStoredEndpointDegree(store.rows, view.Snapshot, view.Generation, key, expected.degree); err != nil {
@@ -152,7 +169,7 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 		return errStorageStageClosed
 	}
 	vertex := tx.vertex.stage
-	if err := vertex.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+	if err := vertex.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}
 	if tx.edge.storedAppend != nil {

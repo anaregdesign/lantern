@@ -20,7 +20,7 @@ func (c *GraphCache[S, T]) planMaintenanceEndpointReleaseLocked(
 ) ([]S, error) {
 	store := c.storage
 	if !ownsSettledGraph || topology == nil || !store.topologyRequired || !c.readsCertifiedServingEdgeFloorsLocked() ||
-		!store.omitsFiniteIsolatedVertices || store.limitOmittedVertexPayload {
+		!store.omitsFiniteIsolatedVertices || store.receiptVertexHeaders {
 		return nil, nil
 	}
 	var release []S
@@ -156,9 +156,8 @@ func (c *GraphCache[S, T]) retirableStoredEndpointLocked(endpoint S, allowNormal
 	}
 	_, expiry, present, cold := c.vertices.PeekResident(endpoint)
 	_, pendingClock := c.vertexHLC[endpoint]
-	_, large := store.largeVertexDescriptors[endpoint]
 	if !present || !cold || pendingClock || c.pendingVertexAbsenceLocked(endpoint) != nil ||
-		store.limitOmittedVertexPayload && large || !expiry.IsZero() && !store.omitsFiniteIsolatedVertices {
+		!expiry.IsZero() && !store.omitsFiniteIsolatedVertices {
 		return time.Time{}, false
 	}
 	if !expiry.IsZero() {

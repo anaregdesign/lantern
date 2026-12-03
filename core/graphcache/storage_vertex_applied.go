@@ -57,10 +57,6 @@ func (c *GraphCache[S, T]) appliedVertexSlotFromResidentLocked(key S, value T, e
 
 // Read the physical pair for an eligible missing descriptor. Callers first
 // resolve the resident slot and pending absence, then keep this cut pinned.
-func (c *GraphCache[S, T]) readOmittedVertexLocked(ctx context.Context, cut *graphstore.ReadView, key S, before *storedVertexBefore, allowConnected bool) (graphstore.Vertex[[]byte], bool, error) {
-	return c.readOmittedVertexOnCutLocked(ctx, cut, key, before, allowConnected, nil, false)
-}
-
 func (c *GraphCache[S, T]) readOmittedVertexOnCutLocked(ctx context.Context, cut *graphstore.ReadView, key S, before *storedVertexBefore, allowConnected bool, pending []protectedPendingHeader[S], normalizeSettledRetirements bool) (graphstore.Vertex[[]byte], bool, error) {
 	if cut == nil || cut.Database() != c.storage.db {
 		return graphstore.Vertex[[]byte]{}, false, graphstore.ErrGenerationChanged
@@ -80,78 +76,105 @@ func (c *GraphCache[S, T]) readOmittedVertexOnCutLocked(ctx context.Context, cut
 	if err != nil || !present {
 		return vertex, present, err
 	}
-	if c.storage.limitOmittedVertexPayload {
-		_, retained := c.storage.largeVertexDescriptors[key]
-		if retained || len(vertex.Value) > maxOmittedReceiptVertexPayload {
-			return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: omitted Vertex requires a retained descriptor", graphstore.ErrInvalidRow)
-		}
-	}
-	if c.usesSettledUnprojectedEdgeHeadersLocked() {
-		degree, err := c.storedEndpointIncidenceWithPendingLocked(ctx, cut, key, pending, normalizeSettledRetirements)
-		if err != nil {
-			return graphstore.Vertex[[]byte]{}, false, err
-		}
-		if degree == (graphstore.TopologyDegree{}) {
-			return vertex, true, nil
-		}
-		if !allowConnected || !meta.Expiration.IsZero() {
-			return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
-		}
-		if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, cut, key); err != nil {
-			return graphstore.Vertex[[]byte]{}, false, err
-		}
-		return vertex, true, nil
-	}
-	if c.canOmitVertexDescriptorLocked(key, meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
-		return vertex, true, nil
-	}
-	if !allowConnected || c.isolatedVertexLocked(key) {
-		return graphstore.Vertex[[]byte]{}, false, fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
-	}
-	if err := c.checkConnectedVertexIncidenceCutLocked(ctx, cut, key, pending, normalizeSettledRetirements); err != nil {
+	if err := c.checkOmittedVertexIncidenceLocked(ctx, cut, key, meta, allowConnected, pending, normalizeSettledRetirements); err != nil {
 		return graphstore.Vertex[[]byte]{}, false, err
 	}
 	return vertex, true, nil
 }
 
+func (c *GraphCache[S, T]) checkOmittedVertexIncidenceLocked(ctx context.Context, cut *graphstore.ReadView, key S,
+	meta graphstore.VertexMetadata, allowConnected bool, pending []protectedPendingHeader[S], normalizeSettledRetirements bool,
+) error {
+	if c.usesSettledUnprojectedEdgeHeadersLocked() {
+		degree, err := c.storedEndpointIncidenceWithPendingLocked(ctx, cut, key, pending, normalizeSettledRetirements)
+		if err != nil || degree == (graphstore.TopologyDegree{}) {
+			return err
+		}
+		if !allowConnected || !meta.Expiration.IsZero() {
+			return fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
+		}
+		return c.checkConnectedVertexFloorsOnCutLocked(ctx, cut, key)
+	}
+	if c.canOmitVertexDescriptorLocked(key, meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+		return nil
+	}
+	if !allowConnected || c.isolatedVertexLocked(key) {
+		return fmt.Errorf("%w: ineligible omitted Vertex descriptor", graphstore.ErrInvalidRow)
+	}
+	return c.checkConnectedVertexIncidenceCutLocked(ctx, cut, key, pending, normalizeSettledRetirements)
+}
+
+// Receipt endpoint and mutation owners need the canonical header and its
+// attachment key, while value-producing reads still fetch the full payload.
+func (c *GraphCache[S, T]) readOmittedEndpointPreimageLocked(ctx context.Context, cut *graphstore.ReadView, key S,
+	before *storedVertexBefore, allowConnected bool, pending []protectedPendingHeader[S], normalizeSettledRetirements bool,
+) (storedEdgeEndpointBefore, error) {
+	if !c.storage.receiptVertexHeaders {
+		row, present, err := c.readOmittedVertexOnCutLocked(ctx, cut, key, before, allowConnected, pending, normalizeSettledRetirements)
+		return storedEdgeEndpointBefore{meta: graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration}, present: present}, err
+	}
+	if cut == nil || cut.Database() != c.storage.db {
+		return storedEdgeEndpointBefore{}, graphstore.ErrGenerationChanged
+	}
+	header, found, err := c.storage.rows.GetVertexHeader(ctx, cut.Snapshot, cut.Generation, key)
+	if err != nil {
+		return storedEdgeEndpointBefore{}, err
+	}
+	if before != nil && !before.matchesMetadata(header.Metadata, found) {
+		return storedEdgeEndpointBefore{}, fmt.Errorf("%w: Vertex header differs from its admitted preimage", graphstore.ErrInvalidRow)
+	}
+	if found {
+		if err := c.checkOmittedVertexIncidenceLocked(ctx, cut, key, header.Metadata, allowConnected, pending, normalizeSettledRetirements); err != nil {
+			return storedEdgeEndpointBefore{}, err
+		}
+	}
+	return storedEdgeEndpointBefore{meta: header.Metadata, present: found, receiptHeader: &header}, nil
+}
+
 func (c *GraphCache[S, T]) readOmittedVertexPreimageLocked(ctx context.Context, view *graphstore.ReadView, key S, entry storedVertexBefore, scope vertexOmissionScope, charge func(uint64) error) (storedVertexBefore, error) {
 	permanentConnected := entry.present && c.storage.topologyRequired && entry.meta.Expiration.IsZero() && !c.isolatedVertexLocked(key)
-	mixedConnected := permanentConnected && c.storage.limitOmittedVertexPayload && scope == vertexOmissionReceiptMixed
-	graphOnlyConnected := permanentConnected && !c.storage.limitOmittedVertexPayload
+	mixedConnected := permanentConnected && c.storage.receiptVertexHeaders && scope == vertexOmissionReceiptMixed
+	graphOnlyConnected := permanentConnected && !c.storage.receiptVertexHeaders
 	if graphOnlyConnected && scope != vertexOmissionPermanentConnected ||
 		(mixedConnected || graphOnlyConnected) && !c.canProveCleanConnectedVertexLocked() {
 		return storedVertexBefore{}, ErrStoredVertexPutPreimage
 	}
-	if mixedConnected {
-		if _, retained := c.storage.largeVertexDescriptors[key]; retained {
-			return storedVertexBefore{}, graphstore.ErrInvalidRow
-		}
-	}
 	allowConnected := mixedConnected || graphOnlyConnected || scope == vertexOmissionConnected && c.storage.topologyRequired
+	if c.storage.receiptVertexHeaders {
+		if charge != nil {
+			// Keep the bounded header proof in the admission and writer maps.
+			if err := charge(512); err != nil {
+				return storedVertexBefore{}, err
+			}
+		}
+		proof, err := c.readOmittedEndpointPreimageLocked(ctx, view, key, &entry, allowConnected, nil, false)
+		if err != nil {
+			return storedVertexBefore{}, err
+		}
+		entry.omitted, entry.receiptHeader = proof.present, proof.receiptHeader
+		if mixedConnected {
+			degree, err := c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+			if err != nil {
+				return storedVertexBefore{}, err
+			}
+			entry.connected = &storedConnectedVertexPreimage{degree: degree, payload: storedVertexPayloadIdentity{
+				digest: proof.receiptHeader.PayloadDigest, bytes: proof.receiptHeader.PayloadBytes,
+			}}
+		}
+		return entry, nil
+	}
 	raw, omitted, err := c.readOmittedVertexOnCutLocked(ctx, view, key, &entry, allowConnected, nil, graphOnlyConnected)
 	if err != nil {
 		return storedVertexBefore{}, err
 	}
 	if charge != nil {
-		bytes := uint64(len(raw.Value))
-		if mixedConnected {
-			// The mixed stage keeps the digest/degree in both
-			// the admission map and the writer's map.
-			bytes += 512
-		}
-		if err := charge(bytes); err != nil {
+		if err := charge(uint64(len(raw.Value))); err != nil {
 			return storedVertexBefore{}, err
 		}
 	}
 	entry.omitted = omitted
-	if mixedConnected || graphOnlyConnected {
-		entry.connected = &storedConnectedVertexPreimage{payload: sha256.Sum256(raw.Value)}
-		if mixedConnected {
-			entry.connected.degree, err = c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
-			if err != nil {
-				return storedVertexBefore{}, err
-			}
-		}
+	if graphOnlyConnected {
+		entry.connected = &storedConnectedVertexPreimage{payload: storedVertexPayloadIdentity{digest: sha256.Sum256(raw.Value), bytes: uint64(len(raw.Value))}}
 	}
 	return entry, nil
 }
@@ -172,7 +195,7 @@ func (c *GraphCache[S, T]) readNativeOmittedVertexPreimageLocked(ctx context.Con
 		if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
 			return entry, err
 		}
-		entry.connected = &storedConnectedVertexPreimage{payload: sha256.Sum256(raw.Value), degree: degree}
+		entry.connected = &storedConnectedVertexPreimage{degree: degree, payload: storedVertexPayloadIdentity{digest: sha256.Sum256(raw.Value), bytes: uint64(len(raw.Value))}}
 	}
 	entry.omitted = true
 	return entry, nil
@@ -232,11 +255,6 @@ func (c *GraphCache[S, T]) permanentIsolatedVertexLocked(key S, expiration time.
 }
 
 func (c *GraphCache[S, T]) canOmitVertexDescriptorLocked(key S, expiration time.Time, allowFinite bool) bool {
-	if c.storage != nil && c.storage.limitOmittedVertexPayload {
-		if _, large := c.storage.largeVertexDescriptors[key]; large {
-			return false
-		}
-	}
 	return (expiration.IsZero() || allowFinite) && c.isolatedVertexLocked(key)
 }
 
@@ -256,6 +274,19 @@ func readVertexPrimaryMatching[S comparable, T any](
 		return graphstore.Vertex[[]byte]{}, fmt.Errorf("%w: Vertex primary differs from its projection", graphstore.ErrInvalidRow)
 	}
 	return vertex, nil
+}
+
+func readVertexHeaderMatching[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot,
+	gen uint64, key S, before storedEdgeEndpointBefore,
+) (graphstore.VertexHeader, error) {
+	header, found, err := rows.GetVertexHeader(ctx, snap, gen, key)
+	if err != nil {
+		return graphstore.VertexHeader{}, err
+	}
+	if !before.matches(header.Metadata, found) || before.receiptHeader != nil && header != *before.receiptHeader {
+		return graphstore.VertexHeader{}, fmt.Errorf("%w: Vertex header differs from its admitted preimage", graphstore.ErrInvalidRow)
+	}
+	return header, nil
 }
 
 type storedLogicalEndpoint struct {
@@ -299,15 +330,17 @@ func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(ctx context.Context, 
 		}
 		return proof, nil
 	}
-	vertex, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
-	if err != nil {
+	if c.storage.receiptVertexHeaders {
+		header, err := readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, key, proof.before)
+		if err != nil {
+			return proof, c.storage.fence(err)
+		}
+		proof.before.receiptHeader = &header
+	} else if _, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present); err != nil {
 		return proof, c.storage.fence(err)
 	}
 	if !retainDangling && !proof.liveAt(at) {
 		return proof, nil
-	}
-	if c.storage.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
-		return proof, c.storage.fence(fmt.Errorf("%w: large stored Edge endpoint has no cold slot", graphstore.ErrInvalidRow))
 	}
 	committed := incidence == endpointIncidenceCommitted && c.readsCommittedEndpointIncidenceLocked()
 	var degree graphstore.TopologyDegree
@@ -356,7 +389,7 @@ const (
 func (c *GraphCache[S, T]) readsCommittedEndpointIncidenceLocked() bool {
 	store := c.storage
 	return c.readsCertifiedServingEdgeFloorsLocked() && store.readsOmittedVertexSlots() &&
-		store.topologyRequired && store.omitsFiniteIsolatedVertices && !store.limitOmittedVertexPayload &&
+		store.topologyRequired && store.omitsFiniteIsolatedVertices && !store.receiptVertexHeaders &&
 		!store.hasDetachedReset.Load() && len(store.contributionEdgeRetirements) == 0
 }
 
