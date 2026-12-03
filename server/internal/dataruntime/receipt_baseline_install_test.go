@@ -1021,6 +1021,32 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 	}
 }
 
+func TestInstallReceiptBaselineRejectsChangedActiveWitnessBeforeSelection(t *testing.T) {
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	image := newReceiptBaselineTestImage(t, config)
+	config.BaselineCodec = image.codec
+	runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+	endpoint := runtime.receipt.generation
+	encodes := 0
+	image.codec.onEncode = func(capture ReceiptWholeStateCapture) {
+		encodes++
+		if encodes == 2 {
+			// Keep the row identity and charged bytes. The staged outcome
+			// must still match the one checked before preparing the digest.
+			capture.Receipts.Receipts[0].Result[0] ^= 1
+		}
+	}
+	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(err, errReceiptBaselineMarker) {
+		t.Fatalf("changed staged active proof = %v", err)
+	}
+	if encodes != 2 || runtime.receipt.generation != endpoint || runtime.receipt.committedBaseline != ([32]byte{}) {
+		t.Fatal("changed active evidence selected a different endpoint or marker")
+	}
+	if _, committed := runtime.log.LastSeq(); committed || runtime.ReceiptStats().Entries != 0 || runtime.graph.VertexCount() != 0 {
+		t.Fatal("changed active evidence published a partial baseline")
+	}
+}
+
 func TestInstallReceiptBaselineCancellationBeforeMarkerRollsBackStages(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "graph.db")
 	config := baselineRuntimeTestConfig(path)
