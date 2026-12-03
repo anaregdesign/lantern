@@ -64,18 +64,20 @@ func (c *GraphCache[S, T]) installEdgePutPromotionsLocked(owner *AppliedEdgeRemo
 // An unused before-slot returns to durable custody before the graph lock
 // opens. A repeated Put may remove and recreate the slot; only its exact
 // final bucket can remain as the original WAL's temporary projection.
-func (c *GraphCache[S, T]) finishEdgePutPromotionsLocked(owner *AppliedEdgeRemovals[S]) error {
+func (c *GraphCache[S, T]) finishEdgePutProjectionLocked(owner *AppliedEdgeRemovals[S]) error {
 	for key, edit := range owner.causal {
-		if !edit.putPromoted {
+		if !edit.putSettles {
 			continue
 		}
 		if edit.applied {
 			edit.putBucket = c.edges.bucket(key.Tail, key.Head)
 		} else {
-			if err := c.reelideSettledEdgeLocked(key, edit.putBucket, owner.lineage); err != nil {
-				return c.storage.fence(err)
+			if edit.putPromoted {
+				if err := c.reelideSettledEdgeLocked(key, edit.putBucket, owner.lineage); err != nil {
+					return c.storage.fence(err)
+				}
 			}
-			edit.putPromoted, edit.putBucket = false, nil
+			edit.putPromoted, edit.putSettles, edit.putBucket = false, false, nil
 		}
 		owner.causal[key] = edit
 	}
@@ -83,9 +85,9 @@ func (c *GraphCache[S, T]) finishEdgePutPromotionsLocked(owner *AppliedEdgeRemov
 }
 
 // The ordinary WAL writer has released its rows and acknowledged the floor
-// cut. Check the selected retained headers before returning their temporary
-// counts to durable custody. Terminal effects have no bucket to return.
-func (c *GraphCache[S, T]) settlePublishedEdgePutPromotionsLocked(owner AppliedEdgeRemovals[S], count int) (err error) {
+// cut. Check the selected retained headers before transferring new and
+// temporary buckets to durable custody. Terminal effects have no bucket.
+func (c *GraphCache[S, T]) settlePublishedEdgePutsLocked(owner AppliedEdgeRemovals[S], count int) (err error) {
 	if count == 0 {
 		return nil
 	}
@@ -110,25 +112,33 @@ func (c *GraphCache[S, T]) settlePublishedEdgePutPromotionsLocked(owner AppliedE
 	if _, err := checkSettledEdgeHeaderIndexes(ctx, store.rows, view); err != nil {
 		return store.fence(err)
 	}
+	incidence := &store.pendingProtectedIncidence
+	incidence.mu.RLock()
+	defer incidence.mu.RUnlock()
 	for key, edit := range owner.causal {
-		if !edit.putPromoted || !edit.applied || !edit.after.present {
+		if !edit.putSettles || !edit.applied || !edit.after.present {
 			continue
 		}
 		physical := graphstore.EdgeKey[S](key)
+		if store.hasPendingEdgeFloor(key) || store.pendingEdgeTopology.edits[key].owner != nil ||
+			store.pendingExistingEdgeAppends[key].original.owner != nil || store.hasContributionEdgeDependencyLocked(key) ||
+			store.detachedReset(physical) != nil || len(incidence.byEndpoint[key.Tail][key]) != 0 {
+			return store.fence(fmt.Errorf("%w: acknowledged Put still has a pending Edge owner", graphstore.ErrInvalidRow))
+		}
 		header, present, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
 		if err != nil {
 			return store.fence(err)
 		}
 		if view.Lineage() != owner.lineage || !present || header != edit.after.header || edit.putBucket == nil ||
 			c.edges.bucket(key.Tail, key.Head) != edit.putBucket {
-			return store.fence(fmt.Errorf("%w: published Put differs from its promoted Edge", graphstore.ErrInvalidRow))
+			return store.fence(fmt.Errorf("%w: published Put differs from its settled Edge", graphstore.ErrInvalidRow))
 		}
 		if err := checkStoredEdgeTopology(ctx, store.rows, view, physical, true); err != nil {
 			return store.fence(err)
 		}
 	}
 	for key, edit := range owner.causal {
-		if edit.putPromoted && edit.applied && edit.after.present {
+		if edit.putSettles && edit.applied && edit.after.present {
 			if err := c.reelideSettledEdgeLocked(key, edit.putBucket, owner.lineage); err != nil {
 				return store.fence(err)
 			}

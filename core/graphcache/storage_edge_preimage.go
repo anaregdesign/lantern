@@ -68,6 +68,7 @@ type appliedEdgeCausalEdit struct {
 	settled     bool
 	applied     bool
 	putPromoted bool
+	putSettles  bool
 	putBucket   *weight
 }
 
@@ -183,12 +184,16 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 		if err != nil {
 			return err
 		}
-		if owner.protectedEndpoints != nil && !before.present {
+		if !before.present && (owner.protectedEndpoints != nil || putPromotionAt != nil) {
 			if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
 				return err
 			}
 		}
-		edit := appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}, settled: certified}
+		edit := appliedEdgeCausalEdit{
+			edgeCausalOverlay: edgeCausalOverlay{before: before},
+			settled:           certified,
+			putSettles:        certified && !before.present && putPromotionAt != nil,
+		}
 		if certified {
 			applied := c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head))
 			if applied.kind == appliedEdgeOwnedAbsence || applied.kind == appliedEdgeDirty {
@@ -202,7 +207,7 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 				if err != nil {
 					return err
 				}
-				edit.putPromoted, edit.putBucket = true, bucket
+				edit.putPromoted, edit.putSettles, edit.putBucket = true, true, bucket
 			}
 		}
 		owner.causal[key] = edit
@@ -290,7 +295,7 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 					return err
 				}
 			}
-			if edit.putPromoted {
+			if edit.putSettles {
 				if _, err := checkSettledEdgeHeaderIndexes(ctx, rows, view); err != nil {
 					return err
 				}

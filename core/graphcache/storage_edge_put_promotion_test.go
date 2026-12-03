@@ -31,13 +31,14 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	superseded := EdgeKey[string]{Tail: "tail", Head: "superseded"}
 	untouched := EdgeKey[string]{Tail: "tail", Head: "untouched"}
 	created := EdgeKey[string]{Tail: "tail", Head: "created"}
+	bornExpired := EdgeKey[string]{Tail: "tail", Head: "born-expired"}
 	oldHeader := graphstore.Edge{HLC: stamp(2), LastOrdinal: 9}
 	newer := graphstore.Source{HLC: stamp(9), Weight: 13}
 	newerID := graphstore.SourceID{ContribID: ContribID{1}}
 	endpoint := graphstore.Vertex[string]{Value: "old endpoint value", HLC: stamp(10), Expiration: at.Add(time.Minute)}
 	physical := func(key EdgeKey[string]) graphstore.EdgeKey[string] { return graphstore.EdgeKey[string](key) }
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
-		for _, key := range []string{"tail", terminal.Head, recreated.Head, superseded.Head, untouched.Head, created.Head} {
+		for _, key := range []string{"tail", terminal.Head, recreated.Head, superseded.Head, untouched.Head, created.Head, bornExpired.Head} {
 			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
 				return err
 			}
@@ -92,7 +93,7 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	items := []EdgeItem[string]{
 		item(retained, 0, at), item(created, 17, time.Time{}), item(superseded, 20, time.Time{}),
 		item(retained, 7, time.Time{}), item(terminal, 0, at),
-		item(recreated, 0, at), item(recreated, 27, time.Time{}),
+		item(recreated, 0, at), item(recreated, 27, time.Time{}), item(bornExpired, 0, at),
 	}
 	protected := slices.Clone(items)
 	for i := range protected {
@@ -116,7 +117,7 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	outcomes, effects, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, stamp(5), nil, true)
 	want := []PutOutcome{
 		PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeSuperseded, PutOutcomeAppliedAndLive, PutOutcomeExpired,
-		PutOutcomeExpired, PutOutcomeAppliedAndLive,
+		PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeExpired,
 	}
 	if err != nil || !slices.Equal(outcomes, want) {
 		t.Fatalf("ordinary mixed Put = %v/%v, want %v", outcomes, err, want)
@@ -131,7 +132,7 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	if revived.stamp != endpoint.HLC || !revived.expiration.IsZero() {
 		t.Fatalf("implicit revival lost the original endpoint clock: %+v", revived)
 	}
-	keys := StorageKeys[string]{Edges: []EdgeKey[string]{retained, created, terminal, recreated}, EdgeRemovals: effects.Removals}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{retained, created, terminal, recreated, bornExpired}, EdgeRemovals: effects.Removals}
 	write := func(refuse error) error {
 		expected := graph.AppliedTombstoneWitnesses()
 		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
@@ -176,11 +177,15 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 			key     EdgeKey[string]
 			present bool
 		}{
-			{terminal, !selected}, {created, selected}, {superseded, true}, {untouched, true},
+			{terminal, !selected}, {created, selected}, {superseded, true}, {untouched, true}, {bornExpired, false},
 		} {
 			if err := checkStoredEdgeTopology(ctx, rows, view, physical(slot.key), slot.present); err != nil {
 				return err
 			}
+		}
+		floor, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), physical(bornExpired))
+		if err != nil || (floor.Barrier == stamp(5)) != selected {
+			t.Fatalf("new born-expired Edge floor = %+v/%v, selected=%t", floor, err, selected)
 		}
 		v, found, err := rows.GetVertex(view.Snapshot, view.Generation, retained.Head)
 		wantVertex := endpoint
@@ -222,10 +227,10 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	if err := write(nil); err != nil {
 		t.Fatalf("repair of original Put = %v", err)
 	}
-	if graph.EdgeCount() != 5 || graph.storage.unprojectedEdgeCount != 4 ||
-		graph.edges.bucket(retained.Tail, retained.Head) != nil || graph.edges.bucket(created.Tail, created.Head) == nil ||
-		graph.edges.bucket(recreated.Tail, recreated.Head) != nil {
-		t.Fatal("exact acknowledgement did not return the old promoted Edge to durable custody")
+	if graph.EdgeCount() != 5 || graph.storage.unprojectedEdgeCount != 5 ||
+		graph.edges.bucket(retained.Tail, retained.Head) != nil || graph.edges.bucket(created.Tail, created.Head) != nil ||
+		graph.edges.bucket(recreated.Tail, recreated.Head) != nil || graph.edges.bucket(bornExpired.Tail, bornExpired.Head) != nil {
+		t.Fatal("exact acknowledgement did not settle the retained Edges in durable custody")
 	}
 	checkCurrent(true)
 	if err := check(old, false); err != nil {

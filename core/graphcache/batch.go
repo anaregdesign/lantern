@@ -1218,7 +1218,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 				return 0, err
 			}
 			defer func() {
-				if finishErr := c.finishEdgePutPromotionsLocked(removals); finishErr != nil {
+				if finishErr := c.finishEdgePutProjectionLocked(removals); finishErr != nil {
 					err = errors.Join(err, finishErr)
 				}
 			}()
