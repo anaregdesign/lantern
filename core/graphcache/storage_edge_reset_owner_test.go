@@ -120,7 +120,10 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 						t.Helper()
 						if err := db.WithReadView(func(view *graphstore.ReadView) error {
 							gen, snap := view.Generation, view.Snapshot
-							expected := ownedEdgeResetCut{present: true, header: header, reset: storedResetSource{row: baseline, present: true}}
+							expected := ownedEdgeResetCut{
+								edgeCausalPreimage: edgeCausalPreimage{present: true, header: header},
+								reset:              storedResetSource{row: baseline, present: true},
+							}
 							if resetCommitted {
 								expected.reset = storedResetSource{}
 								switch tc.op {
@@ -156,10 +159,9 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 									t.Fatalf("retired Source %+v = %+v/%t/%v with reset committed %t", id, row, present, err, resetCommitted)
 								}
 							}
-							state, err := readStoredEdgeCausalState(rows, view, key, header)
-							if err != nil || state.barrier != expected.barrier || state.tombstone.ts != expected.tombstone.ts ||
-								!state.tombstone.expiration.Equal(expected.tombstone.expiration) {
-								t.Fatalf("causal state = %+v/%v, want %+v", state, err, expected)
+							got, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
+							if err != nil || !got.equal(expected.edgeCausalPreimage) {
+								t.Fatalf("causal state = %+v/%v, want %+v", got, err, expected)
 							}
 							vertex, present, err := rows.GetVertex(snap, gen, key.Tail)
 							if err != nil || !present || vertex.Value != "unchanged endpoint" {
@@ -503,6 +505,14 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					resetOwner, err := apply(replacement.HLC)
 					if err != nil || resetOwner == nil || !addOwner.RequiresIsolatedStorage() {
 						t.Fatalf("reset did not apply with an exact owner: %v/%v", resetOwner, err)
+					}
+					usage := c.CausalMetadataStats()
+					deadline := time.Time{}
+					if mode.op == deleteWrite {
+						deadline = resetDeadline
+					}
+					if usage.EdgeEntries != 1 || usage.EdgeEntriesHighWater != 1 || !usage.OldestEdgeRetentionDeadline.Equal(deadline) {
+						t.Fatalf("reset must account for the watermark, D3 and D4 as one Edge slot: %+v", usage)
 					}
 					if err := write(resetOwner, rejection); !errors.Is(err, rejection) {
 						t.Fatalf("reset rejection = %v", err)

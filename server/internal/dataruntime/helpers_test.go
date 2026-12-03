@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -551,4 +552,23 @@ type snapshotFrameSink struct{ frames []*pb.SnapshotResponse }
 func (s *snapshotFrameSink) Send(frame *pb.SnapshotResponse) error {
 	s.frames = append(s.frames, frame)
 	return nil
+}
+
+func requireCertifiedVertexDeadlines(t *testing.T, runtime *ServingRuntime) graphstore.VertexTombstoneWitness {
+	t.Helper()
+	var witness graphstore.VertexTombstoneWitness
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if _, certified, err := view.Rows().OldestVertexTombstoneDeadline(t.Context()); err != nil || !certified {
+			t.Fatalf("generation %d deadline certification = %t/%v", view.Generation, certified, err)
+		}
+		var err error
+		witness, err = view.VertexTombstoneWitness(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := runtime.graph.AppliedVertexTombstoneWitness(); got != witness || !got.Certified() {
+		t.Fatalf("applied D4 witness disagrees with active generation: %+v, want %+v", got, witness)
+	}
+	return witness
 }

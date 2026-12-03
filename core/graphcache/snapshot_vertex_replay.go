@@ -98,6 +98,8 @@ type replayVertexCausalAccounting struct {
 	barriers      int
 	identities    int
 	identityBytes uint64
+	durableD4     durableVertexTombstoneStats
+	d4Bytes       uint64
 }
 
 // PrepareGraphOnlyReplayVertexProjection verifies the normalized hidden cut at
@@ -108,23 +110,31 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	defer c.mu.RUnlock()
 	store := c.storage
 	if target == nil || at.IsZero() || store == nil || store.db != target.Database() ||
-		!store.graphSnapshotReplay || !store.omitsPermanentIsolatedVertices || c.hasPendingVertexAbsencesLocked() {
+		!store.graphSnapshotReplay || c.hasPendingVertexAbsencesLocked() {
 		return nil, graphstore.ErrGenerationChanged
 	}
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
-	finite := store.omitsFiniteIsolatedVertices
+	dense, finite := !store.omitsPermanentIsolatedVertices, store.omitsFiniteIsolatedVertices
 	if finite && (!store.trackVertexBarrierEdits || !c.vertexDeadlinesOwnMembership) {
 		return nil, graphstore.ErrGenerationChanged
 	}
 	projection := &GraphOnlyReplayVertexProjection[S, T]{
-		graph: c, store: store, target: target, before: c.vertices, vertices: cache.NewCache[S, T](c.defaultTTL),
+		graph: c, store: store, target: target, before: c.vertices,
 	}
-	projection.vertices.SetValueLoader(store.vertex)
+	if dense {
+		projection.vertices, projection.vertexCount = c.vertices, c.vertexCountLocked()
+	} else {
+		projection.vertices = cache.NewCache[S, T](c.defaultTTL)
+		projection.vertices.SetValueLoader(store.vertex)
+	}
 	restoreVertex := func(row graphstore.VertexEntry[S, T]) error {
 		if !cache.IsLiveAt(row.Vertex.Expiration, at) {
 			return fmt.Errorf("%w: elapsed Vertex after GraphOnly replay export", graphstore.ErrInvalidRow)
+		}
+		if dense {
+			return nil
 		}
 		if !c.isolatedVertexLocked(row.Key) || !finite && !row.Vertex.Expiration.IsZero() {
 			key := c.dict.canonicalKey(row.Key)
@@ -137,7 +147,7 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	}
 	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := store.rows.Recovery(staged)
-		if finite {
+		if dense || finite || store.vertexFloorReplay != nil {
 			accounting, err := c.prepareReplayVertexCausalAccounting(ctx, recovery, at, restoreVertex)
 			projection.causal = accounting
 			return err
@@ -168,45 +178,85 @@ func (c *GraphCache[S, T]) prepareReplayVertexCausalAccounting(
 		accounting.identities++
 		accounting.identityBytes += causalVertexIdentityBaseBytes + causalKeyPayloadBytes(key)
 	}
-	liveD4 := func(key S) bool {
-		deadline, found := c.vertexTombstoneDeadlines.deadline(key)
-		return found && deadline.After(at)
-	}
 	expectedD4 := 0
-	for _, entry := range c.vertexTombstoneDeadlines.entries {
-		if err := ctx.Err(); err != nil {
+	overlay := c.storage.vertexFloorReplay
+	if overlay != nil {
+		if err := c.visitVertexTombstonesLocked(ctx, nil, func(_ S, entry tombstoneEntry) error {
+			if entry.expiration.After(at) {
+				expectedD4++
+			}
+			return nil
+		}); err != nil {
 			return nil, err
 		}
-		if entry.deadline.IsZero() {
-			return nil, fmt.Errorf("%w: GraphOnly replay has an untimed Vertex D4", graphstore.ErrInvalidRow)
-		}
-		if entry.deadline.After(at) {
-			expectedD4++
+	} else {
+		for _, entry := range c.vertexTombstoneDeadlines.entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if entry.deadline.IsZero() {
+				return nil, fmt.Errorf("%w: GraphOnly replay has an untimed Vertex D4", graphstore.ErrInvalidRow)
+			}
+			if entry.deadline.After(at) {
+				expectedD4++
+			}
 		}
 	}
+	accounting.durableD4.active = overlay != nil
 	for row, err := range recovery.FloorsOfKind(ctx, graphstore.VertexTombstone) {
 		if err != nil {
 			return nil, err
 		}
 		key := row.Key.Key
-		deadline, found := c.vertexTombstoneDeadlines.deadline(key)
-		if !found || !deadline.After(at) || !deadline.Equal(row.Floor.Expiration) || !c.vertexTombstones[key].matchesFloor(row.Floor) {
+		want := c.vertexTombstones[key].floor()
+		if overlay != nil {
+			want, err = overlay.GetTombstone(ctx, key)
+			if err != nil {
+				return nil, err
+			}
+		} else if deadline, found := c.vertexTombstoneDeadlines.deadline(key); !found || !deadline.Equal(row.Floor.Expiration) {
+			return nil, fmt.Errorf("%w: selected Vertex D4 differs from GraphOnly replay", graphstore.ErrInvalidRow)
+		}
+		if !want.Expiration.After(at) || !equalStoredVertexFloor(want, row.Floor) {
 			return nil, fmt.Errorf("%w: selected Vertex D4 differs from GraphOnly replay", graphstore.ErrInvalidRow)
 		}
 		expectedD4--
+		accounting.durableD4.count++
+		oldest := accounting.durableD4.oldest
+		if oldest.IsZero() || row.Floor.Expiration.Before(oldest) {
+			accounting.durableD4.oldest = row.Floor.Expiration
+		}
+		accounting.d4Bytes += causalVertexDeadlineEntryBaseBytes + causalKeyPayloadBytes(key)
 		countIdentity(key)
 	}
 	if expectedD4 != 0 {
 		return nil, fmt.Errorf("%w: missing selected Vertex D4 from GraphOnly replay", graphstore.ErrInvalidRow)
 	}
+	liveD4 := func(key S) (bool, error) {
+		if accounting.durableD4.count == 0 {
+			return false, nil
+		}
+		_, found, err := recovery.GetFloor(graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: key})
+		return found, err
+	}
 	err := recovery.VisitVerticesWithBarriers(ctx, func(row graphstore.VertexEntry[S, T], hasD3 bool) error {
-		if row.Vertex.HLC != (hlc.Timestamp{}) && !hasD3 && !liveD4(row.Key) {
-			countIdentity(row.Key)
+		if row.Vertex.HLC != (hlc.Timestamp{}) && !hasD3 {
+			found, err := liveD4(row.Key)
+			if err != nil {
+				return err
+			}
+			if !found {
+				countIdentity(row.Key)
+			}
 		}
 		return restoreVertex(row)
 	}, func(row graphstore.FloorEntry[S]) error {
 		accounting.barriers++
-		if !liveD4(row.Key.Key) {
+		found, err := liveD4(row.Key.Key)
+		if err != nil {
+			return err
+		}
+		if !found {
 			countIdentity(row.Key.Key)
 		}
 		return nil
@@ -220,11 +270,16 @@ func (c *GraphCache[S, T]) prepareReplayVertexCausalAccounting(
 // The marker now owns the selected D4 subset. The older heap is untouched
 // before selection and can be pruned in place with no extra membership map.
 func (c *GraphCache[S, T]) installReplayVertexCausalAccountingLocked(p *replayVertexCausalAccounting) {
+	if p.durableD4.active {
+		c.durableVertexTombstones = p.durableD4
+		c.vertexTombstoneDeadlineBytes = p.d4Bytes
+	}
 	for c.vertexTombstoneDeadlines.Len() != 0 {
 		oldest := c.vertexTombstoneDeadlines.entries[0]
 		if oldest.deadline.After(p.at) {
 			break
 		}
+		delete(c.vertexTombstones, oldest.key)
 		c.updateVertexTombstoneDeadlineLocked(oldest.key, time.Time{}, false)
 	}
 	c.vertexBarrierCount = p.barriers
@@ -243,8 +298,9 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	graph.mu.Lock()
 	graph.publicationGate.Lock()
 	graph.searchCommitMu.Lock()
+	ownsCausalAccounting := !p.store.omitsPermanentIsolatedVertices || p.store.omitsFiniteIsolatedVertices || p.store.vertexFloorReplay != nil
 	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
-		p.store.omitsFiniteIsolatedVertices != (p.causal != nil) || graph.StorageError() != nil {
+		ownsCausalAccounting != (p.causal != nil) || graph.StorageError() != nil {
 		graph.searchCommitMu.Unlock()
 		graph.publicationGate.Unlock()
 		graph.mu.Unlock()
@@ -302,21 +358,22 @@ func (r *StoredSnapshotVertexReplay[S, T]) Close() error {
 	return nil
 }
 
-// Put applies the Snapshot Vertex using the same HLC and Search rules as RAM.
+// PutTombstone applies the Snapshot Vertex using the same HLC and Search rules as RAM.
 func (r *StoredSnapshotVertexReplay[S, T]) Put(key S, value T, expiration time.Time, stamp hlc.Timestamp) error {
 	_, err := r.cache.putVertexWithExpirationHLC(key, value, expiration, stamp, func() (storedVertexBefore, error) { return r.beforeLocked(key) })
-	return err
+	return errors.Join(err, r.cache.StorageError())
 }
 
 // ApplyBarrier applies the Snapshot's permanent causal floor.
 func (r *StoredSnapshotVertexReplay[S, T]) ApplyBarrier(key S, stamp hlc.Timestamp) error {
 	_, err := r.cache.applyVertexCausalBarrierHLC(key, stamp, func() (storedVertexBefore, error) { return r.beforeLocked(key) })
-	return err
+	return errors.Join(err, r.cache.StorageError())
 }
 
 // ApplyTombstone applies the Snapshot's exact retained Delete deadline.
 func (r *StoredSnapshotVertexReplay[S, T]) ApplyTombstone(key S, stamp hlc.Timestamp, expiration time.Time) error {
-	return r.cache.applySnapshotVertexTombstoneHLC(key, stamp, expiration, func() (storedVertexBefore, error) { return r.beforeLocked(key) })
+	err := r.cache.applySnapshotVertexTombstoneHLC(key, stamp, expiration, func() (storedVertexBefore, error) { return r.beforeLocked(key) })
+	return errors.Join(err, r.cache.StorageError())
 }
 
 func (r *StoredSnapshotVertexReplay[S, T]) beforeLocked(key S) (storedVertexBefore, error) {

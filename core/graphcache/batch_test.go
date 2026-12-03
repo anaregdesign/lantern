@@ -872,7 +872,7 @@ func TestPutEdgesFromOmittedPermanentEndpoints(t *testing.T) {
 	allowed := EdgeItem[string]{Tail: "tail", Head: "head", Weight: 5, Expiration: expiry, NoEndpointCreation: true}
 	missing := allowed
 	missing.Head = "missing"
-	if _, _, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{allowed, missing}, stamp, admission, true); !errors.Is(err, ErrEdgeEndpointNotLive) {
+	if _, _, err := graph.PutEdgesCapturingStorageEffects(t.Context(), []EdgeItem[string]{allowed, missing}, stamp, admission, true); !errors.Is(err, ErrEdgeEndpointNotLive) {
 		t.Fatalf("mixed batch with unavailable endpoint = %v", err)
 	}
 	if graph.edges.count() != 0 || graph.vertices.Count() != 0 {
@@ -880,7 +880,7 @@ func TestPutEdgesFromOmittedPermanentEndpoints(t *testing.T) {
 	}
 	fenced := allowed
 	fenced.Tail = "fenced"
-	outcomes, effects, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{fenced, allowed}, stamp, admission, true)
+	outcomes, effects, err := graph.PutEdgesCapturingStorageEffects(t.Context(), []EdgeItem[string]{fenced, allowed}, stamp, admission, true)
 	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeSuperseded, PutOutcomeAppliedAndLive}) || len(effects.EndpointRevivals) != 0 {
 		t.Fatalf("sparse Edge Put = %v, endpoint revivals %v, error %v", outcomes, effects.EndpointRevivals, err)
 	}
@@ -913,7 +913,7 @@ func TestEdgePutStorageEffectsOwnOnlyTerminalAppliedBuckets(t *testing.T) {
 	}
 	graph.PutEdgesWithExpirationHLC([]EdgeItem[string]{item("terminal", false), item("renewed", false), item("survives", false)}, stamp(1))
 	graph.AddEdgesWithExpirationContribHLC([]EdgeItem[string]{{Tail: "survives", Head: "head", Weight: 7, ContribID: ContribID{1}}}, stamp(3))
-	outcomes, effects, err := graph.PutEdgesCapturingStorageEffects([]EdgeItem[string]{
+	outcomes, effects, err := graph.PutEdgesCapturingStorageEffects(t.Context(), []EdgeItem[string]{
 		item("terminal", true), item("renewed", true), item("renewed", false), item("survives", true), item("missing", true),
 	}, stamp(2), nil, false)
 	want := []PutOutcome{PutOutcomeExpired, PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeExpired, PutOutcomeExpired}

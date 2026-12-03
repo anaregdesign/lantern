@@ -83,11 +83,15 @@ func TestTarpRuntimeStartupCancellationLeavesFreshStoreUninitialized(t *testing.
 	if view.Revision != 0 {
 		t.Fatalf("cancelled startup initialized revision %d", view.Revision)
 	}
+	if _, certified, err := view.Rows().OldestVertexTombstoneDeadline(t.Context()); err != nil || certified {
+		t.Fatalf("cancelled startup certified a revision-zero projection: %t/%v", certified, err)
+	}
 }
 
 func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "graph")
 	rt, s := openTarpTestRuntime(t, dir, 3)
+	requireCertifiedVertexDeadlines(t, rt)
 	for _, key := range []string{"a", "b", "c"} {
 		if _, err := s.PutVertices(t.Context(), &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: key, Value: &pb.Vertex_String_{String_: key}}}}); err != nil {
 			t.Fatal(err)
@@ -162,6 +166,7 @@ func TestTarpGraphSnapshotPreservesCutAcrossReopen(t *testing.T) {
 	if err = finish(true); err != nil {
 		t.Fatal(err)
 	}
+	requireCertifiedVertexDeadlines(t, rt)
 	if rt.log.Len() != 0 {
 		t.Fatal("prior ring survived snapshot")
 	}
@@ -188,6 +193,51 @@ func TestTarpGraphSnapshotPreservesCutAcrossReopen(t *testing.T) {
 	_, err = service.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "successor"}})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTarpRuntimeAcknowledgesOnlyOwnedD4Publications(t *testing.T) {
+	ctx := t.Context()
+	rt := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1, "")
+	s := rt.Executor()
+	s.WithTombstoneTTL(time.Hour)
+	initial := requireCertifiedVertexDeadlines(t, rt)
+	put := func(key string) error {
+		_, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: key}}})
+		return err
+	}
+	if err := put("live"); err != nil {
+		t.Fatal(err)
+	}
+	if after := requireCertifiedVertexDeadlines(t, rt); initial != after {
+		t.Fatal("unrelated Vertex changed the applied D4 witness")
+	}
+	if _, err := s.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{"live"}}); err != nil {
+		t.Fatal(err)
+	}
+	owned := requireCertifiedVertexDeadlines(t, rt)
+	if owned == initial {
+		t.Fatal("retained Delete did not advance the applied D4 witness")
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rt.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "unowned"}
+		return rows.PutFloor(w, gen, key, graphstore.Floor{
+			HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Now().Add(time.Hour),
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.LocalSeq(hlc.NodeID{1})
+	if err := put("other"); err == nil {
+		t.Fatal("published a new operation across an unowned D4 change")
+	}
+	if after := s.LocalSeq(hlc.NodeID{1}); after != before || rt.graph.AppliedVertexTombstoneWitness() != owned {
+		t.Fatal("failed publication advanced the applied Graph cut")
 	}
 }
 

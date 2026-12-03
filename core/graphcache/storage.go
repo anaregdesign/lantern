@@ -45,18 +45,28 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 }
 
 // AppliedEdgeRemovals records which retained Edge buckets a graph-first
-// mutation removed. Its zero value carries no ownership information.
+// mutation removed and the causal cuts of accepted ordinary Put/Delete edits.
+// Its zero value carries no ownership information.
 // The serving owner holds the graph publication cut through apply and uses
 // this evidence only for the original mutation's WAL append and repair.
 type AppliedEdgeRemovals[S comparable] struct {
-	byKey map[EdgeKey[S]]struct{}
-	exact bool
+	byKey           map[EdgeKey[S]]struct{}
+	exact           bool
+	lineage         uint64
+	causal          map[EdgeKey[S]]appliedEdgeCausalEdit
+	preservesFloors bool
 }
 
 // EdgeWritesWithoutRemovals proves a write leaves Edge removals to other
 // owners. Add cannot remove a bucket even when it retires expired Sources.
 func EdgeWritesWithoutRemovals[S comparable]() AppliedEdgeRemovals[S] {
 	return AppliedEdgeRemovals[S]{exact: true}
+}
+
+// EdgeAppendsPreservingCausalFloors records that an Add owns neither bucket
+// removal nor a change to the Edge D3/D4 floors on the selected cut.
+func EdgeAppendsPreservingCausalFloors[S comparable]() AppliedEdgeRemovals[S] {
+	return AppliedEdgeRemovals[S]{exact: true, preservesFloors: true}
 }
 
 func (r *AppliedEdgeRemovals[S]) record(key EdgeKey[S]) {
@@ -85,7 +95,13 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 	for _, key := range keys.Contributions {
 		edges[EdgeKey[S]{Tail: key.Tail, Head: key.Head}] = struct{}{}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: key.ContribID}
-		if err := storeFloor(rows, batch, generation, fk, c.edgeContributionTombstones[key]); err != nil {
+		floor, _ := c.edgeContributionTombstoneLocked(key)
+		if err := storeFloor(rows, batch, generation, fk, floor); err != nil {
+			return err
+		}
+	}
+	if removals.edge.causal != nil && len(edges) != 0 {
+		if err := c.storeAppliedEdgeCausalFloors(ctx, rows, snapshot, batch, generation, edges, removals.edge); err != nil {
 			return err
 		}
 	}
@@ -103,12 +119,16 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 		if err := c.storeEdgeLocked(ctx, rows, snapshot, batch, generation, key, removals); err != nil {
 			return err
 		}
+		if removals.edge.causal != nil || removals.edge.preservesFloors {
+			continue
+		}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
 		if err := storeFloor(rows, batch, generation, fk, tombstoneEntry{ts: c.edgeCausalBarriers[key]}); err != nil {
 			return err
 		}
 		fk.Kind = graphstore.EdgeTombstone
-		if err := storeFloor(rows, batch, generation, fk, c.edgeTombstones[key]); err != nil {
+		floor, _ := c.edgeTombstoneLocked(key)
+		if err := storeFloor(rows, batch, generation, fk, floor); err != nil {
 			return err
 		}
 	}

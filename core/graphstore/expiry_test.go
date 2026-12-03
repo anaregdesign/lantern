@@ -419,8 +419,20 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 	update(func(gen uint64, b Writer) error {
 		return rows.ReplaceSource(b, gen, grew, id(8), nil, &renewed)
 	})
+	reject := errors.New("applied Edge no longer owns the preimage")
+	revision = db.head.revision
+	next, refused, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, now, edgePlan, TombstoneWitnesses{}, func(effects []EdgeExpiry[string]) error {
+		if len(effects) != 1 || effects[0].Key != gone || effects[0].BarrierBefore != (hlc.Timestamp{}) || effects[0].BarrierAfter != old {
+			t.Fatalf("writer candidate did not carry the exact Edge preimage: %+v", effects)
+		}
+		return reject
+	})
+	if !errors.Is(err, reject) || len(refused.Edges) != 0 || db.head.revision != revision || next.family != cursor.family {
+		t.Fatalf("refused Edge expiry advanced the writer or cursor: %+v %+v %v", next, refused, err)
+	}
 	cursor, effects = apply(edgePlan)
-	if len(effects.Edges) != 1 || effects.Edges[0].Key != gone || effects.Edges[0].Before.LastOrdinal != 17 {
+	if len(effects.Edges) != 1 || effects.Edges[0].Key != gone || effects.Edges[0].Before.LastOrdinal != 17 ||
+		effects.Edges[0].BarrierBefore != (hlc.Timestamp{}) || effects.Edges[0].BarrierAfter != old {
 		t.Fatalf("Edge effects = %+v", effects)
 	}
 	for range 2 { // No Vertex or Edge tombstones in this fixture.

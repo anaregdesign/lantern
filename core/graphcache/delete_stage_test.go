@@ -26,7 +26,7 @@ type stagedDeleteState struct {
 	}
 	free         []vertexID
 	indexed      []string
-	deadlines    []causalDeadlineEntry[EdgeKey[string]]
+	deadlines    []causalDeadlineEntry[EdgeKey[string], hlc.Timestamp]
 	positions    map[EdgeKey[string]]int
 	deadlinePeak int
 }
@@ -38,7 +38,7 @@ func captureStagedDeleteState(c *GraphCache[string, string]) stagedDeleteState {
 	}
 	c.mu.RLock()
 	snapshot.Tombstones = c.snapshotTombstonesRLocked(time.Now())
-	deadlineEntries := append([]causalDeadlineEntry[EdgeKey[string]](nil), c.edgeTombstoneDeadlines.entries...)
+	deadlineEntries := append([]causalDeadlineEntry[EdgeKey[string], hlc.Timestamp](nil), c.edgeTombstoneDeadlines.entries...)
 	deadlinePositions := make(map[EdgeKey[string]]int, len(c.edgeTombstoneDeadlines.positions))
 	for key, position := range c.edgeTombstoneDeadlines.positions {
 		deadlinePositions[key] = position
@@ -157,7 +157,7 @@ func TestStagedEdgeDeleteSparseRollback(t *testing.T) {
 		if _, exists := c.edgeCausalBarriers[EdgeKey[string]{Tail: "barrier", Head: "head-3"}]; exists {
 			t.Fatal("barrier survived staged replacement")
 		}
-		if _, exists := c.edgeTombstones[EdgeKey[string]{Tail: "barrier", Head: "head-3"}]; !exists {
+		if _, exists := c.edgeTombstoneLocked(EdgeKey[string]{Tail: "barrier", Head: "head-3"}); !exists {
 			t.Fatal("staged tombstone missing")
 		}
 		if c.edgeCausalIdentityCount != before.stats.EdgeEntries+3 ||
@@ -339,7 +339,7 @@ func TestStagedEdgeDeleteRollbackPreservesExpiredHigherFloor(t *testing.T) {
 	c.AddEdgeWithExpiration(key.Tail, key.Head, 1, expiration)
 	before := captureStagedDeleteState(c)
 	got := stageAndRollbackForTest(t, c, []EdgeKey[string]{key}, hlc.Timestamp{WallNs: 20}, expiration, func(*stagedEdgeDelete[string, string]) {
-		if tombstone := c.edgeTombstones[key]; tombstone.ts != higher {
+		if tombstone, _ := c.edgeTombstoneLocked(key); tombstone.ts != higher {
 			t.Fatalf("expired larger floor was replaced: %+v", tombstone)
 		}
 	})
@@ -381,14 +381,14 @@ func TestStagedEdgeDeleteRollbackRestoresNilCausalMaps(t *testing.T) {
 	c := newGraphCacheWithStaging[string, string](time.Hour)
 	expiration := time.Now().Add(time.Hour)
 	stageAndRollbackForTest(t, c, []EdgeKey[string]{{Tail: "absent", Head: "edge"}}, hlc.Timestamp{WallNs: 20}, expiration, func(*stagedEdgeDelete[string, string]) {
-		if c.edgeTombstones == nil || c.edgeCausalIdentityCount == 0 {
+		if c.edgeTombstoneDeadlines.Len() == 0 || c.edgeCausalIdentityCount == 0 {
 			t.Fatal("stage did not create tombstone and causal usage")
 		}
 	})
-	if c.edgeTombstones != nil || c.edgeCausalBarriers != nil || c.edgeCausalIdentityCount != 0 ||
+	if c.edgeCausalBarriers != nil || c.edgeCausalIdentityCount != 0 ||
 		c.edgeCausalUsageBytes != 0 || c.edgeCausalHighWater != 0 || c.edgeCausalBytesHighWater != 0 ||
 		c.edgeTombstoneDeadlines.Len() != 0 || c.edgeTombstoneDeadlines.positions != nil ||
-		c.edgeTombstoneDeadlineBytes != 0 || !c.oldestEdgeTombstoneDeadline.IsZero() {
+		c.edgeTombstoneDeadlineBytes != 0 || !c.edgeTombstoneMinimumLocked().IsZero() {
 		t.Fatal("rollback did not restore nil causal maps and counters")
 	}
 }
@@ -410,6 +410,7 @@ func TestStagedEdgeDeleteIndexedDeadlineUndo(t *testing.T) {
 		key        EdgeKey[string]
 		expiration time.Time
 	}{
+		{"replace HLC only", EdgeKey[string]{Tail: "tail", Head: "a"}, base},
 		{"move minimum down", EdgeKey[string]{Tail: "tail", Head: "a"}, base.Add(4 * time.Hour)},
 		{"move maximum up", EdgeKey[string]{Tail: "tail", Head: "c"}, base.Add(-time.Hour)},
 		{"insert new minimum", EdgeKey[string]{Tail: "tail", Head: "d"}, base.Add(-2 * time.Hour)},
@@ -438,28 +439,24 @@ func assertStagedDeadlineIndexLocked(t *testing.T, c *GraphCache[string, string]
 		if position, ok := h.positions[entry.key]; !ok || position != i {
 			t.Fatalf("deadline position for %v = (%d,%v), want %d", entry.key, position, ok, i)
 		}
-		if tombstone := c.edgeTombstones[entry.key]; !tombstone.expiration.Equal(entry.deadline) {
-			t.Fatalf("deadline/tombstone mismatch for %v", entry.key)
+		if entry.value == (hlc.Timestamp{}) {
+			t.Fatalf("indexed tombstone %v has no HLC", entry.key)
 		}
-		if i > 0 && entry.deadline.Before(h.entries[(i-1)/2].deadline) {
+		if i > 0 && h.Less(i, (i-1)/2) {
 			t.Fatalf("deadline heap order violated at %d", i)
 		}
-		bytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(entry.key.Tail) + causalKeyPayloadBytes(entry.key.Head)
+		if !entry.deadline.IsZero() {
+			bytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(entry.key.Tail) + causalKeyPayloadBytes(entry.key.Head)
+		}
 	}
 	if bytes != c.edgeTombstoneDeadlineBytes {
 		t.Fatalf("deadline bytes = %d, want %d", c.edgeTombstoneDeadlineBytes, bytes)
 	}
-	for key, tombstone := range c.edgeTombstones {
-		_, indexed := h.positions[key]
-		if indexed != !tombstone.expiration.IsZero() {
-			t.Fatalf("tombstone %v indexed=%v, expiration=%v", key, indexed, tombstone.expiration)
-		}
+	if h.Len() > 0 && !c.edgeTombstoneMinimumLocked().Equal(h.entries[0].deadline) {
+		t.Fatalf("oldest deadline = %v, want %v", c.edgeTombstoneMinimumLocked(), h.entries[0].deadline)
 	}
-	if h.Len() > 0 && !c.oldestEdgeTombstoneDeadline.Equal(h.entries[0].deadline) {
-		t.Fatalf("oldest deadline = %v, want %v", c.oldestEdgeTombstoneDeadline, h.entries[0].deadline)
-	}
-	if h.Len() == 0 && !c.oldestEdgeTombstoneDeadline.IsZero() {
-		t.Fatalf("empty heap retained oldest deadline %v", c.oldestEdgeTombstoneDeadline)
+	if h.Len() == 0 && !c.edgeTombstoneMinimumLocked().IsZero() {
+		t.Fatalf("empty heap retained oldest deadline %v", c.edgeTombstoneMinimumLocked())
 	}
 }
 
@@ -467,13 +464,13 @@ func TestStagedIndexedDeadlineJournalMatchesHeapOperations(t *testing.T) {
 	rng := rand.New(rand.NewSource(1115))
 	for _, initial := range []int{0, 1, 5, 64} {
 		t.Run(fmt.Sprintf("initial=%d", initial), func(t *testing.T) {
-			var staged, reference indexedCausalDeadlineHeap[int]
+			var staged, reference indexedCausalDeadlineHeap[int, int]
 			for key := 0; key < initial; key++ {
 				deadline := time.Unix(int64(rng.Intn(1000)+1), 0)
-				staged.upsert(key, deadline)
-				reference.upsert(key, deadline)
+				staged.upsert(key, deadline, key)
+				reference.upsert(key, deadline, key)
 			}
-			originalEntries := append([]causalDeadlineEntry[int](nil), staged.entries...)
+			originalEntries := append([]causalDeadlineEntry[int, int](nil), staged.entries...)
 			var originalPositions map[int]int
 			if staged.positions != nil {
 				originalPositions = make(map[int]int, len(staged.positions))
@@ -482,7 +479,7 @@ func TestStagedIndexedDeadlineJournalMatchesHeapOperations(t *testing.T) {
 				}
 			}
 			originalPeak := staged.peak
-			var journal stagedIndexedDeadlineUndo[int]
+			var journal stagedIndexedDeadlineUndo[int, int]
 			journal.capture(&staged)
 			for step := 0; step < 200; step++ {
 				key := rng.Intn(initial + 30)
@@ -492,7 +489,7 @@ func TestStagedIndexedDeadlineJournalMatchesHeapOperations(t *testing.T) {
 					}
 				} else {
 					deadline := time.Unix(int64(rng.Intn(1000)+1), 0)
-					if got, want := journal.upsert(&staged, key, deadline), reference.upsert(key, deadline); got != want {
+					if got, want := journal.upsert(&staged, key, deadline, step), reference.upsert(key, deadline, step); got != want {
 						t.Fatalf("step %d upsert(%d) = %v, want %v", step, key, got, want)
 					}
 				}

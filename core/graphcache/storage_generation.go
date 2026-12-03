@@ -136,21 +136,22 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	}); err != nil {
 		return err
 	}
-	for k, t := range c.edgeTombstones {
+	for _, entry := range c.edgeTombstoneDeadlines.entries {
 		if chunk.Err() != nil {
 			return chunk.Err()
 		}
-		if t.expiration.After(now) {
-			chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: k.Tail, Head: k.Head}, graphstore.Floor{HLC: t.ts, Expiration: t.expiration}))
+		if entry.deadline.After(now) {
+			key := graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: entry.key.Tail, Head: entry.key.Head}
+			chunk.Check(rows.PutFloor(chunk, g, key, graphstore.Floor{HLC: entry.value, Expiration: entry.deadline}))
 		}
 	}
-	for k, t := range c.edgeContributionTombstones {
-		if chunk.Err() != nil {
-			return chunk.Err()
+	if err := c.visitContributionTombstonesLocked(ctx, source, func(key EdgeContributionKey[S], floor tombstoneEntry) error {
+		if floor.expiration.After(now) {
+			return rows.PutFloor(chunk, g, contributionDeleteFloor(key), floor.floor())
 		}
-		if t.expiration.After(now) {
-			chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: k.Tail, Head: k.Head, ContribID: k.ContribID}, graphstore.Floor{HLC: t.ts, Expiration: t.expiration}))
-		}
+		return chunk.Err()
+	}); err != nil {
+		return err
 	}
 	if err := c.StorageError(); err != nil {
 		return err

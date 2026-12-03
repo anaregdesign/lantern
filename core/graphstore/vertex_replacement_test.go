@@ -448,3 +448,116 @@ func TestCompareGraphVertexReplacementWithSourceAppendsAndResets(t *testing.T) {
 		})
 	}
 }
+
+func TestCompareGraphVertexReplacementShapeWithDeadlineProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		missingActiveDeadline bool
+		missingStagedDeadline bool
+		unrelatedD4           bool
+		wantReuse             bool
+		wantErr               error
+	}{
+		{name: "paired exact removal", wantReuse: true},
+		{name: "missing active companion", missingActiveDeadline: true, wantErr: ErrInvalidRow},
+		{name: "missing staged removal companion", missingStagedDeadline: true, wantErr: ErrInvalidRow},
+		{name: "unrelated valid D4", unrelatedD4: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			node := hlc.NodeID{1}
+			db, err := Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Unix(10, 0).UTC()
+			removed := FloorKey[string]{Kind: VertexTombstone, Key: "isolated\x00"}
+			unchanged := FloorKey[string]{Kind: VertexTombstone, Key: "shared"}
+			before := Vertex[string]{Value: "original", Expiration: at.Add(time.Hour), HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+			floor := Floor{Expiration: at.Add(time.Minute), HLC: hlc.Timestamp{WallNs: 2, NodeID: node}}
+			oldFloor := floor
+			oldFloor.HLC = before.HLC
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				return errors.Join(rows.PutVertex(w, gen, removed.Key, before), rows.PutFloor(w, gen, unchanged, oldFloor))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				return rows.PutFloor(w, gen, unchanged, floor)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.missingActiveDeadline {
+				primary, err := rows.floorKey(db.head.active, unchanged)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.raw.Delete(vertexDeadlineKey(db.head.active, primary, floor.Expiration)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				if tc.unrelatedD4 {
+					unrelated := FloorKey[string]{Kind: VertexTombstone, Key: "unrelated"}
+					if err := rows.PutFloor(w, gen, unrelated, floor); err != nil {
+						return err
+					}
+				}
+				return errors.Join(rows.PutFloor(w, gen, unchanged, floor), rows.PutFloor(w, gen, removed, floor))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if tc.missingStagedDeadline {
+				if err := target.Apply(func(gen uint64, w Writer) error {
+					primary, err := rows.floorKey(gen, removed)
+					if err != nil {
+						return err
+					}
+					w.Delete(vertexDeadlineKey(gen, primary, floor.Expiration))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+				for _, cut := range []struct {
+					rows     GenerationRows
+					revision uint64
+				}{{active.Rows(), 2}, {staged, 1}} {
+					if revision, err := cut.rows.VertexTombstoneRevision(ctx); err != nil || revision != cut.revision {
+						t.Fatalf("D4 revision on generation %d: %d/%v, want %d", cut.rows.ID(), revision, err, cut.revision)
+					}
+				}
+				plan, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+				if (plan != nil) != tc.wantReuse || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("replacement = %v/%v, want reusable=%t error=%v", plan, err, tc.wantReuse, tc.wantErr)
+				}
+				if plan != nil {
+					want := SnapshotVertexRemoval[string]{Key: removed.Key, Expiration: before.Expiration, Clocked: true, Tombstone: floor}
+					if got := slices.Collect(plan.VertexRemovals()); !slices.Equal(got, []SnapshotVertexRemoval[string]{want}) {
+						t.Fatalf("removals = %+v, want %+v", got, want)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

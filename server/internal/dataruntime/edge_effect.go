@@ -202,9 +202,9 @@ func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Ve
 	return graph
 }
 
-func (s *Executor) applyGraphFirstEdgePuts(items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
+func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		return graph.PutEdgesCapturingStorageEffects(items, ts, admission, strict)
+		return graph.PutEdgesCapturingStorageEffects(ctx, items, ts, admission, strict)
 	}
 	if strict {
 		outcomes, err := s.mutations.PutEdgesWithExpirationHLCOutcomesChecked(items, ts, admission)
@@ -213,9 +213,9 @@ func (s *Executor) applyGraphFirstEdgePuts(items []graphcache.EdgeItem[string], 
 	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), graphcache.EdgePutStorageEffects[string]{}, nil
 }
 
-func (s *Executor) applyGraphFirstEdgeDeletes(keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, graphcache.AppliedEdgeRemovals[string], error) {
+func (s *Executor) applyGraphFirstEdgeDeletes(ctx context.Context, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, graphcache.AppliedEdgeRemovals[string], error) {
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
-		return graph.DeleteEdgesCapturingRemovals(keys, ts, expiration, local)
+		return graph.DeleteEdgesCapturingRemovals(ctx, keys, ts, expiration, local)
 	}
 	if s.tombstoneTTL <= 0 {
 		if local {
@@ -266,7 +266,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 			return graphApplyResult{}, err
 		}
 		var err error
-		outcomes, effects, err = s.applyGraphFirstEdgePuts(items, ts, nil, false)
+		outcomes, effects, err = s.applyGraphFirstEdgePuts(ctx, items, ts, nil, false)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
@@ -333,7 +333,7 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 		}
 		var rows graphcache.DeleteOutcomes
 		var err error
-		rows, removals, err = s.applyGraphFirstEdgeDeletes(keys, ts, expiration, false)
+		rows, removals, err = s.applyGraphFirstEdgeDeletes(ctx, keys, ts, expiration, false)
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}

@@ -141,6 +141,17 @@ func (r RecoveryRows[K, V]) GetFloor(key FloorKey[K]) (Floor, bool, error) {
 	return r.rows.GetFloor(r.cut.snapshot, r.cut.generation, key)
 }
 
+// EdgeCausalFloors reads the D3 and D4 preimages from this recovery cut.
+func (r RecoveryRows[K, V]) EdgeCausalFloors(ctx context.Context, key EdgeKey[K]) (EdgeCausalFloors, error) {
+	return r.rows.ReadEdgeCausalFloors(ctx, r.cut, key)
+}
+
+// OldestVertexTombstoneDeadline reports the exact minimum on this recovery
+// cut and whether the ordered tombstone projection has been certified.
+func (r RecoveryRows[K, V]) OldestVertexTombstoneDeadline(ctx context.Context) (time.Time, bool, error) {
+	return r.cut.OldestVertexTombstoneDeadline(ctx)
+}
+
 // GetVertexMetadata reads liveness and HLC without hydrating the payload.
 func (r RecoveryRows[K, V]) GetVertexMetadata(key K) (VertexMetadata, bool, error) {
 	return r.rows.GetVertexMetadata(r.cut.snapshot, r.cut.generation, key)

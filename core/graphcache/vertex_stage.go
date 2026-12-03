@@ -56,6 +56,7 @@ type stagedVertexCausalUndo[S comparable] struct {
 
 	deadlines     map[S]time.Time
 	deadlineBytes uint64
+	durableD4     durableVertexTombstoneStats
 }
 
 func (u *stagedVertexDictionaryUndo[S]) capture(
@@ -167,6 +168,7 @@ func captureStagedVertexCausalUndo[S comparable, T any](
 	u.bytesHighWater = c.vertexCausalBytesHighWater
 	u.rejected = c.vertexCausalRejected
 	u.deadlineBytes = c.vertexTombstoneDeadlineBytes
+	u.durableD4 = c.durableVertexTombstones
 }
 
 func restoreStagedValues[K comparable, V any](
@@ -204,12 +206,13 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	c.vertexCausalRejected = u.rejected
 	for key := range u.hlcs {
 		if deadline, retained := u.deadlines[key]; retained {
-			c.vertexTombstoneDeadlines.upsert(key, deadline)
+			c.vertexTombstoneDeadlines.upsert(key, deadline, struct{}{})
 		} else {
 			c.vertexTombstoneDeadlines.remove(key)
 		}
 	}
 	c.vertexTombstoneDeadlineBytes = u.deadlineBytes
+	c.durableVertexTombstones = u.durableD4
 }
 
 // takeColdClockLocked consumes the committed watermark as prior membership
@@ -248,7 +251,7 @@ func (s *stagedVertexMutation[S, T]) applyPutLocked(
 				s.cache.recordVertexCausalBarrierWithIdentityLocked(item.Key, ts, coldClock)
 				s.cache.recordVertexHLCWithKnownClockLocked(item.Key, hlc.Timestamp{}, coldClock)
 			}
-			s.clearVertexTombstoneLocked(item.Key)
+			s.clearVertexTombstoneLocked(item.Key, before[item.Key].tombstone)
 			s.cache.releaseVertexBarrierPreimageLocked()
 		}
 	})
@@ -379,21 +382,22 @@ func (s *stagedVertexMutation[S, T]) setVertexTombstoneLocked(
 	if !ok {
 		return
 	}
-	before := knownIdentity || c.vertexHasCausalStateLocked(key)
-	c.setVertexTombstoneProjectionLocked(key, retained)
+	c.applyVertexTombstoneWithPreimageLocked(key, previous, retained, knownIdentity)
 	if !previous.matchesFloor(retained.floor()) {
-		c.trackVertexTombstoneEditLocked(key, retained)
+		c.trackVertexTombstoneEditLocked(key, previous.expiration, retained)
 	}
-	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
-func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S) {
+func (s *stagedVertexMutation[S, T]) clearVertexTombstoneLocked(key S, preimage graphstore.Floor) {
 	c := s.cache
-	present := c.dropVertexTombstoneProjectionLocked(key)
-	if present {
-		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
-		c.updateVertexCausalIdentityLocked(key, true, c.vertexHasCausalStateLocked(key))
+	previous := c.vertexTombstoneBeforeApplyLocked(key, preimage)
+	if previous.ts == (hlc.Timestamp{}) {
+		return
 	}
+	c.clearVertexTombstoneProjectionFromPreimageLocked(key, previous.expiration)
+	c.trackVertexTombstoneEditLocked(key, previous.expiration, tombstoneEntry{})
+	_, clocked := c.vertexHLC[key]
+	c.updateVertexCausalIdentityLocked(key, true, clocked || c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{}))
 }
 
 func (s *stagedVertexMutation[S, T]) rollbackLocked() {

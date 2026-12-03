@@ -138,7 +138,7 @@ func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, key
 		_, barrierEdited := c.vertexBarrierEdits[key]
 		_, tombstoneEdited := c.vertexTombstoneEdits[key]
 		_, tombstoneRetained := c.vertexTombstoneDeadlines.deadline(key)
-		tombstoneNeedsCut := c.readsSettledVertexTombstones() && tombstoneRetained && !tombstoneEdited
+		tombstoneNeedsCut := c.readsSettledVertexTombstones() && (tombstoneRetained || c.durableVertexTombstones.active) && !tombstoneEdited
 		if cut == nil && (slot.kind.requiresCut() || tombstoneNeedsCut || c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0 && !barrierEdited) {
 			cut, err = c.storage.read()
 			if err != nil {
@@ -180,7 +180,12 @@ func (c *GraphCache[S, T]) appliedVertexBeforeLocked(cut *graphstore.ReadView, k
 		before.tombstone, err = c.appliedVertexTombstoneFromCutLocked(cut, key)
 	} else {
 		before.barrier = committed.barrier
-		if barrier, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
+		if c.storage.tracksReplayVertexBarriers() {
+			before.barrier, err = c.appliedVertexBarrierFromCutLocked(cut, key)
+			if err != nil {
+				return storedVertexBefore{}, err
+			}
+		} else if barrier, overridden := c.appliedVertexBarrierOverrideLocked(key); overridden {
 			before.barrier = barrier
 		}
 		before.tombstone, err = c.appliedVertexTombstoneFromCommittedLocked(key, committed.tombstone)

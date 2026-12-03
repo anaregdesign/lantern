@@ -24,6 +24,12 @@ const (
 	VertexExpiryFamily   byte = 13
 )
 
+const (
+	VertexTombstoneDeadlineFamily       byte = 14
+	ContributionTombstoneDeadlineFamily byte = 15
+	EdgeTombstoneDeadlineFamily         byte = 16
+)
+
 type Header struct {
 	Domain     byte
 	Generation uint64

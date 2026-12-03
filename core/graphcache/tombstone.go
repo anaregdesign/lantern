@@ -36,10 +36,17 @@ func (c *GraphCache[S, T]) setVertexTombstoneWithIdentityLocked(key S, ts hlc.Ti
 	if !accepted {
 		return
 	}
-	c.installVertexTombstoneLocked(key, retained, knownIdentity)
+	c.applyVertexTombstoneWithPreimageLocked(key, previous, retained, knownIdentity)
 	if !previous.matchesFloor(retained.floor()) {
-		c.trackVertexTombstoneEditLocked(key, retained)
+		c.trackVertexTombstoneEditLocked(key, previous.expiration, retained)
 	}
+}
+
+func (c *GraphCache[S, T]) applyVertexTombstoneWithPreimageLocked(key S, previous, retained tombstoneEntry, knownIdentity bool) {
+	_, clocked := c.vertexHLC[key]
+	before := knownIdentity || previous.ts != (hlc.Timestamp{}) || clocked || c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{})
+	c.setVertexTombstoneProjectionFromPreimageLocked(key, previous.expiration, retained)
+	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
 // Recovery uses this projection path for already committed tombstone rows.
@@ -49,20 +56,23 @@ func (c *GraphCache[S, T]) installVertexTombstoneLocked(key S, retained tombston
 	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
+// edgeTombstoneLocked looks up the HLC and deadline from one applied entry.
+func (c *GraphCache[S, T]) edgeTombstoneLocked(key EdgeKey[S]) (tombstoneEntry, bool) {
+	entry, present := c.edgeTombstoneDeadlines.lookup(key)
+	return tombstoneEntry{ts: entry.value, expiration: entry.deadline}, present
+}
+
 // setEdgeTombstoneLocked records the latest retained Delete for an Edge.
 func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp, expiration time.Time) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
-	previous, found := c.edgeTombstones[key]
+	previous, found := c.edgeTombstoneLocked(key)
 	retained, ok := previous.replace(ts, expiration)
 	if !ok {
 		return
 	}
 	before := found || c.edgeHasCausalStateLocked(key)
-	if c.edgeTombstones == nil {
-		c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
-	}
-	c.edgeTombstones[key] = retained
-	c.trackEdgeTombstoneDeadlineLocked(key, retained.expiration)
+	c.edgeTombstoneDeadlines.upsert(key, retained.expiration, retained.ts)
+	c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, retained.expiration)
 	c.updateEdgeCausalIdentityLocked(key, before, true)
 }
 
@@ -258,45 +268,45 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 
 // DeleteEdgesHLC is the batch sibling of DeleteEdgeHLC.
 func (c *GraphCache[S, T]) DeleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) int {
-	n, _, _ := c.deleteEdgesHLC(keys, ts, expiration, false, false, nil)
+	n, _, _ := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, false, false, nil)
 	return n
 }
 
 // DeleteEdgesHLCChecked is the locally-originated sibling of DeleteEdgesHLC.
 // It reserves every newly-retained edge identity before deleting any edge.
 func (c *GraphCache[S, T]) DeleteEdgesHLCChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (int, error) {
-	n, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, false, nil)
+	n, _, err := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, true, false, nil)
 	return n, err
 }
 
 // DeleteEdgesHLCDecisions is the replication-safe, non-strict sibling of
 // DeleteEdgesHLCDecisionsChecked.
 func (c *GraphCache[S, T]) DeleteEdgesHLCDecisions(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) DeleteOutcomes {
-	_, outcomes, _ := c.deleteEdgesHLC(keys, ts, expiration, false, true, nil)
+	_, outcomes, _ := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, false, true, nil)
 	return outcomes
 }
 
 // DeleteEdgesHLCDecisionsChecked is the edge sibling of
 // DeleteVerticesHLCDecisionsChecked. Each input retains its acceptance and Existed bits.
 func (c *GraphCache[S, T]) DeleteEdgesHLCDecisionsChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (DeleteOutcomes, error) {
-	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, true, true, nil)
+	_, outcomes, err := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, true, true, nil)
 	return outcomes, err
 }
 
 // DeleteEdgesCapturingRemovals records the exact terminal buckets removed
 // by this graph-first Delete. A zero deadline selects the existing floor-free
 // Delete semantics, which do not compare HLC or install a D4 floor.
-func (c *GraphCache[S, T]) DeleteEdgesCapturingRemovals(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool) (DeleteOutcomes, AppliedEdgeRemovals[S], error) {
+func (c *GraphCache[S, T]) DeleteEdgesCapturingRemovals(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool) (DeleteOutcomes, AppliedEdgeRemovals[S], error) {
 	removals := EdgeWritesWithoutRemovals[S]()
 	if expiration.IsZero() {
-		_, outcomes := c.deleteEdges(keys, true, &removals)
-		return outcomes, removals, nil
+		_, outcomes, err := c.deleteEdges(ctx, keys, true, &removals)
+		return outcomes, removals, err
 	}
-	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, strict, true, &removals)
+	_, outcomes, err := c.deleteEdgesHLC(ctx, keys, ts, expiration, strict, true, &removals)
 	return outcomes, removals, err
 }
 
-func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
+func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
 	if len(keys) == 0 {
 		if withOutcomes {
 			return 0, DeleteOutcomes{}, nil
@@ -306,13 +316,16 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.applicationTime()
+	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals, now); err != nil {
+		return 0, nil, err
+	}
 	accepted := make([]EdgeKey[S], 0, len(keys))
 	var acceptedIndexes []int
 	if withOutcomes {
 		acceptedIndexes = make([]int, 0, len(keys))
 	}
 	for i, k := range keys {
-		if c.edgeWriteAllowedLockedAt(deleteWrite, k.Tail, k.Head, ts, now) {
+		if c.edgeAdmissionStateLocked(k, removals).transition(deleteWrite, ts, now) == installDelete {
 			accepted = append(accepted, k)
 			if withOutcomes {
 				acceptedIndexes = append(acceptedIndexes, i)
@@ -320,7 +333,7 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 		}
 	}
 	if strict && ts != (hlc.Timestamp{}) {
-		if err := c.checkEdgeCausalCapacityLocked(accepted); err != nil {
+		if err := c.checkEdgeCausalCapacityOnCutLocked(accepted, removals); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -334,6 +347,7 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 		if removed && removals != nil {
 			removals.record(k)
 		}
+		c.recordAppliedEdgeCausalEditLocked(k, removals)
 		if existed {
 			n++
 		}
@@ -508,23 +522,33 @@ func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
 			}
 		}
 	}
-	for k, t := range c.edgeTombstones {
-		if !t.expiration.IsZero() && !now.Before(t.expiration) {
-			if c.storage != nil {
-				c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: k.Tail, Head: k.Head})
-			}
-			c.clearEdgeTombstoneLocked(k.Tail, k.Head)
+	for c.edgeTombstoneDeadlines.Len() > 0 {
+		first := c.edgeTombstoneDeadlines.entries[0]
+		if first.deadline.IsZero() || now.Before(first.deadline) {
+			break
 		}
+		if c.storage != nil {
+			c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{
+				Kind: graphstore.EdgeTombstone, Tail: first.key.Tail, Head: first.key.Head,
+			})
+		}
+		c.clearEdgeTombstoneLocked(first.key.Tail, first.key.Head)
 	}
-	for k, t := range c.edgeContributionTombstones {
-		if !t.expiration.IsZero() && !now.Before(t.expiration) {
-			if c.storage != nil {
-				c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: k.Tail, Head: k.Head, ContribID: k.ContribID})
+	// A serving Contribution floor belongs to the checked physical expiry
+	// writer. The heap contains only unpublished overlays in that mode.
+	if !c.durableContributionTombstones.active {
+		for c.edgeContributionTombstones.Len() > 0 {
+			first := c.edgeContributionTombstones.entries[0]
+			if first.deadline.IsZero() || now.Before(first.deadline) {
+				break
 			}
-			c.clearEdgeContributionTombstoneLocked(k)
+			if c.storage != nil {
+				c.storage.pending.floors = append(c.storage.pending.floors, contributionDeleteFloor(first.key))
+			}
+			c.clearEdgeContributionTombstoneLocked(first.key)
 		}
 	}
 	c.edgeTombstoneDeadlines.shrink()
-	c.edgeContributionDeadlines.shrink()
+	c.edgeContributionTombstones.shrink()
 	c.vertexTombstoneDeadlines.shrink()
 }

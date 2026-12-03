@@ -3,7 +3,6 @@ package graphcache
 import (
 	"errors"
 	"iter"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
@@ -45,17 +44,14 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexTombstones               map[S]tombstoneEntry
 	vertexTombstoneEdits           map[S]tombstoneEntry
 	vertexDeadlinesOwnMembership   bool
-	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
-	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
-	vertexDeadlines                indexedCausalDeadlineHeap[S]
-	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S]]
-	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
+	edgeContributionTombstones     indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
+	durableContributionTombstones  durableContributionTombstones
+	vertexDeadlines                indexedCausalDeadlineHeap[S, struct{}]
+	durableVertexTombstones        durableVertexTombstoneStats
+	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S], hlc.Timestamp]
 	vertexDeadlineBytes            uint64
 	edgeDeadlineBytes              uint64
-	edgeContributionDeadlineBytes  uint64
 	edgeContributionTombstoneBytes uint64
-	oldestEdge                     time.Time
-	oldestEdgeContribution         time.Time
 
 	vertexBarriers     map[S]hlc.Timestamp
 	vertexBarrierEdits map[S]hlc.Timestamp
@@ -318,11 +314,11 @@ func (c *GraphCache[S, T]) canInstallSnapshotEdgeBucketLocked(key graphstore.Edg
 	}
 	for id := range sources {
 		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
-		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+		if _, retained := c.edgeContributionTombstoneLocked(contribution); retained {
 			return false
 		}
 	}
-	return true
+	return c.StorageError() == nil
 }
 
 func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
@@ -481,17 +477,14 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexTombstones:               c.vertexTombstones,
 		vertexTombstoneEdits:           c.vertexTombstoneEdits,
 		vertexDeadlinesOwnMembership:   c.vertexDeadlinesOwnMembership,
-		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
+		durableContributionTombstones:  c.durableContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
+		durableVertexTombstones:        c.durableVertexTombstones,
 		edgeDeadlines:                  c.edgeTombstoneDeadlines,
-		edgeContributionDeadlines:      c.edgeContributionDeadlines,
 		vertexDeadlineBytes:            c.vertexTombstoneDeadlineBytes,
 		edgeDeadlineBytes:              c.edgeTombstoneDeadlineBytes,
-		edgeContributionDeadlineBytes:  c.edgeContributionDeadlineBytes,
 		edgeContributionTombstoneBytes: c.edgeContributionTombstoneBytes,
-		oldestEdge:                     c.oldestEdgeTombstoneDeadline,
-		oldestEdgeContribution:         c.oldestEdgeContributionDeadline,
 
 		vertexBarriers:     c.vertexCausalBarriers,
 		vertexBarrierEdits: c.vertexBarrierEdits,
@@ -530,18 +523,15 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexTombstones = state.vertexTombstones
 	c.vertexTombstoneEdits = state.vertexTombstoneEdits
 	c.vertexDeadlinesOwnMembership = state.vertexDeadlinesOwnMembership
-	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
-	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)
+	c.durableContributionTombstones = state.durableContributionTombstones
+	c.contributionTombstonesPresent.Store(c.contributionTombstoneCountLocked() > 0)
 	c.vertexTombstoneDeadlines = state.vertexDeadlines
+	c.durableVertexTombstones = state.durableVertexTombstones
 	c.edgeTombstoneDeadlines = state.edgeDeadlines
-	c.edgeContributionDeadlines = state.edgeContributionDeadlines
 	c.vertexTombstoneDeadlineBytes = state.vertexDeadlineBytes
 	c.edgeTombstoneDeadlineBytes = state.edgeDeadlineBytes
-	c.edgeContributionDeadlineBytes = state.edgeContributionDeadlineBytes
 	c.edgeContributionTombstoneBytes = state.edgeContributionTombstoneBytes
-	c.oldestEdgeTombstoneDeadline = state.oldestEdge
-	c.oldestEdgeContributionDeadline = state.oldestEdgeContribution
 
 	c.vertexCausalBarriers = state.vertexBarriers
 	c.vertexBarrierEdits = state.vertexBarrierEdits

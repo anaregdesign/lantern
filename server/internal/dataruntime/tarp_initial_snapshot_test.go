@@ -1056,14 +1056,14 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 		t.Fatalf("nonempty Snapshot = direct %t, err %v", probe.installed, err)
 	}
 	check()
-	if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-		endpoint, found, err := rows.GetVertex(snap, gen, head)
+	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		endpoint, found, err := rows.GetVertex(view.Snapshot, view.Generation, head)
 		if err != nil || !found || endpoint.Value != nil || endpoint.HLC != (hlc.Timestamp{}) || !endpoint.Expiration.Equal(resetDeadline) {
 			t.Fatalf("implicit endpoint = %+v/%t/%v, want pointerless and deadline %v", endpoint, found, err, resetDeadline)
 		}
-		floor, found, err := rows.GetFloor(snap, gen, d4)
-		if err != nil || !found || floor != wantD4 {
-			t.Fatalf("ordinary reset changed endpoint D4 = %+v/%t/%v, want %+v", floor, found, err, wantD4)
+		floor, certified, err := rows.CertifiedVertexTombstone(ctx, view.Rows(), d4.Key)
+		if err != nil || !certified || floor != wantD4 {
+			t.Fatalf("selected endpoint D4 = %+v/certified=%t/%v, want %+v", floor, certified, err, wantD4)
 		}
 		return nil
 	}); err != nil {
@@ -2260,6 +2260,11 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	if _, err := receiver.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "deleted"}); err != nil {
 		t.Fatal(err)
 	}
+	receiver.WithTombstoneTTL(time.Nanosecond)
+	if _, err := receiver.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "seeded-expired-d4"}); err != nil {
+		t.Fatal(err)
+	}
+	receiver.WithTombstoneTTL(time.Hour)
 	writer.WithTombstoneTTL(time.Hour)
 	if _, err := writer.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "d4-victim"}); err != nil {
 		t.Fatal(err)
@@ -2282,6 +2287,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	floor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "deleted"}
+	elapsedFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "seeded-expired-d4"}
 	importedFloor := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "source-expired"}
 	importedD4 := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "d4-victim"}
 	var wireD4 *pb.SnapshotVertexTombstone
@@ -2296,6 +2302,9 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	priorFloor, found, err := rows.GetFloor(old.Snapshot, old.Generation, floor)
 	if err != nil || !found {
 		t.Fatalf("seeded D4 = %+v/%t/%v", priorFloor, found, err)
+	}
+	if got, found, err := rows.GetFloor(old.Snapshot, old.Generation, elapsedFloor); err != nil || !found || got.Expiration.After(time.Now()) {
+		t.Fatalf("old generation lacks its physically retained elapsed D4: %+v/%t/%v", got, found, err)
 	}
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -2332,7 +2341,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	}
 	activeGeneration, activeRevision := view.Generation, view.Revision
 	if err := view.Close(); err != nil || activeGeneration != old.Generation || activeRevision != old.Revision ||
-		receiver.LocalSeq(sourceID) != 0 || receiver.LocalSeq(targetID) != 2 {
+		receiver.LocalSeq(sourceID) != 0 || receiver.LocalSeq(targetID) != 3 {
 		t.Fatalf("canceled stage changed active generation/revision or origins: %d/%d, %v", activeGeneration, activeRevision, err)
 	}
 	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
@@ -2341,6 +2350,9 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	}
 	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "imported"); err != nil || found {
 		t.Fatalf("old pinned cut contains incoming Vertex: %t/%v", found, err)
+	}
+	if _, found, err := rows.GetFloor(old.Snapshot, old.Generation, elapsedFloor); err != nil || !found {
+		t.Fatalf("selected Snapshot changed the old D4 pin: %t/%v", found, err)
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
@@ -2353,7 +2365,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 				t.Fatalf("Vertex %q = %v, %v want %q", key, got, err, want)
 			}
 		}
-		if receiver.LocalSeq(sourceID) != 3 || receiver.LocalSeq(targetID) != 2 {
+		if receiver.LocalSeq(sourceID) != 3 || receiver.LocalSeq(targetID) != 3 {
 			t.Fatalf("seeded snapshot origins = %d/%d", receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
 		}
 		opts := search.MatchOptions{Mode: search.MatchAll}
@@ -2369,6 +2381,9 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 			t.Fatalf("received Delete left a Vertex: %v/%v", got, err)
 		}
 		if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			if _, found, err := rows.GetFloor(snap, gen, elapsedFloor); err != nil || found {
+				t.Fatalf("normalized selected graph preserved elapsed D4: %t/%v", found, err)
+			}
 			got, found, err := rows.GetFloor(snap, gen, floor)
 			if err != nil || !found || got != priorFloor {
 				t.Fatalf("inherited D4 = %+v/%t/%v, want %+v", got, found, err, priorFloor)
@@ -2492,7 +2507,7 @@ func TestTarpVertexSnapshotMergesSeededCutAndReopens(t *testing.T) {
 	checkReset := func() {
 		t.Helper()
 		got, err := receiver.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "imported", Head: "overlap"})
-		if err != nil || got.GetEdge().GetWeight() != 22 || receiver.LocalSeq(sourceID) != 7 || receiver.LocalSeq(targetID) != 4 {
+		if err != nil || got.GetEdge().GetWeight() != 22 || receiver.LocalSeq(sourceID) != 7 || receiver.LocalSeq(targetID) != 5 {
 			t.Fatalf("protected reset = %v/%v, origins=%d/%d", got, err, receiver.LocalSeq(sourceID), receiver.LocalSeq(targetID))
 		}
 		key := graphstore.EdgeKey[string]{Tail: "imported", Head: "overlap"}
@@ -4371,8 +4386,19 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	apply(source, 3, 1, vertex("keep", "older donor"), vertex("new", "imported"))
-	apply(target, 4, 2, vertex("keep", "newer resident"), vertex("receiver-only", "retained"))
+	expired := func(key string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Expiration: timestamppb.New(time.Unix(0, at).Add(-time.Minute))}
+	}
+	apply(source, 3, 1, vertex("keep", "older donor"), vertex("new", "imported"), expired("donor-d3"))
+	apply(target, 4, 2, vertex("keep", "newer resident"), vertex("receiver-only", "retained"), expired("receiver-d3"))
+	source.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := source.Executor().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "donor-d4"}); err != nil {
+		t.Fatal(err)
+	}
+	target.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := target.Executor().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "receiver-d4"}); err != nil {
+		t.Fatal(err)
+	}
 	old, err := target.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -4382,11 +4408,14 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
 		t.Fatal(err)
 	}
-	if len(sink.frames) != 4 || sink.frames[1].GetVertex() == nil || sink.frames[2].GetVertex() == nil {
+	if len(sink.frames) != 6 || sink.frames[1].GetVertexCausalBarrier().GetKey() != "donor-d3" ||
+		sink.frames[2].GetVertexTombstone().GetKey() != "donor-d4" ||
+		sink.frames[3].GetVertex() == nil || sink.frames[4].GetVertex() == nil {
 		t.Fatal("expected ordered baseline body")
 	}
+	donorD4 := sink.frames[2].GetVertexTombstone()
 	// A valid body with unordered Vertices must use the legacy replay.
-	sink.frames[1], sink.frames[2] = sink.frames[2], sink.frames[1]
+	sink.frames[3], sink.frames[4] = sink.frames[4], sink.frames[3]
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -4413,7 +4442,8 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	}
 	applier.onBegin = nil
 	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
-	if err != nil || probe.installed || result.Graph.Vertices != 2 || target.Executor().SnapshotRepairRequired() {
+	if err != nil || probe.installed || result.Graph != (replication.SnapshotGraphCounts{Vertices: 2, VertexCausalBarriers: 1, VertexTombstones: 1}) ||
+		target.Executor().SnapshotRepairRequired() {
 		t.Fatalf("unordered replay failed: result=%+v direct=%t error=%v", result, probe.installed, err)
 	}
 	rows, err := diskRows()
@@ -4427,6 +4457,32 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 			t.Fatalf("wrong selected sparse policy, census or frontier: %d", rt.graph.VertexCount())
 		}
 		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			for _, want := range []struct {
+				key   string
+				stamp hlc.Timestamp
+			}{
+				{"donor-d3", hlc.Timestamp{WallNs: at + 1, NodeID: hlc.NodeID{3}}},
+				{"receiver-d3", hlc.Timestamp{WallNs: at + 2, NodeID: hlc.NodeID{4}}},
+			} {
+				key := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: want.key}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, key)
+				if err != nil || !found || floor != (graphstore.Floor{HLC: want.stamp}) {
+					t.Fatalf("selected fallback D3 %q = %+v/%t/%v", want.key, floor, found, err)
+				}
+			}
+			for _, want := range []struct {
+				key    string
+				origin hlc.NodeID
+			}{{"donor-d4", hlc.NodeID{1}}, {"receiver-d4", hlc.NodeID{2}}} {
+				key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: want.key}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, key)
+				if err != nil || !found || floor.HLC.NodeID != want.origin {
+					t.Fatalf("selected fallback D4 %q = %+v/%t/%v", want.key, floor, found, err)
+				}
+				if want.key == "donor-d4" && !floor.Expiration.Equal(donorD4.GetExpiration().AsTime()) {
+					t.Fatal("unordered fallback changed the signed donor D4 deadline")
+				}
+			}
 			for _, want := range []struct {
 				key, value string
 				stamp      hlc.Timestamp

@@ -86,8 +86,10 @@ func (r *GraphVertexReplacement[K]) OnlyPermanentPayloadReplacements() bool {
 // The caller must supply a verified hidden graph normalized at the application
 // time. Shared Vertices must preserve liveness and clock membership. Added or
 // removed identities must be live on their respective cuts, isolated and free
-// of prior Vertex floors. A removal may supply its exact live Delete tombstone.
-// Other non-Vertex records must stay exact. A nil plan leaves normal recovery available.
+// of prior Vertex floors. A removal may supply its exact live Delete tombstone
+// and matching deadline projection row. Both cuts verify their projections,
+// and all other non-Vertex records must stay exact. A nil plan leaves normal
+// recovery available.
 func (r *Rows[K, V]) CompareGraphVertexReplacementShape(ctx context.Context, active, staged GenerationRows, at time.Time) (*GraphVertexReplacement[K], error) {
 	return r.compareGraphVertexReplacementShape(ctx, active, staged, at, nil)
 }
@@ -305,6 +307,10 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 	if at.IsZero() || !snapshotResetCutsMatch(active, staged) {
 		return nil, nil
 	}
+	stagedDeadlines, err := vertexDeadlineReady(ctx, staged.snapshot, staged.generation)
+	if err != nil {
+		return nil, err
+	}
 	var comparison graphVertexReplacementComparison[K]
 	plan := &comparison.plan
 	var removalFloors map[string]struct{}
@@ -345,14 +351,24 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 			if err != nil {
 				return false, err
 			}
-			if len(rawKey) > maxSnapshotVertexDescriptorKeyBytes-keyBytes {
+			cost := len(rawKey)
+			if stagedDeadlines {
+				cost += len(rawKey) + vertexDeadlineTimeBytes
+			}
+			if cost > maxSnapshotVertexDescriptorKeyBytes-keyBytes {
 				return false, ctx.Err()
 			}
-			keyBytes += len(rawKey)
+			keyBytes += cost
 			if removalFloors == nil {
 				removalFloors = make(map[string]struct{})
 			}
 			removalFloors[string(rawKey)] = struct{}{}
+			if stagedDeadlines {
+				// The exact companion is eligible only after both cuts pass
+				// projection verification below.
+				projectionKey := vertexDeadlineKey(staged.generation, rawKey, tombstone.Expiration)
+				removalFloors[string(projectionKey)] = struct{}{}
+			}
 		}
 		plan.removals = append(plan.removals, SnapshotVertexRemoval[K]{
 			Key: old.entry.Key, Expiration: before.Expiration, Clocked: before.HLC != (hlc.Timestamp{}), Tombstone: tombstone,
@@ -433,6 +449,12 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 		if ok, err := remove(); !ok {
 			return nil, err
 		}
+	}
+	if err := verifyVertexDeadlines(ctx, active.snapshot, active.generation, active.hidden); err != nil {
+		return nil, err
+	}
+	if err := verifyVertexDeadlines(ctx, staged.snapshot, staged.generation, staged.hidden); err != nil {
+		return nil, err
 	}
 	comparison.removalFloors = removalFloors
 	return &comparison, nil

@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -12,6 +13,17 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// Existing storage GC tests exercise the effects and observations of one
+// complete sweep. Drive the production turns directly with no clock waits.
+func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance func(func() error) error, now time.Time) (int, int, int, error) {
+	for {
+		result, err := c.reclaimOnlineStorageTurn(ctx, maintenance, now, onlineExpiryTurnPages)
+		if err != nil || !result.more {
+			return result.vertices, result.edges, result.dangling, err
+		}
+	}
+}
+
 func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 	for _, online := range []bool{false, true} {
 		name := "Standalone"
@@ -19,6 +31,140 @@ func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 			name = "Online"
 		}
 		t.Run(name, func(t *testing.T) { testStorageExpirySurvivesClockRollback(t, online) })
+	}
+}
+
+func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
+	for _, scenario := range []struct {
+		name                  string
+		rollback, replaceBase bool
+	}{
+		{name: "Frozen cutoff"},
+		{name: "Wall clock rollback", rollback: true},
+		{name: "Generation change before structural work", replaceBase: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := time.Unix(7000, 0).UTC()
+			early, late := base.Add(time.Minute), base.Add(2*time.Minute)
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for i := range 130 {
+					row := graphstore.Vertex[string]{Value: "value"}
+					switch i {
+					case 0:
+						row.Expiration = early
+					case 129:
+						row.Expiration = late
+					}
+					if err := rows.PutVertex(w, gen, fmt.Sprintf("%03d", i), row); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			now := base
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.RestoreStorage(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			readPresent := func(key string) bool {
+				t.Helper()
+				var present bool
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					_, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+					present = found
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return present
+			}
+			first, resumed := early, late
+			if scenario.rollback {
+				first, resumed = late, early
+			}
+			maintenance := func(commit func() error) error { return commit() }
+			if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, first, 1); err != nil || !turn.more {
+				t.Fatalf("first turn = %+v, %v", turn, err)
+			}
+			if readPresent("000") || !readPresent("129") || graph.VertexCount() != 129 {
+				t.Fatal("one page did not yield between the two deadlines")
+			}
+			if scenario.replaceBase {
+				for !graph.storage.onlineExpiry.cursor.Done() {
+					if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, first, 1); err != nil || !turn.more {
+						t.Fatalf("primary turn completed the structural phase: %+v, %v", turn, err)
+					}
+				}
+				old := graph.storage.onlineExpiry.cursor.Generation()
+				target, err := db.BeginGeneration()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer target.Abort()
+				if err := graph.WriteStorageGeneration(ctx, rows, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := target.Publish(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+				graph.EquivalentStorageGenerationPublished()
+				if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, resumed, 1); err != nil || !turn.more {
+					t.Fatalf("replaced base used a stale completed cursor: %+v, %v", turn, err)
+				}
+				if cursor := graph.storage.onlineExpiry.cursor; cursor.Generation() == old || cursor.Generation() != target.ID() || cursor.Done() {
+					t.Fatalf("primary scan did not restart on generation %d: %+v", target.ID(), cursor)
+				}
+			}
+			pause, stop := context.WithCancel(ctx)
+			stop()
+			if _, err := graph.reclaimOnlineStorageTurn(pause, maintenance, resumed, 1); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled turn = %v", err)
+			}
+
+			// A policy worker restart must continue promptly despite the long
+			// regular interval. Only the completed sweep reports its effects.
+			now = resumed
+			watchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			graph.SetStorageMaintenance(maintenance)
+			var expired, ticks int
+			graph.SetGCHooks(func(kind string, n int) {
+				if kind == "vertex" {
+					expired += n
+				}
+			}, func(time.Duration) {
+				ticks++
+				cancel()
+			})
+			graph.Watch(watchCtx, time.Hour)
+			if expired != 1 || ticks != 1 || !readPresent("129") || graph.hasPendingOnlineExpiry() {
+				t.Fatalf("resumed sweep: expired=%d ticks=%d", expired, ticks)
+			}
+			if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, late); err != nil || vertices != 1 || readPresent("129") {
+				t.Fatalf("next sweep did not reclaim the late deadline: vertices=%d err=%v", vertices, err)
+			}
+		})
 	}
 }
 
@@ -725,6 +871,11 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Helper()
 				c := NewGraphCacheWithStaging[string, string](0)
 				c.applicationClock = func() time.Time { return now }
+				if mode != "standalone" {
+					if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				view, err := db.Read()
 				if err != nil {
 					t.Fatal(err)
@@ -742,6 +893,11 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				if mode != "standalone" && c.vertexCausalBarriers != nil {
 					t.Fatal("serving recovery materialized the settled barrier")
 				}
+				if mode != "standalone" {
+					if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				return c
 			}
 			c := restore(db)
@@ -758,6 +914,14 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Fatal("fixture did not recover the acknowledged Vertex without a resident clock")
 			}
 			before := c.CausalMetadataStats()
+			applied := c.AppliedVertexTombstoneWitness()
+			if applied.Certified() != (mode != "standalone") {
+				t.Fatalf("unexpected D4 ownership for %s", mode)
+			}
+			if applied.Certified() && (!c.durableVertexTombstones.active || c.durableVertexTombstones.count != 3 ||
+				c.vertexTombstoneDeadlines.entries != nil || c.vertexTombstoneDeadlines.positions != nil) {
+				t.Fatal("certified D4 restored per-row deadline state")
+			}
 			if before.VertexEntries != 3 || !before.OldestVertexRetentionDeadline.Equal(d4Deadline) {
 				t.Fatalf("initial causal stats = %+v", before)
 			}
@@ -765,6 +929,9 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 				t.Helper()
 				if got := c.CausalMetadataStats(); got != before {
 					t.Fatalf("rejected expiry changed causal stats: %+v → %+v", before, got)
+				}
+				if got := c.AppliedVertexTombstoneWitness(); got != applied {
+					t.Fatal("uncommitted expiry changed the applied D4 witness")
 				}
 				if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 					got, found, err := rows.GetFloor(snap, gen, key)
@@ -811,12 +978,27 @@ func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 
 			now = d4Deadline.Add(-time.Second)
 			after := c.CausalMetadataStats()
+			if applied.Certified() {
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					want, err := view.VertexTombstoneWitness(ctx)
+					if err != nil || want == applied || c.AppliedVertexTombstoneWitness() != want {
+						t.Fatalf("committed expiry D4 publication = %+v, want %+v/%v", c.AppliedVertexTombstoneWitness(), want, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if mode != "standalone" && c.vertexCausalBarriers != nil {
 				t.Fatal("D4 expiry materialized the surviving settled D3")
 			}
 			if after.VertexEntries != 2 || !after.OldestVertexRetentionDeadline.IsZero() ||
 				after.VertexEntriesHighWater != before.VertexEntriesHighWater || c.VertexHLCCount() != 0 {
 				t.Fatalf("expiry removed the surviving cold causal membership: %+v", after)
+			}
+			if applied.Certified() && (c.durableVertexTombstones.count != 0 ||
+				c.vertexTombstoneDeadlines.entries != nil || c.vertexTombstoneDeadlines.positions != nil) {
+				t.Fatal("certified D4 expiry retained heap membership")
 			}
 			if old, found, err := rows.GetFloor(pin.Snapshot, pin.Generation, key); err != nil || !found || old != tombstone {
 				t.Fatalf("prior pin lost original D4: %+v/%t/%v", old, found, err)
@@ -898,9 +1080,17 @@ func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
 		}
 		for i, want := range []struct{ backlog, edges int }{{2, 2}, {1, 1}, {0, 1}} {
 			var stats GCSweepStats
-			zero, dangling, err := graph.reclaimStoredStructuralEdges(ctx, unexpectedWrite, time.Unix(100, 0), &stats)
-			if err != nil || zero != 0 || dangling != 0 || stats.BacklogTails != want.backlog || stats.ScannedTails != 1 || stats.ScannedEdges != want.edges {
-				t.Fatalf("step %d: stats %+v, pruned %d/%d, err %v", i, stats, zero, dangling, err)
+			for {
+				zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, unexpectedWrite, time.Unix(100, 0), &stats)
+				if err != nil || zero != 0 || dangling != 0 {
+					t.Fatalf("step %d: pruned %d/%d, err %v", i, zero, dangling, err)
+				}
+				if !more {
+					break
+				}
+			}
+			if stats.BacklogTails != want.backlog || stats.ScannedTails != 1 || stats.ScannedEdges != want.edges {
+				t.Fatalf("step %d: stats %+v", i, stats)
 			}
 		}
 	}
@@ -914,4 +1104,256 @@ func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
 		}
 	}
 	t.Run("CertifiedWithoutDescriptors", check)
+}
+
+func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const largeTail = structuralExpiryTurnEdges + 7
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i := range largeTail {
+			key := graphstore.EdgeKey[string]{Tail: "a", Head: fmt.Sprintf("%04d", i)}
+			if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
+				return err
+			}
+		}
+		last := graphstore.EdgeKey[string]{Tail: "z", Head: "last"}
+		return putTestResetEdge(rows, w, gen, last, graphstore.Edge{}, graphstore.Source{Weight: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.RestoreStorage(ctx, rows, view), view.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	maintenance := func(apply func() error) error { return apply() }
+	now := time.Unix(100, 0)
+	for _, budget := range []int{0, 1} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			graph.SetGCEdgeBudget(budget)
+			wantEdges := largeTail + 1
+			if budget > 0 {
+				wantEdges = largeTail
+			}
+			var scanned int
+			var yielded bool
+			for turns := 0; ; turns++ {
+				if turns > largeTail+20 {
+					t.Fatal("structural sweep did not finish")
+				}
+				result, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, now, onlineExpiryTurnPages)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stats GCSweepStats
+				if result.more {
+					stats = graph.storage.onlineExpiry.stats
+					yielded = yielded || stats.ScannedEdges > 0
+				} else {
+					stats = graph.gcLastSweep
+				}
+				if step := stats.ScannedEdges - scanned; step < 0 || step > structuralExpiryTurnEdges {
+					t.Fatalf("turn %d scanned %d Edge rows", turns, step)
+				}
+				scanned = stats.ScannedEdges
+				if !result.more {
+					if !yielded || scanned != wantEdges || stats.ZeroRemoved != 0 || stats.DanglingRemoved != 0 {
+						t.Fatalf("completed structural sweep = %+v, yielded=%v", stats, yielded)
+					}
+					if budget > 0 && (stats.ScannedTails != 1 || stats.BacklogTails != 1) {
+						t.Fatalf("continuation counted the same tail twice: %+v", stats)
+					}
+					break
+				}
+			}
+			if budget > 0 {
+				if _, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil {
+					t.Fatal(err)
+				}
+				stats := graph.gcLastSweep
+				if stats.ScannedTails != 1 || stats.ScannedEdges != 1 || stats.BacklogTails != 0 {
+					t.Fatalf("next tail = %+v", stats)
+				}
+			}
+		})
+	}
+}
+
+func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
+	for _, route := range []string{"primary", "structural", "startup"} {
+		t.Run(route, func(t *testing.T) {
+			for _, test := range []struct {
+				name             string
+				header, barrier  int64
+				tombstone, drift bool
+				wantBarrier      int64
+			}{
+				{name: "transfer watermark", header: 5, barrier: 2, tombstone: true, wantBarrier: 5},
+				{name: "keep newer barrier", header: 5, barrier: 7, tombstone: true, wantBarrier: 7},
+				{name: "keep barrier at zero watermark", barrier: 7, tombstone: true, wantBarrier: 7},
+				{name: "zero watermark and floors"},
+				{name: "refuse D3 drift", header: 5, barrier: 2, tombstone: true, drift: true},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					ctx := t.Context()
+					db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = db.Close() })
+					rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					start := time.Unix(1200, 0).UTC()
+					expires := start.Add(time.Minute)
+					key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+					barrierKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+					tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+					stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+					header := graphstore.Edge{HLC: stamp(test.header), LastOrdinal: 11}
+					source := graphstore.Source{HLC: header.HLC, Weight: 1, Expiration: expires}
+					if route == "structural" {
+						source.Weight, source.Expiration = 0, time.Time{}
+					}
+					var tombstone graphstore.Floor
+					if test.tombstone {
+						tombstone = graphstore.Floor{HLC: stamp(3), Expiration: expires.Add(time.Hour)}
+					}
+					update := func(f func(uint64, graphstore.Writer) error) {
+						t.Helper()
+						if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+							return f(gen, writer)
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					update(func(gen uint64, w graphstore.Writer) error {
+						if test.barrier != 0 {
+							if err := rows.PutFloor(w, gen, barrierKey, graphstore.Floor{HLC: stamp(test.barrier)}); err != nil {
+								return err
+							}
+						}
+						if test.tombstone {
+							if err := rows.PutFloor(w, gen, tombstoneKey, tombstone); err != nil {
+								return err
+							}
+						}
+						return errors.Join(
+							rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+							rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+							putTestResetEdge(rows, w, gen, key, header, source),
+							rows.MarkSourceOrder(w, gen),
+						)
+					})
+					if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+						t.Fatal(err)
+					}
+					old, err := db.Read()
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = old.Close() })
+					graph := NewGraphCacheWithStaging[string, string](time.Hour)
+					graph.applicationClock = func() time.Time { return start }
+					if route == "startup" {
+						graph.applicationClock = func() time.Time { return expires }
+					}
+					if err := graph.RestoreGraphOnlyStorageForServing(ctx, rows, old); err != nil {
+						t.Fatal(err)
+					}
+					if route != "startup" {
+						if err := graph.CompleteStorageRecovery(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if test.drift {
+						update(func(gen uint64, w graphstore.Writer) error {
+							return rows.PutFloor(w, gen, barrierKey, graphstore.Floor{HLC: stamp(9)})
+						})
+					}
+					if route == "startup" {
+						err = graph.CompleteStorageRecovery(ctx)
+					} else {
+						_, _, _, err = graph.reclaimOnlineStorage(ctx, func(commit func() error) error { return commit() }, expires)
+					}
+					if test.drift {
+						if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+							t.Fatalf("unowned reclamation = %v, storage fault %v", err, graph.StorageError())
+						}
+					} else {
+						if err != nil {
+							t.Fatal(err)
+						}
+						if graph.edges.bucket(key.Tail, key.Head) != nil {
+							t.Fatal("the retired Edge remains in the applied graph")
+						}
+						wantEntries := 1
+						if test.wantBarrier == 0 && !test.tombstone {
+							wantEntries = 0
+						}
+						if stats := graph.CausalMetadataStats(); stats.EdgeEntries != wantEntries ||
+							!stats.OldestEdgeRetentionDeadline.Equal(tombstone.Expiration) {
+							t.Fatalf("causal union after retirement = %+v", stats)
+						}
+					}
+					check := func(view *graphstore.ReadView, present bool, barrier int64) error {
+						t.Helper()
+						got, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
+						want := edgeCausalPreimage{
+							present: present, barrier: stamp(barrier),
+							tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration},
+						}
+						if present {
+							want.header = header
+						}
+						if err != nil || !got.equal(want) {
+							t.Fatalf("Edge cut = %+v, %v, want %+v", got, err, want)
+						}
+						return nil
+					}
+					if err := check(old, true, test.barrier); err != nil {
+						t.Fatal(err)
+					}
+					before, present, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{})
+					if err != nil || !present || !before.Equal(source) {
+						t.Fatalf("old read pin lost the original Source: %+v/%t/%v", before, present, err)
+					}
+					if err := db.WithReadView(func(view *graphstore.ReadView) error {
+						if test.drift {
+							if route == "structural" {
+								got, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+								if err != nil || !present || !got.Equal(source) {
+									t.Fatalf("rejected structural writer removed its Source: %+v/%t/%v", got, present, err)
+								}
+							}
+							return check(view, true, 9)
+						}
+						return check(view, false, test.wantBarrier)
+					}); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		})
+	}
 }

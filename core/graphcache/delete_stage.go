@@ -24,12 +24,14 @@ type stagedEdgeDelete[S comparable, T any] struct {
 	expireAt time.Time
 	applied  bool
 	stored   *storedEdgeDeletes[S]
+	fallback AppliedEdgeRemovals[S]
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
 	key          EdgeKey[S]
 	before       *weight
 	after        *weight
+	causalBefore edgeCausalPreimage
 	tailID       vertexID
 	headID       vertexID
 	removedIndex bool
@@ -59,39 +61,36 @@ type stagedEdgeDeleteUndo[S comparable] struct {
 	dictFree         []vertexID
 	retiredEndpoints []retiredEdgeEndpoint[S]
 
-	tombstoneMap   map[EdgeKey[S]]tombstoneEntry
-	tombstones     map[EdgeKey[S]]stagedValue[tombstoneEntry]
-	barrierMap     map[EdgeKey[S]]hlc.Timestamp
-	barriers       map[EdgeKey[S]]stagedValue[hlc.Timestamp]
-	usageCount     int
-	usageBytes     uint64
-	highWater      int
-	bytesHigh      uint64
-	deadlines      stagedIndexedDeadlineUndo[EdgeKey[S]]
-	deadlineBytes  uint64
-	oldestDeadline time.Time
+	barrierMap    map[EdgeKey[S]]hlc.Timestamp
+	barriers      map[EdgeKey[S]]stagedValue[hlc.Timestamp]
+	usageCount    int
+	usageBytes    uint64
+	highWater     int
+	bytesHigh     uint64
+	deadlines     stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp]
+	deadlineBytes uint64
 }
 
 // stagedIndexedDeadlineUndo records only heap paths touched by this batch.
 // The indexed heap has one entry per key, so an upsert/remove performs at
 // most O(log retained tombstones) swaps without rebuilding unrelated entries.
-type stagedIndexedDeadlineUndo[K comparable] struct {
-	entries   []causalDeadlineEntry[K]
+type stagedIndexedDeadlineUndo[K comparable, V comparable] struct {
+	entries   []causalDeadlineEntry[K, V]
 	positions map[K]int
 	peak      int
-	cells     map[int]causalDeadlineEntry[K]
+	cells     map[int]causalDeadlineEntry[K, V]
 	keys      map[K]stagedValue[int]
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) capture(h *indexedCausalDeadlineHeap[K]) {
+func (u *stagedIndexedDeadlineUndo[K, V]) capture(h *indexedCausalDeadlineHeap[K, V]) {
 	u.entries = h.entries
 	u.positions = h.positions
 	u.peak = h.peak
-	u.cells = make(map[int]causalDeadlineEntry[K])
+	u.cells = make(map[int]causalDeadlineEntry[K, V])
 	u.keys = make(map[K]stagedValue[int])
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) touchCell(index int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) touchCell(index int) {
 	if index >= len(u.entries) {
 		return
 	}
@@ -100,14 +99,14 @@ func (u *stagedIndexedDeadlineUndo[K]) touchCell(index int) {
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) touchKey(key K) {
+func (u *stagedIndexedDeadlineUndo[K, V]) touchKey(key K) {
 	if _, seen := u.keys[key]; !seen {
 		pos, ok := u.positions[key]
 		u.keys[key] = stagedValue[int]{pos, ok}
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) swap(h *indexedCausalDeadlineHeap[K], i, j int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) swap(h *indexedCausalDeadlineHeap[K, V], i, j int) {
 	u.touchCell(i)
 	u.touchCell(j)
 	u.touchKey(h.entries[i].key)
@@ -117,7 +116,7 @@ func (u *stagedIndexedDeadlineUndo[K]) swap(h *indexedCausalDeadlineHeap[K], i, 
 	h.positions[h.entries[j].key] = j
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) up(h *indexedCausalDeadlineHeap[K], index int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) up(h *indexedCausalDeadlineHeap[K, V], index int) {
 	for index > 0 {
 		parent := (index - 1) / 2
 		if !h.Less(index, parent) {
@@ -128,7 +127,7 @@ func (u *stagedIndexedDeadlineUndo[K]) up(h *indexedCausalDeadlineHeap[K], index
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) down(h *indexedCausalDeadlineHeap[K], index int) bool {
+func (u *stagedIndexedDeadlineUndo[K, V]) down(h *indexedCausalDeadlineHeap[K, V], index int) bool {
 	start := index
 	for {
 		left := 2*index + 1
@@ -148,17 +147,22 @@ func (u *stagedIndexedDeadlineUndo[K]) down(h *indexedCausalDeadlineHeap[K], ind
 	return index != start
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) fix(h *indexedCausalDeadlineHeap[K], index int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) fix(h *indexedCausalDeadlineHeap[K, V], index int) {
 	if !u.down(h, index) {
 		u.up(h, index)
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) upsert(h *indexedCausalDeadlineHeap[K], key K, deadline time.Time) bool {
+func (u *stagedIndexedDeadlineUndo[K, V]) upsert(h *indexedCausalDeadlineHeap[K, V], key K, deadline time.Time, value V) bool {
 	if index, ok := h.positions[key]; ok {
-		if !h.entries[index].deadline.Equal(deadline) {
+		entry := &h.entries[index]
+		changedDeadline := !entry.deadline.Equal(deadline)
+		if changedDeadline || entry.value != value {
 			u.touchCell(index)
-			h.entries[index].deadline = deadline
+			entry.value = value
+		}
+		if changedDeadline {
+			entry.deadline = deadline
 			u.fix(h, index)
 		}
 		return false
@@ -168,7 +172,7 @@ func (u *stagedIndexedDeadlineUndo[K]) upsert(h *indexedCausalDeadlineHeap[K], k
 	}
 	u.touchKey(key)
 	h.positions[key] = len(h.entries)
-	h.entries = append(h.entries, causalDeadlineEntry[K]{key: key, deadline: deadline})
+	h.entries = append(h.entries, causalDeadlineEntry[K, V]{key: key, deadline: deadline, value: value})
 	if len(h.entries) > h.peak {
 		h.peak = len(h.entries)
 	}
@@ -176,7 +180,7 @@ func (u *stagedIndexedDeadlineUndo[K]) upsert(h *indexedCausalDeadlineHeap[K], k
 	return true
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) remove(h *indexedCausalDeadlineHeap[K], key K) bool {
+func (u *stagedIndexedDeadlineUndo[K, V]) remove(h *indexedCausalDeadlineHeap[K, V], key K) bool {
 	index, ok := h.positions[key]
 	if !ok {
 		return false
@@ -188,7 +192,7 @@ func (u *stagedIndexedDeadlineUndo[K]) remove(h *indexedCausalDeadlineHeap[K], k
 	u.touchCell(last)
 	u.touchKey(key)
 	delete(h.positions, key)
-	var zero causalDeadlineEntry[K]
+	var zero causalDeadlineEntry[K, V]
 	h.entries[last] = zero
 	if last == 0 {
 		h.entries = nil
@@ -203,7 +207,7 @@ func (u *stagedIndexedDeadlineUndo[K]) remove(h *indexedCausalDeadlineHeap[K], k
 	return true
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) restore(h *indexedCausalDeadlineHeap[K]) {
+func (u *stagedIndexedDeadlineUndo[K, V]) restore(h *indexedCausalDeadlineHeap[K, V]) {
 	for index, old := range u.cells {
 		u.entries[index] = old
 	}
@@ -252,17 +256,16 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	if stored {
 		err = stage.planStoredDeletes(ctx, keys, now)
 	} else {
-		err = stage.planCacheDeletes(keys, now)
+		err = stage.prepareFallbackCausalEditsLocked(ctx, keys, now)
+		if err == nil {
+			err = stage.planCacheDeletes(keys, now)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
-		accepted := make([]EdgeKey[S], len(stage.plans))
-		for i, plan := range stage.plans {
-			accepted[i] = plan.key
-		}
-		if err := c.checkEdgeCausalCapacityLocked(accepted); err != nil {
+		if err := stage.checkCausalCapacityLocked(); err != nil {
 			return nil, err
 		}
 	}
@@ -289,7 +292,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 // A staged Delete owns only the retained buckets its accepted plans removed.
 // An accepted floor-only operation does not claim an unrelated primary row.
 func (stage *stagedEdgeDelete[S, T]) storageRemovals() storageRemovals[S] {
-	removals := storageRemovals[S]{edge: EdgeWritesWithoutRemovals[S]()}
+	removals := storageRemovals[S]{edge: stage.fallback}
 	if stage.cache.storage == nil {
 		return removals
 	}
@@ -301,11 +304,30 @@ func (stage *stagedEdgeDelete[S, T]) storageRemovals() storageRemovals[S] {
 	return removals
 }
 
+func (stage *stagedEdgeDelete[S, T]) plannedKeys() []EdgeKey[S] {
+	keys := make([]EdgeKey[S], 0, len(stage.plans))
+	for _, plan := range stage.plans {
+		keys = append(keys, plan.key)
+	}
+	return keys
+}
+
+func (stage *stagedEdgeDelete[S, T]) prepareFallbackCausalEditsLocked(ctx context.Context, keys []EdgeKey[S], now time.Time) error {
+	stage.fallback = EdgeWritesWithoutRemovals[S]()
+	return stage.cache.prepareAppliedEdgeCausalEditsLocked(ctx, keys, &stage.fallback, now)
+}
+
 func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now time.Time) error {
 	c, ts := stage.cache, stage.ts
 	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
 	for i, key := range keys {
-		if !c.edgeWriteAllowedLockedAt(deleteWrite, key.Tail, key.Head, ts, now) {
+		var causal causalState
+		if before, settled := stage.fallback.settledPreimage(key); settled {
+			causal = before.state()
+		} else {
+			causal = c.edgeCausalStateLocked(key.Tail, key.Head)
+		}
+		if causal.transition(deleteWrite, ts, now) != installDelete {
 			continue
 		}
 		stage.outcomes[i].Accepted = true
@@ -386,8 +408,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	}
 	u.headIndexes = make(map[vertexID]*headIndex)
 	u.dictRefs = make(map[vertexID]stagedDictRef[S])
-	u.tombstoneMap = c.edgeTombstones
-	u.tombstones = make(map[EdgeKey[S]]stagedValue[tombstoneEntry], len(s.plans))
 	u.barrierMap = c.edgeCausalBarriers
 	u.barriers = make(map[EdgeKey[S]]stagedValue[hlc.Timestamp], len(s.plans))
 	u.usageCount = c.edgeCausalIdentityCount
@@ -396,7 +416,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	u.bytesHigh = c.edgeCausalBytesHighWater
 	u.deadlines.capture(&c.edgeTombstoneDeadlines)
 	u.deadlineBytes = c.edgeTombstoneDeadlineBytes
-	u.oldestDeadline = c.oldestEdgeTombstoneDeadline
 
 	d := c.dict
 	if d != nil {
@@ -405,8 +424,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	}
 	for _, plan := range s.plans {
 		key := plan.key
-		v, ok := c.edgeTombstones[key]
-		u.tombstones[key] = stagedValue[tombstoneEntry]{v, ok}
 		b, ok := c.edgeCausalBarriers[key]
 		u.barriers[key] = stagedValue[hlc.Timestamp]{b, ok}
 		if plan.before == nil {
@@ -452,16 +469,13 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 		}
 	}()
 	c := s.cache
-	ts, expiration := s.ts, s.expireAt
 	for _, plan := range s.plans {
-		key := plan.key
-		before := c.edgeHasFloorsLocked(key) || plan.before.lastPutTimestamp() != (hlc.Timestamp{})
-		if retained, stamp := c.edgeTombstones[key].replace(ts, expiration); stamp {
-			if c.edgeTombstones == nil {
-				c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
-			}
-			c.edgeTombstones[key] = retained
-			s.stageDeadlineLocked(key, retained.expiration)
+		before := plan.causalBefore
+		var after edgeCausalPreimage
+		if s.stored == nil {
+			after = before.afterDelete(plan.after, s.ts, s.expireAt)
+		} else {
+			after = s.stored.edits[plan.key].causal.after
 		}
 		if plan.before != nil {
 			if plan.after == nil {
@@ -488,29 +502,10 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				}()
 			}
 		}
-		if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
-			delete(c.edgeCausalBarriers, key)
-			if len(c.edgeCausalBarriers) == 0 {
-				c.edgeCausalBarriers = nil
-			}
-		}
-		after := c.edgeHasFloorsLocked(key) || plan.after.lastPutTimestamp() != (hlc.Timestamp{})
-		c.updateEdgeCausalIdentityLocked(key, before, after)
+		c.applyEdgeCausalOverlayWithUndoLocked(plan.key, edgeCausalOverlay{before: before, after: after}, &s.undo.deadlines)
+		c.recordAppliedEdgeCausalEditLocked(plan.key, &s.fallback)
 	}
 	complete = true
-}
-
-func (s *stagedEdgeDelete[S, T]) stageDeadlineLocked(key EdgeKey[S], deadline time.Time) {
-	c := s.cache
-	if deadline.IsZero() {
-		if s.undo.deadlines.remove(&c.edgeTombstoneDeadlines, key) {
-			c.edgeTombstoneDeadlineBytes -= causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
-		}
-	} else if s.undo.deadlines.upsert(&c.edgeTombstoneDeadlines, key, deadline) {
-		c.edgeTombstoneDeadlineBytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
-		c.updateEdgeCausalBytesHighWaterLocked()
-	}
-	c.refreshOldestEdgeTombstoneDeadlineLocked()
 }
 
 // rollbackLocked restores the exact logical state captured before applyLocked.
@@ -523,19 +518,6 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	}
 	c := s.cache
 	u := &s.undo
-	for key, old := range u.tombstones {
-		if old.set {
-			if c.edgeTombstones == nil {
-				c.edgeTombstones = u.tombstoneMap
-			}
-			c.edgeTombstones[key] = old.value
-		} else {
-			delete(c.edgeTombstones, key)
-		}
-	}
-	if u.tombstoneMap == nil {
-		c.edgeTombstones = nil
-	}
 	for key, old := range u.barriers {
 		if old.set {
 			if c.edgeCausalBarriers == nil {
@@ -555,7 +537,6 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	c.edgeCausalBytesHighWater = u.bytesHigh
 	u.deadlines.restore(&c.edgeTombstoneDeadlines)
 	c.edgeTombstoneDeadlineBytes = u.deadlineBytes
-	c.oldestEdgeTombstoneDeadline = u.oldestDeadline
 
 	if c.dict != nil {
 		d := c.dict

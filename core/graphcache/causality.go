@@ -182,7 +182,7 @@ func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, exp
 
 func (c *GraphCache[S, T]) applyEdgePutLocked(item EdgeItem[S], ts hlc.Timestamp, now time.Time, revivals *EdgeEndpointRevivals[S], omitted omittedEdgeEndpoints[S], removals *AppliedEdgeRemovals[S]) PutOutcome {
 	tail, head := item.Tail, item.Head
-	state := c.edgeCausalStateLocked(tail, head)
+	state := c.edgeAdmissionStateLocked(EdgeKey[S]{Tail: tail, Head: head}, removals)
 	effect := state.transition(putWriteAt(item.Expiration, item.CausalBarrier, now), ts, now)
 	switch effect {
 	case installPayload:
@@ -230,7 +230,12 @@ func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Tim
 }
 
 func (c *GraphCache[S, T]) vertexCausalStateLocked(key S) causalState {
-	return causalState{watermark: c.vertexHLC[key], barrier: c.vertexBarrierForApplyLocked(key), tombstone: c.vertexTombstones[key]}
+	state := causalState{watermark: c.vertexHLC[key], barrier: c.vertexBarrierForApplyLocked(key), tombstone: c.vertexTombstones[key]}
+	if c.storage != nil && c.storage.vertexFloorReplay != nil {
+		floor, _ := c.vertexTombstoneFromReplayLocked(key)
+		state.tombstone = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
+	}
+	return state
 }
 
 func (c *GraphCache[S, T]) vertexWriteAllowedLockedAt(key S, ts hlc.Timestamp, now time.Time) bool {
@@ -287,7 +292,11 @@ func (c *GraphCache[S, T]) installVertexCausalBarrierLocked(key S, ts hlc.Timest
 		return false
 	}
 	before := knownIdentity || present || c.vertexHasCausalStateLocked(key)
-	if c.storage.readsSettledVertexBarriers() {
+	if c.storage.tracksReplayVertexBarriers() {
+		if !c.storeReplayedVertexBarrierLocked(key, ts) {
+			return false
+		}
+	} else if c.storage.readsSettledVertexBarriers() {
 		if c.applyingVertexBarrier.known && c.applyingVertexBarrier.key == key {
 			c.applyingVertexBarrier.stamp = ts
 		}
@@ -308,7 +317,11 @@ func (c *GraphCache[S, T]) clearVertexCausalBarrierLocked(key S) {
 	if c.vertexBarrierForApplyLocked(key) == (hlc.Timestamp{}) {
 		return
 	}
-	if c.storage.readsSettledVertexBarriers() {
+	if c.storage.tracksReplayVertexBarriers() {
+		if !c.storeReplayedVertexBarrierLocked(key, hlc.Timestamp{}) {
+			return
+		}
+	} else if c.storage.readsSettledVertexBarriers() {
 		if c.applyingVertexBarrier.known && c.applyingVertexBarrier.key == key {
 			c.applyingVertexBarrier.stamp = hlc.Timestamp{}
 		}
@@ -330,29 +343,29 @@ func (c *GraphCache[S, T]) clearVertexTombstoneLocked(key S) {
 func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, retainedClock bool) {
 	_, clocked := c.vertexHLC[key]
 	hasBarrier := c.vertexBarrierForApplyLocked(key) != (hlc.Timestamp{})
-	if c.clearVertexTombstoneWithRetainedIdentityLocked(key, retainedClock || clocked || hasBarrier) {
-		c.trackVertexTombstoneEditLocked(key, tombstoneEntry{})
-	}
-}
-
-func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedIdentityLocked(key S, retainsIdentity bool) bool {
-	present := c.dropVertexTombstoneProjectionLocked(key)
+	deadline, present := c.vertexTombstoneDeadlineLocked(key)
 	if present {
-		c.updateVertexCausalIdentityLocked(key, true, retainsIdentity)
+		c.clearVertexTombstoneProjectionFromPreimageLocked(key, deadline)
+		c.updateVertexCausalIdentityLocked(key, true, retainedClock || clocked || hasBarrier)
+		c.trackVertexTombstoneEditLocked(key, deadline, tombstoneEntry{})
 	}
-	return present
 }
 
 func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	stamp, present := c.edges.lastPutHLC(tail, head)
-	return causalState{watermark: stamp, hasWatermark: present, barrier: c.edgeCausalBarriers[key], tombstone: c.edgeTombstones[key]}
+	tombstone, _ := c.edgeTombstoneLocked(key)
+	return causalState{watermark: stamp, hasWatermark: present, barrier: c.edgeCausalBarriers[key], tombstone: tombstone}
 }
 
 func (c *GraphCache[S, T]) edgeAddEffectLocked(tail, head S, id ContribID, ts hlc.Timestamp, now time.Time) causalEffect {
 	state := c.edgeCausalStateLocked(tail, head)
 	if !id.IsZero() {
-		state.contribution = c.edgeContributionTombstones[EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: id}]
+		var err error
+		state.contribution, _, err = c.appliedContributionTombstoneLocked(EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: id})
+		if err != nil {
+			return supersededWrite
+		}
 	}
 	return state.transition(addWrite, ts, now)
 }
@@ -364,7 +377,7 @@ func (c *GraphCache[S, T]) edgeWriteAllowedLockedAt(op causalWrite, tail, head S
 func (c *GraphCache[S, T]) recordEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	if c.setEdgeCausalBarrierLocked(key, ts) {
-		_, tombstoned := c.edgeTombstones[key]
+		_, tombstoned := c.edgeTombstoneLocked(key)
 		stamp, _ := c.edges.lastPutHLC(tail, head)
 		c.updateEdgeCausalIdentityLocked(key, tombstoned || stamp != (hlc.Timestamp{}), true)
 	}
@@ -402,10 +415,11 @@ func (c *GraphCache[S, T]) clearEdgeCausalBarrierLocked(tail, head S) {
 
 func (c *GraphCache[S, T]) clearEdgeTombstoneLocked(tail, head S) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
-	if _, found := c.edgeTombstones[key]; !found {
+	previous, found := c.edgeTombstoneLocked(key)
+	if !found {
 		return
 	}
-	delete(c.edgeTombstones, key)
-	c.removeEdgeTombstoneDeadlineLocked(key)
+	c.edgeTombstoneDeadlines.remove(key)
+	c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, time.Time{})
 	c.updateEdgeCausalIdentityLocked(key, true, c.edgeHasCausalStateLocked(key))
 }

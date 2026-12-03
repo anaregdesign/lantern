@@ -44,14 +44,14 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 			return nil
 		}
 	}
-	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeWritesWithoutRemovals[S]()})
+	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeAppendsPreservingCausalFloors[S]()})
 }
 
 func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeWritesWithoutRemovals[S]()})
+	return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{edge: EdgeAppendsPreservingCausalFloors[S]()})
 }
 
 func (tx *EdgeDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
@@ -60,6 +60,9 @@ func (tx *EdgeDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 	}
 	if tx.stage.stored != nil {
 		return tx.stage.storeDeleteRows(ctx, rows, snapshot, batch, generation)
+	}
+	if tx.stage.cache.storage != nil {
+		keys.Edges = tx.stage.plannedKeys()
 	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, tx.stage.storageRemovals())
 }
@@ -70,6 +73,13 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) StoreRows(ctx context.Context
 	}
 	if tx.stage.stored != nil {
 		return tx.stage.storeContributionRows(ctx, rows, snapshot, batch, generation)
+	}
+	if tx.stage.base.cache.storage != nil {
+		keys.Edges = tx.stage.base.plannedKeys()
+		keys.Contributions = make([]EdgeContributionKey[S], 0, len(tx.stage.accepted))
+		for _, entry := range tx.stage.accepted {
+			keys.Contributions = append(keys.Contributions, entry.Key)
+		}
 	}
 	return tx.stage.base.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, tx.stage.base.storageRemovals())
 }
@@ -85,7 +95,7 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 	}
 	vertex := tx.vertex.stage
 	return vertex.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{
-		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: EdgeWritesWithoutRemovals[S](),
+		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: EdgeAppendsPreservingCausalFloors[S](),
 	})
 }
 

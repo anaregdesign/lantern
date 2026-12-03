@@ -246,7 +246,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, effect)
-			keys.EdgeRemovals = graphcache.EdgeWritesWithoutRemovals[string]()
+			keys.EdgeRemovals = graphcache.EdgeAppendsPreservingCausalFloors[string]()
 			endpointRevivals = effect.endpointRevivals
 		case *graphPutEffectEnvelope:
 			keys.EdgeRemovals = effect.edgeRemovals
@@ -297,7 +297,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			_ = admissionView.Close()
 		}
 	}()
-	err = r.db.UpdateRowsWithApplyWindow(context.Background(), func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+	prepare := func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := r.readCut(snap, gen)
 		if err != nil {
 			return err
@@ -400,7 +400,14 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		}
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		return nil
-	}, window)
+	}
+	expectedD4 := r.graph.AppliedTombstoneWitnesses()
+	var publishedD4 graphstore.TombstoneWitnesses
+	if expectedD4.Certified() {
+		publishedD4, err = r.db.UpdateRowsWithTombstoneWitnesses(context.Background(), prepare, window, expectedD4)
+	} else {
+		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
+	}
 	if err == nil {
 		// A scoped writer publishes only its own rows. Leave other pending
 		// effects in the affected Edge journals intact.
@@ -446,6 +453,21 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 			} else {
 				r.graph.StoragePublished(keys)
 			}
+		}
+		if err := r.graph.StorageVertexTombstonesPublished(expectedD4.Vertex, publishedD4.Vertex); err != nil {
+			return nil, &tarp.OpError{Operation: "acknowledge Vertex tombstone publication", Outcome: tarp.Committed, Err: err}
+		}
+		if err := r.graph.StorageEdgeTombstonesPublished(expectedD4.Edge, publishedD4.Edge); err != nil {
+			return nil, &tarp.OpError{Operation: "acknowledge Edge tombstone publication", Outcome: tarp.Committed, Err: err}
+		}
+		contributionKeys := keys.Contributions
+		if tx, ok := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {
+			err = tx.StorageContributionTombstonesPublished(expectedD4.Contribution, publishedD4.Contribution, contributionKeys)
+		} else {
+			err = r.graph.StorageContributionTombstonesPublished(expectedD4.Contribution, publishedD4.Contribution, contributionKeys)
+		}
+		if err != nil {
+			return nil, &tarp.OpError{Operation: "acknowledge Contribution tombstone publication", Outcome: tarp.Committed, Err: err}
 		}
 		return reference, nil
 	}

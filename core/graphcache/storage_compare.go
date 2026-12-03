@@ -110,12 +110,27 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		return false, err
 	}
 
+	if c.durableContributionTombstones.active {
+		if err := c.checkContributionTombstoneWitness(ctx, view); err != nil {
+			return false, err
+		}
+	}
 	var floors int
 	for row, err := range rows.Floors(ctx, view.Snapshot, view.Generation) {
 		if err != nil {
 			return false, err
 		}
-		expected, ok := c.retainedFloor(row.Key)
+		var expected tombstoneEntry
+		var ok bool
+		if row.Key.Kind == graphstore.ContributionTombstone && c.durableContributionTombstones.active {
+			key := EdgeContributionKey[S]{row.Key.Tail, row.Key.Head, row.Key.ContribID}
+			expected, ok = c.residentContributionFloorLocked(key)
+			if !ok {
+				expected, ok = tombstoneEntry{ts: row.Floor.HLC, expiration: row.Floor.Expiration}, true
+			}
+		} else {
+			expected, ok = c.retainedFloor(row.Key)
+		}
 		if row.Key.Kind == graphstore.VertexBarrier && c.storage.readsSettledVertexBarriers() {
 			barrier := row.Floor.HLC
 			if stamp, edited := c.vertexBarrierEdits[row.Key.Key]; edited {
@@ -136,7 +151,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 		floors++
 	}
-	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+c.vertexTombstoneCountLocked()+len(c.edgeTombstones)+len(c.edgeContributionTombstones) {
+	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+c.vertexTombstoneCountLocked()+c.edgeTombstoneDeadlines.Len()+c.contributionTombstoneCountLocked() {
 		return false, nil
 	}
 	// Nonresident payloads belong to the active durable revision. A retired
@@ -406,10 +421,10 @@ func (c *GraphCache[S, T]) retainedFloor(k graphstore.FloorKey[S]) (tombstoneEnt
 		v, ok := c.vertexTombstones[k.Key]
 		return v, ok
 	case graphstore.EdgeTombstone:
-		v, ok := c.edgeTombstones[edge]
+		v, ok := c.edgeTombstoneLocked(edge)
 		return v, ok
 	case graphstore.ContributionTombstone:
-		v, ok := c.edgeContributionTombstones[EdgeContributionKey[S]{Tail: k.Tail, Head: k.Head, ContribID: k.ContribID}]
+		v, ok := c.edgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: k.Tail, Head: k.Head, ContribID: k.ContribID})
 		return v, ok
 	}
 	return tombstoneEntry{}, false

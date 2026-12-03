@@ -28,8 +28,15 @@ type storageResidency[S comparable, T any] struct {
 	db                 *graphstore.DB
 	expectedGeneration uint64
 	fault              atomic.Pointer[error]
+	vertexD4           atomic.Pointer[graphstore.VertexTombstoneWitness]
+	contributionD4     atomic.Pointer[graphstore.ContributionTombstoneWitness]
+	edgeFloors         atomic.Pointer[appliedEdgeFloorCut]
 	recoveryAt         time.Time
 	recoveryExpired    bool
+
+	// Borrows the exact private restoration cut until the row walk returns.
+	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
+	vertexFloorReplay        *graphstore.VertexFloorReplayOverlay[S, T] // Retained across rejected Snapshot selectors.
 	// Count the applied physical Vertex set independently of payload residency.
 	// The graph lock covers its mutation, rollback and whole-state replacement.
 	vertexCount int
@@ -52,6 +59,8 @@ type storageResidency[S comparable, T any] struct {
 	structuralCursor            storageStructuralCursor[S]
 	maintenance                 func(func() error) error
 	vertexAbsences              map[S]*StoredVertexAbsence[S, T]
+	onlineExpiryMu              sync.Mutex // owns onlineExpiry across Watch turns and worker restarts
+	onlineExpiry                *onlineStorageExpiry
 
 	// A terminal scoped Delete removes the applied topology immediately.
 	// Pending WAL owners alone retain its old bucket journal until each
@@ -300,6 +309,7 @@ func (c *GraphCache[S, T]) resetStorageGenerationMaintenanceLocked() {
 		return
 	}
 	if c.storage.graphSnapshotReplay {
+		c.releaseVertexFloorReplayLocked()
 		c.storage.graphSnapshotReplay = false
 		c.vertexBarrierEdits = nil
 		c.vertexTombstoneEdits = nil
@@ -330,6 +340,7 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 	c.vertexHLC = nil
 	c.vertexBarrierEdits = nil
 	c.vertexTombstoneEdits = nil
+	c.releaseVertexFloorReplayLocked()
 	c.storage.graphSnapshotReplay = false
 	c.storage.materializedVertexFloors = materialized
 	if c.storage.readsSettledVertexBarriers() {
@@ -349,6 +360,13 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 		bindWeight(w)
 		return true
 	})
+}
+
+func (c *GraphCache[S, T]) releaseVertexFloorReplayLocked() {
+	if c.storage.vertexFloorReplay != nil {
+		c.storage.vertexFloorReplay.Close()
+		c.storage.vertexFloorReplay = nil
+	}
 }
 
 // ReadVertex preserves the distinction between a missing vertex and an

@@ -109,6 +109,14 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			err = c.storage.fence(err)
 		}
 	}()
+	if c.durableContributionTombstones.active {
+		if err := c.checkContributionTombstoneWitness(ctx, view); err != nil {
+			return err
+		}
+	}
+	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return err
+	}
 	rows := c.storage.rows
 	var endpoints map[S]bool
 	var endpointPreimages map[S]storedEdgeEndpointBefore
@@ -176,12 +184,13 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				return err
 			}
 			bucket.edgeOnly = true
-			bucket.state, err = readStoredEdgeCausalState(rows, view, physical, actual)
+			preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, physical, actual, found)
 			if err != nil {
 				return err
 			}
+			bucket.state = preimage.state()
 			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(bucket.state) &&
-				c.edgeCausalBarriers[key] == (hlc.Timestamp{}) && c.edgeTombstones[key].ts == (hlc.Timestamp{})
+				!c.edgeHasFloorsLocked(key)
 			if bucket.mayExpire {
 				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, actual, now, nil)
 				if err != nil {
@@ -193,14 +202,16 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			buckets = append(buckets, bucket)
 		}
 
-		floor, floorFound, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
-			Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		floor, floorFound, err := c.readCommittedContributionFloorOnCut(ctx, view, EdgeContributionKey[S]{
+			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
 		})
 		if err != nil {
 			return err
 		}
-		bucket.sharedHeader = bucket.sharedHeader && !floorFound &&
-			c.edgeContributionTombstones[EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: item.ContribID}].ts == (hlc.Timestamp{})
+		_, retainedContribution := c.edgeContributionTombstones.lookup(EdgeContributionKey[S]{
+			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		})
+		bucket.sharedHeader = bucket.sharedHeader && !floorFound && !retainedContribution
 		state := bucket.state
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		id := graphstore.SourceID{ContribID: item.ContribID}

@@ -390,6 +390,14 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	if pending.base.store != store || pending.base.key != key {
 		return nil, nil
 	}
+	if c.durableContributionTombstones.active {
+		if err := c.checkContributionTombstoneWitness(ctx, view); err != nil {
+			return nil, err
+		}
+	}
+	if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return nil, err
+	}
 	rows := store.rows
 	committed, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err == nil && present && before == nil {
@@ -406,12 +414,12 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 	}
-	state, err := readStoredEdgeCausalState(rows, view, key, header)
+	preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, key, header, present)
 	if err != nil {
 		return nil, err
 	}
-	if pending.created && (!edgeAddFloorFree(state) || c.edgeCausalBarriers[EdgeKey[S](key)] != (hlc.Timestamp{}) ||
-		c.edgeTombstones[EdgeKey[S](key)].ts != (hlc.Timestamp{})) {
+	state := preimage.state()
+	if pending.created && (!edgeAddFloorFree(state) || c.edgeHasFloorsLocked(EdgeKey[S](key))) {
 		return nil, nil
 	}
 	for _, row := range pending.sources {
@@ -432,15 +440,16 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 		id := graphstore.SourceID{ContribID: item.ContribID}
-		floor, floorFound, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
-			Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		floor, floorFound, err := c.readCommittedContributionFloorOnCut(ctx, view, EdgeContributionKey[S]{
+			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if pending.created && (floorFound || c.edgeContributionTombstones[EdgeContributionKey[S]{
+		_, retainedContribution := c.edgeContributionTombstones.lookup(EdgeContributionKey[S]{
 			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
-		}].ts != (hlc.Timestamp{})) {
+		})
+		if pending.created && (floorFound || retainedContribution) {
 			return nil, nil
 		}
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
@@ -634,9 +643,14 @@ func (o *StoredEdgeAddOwner[S, T]) storeImplicitEndpoints(
 			return err
 		}
 		_, expiry, applied, cold := o.cache.vertices.PeekResident(key)
-		_, tombstone := o.cache.vertexTombstoneDeadlineLocked(key)
-		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) ||
-			tombstone {
+		if !applied || cold || !expiry.Equal(deadline) || o.cache.vertexHLC[key] != (hlc.Timestamp{}) {
+			return errStoredEdgeAddNeedsOwner
+		}
+		tombstone, err := o.cache.hasAppliedVertexTombstoneOnCutLocked(ctx, view, key)
+		if err != nil {
+			return err
+		}
+		if tombstone {
 			return errStoredEdgeAddNeedsOwner
 		}
 		floor, err := o.cache.appliedVertexBarrierFromCutLocked(view, key)
@@ -720,11 +734,11 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 	}
 	checkSharedHeader := ownedBucket.sharedHeader && pending.reset == nil
 	if checkSharedHeader {
-		state, err := readStoredEdgeCausalState(rows, view, ownedBucket.key, ownedBucket.header)
+		preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, ownedBucket.key, ownedBucket.header, !createHeader)
 		if err != nil {
 			return err
 		}
-		if !edgeAddFloorFree(state) {
+		if !edgeAddFloorFree(preimage.state()) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if !ownedBucket.edgeOnly {

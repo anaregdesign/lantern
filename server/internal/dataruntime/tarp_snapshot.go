@@ -202,13 +202,14 @@ func (e *graphAddEffectEnvelope) collectSnapshotSources(dst snapshotAddOwners) b
 }
 
 type preparedTarpGraphSnapshot struct {
-	projection        snapshotProjectionSelection
-	relay             tarpRelayCut
-	origins           tarpGraphOriginUnion
-	watermarks        *graphSnapshotWatermarks
-	pendingAdds       snapshotAddOwners
-	pendingAddsAt     time.Time
-	walOnlyAddRepairs int
+	projection         snapshotProjectionSelection
+	relay              tarpRelayCut
+	origins            tarpGraphOriginUnion
+	watermarks         *graphSnapshotWatermarks
+	pendingAdds        snapshotAddOwners
+	pendingAddsAt      time.Time
+	walOnlyAddRepairs  int
+	tombstoneAdmission time.Time
 }
 
 type graphSnapshotWatermarks struct {
@@ -238,12 +239,7 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 		return nil, err
 	}
 	graph := s.runtime.graph
-	var at time.Time
-	if graph.OmitsPermanentIsolatedVertices() {
-		at, err = graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
-	} else {
-		err = graph.WriteStorageGeneration(ctx, rows, target)
-	}
+	at, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +247,8 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	if err != nil {
 		return nil, err
 	}
-	if !at.IsZero() {
+	next.tombstoneAdmission = at
+	if graph.SupportsMutationStaging() {
 		next.projection.replayVertices, err = graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
 		if err != nil {
 			return nil, err
@@ -262,6 +259,9 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 
 func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, initial *initialTarpGraphSnapshot) (*preparedTarpGraphSnapshot, error) {
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
+		return nil, err
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 		return nil, err
 	}
 	var compareGraph, rebuildProjection bool
@@ -365,14 +365,16 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		return nil, err
 	}
 	projection := base.projection
+	var tombstoneAdmission time.Time
 	if initial != nil {
+		tombstoneAdmission = initial.at
 		projection, err = s.prepareInitialSnapshotProjection(ctx, initial, base, coveredAddReuse, rebuildProjection, compareAddedSources)
 		if err != nil {
 			return nil, err
 		}
 	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest}
-	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks}, nil
+	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks, tombstoneAdmission: tombstoneAdmission}, nil
 }
 
 func (s *Executor) prepareInitialSnapshotProjection(
@@ -437,6 +439,22 @@ type selectedGraphSnapshotRebuild struct {
 	withPin bool
 	view    *graphstore.ReadView
 	pinErr  error
+	d4      *snapshotTombstonePublication
+}
+
+type snapshotTombstonePublication struct {
+	graph               *graphcache.GraphCache[string, *pb.Vertex]
+	expected, published graphstore.TombstoneWitnesses
+}
+
+func (p *snapshotTombstonePublication) acknowledge() error {
+	if err := p.graph.StorageVertexTombstoneGenerationPublished(p.expected.Vertex, p.published.Vertex); err != nil {
+		return err
+	}
+	if err := p.graph.StorageEdgeTombstonesPublished(p.expected.Edge, p.published.Edge); err != nil {
+		return err
+	}
+	return p.graph.StorageContributionTombstoneGenerationPublished(p.expected.Contribution, p.published.Contribution)
 }
 
 func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSnapshotRebuild {
@@ -447,12 +465,28 @@ func (s *snapshotProjectionStage) selectedRebuild(withPin bool) *selectedGraphSn
 }
 
 func (r *selectedGraphSnapshotRebuild) publish(
-	ctx context.Context, target *graphstore.Generation, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	ctx context.Context, target *graphstore.Generation, d4 *snapshotTombstonePublication,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error,
 ) error {
-	if r == nil || !r.withPin {
-		return target.Publish(ctx, validate)
+	if r != nil {
+		r.d4 = d4
 	}
-	view, selected, err := target.PublishAndPinSealedGraph(ctx, validate)
+	if r == nil || !r.withPin {
+		if !d4.expected.Certified() {
+			return target.Publish(ctx, validate)
+		}
+		var err error
+		d4.published, err = target.PublishWithTombstoneWitnesses(ctx, validate, d4.expected)
+		return err
+	}
+	var view *graphstore.ReadView
+	var selected bool
+	var err error
+	if d4.expected.Certified() {
+		view, d4.published, selected, err = target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, validate, d4.expected)
+	} else {
+		view, selected, err = target.PublishAndPinSealedGraph(ctx, validate)
+	}
 	r.view = view
 	if selected {
 		// Even a failed pin follows a confirmed marker. Publish the
@@ -472,12 +506,18 @@ func (r *selectedGraphSnapshotRebuild) abort() {
 }
 
 func (r *selectedGraphSnapshotRebuild) complete(ctx context.Context) error {
+	var err error
 	if !r.withPin {
-		return r.stage.Complete(ctx)
+		err = r.stage.Complete(ctx)
+	} else {
+		view := r.view
+		r.view = nil
+		err = r.stage.CompletePinned(ctx, view, r.pinErr)
 	}
-	view := r.view
-	r.view = nil
-	return r.stage.CompletePinned(ctx, view, r.pinErr)
+	if err != nil {
+		return err
+	}
+	return r.d4.acknowledge()
 }
 
 // publishTarpGraphSnapshot runs under the final publication latch. The
@@ -521,6 +561,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return nil, err
 	}
 	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
+	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	defer func() {
 		if rebuild != nil {
 			return
@@ -549,9 +590,14 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := selectedRebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := selectedRebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
+			}
+			if !prepared.tombstoneAdmission.IsZero() {
+				if err := graphstore.VerifyVertexTombstoneAdmission(ctx, snap, staged, prepared.tombstoneAdmission); err != nil {
+					return &mutationlog.DefiniteWALAbort{Cause: err}
+				}
 			}
 			for _, owner := range prepared.pendingAdds {
 				if err := verifySnapshotPendingSource(ctx, snap, staged, owner, prepared.pendingAddsAt); err != nil {
@@ -606,6 +652,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 		} else {
 			s.runtime.graph.StorageGenerationPublished()
 		}
+	}
+	if err == nil {
+		err = d4.acknowledge()
 	}
 	return nil, err
 }
@@ -787,6 +836,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	projection := snapshotProjectionSelection{method: snapshotProjectionDetached}
 	projection.bind(target, 0)
 	graph := item.candidate.Graph
+	var tombstoneAdmission time.Time
 	if item.candidate.PrepareGraph != nil {
 		var at time.Time
 		graph, at, err = item.candidate.PrepareGraph(ctx, target)
@@ -801,7 +851,13 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
 		verifiedNative := item.capture.GraphSource != nil
+		if verifiedNative {
+			tombstoneAdmission = at
+		}
 		plannedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, verifiedNative)
 		if err != nil {
 			return nil, err
@@ -826,6 +882,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	} else {
 		graph, err = s.runtime.graph.PrepareReceiptStorageSnapshotCandidate(ctx, graph, rows, target, time.Time{})
 		if err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
 	}
@@ -865,7 +924,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	ok = true
 	return &tarpReceiptInstall{
-		projection: projection, ledger: cut, originCount: len(item.capture.Origins),
+		projection: projection, ledger: cut, originCount: len(item.capture.Origins), tombstoneAdmission: tombstoneAdmission,
 	}, nil
 }
 
@@ -1072,9 +1131,10 @@ func stageTarpOrigins(ctx context.Context, target *graphstore.Generation, origin
 }
 
 type tarpReceiptInstall struct {
-	projection  snapshotProjectionSelection
-	ledger      tarpReceiptCut
-	originCount int
+	projection         snapshotProjectionSelection
+	ledger             tarpReceiptCut
+	originCount        int
+	tombstoneAdmission time.Time
 }
 
 func (s *Executor) publishTarpReceiptBaseline(
@@ -1107,13 +1167,19 @@ func (s *Executor) publishTarpReceiptBaseline(
 	if err != nil {
 		return &mutationlog.DefiniteWALAbort{Cause: err}
 	} // no active head changed
+	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	_, err = s.log.CommitPreparedBoundary(marker, marker.RestoreFloor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := rebuild.publish(ctx, projection.target, func(active, staged uint64, snap *tarp.Snapshot) error {
+		err := rebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
+			}
+			if !stage.tombstoneAdmission.IsZero() {
+				if err := graphstore.VerifyVertexTombstoneAdmission(ctx, snap, staged, stage.tombstoneAdmission); err != nil {
+					return &mutationlog.DefiniteWALAbort{Cause: err}
+				}
 			}
 			got, err := r.readCut(snap, staged)
 			if err != nil {
@@ -1148,5 +1214,8 @@ func (s *Executor) publishTarpReceiptBaseline(
 		}
 		return err
 	}, release)
+	if err == nil && rebuild == nil {
+		err = d4.acknowledge()
+	}
 	return err
 }

@@ -46,8 +46,9 @@ func (g *Generation) ID() uint64 { return g.id }
 // Database identifies the owner that a successful publication will serve.
 func (g *Generation) Database() *DB { return g.db }
 
-// ServicePrefix returns the ordered prefix reserved for the caller's private
-// service records. Append a family byte and its key components before storing.
+// ServicePrefix returns the ordered prefix for the caller's private service
+// records. Append a family byte and its key components before storing.
+// Family 255 is reserved for GraphStore.
 func ServicePrefix(generation uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{'S'}, generation)
 }
@@ -112,7 +113,8 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == rowcodec.GraphDomain
+	w.graph = w.graph || key[0] == rowcodec.GraphDomain || key[9] == vertexTombstoneRevisionFamily ||
+		key[9] == contributionTombstoneRevisionFamily || key[9] == edgeTombstoneRevisionFamily || key[9] == edgeFloorCensusFamily
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
@@ -167,6 +169,93 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 	return g.publishLocked(ctx, validate)
 }
 
+// PublishWithVertexTombstoneWitness verifies the applied D4 witness against
+// the active cut and returns the selected image's witness on success. It is
+// read before the marker changes on the same exact cut as validate.
+func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness,
+) (VertexTombstoneWitness, error) {
+	published, err := g.PublishWithTombstoneWitnesses(ctx, validate, TombstoneWitnesses{Vertex: expected})
+	return published.Vertex, err
+}
+
+// PublishWithTombstoneWitnesses returns the certified projections of the
+// selected Graph and verifies the applied owner before committing selection.
+func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+) (TombstoneWitnesses, error) {
+	g.db.mu.Lock()
+	defer g.db.mu.Unlock()
+	var selected TombstoneWitnesses
+	if err := g.publishLocked(ctx, g.tombstoneSelection(ctx, validate, expected, &selected)); err != nil {
+		return TombstoneWitnesses{}, err
+	}
+	return selected, nil
+}
+
+func (g *Generation) tombstoneSelection(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses, selected *TombstoneWitnesses,
+) func(active, staged uint64, snap *tarp.Snapshot) error {
+	db := g.db
+	return func(active, staged uint64, snap *tarp.Snapshot) error {
+		if expected.Vertex.Certified() {
+			revision, err := readVertexTombstoneRevision(ctx, snap, active)
+			if err != nil {
+				return err
+			}
+			if found := db.vertexTombstoneWitness(db.lineage, revision); expected.Vertex != found {
+				return fmt.Errorf("%w: Vertex tombstone selector cut differs from applied witness", ErrInvalidRow)
+			}
+		}
+		revision, err := readVertexTombstoneRevision(ctx, snap, staged)
+		if err != nil {
+			return err
+		}
+		selected.Vertex = db.vertexTombstoneWitness(staged, revision)
+		if expected.Vertex.Certified() && !selected.Vertex.Certified() {
+			return fmt.Errorf("%w: selected Graph has no Vertex tombstone revision", ErrInvalidRow)
+		}
+		if expected.Contribution.Certified() {
+			index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+			revision, err := index.revision(ctx, snap, active)
+			if err != nil {
+				return err
+			}
+			if db.contributionTombstoneWitness(db.lineage, revision) != expected.Contribution {
+				return fmt.Errorf("%w: Contribution tombstone selector cut differs from applied witness", ErrInvalidRow)
+			}
+			revision, err = index.revision(ctx, snap, staged)
+			if err != nil {
+				return err
+			}
+			selected.Contribution = db.contributionTombstoneWitness(staged, revision)
+			if !selected.Contribution.Certified() {
+				return fmt.Errorf("%w: selected Graph has no Contribution tombstone revision", ErrInvalidRow)
+			}
+		}
+		if expected.Edge.Certified() {
+			before, err := db.readEdgeFloorWitness(ctx, snap, active, db.lineage)
+			if err != nil {
+				return err
+			}
+			if before != expected.Edge {
+				return fmt.Errorf("%w: Edge floor selector cut differs from applied witness", ErrInvalidRow)
+			}
+			selected.Edge, err = db.readEdgeFloorWitness(ctx, snap, staged, staged)
+			if err != nil {
+				return err
+			}
+			if !selected.Edge.Certified() {
+				return fmt.Errorf("%w: selected Graph has no Edge tombstone revision", ErrInvalidRow)
+			}
+		}
+		if validate != nil {
+			return validate(active, staged, snap)
+		}
+		return nil
+	}
+}
+
 func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
 	db := g.db
 	if err := db.available(); err != nil {
@@ -184,12 +273,20 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if validate != nil {
-		snap, err := db.raw.Snapshot()
-		if err != nil {
+	snap, err := db.raw.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snap.Close() }()
+	if g.graphSeal != generationGraphVerified {
+		if err := verifyTombstoneDeadlines(ctx, snap, g.id, true); err != nil {
 			return err
 		}
-		defer snap.Close()
+	}
+	if err := verifySelectedEdgeDeadlines(ctx, snap, db.head.active, g.id); err != nil {
+		return err
+	}
+	if validate != nil {
 		if err := validate(db.head.active, g.id, snap); err != nil {
 			return err
 		}
@@ -208,7 +305,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	db.pinMu.Lock()
 	db.publishing = g.id
 	db.pinMu.Unlock()
-	err := db.commit(next, &tarp.WriteBatch{})
+	err = db.commit(next, &tarp.WriteBatch{})
 	db.pinMu.Lock()
 	if err == nil {
 		db.lineage = g.id
@@ -248,7 +345,7 @@ func (db *DB) Reclaim(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer snap.Close()
+	defer func() { _ = snap.Close() }()
 	lower, upper := tarp.PrefixRange([]byte{'M'})
 	for key, err := range snap.KeysRange(ctx, lower, upper) {
 		if err != nil {
@@ -287,7 +384,7 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 	if id == 0 || id > db.head.allocated {
 		return false, ErrInvalidManifest
 	}
-	if id == db.head.active || (db.staging != nil && db.staging.id == id) {
+	if id == db.head.active || id == db.vertexFloorReplay || (db.staging != nil && db.staging.id == id) {
 		return true, nil
 	}
 	db.pinMu.Lock()

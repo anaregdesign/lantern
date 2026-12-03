@@ -91,6 +91,10 @@ type DB struct {
 	fault         atomic.Pointer[admissionFailure]
 	closed        bool
 	closeErr      error
+
+	// The private replay range owns no selector slot and never becomes active.
+	vertexFloorReplay    uint64
+	vertexFloorReplayPin *ReadView
 }
 
 type generationReadPins struct {
@@ -115,7 +119,7 @@ func OpenWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budge
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(raw, dir, expected, options.BTreeMemoryBudgetBytes, true)
+	db, err := openDB(ctx, raw, dir, expected, options.BTreeMemoryBudgetBytes, true)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
@@ -138,14 +142,14 @@ func OpenExistingWithBudgets(ctx context.Context, dir string, expected hlc.NodeI
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(raw, dir, expected, options.BTreeMemoryBudgetBytes, false)
+	db, err := openDB(ctx, raw, dir, expected, options.BTreeMemoryBudgetBytes, false)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
 	return db, nil
 }
 
-func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int64, initialize bool) (*DB, error) {
+func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int64, initialize bool) (*DB, error) {
 	path, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
@@ -195,6 +199,9 @@ func openDB(raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int
 	}
 	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]generationReadPins), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
 	db.revision.Store(head.revision)
+	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -273,12 +280,12 @@ func (db *DB) commit(next manifest, batch *tarp.WriteBatch) error {
 	return nil
 }
 
-// Update reads and prepares an active mutation under the writer gate. Queue
-// generation-scoped graph and service rows only. Returning an error discards
+// Update reads and prepares active service bookkeeping under the writer gate.
+// Queue generation-scoped service rows. Returning an error discards
 // every queued operation; a committed or unknown Apply failure remains an
 // inspectable *tarp.OpError. The callback must not retain its borrowed inputs.
-// Use UpdateRows for graph changes that should contribute to automatic
-// key-ordered compaction. Update is used for service-only bookkeeping.
+// Use UpdateRows for graph changes so this DB can maintain derived rows and
+// account for automatic key-ordered compaction.
 func (db *DB) Update(prepare func(generation uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -410,7 +417,12 @@ func (db *DB) Close() error {
 		}
 		task := db.ordering
 		db.interruptKeyOrder()
+		replayPin := db.vertexFloorReplayPin
+		db.vertexFloorReplayPin = nil
 		db.mu.Unlock()
+		if replayPin != nil {
+			_ = replayPin.Close()
+		}
 		if done != nil {
 			<-done
 		}

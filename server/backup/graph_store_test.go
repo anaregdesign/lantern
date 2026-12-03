@@ -2,7 +2,6 @@ package backup
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -19,7 +18,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
-	"github.com/anaregdesign/tarp"
 )
 
 func TestGraphStoreRecoveryPoint(t *testing.T) {
@@ -34,11 +32,9 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage := func(ctx context.Context, generation uint64, s *tarp.Snapshot, b graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		if writer == nil {
-			writer = graph
-		}
-		return writer.StoreRows(ctx, rows, s, b, generation, keys)
+	stage, err := dataruntime.RestoreGraphStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
 	}
 	rt, err := dataruntime.NewTarpGraphServingRuntime(t.Context(), graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
 	if err != nil {

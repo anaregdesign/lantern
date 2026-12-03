@@ -52,6 +52,28 @@ func (g *Generation) PublishAndPinSealedGraph(
 	return view, true, err
 }
 
+// PublishAndPinSealedGraphWithVertexTombstoneWitness obtains the selected
+// cut's D4 witness and its exact read pin under the same writer gate.
+// A failed pin can follow confirmed selection; that returns selected=true.
+func (g *Generation) PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness,
+) (*ReadView, VertexTombstoneWitness, bool, error) {
+	view, published, selected, err := g.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, validate, TombstoneWitnesses{Vertex: expected})
+	return view, published.Vertex, selected, err
+}
+
+// PublishAndPinSealedGraphWithTombstoneWitnesses returns the selected pin and
+// the certified floor witnesses from the same serialized selection.
+func (g *Generation) PublishAndPinSealedGraphWithTombstoneWitnesses(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+) (view *ReadView, witness TombstoneWitnesses, selected bool, err error) {
+	view, selected, err = g.PublishAndPinSealedGraph(ctx, g.tombstoneSelection(ctx, validate, expected, &witness))
+	if !selected {
+		return nil, TombstoneWitnesses{}, false, err
+	}
+	return view, witness, true, err
+}
+
 // PinSelectedSealedGraph borrows the exact active revision produced by this
 // generation's selector. It refuses an unpublished, unsealed, or changed cut.
 func (g *Generation) PinSelectedSealedGraph(ctx context.Context) (*ReadView, error) {
@@ -135,6 +157,9 @@ func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time) error
 		return err
 	}
 	snap, gen := r.cut.snapshot, r.cut.generation
+	if err := verifyTombstoneDeadlines(ctx, snap, gen, true); err != nil {
+		return err
+	}
 	for edge, err := range r.Edges(ctx, at) {
 		if err != nil {
 			return err

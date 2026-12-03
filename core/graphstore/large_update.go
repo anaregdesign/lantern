@@ -5,9 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"iter"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
@@ -29,7 +34,36 @@ type RowApplyWindow func(generation, revision uint64, active bool)
 
 // UpdateRowsWithApplyWindow has UpdateRows' publication semantics and exposes
 // its ordinary synchronous Apply window without acquiring another read pin.
-func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow) (result error) {
+func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow) error {
+	return db.updateRows(ctx, prepare, window, TombstoneWitnesses{}, nil)
+}
+
+// UpdateRowsWithVertexTombstoneWitness couples the selected D4 postimage to
+// this successful write. A certified expected witness is required to match
+// the exact writer cut before prepare runs. Failed writes return no witness.
+// An unmarked writer cut has a zero witness.
+func (db *DB) UpdateRowsWithVertexTombstoneWitness(ctx context.Context,
+	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected VertexTombstoneWitness,
+) (VertexTombstoneWitness, error) {
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, window, TombstoneWitnesses{Vertex: expected})
+	return published.Vertex, err
+}
+
+// UpdateRowsWithTombstoneWitnesses guards the independent applied cuts
+// before the writer runs and returns their exact committed postimages.
+func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
+	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses,
+) (TombstoneWitnesses, error) {
+	var published TombstoneWitnesses
+	if err := db.updateRows(ctx, prepare, window, expected, &published); err != nil {
+		return TombstoneWitnesses{}, err
+	}
+	return published, nil
+}
+
+func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow,
+	expected TombstoneWitnesses, published *TombstoneWitnesses,
+) (result error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
@@ -47,9 +81,52 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	if err != nil {
 		return err
 	}
-	batch := boundedUpdate{generation: db.head.active, sizer: sizer}
+	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap}
+	if published != nil {
+		revision, err := readVertexTombstoneRevision(ctx, snap, db.head.active)
+		if err != nil {
+			return err
+		}
+		before := db.vertexTombstoneWitness(db.lineage, revision)
+		if expected.Vertex.Certified() && expected.Vertex != before {
+			return fmt.Errorf("%w: Vertex tombstone writer cut differs from applied witness", ErrInvalidRow)
+		}
+		batch.deadlines[vertexDeadlineIndex].revision, batch.deadlines[vertexDeadlineIndex].checked = revision, true
+		if expected.Contribution.Certified() {
+			revision, err := tombstoneDeadlineIndexes[contributionDeadlineIndex].revision(ctx, snap, db.head.active)
+			if err != nil {
+				return err
+			}
+			before := db.contributionTombstoneWitness(db.lineage, revision)
+			if expected.Contribution != before {
+				return fmt.Errorf("%w: Contribution tombstone writer cut differs from applied witness", ErrInvalidRow)
+			}
+			batch.deadlines[contributionDeadlineIndex].revision, batch.deadlines[contributionDeadlineIndex].checked = revision, true
+		}
+		if expected.Edge.Certified() {
+			before, err := db.readEdgeFloorWitness(ctx, snap, db.head.active, db.lineage)
+			if err != nil {
+				return err
+			}
+			if expected.Edge != before {
+				return fmt.Errorf("%w: Edge floor writer cut differs from applied witness", ErrInvalidRow)
+			}
+			batch.deadlines[edgeDeadlineIndex].revision, batch.deadlines[edgeDeadlineIndex].checked = before.revision, true
+			batch.edgeCensus = EdgeFloorCensus{Barriers: before.barriers, Tombstones: before.tombstones}
+		}
+	}
 	if err := prepare(db.head.active, snap, &batch); err != nil {
 		return err
+	}
+	if !batch.oversized && batch.err == nil {
+		if err := batch.finishTombstoneDeadlines(ctx, snap); err != nil {
+			return err
+		}
+	}
+	if published != nil {
+		published.Vertex = db.vertexTombstoneWitness(db.lineage, batch.deadlines[vertexDeadlineIndex].revision)
+		published.Contribution = db.contributionTombstoneWitness(db.lineage, batch.deadlines[contributionDeadlineIndex].revision)
+		published.Edge = db.edgeTombstoneWitness(db.lineage, batch.deadlines[edgeDeadlineIndex].revision, batch.edgeCensus)
 	}
 	if !batch.oversized && batch.err == nil {
 		if err := batch.topology.Apply(ctx, snap, db.head.active, &batch); err != nil {
@@ -73,6 +150,7 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	}
 	batch.batch = tarp.WriteBatch{}
 	batch.topology = topology.Changes{}
+	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
 	plan := newRowUpdate(ctx, db.head.active, db.planDir)
 	defer func() {
 		if err := plan.sorter.Close(); err != nil {
@@ -88,6 +166,17 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 	}
 	if plan.err != nil {
 		return plan.err
+	}
+	if err := plan.sorter.Seal(); err != nil {
+		return err
+	}
+	if err := plan.finishTombstoneDeadlines(ctx, snap, db.planDir); err != nil {
+		return err
+	}
+	if published != nil {
+		published.Vertex = db.vertexTombstoneWitness(db.lineage, plan.deadlineRevisions[vertexDeadlineIndex])
+		published.Contribution = db.contributionTombstoneWitness(db.lineage, plan.deadlineRevisions[contributionDeadlineIndex])
+		published.Edge = db.edgeTombstoneWitness(db.lineage, plan.deadlineRevisions[edgeDeadlineIndex], plan.edgeCensus)
 	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err
@@ -244,23 +333,121 @@ type boundedUpdate struct {
 	batch      tarp.WriteBatch
 	sizer      tarp.WriteBatchSizer
 	topology   topology.Changes
+	deadlines  [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate
+	edgeCensus EdgeFloorCensus
+	ctx        context.Context
+	snapshot   *tarp.Snapshot
 	graphBytes uint64
 	oversized  bool
 	err        error
+}
+
+type boundedDeadlineUpdate struct {
+	edits    map[string]rowrun.Edit // final primary floor edits
+	checked  bool
+	revision uint64
 }
 
 func (b *boundedUpdate) Put(k, v []byte) {
 	if b.fits(k, v) {
 		b.batch.Put(k, v)
 		b.topology.Note(k, true)
+		b.noteTombstoneDeadline(k, v, false)
 	}
 }
+
 func (b *boundedUpdate) Delete(k []byte) {
 	if b.fits(k, nil) {
 		b.batch.Delete(k)
 		b.topology.Note(k, false)
+		b.noteTombstoneDeadline(k, nil, true)
 	}
 }
+
+func deadlineIndexForPrimary(family byte) (int, bool) {
+	switch FloorKind(family) {
+	case VertexTombstone:
+		return vertexDeadlineIndex, true
+	case ContributionTombstone:
+		return contributionDeadlineIndex, true
+	case EdgeTombstone:
+		return edgeDeadlineIndex, true
+	default:
+		return 0, false
+	}
+}
+
+func floorRevisionIndex(family byte) (int, bool) {
+	if FloorKind(family) == EdgeBarrier {
+		return edgeDeadlineIndex, true
+	}
+	return deadlineIndexForPrimary(family)
+}
+
+func (b *boundedUpdate) noteTombstoneDeadline(k, v []byte, remove bool) {
+	if k[0] != rowcodec.GraphDomain {
+		return
+	}
+	id, present := floorRevisionIndex(k[9])
+	if !present {
+		return
+	}
+	index, update := tombstoneDeadlineIndexes[id], &b.deadlines[id]
+	if !update.checked {
+		update.checked = true
+		update.revision, b.err = index.revision(b.ctx, b.snapshot, b.generation)
+		if b.err == nil && id == edgeDeadlineIndex && update.revision != 0 {
+			b.edgeCensus, b.err = readEdgeFloorCensus(b.ctx, b.snapshot, b.generation, update.revision)
+		}
+	}
+	if update.revision == 0 {
+		return
+	}
+	if update.edits == nil {
+		update.edits = make(map[string]rowrun.Edit)
+	}
+	update.edits[string(k)] = rowrun.Edit{Value: bytes.Clone(v), Deleted: remove}
+}
+
+func (b *boundedUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp.Snapshot) error {
+	for id, index := range tombstoneDeadlineIndexes {
+		update := &b.deadlines[id]
+		var changed bool
+		var edgeDelta edgeFloorDelta
+		for _, key := range slices.Sorted(maps.Keys(update.edits)) {
+			edit := update.edits[key]
+			different, delta, err := index.stage(ctx, snap, b.generation, b, []byte(key), edit.Value, edit.Deleted)
+			if err != nil {
+				return err
+			}
+			if id == edgeDeadlineIndex {
+				edgeDelta.note(key[9], delta)
+			}
+			changed = changed || different
+			if b.oversized || b.err != nil {
+				return b.err
+			}
+		}
+		if changed {
+			if err := index.stageNextRevision(b, b.generation, update.revision); err != nil {
+				return err
+			}
+			if id == edgeDeadlineIndex && !b.oversized && b.err == nil {
+				census, err := stageEdgeFloorCensus(b, b.generation, update.revision, b.edgeCensus, edgeDelta)
+				if err != nil {
+					return err
+				}
+				b.edgeCensus = census
+			}
+			update.revision++
+			if b.oversized || b.err != nil {
+				return b.err
+			}
+		}
+	}
+	return b.err
+}
+
 func (b *boundedUpdate) fits(k, v []byte) bool {
 	if b.err != nil || b.oversized {
 		return false
@@ -296,13 +483,98 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 }
 
 type rowUpdate struct {
-	sorter     *rowrun.Sorter
-	generation uint64
-	err        error
+	sorter            *rowrun.Sorter
+	generation        uint64
+	deadlineRevisions [len(tombstoneDeadlineIndexes)]uint64
+	edgeCensus        EdgeFloorCensus
+	err               error
 }
 
 func newRowUpdate(ctx context.Context, generation uint64, directory string) rowUpdate {
 	return rowUpdate{generation: generation, sorter: rowrun.New(ctx, directory, maxRecordBytes)}
+}
+
+func (p *rowUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp.Snapshot, dir string) (result error) {
+	var ready bool
+	for id, index := range tombstoneDeadlineIndexes {
+		revision, err := index.revision(ctx, snap, p.generation)
+		if err != nil {
+			return err
+		}
+		p.deadlineRevisions[id] = revision
+		if id == edgeDeadlineIndex && revision != 0 {
+			p.edgeCensus, err = readEdgeFloorCensus(ctx, snap, p.generation, revision)
+			if err != nil {
+				return err
+			}
+		}
+		ready = ready || revision != 0
+	}
+	if !ready {
+		return nil
+	}
+	deltas := newRowUpdate(ctx, p.generation, dir)
+	defer func() { result = errors.Join(result, deltas.sorter.Close()) }()
+	graphPrefix := string(deadlineRowPrefix(p.generation, 0)[:9])
+	var changed [len(tombstoneDeadlineIndexes)]bool
+	var edgeDelta edgeFloorDelta
+	for row, err := range p.sorter.Rows() {
+		if err != nil {
+			return err
+		}
+		if row.Key < graphPrefix {
+			continue
+		}
+		if !strings.HasPrefix(row.Key, graphPrefix) || row.Key[9] > byte(ContributionTombstone) {
+			break
+		}
+		id, present := floorRevisionIndex(row.Key[9])
+		if !present || p.deadlineRevisions[id] == 0 {
+			continue
+		}
+		different, delta, err := tombstoneDeadlineIndexes[id].stage(ctx, snap, p.generation, &deltas, []byte(row.Key), row.Value, row.Deleted)
+		if err != nil {
+			return err
+		}
+		if id == edgeDeadlineIndex {
+			edgeDelta.note(row.Key[9], delta)
+		}
+		changed[id] = changed[id] || different
+		if deltas.err != nil {
+			return deltas.err
+		}
+	}
+	for id, index := range tombstoneDeadlineIndexes {
+		if changed[id] {
+			if err := index.stageNextRevision(&deltas, p.generation, p.deadlineRevisions[id]); err != nil {
+				return err
+			}
+			if id == edgeDeadlineIndex && deltas.err == nil {
+				census, err := stageEdgeFloorCensus(&deltas, p.generation, p.deadlineRevisions[id], p.edgeCensus, edgeDelta)
+				if err != nil {
+					return err
+				}
+				p.edgeCensus = census
+			}
+			p.deadlineRevisions[id]++
+			if deltas.err != nil {
+				return deltas.err
+			}
+		}
+	}
+	if err := deltas.sorter.Seal(); err != nil {
+		return err
+	}
+	for row, err := range deltas.sorter.Rows() {
+		if err != nil {
+			return err
+		}
+		p.set([]byte(row.Key), row.Value, row.Deleted)
+		if p.err != nil {
+			return p.err
+		}
+	}
+	return ctx.Err()
 }
 
 func (p *rowUpdate) Put(key, value []byte) { p.set(key, value, false) }
@@ -346,6 +618,16 @@ func (p *rowUpdate) effectiveRows(ctx context.Context, snap *tarp.Snapshot) iter
 // The caller holds the writer gate. Only the last commit changes the logical
 // revision. Interrupted copies remain unreachable and are reclaimed on reopen.
 func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate, next manifest) error {
+	var uncertified [len(tombstoneDeadlineIndexes)]tombstoneDeadlineIndex
+	for id, index := range tombstoneDeadlineIndexes {
+		ready, err := index.ready(ctx, snap, p.generation)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			uncertified[id] = index
+		}
+	}
 	allocation := db.head
 	if allocation.allocated == math.MaxUint64 {
 		return errors.New("graphstore: exhausted generation IDs")
@@ -363,6 +645,15 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 	write := func(oldKey, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Active startup can recover an interrupted build. A replacement
+		// generation copies only certified projection rows.
+		for _, index := range uncertified {
+			if index.family != 0 && len(oldKey) >= 10 && (oldKey[0] == rowcodec.GraphDomain && oldKey[9] == index.family ||
+				oldKey[0] == 'S' && len(oldKey) == 10 &&
+					(oldKey[9] == index.revisionFamily || index.kind == EdgeTombstone && oldKey[9] == edgeFloorCensusFamily)) {
+				return nil
+			}
 		}
 		if chunk.batch.Len() >= 512 || chunk.bytes+uint64(len(oldKey))+uint64(len(value))+48 > 1<<20 && chunk.batch.Len() != 0 {
 			if err := db.apply(&chunk.batch); err != nil {

@@ -27,9 +27,15 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
 	now := time.Unix(100, 0)
 	pair := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: pair.Tail, Head: pair.Head}
+	tombstone := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: pair.Tail, Head: pair.Head}
 	const sources = 1024
 	deadline := now.Add(time.Second)
+	oldD4 := graphstore.Floor{HLC: stamp(1), Expiration: deadline.Add(time.Minute)}
 	err = db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := errors.Join(rows.PutFloor(w, g, barrier, graphstore.Floor{HLC: stamp(1)}), rows.PutFloor(w, g, tombstone, oldD4)); err != nil {
+			return err
+		}
 		if err := putTestResetEdge(rows, w, g, pair, graphstore.Edge{HLC: stamp(1), LastOrdinal: 1}, graphstore.Source{Weight: 12, HLC: stamp(1)}); err != nil {
 			return err
 		}
@@ -86,6 +92,7 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	ram.Abort()
 	before := c.edges.bucket(key.Tail, key.Head)
 	before.reader = summaryOnlyReader{c.edges.edgeReader(key.Tail, key.Head).load(), t}
+	beforeUsage := c.CausalMetadataStats()
 	prepare := func() *EdgeDeleteTransaction[string, string] {
 		t.Helper()
 		tx, err := c.PrepareStoredEdgeDelete(ctx, keys, stamp(2), now.Add(time.Hour), true)
@@ -93,7 +100,8 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(tx.Abort)
-		if !reflect.DeepEqual(tx.Result(), want) || len(tx.stage.stored.edits) != 1 || math.Float32bits(tx.stage.stored.edits[key].Remaining().Weight) != wantBits {
+		if !reflect.DeepEqual(tx.Result(), want) || len(tx.stage.stored.edits) != 2 ||
+			math.Float32bits(tx.stage.stored.edits[key].removal.Remaining().Weight) != wantBits {
 			t.Fatalf("stored result %+v, want %+v; edits %+v", tx.Result(), want, tx.stage.stored)
 		}
 		tx.Apply()
@@ -108,6 +116,19 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 		})
 	}
 	failed := prepare()
+	writeBarrier := func(ts hlc.Timestamp) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutFloor(w, g, barrier, graphstore.Floor{HLC: ts})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBarrier(stamp(3))
+	if err := write(failed, nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("staged Delete replaced a different causal cut: %v", err)
+	}
+	writeBarrier(stamp(1))
 	rejected := errors.New("definite rejection")
 	if err := write(failed, rejected); !errors.Is(err, rejected) {
 		t.Fatal(err)
@@ -115,6 +136,9 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	failed.Abort()
 	if failed.stage.stored != nil || c.edges.bucket(key.Tail, key.Head) != before {
 		t.Fatal("aborted source edit remained installed")
+	}
+	if usage := c.CausalMetadataStats(); usage != beforeUsage {
+		t.Fatalf("rejected Delete changed causal usage: %+v, want %+v", usage, beforeUsage)
 	}
 	committed := prepare()
 	if err := write(committed, nil); err != nil {
@@ -128,6 +152,10 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	if _, found, err := rows.GetSource(view.Snapshot, view.Generation, pair, graphstore.SourceID{}); err != nil || !found {
 		t.Fatalf("pinned reset source found=%v, err=%v", found, err)
 	}
+	if old, found, err := rows.GetFloor(view.Snapshot, view.Generation, tombstone); err != nil || !found ||
+		old.HLC != oldD4.HLC || !old.Expiration.Equal(oldD4.Expiration) {
+		t.Fatalf("pinned D4 = %+v/%t/%v", old, found, err)
+	}
 	if err := db.WithCommittedSnapshot(func(g uint64, snap *tarp.Snapshot) error {
 		header, present, err := rows.GetEdge(snap, g, pair)
 		if err != nil {
@@ -135,6 +163,13 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 		}
 		if !present || header != (graphstore.Edge{LastOrdinal: 1}) {
 			t.Fatalf("retained header %+v, present=%v", header, present)
+		}
+		if floor, found, err := rows.GetFloor(snap, g, barrier); err != nil || found {
+			t.Fatalf("covered D3 survived the accepted Delete: %+v/%t/%v", floor, found, err)
+		}
+		floor, found, err := rows.GetFloor(snap, g, tombstone)
+		if err != nil || !found || floor.HLC != stamp(2) || !floor.Expiration.Equal(now.Add(time.Hour)) {
+			t.Fatalf("committed D4 = %+v/%t/%v", floor, found, err)
 		}
 		summary, err := rows.SummarizeEdgeSources(ctx, snap, g, pair, header, now, nil)
 		if err == nil && (summary.Count != 3 || summary.Retained.Count != 3 || summary.Weight != 7 || math.Float32bits(summary.Weight) != wantBits) {

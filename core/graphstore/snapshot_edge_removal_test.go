@@ -67,13 +67,25 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 	if err := db.EnsureTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadlineRow := func(gen uint64, deadline time.Time) []byte {
+		t.Helper()
+		primary, err := rows.floorKey(gen, floorKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tombstoneDeadlineIndexes[edgeDeadlineIndex].key(gen, primary, deadline)
+	}
 	for _, tc := range []struct {
-		name      string
-		floor     Floor
-		change    func(uint64, Writer) error
-		want      bool
-		invalid   bool
-		tamperCut bool
+		name             string
+		floor            Floor
+		change           func(uint64, Writer) error
+		want             bool
+		invalid          bool
+		tamperCut        func(uint64, Writer) error
+		wantPublishError error
 	}{
 		{name: "no Delete floor"},
 		{name: "deadline equality", floor: Floor{HLC: tombstone.HLC, Expiration: at}},
@@ -91,7 +103,23 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 		{name: "orphan staged Source", floor: tombstone, invalid: true, change: func(gen uint64, w Writer) error {
 			return rows.ReplaceSource(w, gen, removed, SourceID{ContribID: [24]byte{9}}, nil, &source)
 		}},
-		{name: "selector changed floor", floor: tombstone, want: true, tamperCut: true},
+		{name: "missing deadline companion", floor: tombstone, change: func(gen uint64, w Writer) error {
+			w.Delete(deadlineRow(gen, tombstone.Expiration))
+			return nil
+		}},
+		{name: "extra projected deadline", floor: tombstone, change: func(gen uint64, w Writer) error {
+			w.Put(deadlineRow(gen, tombstone.Expiration.Add(time.Nanosecond)), nil)
+			return nil
+		}},
+		{name: "selector changed floor", floor: tombstone, want: true, wantPublishError: ErrGenerationChanged, tamperCut: func(gen uint64, w Writer) error {
+			changed := tombstone
+			changed.HLC.Logical++
+			return rows.PutFloor(w, gen, floorKey, changed)
+		}},
+		{name: "selector changed companion", floor: tombstone, want: true, wantPublishError: ErrInvalidRow, tamperCut: func(gen uint64, w Writer) error {
+			w.Put(deadlineRow(gen, tombstone.Expiration), []byte{1})
+			return nil
+		}},
 		{name: "terminal Delete", floor: tombstone, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,6 +137,9 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := target.BuildTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if tc.change != nil {
@@ -140,18 +171,22 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 			if key, before, sources, floor := plan.Bucket(); key != removed || before != header || sources != count || floor != tombstone {
 				t.Fatalf("unexpected exact removal proof: %v, %v, %d, %v", key, before, sources, floor)
 			}
-			if tc.tamperCut {
-				if err := target.Apply(func(gen uint64, w Writer) error {
-					return rows.DeleteFloor(w, gen, floorKey)
-				}); err != nil {
+			if tc.tamperCut != nil {
+				if err := target.Apply(tc.tamperCut); err != nil {
 					t.Fatal(err)
+				}
+				err := target.InspectBase(ctx, func(_ *ReadView, staged GenerationRows) error {
+					return rows.VerifySnapshotEdgeRemoval(ctx, staged.snapshot, staged.generation, plan)
+				})
+				if !errors.Is(err, tc.wantPublishError) {
+					t.Fatalf("exact postimage verification = %v, want %v", err, tc.wantPublishError)
 				}
 			}
 			err = target.Publish(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
 				return rows.VerifySnapshotEdgeRemoval(ctx, snap, staged, plan)
 			})
-			if tc.tamperCut && !errors.Is(err, ErrGenerationChanged) || !tc.tamperCut && err != nil {
-				t.Fatalf("selector verification = %v", err)
+			if !errors.Is(err, tc.wantPublishError) {
+				t.Fatalf("selector verification = %v, want %v", err, tc.wantPublishError)
 			}
 		})
 	}
