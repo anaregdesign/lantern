@@ -31,6 +31,7 @@ type initialTarpGraphSnapshot struct {
 	graph                *graphcache.GraphCache[string, *pb.Vertex]
 	sealedDetached       *graphcache.GraphOnlyDetachedProjection[string, *pb.Vertex]
 	header               *pb.SnapshotHeader
+	originSource         *replication.GraphSnapshotOriginSource
 	pendingAdds          snapshotAddOwners
 	supersedesAdds       bool
 	walOnlyAddRepairs    int
@@ -39,9 +40,15 @@ type initialTarpGraphSnapshot struct {
 	searchIndexErr       error
 }
 
-func (i *initialTarpGraphSnapshot) coversPendingAdd(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, _ originRow) bool {
-	return i.header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] >= seq &&
-		!hlcFromProto(i.header.GetCutoffHlc()).Less(stamp)
+func (i *initialTarpGraphSnapshot) coversPendingAdd(ctx context.Context, origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, _ originRow) (bool, error) {
+	if hlcFromProto(i.header.GetCutoffHlc()).Less(stamp) {
+		return false, nil
+	}
+	if i.originSource != nil {
+		cutoff, found, err := i.originSource.Point(ctx, origin)
+		return found && cutoff >= seq, err
+	}
+	return i.header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] >= seq, nil
 }
 
 // certifyColdBase runs without the serving Snapshot fence. The final
@@ -245,12 +252,17 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		seededMerge:    source.SupportsSeededMerge(),
 		wireOrderMerge: source.RequiresWireOrderMerge(),
 		header:         header,
+		originSource:   source.Origins(),
 	}
 	s.replicationCutMu.RLock()
-	if owners, ok := s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd); ok {
+	owners, covered, err := s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd)
+	s.replicationCutMu.RUnlock()
+	if err != nil {
+		return false, nil, err
+	}
+	if covered {
 		initial.pendingAdds = owners
 	}
-	s.replicationCutMu.RUnlock()
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
@@ -293,7 +305,13 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := source.Check(); err != nil {
 		return false, nil, err
 	}
-	if err := s.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), hlcFromProto(header.GetCutoffHlc())); err != nil {
+	stamp := hlcFromProto(header.GetCutoffHlc())
+	if initial.originSource != nil {
+		err = s.ApplySnapshotOriginWatermarks(ctx, initial.originSource, stamp)
+	} else {
+		err = s.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), stamp)
+	}
+	if err != nil {
 		return false, nil, err
 	}
 	complete := finish

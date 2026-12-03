@@ -84,9 +84,20 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 			cutoffs = append(cutoffs, snapshotOriginCutoff{origin: hlc.NodeID(raw), seq: seq})
 		}
 		watermarks := newGraphSnapshotWatermarks(cutoffs, newStamp)
-		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, watermarks)
+		pending := map[hlc.NodeID]snapshotPendingOrigin{
+			advanceID:   {},
+			dominatedID: {},
+			rt.NodeID(): {},
+		}
+		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending)
 		if err != nil || union.count != baseCount+1 {
 			t.Fatalf("bounded origin union = %+v, err=%v", union, err)
+		}
+		if len(union.pending) != 3 ||
+			union.pending[advanceID] != (snapshotPendingOrigin{cutoff: 12, advanced: true}) ||
+			union.pending[dominatedID] != (snapshotPendingOrigin{cutoff: 9}) ||
+			union.pending[rt.NodeID()] != (snapshotPendingOrigin{}) {
+			t.Fatalf("pending evidence did not distinguish incoming cutoffs and actual advances: %+v", union.pending)
 		}
 		if &union.cutoffs[0] != &watermarks.cutoffs[0] || len(slices.Collect(union.advances.indices())) != 2 {
 			t.Fatal("staging copied the cutoff vector or marked an unchanged Origin")

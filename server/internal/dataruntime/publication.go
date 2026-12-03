@@ -281,7 +281,10 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		retryable, err := s.canRetryTarpSnapshot(ctx)
 		if !retryable && err == nil && initial != nil &&
 			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) {
-			if owners, covered := s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd); covered && maps.Equal(owners, initial.pendingAdds) {
+			var owners snapshotAddOwners
+			var covered bool
+			owners, covered, err = s.coveredSnapshotAddRepairs(ctx, initial.coversPendingAdd)
+			if covered && maps.Equal(owners, initial.pendingAdds) {
 				retryable = true
 				initial.supersedesAdds = true
 			}
@@ -466,18 +469,20 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			}
 			if prepared != nil {
 				if initial != nil && initial.supersedesAdds {
-					owners, covered := s.coveredSnapshotAddRepairsOn(ctx, &prepared.origins.base, func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, prior originRow) bool {
+					owners, covered, err := s.coveredSnapshotAddRepairsOn(ctx, &prepared.origins.base, func(_ context.Context, origin hlc.NodeID, seq uint64, stamp hlc.Timestamp, prior originRow) (bool, error) {
 						// An unpublished next sequence must be covered by an
 						// actual advance from this exact certified Origin cut.
 						advance, found := prepared.origins.advance(origin)
-						return found && advance > prior.seq && advance >= seq &&
-							prepared.watermarks != nil && !prepared.watermarks.stamp.Less(stamp)
+						return found && advance > prior.seq && advance >= seq && !prepared.origins.stamp.Less(stamp), nil
 					})
-					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
+					if err != nil || !covered || !maps.Equal(owners, initial.pendingAdds) ||
 						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {
 						gate.Unlock()
 						s.snapshotReadCutMu.Unlock()
 						result = "publication_gate_rejected"
+						if err != nil {
+							return err
+						}
 						return publicationGapError()
 					}
 					prepared.pendingAdds = owners
