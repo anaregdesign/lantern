@@ -595,8 +595,11 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 	s.replicationCutMu.RLock()
 	if s.runtime != nil && s.runtime.tarp != nil && s.snapshotInstallFaulted {
 		ctx := context.Background()
-		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut) error {
-			return cut.visit(ctx, add)
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut, prior bool) error {
+			if prior {
+				return cut.visit(ctx, add)
+			}
+			return s.visitAcknowledgedOrigins(ctx, cut, add)
 		})
 		if handled {
 			s.replicationCutMu.RUnlock()

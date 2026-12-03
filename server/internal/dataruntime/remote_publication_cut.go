@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"connectrpc.com/connect"
@@ -13,6 +14,67 @@ import (
 type remotePublicationCut struct {
 	origin    hlc.NodeID
 	committed uint64
+}
+
+type pendingOriginProof struct {
+	previous originRow
+	err      error
+}
+
+// Only a definite WAL refusal can prove its prior row after the attempt.
+// The publication writer still owns the Origin and the log did not advance.
+// Retain just that row with the effect. Other origins may keep publishing.
+func (s *Executor) provePendingOrigin(ctx context.Context, m *pb.Mutation) *pendingOriginProof {
+	proof := new(pendingOriginProof)
+	if len(m.GetOrigin()) != len(hlc.NodeID{}) {
+		proof.err = publicationGapError()
+		return proof
+	}
+	id := hlc.NodeID(m.GetOrigin())
+	previous, count := s.origins.rowAndCount(id)
+	if id == (hlc.NodeID{}) || !nextContiguousOriginSeq(m.GetSeq(), previous, previous.seq != 0) {
+		proof.err = connect.NewError(connect.CodeDataLoss, errors.New("refused WAL Origin differs from the published position"))
+		return proof
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		proof.err = err
+		return proof
+	}
+	defer cut.close()
+	if _, err := cut.origin(ctx, id, previous, count); err != nil {
+		proof.err = err
+		return proof
+	}
+	proof.previous = previous
+	return proof
+}
+
+func (s *Executor) originPendingWithProof(id hlc.NodeID) *pendingMutation {
+	if pending := s.pendingLocalMutation; pending != nil && pending.originProof != nil && bytes.Equal(pending.mutation.GetOrigin(), id[:]) {
+		return pending
+	}
+	// Only the first attempted row of an Origin can own a failed append.
+	for _, pending := range s.pendingMutations[id] {
+		if pending.originProof != nil {
+			return pending
+		}
+	}
+	return nil
+}
+
+func (s *Executor) verifyPendingOriginBeforeRepair(ctx context.Context, pending *pendingMutation) error {
+	if pending.originProof == nil {
+		return nil
+	}
+	current := s.provePendingOrigin(ctx, pending.mutation)
+	if current.err != nil {
+		return current.err
+	}
+	if pending.originProof.err == nil && pending.originProof.previous != current.previous {
+		return connect.NewError(connect.CodeDataLoss, errors.New("Tarp Origin repair preimage differs from its refused WAL cut"))
+	}
+	return nil
 }
 
 // Caller holds the publication read or write cut. This is the same ordered
@@ -60,16 +122,35 @@ func (s *Executor) checkRemotePublicationAtCut(ctx context.Context, m *pb.Mutati
 // publication visibility and distinguishes a new origin from a missing row.
 // A graph-first append fault keeps its original in-process repair position.
 func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.NodeID) (uint64, error) {
-	expected, count := s.origins.rowAndCount(origin)
 	if s.runtime == nil || s.runtime.tarp == nil {
-		return expected.seq, nil
+		return s.origins.LocalSeq(origin), nil
 	}
 	if err := s.storageFault(); err != nil {
 		return 0, graphReadError(err)
 	}
+	if s.publicationFaultCount != 0 && !s.snapshotInstallFaulted && !s.receiptCommitFaulted {
+		if pending := s.originPendingWithProof(origin); pending != nil {
+			proof := pending.originProof
+			if proof.err != nil {
+				proof = s.provePendingOrigin(ctx, pending.mutation)
+			}
+			return proof.previous.seq, proof.err
+		}
+	}
 	if s.snapshotInstallFaulted {
 		var seq uint64
-		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut) (err error) {
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut, prior bool) error {
+			if prior {
+				manifest, err := cut.manifest(ctx)
+				if err != nil {
+					return err
+				}
+				row, err := cut.readOrigin(ctx, origin, manifest)
+				seq = row.seq
+				return err
+			}
+			expected, count := s.origins.rowAndCount(origin)
+			var err error
 			seq, err = cut.origin(ctx, origin, expected, count)
 			return err
 		})
@@ -77,6 +158,7 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 			return seq, err
 		}
 	}
+	expected, count := s.origins.rowAndCount(origin)
 	if s.publicationFaultCount != 0 {
 		return expected.seq, nil
 	}

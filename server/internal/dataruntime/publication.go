@@ -39,6 +39,7 @@ type pendingMutation struct {
 	localReceipt   receiptMutationEnvelope // receiver-accepted WAL record retained across retries
 	walOp          mutationlog.MutationOp
 	vertexApproval *localVertexWALApproval
+	originProof    *pendingOriginProof
 	size           int
 	applied        bool // graph committed; retry the log append without applying twice
 	faulted        bool // relay WAL failed after graph apply; all CDC streams are gapped
@@ -578,6 +579,16 @@ func (s *Executor) markPublicationFault(pending *pendingMutation) {
 	s.publicationFaultCount++
 }
 
+func (s *Executor) markGraphWALPublicationFault(pending *pendingMutation, walErr error) {
+	if !pending.faulted && s.runtime != nil && s.runtime.tarp != nil && !s.receiptCommitFaulted {
+		var definite *mutationlog.DefiniteWALAbort
+		if errors.As(walErr, &definite) {
+			pending.originProof = s.provePendingOrigin(context.Background(), pending.mutation)
+		}
+	}
+	s.markPublicationFault(pending)
+}
+
 // clearPublicationFault must run under replicationCutMu after the original
 // mutation has been durably appended (or a verified remote snapshot has
 // superseded it). The old generation stays closed after a repair.
@@ -607,6 +618,9 @@ func (s *Executor) prepareLocalMutationLocked() error {
 		return err
 	}
 	if pending := s.pendingLocalMutation; pending != nil {
+		if err := s.verifyPendingOriginBeforeRepair(context.Background(), pending); err != nil {
+			return err
+		}
 		var writer *localVertexWALWriter
 		if pending.vertexApproval != nil {
 			writer = &localVertexWALWriter{
@@ -707,7 +721,7 @@ func (s *Executor) retainLocalGraphPublicationLocked(mutation *pb.Mutation, effe
 		size: proto.Size(mutation), applied: true,
 	}
 	s.pendingLocalMutation = pending
-	s.markPublicationFault(pending)
+	s.markGraphWALPublicationFault(pending, err)
 	logger := s.logger
 	if logger == nil {
 		logger = slog.Default()
@@ -1368,8 +1382,11 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 		}
 		if storedOperation == "" {
 			if s.log != nil {
+				if err := s.verifyPendingOriginBeforeRepair(ctx, pending); err != nil {
+					return err
+				}
 				if err := s.appendGraphLog(pending.walOp, hlcFromProto(m.GetHlc())); err != nil {
-					s.markPublicationFault(pending)
+					s.markGraphWALPublicationFault(pending, err)
 					return connect.NewError(connect.CodeUnavailable, fmt.Errorf("replication: relay log append for origin %x seq %d: %w", origin, seq, err))
 				}
 			}

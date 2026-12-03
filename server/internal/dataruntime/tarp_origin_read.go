@@ -40,26 +40,30 @@ func (s *Executor) pinSnapshotPriorOrigins(ctx context.Context) (tarpPublishedOr
 			cut.close()
 		}
 	}()
+	if err := s.visitAcknowledgedOrigins(ctx, cut, func(OriginState) error { return nil }); err != nil {
+		return tarpPublishedOriginCut{}, err
+	}
+	ok = true
+	return cut, nil
+}
+
+func (s *Executor) visitAcknowledgedOrigins(ctx context.Context, cut tarpPublishedOriginCut, visit func(OriginState) error) error {
 	manifest, err := cut.manifest(ctx)
 	if err != nil {
-		return tarpPublishedOriginCut{}, err
+		return err
 	}
 	tracker := s.origins
 	tracker.mu.RLock()
 	defer tracker.mu.RUnlock()
 	if manifest.origins != uint64(len(tracker.m)) {
-		return tarpPublishedOriginCut{}, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
+		return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
 	}
-	if err := cut.visitRows(ctx, manifest, func(row OriginState) error {
+	return cut.visitRows(ctx, manifest, func(row OriginState) error {
 		if tracker.m[row.Origin] != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
 			return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
 		}
-		return nil
-	}); err != nil {
-		return tarpPublishedOriginCut{}, err
-	}
-	ok = true
-	return cut, nil
+		return visit(row)
+	})
 }
 
 func (state *tarpSnapshotOriginCut) adopt(cut tarpPublishedOriginCut) error {
@@ -91,7 +95,7 @@ func (state *tarpSnapshotOriginCut) close() {
 
 // The caller holds the publication read cut. Keep the prior pin borrowed
 // during the read so marker publication and shutdown cannot release it.
-func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublishedOriginCut) error) (bool, error) {
+func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublishedOriginCut, bool) error) (bool, error) {
 	state := &s.runtime.tarp.snapshotOrigins
 	state.mu.RLock()
 	defer state.mu.RUnlock()
@@ -99,7 +103,7 @@ func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublis
 		return true, publicationGapError()
 	}
 	if state.prior.view != nil {
-		return true, read(state.prior)
+		return true, read(state.prior, true)
 	}
 	if !state.selected {
 		return false, nil
@@ -109,7 +113,7 @@ func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublis
 		return true, err
 	}
 	defer cut.close()
-	return true, read(cut)
+	return true, read(cut, false)
 }
 
 // pinPublishedOrigins is called under the publication gate. The caller must
@@ -161,25 +165,33 @@ func (cut tarpPublishedOriginCut) origin(ctx context.Context, id hlc.NodeID, exp
 	if manifest.origins != uint64(count) {
 		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
 	}
+	row, err := cut.readOrigin(ctx, id, manifest)
+	if err != nil {
+		return 0, err
+	}
+	if row.seq == 0 && expected.seq != 0 {
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
+	}
+	if row != expected {
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
+	}
+	return row.seq, nil
+}
+
+func (cut tarpPublishedOriginCut) readOrigin(ctx context.Context, id hlc.NodeID, manifest tarpRelayCut) (originRow, error) {
 	view := cut.view
 	raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, id))
 	if errors.Is(err, tarp.ErrNotFound) {
-		if expected.seq != 0 {
-			return 0, connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
-		}
-		return 0, nil
+		return originRow{}, nil
 	}
 	if err != nil {
-		return 0, graphReadError(err)
+		return originRow{}, graphReadError(err)
 	}
 	row, err := readTarpOrigin(raw, id)
 	if err != nil || (manifest.receipts && row.LastHLC.NodeID != row.Origin) {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
+		return originRow{}, connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
 	}
-	if (originRow{seq: row.LastSeq, hlc: row.LastHLC}) != expected {
-		return 0, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
-	}
-	return row.LastSeq, nil
+	return originRow{seq: row.LastSeq, hlc: row.LastHLC}, nil
 }
 
 func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginState) error) error {

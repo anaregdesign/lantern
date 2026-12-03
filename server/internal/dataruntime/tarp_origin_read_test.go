@@ -117,6 +117,14 @@ func TestTarpResumeCursorKeepsPublishedCutDuringFault(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a failure before marker release after a tentative mirror
+	// postimage was installed. The prior cut is still the published owner.
+	s.replicationCutMu.Lock()
+	advanced := s.origins.Record(id, 2, stamp)
+	s.replicationCutMu.Unlock()
+	if !advanced {
+		t.Fatal("could not construct a partially published Origin")
+	}
 	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
 		t.Fatalf("faulted recovery cursor = %v, %v", cursor, err)
 	}
