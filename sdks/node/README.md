@@ -623,6 +623,9 @@ remains enforced locally; it does not synthesize CDC events.
 iterable** of `BackupRecord`s — every live vertex, then every folded live edge.
 Each record is decoded kind-preservingly, so narrow numeric value types
 (int32/uint32/uint64/float32/duration) round-trip through `restore` exactly.
+Break out of iteration or abort the supplied `AbortSignal` to release an active
+Backup stream before EOF.
+
 `restore(source, opts?)` replays any (sync or async) iterable of records back
 through the batch `putVertices` / `putEdges` surface and returns the counts
 loaded.

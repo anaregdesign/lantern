@@ -648,6 +648,22 @@ function normaliseBaseUrl(caller: string, baseUrl: string): string {
 
 export { normaliseBaseUrl };
 
+// Connect v2's server-stream iterable has no return() method. Each facade
+// therefore owns a signal that can stop the RPC when its iterator ends.
+function bindStreamCancellation(caller?: AbortSignal) {
+  const controller = new AbortController();
+  const relayAbort = () => controller.abort(caller?.reason);
+  if (caller?.aborted) relayAbort();
+  else caller?.addEventListener("abort", relayAbort, { once: true });
+  return {
+    signal: controller.signal,
+    close() {
+      caller?.removeEventListener("abort", relayAbort);
+      controller.abort();
+    },
+  };
+}
+
 /**
  * Promise-based Lantern client built on Connect v2.
  *
@@ -2094,12 +2110,7 @@ export class Lantern {
       projection: SubscribeProjection.IDENTITY_ONLY,
       bootstrap: opts.bootstrap ?? false,
     };
-    // Connect v2's server-stream iterable deliberately omits return(), so
-    // breaking out of for-await cannot close the RPC without our own signal.
-    const cancellation = new AbortController();
-    const relayAbort = () => cancellation.abort(signal?.reason);
-    if (signal?.aborted) relayAbort();
-    else signal?.addEventListener("abort", relayAbort, { once: true });
+    const cancellation = bindStreamCancellation(signal);
     const callOpts = {
       signal: cancellation.signal,
       ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
@@ -2128,8 +2139,7 @@ export class Lantern {
     } catch (err) {
       throw wrapConnectError(err);
     } finally {
-      cancellation.abort();
-      signal?.removeEventListener("abort", relayAbort);
+      cancellation.close();
     }
   }
 
@@ -2156,10 +2166,7 @@ export class Lantern {
       bootstrap: opts.bootstrap ?? false,
       cursor: opts.cursor?.toBytes() ?? new Uint8Array(),
     };
-    const cancellation = new AbortController();
-    const relayAbort = () => cancellation.abort(signal?.reason);
-    if (signal?.aborted) relayAbort();
-    else signal?.addEventListener("abort", relayAbort, { once: true });
+    const cancellation = bindStreamCancellation(signal);
     let bootstrapped = false;
     try {
       for await (const raw of this.changeClient.watchChanges(request, {
@@ -2182,8 +2189,7 @@ export class Lantern {
     } catch (error) {
       if (!signal?.aborted) throw wrapConnectError(error);
     } finally {
-      cancellation.abort();
-      signal?.removeEventListener("abort", relayAbort);
+      cancellation.close();
     }
   }
 
@@ -2195,6 +2201,7 @@ export class Lantern {
    * edge. Consumes the server-streaming `BackupSnapshot` RPC and decodes each
    * frame **kind-preservingly**, so narrow numeric value types survive to
    * {@link restore} losslessly.
+   * Aborting the signal or ending iteration early releases the backup stream.
    *
    * `opts.prefix` scopes the dump to vertices whose key begins with the given
    * prefix (and edges incident to them); omit it to dump the whole graph.
@@ -2208,22 +2215,29 @@ export class Lantern {
    * }
    */
   async *backup(opts: { prefix?: string } = {}, signal?: AbortSignal): AsyncIterable<BackupRecord> {
-    const stream = this.client.backupSnapshot(
-      { vertexPrefix: opts.prefix ?? "" },
-      this.callOpts(signal),
-    );
+    const cancellation = bindStreamCancellation(signal);
     try {
-      for await (const frame of stream) {
-        if (frame.record.case === "vertex") {
-          const flat = toJson(VertexSchema, frame.record.value) as Record<string, unknown>;
-          yield { kind: "vertex", vertex: fromVertexJson(flat) };
-        } else if (frame.record.case === "edge") {
-          const flat = toJson(EdgeSchema, frame.record.value) as Record<string, unknown>;
-          yield { kind: "edge", edge: fromEdgeJson(flat) };
+      // Custom transports can throw synchronously while opening. Keep that
+      // error intact and still release the signal.
+      const stream = this.client.backupSnapshot(
+        { vertexPrefix: opts.prefix ?? "" },
+        this.callOpts(cancellation.signal),
+      );
+      try {
+        for await (const frame of stream) {
+          if (frame.record.case === "vertex") {
+            const flat = toJson(VertexSchema, frame.record.value) as Record<string, unknown>;
+            yield { kind: "vertex", vertex: fromVertexJson(flat) };
+          } else if (frame.record.case === "edge") {
+            const flat = toJson(EdgeSchema, frame.record.value) as Record<string, unknown>;
+            yield { kind: "edge", edge: fromEdgeJson(flat) };
+          }
         }
+      } catch (err) {
+        throw wrapConnectError(err);
       }
-    } catch (err) {
-      throw wrapConnectError(err);
+    } finally {
+      cancellation.close();
     }
   }
 
