@@ -180,7 +180,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	now := c.applicationTime()
 	var err error
 	if connectedStartup {
-		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view)
+		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view, false)
 	} else {
 		err = c.restoreStorageLocked(ctx, recovery, now, mode)
 	}
@@ -345,12 +345,14 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // clocks from this cut, then build descriptors and Search documents from
 // the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
-	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil)
+	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil, false)
 }
 
+// A verified selector can defer Edge D4 until the candidate knows whether
+// any rows needed normalization at this cut's application sample.
 func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode,
-	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView,
+	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView, deferEdgeDeadlines bool,
 ) error {
 	c.storage.recoveryAt = now
 	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
@@ -382,7 +384,8 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	}
 	var unnormalizedHiddenD4 bool
 	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
-		if c.storage.startupEdgeFloors != nil && (kind == graphstore.EdgeBarrier || kind == graphstore.EdgeTombstone) {
+		if c.storage.startupEdgeFloors != nil && (kind == graphstore.EdgeBarrier || kind == graphstore.EdgeTombstone) ||
+			deferEdgeDeadlines && kind == graphstore.EdgeTombstone {
 			continue
 		}
 		for entry, err := range recovery.FloorsOfKind(ctx, kind) {

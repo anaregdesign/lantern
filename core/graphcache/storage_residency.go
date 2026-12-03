@@ -42,8 +42,10 @@ type storageResidency[S comparable, T any] struct {
 	recoveryExpired             bool
 	startupEdgeFloors           *startupEdgeFloorRecovery
 
-	// Graph lock. Certified private startup left the compatibility heap empty.
-	omitsSettledEdgeTombstoneDeadlines bool
+	// Graph lock. The startup policy persists across selected cuts that need
+	// the compatibility heap. Only a qualifying cut can omit that heap.
+	requestsSettledEdgeTombstoneDeadlineOmission bool
+	omitsSettledEdgeTombstoneDeadlines           bool
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]

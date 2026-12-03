@@ -63,6 +63,7 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 	if err != nil {
 		return err
 	}
+	c.storage.requestsSettledEdgeTombstoneDeadlineOmission = startup != nil
 	c.storage.omitsSettledEdgeTombstoneDeadlines = startup != nil
 	c.storage.startupEdgeFloors = nil
 	c.storage.edgeFloors.Store(certified)
