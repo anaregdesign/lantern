@@ -162,9 +162,14 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			endpoints[key], protectedEndpoints[key] = live, proof
 			return live, nil
 		}
-		metadata, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-		if err != nil {
-			return false, err
+		prior, checked := vertexPreimages[key]
+		metadata, found := prior.meta, prior.present
+		if !checked {
+			var err error
+			metadata, found, err = rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+			if err != nil {
+				return false, err
+			}
 		}
 		live := found && cache.IsLiveAt(metadata.Expiration, now)
 		if endpoints == nil {
@@ -323,6 +328,12 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 						}
 						endpointPromotions[endpoint] = proof.before
 					}
+					continue
+				}
+				if vertexPreimages[endpoint].connected != nil {
+					// The mixed stage already proved the connected slot
+					// on this cut and will recheck it before writing. A
+					// new bucket does not need to materialize its endpoint.
 					continue
 				}
 				kind := c.appliedVertexSlotLocked(endpoint).kind

@@ -347,7 +347,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
 		if capture != nil && (c.storage.omitsPermanentIsolatedVertices || hasTerminalVertexPut(applied, outcomes)) {
-			stage.bindConnectedStoragePreimages(before, cut.lineage)
+			stage.bindConnectedStoragePreimages(stage.keys, before, cut.lineage)
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts})
 		}
 		stage.applyPutLocked(items, applied, outcomes, ts, before)
@@ -642,7 +642,7 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		pendingStage = stage
 		var terminal *storedVertexTerminalPreimage
 		if capture != nil {
-			stage.bindConnectedStoragePreimages(before, cut.lineage)
+			stage.bindConnectedStoragePreimages(stage.keys, before, cut.lineage)
 			terminal = stage.storedTerminalPreimage(cut, before, graphstore.Floor{HLC: ts, Expiration: expiration})
 		}
 		if withoutTombstones {

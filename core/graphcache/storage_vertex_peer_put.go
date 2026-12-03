@@ -138,7 +138,7 @@ func (c *GraphCache[S, T]) capturePeerVertexPutRepairLocked(
 		item := items[i]
 		before := plan.before[item.Key]
 		terminal := plan.outcomes[i] == PutOutcomeExpired
-		if !terminal && before.connectedPayload == nil && !before.hasFloors() && (!before.present || before.meta.HLC.Less(stamp)) {
+		if !terminal && before.connected == nil && !before.hasFloors() && (!before.present || before.meta.HLC.Less(stamp)) {
 			continue // Ordinary live replacement uses its stamp-ordered writer.
 		}
 		physical, err := c.storage.physicalVertexRowFromMetadata(view, item.Key, before)

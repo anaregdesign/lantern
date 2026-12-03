@@ -24,7 +24,7 @@ type stagedVertexMutation[S comparable, T any] struct {
 	applied         bool
 	absence         *StoredVertexAbsence[S, T]
 
-	connectedBefore  map[S]storedVertexPhysicalRow
+	connectedBefore  map[S]storedConnectedVertexRow
 	connectedLineage uint64
 }
 

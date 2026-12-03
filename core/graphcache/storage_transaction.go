@@ -38,19 +38,27 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 // anything because its connected predecessor could not be verified.
 var ErrStoredVertexWriterPreimage = errors.New("graphcache: connected Vertex writer preimage refused")
 
-// A fresh local stage checks the same physical predecessor before the writer
-// changes its rows. The original WAL repair uses its own exact scoped owner.
-func (s *stagedVertexMutation[S, T]) bindConnectedStoragePreimages(before map[S]storedVertexBefore, lineage uint64) {
-	for _, key := range s.keys {
+type storedConnectedVertexRow struct {
+	row    storedVertexPhysicalRow
+	degree graphstore.TopologyDegree
+}
+
+// Fresh stages check the same physical predecessor before writing rows.
+// An original GraphOnly WAL repair uses its own scoped owner.
+func (s *stagedVertexMutation[S, T]) bindConnectedStoragePreimages(keys []S, before map[S]storedVertexBefore, lineage uint64) {
+	for _, key := range keys {
 		row := before[key]
-		if row.connectedPayload == nil {
+		if row.connected == nil {
 			continue
 		}
 		if s.connectedBefore == nil {
-			s.connectedBefore = make(map[S]storedVertexPhysicalRow)
+			s.connectedBefore = make(map[S]storedConnectedVertexRow)
 			s.connectedLineage = lineage
 		}
-		s.connectedBefore[key] = storedVertexPhysicalRow{preimage: row.physicalOnly(), payload: *row.connectedPayload}
+		s.connectedBefore[key] = storedConnectedVertexRow{
+			row:    storedVertexPhysicalRow{preimage: row.physicalOnly(), payload: row.connected.payload},
+			degree: row.connected.degree,
+		}
 	}
 }
 
@@ -71,8 +79,13 @@ func (s *stagedVertexMutation[S, T]) checkConnectedStoragePreimages(ctx context.
 			if err != nil {
 				return err
 			}
-			if physical != expected {
+			if physical != expected.row {
 				return graphstore.ErrInvalidRow
+			}
+			if expected.degree != (graphstore.TopologyDegree{}) {
+				if err := checkStoredEndpointDegree(store.rows, view.Snapshot, view.Generation, key, expected.degree); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -138,12 +151,15 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 	if tx == nil || tx.closed || tx.vertex.closed {
 		return errStorageStageClosed
 	}
+	vertex := tx.vertex.stage
+	if err := vertex.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+		return err
+	}
 	if tx.edge.storedAppend != nil {
 		if err := tx.edge.stageSourceAppend(ctx, rows, snapshot, batch, generation); err != nil {
 			return err
 		}
 	}
-	vertex := tx.vertex.stage
 	keys, floorReads := tx.edge.storageFloorReads(keys)
 	return vertex.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{
 		ownsVertexRemoval: vertex.ownsVertexRemoval, edge: floorReads,

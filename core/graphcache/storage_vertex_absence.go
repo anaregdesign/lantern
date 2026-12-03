@@ -170,7 +170,7 @@ func (s *stagedVertexMutation[S, T]) captureOwnedVertexRow(ctx context.Context, 
 	}
 	key, before := s.keys[index], candidate.before[index]
 	physical, err := s.cache.storage.physicalVertexRowFromMetadata(view, key, before)
-	if err == nil && before.connectedPayload != nil && physical.payload != *before.connectedPayload {
+	if err == nil && before.connected != nil && physical.payload != before.connected.payload {
 		return storedVertexPhysicalRow{}, graphstore.ErrInvalidRow
 	}
 	return physical, err

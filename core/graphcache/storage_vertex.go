@@ -71,10 +71,10 @@ func (c *GraphCache[S, T]) vertexPreimageReader(ctx context.Context, keys []S) v
 }
 
 type storedVertexBefore struct {
-	meta             graphstore.VertexMetadata
-	present          bool
-	omitted          bool               // A checked primary is present with no resident descriptor.
-	connectedPayload *[sha256.Size]byte // A clean GraphOnly admission binds this physical predecessor.
+	meta      graphstore.VertexMetadata
+	present   bool
+	omitted   bool // A checked primary is present with no resident descriptor.
+	connected *storedConnectedVertexPreimage
 
 	// A pinned preimage may refer to a counted cold clock without requiring
 	// a resident watermark entry.
@@ -86,7 +86,7 @@ type storedVertexBefore struct {
 
 func (b storedVertexBefore) physicalOnly() storedVertexBefore {
 	b.omitted = false
-	b.connectedPayload = nil
+	b.connected = nil
 	return b
 }
 
@@ -100,6 +100,13 @@ func (b storedVertexBefore) lifetime(now time.Time) lifetimeBefore {
 
 func (b storedVertexBefore) hasFloors() bool {
 	return b.barrier.HLC != (hlc.Timestamp{}) || b.tombstone.HLC != (hlc.Timestamp{})
+}
+
+// A connected omitted slot carries only its physical proof through the
+// stage. Mixed Add also retains incidence from before either family applies.
+type storedConnectedVertexPreimage struct {
+	payload [sha256.Size]byte
+	degree  graphstore.TopologyDegree
 }
 
 // An elapsed Vertex or tombstone still owns its causal slot until its
@@ -194,23 +201,42 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			return nil, err
 		}
 		if checkOmitted && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
-			permanentConnected := entry.present && c.isGraphOnlyPermanentConnectedVertexLocked(key, entry.meta.Expiration)
-			if permanentConnected && (scope != vertexOmissionPermanentConnected || !c.canProveCleanConnectedVertexLocked()) {
+			permanentConnected := entry.present && c.storage.topologyRequired && entry.meta.Expiration.IsZero() && !c.isolatedVertexLocked(key)
+			mixedConnected := permanentConnected && c.storage.limitOmittedVertexPayload && scope == vertexOmissionReceiptMixed
+			graphOnlyConnected := permanentConnected && !c.storage.limitOmittedVertexPayload
+			if graphOnlyConnected && scope != vertexOmissionPermanentConnected ||
+				(mixedConnected || graphOnlyConnected) && !c.canProveCleanConnectedVertexLocked() {
 				return nil, ErrStoredVertexPutPreimage
 			}
-			allowConnected := permanentConnected || scope == vertexOmissionConnected && c.storage.topologyRequired
+			if mixedConnected {
+				if _, retained := c.storage.largeVertexDescriptors[key]; retained {
+					return nil, graphstore.ErrInvalidRow
+				}
+			}
+			allowConnected := mixedConnected || graphOnlyConnected || scope == vertexOmissionConnected && c.storage.topologyRequired
 			raw, omitted, err := c.readOmittedVertexLocked(ctx, view, key, &entry, allowConnected)
 			if err != nil {
 				return nil, err
 			}
-			entry.omitted = omitted
-			if permanentConnected && omitted {
-				digest := sha256.Sum256(raw.Value)
-				entry.connectedPayload = &digest
-			}
 			if charge != nil {
-				if err := charge(uint64(len(raw.Value))); err != nil {
+				bytes := uint64(len(raw.Value))
+				if mixedConnected {
+					// The mixed stage keeps the digest/degree in both
+					// the admission map and the writer's map.
+					bytes += 512
+				}
+				if err := charge(bytes); err != nil {
 					return nil, err
+				}
+			}
+			entry.omitted = omitted
+			if mixedConnected || graphOnlyConnected {
+				entry.connected = &storedConnectedVertexPreimage{payload: sha256.Sum256(raw.Value)}
+				if mixedConnected {
+					entry.connected.degree, err = c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -221,10 +247,6 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 		before[key] = entry
 	}
 	return before, nil
-}
-
-func (c *GraphCache[S, T]) exactVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, charge func(uint64) error) (map[S]storedVertexBefore, error) {
-	return c.exactVertexPreimagesWithOmissionLocked(ctx, view, keys, vertexOmissionIsolated, charge)
 }
 
 func (c *GraphCache[S, T]) exactVertexPreimagesWithOmissionLocked(ctx context.Context, view *graphstore.ReadView, keys []S, scope vertexOmissionScope, charge func(uint64) error) (map[S]storedVertexBefore, error) {
@@ -300,6 +322,7 @@ const (
 	vertexOmissionIsolated vertexOmissionScope = iota
 	vertexOmissionPermanentConnected
 	vertexOmissionConnected
+	vertexOmissionReceiptMixed
 )
 
 func (c *GraphCache[S, T]) isGraphOnlyPermanentConnectedVertexLocked(key S, expiration time.Time) bool {
