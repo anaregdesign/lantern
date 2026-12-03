@@ -722,7 +722,11 @@ func TestStoredVertexPutUsesCertifiedConnectedOmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer original.Close()
+	t.Cleanup(func() {
+		if err := original.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	checkVertex := func(value string, resident bool) {
 		t.Helper()
