@@ -42,6 +42,9 @@ func (c *GraphCache[S, T]) flush() (zero, dangling int) {
 func (c *GraphCache[S, T]) flushAt(now time.Time) (zero, dangling int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return 0, 0
+	}
 
 	c.sweepExpiredTombstonesLocked(now)
 	c.sweepStaleVertexHLCLocked(now)
@@ -508,6 +511,12 @@ func (c *GraphCache[S, T]) Watch(ctx context.Context, interval time.Duration) {
 
 // flushWatchTick preserves the cache-only and caller-managed storage paths.
 func (c *GraphCache[S, T]) flushWatchTick(ctx context.Context, now time.Time) (vertices, edges, dangling int, err error) {
+	c.mu.RLock()
+	omitted := c.edgeBarrierProjectionOmittedLocked()
+	c.mu.RUnlock()
+	if omitted {
+		return 0, 0, 0, errStoredEdgeAddNeedsOwner
+	}
 	vertices = c.flushVerticesAt(now)
 	if vertices > 0 {
 		c.mu.RLock()

@@ -409,6 +409,9 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	if len(c.storage.pendingEdgeFloors) != 0 || len(c.storage.pendingContributionDeletes) != 0 {
 		return graphstore.ErrGenerationChanged
 	}
+	if c.edgeBarrierProjectionOmittedLocked() && !c.appliedEdgeTombstoneWitness().Certified() {
+		return graphstore.ErrGenerationChanged
+	}
 	var dense *cache.Cache[S, T]
 	if c.storage.omitsPermanentIsolatedVertices {
 		if c.publicationGate == nil {

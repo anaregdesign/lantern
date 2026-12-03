@@ -86,6 +86,9 @@ func (c *GraphCache[S, T]) edgeWritePreimageLocked(key EdgeKey[S], owner *Applie
 		return before, true, err
 	}
 	if owner == nil || owner.causal == nil {
+		if err := c.checkEdgeFloorProducerLocked(false); err != nil {
+			return edgeCausalPreimage{}, false, err
+		}
 		return edgeCausalPreimage{}, false, nil
 	}
 	edit := owner.causal[key]
@@ -94,6 +97,9 @@ func (c *GraphCache[S, T]) edgeWritePreimageLocked(key EdgeKey[S], owner *Applie
 	}
 	if edit.settled {
 		return edit.before, true, nil
+	}
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
 	}
 	header, present := c.appliedEdgeBucketHeaderLocked(key)
 	return c.appliedEdgeCausalPreimageLocked(key, header, present), true, nil
@@ -127,6 +133,9 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
 ) (err error) {
 	if owner == nil || c.storage == nil || len(keys) == 0 {
 		return nil
+	}
+	if err := c.checkEdgeFloorProducerLocked(true); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err

@@ -168,6 +168,9 @@ func (c *GraphCache[S, T]) PutEdgeDerivedAggregateWithExpirationHLC(tail, head S
 func (c *GraphCache[S, T]) putEdgeWithExpirationHLC(tail, head S, w float32, expiration time.Time, ts hlc.Timestamp, derivedAggregate bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.checkEdgeFloorProducerLocked(false) != nil {
+		return false
+	}
 	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
@@ -245,6 +248,9 @@ func (c *GraphCache[S, T]) ApplyEdgeCausalBarrierHLC(tail, head S, ts hlc.Timest
 }
 
 func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp, now time.Time) (removed bool) {
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return false
+	}
 	c.recordEdgeCausalBarrierLocked(tail, head, ts)
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	before := c.edgeHasCausalStateLocked(key)
@@ -430,7 +436,7 @@ func (c *GraphCache[S, T]) recordEdgeCausalBarrierLocked(tail, head S, ts hlc.Ti
 // newly retained floor. Bucket reclamation transfers an already counted HLC
 // here without consulting the Edge cache while its write lock is held.
 func (c *GraphCache[S, T]) setEdgeCausalBarrierLocked(key EdgeKey[S], ts hlc.Timestamp) bool {
-	if ts == (hlc.Timestamp{}) {
+	if ts == (hlc.Timestamp{}) || c.edgeBarrierProjectionOmittedLocked() {
 		return false
 	}
 	existing, found := c.edgeCausalBarriers[key]
@@ -458,6 +464,9 @@ func (c *GraphCache[S, T]) setEdgeCausalBarrierLocked(key EdgeKey[S], ts hlc.Tim
 }
 
 func (c *GraphCache[S, T]) clearEdgeCausalBarrierLocked(tail, head S) {
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return
+	}
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	if _, found := c.edgeCausalBarriers[key]; !found {
 		return

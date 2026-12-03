@@ -372,6 +372,9 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefixCapturingRemovals(ctx context.Cont
 func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if removals == nil && c.edgeBarrierProjectionOmittedLocked() {
+		return nil, errStoredEdgeAddNeedsOwner
+	}
 	if removals != nil && !c.readsCertifiedServingEdgeFloorsLocked() {
 		return nil, graphstore.ErrGenerationChanged
 	}
@@ -476,6 +479,9 @@ func (c *GraphCache[S, T]) DeleteCausalEdgePrefixCandidates(ctx context.Context,
 func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if removals == nil && c.edgeBarrierProjectionOmittedLocked() {
+		return nil, errStoredEdgeAddNeedsOwner
+	}
 	if removals != nil && c.storage != nil && c.storage.omitsPermanentConnectedVertices &&
 		c.vertexCountLocked() > c.vertices.Count() {
 		// The resident scan can skip an earlier omitted endpoint. Without

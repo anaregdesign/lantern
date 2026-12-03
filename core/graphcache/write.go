@@ -128,6 +128,9 @@ func (c *GraphCache[S, T]) putEdgeLockedAt(tail, head S, w float32, expiration, 
 }
 
 func (c *GraphCache[S, T]) putEdgeModeLockedAt(tail, head S, w float32, expiration, now time.Time, noEndpointCreation bool) (stored bool) {
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return false
+	}
 	if !cache.IsLiveAt(expiration, now) {
 		c.deleteEdgeLocked(tail, head)
 		return false
@@ -211,6 +214,9 @@ func retainOmittedEndpointClock[S comparable](clocks map[S]hlc.Timestamp, key S,
 // indexes when the storage layer reports that a bucket was present. Caller
 // must hold c.mu.
 func (c *GraphCache[S, T]) deleteEdgeLocked(tail, head S) bool {
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return false
+	}
 	bucket := c.removeEdgeBucketLocked(tail, head)
 	if bucket == nil {
 		return false

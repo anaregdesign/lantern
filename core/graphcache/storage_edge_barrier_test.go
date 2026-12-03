@@ -18,7 +18,7 @@ func TestCertifiedEdgeBarrierPoint(t *testing.T) {
 	stable, raised, cleared, missing := key("stable"), key("raised"), key("cleared"), key("missing")
 	retiring := graphstore.EdgeKey[string](key("retiring"))
 	retiringID := ContribID{3}
-	setup := func(t *testing.T) (*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string]) {
+	setupWithMode := func(t *testing.T, mode storageRestoreMode) (*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string]) {
 		t.Helper()
 		ctx := t.Context()
 		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -53,13 +53,22 @@ func TestCertifiedEdgeBarrierPoint(t *testing.T) {
 		}
 		graph := NewGraphCacheWithStaging[string, string](time.Hour)
 		graph.applicationClock = func() time.Time { return now }
-		if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorage(ctx, rows, view) }); err != nil {
+		if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.restoreActiveStorage(ctx, rows, view, mode) }); err != nil {
 			t.Fatal(err)
+		}
+		if mode.startup() {
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 			t.Fatal(err)
 		}
 		return graph, db, rows
+	}
+	setup := func(t *testing.T) (*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string]) {
+		t.Helper()
+		return setupWithMode(t, restoreStorageDefault)
 	}
 	state := func(graph *GraphCache[string, string], key EdgeKey[string]) causalState {
 		graph.mu.Lock()
@@ -234,6 +243,114 @@ func TestCertifiedEdgeBarrierPoint(t *testing.T) {
 		}
 		if got := state(graph, EdgeKey[string](retiring)); got.unavailable || got.barrier != stamp(5) || graph.storage.readsSettledEdgeBarrierPoints {
 			t.Fatalf("the raw reader missed an unowned D3 retirement: %+v", got)
+		}
+	})
+
+	t.Run("no settled map rejects raw producers before apply", func(t *testing.T) {
+		ctx := t.Context()
+		graph, _, _ := setupWithMode(t, restoreStorageStartup|restoreStorageOmitEdgeBarriersStartup)
+		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: graph.CausalMetadataStats().EdgeEntries})
+		before := graph.CausalMetadataStats()
+		witness := graph.AppliedTombstoneWitnesses()
+		edge := EdgeKey[string](retiring)
+		items := []EdgeItem[string]{{Tail: edge.Tail, Head: edge.Head, Weight: 3, Expiration: deadline}}
+		keys := []EdgeKey[string]{edge}
+		if graph.ApplyEdgeCausalBarrierHLC(missing.Tail, missing.Head, stamp(20)) ||
+			graph.PutEdgeWithExpirationHLC(edge.Tail, edge.Head, 7, deadline, stamp(20)) ||
+			graph.DeleteEdge(edge.Tail, edge.Head) || graph.DeleteEdgeHLC(edge.Tail, edge.Head, stamp(20), deadline) || graph.DeleteEdges(keys) != 0 {
+			t.Fatal("a legacy point producer applied with no settled D3 map")
+		}
+		graph.PutEdgeWithExpiration(edge.Tail, edge.Head, 8, deadline)
+		if out, err := graph.PutEdgesWithExpirationOutcomesChecked(items, nil); !errors.Is(err, errStoredEdgeAddNeedsOwner) || len(out) != 1 || out[0] != 0 {
+			t.Fatalf("raw Put = %v/%v", out, err)
+		}
+		if out, err := graph.PutEdgesWithExpirationHLCOutcomesChecked(items, stamp(20), nil); !errors.Is(err, errStoredEdgeAddNeedsOwner) || len(out) != 1 || out[0] != 0 {
+			t.Fatalf("raw causal Put = %v/%v", out, err)
+		}
+		if out, err := graph.DeleteEdgesHLCDecisionsChecked(keys, stamp(20), deadline); !errors.Is(err, errStoredEdgeAddNeedsOwner) || out != nil {
+			t.Fatalf("raw causal Delete = %v/%v", out, err)
+		}
+		if out, err := graph.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[string]{
+			{Tail: edge.Tail, Head: edge.Head, ContribID: retiringID},
+		}, stamp(20), deadline); !errors.Is(err, errStoredEdgeAddNeedsOwner) || out != nil {
+			t.Fatalf("raw Contribution Delete = %v/%v", out, err)
+		}
+		preflight := func([]EdgeKey[string]) error {
+			t.Fatal("a legacy prefix producer reached its publication callback")
+			return nil
+		}
+		if out, err := graph.DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx, edge.Tail, "", 1, stamp(20), deadline, preflight); !errors.Is(err, errStoredEdgeAddNeedsOwner) || out != nil {
+			t.Fatalf("raw causal prefix Delete = %v/%v", out, err)
+		}
+		if out, err := graph.DeleteEdgesByPrefixKeysWithPreflight(ctx, edge.Tail, "", 1, preflight); !errors.Is(err, errStoredEdgeAddNeedsOwner) || out != nil {
+			t.Fatalf("raw floor-free prefix Delete = %v/%v", out, err)
+		}
+		if _, _, _, err := graph.flushWatchTick(ctx, deadline); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+			t.Fatalf("raw maintenance entered without a D3 owner: %v", err)
+		}
+		graph.mu.Lock()
+		if graph.setEdgeCausalBarrierLocked(missing, stamp(21)) {
+			t.Error("legacy setter allocated a D3 slot")
+		}
+		graph.clearEdgeCausalBarrierLocked(stable.Tail, stable.Head)
+		capacityErr := graph.checkEdgeCausalCapacityLocked(keys)
+		graph.mu.Unlock()
+		if !errors.Is(capacityErr, errStoredEdgeAddNeedsOwner) || graph.CausalMetadataStats() != before ||
+			graph.AppliedTombstoneWitnesses() != witness || graph.edgeCausalBarriers != nil || graph.StorageError() != nil {
+			t.Fatalf("raw refusal changed map, accounting, witness or storage health: %v", capacityErr)
+		}
+		if weight, found := graph.GetWeight(edge.Tail, edge.Head); !found || weight != 1 {
+			t.Fatalf("unowned attempts changed the original live bucket: %v/%t", weight, found)
+		}
+		if got := state(graph, stable); got.unavailable || got.barrier != stamp(10) {
+			t.Fatalf("raw producers forgot the untouched durable D3: %+v", got)
+		}
+	})
+
+	t.Run("explicit replay scratch owns D3 and its capacity", func(t *testing.T) {
+		ctx := t.Context()
+		graph, _, _ := setupWithMode(t, restoreStorageStartup|restoreStorageOmitEdgeBarriersStartup)
+		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: graph.CausalMetadataStats().EdgeEntries})
+		if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			graph.mu.Lock()
+			defer graph.mu.Unlock()
+			graph.releaseVertexFloorReplayLocked()
+			graph.releaseEdgeFloorReplayLocked()
+		})
+		checkedBarrier := func(edge EdgeKey[string]) ([]PutOutcome, error) {
+			return graph.PutEdgesWithExpirationHLCOutcomesChecked([]EdgeItem[string]{
+				{Tail: edge.Tail, Head: edge.Head, CausalBarrier: true},
+			}, stamp(20), nil)
+		}
+		if out, err := checkedBarrier(stable); err != nil || len(out) != 1 || out[0] != PutOutcomeExpired {
+			t.Fatalf("replay did not find the previously counted D3: %v/%v", out, err)
+		}
+		var capacity *CausalMetadataCapacityError
+		if _, err := checkedBarrier(missing); !errors.As(err, &capacity) {
+			t.Fatalf("replay admitted an extra D3 identity: %v", err)
+		}
+		if !graph.ApplyEdgeCausalBarrierHLC(raised.Tail, raised.Head, stamp(21)) || graph.edgeCausalBarriers != nil {
+			t.Fatal("explicit replay bypassed scratch for a raw Snapshot barrier")
+		}
+		if got := state(graph, stable); got.unavailable || got.barrier != stamp(20) {
+			t.Fatalf("replay lost an independent scratch barrier: %+v", got)
+		}
+		if got := state(graph, cleared); got.unavailable || got.barrier != stamp(4) {
+			t.Fatalf("replay lost an untouched durable barrier: %+v", got)
+		}
+		if out, err := graph.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[string]{
+			{Tail: retiring.Tail, Head: retiring.Head, ContribID: retiringID},
+		}, stamp(22), deadline); err != nil || len(out) != 1 || !out[0].Existed {
+			t.Fatalf("explicit Contribution replay lost its bucket owner: %v/%v", out, err)
+		}
+		if got := state(graph, EdgeKey[string](retiring)); got.unavailable || got.barrier != stamp(5) || graph.edgeCausalBarriers != nil {
+			t.Fatalf("replay did not transfer the terminal header to scratch: %+v", got)
 		}
 	})
 

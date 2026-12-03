@@ -170,6 +170,11 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(keys) != 0 {
+		if err := c.checkEdgeFloorProducerLocked(capture); err != nil {
+			return nil, nil, err
+		}
+	}
 	now := c.applicationTime()
 	accepted := make([]EdgeContributionKey[S], 0, len(keys))
 	acceptedIndexes := make([]int, 0, len(keys))

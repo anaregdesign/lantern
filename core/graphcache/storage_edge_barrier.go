@@ -9,9 +9,31 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
+// A private recovery cut also omits resident D3 before its handoff. Raw
+// compatibility writers may use their map only after explicit materialization.
+func (c *GraphCache[S, T]) edgeBarrierProjectionOmittedLocked() bool {
+	store := c.storage
+	return store != nil && (store.omitsSettledEdgeBarriers || store.startupEdgeFloors != nil && store.startupEdgeFloors.omitBarriers)
+}
+
+// The caller either captures its own exact WAL predecessor or uses the
+// existing replay scratch. A lookup alone cannot authorize a raw mutation.
+func (c *GraphCache[S, T]) checkEdgeFloorProducerLocked(captures bool) error {
+	if !c.edgeBarrierProjectionOmittedLocked() || c.hasEdgeFloorReplayLocked() {
+		return nil
+	}
+	if captures && c.storage.readsSettledEdgeBarrierPoints && c.readsCertifiedServingEdgeFloorsLocked() {
+		return nil
+	}
+	return errStoredEdgeAddNeedsOwner
+}
+
 func (c *GraphCache[S, T]) edgeBarrierForCausalStateLocked(key EdgeKey[S]) (hlc.Timestamp, bool) {
 	store := c.storage
 	if store == nil || !store.readsSettledEdgeBarrierPoints {
+		if c.edgeBarrierProjectionOmittedLocked() {
+			return hlc.Timestamp{}, false
+		}
 		return c.edgeCausalBarriers[key], true
 	}
 	var stamp hlc.Timestamp

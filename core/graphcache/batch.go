@@ -704,6 +704,9 @@ func (c *GraphCache[S, T]) putEdgesWithExpiration(items []EdgeItem[S], outcomes 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.edgeBarrierProjectionOmittedLocked() {
+		return errStoredEdgeAddNeedsOwner
+	}
 	now := c.applicationTime()
 	if err := c.validateEdgeEndpointsLocked(items, now, admission); err != nil {
 		return err
@@ -808,6 +811,11 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 }
 
 func (c *GraphCache[S, T]) deleteEdgesLocked(ctx context.Context, keys []EdgeKey[S], withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
+	if len(keys) != 0 {
+		if err := c.checkEdgeFloorProducerLocked(removals != nil); err != nil {
+			return 0, nil, err
+		}
+	}
 	if removals != nil && c.storage != nil {
 		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
 			return 0, nil, err
@@ -1162,6 +1170,9 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.checkEdgeFloorProducerLocked(removals != nil); err != nil {
+		return len(items), err
+	}
 	if c.publicationGate != nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
