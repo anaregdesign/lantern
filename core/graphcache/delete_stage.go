@@ -59,17 +59,14 @@ type stagedEdgeDeleteUndo[S comparable] struct {
 	dictFree         []vertexID
 	retiredEndpoints []retiredEdgeEndpoint[S]
 
-	tombstoneMap   map[EdgeKey[S]]tombstoneEntry
-	tombstones     map[EdgeKey[S]]stagedValue[tombstoneEntry]
-	barrierMap     map[EdgeKey[S]]hlc.Timestamp
-	barriers       map[EdgeKey[S]]stagedValue[hlc.Timestamp]
-	usageCount     int
-	usageBytes     uint64
-	highWater      int
-	bytesHigh      uint64
-	deadlines      stagedIndexedDeadlineUndo[EdgeKey[S], struct{}]
-	deadlineBytes  uint64
-	oldestDeadline time.Time
+	barrierMap    map[EdgeKey[S]]hlc.Timestamp
+	barriers      map[EdgeKey[S]]stagedValue[hlc.Timestamp]
+	usageCount    int
+	usageBytes    uint64
+	highWater     int
+	bytesHigh     uint64
+	deadlines     stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp]
+	deadlineBytes uint64
 }
 
 // stagedIndexedDeadlineUndo records only heap paths touched by this batch.
@@ -263,11 +260,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		return nil, err
 	}
 	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
-		accepted := make([]EdgeKey[S], len(stage.plans))
-		for i, plan := range stage.plans {
-			accepted[i] = plan.key
-		}
-		if err := c.checkEdgeCausalCapacityLocked(accepted); err != nil {
+		if err := stage.checkCausalCapacityLocked(); err != nil {
 			return nil, err
 		}
 	}
@@ -391,8 +384,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	}
 	u.headIndexes = make(map[vertexID]*headIndex)
 	u.dictRefs = make(map[vertexID]stagedDictRef[S])
-	u.tombstoneMap = c.edgeTombstones
-	u.tombstones = make(map[EdgeKey[S]]stagedValue[tombstoneEntry], len(s.plans))
 	u.barrierMap = c.edgeCausalBarriers
 	u.barriers = make(map[EdgeKey[S]]stagedValue[hlc.Timestamp], len(s.plans))
 	u.usageCount = c.edgeCausalIdentityCount
@@ -401,7 +392,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	u.bytesHigh = c.edgeCausalBytesHighWater
 	u.deadlines.capture(&c.edgeTombstoneDeadlines)
 	u.deadlineBytes = c.edgeTombstoneDeadlineBytes
-	u.oldestDeadline = c.oldestEdgeTombstoneDeadline
 
 	d := c.dict
 	if d != nil {
@@ -410,8 +400,6 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	}
 	for _, plan := range s.plans {
 		key := plan.key
-		v, ok := c.edgeTombstones[key]
-		u.tombstones[key] = stagedValue[tombstoneEntry]{v, ok}
 		b, ok := c.edgeCausalBarriers[key]
 		u.barriers[key] = stagedValue[hlc.Timestamp]{b, ok}
 		if plan.before == nil {
@@ -461,12 +449,10 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 	for _, plan := range s.plans {
 		key := plan.key
 		before := c.edgeHasFloorsLocked(key) || plan.before.lastPutTimestamp() != (hlc.Timestamp{})
-		if retained, stamp := c.edgeTombstones[key].replace(ts, expiration); stamp {
-			if c.edgeTombstones == nil {
-				c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
-			}
-			c.edgeTombstones[key] = retained
-			s.stageDeadlineLocked(key, retained.expiration)
+		previous, _ := c.edgeTombstoneLocked(key)
+		if retained, accepted := previous.replace(ts, expiration); accepted {
+			s.undo.deadlines.upsert(&c.edgeTombstoneDeadlines, key, retained.expiration, retained.ts)
+			c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, retained.expiration)
 		}
 		if plan.before != nil {
 			if plan.after == nil {
@@ -505,19 +491,6 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 	complete = true
 }
 
-func (s *stagedEdgeDelete[S, T]) stageDeadlineLocked(key EdgeKey[S], deadline time.Time) {
-	c := s.cache
-	if deadline.IsZero() {
-		if s.undo.deadlines.remove(&c.edgeTombstoneDeadlines, key) {
-			c.edgeTombstoneDeadlineBytes -= causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
-		}
-	} else if s.undo.deadlines.upsert(&c.edgeTombstoneDeadlines, key, deadline, struct{}{}) {
-		c.edgeTombstoneDeadlineBytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
-		c.updateEdgeCausalBytesHighWaterLocked()
-	}
-	c.refreshOldestEdgeTombstoneDeadlineLocked()
-}
-
 // rollbackLocked restores the exact logical state captured before applyLocked.
 // Only touched graph/index/dictionary/causal entries are visited. It is safe
 // to call after a partially completed apply (including a panic) while both
@@ -528,19 +501,6 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	}
 	c := s.cache
 	u := &s.undo
-	for key, old := range u.tombstones {
-		if old.set {
-			if c.edgeTombstones == nil {
-				c.edgeTombstones = u.tombstoneMap
-			}
-			c.edgeTombstones[key] = old.value
-		} else {
-			delete(c.edgeTombstones, key)
-		}
-	}
-	if u.tombstoneMap == nil {
-		c.edgeTombstones = nil
-	}
 	for key, old := range u.barriers {
 		if old.set {
 			if c.edgeCausalBarriers == nil {
@@ -560,7 +520,6 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	c.edgeCausalBytesHighWater = u.bytesHigh
 	u.deadlines.restore(&c.edgeTombstoneDeadlines)
 	c.edgeTombstoneDeadlineBytes = u.deadlineBytes
-	c.oldestEdgeTombstoneDeadline = u.oldestDeadline
 
 	if c.dict != nil {
 		d := c.dict

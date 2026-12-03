@@ -113,7 +113,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == rowcodec.GraphDomain || (key[9] == vertexTombstoneRevisionFamily || key[9] == contributionTombstoneRevisionFamily)
+	w.graph = w.graph || key[0] == rowcodec.GraphDomain || (key[9] == vertexTombstoneRevisionFamily || key[9] == contributionTombstoneRevisionFamily || key[9] == edgeTombstoneRevisionFamily)
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
@@ -178,7 +178,7 @@ func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
 	return published.Vertex, err
 }
 
-// PublishWithTombstoneWitnesses returns both certified projections of the
+// PublishWithTombstoneWitnesses returns the certified projections of the
 // selected Graph and verifies the applied owner before committing selection.
 func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
@@ -232,6 +232,24 @@ func (g *Generation) tombstoneSelection(ctx context.Context,
 				return fmt.Errorf("%w: selected Graph has no Contribution tombstone revision", ErrInvalidRow)
 			}
 		}
+		if expected.Edge.Certified() {
+			index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+			revision, err := index.revision(ctx, snap, active)
+			if err != nil {
+				return err
+			}
+			if db.edgeTombstoneWitness(db.lineage, revision) != expected.Edge {
+				return fmt.Errorf("%w: Edge tombstone selector cut differs from applied witness", ErrInvalidRow)
+			}
+			revision, err = index.revision(ctx, snap, staged)
+			if err != nil {
+				return err
+			}
+			selected.Edge = db.edgeTombstoneWitness(staged, revision)
+			if !selected.Edge.Certified() {
+				return fmt.Errorf("%w: selected Graph has no Edge tombstone revision", ErrInvalidRow)
+			}
+		}
 		if validate != nil {
 			return validate(active, staged, snap)
 		}
@@ -266,7 +284,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 			return err
 		}
 	}
-	if err := verifySelectedContributionDeadlines(ctx, snap, db.head.active, g.id); err != nil {
+	if err := verifySelectedEdgeDeadlines(ctx, snap, db.head.active, g.id); err != nil {
 		return err
 	}
 	if validate != nil {

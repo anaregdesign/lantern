@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -15,25 +16,20 @@ type seededEdgeCut struct {
 	state   causalState
 }
 
-func readSeededEdgeCut[S comparable, T any](recovery graphstore.RecoveryRows[S, T], edge graphstore.EdgeKey[S]) (seededEdgeCut, error) {
+func readSeededEdgeCut[S comparable, T any](ctx context.Context, recovery graphstore.RecoveryRows[S, T], edge graphstore.EdgeKey[S]) (seededEdgeCut, error) {
 	header, present, err := recovery.GetEdge(edge)
 	if err != nil {
 		return seededEdgeCut{}, err
 	}
-	key := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}
-	barrier, _, err := recovery.GetFloor(key)
+	floors, err := recovery.EdgeCausalFloors(ctx, edge)
 	if err != nil {
 		return seededEdgeCut{}, err
 	}
-	key.Kind = graphstore.EdgeTombstone
-	tombstone, _, err := recovery.GetFloor(key)
-	if err != nil {
-		return seededEdgeCut{}, err
-	}
-	return seededEdgeCut{header: header, present: present, state: causalState{
-		watermark: header.HLC, hasWatermark: present, barrier: barrier.HLC,
-		tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration},
-	}}, nil
+	return seededEdgeCut{
+		header: header, present: present,
+		state: causalState{watermark: header.HLC, hasWatermark: present, barrier: floors.Barrier,
+			tombstone: tombstoneEntry{ts: floors.Tombstone.HLC, expiration: floors.Tombstone.Expiration}},
+	}, nil
 }
 
 func (s *VertexGraphSnapshot[S, T]) retireEdgeSources(
@@ -94,7 +90,7 @@ func (s *VertexGraphSnapshot[S, T]) EdgeCausalBarrier(barrier SnapshotEdgeCausal
 	s.lastEdgeBarrier = edge
 	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := s.rows.Recovery(staged)
-		cut, err := readSeededEdgeCut(recovery, edge)
+		cut, err := readSeededEdgeCut(s.ctx, recovery, edge)
 		if err != nil || cut.state.transition(barrierWrite, barrier.HLC, s.now) != installBarrier {
 			return err
 		}
@@ -133,7 +129,7 @@ func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S
 	}
 	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := s.rows.Recovery(staged)
-		cut, err := readSeededEdgeCut(recovery, edge)
+		cut, err := readSeededEdgeCut(s.ctx, recovery, edge)
 		if err != nil || cut.state.transition(deleteWrite, marker.HLC, s.now) != installDelete {
 			return err
 		}
@@ -225,7 +221,7 @@ func (s *VertexGraphSnapshot[S, T]) EdgeContributionTombstone(marker SnapshotEdg
 }
 
 func (s *VertexGraphSnapshot[S, T]) beginContributionDeleteGroup(recovery graphstore.RecoveryRows[S, T], edge graphstore.EdgeKey[S]) error {
-	cut, err := readSeededEdgeCut(recovery, edge)
+	cut, err := readSeededEdgeCut(s.ctx, recovery, edge)
 	if err != nil {
 		return err
 	}
@@ -290,7 +286,7 @@ func (s *VertexGraphSnapshot[S, T]) Edge(
 	edge := graphstore.EdgeKey[S](key)
 	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := s.rows.Recovery(staged)
-		cut, err := readSeededEdgeCut(recovery, edge)
+		cut, err := readSeededEdgeCut(s.ctx, recovery, edge)
 		if err != nil {
 			return err
 		}

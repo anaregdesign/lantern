@@ -227,7 +227,7 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 	} else if c.vertexTombstoneDeadlines.Len() > 0 {
 		stats.OldestVertexRetentionDeadline = c.vertexTombstoneDeadlines.entries[0].deadline
 	}
-	stats.OldestEdgeRetentionDeadline = c.oldestEdgeTombstoneDeadline
+	stats.OldestEdgeRetentionDeadline = c.edgeTombstoneMinimumLocked()
 	stats.OldestEdgeRetentionDeadline = earlierContributionDeadline(stats.OldestEdgeRetentionDeadline, c.contributionTombstoneMinimumLocked())
 	return stats
 }
@@ -261,31 +261,24 @@ func (c *GraphCache[S, T]) setVertexTombstoneDeadlineLocked(key S, previous, dea
 	}
 }
 
-func (c *GraphCache[S, T]) trackEdgeTombstoneDeadlineLocked(key EdgeKey[S], deadline time.Time) {
-	if deadline.IsZero() {
-		c.removeEdgeTombstoneDeadlineLocked(key)
+func (c *GraphCache[S, T]) accountEdgeTombstoneDeadlineLocked(key EdgeKey[S], before, after time.Time) {
+	if before.IsZero() == after.IsZero() {
 		return
 	}
-	if c.edgeTombstoneDeadlines.upsert(key, deadline, struct{}{}) {
-		c.edgeTombstoneDeadlineBytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
+	bytes := causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
+	if after.IsZero() {
+		c.edgeTombstoneDeadlineBytes -= bytes
+	} else {
+		c.edgeTombstoneDeadlineBytes += bytes
 		c.updateEdgeCausalBytesHighWaterLocked()
 	}
-	c.refreshOldestEdgeTombstoneDeadlineLocked()
 }
 
-func (c *GraphCache[S, T]) removeEdgeTombstoneDeadlineLocked(key EdgeKey[S]) {
-	if c.edgeTombstoneDeadlines.remove(key) {
-		c.edgeTombstoneDeadlineBytes -= causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
-	}
-	c.refreshOldestEdgeTombstoneDeadlineLocked()
-}
-
-func (c *GraphCache[S, T]) refreshOldestEdgeTombstoneDeadlineLocked() {
+func (c *GraphCache[S, T]) edgeTombstoneMinimumLocked() time.Time {
 	if c.edgeTombstoneDeadlines.Len() > 0 {
-		c.oldestEdgeTombstoneDeadline = c.edgeTombstoneDeadlines.entries[0].deadline
-	} else {
-		c.oldestEdgeTombstoneDeadline = time.Time{}
+		return c.edgeTombstoneDeadlines.entries[0].deadline
 	}
+	return time.Time{}
 }
 
 func (c *GraphCache[S, T]) vertexCausalEstimatedBytesLocked() uint64 {
@@ -392,7 +385,7 @@ func (c *GraphCache[S, T]) edgeHasFloorsLocked(key EdgeKey[S]) bool {
 	if _, ok := c.edgeCausalBarriers[key]; ok {
 		return true
 	}
-	_, ok := c.edgeTombstones[key]
+	_, ok := c.edgeTombstoneLocked(key)
 	return ok
 }
 
@@ -466,14 +459,20 @@ func (c *GraphCache[S, T]) checkEdgeCausalCapacityLocked(keys []EdgeKey[S]) erro
 			requested++
 		}
 	}
-	if requested == 0 {
+	return c.checkEdgeCausalGrowthLocked(requested)
+}
+
+func (c *GraphCache[S, T]) checkEdgeCausalGrowthLocked(requested int) error {
+	limit := c.causalLimits.MaxEdgeEntries
+	if requested == 0 || limit <= 0 {
 		return nil
 	}
-	if c.edgeCausalEntriesLocked()+requested <= limit {
+	current := c.edgeCausalEntriesLocked()
+	if current+requested <= limit {
 		return nil
 	}
 	c.edgeCausalRejected++
-	return &CausalMetadataCapacityError{Kind: "edge", Current: c.edgeCausalEntriesLocked(), Requested: requested, Limit: limit}
+	return &CausalMetadataCapacityError{Kind: "edge", Current: current, Requested: requested, Limit: limit}
 }
 
 func (c *GraphCache[S, T]) checkEdgeContributionCausalCapacityLocked(keys []EdgeContributionKey[S]) error {
@@ -496,9 +495,5 @@ func (c *GraphCache[S, T]) checkEdgeContributionCausalCapacityLocked(keys []Edge
 			requested++
 		}
 	}
-	if requested == 0 || c.edgeCausalEntriesLocked()+requested <= limit {
-		return nil
-	}
-	c.edgeCausalRejected++
-	return &CausalMetadataCapacityError{Kind: "edge", Current: c.edgeCausalEntriesLocked(), Requested: requested, Limit: limit}
+	return c.checkEdgeCausalGrowthLocked(requested)
 }

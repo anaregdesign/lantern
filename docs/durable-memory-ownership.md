@@ -23,6 +23,8 @@ Expiry and compaction use the physical store, with [expiry discovery and writer-
 
 Certified serving cuts keep settled Contribution D4 HLCs and deadlines in Tarp. GraphCache keeps the exact applied count, logical bytes and minimum deadline as scalars. An indexed overlay covers only unpublished edits, and each acknowledged publication releases exact matches from that overlay. The writer verifies the primary row on its current cut and co-publishes the matching ordered deadline row. Startup and normalized native Snapshot recovery stream the floor census. An already-pinned view keeps its own floor records. Standalone GraphStore cuts without a certified index use the primary-row expiry scan. The legacy materialized Snapshot replay fallback still owns a complete applied Contribution index until selection.
 
+An Edge D4 floor has a certified ordered deadline row. Stored admission reads the Edge D3 and D4 point rows on the same cut as the bucket HLC. Expiry revalidates both surviving causal stamps and updates the applied Edge identity union after commit. GraphCache keeps one resident indexed Edge D4 entry per applied floor for mutation, rollback and detached replay, and retains a separate map for Edge D3.
+
 ## Derived and transient state
 
 | State | Current owner and bound | Lifetime and remaining work |

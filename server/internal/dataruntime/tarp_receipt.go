@@ -302,6 +302,9 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err = graph.CertifyStorageContributionTombstones(ctx); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
+	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		return nil, errors.Join(err, rt.log.Close())
+	}
 	return rt, nil
 }
 

@@ -118,7 +118,7 @@ type GraphCache[S comparable, T any] struct {
 	// observability, not a live heap-size proxy. Guarded by c.mu like vertexHLC.
 	vertexHLCHighWater int
 
-	// vertexTombstones / edgeTombstones are the per-key deletion records
+	// Tombstones are the per-key deletion records
 	// produced by Delete*HLC (#183). They live outside the live cache so
 	// reads never accidentally surface a deleted key, and they fence
 	// late replication Add*/Put* with strictly-older HLC from
@@ -128,7 +128,6 @@ type GraphCache[S comparable, T any] struct {
 	vertexTombstones             map[S]tombstoneEntry // RAM and materialized images.
 	vertexDeadlinesOwnMembership bool                 // Durable D4 membership comes from the deadline index.
 	vertexTombstoneEdits         map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
-	edgeTombstones               map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones   indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
 	// Serving owners opt in before restore and resolve each publication witness.
 	restoreDurableContributionTombstones bool
@@ -138,11 +137,10 @@ type GraphCache[S comparable, T any] struct {
 	contributionTombstonesPresent  atomic.Bool
 	vertexTombstoneDeadlines       indexedCausalDeadlineHeap[S, struct{}]
 	durableVertexTombstones        durableVertexTombstoneStats
-	edgeTombstoneDeadlines         indexedCausalDeadlineHeap[EdgeKey[S], struct{}]
+	edgeTombstoneDeadlines         indexedCausalDeadlineHeap[EdgeKey[S], hlc.Timestamp]
 	vertexTombstoneDeadlineBytes   uint64
 	edgeTombstoneDeadlineBytes     uint64
 	edgeContributionTombstoneBytes uint64
-	oldestEdgeTombstoneDeadline    time.Time
 
 	// vertexCausalBarriers / edgeCausalBarriers retain the HLC of an
 	// accepted Put whose absolute expiration was already dead at the final

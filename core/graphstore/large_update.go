@@ -49,7 +49,7 @@ func (db *DB) UpdateRowsWithVertexTombstoneWitness(ctx context.Context,
 	return published.Vertex, err
 }
 
-// UpdateRowsWithTombstoneWitnesses guards the two independent applied cuts
+// UpdateRowsWithTombstoneWitnesses guards the independent applied cuts
 // before the writer runs and returns their exact committed postimages.
 func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
 	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses,
@@ -103,6 +103,16 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			}
 			batch.deadlines[contributionDeadlineIndex].revision, batch.deadlines[contributionDeadlineIndex].checked = revision, true
 		}
+		if expected.Edge.Certified() {
+			revision, err := tombstoneDeadlineIndexes[edgeDeadlineIndex].revision(ctx, snap, db.head.active)
+			if err != nil {
+				return err
+			}
+			if expected.Edge != db.edgeTombstoneWitness(db.lineage, revision) {
+				return fmt.Errorf("%w: Edge tombstone writer cut differs from applied witness", ErrInvalidRow)
+			}
+			batch.deadlines[edgeDeadlineIndex].revision, batch.deadlines[edgeDeadlineIndex].checked = revision, true
+		}
 	}
 	if err := prepare(db.head.active, snap, &batch); err != nil {
 		return err
@@ -115,6 +125,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if published != nil {
 		published.Vertex = db.vertexTombstoneWitness(db.lineage, batch.deadlines[vertexDeadlineIndex].revision)
 		published.Contribution = db.contributionTombstoneWitness(db.lineage, batch.deadlines[contributionDeadlineIndex].revision)
+		published.Edge = db.edgeTombstoneWitness(db.lineage, batch.deadlines[edgeDeadlineIndex].revision)
 	}
 	if !batch.oversized && batch.err == nil {
 		if err := batch.topology.Apply(ctx, snap, db.head.active, &batch); err != nil {
@@ -164,6 +175,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if published != nil {
 		published.Vertex = db.vertexTombstoneWitness(db.lineage, plan.deadlineRevisions[vertexDeadlineIndex])
 		published.Contribution = db.contributionTombstoneWitness(db.lineage, plan.deadlineRevisions[contributionDeadlineIndex])
+		published.Edge = db.edgeTombstoneWitness(db.lineage, plan.deadlineRevisions[edgeDeadlineIndex])
 	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err
@@ -356,6 +368,8 @@ func deadlineIndexForPrimary(family byte) (int, bool) {
 		return vertexDeadlineIndex, true
 	case ContributionTombstone:
 		return contributionDeadlineIndex, true
+	case EdgeTombstone:
+		return edgeDeadlineIndex, true
 	default:
 		return 0, false
 	}

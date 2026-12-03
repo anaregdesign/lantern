@@ -156,7 +156,7 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 									t.Fatalf("retired Source %+v = %+v/%t/%v with reset committed %t", id, row, present, err, resetCommitted)
 								}
 							}
-							state, err := readStoredEdgeCausalState(rows, view, key, header)
+							state, err := readStoredEdgeCausalState(ctx, rows, view, key, header)
 							if err != nil || state.barrier != expected.barrier || state.tombstone.ts != expected.tombstone.ts ||
 								!state.tombstone.expiration.Equal(expected.tombstone.expiration) {
 								t.Fatalf("causal state = %+v/%v, want %+v", state, err, expected)

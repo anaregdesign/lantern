@@ -254,10 +254,10 @@ func TestEdgeCausalCounterTracksTheRetainedUnion(t *testing.T) {
 			keys[k] = true
 		}
 		var bytes uint64
-		for k, floor := range c.edgeTombstones {
-			keys[k] = true
-			if !floor.expiration.IsZero() {
-				bytes += causalEdgeDeadlineEntryBaseBytes + uint64(len(k.Tail)+len(k.Head))
+		for _, entry := range c.edgeTombstoneDeadlines.entries {
+			keys[entry.key] = true
+			if !entry.deadline.IsZero() {
+				bytes += causalEdgeDeadlineEntryBaseBytes + uint64(len(entry.key.Tail)+len(entry.key.Head))
 			}
 		}
 		for k := range keys {
@@ -415,42 +415,30 @@ func assertEdgeTombstoneDeadlineIndex(t *testing.T, c *GraphCache[string, string
 	defer c.mu.RUnlock()
 
 	h := &c.edgeTombstoneDeadlines
-	count := 0
 	var bytes uint64
 	var oldest time.Time
-	for key, tombstone := range c.edgeTombstones {
-		if tombstone.expiration.IsZero() {
-			continue
-		}
-		count++
-		bytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
-		position, ok := h.positions[key]
-		if !ok || position < 0 || position >= h.Len() {
-			t.Fatalf("missing deadline index position for %v", key)
-		}
-		entry := h.entries[position]
-		if entry.key != key || !entry.deadline.Equal(tombstone.expiration) {
-			t.Fatalf("deadline index entry for %v = %+v, want %v", key, entry, tombstone.expiration)
-		}
-		if oldest.IsZero() || tombstone.expiration.Before(oldest) {
-			oldest = tombstone.expiration
-		}
-	}
-	if h.Len() != count || len(h.positions) != count {
-		t.Fatalf("deadline index len/positions = %d/%d, want %d", h.Len(), len(h.positions), count)
+	if h.Len() != len(h.positions) {
+		t.Fatalf("deadline index len/positions = %d/%d", h.Len(), len(h.positions))
 	}
 	for i, entry := range h.entries {
-		if h.positions[entry.key] != i {
-			t.Fatalf("deadline index position for %v = %d, want %d", entry.key, h.positions[entry.key], i)
+		if h.positions[entry.key] != i || entry.value == (hlc.Timestamp{}) {
+			t.Fatalf("invalid deadline position or HLC for %v: %+v", entry.key, entry)
 		}
-		if i > 0 && entry.deadline.Before(h.entries[(i-1)/2].deadline) {
+		if i > 0 && h.Less(i, (i-1)/2) {
 			t.Fatalf("deadline heap child %d precedes parent", i)
 		}
+		if entry.deadline.IsZero() {
+			continue
+		}
+		bytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(entry.key.Tail) + causalKeyPayloadBytes(entry.key.Head)
+		if oldest.IsZero() || entry.deadline.Before(oldest) {
+			oldest = entry.deadline
+		}
 	}
-	if c.edgeTombstoneDeadlineBytes != bytes || !c.oldestEdgeTombstoneDeadline.Equal(oldest) {
-		t.Fatalf("deadline bytes/oldest = %d/%v, want %d/%v", c.edgeTombstoneDeadlineBytes, c.oldestEdgeTombstoneDeadline, bytes, oldest)
+	if c.edgeTombstoneDeadlineBytes != bytes || !c.edgeTombstoneMinimumLocked().Equal(oldest) {
+		t.Fatalf("deadline bytes/oldest = %d/%v, want %d/%v", c.edgeTombstoneDeadlineBytes, c.edgeTombstoneMinimumLocked(), bytes, oldest)
 	}
-	if count == 0 && (h.entries != nil || h.positions != nil) {
+	if h.Len() == 0 && (h.entries != nil || h.positions != nil) {
 		t.Fatal("empty edge deadline index retains backing storage")
 	}
 }
@@ -532,8 +520,8 @@ func TestEdgeTombstoneDeadlineIndexSnapshotReplay(t *testing.T) {
 	}
 	c.DeleteEdgeHLC("tail", "head", hlc.Timestamp{WallNs: 12}, time.Time{})
 	assertEdgeTombstoneDeadlineIndex(t, c)
-	if _, ok := c.edgeTombstones[EdgeKey[string]{Tail: "tail", Head: "head"}]; !ok {
-		t.Fatal("zero-deadline tombstone was removed with its index entry")
+	if _, ok := c.edgeTombstoneLocked(EdgeKey[string]{Tail: "tail", Head: "head"}); !ok {
+		t.Fatal("zero-deadline tombstone lost its causal identity")
 	}
 }
 
@@ -562,7 +550,7 @@ func TestEdgeTombstoneDeadlineIndexConcurrentStatsAndSnapshot(t *testing.T) {
 	}()
 	wg.Wait()
 	assertEdgeTombstoneDeadlineIndex(t, c)
-	if got := len(c.edgeTombstones); got != 0 {
+	if got := c.edgeTombstoneDeadlines.Len(); got != 0 {
 		t.Fatalf("concurrent Put did not clear %d edge tombstones", got)
 	}
 }

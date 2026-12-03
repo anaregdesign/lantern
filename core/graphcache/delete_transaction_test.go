@@ -47,9 +47,9 @@ func TestEdgeDeleteTransactionResultAndCommit(t *testing.T) {
 		t.Fatal("committed Delete left the edge visible")
 	}
 	c.mu.RLock()
-	_, hasPresent := c.edgeTombstones[present]
-	_, hasAbsent := c.edgeTombstones[absent]
-	stale := c.edgeTombstones[rejected]
+	_, hasPresent := c.edgeTombstoneLocked(present)
+	_, hasAbsent := c.edgeTombstoneLocked(absent)
+	stale, _ := c.edgeTombstoneLocked(rejected)
 	c.mu.RUnlock()
 	if !hasPresent || !hasAbsent || stale.ts != (hlc.Timestamp{WallNs: 30}) {
 		t.Fatalf("causal transitions = (present=%v, absent=%v, rejected=%+v)", hasPresent, hasAbsent, stale)
@@ -80,7 +80,7 @@ func TestEdgeDeleteTransactionPrepareDoesNotApply(t *testing.T) {
 				}
 				defer tx.Abort()
 				if strings.HasPrefix(action, "prepare") {
-					if c.edges.edgeCount != 1 || len(c.edgeTombstones) != 0 ||
+					if c.edges.edgeCount != 1 || c.edgeTombstoneDeadlines.Len() != 0 ||
 						len(c.edgeCausalBarriers) != 0 || c.edgeCausalIdentityCount != 0 {
 						t.Fatal("Prepare changed graph or causal state")
 					}
@@ -90,7 +90,7 @@ func TestEdgeDeleteTransactionPrepareDoesNotApply(t *testing.T) {
 					}
 				}
 				if action != "prepare abort" {
-					if c.edges.edgeCount != 0 || len(c.edgeTombstones) != 1 {
+					if c.edges.edgeCount != 0 || c.edgeTombstoneDeadlines.Len() != 1 {
 						t.Fatal("Apply or Begin did not stage the Delete")
 					}
 					assertTransactionPanics(t, tx.Apply)

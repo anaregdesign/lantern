@@ -400,9 +400,7 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		return nil
 	}
-	expectedD4 := graphstore.TombstoneWitnesses{
-		Vertex: r.graph.AppliedVertexTombstoneWitness(), Contribution: r.graph.AppliedContributionTombstoneWitness(),
-	}
+	expectedD4 := r.graph.AppliedTombstoneWitnesses()
 	var publishedD4 graphstore.TombstoneWitnesses
 	if expectedD4.Certified() {
 		publishedD4, err = r.db.UpdateRowsWithTombstoneWitnesses(context.Background(), prepare, window, expectedD4)
@@ -457,6 +455,9 @@ func (r *tarpRelay) writeWithApplyWindow(entry mutationlog.Entry, staged graphca
 		}
 		if err := r.graph.StorageVertexTombstonesPublished(expectedD4.Vertex, publishedD4.Vertex); err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Vertex tombstone publication", Outcome: tarp.Committed, Err: err}
+		}
+		if err := r.graph.StorageEdgeTombstonesPublished(expectedD4.Edge, publishedD4.Edge); err != nil {
+			return nil, &tarp.OpError{Operation: "acknowledge Edge tombstone publication", Outcome: tarp.Committed, Err: err}
 		}
 		contributionKeys := keys.Contributions
 		if tx, ok := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {

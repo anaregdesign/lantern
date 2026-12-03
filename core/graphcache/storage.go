@@ -109,7 +109,8 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 			return err
 		}
 		fk.Kind = graphstore.EdgeTombstone
-		if err := storeFloor(rows, batch, generation, fk, c.edgeTombstones[key]); err != nil {
+		floor, _ := c.edgeTombstoneLocked(key)
+		if err := storeFloor(rows, batch, generation, fk, floor); err != nil {
 			return err
 		}
 	}

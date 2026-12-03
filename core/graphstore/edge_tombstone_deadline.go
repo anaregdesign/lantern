@@ -1,0 +1,112 @@
+package graphstore
+
+import (
+	"context"
+	"errors"
+	"iter"
+
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+// EdgeTombstoneWitness identifies one certified Edge D4 cut. Validation and
+// advancement are independent of Vertex and Contribution floor publication.
+type EdgeTombstoneWitness struct {
+	db                *DB
+	lineage, revision uint64
+}
+
+// Certified reports whether this witness names a complete ordered projection.
+func (w EdgeTombstoneWitness) Certified() bool { return w.revision != 0 }
+
+func (db *DB) edgeTombstoneWitness(lineage, revision uint64) EdgeTombstoneWitness {
+	if revision == 0 {
+		return EdgeTombstoneWitness{}
+	}
+	return EdgeTombstoneWitness{db: db, lineage: lineage, revision: revision}
+}
+
+// EdgeTombstoneWitness returns the Edge witness on this exact pinned cut.
+func (v *ReadView) EdgeTombstoneWitness(ctx context.Context) (EdgeTombstoneWitness, error) {
+	if v == nil || v.Snapshot == nil {
+		return EdgeTombstoneWitness{}, ErrGenerationChanged
+	}
+	revision, err := tombstoneDeadlineIndexes[edgeDeadlineIndex].revision(ctx, v.Snapshot, v.Generation)
+	return v.db.edgeTombstoneWitness(v.Lineage(), revision), err
+}
+
+// EdgeCausalFloors contains the permanent D3 and retained D4 of one Edge.
+// The caller pairs them with the bucket HLC on this same pinned cut.
+type EdgeCausalFloors struct {
+	Barrier   hlc.Timestamp
+	Tombstone Floor
+}
+
+// ReadEdgeCausalFloors reads an Edge's exact durable preimage. A certified
+// cut also proves the D4 deadline companion before the floor can be used.
+func (r *Rows[K, V]) ReadEdgeCausalFloors(ctx context.Context, cut GenerationRows, key EdgeKey[K]) (EdgeCausalFloors, error) {
+	if cut.generationCut == nil || cut.snapshot == nil {
+		return EdgeCausalFloors{}, ErrGenerationChanged
+	}
+	barrierKey := FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}
+	barrier, _, err := r.GetFloor(cut.snapshot, cut.generation, barrierKey)
+	if err != nil {
+		return EdgeCausalFloors{}, err
+	}
+	tombstoneKey := FloorKey[K]{Kind: EdgeTombstone, Tail: key.Tail, Head: key.Head}
+	primary, err := r.floorKey(cut.generation, tombstoneKey)
+	if err != nil {
+		return EdgeCausalFloors{}, err
+	}
+	raw, err := cut.snapshot.GetContext(ctx, primary)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return EdgeCausalFloors{Barrier: barrier.HLC}, nil
+	}
+	if err != nil {
+		return EdgeCausalFloors{}, err
+	}
+	tombstone, err := decodeFloor(EdgeTombstone, raw)
+	if err != nil {
+		return EdgeCausalFloors{}, err
+	}
+	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+	ready, err := index.ready(ctx, cut.snapshot, cut.generation)
+	if err != nil {
+		return EdgeCausalFloors{}, err
+	}
+	if ready {
+		if err := index.checkCompanion(ctx, cut.snapshot, cut.generation, primary, tombstone.Expiration); err != nil {
+			return EdgeCausalFloors{}, err
+		}
+	}
+	return EdgeCausalFloors{Barrier: barrier.HLC, Tombstone: tombstone}, nil
+}
+
+// VerifiedEdgeTombstones streams Edge floors in primary key order and checks
+// the matching deadline rows on cuts with a certified projection.
+func (r *Rows[K, V]) VerifiedEdgeTombstones(ctx context.Context, cut GenerationRows) iter.Seq2[FloorEntry[K], error] {
+	return func(yield func(FloorEntry[K], error) bool) {
+		if cut.generationCut == nil || cut.snapshot == nil {
+			yield(FloorEntry[K]{}, ErrGenerationChanged)
+			return
+		}
+		index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+		ready, err := index.ready(ctx, cut.snapshot, cut.generation)
+		if err != nil {
+			yield(FloorEntry[K]{}, err)
+			return
+		}
+		for row, err := range r.FloorsOfKind(ctx, cut.snapshot, cut.generation, EdgeTombstone) {
+			if err == nil && ready {
+				primary, keyErr := r.floorKey(cut.generation, row.Key)
+				err = keyErr
+				if err == nil {
+					err = index.checkCompanion(ctx, cut.snapshot, cut.generation, primary, row.Floor.Expiration)
+				}
+			}
+			if !yield(row, err) || err != nil {
+				return
+			}
+		}
+	}
+}

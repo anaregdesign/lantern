@@ -196,11 +196,11 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 			}
 			return nil
 		}
-		expected := c.AppliedVertexTombstoneWitness()
-		var published graphstore.VertexTombstoneWitness
+		expected := c.AppliedTombstoneWitnesses()
+		var published graphstore.TombstoneWitnesses
 		var err error
 		if expected.Certified() {
-			published, err = c.storage.db.UpdateRowsWithVertexTombstoneWitness(ctx, prepare, nil, expected)
+			published, err = c.storage.db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, nil, expected)
 		} else {
 			err = c.storage.db.UpdateRows(ctx, prepare)
 		}
@@ -214,7 +214,13 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 		for _, effect := range expiredFloors {
 			c.installExpiryFloorLocked(effect, false)
 		}
-		if err := c.StorageVertexTombstonesPublished(expected, published); err != nil {
+		if err := c.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex); err != nil {
+			return err
+		}
+		if err := c.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+			return err
+		}
+		if err := c.acknowledgeContributionWitness(expected.Contribution, published.Contribution); err != nil {
 			return err
 		}
 		return c.refreshDurableVertexTombstoneAfterExpiryLocked(expiredFloors)
@@ -324,9 +330,7 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			if fault := c.StorageError(); fault != nil {
 				return fault
 			}
-			expected := graphstore.TombstoneWitnesses{
-				Vertex: c.AppliedVertexTombstoneWitness(), Contribution: c.AppliedContributionTombstoneWitness(),
-			}
+			expected := c.AppliedTombstoneWitnesses()
 			var next graphstore.ExpiryCursor
 			var effects graphstore.ExpiryEffects[S]
 			var published graphstore.TombstoneWitnesses
@@ -347,6 +351,9 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 				return err
 			}
 			if err := c.acknowledgeContributionWitness(expected.Contribution, published.Contribution); err != nil {
+				return err
+			}
+			if err := c.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
 				return err
 			}
 			if err := c.refreshDurableVertexTombstoneAfterExpiryLocked(effects.Floors); err != nil {
@@ -665,6 +672,9 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 	}
 	for _, floor := range effects.Floors {
 		c.installExpiryFloorLocked(floor, true)
+		if err := c.StorageError(); err != nil {
+			return 0, err
+		}
 	}
 	return len(effects.Edges), nil
 }
@@ -734,7 +744,22 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 		c.updateVertexCausalIdentityLocked(key.Key, true, retainedClock || hasBarrier)
 		c.releaseVertexTombstoneEditLocked(key.Key, floor.Floor)
 	case graphstore.EdgeTombstone:
-		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
+		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
+		current, present := c.edgeTombstoneLocked(edge)
+		if !present {
+			return
+		}
+		if clean && c.appliedEdgeTombstoneWitness().Certified() {
+			watermark, _ := c.edges.lastPutHLC(key.Tail, key.Head)
+			if !current.matchesFloor(floor.Floor) || watermark != floor.RetainedEdgeWatermark ||
+				c.edgeCausalBarriers[edge] != floor.RetainedEdgeBarrier {
+				_ = c.storage.fence(fmt.Errorf("%w: reclaimed Edge causal preimage differs from the applied union", graphstore.ErrInvalidRow))
+				return
+			}
+		}
+		if current.matchesFloor(floor.Floor) {
+			c.clearEdgeTombstoneLocked(key.Tail, key.Head)
+		}
 	case graphstore.ContributionTombstone:
 		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID}
 		current, present := c.residentContributionFloorLocked(contribution)

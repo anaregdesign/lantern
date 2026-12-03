@@ -19,6 +19,7 @@ const vertexDeadlineTimeBytes = 12
 const (
 	vertexTombstoneRevisionFamily       byte = 255
 	contributionTombstoneRevisionFamily byte = 254
+	edgeTombstoneRevisionFamily         byte = 253
 )
 
 type tombstoneDeadlineIndex struct {
@@ -30,18 +31,24 @@ type tombstoneDeadlineIndex struct {
 var tombstoneDeadlineIndexes = [...]tombstoneDeadlineIndex{
 	{kind: VertexTombstone, family: rowcodec.VertexTombstoneDeadlineFamily, revisionFamily: vertexTombstoneRevisionFamily, marker: "vertex-tombstone-deadline-v1"},
 	{kind: ContributionTombstone, family: rowcodec.ContributionTombstoneDeadlineFamily, revisionFamily: contributionTombstoneRevisionFamily, marker: "contribution-tombstone-deadline-v1"},
+	{kind: EdgeTombstone, family: rowcodec.EdgeTombstoneDeadlineFamily, revisionFamily: edgeTombstoneRevisionFamily, marker: "edge-tombstone-deadline-v1"},
 }
 
 const (
 	vertexDeadlineIndex = iota
 	contributionDeadlineIndex
+	edgeDeadlineIndex
 )
 
 func (i tombstoneDeadlineIndex) name() string {
-	if i.kind == VertexTombstone {
+	switch i.kind {
+	case VertexTombstone:
 		return "Vertex"
+	case EdgeTombstone:
+		return "Edge"
+	default:
+		return "Contribution"
 	}
-	return "Contribution"
 }
 
 func deadlineRowPrefix(gen uint64, family byte) []byte {
@@ -109,8 +116,12 @@ func (i tombstoneDeadlineIndex) checkCompanion(ctx context.Context, snap *tarp.S
 // The primary key determines the logical identity. In particular, a
 // Contribution floor requires the explicit Source variant and a nonzero ID.
 func (i tombstoneDeadlineIndex) checkIdentity(key []byte) error {
-	if i.kind == VertexTombstone {
+	switch i.kind {
+	case VertexTombstone:
 		_, err := rowcodec.VertexTupleCodec.Decode(key)
+		return err
+	case EdgeTombstone:
+		_, err := rowcodec.EdgeTupleCodec.Decode(key)
 		return err
 	}
 	row, err := rowcodec.SourceTupleCodec.Decode(key)
@@ -314,9 +325,9 @@ func (i tombstoneDeadlineIndex) stage(ctx context.Context, snap *tarp.Snapshot, 
 	raw, err := snap.GetContext(ctx, key)
 	if err == nil {
 		old, err = decodeFloor(i.kind, raw)
-		if err == nil && i.kind == ContributionTombstone {
-			// Writer-side authorization for an existing Contribution does
-			// not silently repair a damaged durable deadline companion.
+		if err == nil && i.kind != VertexTombstone {
+			// A stored Edge floor cannot silently repair a damaged
+			// certified companion while changing its primary row.
 			err = i.checkCompanion(ctx, snap, gen, key, old.Expiration)
 		}
 	} else if errors.Is(err, tarp.ErrNotFound) {
@@ -389,21 +400,27 @@ func verifyTombstoneDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint
 	return nil
 }
 
-func verifySelectedContributionDeadlines(ctx context.Context, snap *tarp.Snapshot, active, staged uint64) error {
-	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
-	ready, err := index.ready(ctx, snap, active)
-	if err != nil || !ready {
-		return err
-	}
-	ready, err = index.ready(ctx, snap, staged)
-	if err != nil {
-		return err
-	}
-	if !ready {
-		return fmt.Errorf("%w: selected Graph has no Contribution tombstone deadline index", ErrInvalidRow)
+func verifySelectedEdgeDeadlines(ctx context.Context, snap *tarp.Snapshot, active, staged uint64) error {
+	for _, id := range [...]int{contributionDeadlineIndex, edgeDeadlineIndex} {
+		index := tombstoneDeadlineIndexes[id]
+		ready, err := index.ready(ctx, snap, active)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			continue
+		}
+		ready, err = index.ready(ctx, snap, staged)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("%w: selected Graph has no %s tombstone deadline index", ErrInvalidRow, index.name())
+		}
 	}
 	return nil
 }
+
 func (i tombstoneDeadlineIndex) oldest(ctx context.Context, v GenerationRows, skip func(tarp.Entry) (bool, error)) (time.Time, bool, error) {
 	if v.generationCut == nil || v.snapshot == nil {
 		return time.Time{}, false, ErrGenerationChanged

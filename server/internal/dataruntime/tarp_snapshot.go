@@ -466,6 +466,9 @@ func (p *snapshotTombstonePublication) acknowledge() error {
 	if err := p.graph.StorageVertexTombstoneGenerationPublished(p.expected.Vertex, p.published.Vertex); err != nil {
 		return err
 	}
+	if err := p.graph.StorageEdgeTombstonesPublished(p.expected.Edge, p.published.Edge); err != nil {
+		return err
+	}
 	return p.graph.StorageContributionTombstoneGenerationPublished(p.expected.Contribution, p.published.Contribution)
 }
 
@@ -573,9 +576,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return nil, err
 	}
 	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
-	d4 := &snapshotTombstonePublication{graph: r.graph, expected: graphstore.TombstoneWitnesses{
-		Vertex: r.graph.AppliedVertexTombstoneWitness(), Contribution: r.graph.AppliedContributionTombstoneWitness(),
-	}}
+	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	defer func() {
 		if rebuild != nil {
 			return
@@ -1177,9 +1178,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 	if err != nil {
 		return &mutationlog.DefiniteWALAbort{Cause: err}
 	} // no active head changed
-	d4 := &snapshotTombstonePublication{graph: r.graph, expected: graphstore.TombstoneWitnesses{
-		Vertex: r.graph.AppliedVertexTombstoneWitness(), Contribution: r.graph.AppliedContributionTombstoneWitness(),
-	}}
+	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	_, err = s.log.CommitPreparedBoundary(marker, marker.RestoreFloor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}

@@ -354,7 +354,8 @@ func (c *GraphCache[S, T]) clearVertexTombstoneWithRetainedClockLocked(key S, re
 func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	stamp, present := c.edges.lastPutHLC(tail, head)
-	return causalState{watermark: stamp, hasWatermark: present, barrier: c.edgeCausalBarriers[key], tombstone: c.edgeTombstones[key]}
+	tombstone, _ := c.edgeTombstoneLocked(key)
+	return causalState{watermark: stamp, hasWatermark: present, barrier: c.edgeCausalBarriers[key], tombstone: tombstone}
 }
 
 func (c *GraphCache[S, T]) edgeAddEffectLocked(tail, head S, id ContribID, ts hlc.Timestamp, now time.Time) causalEffect {
@@ -376,7 +377,7 @@ func (c *GraphCache[S, T]) edgeWriteAllowedLockedAt(op causalWrite, tail, head S
 func (c *GraphCache[S, T]) recordEdgeCausalBarrierLocked(tail, head S, ts hlc.Timestamp) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
 	if c.setEdgeCausalBarrierLocked(key, ts) {
-		_, tombstoned := c.edgeTombstones[key]
+		_, tombstoned := c.edgeTombstoneLocked(key)
 		stamp, _ := c.edges.lastPutHLC(tail, head)
 		c.updateEdgeCausalIdentityLocked(key, tombstoned || stamp != (hlc.Timestamp{}), true)
 	}
@@ -414,10 +415,11 @@ func (c *GraphCache[S, T]) clearEdgeCausalBarrierLocked(tail, head S) {
 
 func (c *GraphCache[S, T]) clearEdgeTombstoneLocked(tail, head S) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
-	if _, found := c.edgeTombstones[key]; !found {
+	previous, found := c.edgeTombstoneLocked(key)
+	if !found {
 		return
 	}
-	delete(c.edgeTombstones, key)
-	c.removeEdgeTombstoneDeadlineLocked(key)
+	c.edgeTombstoneDeadlines.remove(key)
+	c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, time.Time{})
 	c.updateEdgeCausalIdentityLocked(key, true, c.edgeHasCausalStateLocked(key))
 }

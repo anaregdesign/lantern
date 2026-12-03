@@ -395,6 +395,9 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 	}
+	if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return nil, err
+	}
 	rows := store.rows
 	committed, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err == nil && present && before == nil {
@@ -411,12 +414,11 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 	}
-	state, err := readStoredEdgeCausalState(rows, view, key, header)
+	state, err := readStoredEdgeCausalState(ctx, rows, view, key, header)
 	if err != nil {
 		return nil, err
 	}
-	if pending.created && (!edgeAddFloorFree(state) || c.edgeCausalBarriers[EdgeKey[S](key)] != (hlc.Timestamp{}) ||
-		c.edgeTombstones[EdgeKey[S](key)].ts != (hlc.Timestamp{})) {
+	if pending.created && (!edgeAddFloorFree(state) || c.edgeHasFloorsLocked(EdgeKey[S](key))) {
 		return nil, nil
 	}
 	for _, row := range pending.sources {
@@ -731,7 +733,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 	}
 	checkSharedHeader := ownedBucket.sharedHeader && pending.reset == nil
 	if checkSharedHeader {
-		state, err := readStoredEdgeCausalState(rows, view, ownedBucket.key, ownedBucket.header)
+		state, err := readStoredEdgeCausalState(ctx, rows, view, ownedBucket.key, ownedBucket.header)
 		if err != nil {
 			return err
 		}

@@ -114,6 +114,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			return err
 		}
 	}
+	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return err
+	}
 	rows := c.storage.rows
 	var endpoints map[S]bool
 	var endpointPreimages map[S]storedEdgeEndpointBefore
@@ -181,12 +184,12 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				return err
 			}
 			bucket.edgeOnly = true
-			bucket.state, err = readStoredEdgeCausalState(rows, view, physical, actual)
+			bucket.state, err = readStoredEdgeCausalState(ctx, rows, view, physical, actual)
 			if err != nil {
 				return err
 			}
 			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(bucket.state) &&
-				c.edgeCausalBarriers[key] == (hlc.Timestamp{}) && c.edgeTombstones[key].ts == (hlc.Timestamp{})
+				!c.edgeHasFloorsLocked(key)
 			if bucket.mayExpire {
 				observed, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, actual, now, nil)
 				if err != nil {

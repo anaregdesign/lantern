@@ -104,12 +104,14 @@ type EdgeExpiry[K comparable] struct {
 	Before Edge
 }
 
-// FloorExpiry records the deleted floor and any Vertex identity that
-// survives it. When there is no retained Vertex clock, check for a D3.
+// FloorExpiry records the deleted floor and the relevant causal identities
+// that survive it on the same writer cut.
 type FloorExpiry[K comparable] struct {
 	FloorEntry[K]
 	RetainedVertexClock   bool
 	RetainedVertexBarrier bool
+	RetainedEdgeWatermark hlc.Timestamp
+	RetainedEdgeBarrier   hlc.Timestamp
 }
 
 // ReclaimExpired removes expired payloads and tombstones at a fixed recovery
@@ -255,7 +257,7 @@ func (r *Rows[K, V]) ReclaimExpiredChunkWithVertexTombstoneWitness(ctx context.C
 	return next, effects, published.Vertex, err
 }
 
-// ReclaimExpiredChunkWithTombstoneWitnesses advances both caller-owned floor
+// ReclaimExpiredChunkWithTombstoneWitnesses advances the caller-owned floor
 // cuts only after the complete durable expiry chunk commits.
 func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan, expected TombstoneWitnesses) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected)
@@ -392,6 +394,16 @@ func (r *Rows[K, V]) StageExpiredFloor(snap *tarp.Snapshot, b Writer, gen uint64
 
 func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key FloorKey[K], floor Floor) (FloorExpiry[K], error) {
 	effect := FloorExpiry[K]{FloorEntry: FloorEntry[K]{Key: key, Floor: floor}}
+	if key.Kind == EdgeTombstone {
+		edge, _, err := r.GetEdge(snap, gen, EdgeKey[K]{Tail: key.Tail, Head: key.Head})
+		if err != nil {
+			return effect, err
+		}
+		barrier, _, err := r.GetFloor(snap, gen, FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head})
+		effect.RetainedEdgeWatermark = edge.HLC
+		effect.RetainedEdgeBarrier = barrier.HLC
+		return effect, err
+	}
 	if key.Kind != VertexTombstone {
 		return effect, nil
 	}

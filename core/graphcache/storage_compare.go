@@ -151,7 +151,7 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 		}
 		floors++
 	}
-	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+c.vertexTombstoneCountLocked()+len(c.edgeTombstones)+c.contributionTombstoneCountLocked() {
+	if floors != c.vertexBarrierCount+len(c.edgeCausalBarriers)+c.vertexTombstoneCountLocked()+c.edgeTombstoneDeadlines.Len()+c.contributionTombstoneCountLocked() {
 		return false, nil
 	}
 	// Nonresident payloads belong to the active durable revision. A retired
@@ -421,7 +421,7 @@ func (c *GraphCache[S, T]) retainedFloor(k graphstore.FloorKey[S]) (tombstoneEnt
 		v, ok := c.vertexTombstones[k.Key]
 		return v, ok
 	case graphstore.EdgeTombstone:
-		v, ok := c.edgeTombstones[edge]
+		v, ok := c.edgeTombstoneLocked(edge)
 		return v, ok
 	case graphstore.ContributionTombstone:
 		v, ok := c.edgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: k.Tail, Head: k.Head, ContribID: k.ContribID})

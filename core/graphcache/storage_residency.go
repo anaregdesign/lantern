@@ -30,6 +30,7 @@ type storageResidency[S comparable, T any] struct {
 	fault              atomic.Pointer[error]
 	vertexD4           atomic.Pointer[graphstore.VertexTombstoneWitness]
 	contributionD4     atomic.Pointer[graphstore.ContributionTombstoneWitness]
+	edgeD4             atomic.Pointer[graphstore.EdgeTombstoneWitness]
 	recoveryAt         time.Time
 	recoveryExpired    bool
 

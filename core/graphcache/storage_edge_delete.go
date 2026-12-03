@@ -13,8 +13,9 @@ import (
 )
 
 type storedEdgeDeletes[S comparable] struct {
-	generation uint64
-	edits      map[EdgeKey[S]]graphstore.SourceRemoval[S]
+	generation     uint64
+	edits          map[EdgeKey[S]]graphstore.SourceRemoval[S]
+	retainedBefore map[EdgeKey[S]]bool
 }
 
 // StorageEdgesPublished acknowledges a successful durable commit while the
@@ -57,7 +58,14 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			err = c.storage.fence(err)
 		}
 	}()
-	s.stored = &storedEdgeDeletes[S]{generation: view.Generation, edits: make(map[EdgeKey[S]]graphstore.SourceRemoval[S])}
+	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return err
+	}
+	s.stored = &storedEdgeDeletes[S]{
+		generation:     view.Generation,
+		edits:          make(map[EdgeKey[S]]graphstore.SourceRemoval[S]),
+		retainedBefore: make(map[EdgeKey[S]]bool),
+	}
 	// Only accepted keys need a projected bucket. Later occurrences see that
 	// postimage, including a zero-sum bucket with surviving original IDs.
 	accepted := make(map[EdgeKey[S]]bool)
@@ -70,7 +78,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			s.outcomes[i].Existed = remains
 		} else {
 			physical := graphstore.EdgeKey[S](key)
-			decision, err := readCommittedEdgeDelete(c.storage.rows, view, physical, s.ts, now)
+			decision, err := readCommittedEdgeDelete(ctx, c.storage.rows, view, physical, s.ts, now)
 			if err != nil {
 				return err
 			}
@@ -88,6 +96,19 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 			if !preimage.agreesWithCommitted(decision.header, decision.present) {
 				return fmt.Errorf("%w: committed Edge differs from its projection", graphstore.ErrInvalidRow)
 			}
+			state := decision.causal
+			if c.appliedEdgeTombstoneWitness().Certified() {
+				applied := c.edgeCausalStateLocked(key.Tail, key.Head)
+				// An image normalized at its Snapshot application sample
+				// can lack an elapsed floor awaiting physical cleanup.
+				if !state.tombstone.expiration.After(now) && applied.tombstone.ts == (hlc.Timestamp{}) {
+					state.tombstone = tombstoneEntry{}
+				}
+				if state.barrier != applied.barrier || !state.tombstone.matchesFloor(applied.tombstone.floor()) {
+					return fmt.Errorf("%w: committed Edge floors differ from the applied union", graphstore.ErrInvalidRow)
+				}
+			}
+			s.stored.retainedBefore[key] = state.hasEdgeCausalIdentity()
 			if decision.present {
 				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
 					return id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
@@ -112,22 +133,44 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 
 type committedEdgeDelete struct {
 	header            graphstore.Edge
+	causal            causalState
 	present, accepted bool
 }
 
 // Prove the header and causal decision before scanning any retained Sources.
 // The caller must also match the applied topology on this view.
-func readCommittedEdgeDelete[S comparable, T any](rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], ts hlc.Timestamp, now time.Time) (committedEdgeDelete, error) {
+func readCommittedEdgeDelete[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], ts hlc.Timestamp, now time.Time) (committedEdgeDelete, error) {
 	header, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err != nil {
 		return committedEdgeDelete{}, err
 	}
-	state, err := readStoredEdgeCausalState(rows, view, key, header)
+	state, err := readStoredEdgeCausalState(ctx, rows, view, key, header)
 	if err != nil {
 		return committedEdgeDelete{}, err
 	}
 	state.hasWatermark = present
-	return committedEdgeDelete{header: header, present: present, accepted: state.transition(deleteWrite, ts, now) == installDelete}, nil
+	return committedEdgeDelete{header: header, causal: state, present: present, accepted: state.transition(deleteWrite, ts, now) == installDelete}, nil
+}
+
+func (s *stagedEdgeDelete[S, T]) checkCausalCapacityLocked() error {
+	if s.stored != nil && s.cache.appliedEdgeTombstoneWitness().Certified() {
+		requested := 0
+		for _, plan := range s.plans {
+			retained, proven := s.stored.retainedBefore[plan.key]
+			if !proven {
+				return fmt.Errorf("%w: missing committed Edge causal membership", graphstore.ErrInvalidRow)
+			}
+			if !retained {
+				requested++
+			}
+		}
+		return s.cache.checkEdgeCausalGrowthLocked(requested)
+	}
+	accepted := make([]EdgeKey[S], len(s.plans))
+	for i, plan := range s.plans {
+		accepted[i] = plan.key
+	}
+	return s.cache.checkEdgeCausalCapacityLocked(accepted)
 }
 
 func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64) error {
@@ -152,7 +195,8 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 			return err
 		}
 		fk.Kind = graphstore.EdgeTombstone
-		if err := storeFloor(rows, b, gen, fk, s.cache.edgeTombstones[key]); err != nil {
+		floor, _ := s.cache.edgeTombstoneLocked(key)
+		if err := storeFloor(rows, b, gen, fk, floor); err != nil {
 			return err
 		}
 	}

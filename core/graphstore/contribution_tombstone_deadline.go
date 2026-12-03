@@ -84,9 +84,10 @@ func (r RecoveryRows[K, V]) OldestContributionTombstoneDeadline(ctx context.Cont
 type TombstoneWitnesses struct {
 	Vertex       VertexTombstoneWitness
 	Contribution ContributionTombstoneWitness
+	Edge         EdgeTombstoneWitness
 }
 
-// Certified reports whether either floor owner requires checked publication.
+// Certified reports whether any floor owner requires checked publication.
 func (w TombstoneWitnesses) Certified() bool {
-	return w.Vertex.Certified() || w.Contribution.Certified()
+	return w.Vertex.Certified() || w.Contribution.Certified() || w.Edge.Certified()
 }

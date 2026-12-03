@@ -289,7 +289,8 @@ func TestGraphCache_SnapshotReplicationRetainsCausalFloors(t *testing.T) {
 		if got := follower.vertexTombstones["deleted-v"].expiration; !got.Equal(deadline) {
 			t.Fatalf("vertex deadline extended to %v, want %v", got, deadline)
 		}
-		if got := follower.edgeTombstones[EdgeKey[string]{Tail: "tail", Head: "head"}].expiration; !got.Equal(deadline) {
+		floor, _ := follower.edgeTombstoneLocked(EdgeKey[string]{Tail: "tail", Head: "head"})
+		if got := floor.expiration; !got.Equal(deadline) {
 			t.Fatalf("edge deadline extended to %v, want %v", got, deadline)
 		}
 		if follower.PutVertexWithExpirationHLC("deleted-v", "older", live, older) ||

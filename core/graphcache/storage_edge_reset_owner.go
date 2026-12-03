@@ -147,8 +147,11 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 	default:
 		return nil, graphstore.ErrInvalidRow
 	}
+	if err := base.store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return nil, err
+	}
 	owner := &StoredEdgeResetOwner[S, T]{store: base.store, key: base.key, lineage: view.Lineage()}
-	before, err := owner.readCut(view)
+	before, err := owner.readCut(ctx, view)
 	if err != nil || !before.present {
 		return nil, err
 	}
@@ -210,7 +213,7 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 	return owner, nil
 }
 
-func (o *StoredEdgeResetOwner[S, T]) readCut(view *graphstore.ReadView) (ownedEdgeResetCut, error) {
+func (o *StoredEdgeResetOwner[S, T]) readCut(ctx context.Context, view *graphstore.ReadView) (ownedEdgeResetCut, error) {
 	var cut ownedEdgeResetCut
 	if view == nil || view.Database() != o.store.db || view.Lineage() != o.lineage {
 		return cut, graphstore.ErrGenerationChanged
@@ -227,13 +230,13 @@ func (o *StoredEdgeResetOwner[S, T]) readCut(view *graphstore.ReadView) (ownedEd
 			return cut, err
 		}
 	}
-	state, err := readStoredEdgeCausalState(rows, view, o.key, header)
+	state, err := readStoredEdgeCausalState(ctx, rows, view, o.key, header)
 	cut.barrier, cut.tombstone = state.barrier, state.tombstone
 	return cut, err
 }
 
 func (o *StoredEdgeResetOwner[S, T]) verifiedCut(ctx context.Context, view *graphstore.ReadView) (ownedEdgeResetCut, error) {
-	cut, err := o.readCut(view)
+	cut, err := o.readCut(ctx, view)
 	if err != nil {
 		return cut, err
 	}

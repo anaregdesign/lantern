@@ -3,7 +3,6 @@ package graphcache
 import (
 	"errors"
 	"iter"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/radix"
@@ -45,16 +44,14 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexTombstones               map[S]tombstoneEntry
 	vertexTombstoneEdits           map[S]tombstoneEntry
 	vertexDeadlinesOwnMembership   bool
-	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
 	durableContributionTombstones  durableContributionTombstones
 	vertexDeadlines                indexedCausalDeadlineHeap[S, struct{}]
 	durableVertexTombstones        durableVertexTombstoneStats
-	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S], struct{}]
+	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S], hlc.Timestamp]
 	vertexDeadlineBytes            uint64
 	edgeDeadlineBytes              uint64
 	edgeContributionTombstoneBytes uint64
-	oldestEdge                     time.Time
 
 	vertexBarriers     map[S]hlc.Timestamp
 	vertexBarrierEdits map[S]hlc.Timestamp
@@ -480,7 +477,6 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexTombstones:               c.vertexTombstones,
 		vertexTombstoneEdits:           c.vertexTombstoneEdits,
 		vertexDeadlinesOwnMembership:   c.vertexDeadlinesOwnMembership,
-		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
 		durableContributionTombstones:  c.durableContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
@@ -489,7 +485,6 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexDeadlineBytes:            c.vertexTombstoneDeadlineBytes,
 		edgeDeadlineBytes:              c.edgeTombstoneDeadlineBytes,
 		edgeContributionTombstoneBytes: c.edgeContributionTombstoneBytes,
-		oldestEdge:                     c.oldestEdgeTombstoneDeadline,
 
 		vertexBarriers:     c.vertexCausalBarriers,
 		vertexBarrierEdits: c.vertexBarrierEdits,
@@ -528,7 +523,6 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexTombstones = state.vertexTombstones
 	c.vertexTombstoneEdits = state.vertexTombstoneEdits
 	c.vertexDeadlinesOwnMembership = state.vertexDeadlinesOwnMembership
-	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
 	c.durableContributionTombstones = state.durableContributionTombstones
 	c.contributionTombstonesPresent.Store(c.contributionTombstoneCountLocked() > 0)
@@ -538,7 +532,6 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexTombstoneDeadlineBytes = state.vertexDeadlineBytes
 	c.edgeTombstoneDeadlineBytes = state.edgeDeadlineBytes
 	c.edgeContributionTombstoneBytes = state.edgeContributionTombstoneBytes
-	c.oldestEdgeTombstoneDeadline = state.oldestEdge
 
 	c.vertexCausalBarriers = state.vertexBarriers
 	c.vertexBarrierEdits = state.vertexBarrierEdits

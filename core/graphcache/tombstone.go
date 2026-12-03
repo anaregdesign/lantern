@@ -56,20 +56,23 @@ func (c *GraphCache[S, T]) installVertexTombstoneLocked(key S, retained tombston
 	c.updateVertexCausalIdentityLocked(key, before, true)
 }
 
+// edgeTombstoneLocked looks up the HLC and deadline from one applied entry.
+func (c *GraphCache[S, T]) edgeTombstoneLocked(key EdgeKey[S]) (tombstoneEntry, bool) {
+	entry, present := c.edgeTombstoneDeadlines.lookup(key)
+	return tombstoneEntry{ts: entry.value, expiration: entry.deadline}, present
+}
+
 // setEdgeTombstoneLocked records the latest retained Delete for an Edge.
 func (c *GraphCache[S, T]) setEdgeTombstoneLocked(tail, head S, ts hlc.Timestamp, expiration time.Time) {
 	key := EdgeKey[S]{Tail: tail, Head: head}
-	previous, found := c.edgeTombstones[key]
+	previous, found := c.edgeTombstoneLocked(key)
 	retained, ok := previous.replace(ts, expiration)
 	if !ok {
 		return
 	}
 	before := found || c.edgeHasCausalStateLocked(key)
-	if c.edgeTombstones == nil {
-		c.edgeTombstones = make(map[EdgeKey[S]]tombstoneEntry)
-	}
-	c.edgeTombstones[key] = retained
-	c.trackEdgeTombstoneDeadlineLocked(key, retained.expiration)
+	c.edgeTombstoneDeadlines.upsert(key, retained.expiration, retained.ts)
+	c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, retained.expiration)
 	c.updateEdgeCausalIdentityLocked(key, before, true)
 }
 
@@ -515,13 +518,17 @@ func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
 			}
 		}
 	}
-	for k, t := range c.edgeTombstones {
-		if !t.expiration.IsZero() && !now.Before(t.expiration) {
-			if c.storage != nil {
-				c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: k.Tail, Head: k.Head})
-			}
-			c.clearEdgeTombstoneLocked(k.Tail, k.Head)
+	for c.edgeTombstoneDeadlines.Len() > 0 {
+		first := c.edgeTombstoneDeadlines.entries[0]
+		if first.deadline.IsZero() || now.Before(first.deadline) {
+			break
 		}
+		if c.storage != nil {
+			c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{
+				Kind: graphstore.EdgeTombstone, Tail: first.key.Tail, Head: first.key.Head,
+			})
+		}
+		c.clearEdgeTombstoneLocked(first.key.Tail, first.key.Head)
 	}
 	// A serving Contribution floor belongs to the checked physical expiry
 	// writer. The heap contains only unpublished overlays in that mode.

@@ -1,8 +1,11 @@
 package graphcache
 
 import (
+	"context"
+
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 type appliedEdgeKind uint8
@@ -53,16 +56,18 @@ func (p appliedEdgePreimage) agreesWithCommitted(header graphstore.Edge, present
 	return p.kind == appliedEdgeCold && p.header == header
 }
 
-func readStoredEdgeCausalState[S comparable, T any](rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge) (causalState, error) {
-	floorKey := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
-	barrier, _, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+func readStoredEdgeCausalState[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S], edge graphstore.Edge) (causalState, error) {
+	floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
 	if err != nil {
 		return causalState{}, err
 	}
-	floorKey.Kind = graphstore.EdgeTombstone
-	tombstone, _, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
-	if err != nil {
-		return causalState{}, err
-	}
-	return causalState{watermark: edge.HLC, barrier: barrier.HLC, tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration}}, nil
+	return causalState{
+		watermark: edge.HLC,
+		barrier:   floors.Barrier,
+		tombstone: tombstoneEntry{ts: floors.Tombstone.HLC, expiration: floors.Tombstone.Expiration},
+	}, nil
+}
+
+func (s causalState) hasEdgeCausalIdentity() bool {
+	return s.watermark != (hlc.Timestamp{}) || s.barrier != (hlc.Timestamp{}) || s.tombstone.ts != (hlc.Timestamp{})
 }

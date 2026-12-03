@@ -63,7 +63,7 @@ func (g *Generation) PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx cont
 }
 
 // PublishAndPinSealedGraphWithTombstoneWitnesses returns the selected pin and
-// both certified floor witnesses from the same serialized selection.
+// the certified floor witnesses from the same serialized selection.
 func (g *Generation) PublishAndPinSealedGraphWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
 ) (view *ReadView, witness TombstoneWitnesses, selected bool, err error) {
