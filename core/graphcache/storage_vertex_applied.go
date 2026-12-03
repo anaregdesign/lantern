@@ -112,76 +112,94 @@ func readVertexPrimaryMatching[S comparable, T any](
 	return vertex, nil
 }
 
-// Create borrows logical endpoint liveness at its admitted revision. A
-// matching connected endpoint owns its dictionary references independently
-// of the cold Vertex slot and needs no promotion when the Edge is installed.
-func (c *GraphCache[S, T]) readStoredCreateEndpointLocked(view *graphstore.ReadView, key S, at time.Time) (bool, storedEdgeEndpointBefore, error) {
-	var noPromotion storedEdgeEndpointBefore
+type storedLogicalEndpoint struct {
+	before       storedEdgeEndpointBefore
+	degree       *graphstore.TopologyDegree // Paired primary and incidence checked for a slot miss.
+	promote      bool
+	ownedAbsence bool
+}
+
+func (p storedLogicalEndpoint) liveAt(at time.Time) bool {
+	return p.before.present && cache.IsLiveAt(p.before.meta.Expiration, at)
+}
+
+// Qualified connected endpoints already own their dictionary references.
+// Protected replay can retain history for a non-live endpoint, so it proves
+// those slot misses as well. Create stops once it proves an endpoint is dead.
+func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(view *graphstore.ReadView, key S, at time.Time, retainDangling bool) (storedLogicalEndpoint, error) {
+	var proof storedLogicalEndpoint
 	if owner := c.pendingVertexAbsenceLocked(key); owner != nil {
 		if !owner.matchesCut(view) {
-			return false, noPromotion, ErrStoredVertexAbsencePending
+			return proof, ErrStoredVertexAbsencePending
 		}
-		return false, noPromotion, nil
+		proof.ownedAbsence = true
+		return proof, nil
 	}
 	slot := c.appliedVertexSlotLocked(key)
 	_, barrierEdited := c.vertexBarrierEdits[key]
 	_, tombstoneEdited := c.vertexTombstoneEdits[key]
 	if slot.kind == appliedVertexWarm || barrierEdited || tombstoneEdited ||
 		slot.kind == appliedVertexMissing && c.vertexHLC[key] != (hlc.Timestamp{}) {
-		return false, noPromotion, ErrStoredVertexPutPreimage
+		return proof, ErrStoredVertexPutPreimage
 	}
 	rows := c.storage.rows
 	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 	if err != nil {
-		return false, noPromotion, c.storage.fence(err)
+		return proof, c.storage.fence(err)
 	}
+	proof.before = storedEdgeEndpointBefore{meta: meta, present: present}
 	if slot.kind == appliedVertexCold {
 		if !present || !slot.expiration.Equal(meta.Expiration) {
-			return false, noPromotion, c.storage.fence(fmt.Errorf("%w: Create endpoint differs from its cold Vertex slot", graphstore.ErrInvalidRow))
+			return proof, c.storage.fence(fmt.Errorf("%w: stored Edge endpoint differs from its cold Vertex slot", graphstore.ErrInvalidRow))
 		}
-		return cache.IsLiveAt(meta.Expiration, at), noPromotion, nil
+		return proof, nil
 	}
 	vertex, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
 	if err != nil {
-		return false, noPromotion, c.storage.fence(err)
+		return proof, c.storage.fence(err)
 	}
-	if !present || !cache.IsLiveAt(meta.Expiration, at) {
-		return false, noPromotion, nil
+	if !retainDangling && !proof.liveAt(at) {
+		return proof, nil
 	}
 	if c.storage.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
-		return false, noPromotion, c.storage.fence(fmt.Errorf("%w: large Create endpoint has no cold slot", graphstore.ErrInvalidRow))
+		return proof, c.storage.fence(fmt.Errorf("%w: large stored Edge endpoint has no cold slot", graphstore.ErrInvalidRow))
 	}
-	connected, err := c.checkStoredCreateEndpointIncidenceLocked(view, key)
+	degree, err := c.checkStoredEndpointIncidenceLocked(view, key)
 	if err != nil {
-		return false, noPromotion, err
+		return proof, err
 	}
-	if connected {
+	proof.degree = &degree
+	if !present {
+		return proof, nil
+	}
+	if degree != (graphstore.TopologyDegree{}) {
 		if !c.storage.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() || !c.AppliedVertexTombstoneWitness().Certified() {
-			return false, noPromotion, ErrStoredVertexPutPreimage
+			return proof, ErrStoredVertexPutPreimage
 		}
-		return true, noPromotion, nil
+		return proof, nil
 	}
 	if !c.storage.readsOmittedVertexSlots() || !c.canOmitVertexDescriptorLocked(key, meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
-		return false, noPromotion, c.storage.fence(fmt.Errorf("%w: isolated Create endpoint has no cold slot", graphstore.ErrInvalidRow))
+		return proof, c.storage.fence(fmt.Errorf("%w: isolated stored Edge endpoint has no cold slot", graphstore.ErrInvalidRow))
 	}
-	return true, storedEdgeEndpointBefore{meta: meta, present: true}, nil
+	proof.promote = true
+	return proof, nil
 }
 
-func (c *GraphCache[S, T]) checkStoredCreateEndpointIncidenceLocked(view *graphstore.ReadView, key S) (bool, error) {
+func (c *GraphCache[S, T]) checkStoredEndpointIncidenceLocked(view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
 	if c.storage.hasDetachedReset.Load() {
-		return false, ErrStoredVertexPutPreimage
+		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 	}
 	rows := c.storage.rows
 	ready, err := rows.HasTopologyStats(view.Snapshot, view.Generation)
 	if err != nil {
-		return false, c.storage.fence(err)
+		return graphstore.TopologyDegree{}, c.storage.fence(err)
 	}
 	if !ready || !c.dict.edgeOnly {
-		return false, c.storage.fence(fmt.Errorf("%w: Create endpoint requires certified incidence", graphstore.ErrInvalidRow))
+		return graphstore.TopologyDegree{}, c.storage.fence(fmt.Errorf("%w: stored Edge endpoint requires certified incidence", graphstore.ErrInvalidRow))
 	}
 	committed, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
 	if err != nil {
-		return false, c.storage.fence(err)
+		return graphstore.TopologyDegree{}, c.storage.fence(err)
 	}
 	var applied graphstore.TopologyDegree
 	id, connected := c.dict.lookup(key)
@@ -189,14 +207,14 @@ func (c *GraphCache[S, T]) checkStoredCreateEndpointIncidenceLocked(view *graphs
 		applied.Out = uint64(c.edges.tf[id].count())
 		refs := uint64(c.dict.endpointReferences(id))
 		if refs < applied.Out {
-			return false, c.storage.fence(fmt.Errorf("%w: Create endpoint references are below its outgoing degree", graphstore.ErrInvalidRow))
+			return graphstore.TopologyDegree{}, c.storage.fence(fmt.Errorf("%w: endpoint references are below outgoing degree", graphstore.ErrInvalidRow))
 		}
 		applied.In = refs - applied.Out
 	}
 	if applied != committed {
-		return false, c.storage.fence(fmt.Errorf("%w: Create endpoint incidence differs from its committed cut", graphstore.ErrInvalidRow))
+		return graphstore.TopologyDegree{}, c.storage.fence(fmt.Errorf("%w: stored Edge endpoint incidence differs from its committed cut", graphstore.ErrInvalidRow))
 	}
-	return connected, nil
+	return committed, nil
 }
 
 func (c *GraphCache[S, T]) appliedVertexPreimagesLocked(ctx context.Context, keys []S) (_ map[S]storedVertexBefore, err error) {

@@ -179,12 +179,13 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{cache: c}
 		graphFirst := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOverPending
+		logicalProtected := plan == edgeAddCommittedView && c.supportsStoredProtectedAddEndpointsLocked(items)
 		if plan != edgeAddAppliedView && len(items) != 0 {
 			var err error
 			if plan == edgeAddStoredAppendOverPending {
 				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime)
 			} else {
-				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil)
+				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil, logicalProtected)
 			}
 			if err != nil {
 				unlockAll()
@@ -195,6 +196,10 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		if stage.storedAppend != nil {
 			committed = stage.storedAppend.endpoints
 		} else {
+			if logicalProtected {
+				unlockAll()
+				return nil, ErrStoredVertexPutPreimage
+			}
 			omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
 			if err != nil {
 				unlockAll()

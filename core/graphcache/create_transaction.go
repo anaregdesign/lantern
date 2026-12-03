@@ -154,16 +154,17 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 			if live, known := checked[key]; known {
 				return live, nil
 			}
-			live, promote, err := c.readStoredCreateEndpointLocked(view, key, now)
+			proof, err := c.readStoredLogicalEndpointLocked(view, key, now, false)
 			if err != nil {
 				return false, err
 			}
+			live := proof.liveAt(now)
 			checked[key] = live
-			if promote.present {
+			if proof.promote {
 				if tx.stage.omittedEndpoints == nil {
 					tx.stage.omittedEndpoints = make(omittedEdgeEndpoints[S])
 				}
-				tx.stage.omittedEndpoints[key] = promote
+				tx.stage.omittedEndpoints[key] = proof.before
 			}
 			return live, nil
 		}
