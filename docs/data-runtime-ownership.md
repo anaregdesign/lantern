@@ -125,6 +125,12 @@ and selected rows. A co-published Edge witness lets a selected whole-Graph
 rebuild retain that residency policy. A replacement that requires expiry
 normalization takes the materialized projection through selection.
 
+An exact pending Vertex absence is applied before a bounded Edge prefix scan
+selects its candidates. The original prefix Delete owns its accepted Edge keys
+and floor changes through WAL repair. Where a pending mutation prevents proving
+the ordered candidates, the handler returns a retryable error before applying
+the Delete.
+
 Dense durable Receipt archive capture borrows one certified pin for Graph,
 Receipt and Origin rows. Its Graph frames include retained Edge floors and
 the barriers derived from expired Put rows.
