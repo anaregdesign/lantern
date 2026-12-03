@@ -18,6 +18,11 @@ import (
 
 const tarpOriginChunkRows = 256
 
+var (
+	errTarpSnapshotCutoffStamp = errors.New("tarp snapshot cutoff has no valid timestamp")
+	errTarpSnapshotCutoffState = errors.New("tarp snapshot cutoffs require an active install without staged cutoffs")
+)
+
 type tarpGraphOriginUnion struct {
 	count    uint64
 	stamp    hlc.Timestamp
@@ -118,7 +123,7 @@ func (s *Executor) ApplySnapshotOriginWatermarks(ctx context.Context, source *re
 		return errors.New("counted Origin cutoffs require native namespaced GraphOnly storage")
 	}
 	if source.Count() != 0 && (stamp.WallNs <= 0 || stamp.NodeID == (hlc.NodeID{})) {
-		return errors.New("Tarp snapshot cutoff has no valid timestamp")
+		return errTarpSnapshotCutoffStamp
 	}
 
 	s.replicationCutMu.Lock()
@@ -128,7 +133,7 @@ func (s *Executor) ApplySnapshotOriginWatermarks(ctx context.Context, source *re
 	}
 	attempt := s.activeSnapshotInstall.Load()
 	if !s.snapshotInstallFaulted || attempt == nil || attempt.watermarks != nil || s.snapshotGenerationAttempted {
-		return errors.New("Tarp snapshot cutoffs require an active install without staged cutoffs")
+		return errTarpSnapshotCutoffState
 	}
 	if pending := s.pendingLocalMutation; pending != nil {
 		local := s.clock.NodeID()

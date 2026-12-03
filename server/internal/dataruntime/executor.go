@@ -789,11 +789,11 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 	if tarpSnapshot {
 		attempt := s.activeSnapshotInstall.Load()
 		if !s.snapshotInstallFaulted || attempt == nil || attempt.watermarks != nil || s.snapshotGenerationAttempted {
-			return errors.New("Tarp snapshot cutoffs require an active install without staged cutoffs")
+			return errTarpSnapshotCutoffState
 		}
 		for _, item := range validated {
 			if item.seq != 0 && (ts.WallNs <= 0 || ts.NodeID == (hlc.NodeID{})) {
-				return errors.New("Tarp snapshot cutoff has no valid timestamp")
+				return errTarpSnapshotCutoffStamp
 			}
 		}
 		attempt.watermarks = watermarks

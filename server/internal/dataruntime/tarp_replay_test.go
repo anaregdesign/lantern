@@ -168,7 +168,7 @@ func TestNativeOrdinaryLiveTicketResolvesExactGraphAndReceipt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer sub.Close()
+			defer func() { _ = sub.Close() }()
 			value := bytes.Repeat([]byte{0x8f}, 128<<10)
 			req := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "native", Value: &pb.Vertex_Bytes{Bytes: value}}}}
 			if receipt {
@@ -302,7 +302,7 @@ func TestNativeOrdinaryLiveTicketDetectsMissingRowInsideProvedRing(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer func() { _ = sub.Close() }()
 	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "retained"}}); err != nil {
 		t.Fatal(err)
 	}

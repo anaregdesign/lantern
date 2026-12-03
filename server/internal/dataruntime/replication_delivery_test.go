@@ -170,7 +170,7 @@ func TestReplicationDeliveryReportsLateHistoricalPressure(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				log := mutationlog.New(mutationlog.Options{Capacity: 3})
-				defer log.Close()
+				defer func() { _ = log.Close() }()
 				budget, err := newNativeReplayBudget(1)
 				if err != nil {
 					t.Fatal(err)
