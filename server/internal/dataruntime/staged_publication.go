@@ -106,9 +106,6 @@ func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutatio
 		classification, prior, err = store.Classify(intents)
 	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, rpcwire.ContextError(ctxErr)
-		}
 		return nil, receiptStoreError(err)
 	}
 	if classification == mutationreceipt.Duplicate {
@@ -219,9 +216,6 @@ func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceip
 		err = p.store.PrepareCommitted(rows, acceptedAtMillis)
 	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return rpcwire.ContextError(ctxErr)
-		}
 		return receiptStoreError(err)
 	}
 	if err := p.reserveReceiptPhysicalCapacity(ctx); err != nil {
@@ -250,9 +244,6 @@ func (p *stagedPublication) reserveReceiptPhysicalCapacity(ctx context.Context) 
 		return nil
 	}
 	if err := runtime.tarp.reserveReceiptPhysicalCapacity(ctx, runtime.receipt, p.store); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return rpcwire.ContextError(ctxErr)
-		}
 		return receiptStoreError(err)
 	}
 	return nil
