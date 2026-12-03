@@ -771,7 +771,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 }
 
 func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
-	for _, mode := range []string{"elided-slot", "expiry-equal", "malformed-metadata"} {
+	for _, mode := range []string{"elided-slot", "expiry-equal", "malformed-metadata", "malformed-primary"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -853,9 +853,13 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 				}
 			case "expiry-equal":
 				now = deadline
-			case "malformed-metadata":
+			case "malformed-metadata", "malformed-primary":
+				row := 2
+				if mode == "malformed-primary" {
+					row = 1
+				}
 				if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 2}, g, key.Tail, endpoint)
+					return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: row}, g, key.Tail, endpoint)
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -863,7 +867,7 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 			reset, outcomes, err := c.TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(ctx, put, stamp(3))
 			if mode != "elided-slot" {
 				var wantErr error
-				if mode == "malformed-metadata" {
+				if mode == "malformed-metadata" || mode == "malformed-primary" {
 					wantErr = graphstore.ErrInvalidRow
 				}
 				if !errors.Is(err, wantErr) || !errors.Is(c.StorageError(), wantErr) || reset != nil || outcomes != nil || owner.RequiresIsolatedStorage() {
@@ -875,9 +879,40 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 				t.Fatalf("committed reset ignored selected liveness: %v/%v/%v", reset, outcomes, err)
 			}
 			keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true}
-			if err := db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-				return reset.StoreRows(ctx, rows, snap, w, g, keys)
-			}); err != nil {
+			writeReset := func(refuse error) error {
+				return db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := reset.StoreRows(ctx, rows, snap, w, g, keys); err != nil {
+						return err
+					}
+					return refuse
+				})
+			}
+			if !reset.TouchesProtectedEndpoints(func(k string) bool { return k == key.Tail }) {
+				t.Fatal("live protected reset did not retain its admitted endpoint scope")
+			}
+			refused := errors.New("selector refused protected reset")
+			if err := writeReset(refused); !errors.Is(err, refused) {
+				t.Fatalf("selector refusal lost the original reset: %v", err)
+			}
+			writeEndpoint := func(row graphstore.Vertex[string]) {
+				t.Helper()
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutVertex(w, gen, key.Tail, row)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed := endpoint
+			changed.Expiration = deadline.Add(time.Hour)
+			writeEndpoint(changed)
+			var opErr *tarp.OpError
+			if err := writeReset(nil); !errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &opErr) ||
+				opErr.Outcome != tarp.NotApplied || c.StorageError() != nil {
+				t.Fatalf("stale endpoint did not refuse the exact writer: %v", err)
+			}
+			writeEndpoint(endpoint)
+			now = deadline
+			if err := writeReset(nil); err != nil {
 				t.Fatal(err)
 			}
 			reset.StoragePublished()
@@ -895,6 +930,9 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 			}
 			if got, found, err := rows.GetSource(pin.Snapshot, pin.Generation, key, graphstore.SourceID{}); err != nil || !found || !got.Equal(base) {
 				t.Fatalf("pinned reset postimage changed: %+v/%t/%v", got, found, err)
+			}
+			if _, _, present, _ := c.vertices.PeekResident(key.Tail); present {
+				t.Fatal("reset materialized its omitted endpoint")
 			}
 		})
 	}

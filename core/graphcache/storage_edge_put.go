@@ -80,18 +80,8 @@ func (c *GraphCache[S, T]) checkStoredProtectedEdgePutEndpoints(
 			if !found {
 				return fmt.Errorf("%w: protected Edge Put has no endpoint preimage", graphstore.ErrInvalidRow)
 			}
-			meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-			if err != nil {
+			if err := checkStoredProtectedEdgeEndpointPreimage(rows, view, key, proof.before, proof.degree != nil); err != nil {
 				return err
-			}
-			if !proof.before.matches(meta, present) {
-				return &tarp.OpError{Operation: "stage protected Edge Put", Phase: "prepare", Outcome: tarp.NotApplied,
-					Err: fmt.Errorf("%w: protected Edge Put endpoint changed", graphstore.ErrGenerationChanged)}
-			}
-			if proof.degree != nil {
-				if _, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present); err != nil {
-					return err
-				}
 			}
 			// Incidence certified the slot miss at admission. A disjoint
 			// Edge can legitimately change it during repair, and this writer
@@ -100,6 +90,23 @@ func (c *GraphCache[S, T]) checkStoredProtectedEdgePutEndpoints(
 		}
 	}
 	return nil
+}
+
+func checkStoredProtectedEdgeEndpointPreimage[S comparable, T any](
+	rows *graphstore.Rows[S, T], view *graphstore.ReadView, key S, before storedEdgeEndpointBefore, checkPrimary bool,
+) error {
+	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return err
+	}
+	if !before.matches(meta, present) {
+		return &tarp.OpError{Operation: "stage protected Edge Put", Phase: "prepare", Outcome: tarp.NotApplied,
+			Err: fmt.Errorf("%w: protected Edge Put endpoint changed", graphstore.ErrGenerationChanged)}
+	}
+	if checkPrimary {
+		_, err = readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
+	}
+	return err
 }
 
 func (c *GraphCache[S, T]) checkStoredProtectedEdgePutCut(ctx context.Context, view *graphstore.ReadView) error {

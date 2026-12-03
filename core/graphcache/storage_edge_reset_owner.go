@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -109,6 +110,9 @@ type StoredEdgeResetOwner[S comparable, T any] struct {
 	before, after ownedEdgeResetCut
 	effect        storedEdgeResetEffect
 	floorOwner    *edgeFloorPublication
+	// Live protected resets over a proved committed Vertex scope own their
+	// original endpoint preimages through the WAL selection.
+	protectedEndpoints *[2]storedEdgeEndpointBefore
 }
 
 // prepareStoredEdgeResetOwner compares the chosen reset against one committed
@@ -272,6 +276,20 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 		if err != nil {
 			return err
 		}
+		if o.protectedEndpoints != nil {
+			if err := o.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+				return err
+			}
+			endpoints := [...]S{o.key.Tail, o.key.Head}
+			for i, endpoint := range endpoints {
+				if i != 0 && endpoint == endpoints[0] {
+					continue
+				}
+				if err := checkStoredProtectedEdgeEndpointPreimage(rows, view, endpoint, o.protectedEndpoints[i], true); err != nil {
+					return err
+				}
+			}
+		}
 		if !current.present {
 			return nil // Exact terminal postimage already selected.
 		}
@@ -286,6 +304,17 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 // StoredEdgeResetBatch retains the independently verified reset effects of
 // one WAL operation. It writes all members within the caller's one batch.
 type StoredEdgeResetBatch[S comparable, T any] []*StoredEdgeResetOwner[S, T]
+
+// TouchesProtectedEndpoints reports whether a retained reset still requires
+// a committed Vertex preimage for any matching endpoint.
+func (owners StoredEdgeResetBatch[S, T]) TouchesProtectedEndpoints(match func(S) bool) bool {
+	for _, owner := range owners {
+		if owner != nil && owner.protectedEndpoints != nil && (match(owner.key.Tail) || match(owner.key.Head)) {
+			return true
+		}
+	}
+	return false
+}
 
 func (owners StoredEdgeResetBatch[S, T]) StoreRows(
 	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer,
@@ -377,7 +406,7 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
 // TryApplyStoredEdgePutOverPendingFromCommittedEndpoints uses the same
 // pinned cut for endpoint liveness and reset planning. The serving owner
 // must exclude concurrent graph writes and prove that no applied, unpublished
-// effect changes Vertex rows.
+// effect changes the relevant Vertex rows.
 func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
 ) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
@@ -399,9 +428,15 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 		return nil, nil, err
 	}
 	now := c.applicationTime()
-	var liveOnCut map[S]bool
+	var endpointPreimages map[S]storedEdgeEndpointBefore
+	certifyEndpoints := committedEndpoints && !slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return !item.NoEndpointCreation })
 	if committedEndpoints {
-		liveOnCut = make(map[S]bool)
+		endpointPreimages = make(map[S]storedEdgeEndpointBefore)
+	}
+	if certifyEndpoints {
+		if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+			return nil, nil, errors.Join(err, view.Close())
+		}
 	}
 	seen := make(map[EdgeKey[S]]struct{}, len(items))
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(items))
@@ -418,7 +453,7 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 		op := putWriteAt(item.Expiration, item.CausalBarrier, now)
 		reset := storedReset{dropThrough: stamp, watermark: stamp}
 		if op == resetWrite {
-			live, err := c.storedResetEndpointsLive(ctx, view, key, now, liveOnCut)
+			live, err := c.storedResetEndpointsLive(ctx, view, key, now, endpointPreimages, certifyEndpoints)
 			if err != nil || !live {
 				return nil, nil, errors.Join(err, view.Close())
 			}
@@ -429,6 +464,9 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 		if err != nil || plan.reader == nil || plan.reader.reset.effect.removeHeader {
 			// Terminal D3 is owned only by the clean singleton lane.
 			return nil, nil, errors.Join(err, view.Close())
+		}
+		if certifyEndpoints && op == resetWrite {
+			plan.reader.reset.protectedEndpoints = &[2]storedEdgeEndpointBefore{endpointPreimages[key.Tail], endpointPreimages[key.Head]}
 		}
 		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
 		plans = append(plans, plan)
@@ -450,29 +488,45 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 }
 
 func (c *GraphCache[S, T]) storedResetEndpointsLive(
-	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], now time.Time, liveOnCut map[S]bool,
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], now time.Time, preimages map[S]storedEdgeEndpointBefore, checkPrimary bool,
 ) (bool, error) {
-	if liveOnCut == nil {
+	if preimages == nil {
 		return c.vertices.HasAt(key.Tail, now) && c.vertices.HasAt(key.Head, now), nil
 	}
 	for _, endpoint := range [...]S{key.Tail, key.Head} {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		live, known := liveOnCut[endpoint]
+		before, known := preimages[endpoint]
 		if !known {
 			var err error
-			live, err = c.storage.rows.HasVertexAt(view.Rows(), endpoint, now)
+			before, err = c.readStoredResetEndpoint(view, endpoint, checkPrimary)
 			if err != nil {
-				return false, c.storage.fence(err)
+				return false, c.onlineStorageError(ctx, err)
 			}
-			liveOnCut[endpoint] = live
+			preimages[endpoint] = before
 		}
-		if !live {
+		if !before.present || !cache.IsLiveAt(before.meta.Expiration, now) {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func (c *GraphCache[S, T]) readStoredResetEndpoint(
+	view *graphstore.ReadView, key S, checkPrimary bool,
+) (storedEdgeEndpointBefore, error) {
+	rows := c.storage.rows
+	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+	if err != nil {
+		return storedEdgeEndpointBefore{}, err
+	}
+	if checkPrimary {
+		// The serving owner proved the applied faults leave this Vertex
+		// unchanged. Their pending Edges can still change its incidence.
+		_, err = readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
+	}
+	return storedEdgeEndpointBefore{meta: meta, present: present}, err
 }
 
 // TryApplyStoredEdgeDeleteOverPending applies delayed Deletes to distinct

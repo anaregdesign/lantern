@@ -249,7 +249,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 	var effects graphcache.EdgePutStorageEffects[string]
 	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
 		var err error
-		if s.pendingEffectsPreserveResetEndpointsLocked() {
+		if s.pendingEffectsPreserveResetEndpointsLocked(items) {
 			owner, outcomes, err = graph.TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(ctx, items, ts)
 		} else {
 			owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
@@ -297,24 +297,53 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }
 
-// The caller holds the graph publication cut. Name every applied fault:
-// a missing owner or an unknown effect leaves the applied Vertex view in
-// charge. A protected scoped Add cannot create, revive or extend a Vertex.
-func (s *Executor) pendingEffectsPreserveResetEndpointsLocked() bool {
+// The caller holds the graph publication cut. Every applied fault has to
+// prove that the candidate Reset's endpoints still belong to the committed
+// view. The applied planner remains authoritative when proof is incomplete.
+func (s *Executor) pendingEffectsPreserveResetEndpointsLocked(items []graphcache.EdgeItem[string]) bool {
 	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted {
 		return false
 	}
+	var endpoints map[string]struct{}
+	if len(items) != 0 && !slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return !item.NoEndpointCreation }) {
+		endpoints = make(map[string]struct{}, 2*len(items))
+		for _, item := range items {
+			endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+		}
+	}
 	covered := 0
 	unknown := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
-		add, ok := op.(*graphAddEffectEnvelope)
-		if !ok || add == nil || add.receiptBearing() || !add.GraphMutation().GetOp().GetNoEndpointCreation() ||
-			!add.ownedRows.PreservesEndpoints() {
+		if !pendingEffectPreservesResetEndpoints(op, endpoints) {
 			return true
 		}
 		covered++
 		return false
 	})
 	return !unknown && covered == s.publicationFaultCount
+}
+
+func pendingEffectPreservesResetEndpoints(op mutationlog.MutationOp, endpoints map[string]struct{}) bool {
+	if add, ok := op.(*graphAddEffectEnvelope); ok {
+		return add != nil && !add.receiptBearing() && add.GraphMutation().GetOp().GetNoEndpointCreation() && add.ownedRows.PreservesEndpoints()
+	}
+	// Only protected incoming Puts may use the additional exact scopes.
+	if endpoints == nil {
+		return false
+	}
+	if owner := ownedVertexEffect(op); owner != nil {
+		return !slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
+			_, touched := endpoints[item.key]
+			return touched
+		})
+	}
+	switch effect := op.(type) {
+	case *graphDeleteEffectEnvelope:
+		return effect != nil && (effect.contributionRows != nil || effect.ownedReset != nil)
+	case *graphPutEffectEnvelope:
+		return effect != nil && effect.ownedReset != nil
+	default:
+		return false
+	}
 }
 
 func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutation, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, name string) (graphApplyResult, error) {
@@ -584,6 +613,13 @@ func (s *Executor) checkPendingGraphFirstEdgeKeys(keys graphcache.StorageKeys[st
 		// Two exact point writers keep the existing committed-preimage rules.
 		if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows != nil {
 			return !pointDelete && effect.contributionRows.TouchesEdges(matchEdge)
+		}
+		if put, ok := op.(*graphPutEffectEnvelope); ok && put != nil && !pointDelete && !keys.SkipImplicitVertices &&
+			put.ownedReset.TouchesProtectedEndpoints(func(key string) bool {
+				_, found := endpoints[key]
+				return found
+			}) {
+			return true
 		}
 		prior, ok := pendingGraphFirstEdgeKeys(op, pointDelete)
 		if !ok {
