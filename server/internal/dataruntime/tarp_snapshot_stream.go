@@ -119,7 +119,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		}
 		header.CutoffLocalSeq = local
 		if withOriginSection {
-			originSection = &tarpSnapshotOriginSection{cut: cut, manifest: durable}
+			originSection = &tarpSnapshotOriginSection{
+				cut: cut, manifest: durable, graphOnly: header.ReceiptMetadata == nil,
+			}
 		} else {
 			header.CutoffSeqPerOrigin = make(map[string]uint64)
 			// Every encoded key occupies space in the header.
@@ -185,6 +187,11 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return err
 		}
 		if activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer); err != nil {
+			return err
+		}
+	} else if originSection != nil {
+		header.GraphOriginSection, err = originSection.certify(ctx, hlc.Timestamp{})
+		if err != nil {
 			return err
 		}
 	}

@@ -7829,6 +7829,9 @@ pub struct SnapshotRequest {
     /// Require a counted Origin section before the body of a native RECEIPT Snapshot.
     #[prost(bool, tag = "4")]
     pub receipt_origin_section: bool,
+    /// Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+    #[prost(bool, tag = "5")]
+    pub graph_origin_section: bool,
 }
 /// Receipt metadata for one RECEIPT publication cut. This message is
 /// required exactly when an RPC Snapshot header's format is RECEIPT and is
@@ -7865,9 +7868,10 @@ pub struct SnapshotOriginSection {
     pub sha256: ::prost::alloc::vec::Vec<u8>,
 }
 /// Origin rows are strictly ordered by their raw identity across all chunks.
-/// Each 52-byte row contains the 16-byte Origin, uint64 sequence, int64 HLC
-/// wall nanoseconds, uint32 HLC logical counter, and the 16-byte HLC NodeID.
-/// Integers are big-endian. The HLC NodeID must equal the Origin.
+/// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+/// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+/// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+/// Integers are big-endian.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SnapshotOriginChunk {
     /// Zero-based position of the first row in this chunk.
@@ -7922,6 +7926,10 @@ pub struct SnapshotHeader {
     /// and retired policies.
     #[prost(message, optional, tag = "5")]
     pub receipt_metadata: ::core::option::Option<SnapshotReceiptMetadata>,
+    /// GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+    /// cutoff_seq_per_origin map is empty in this case.
+    #[prost(message, optional, tag = "6")]
+    pub graph_origin_section: ::core::option::Option<SnapshotOriginSection>,
 }
 /// SnapshotFooter is always the LAST SnapshotResponse on the wire. It carries
 /// the running counts the server actually streamed so receivers can detect

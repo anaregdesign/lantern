@@ -402,6 +402,8 @@ message SnapshotRequest {
   uint32 max_frame_bytes = 3;
   // Require a counted Origin section before the body of a native RECEIPT Snapshot.
   bool receipt_origin_section = 4;
+  // Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+  bool graph_origin_section = 5;
 }
 
 // Receipt metadata for one RECEIPT publication cut. This message is
@@ -431,9 +433,10 @@ message SnapshotOriginSection {
 }
 
 // Origin rows are strictly ordered by their raw identity across all chunks.
-// Each 52-byte row contains the 16-byte Origin, uint64 sequence, int64 HLC
-// wall nanoseconds, uint32 HLC logical counter, and the 16-byte HLC NodeID.
-// Integers are big-endian. The HLC NodeID must equal the Origin.
+// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+// Integers are big-endian.
 message SnapshotOriginChunk {
   uint64 start = 1; // Zero-based position of the first row in this chunk.
   bytes rows = 2;
@@ -475,6 +478,9 @@ message SnapshotHeader {
   // Deployment epochs and policy fingerprints are carried inside the active
   // and retired policies.
   SnapshotReceiptMetadata receipt_metadata = 5;
+  // GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+  // cutoff_seq_per_origin map is empty in this case.
+  SnapshotOriginSection graph_origin_section = 6;
 }
 
 // SnapshotFooter is always the LAST SnapshotResponse on the wire. It carries

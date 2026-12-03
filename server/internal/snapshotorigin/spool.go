@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash"
+	"io"
 	"iter"
 	"math"
 	"os"
@@ -22,17 +23,32 @@ const fileRowBytes = RowBytes + sha256.Size
 
 // StorageBytes returns the exact fixed-record scratch file size for count rows.
 func StorageBytes(count uint64) (uint64, bool) {
-	if count > math.MaxInt64/fileRowBytes {
+	return storageBytes(count, RowBytes)
+}
+
+func GraphStorageBytes(count uint64) (uint64, bool) {
+	return storageBytes(count, GraphRowBytes)
+}
+
+func storageBytes(count uint64, rowBytes int) (uint64, bool) {
+	stride := uint64(rowBytes + sha256.Size)
+	if count > math.MaxInt64/stride {
 		return 0, false
 	}
-	return count * fileRowBytes, true
+	return count * stride, true
+}
+
+type scratchFile interface {
+	io.Writer
+	io.ReaderAt
 }
 
 // Spool owns one checked, ordered frontier beside the receiving database.
 // Authenticated row records support point lookups without loading the section.
 // Append and Seal belong to the collector. Read methods borrow the sealed file.
 type Spool struct {
-	file     *os.File
+	file     io.ReaderAt
+	owned    *os.File
 	writer   *bufio.Writer
 	proof    *Proof
 	expected uint64
@@ -42,25 +58,53 @@ type Spool struct {
 }
 
 func NewSpool(dir string, count uint64, digest []byte, cutoff hlc.Timestamp) (*Spool, error) {
-	if _, ok := StorageBytes(count); !ok || len(digest) != sha256.Size {
-		return nil, ErrInvalid
-	}
-	s := &Spool{expected: count, digest: [sha256.Size]byte(digest), proof: NewProof(cutoff)}
-	if _, err := rand.Read(s.key[:]); err != nil {
+	s, err := prepareSpool(count, digest, NewProof(cutoff))
+	if err != nil {
 		return nil, err
 	}
 	file, err := privatefile.CreateTemp(dir, "lantern-snapshot-origins-")
 	if err != nil {
 		return nil, err
 	}
-	s.file = file
-	s.writer = bufio.NewWriterSize(file, 64<<10)
+	s.bindFile(file)
+	s.owned = file
 	return s, nil
 }
 
+// NewGraphSpoolOn borrows a staged GraphOnly scratch file. The caller owns
+// its byte budget, sync and lifetime. Seal checks the section and flushes it.
+func NewGraphSpoolOn(file scratchFile, count uint64, digest []byte) (*Spool, error) {
+	if file == nil {
+		return nil, ErrInvalid
+	}
+	s, err := prepareSpool(count, digest, NewGraphProof())
+	if err != nil {
+		return nil, err
+	}
+	s.bindFile(file)
+	return s, nil
+}
+
+func prepareSpool(count uint64, digest []byte, proof *Proof) (*Spool, error) {
+	if _, ok := storageBytes(count, proof.rowBytes); !ok || len(digest) != sha256.Size {
+		return nil, ErrInvalid
+	}
+	s := &Spool{expected: count, digest: [sha256.Size]byte(digest), proof: proof}
+	if _, err := rand.Read(s.key[:]); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Spool) bindFile(file scratchFile) {
+	s.file = file
+	s.writer = bufio.NewWriterSize(file, 64<<10)
+}
+
 func (s *Spool) Append(ctx context.Context, start uint64, raw []byte) error {
-	if s.sealed || start != s.proof.count || len(raw) == 0 || len(raw)%RowBytes != 0 ||
-		uint64(len(raw)/RowBytes) > s.expected-start {
+	rowBytes := s.proof.rowBytes
+	if s.sealed || start != s.proof.count || len(raw) == 0 || len(raw)%rowBytes != 0 ||
+		uint64(len(raw)/rowBytes) > s.expected-start {
 		return ErrInvalid
 	}
 	mac := hmac.New(sha256.New, s.key[:])
@@ -69,16 +113,16 @@ func (s *Spool) Append(ctx context.Context, start uint64, raw []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		part := raw[:RowBytes]
+		part := raw[:rowBytes]
 		if err := s.proof.Add(part); err != nil {
 			return err
 		}
-		copy(record[:RowBytes], part)
-		signRow(mac, record[:RowBytes], s.proof.count-1, record[RowBytes:RowBytes])
-		if _, err := s.writer.Write(record[:]); err != nil {
+		copy(record[:rowBytes], part)
+		signRow(mac, record[:rowBytes], s.proof.count-1, record[rowBytes:rowBytes])
+		if _, err := s.writer.Write(record[:rowBytes+sha256.Size]); err != nil {
 			return err
 		}
-		raw = raw[RowBytes:]
+		raw = raw[rowBytes:]
 	}
 	return nil
 }
@@ -93,8 +137,10 @@ func (s *Spool) Seal(ctx context.Context) error {
 	if err := s.writer.Flush(); err != nil {
 		return err
 	}
-	if err := s.file.Sync(); err != nil {
-		return err
+	if s.owned != nil {
+		if err := s.owned.Sync(); err != nil {
+			return err
+		}
 	}
 	s.writer = nil
 	s.sealed = true
@@ -144,14 +190,16 @@ func (s *Spool) read(ctx context.Context, mac hash.Hash, index uint64) (Row, err
 	if err := ctx.Err(); err != nil {
 		return Row{}, err
 	}
+	rowBytes := s.proof.rowBytes
+	stride := rowBytes + sha256.Size
 	var record [fileRowBytes]byte
-	if _, err := s.file.ReadAt(record[:], int64(index*fileRowBytes)); err != nil {
+	if _, err := s.file.ReadAt(record[:stride], int64(index*uint64(stride))); err != nil {
 		return Row{}, err
 	}
-	raw := record[:RowBytes]
+	raw := record[:rowBytes]
 	var tag [sha256.Size]byte
 	signRow(mac, raw, index, tag[:0])
-	if !hmac.Equal(tag[:], record[RowBytes:]) {
+	if !hmac.Equal(tag[:], record[rowBytes:stride]) {
 		return Row{}, ErrInvalid
 	}
 	return decodeRow(raw)
@@ -167,5 +215,8 @@ func signRow(mac hash.Hash, raw []byte, index uint64, tag []byte) {
 }
 
 func (s *Spool) Close() error {
-	return errors.Join(s.file.Close(), os.Remove(s.file.Name()))
+	if s.owned == nil {
+		return nil
+	}
+	return errors.Join(s.owned.Close(), os.Remove(s.owned.Name()))
 }

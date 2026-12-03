@@ -24,7 +24,7 @@ func TestSpoolSealsOrderedRowsAndRefusesCorruptRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := s.file.Name()
+	name := s.owned.Name()
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
@@ -69,10 +69,44 @@ func TestSpoolSealsOrderedRowsAndRefusesCorruptRead(t *testing.T) {
 	if _, _, err := s.Point(canceled, first); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled point lookup: %v", err)
 	}
-	if _, err := s.file.WriteAt([]byte{1}, fileRowBytes+17); err != nil {
+	if _, err := s.owned.WriteAt([]byte{1}, fileRowBytes+17); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.Point(ctx, last); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("returned damaged Origin as authoritative: %v", err)
+	}
+}
+
+func TestGraphSpoolBorrowsScratchAndSealsSequenceRows(t *testing.T) {
+	first, last := hlc.NodeID{1}, hlc.NodeID{3}
+	raw := AppendGraphRow(AppendGraphRow(nil, first, 7), last, 12)
+	digest := sha256.Sum256(raw)
+	file, err := os.CreateTemp(t.TempDir(), "owner-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	spool, err := NewGraphSpoolOn(file, 2, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.Append(t.Context(), 0, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.Seal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := file.Stat()
+	if expected, ok := GraphStorageBytes(2); err != nil || !ok || uint64(info.Size()) != expected {
+		t.Fatalf("unexpected borrowed storage size: %v, %v", info, err)
+	}
+	if row, found, err := spool.Point(t.Context(), last); err != nil || !found || row != (Row{Origin: last, LastSeq: 12}) {
+		t.Fatalf("last GraphOnly Origin: %v, %t, %v", row, found, err)
+	}
+	if err := spool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal("closing the spool released its caller's file", err)
 	}
 }

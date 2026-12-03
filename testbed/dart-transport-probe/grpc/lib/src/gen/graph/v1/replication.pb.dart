@@ -3152,6 +3152,7 @@ class SnapshotRequest extends $pb.GeneratedMessage {
     $core.String? namespaceFormat,
     $core.int? maxFrameBytes,
     $core.bool? receiptOriginSection,
+    $core.bool? graphOriginSection,
   }) {
     final result = create();
     if (requiredFormat != null) result.requiredFormat = requiredFormat;
@@ -3159,6 +3160,8 @@ class SnapshotRequest extends $pb.GeneratedMessage {
     if (maxFrameBytes != null) result.maxFrameBytes = maxFrameBytes;
     if (receiptOriginSection != null)
       result.receiptOriginSection = receiptOriginSection;
+    if (graphOriginSection != null)
+      result.graphOriginSection = graphOriginSection;
     return result;
   }
 
@@ -3181,6 +3184,7 @@ class SnapshotRequest extends $pb.GeneratedMessage {
     ..aI(3, _omitFieldNames ? '' : 'maxFrameBytes',
         fieldType: $pb.PbFieldType.OU3)
     ..aOB(4, _omitFieldNames ? '' : 'receiptOriginSection')
+    ..aOB(5, _omitFieldNames ? '' : 'graphOriginSection')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3240,6 +3244,16 @@ class SnapshotRequest extends $pb.GeneratedMessage {
   $core.bool hasReceiptOriginSection() => $_has(3);
   @$pb.TagNumber(4)
   void clearReceiptOriginSection() => $_clearField(4);
+
+  /// Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+  @$pb.TagNumber(5)
+  $core.bool get graphOriginSection => $_getBF(4);
+  @$pb.TagNumber(5)
+  set graphOriginSection($core.bool value) => $_setBool(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasGraphOriginSection() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearGraphOriginSection() => $_clearField(5);
 }
 
 /// Receipt metadata for one RECEIPT publication cut. This message is
@@ -3427,9 +3441,10 @@ class SnapshotOriginSection extends $pb.GeneratedMessage {
 }
 
 /// Origin rows are strictly ordered by their raw identity across all chunks.
-/// Each 52-byte row contains the 16-byte Origin, uint64 sequence, int64 HLC
-/// wall nanoseconds, uint32 HLC logical counter, and the 16-byte HLC NodeID.
-/// Integers are big-endian. The HLC NodeID must equal the Origin.
+/// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+/// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+/// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+/// Integers are big-endian.
 class SnapshotOriginChunk extends $pb.GeneratedMessage {
   factory SnapshotOriginChunk({
     $fixnum.Int64? start,
@@ -3527,6 +3542,7 @@ class SnapshotHeader extends $pb.GeneratedMessage {
     $fixnum.Int64? cutoffLocalSeq,
     SnapshotFormat? format,
     SnapshotReceiptMetadata? receiptMetadata,
+    SnapshotOriginSection? graphOriginSection,
     $core.String? namespaceFormat,
   }) {
     final result = create();
@@ -3536,6 +3552,8 @@ class SnapshotHeader extends $pb.GeneratedMessage {
     if (cutoffLocalSeq != null) result.cutoffLocalSeq = cutoffLocalSeq;
     if (format != null) result.format = format;
     if (receiptMetadata != null) result.receiptMetadata = receiptMetadata;
+    if (graphOriginSection != null)
+      result.graphOriginSection = graphOriginSection;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
     return result;
   }
@@ -3568,6 +3586,8 @@ class SnapshotHeader extends $pb.GeneratedMessage {
         enumValues: SnapshotFormat.values)
     ..aOM<SnapshotReceiptMetadata>(5, _omitFieldNames ? '' : 'receiptMetadata',
         subBuilder: SnapshotReceiptMetadata.create)
+    ..aOM<SnapshotOriginSection>(6, _omitFieldNames ? '' : 'graphOriginSection',
+        subBuilder: SnapshotOriginSection.create)
     ..aOS(20, _omitFieldNames ? '' : 'namespaceFormat')
     ..hasRequiredFields = false;
 
@@ -3641,12 +3661,25 @@ class SnapshotHeader extends $pb.GeneratedMessage {
   @$pb.TagNumber(5)
   SnapshotReceiptMetadata ensureReceiptMetadata() => $_ensure(4);
 
+  /// GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+  /// cutoff_seq_per_origin map is empty in this case.
+  @$pb.TagNumber(6)
+  SnapshotOriginSection get graphOriginSection => $_getN(5);
+  @$pb.TagNumber(6)
+  set graphOriginSection(SnapshotOriginSection value) => $_setField(6, value);
+  @$pb.TagNumber(6)
+  $core.bool hasGraphOriginSection() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearGraphOriginSection() => $_clearField(6);
+  @$pb.TagNumber(6)
+  SnapshotOriginSection ensureGraphOriginSection() => $_ensure(5);
+
   @$pb.TagNumber(20)
-  $core.String get namespaceFormat => $_getSZ(5);
+  $core.String get namespaceFormat => $_getSZ(6);
   @$pb.TagNumber(20)
-  set namespaceFormat($core.String value) => $_setString(5, value);
+  set namespaceFormat($core.String value) => $_setString(6, value);
   @$pb.TagNumber(20)
-  $core.bool hasNamespaceFormat() => $_has(5);
+  $core.bool hasNamespaceFormat() => $_has(6);
   @$pb.TagNumber(20)
   void clearNamespaceFormat() => $_clearField(20);
 }

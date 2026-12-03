@@ -15,20 +15,31 @@ import (
 type tarpSnapshotOriginSection struct {
 	cut       tarpPublishedOriginCut
 	manifest  tarpRelayCut
+	graphOnly bool
 	lookupErr error
 }
 
 func (s *tarpSnapshotOriginSection) certify(ctx context.Context, cutoff hlc.Timestamp) (*pb.SnapshotOriginSection, error) {
 	proof := snapshotorigin.NewProof(cutoff)
+	if s.graphOnly {
+		proof = snapshotorigin.NewGraphProof()
+	}
 	err := s.cut.visitRows(ctx, s.manifest, func(state OriginState) error {
 		var record [snapshotorigin.RowBytes]byte
-		return proof.Add(snapshotorigin.AppendRow(record[:0], snapshotorigin.Row(state)))
+		return proof.Add(s.appendRow(record[:0], state))
 	})
 	if err != nil {
 		return nil, err
 	}
 	count, digest := proof.Witness()
 	return &pb.SnapshotOriginSection{Count: count, Sha256: digest[:]}, nil
+}
+
+func (s *tarpSnapshotOriginSection) appendRow(dst []byte, state OriginState) []byte {
+	if s.graphOnly {
+		return snapshotorigin.AppendGraphRow(dst, state.Origin, state.LastSeq)
+	}
+	return snapshotorigin.AppendRow(dst, snapshotorigin.Row(state))
 }
 
 func (s *tarpSnapshotOriginSection) bounds(ctx context.Context, cutoff hlc.Timestamp) receiptsnapshot.CausalBounds {
@@ -59,7 +70,11 @@ func (s *tarpSnapshotOriginSection) bounds(ctx context.Context, cutoff hlc.Times
 func (s *tarpSnapshotOriginSection) send(ctx context.Context, maxFrame int, emit func(*pb.SnapshotResponse) error) error {
 	const frameOverhead = 32 // outer tag and length, uint64 position, and row bytes tag and length
 	const maxChunkRows = 256
-	rows := min(maxChunkRows, (maxFrame-frameOverhead)/snapshotorigin.RowBytes)
+	rowBytes := snapshotorigin.RowBytes
+	if s.graphOnly {
+		rowBytes = snapshotorigin.GraphRowBytes
+	}
+	rows := min(maxChunkRows, (maxFrame-frameOverhead)/rowBytes)
 	if s.manifest.origins == 0 {
 		return ctx.Err()
 	}
@@ -67,7 +82,7 @@ func (s *tarpSnapshotOriginSection) send(ctx context.Context, maxFrame int, emit
 		return fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame)
 	}
 	var sent uint64
-	size := rows * snapshotorigin.RowBytes
+	size := rows * rowBytes
 	raw := make([]byte, 0, size)
 	flush := func() error {
 		chunk := &pb.SnapshotOriginChunk{Start: sent, Rows: raw}
@@ -75,12 +90,12 @@ func (s *tarpSnapshotOriginSection) send(ctx context.Context, maxFrame int, emit
 		if err := emit(frame); err != nil {
 			return err
 		}
-		sent += uint64(len(raw) / snapshotorigin.RowBytes)
+		sent += uint64(len(raw) / rowBytes)
 		raw = make([]byte, 0, size)
 		return nil
 	}
 	if err := s.cut.visitRows(ctx, s.manifest, func(state OriginState) error {
-		raw = snapshotorigin.AppendRow(raw, snapshotorigin.Row(state))
+		raw = s.appendRow(raw, state)
 		if len(raw) == size {
 			return flush()
 		}

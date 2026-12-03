@@ -1,9 +1,12 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -440,6 +444,64 @@ func TestNativeReceiptSnapshotStreamsCertifiedOriginHeader(t *testing.T) {
 	refused := &replicationSnapshotRecorder{}
 	if err := replication.Snapshot(ctx, request, refused); connect.CodeOf(err) != connect.CodeDataLoss || len(refused.frames) != 0 {
 		t.Fatalf("uncertified Origin changed the streamed header: frames=%d err=%v", len(refused.frames), err)
+	}
+}
+
+func TestTarpGraphSnapshotStreamsCountedOriginsBelowInlineFrameSize(t *testing.T) {
+	ctx := t.Context()
+	runtime, origin := openTarpTestRuntime(t, t.TempDir(), 4)
+	producer := runtime.Replication()
+	const count, frameCap = 24, 320
+	var expected []byte
+	for i := range count {
+		id := hlc.NodeID{0x20, byte(i)}
+		if err := origin.ApplyMutation(ctx, &pb.Mutation{
+			Seq: 1, Origin: id[:], Hlc: newHLC(int64(i+1), id),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: fmt.Sprintf("origin-%d", i)},
+			}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		expected = snapshotorigin.AppendGraphRow(expected, id, 1)
+	}
+	const format = pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+	inline := &replicationSnapshotRecorder{}
+	if err := producer.streamTarpSnapshot(ctx, format, frameCap, false, nil, inline); connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		len(inline.frames) != 0 {
+		t.Fatalf("inline frontier did not exceed negotiated frame: %v, frames=%d", err, len(inline.frames))
+	}
+	counted := &replicationSnapshotRecorder{}
+	if err := producer.streamTarpSnapshot(ctx, format, frameCap, true, nil, counted); err != nil {
+		t.Fatal(err)
+	}
+	header := counted.frames[0].GetHeader()
+	digest := sha256.Sum256(expected)
+	if section := header.GetGraphOriginSection(); len(header.GetCutoffSeqPerOrigin()) != 0 ||
+		section.GetCount() != count || !bytes.Equal(section.GetSha256(), digest[:]) {
+		t.Fatalf("wrong GraphOnly Origin section: %v", header)
+	}
+	var raw []byte
+	chunks := 0
+	for _, frame := range counted.frames[1:] {
+		if proto.Size(frame) > frameCap {
+			t.Fatalf("counted Snapshot exceeded frame size: %d", proto.Size(frame))
+		}
+		chunk := frame.GetOriginChunk()
+		if chunk == nil {
+			break
+		}
+		if chunk.GetStart() != uint64(len(raw)/snapshotorigin.GraphRowBytes) {
+			t.Fatalf("wrong Origin chunk position %d", chunk.GetStart())
+		}
+		chunks++
+		raw = append(raw, chunk.GetRows()...)
+	}
+	if chunks < 2 || !bytes.Equal(raw, expected) {
+		t.Fatalf("stream sent %d chunks carrying %d bytes", chunks, len(raw))
+	}
+	if footer := counted.frames[len(counted.frames)-1].GetFooter(); footer.GetVertexCount() != count {
+		t.Fatalf("wrong GraphOnly footer after counted Origins: %v", footer)
 	}
 }
 

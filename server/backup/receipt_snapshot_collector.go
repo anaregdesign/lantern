@@ -535,6 +535,9 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 		if header.GetFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 			return receiptSnapshotCollectError("Snapshot format downgrade")
 		}
+		if header.GetGraphOriginSection() != nil {
+			return receiptSnapshotCollectError("GraphOnly Origin section in Receipt Snapshot")
+		}
 		metadata := header.GetReceiptMetadata()
 		if metadata == nil || metadata.GetActivePolicy() == nil {
 			return receiptSnapshotCollectError("receipt metadata is missing")

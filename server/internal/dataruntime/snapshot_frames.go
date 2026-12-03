@@ -229,7 +229,7 @@ func ValidateReceiptSnapshotGraphCapture(frames []*pb.SnapshotResponse, origins 
 	}
 	footer := frames[len(frames)-1].GetFooter()
 	if header.GetFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT ||
-		header.GetReceiptMetadata() != nil ||
+		header.GetReceiptMetadata() != nil || header.GetGraphOriginSection() != nil ||
 		footer.GetActiveReceiptCount() != 0 || footer.GetRetiredEpochCount() != 0 ||
 		footer.GetRetiredReceiptCount() != 0 || footer.GetOriginCount() != 0 {
 		return fmt.Errorf("receipt Snapshot graph capture has invalid receipt framing")
@@ -479,7 +479,8 @@ func decodeReceiptSnapshotFrames(
 	}
 	footer := frames[len(frames)-1].GetFooter()
 	if header.GetFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT ||
-		header.GetReceiptMetadata() == nil || header.GetReceiptMetadata().GetActivePolicy() == nil {
+		header.GetReceiptMetadata() == nil || header.GetReceiptMetadata().GetActivePolicy() == nil ||
+		header.GetGraphOriginSection() != nil {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt Snapshot header metadata is missing")
 	}
 	cutoff, ok := receiptsnapshot.ParseHLC(header.GetCutoffHlc())

@@ -2677,8 +2677,10 @@ type SnapshotRequest struct {
 	MaxFrameBytes uint32 `protobuf:"varint,3,opt,name=max_frame_bytes,json=maxFrameBytes,proto3" json:"max_frame_bytes,omitempty"`
 	// Require a counted Origin section before the body of a native RECEIPT Snapshot.
 	ReceiptOriginSection bool `protobuf:"varint,4,opt,name=receipt_origin_section,json=receiptOriginSection,proto3" json:"receipt_origin_section,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Require a counted sequence frontier in a native GRAPH_ONLY_V1 Snapshot.
+	GraphOriginSection bool `protobuf:"varint,5,opt,name=graph_origin_section,json=graphOriginSection,proto3" json:"graph_origin_section,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *SnapshotRequest) Reset() {
@@ -2735,6 +2737,13 @@ func (x *SnapshotRequest) GetMaxFrameBytes() uint32 {
 func (x *SnapshotRequest) GetReceiptOriginSection() bool {
 	if x != nil {
 		return x.ReceiptOriginSection
+	}
+	return false
+}
+
+func (x *SnapshotRequest) GetGraphOriginSection() bool {
+	if x != nil {
+		return x.GraphOriginSection
 	}
 	return false
 }
@@ -2881,9 +2890,10 @@ func (x *SnapshotOriginSection) GetSha256() []byte {
 }
 
 // Origin rows are strictly ordered by their raw identity across all chunks.
-// Each 52-byte row contains the 16-byte Origin, uint64 sequence, int64 HLC
-// wall nanoseconds, uint32 HLC logical counter, and the 16-byte HLC NodeID.
-// Integers are big-endian. The HLC NodeID must equal the Origin.
+// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
+// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
+// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+// Integers are big-endian.
 type SnapshotOriginChunk struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Start         uint64                 `protobuf:"varint,1,opt,name=start,proto3" json:"start,omitempty"` // Zero-based position of the first row in this chunk.
@@ -2973,8 +2983,11 @@ type SnapshotHeader struct {
 	// Deployment epochs and policy fingerprints are carried inside the active
 	// and retired policies.
 	ReceiptMetadata *SnapshotReceiptMetadata `protobuf:"bytes,5,opt,name=receipt_metadata,json=receiptMetadata,proto3" json:"receipt_metadata,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// GRAPH_ONLY_V1 Origin rows follow the header when present. The inline
+	// cutoff_seq_per_origin map is empty in this case.
+	GraphOriginSection *SnapshotOriginSection `protobuf:"bytes,6,opt,name=graph_origin_section,json=graphOriginSection,proto3" json:"graph_origin_section,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *SnapshotHeader) Reset() {
@@ -3045,6 +3058,13 @@ func (x *SnapshotHeader) GetFormat() SnapshotFormat {
 func (x *SnapshotHeader) GetReceiptMetadata() *SnapshotReceiptMetadata {
 	if x != nil {
 		return x.ReceiptMetadata
+	}
+	return nil
+}
+
+func (x *SnapshotHeader) GetGraphOriginSection() *SnapshotOriginSection {
+	if x != nil {
+		return x.GraphOriginSection
 	}
 	return nil
 }
@@ -4716,12 +4736,13 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"checkpoint\x18\x02 \x01(\v2\x1c.graph.v1.IdentityCheckpointH\x00R\n" +
 	"checkpoint\x12@\n" +
 	"\x0eidentity_chunk\x18\x03 \x01(\v2\x17.graph.v1.IdentityChunkH\x00R\ridentityChunkB\a\n" +
-	"\x05event\"\xdd\x01\n" +
+	"\x05event\"\x8f\x02\n" +
 	"\x0fSnapshotRequest\x12A\n" +
 	"\x0frequired_format\x18\x01 \x01(\x0e2\x18.graph.v1.SnapshotFormatR\x0erequiredFormat\x12)\n" +
 	"\x10namespace_format\x18\x02 \x01(\tR\x0fnamespaceFormat\x12&\n" +
 	"\x0fmax_frame_bytes\x18\x03 \x01(\rR\rmaxFrameBytes\x124\n" +
-	"\x16receipt_origin_section\x18\x04 \x01(\bR\x14receiptOriginSection\"\xd9\x02\n" +
+	"\x16receipt_origin_section\x18\x04 \x01(\bR\x14receiptOriginSection\x120\n" +
+	"\x14graph_origin_section\x18\x05 \x01(\bR\x12graphOriginSection\"\xd9\x02\n" +
 	"\x17SnapshotReceiptMetadata\x12<\n" +
 	"\ractive_policy\x18\x01 \x01(\v2\x17.graph.v1.ReceiptPolicyR\factivePolicy\x126\n" +
 	"\x18clock_high_water_unix_ms\x18\x02 \x01(\x04R\x14clockHighWaterUnixMs\x12<\n" +
@@ -4733,7 +4754,7 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"\x06sha256\x18\x02 \x01(\fR\x06sha256\"?\n" +
 	"\x13SnapshotOriginChunk\x12\x14\n" +
 	"\x05start\x18\x01 \x01(\x04R\x05start\x12\x12\n" +
-	"\x04rows\x18\x02 \x01(\fR\x04rows\"\xc8\x03\n" +
+	"\x04rows\x18\x02 \x01(\fR\x04rows\"\x9b\x04\n" +
 	"\x0eSnapshotHeader\x12)\n" +
 	"\x10namespace_format\x18\x14 \x01(\tR\x0fnamespaceFormat\x12c\n" +
 	"\x15cutoff_seq_per_origin\x18\x01 \x03(\v20.graph.v1.SnapshotHeader.CutoffSeqPerOriginEntryR\x12cutoffSeqPerOrigin\x125\n" +
@@ -4741,7 +4762,8 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"cutoff_hlc\x18\x02 \x01(\v2\x16.graph.v1.HLCTimestampR\tcutoffHlc\x12(\n" +
 	"\x10cutoff_local_seq\x18\x03 \x01(\x04R\x0ecutoffLocalSeq\x120\n" +
 	"\x06format\x18\x04 \x01(\x0e2\x18.graph.v1.SnapshotFormatR\x06format\x12L\n" +
-	"\x10receipt_metadata\x18\x05 \x01(\v2!.graph.v1.SnapshotReceiptMetadataR\x0freceiptMetadata\x1aE\n" +
+	"\x10receipt_metadata\x18\x05 \x01(\v2!.graph.v1.SnapshotReceiptMetadataR\x0freceiptMetadata\x12Q\n" +
+	"\x14graph_origin_section\x18\x06 \x01(\v2\x1f.graph.v1.SnapshotOriginSectionR\x12graphOriginSection\x1aE\n" +
 	"\x17CutoffSeqPerOriginEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xb8\x04\n" +
@@ -5073,51 +5095,52 @@ var file_graph_v1_replication_proto_depIdxs = []int32{
 	4,   // 74: graph.v1.SnapshotHeader.cutoff_hlc:type_name -> graph.v1.HLCTimestamp
 	2,   // 75: graph.v1.SnapshotHeader.format:type_name -> graph.v1.SnapshotFormat
 	33,  // 76: graph.v1.SnapshotHeader.receipt_metadata:type_name -> graph.v1.SnapshotReceiptMetadata
-	3,   // 77: graph.v1.SnapshotReceipt.kind:type_name -> graph.v1.SnapshotReceiptKind
-	38,  // 78: graph.v1.SnapshotReceipt.contribution:type_name -> graph.v1.SnapshotReceiptContribution
-	39,  // 79: graph.v1.SnapshotReceipt.resource:type_name -> graph.v1.SnapshotReceiptResource
-	78,  // 80: graph.v1.SnapshotVertex.vertex:type_name -> graph.v1.Vertex
-	4,   // 81: graph.v1.SnapshotVertex.hlc:type_name -> graph.v1.HLCTimestamp
-	4,   // 82: graph.v1.SnapshotVertexCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
-	76,  // 83: graph.v1.SnapshotEdgeContribution.expiration:type_name -> google.protobuf.Timestamp
-	4,   // 84: graph.v1.SnapshotEdgeContribution.hlc:type_name -> graph.v1.HLCTimestamp
-	76,  // 85: graph.v1.SnapshotEdgeDerivedAggregate.expiration:type_name -> google.protobuf.Timestamp
-	43,  // 86: graph.v1.SnapshotEdgeDerivedAggregate.adds:type_name -> graph.v1.SnapshotEdgeContribution
-	4,   // 87: graph.v1.SnapshotEdge.hlc:type_name -> graph.v1.HLCTimestamp
-	43,  // 88: graph.v1.SnapshotEdge.contributions:type_name -> graph.v1.SnapshotEdgeContribution
-	44,  // 89: graph.v1.SnapshotEdge.derived_aggregate:type_name -> graph.v1.SnapshotEdgeDerivedAggregate
-	4,   // 90: graph.v1.SnapshotEdgeCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
-	4,   // 91: graph.v1.SnapshotVertexTombstone.hlc:type_name -> graph.v1.HLCTimestamp
-	76,  // 92: graph.v1.SnapshotVertexTombstone.expiration:type_name -> google.protobuf.Timestamp
-	4,   // 93: graph.v1.SnapshotEdgeTombstone.hlc:type_name -> graph.v1.HLCTimestamp
-	76,  // 94: graph.v1.SnapshotEdgeTombstone.expiration:type_name -> google.protobuf.Timestamp
-	4,   // 95: graph.v1.SnapshotEdgeContributionTombstone.hlc:type_name -> graph.v1.HLCTimestamp
-	76,  // 96: graph.v1.SnapshotEdgeContributionTombstone.expiration:type_name -> google.protobuf.Timestamp
-	36,  // 97: graph.v1.SnapshotResponse.header:type_name -> graph.v1.SnapshotHeader
-	41,  // 98: graph.v1.SnapshotResponse.vertex:type_name -> graph.v1.SnapshotVertex
-	45,  // 99: graph.v1.SnapshotResponse.edge:type_name -> graph.v1.SnapshotEdge
-	37,  // 100: graph.v1.SnapshotResponse.footer:type_name -> graph.v1.SnapshotFooter
-	42,  // 101: graph.v1.SnapshotResponse.vertex_causal_barrier:type_name -> graph.v1.SnapshotVertexCausalBarrier
-	46,  // 102: graph.v1.SnapshotResponse.edge_causal_barrier:type_name -> graph.v1.SnapshotEdgeCausalBarrier
-	47,  // 103: graph.v1.SnapshotResponse.vertex_tombstone:type_name -> graph.v1.SnapshotVertexTombstone
-	48,  // 104: graph.v1.SnapshotResponse.edge_tombstone:type_name -> graph.v1.SnapshotEdgeTombstone
-	40,  // 105: graph.v1.SnapshotResponse.receipt:type_name -> graph.v1.SnapshotReceipt
-	49,  // 106: graph.v1.SnapshotResponse.edge_contribution_tombstone:type_name -> graph.v1.SnapshotEdgeContributionTombstone
-	35,  // 107: graph.v1.SnapshotResponse.origin_chunk:type_name -> graph.v1.SnapshotOriginChunk
-	4,   // 108: graph.v1.OriginState.last_hlc:type_name -> graph.v1.HLCTimestamp
-	52,  // 109: graph.v1.PeerStatusResponse.origins:type_name -> graph.v1.OriginState
-	2,   // 110: graph.v1.PeerStatusResponse.required_snapshot_format:type_name -> graph.v1.SnapshotFormat
-	28,  // 111: graph.v1.LanternReplicationService.Subscribe:input_type -> graph.v1.SubscribeRequest
-	32,  // 112: graph.v1.LanternReplicationService.Snapshot:input_type -> graph.v1.SnapshotRequest
-	51,  // 113: graph.v1.LanternReplicationService.PeerStatus:input_type -> graph.v1.PeerStatusRequest
-	31,  // 114: graph.v1.LanternReplicationService.Subscribe:output_type -> graph.v1.SubscribeResponse
-	50,  // 115: graph.v1.LanternReplicationService.Snapshot:output_type -> graph.v1.SnapshotResponse
-	53,  // 116: graph.v1.LanternReplicationService.PeerStatus:output_type -> graph.v1.PeerStatusResponse
-	114, // [114:117] is the sub-list for method output_type
-	111, // [111:114] is the sub-list for method input_type
-	111, // [111:111] is the sub-list for extension type_name
-	111, // [111:111] is the sub-list for extension extendee
-	0,   // [0:111] is the sub-list for field type_name
+	34,  // 77: graph.v1.SnapshotHeader.graph_origin_section:type_name -> graph.v1.SnapshotOriginSection
+	3,   // 78: graph.v1.SnapshotReceipt.kind:type_name -> graph.v1.SnapshotReceiptKind
+	38,  // 79: graph.v1.SnapshotReceipt.contribution:type_name -> graph.v1.SnapshotReceiptContribution
+	39,  // 80: graph.v1.SnapshotReceipt.resource:type_name -> graph.v1.SnapshotReceiptResource
+	78,  // 81: graph.v1.SnapshotVertex.vertex:type_name -> graph.v1.Vertex
+	4,   // 82: graph.v1.SnapshotVertex.hlc:type_name -> graph.v1.HLCTimestamp
+	4,   // 83: graph.v1.SnapshotVertexCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 84: graph.v1.SnapshotEdgeContribution.expiration:type_name -> google.protobuf.Timestamp
+	4,   // 85: graph.v1.SnapshotEdgeContribution.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 86: graph.v1.SnapshotEdgeDerivedAggregate.expiration:type_name -> google.protobuf.Timestamp
+	43,  // 87: graph.v1.SnapshotEdgeDerivedAggregate.adds:type_name -> graph.v1.SnapshotEdgeContribution
+	4,   // 88: graph.v1.SnapshotEdge.hlc:type_name -> graph.v1.HLCTimestamp
+	43,  // 89: graph.v1.SnapshotEdge.contributions:type_name -> graph.v1.SnapshotEdgeContribution
+	44,  // 90: graph.v1.SnapshotEdge.derived_aggregate:type_name -> graph.v1.SnapshotEdgeDerivedAggregate
+	4,   // 91: graph.v1.SnapshotEdgeCausalBarrier.hlc:type_name -> graph.v1.HLCTimestamp
+	4,   // 92: graph.v1.SnapshotVertexTombstone.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 93: graph.v1.SnapshotVertexTombstone.expiration:type_name -> google.protobuf.Timestamp
+	4,   // 94: graph.v1.SnapshotEdgeTombstone.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 95: graph.v1.SnapshotEdgeTombstone.expiration:type_name -> google.protobuf.Timestamp
+	4,   // 96: graph.v1.SnapshotEdgeContributionTombstone.hlc:type_name -> graph.v1.HLCTimestamp
+	76,  // 97: graph.v1.SnapshotEdgeContributionTombstone.expiration:type_name -> google.protobuf.Timestamp
+	36,  // 98: graph.v1.SnapshotResponse.header:type_name -> graph.v1.SnapshotHeader
+	41,  // 99: graph.v1.SnapshotResponse.vertex:type_name -> graph.v1.SnapshotVertex
+	45,  // 100: graph.v1.SnapshotResponse.edge:type_name -> graph.v1.SnapshotEdge
+	37,  // 101: graph.v1.SnapshotResponse.footer:type_name -> graph.v1.SnapshotFooter
+	42,  // 102: graph.v1.SnapshotResponse.vertex_causal_barrier:type_name -> graph.v1.SnapshotVertexCausalBarrier
+	46,  // 103: graph.v1.SnapshotResponse.edge_causal_barrier:type_name -> graph.v1.SnapshotEdgeCausalBarrier
+	47,  // 104: graph.v1.SnapshotResponse.vertex_tombstone:type_name -> graph.v1.SnapshotVertexTombstone
+	48,  // 105: graph.v1.SnapshotResponse.edge_tombstone:type_name -> graph.v1.SnapshotEdgeTombstone
+	40,  // 106: graph.v1.SnapshotResponse.receipt:type_name -> graph.v1.SnapshotReceipt
+	49,  // 107: graph.v1.SnapshotResponse.edge_contribution_tombstone:type_name -> graph.v1.SnapshotEdgeContributionTombstone
+	35,  // 108: graph.v1.SnapshotResponse.origin_chunk:type_name -> graph.v1.SnapshotOriginChunk
+	4,   // 109: graph.v1.OriginState.last_hlc:type_name -> graph.v1.HLCTimestamp
+	52,  // 110: graph.v1.PeerStatusResponse.origins:type_name -> graph.v1.OriginState
+	2,   // 111: graph.v1.PeerStatusResponse.required_snapshot_format:type_name -> graph.v1.SnapshotFormat
+	28,  // 112: graph.v1.LanternReplicationService.Subscribe:input_type -> graph.v1.SubscribeRequest
+	32,  // 113: graph.v1.LanternReplicationService.Snapshot:input_type -> graph.v1.SnapshotRequest
+	51,  // 114: graph.v1.LanternReplicationService.PeerStatus:input_type -> graph.v1.PeerStatusRequest
+	31,  // 115: graph.v1.LanternReplicationService.Subscribe:output_type -> graph.v1.SubscribeResponse
+	50,  // 116: graph.v1.LanternReplicationService.Snapshot:output_type -> graph.v1.SnapshotResponse
+	53,  // 117: graph.v1.LanternReplicationService.PeerStatus:output_type -> graph.v1.PeerStatusResponse
+	115, // [115:118] is the sub-list for method output_type
+	112, // [112:115] is the sub-list for method input_type
+	112, // [112:112] is the sub-list for extension type_name
+	112, // [112:112] is the sub-list for extension extendee
+	0,   // [0:112] is the sub-list for field type_name
 }
 
 func init() { file_graph_v1_replication_proto_init() }

@@ -1307,6 +1307,13 @@ const SnapshotRequest$json = {
       '5': 8,
       '10': 'receiptOriginSection'
     },
+    {
+      '1': 'graph_origin_section',
+      '3': 5,
+      '4': 1,
+      '5': 8,
+      '10': 'graphOriginSection'
+    },
   ],
 };
 
@@ -1315,7 +1322,8 @@ final $typed_data.Uint8List snapshotRequestDescriptor = $convert.base64Decode(
     'Cg9TbmFwc2hvdFJlcXVlc3QSQQoPcmVxdWlyZWRfZm9ybWF0GAEgASgOMhguZ3JhcGgudjEuU2'
     '5hcHNob3RGb3JtYXRSDnJlcXVpcmVkRm9ybWF0EikKEG5hbWVzcGFjZV9mb3JtYXQYAiABKAlS'
     'D25hbWVzcGFjZUZvcm1hdBImCg9tYXhfZnJhbWVfYnl0ZXMYAyABKA1SDW1heEZyYW1lQnl0ZX'
-    'MSNAoWcmVjZWlwdF9vcmlnaW5fc2VjdGlvbhgEIAEoCFIUcmVjZWlwdE9yaWdpblNlY3Rpb24=');
+    'MSNAoWcmVjZWlwdF9vcmlnaW5fc2VjdGlvbhgEIAEoCFIUcmVjZWlwdE9yaWdpblNlY3Rpb24S'
+    'MAoUZ3JhcGhfb3JpZ2luX3NlY3Rpb24YBSABKAhSEmdyYXBoT3JpZ2luU2VjdGlvbg==');
 
 @$core.Deprecated('Use snapshotReceiptMetadataDescriptor instead')
 const SnapshotReceiptMetadata$json = {
@@ -1439,6 +1447,14 @@ const SnapshotHeader$json = {
       '6': '.graph.v1.SnapshotReceiptMetadata',
       '10': 'receiptMetadata'
     },
+    {
+      '1': 'graph_origin_section',
+      '3': 6,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.SnapshotOriginSection',
+      '10': 'graphOriginSection'
+    },
   ],
   '3': [SnapshotHeader_CutoffSeqPerOriginEntry$json],
 };
@@ -1461,9 +1477,10 @@ final $typed_data.Uint8List snapshotHeaderDescriptor = $convert.base64Decode(
     'RvZmZfaGxjGAIgASgLMhYuZ3JhcGgudjEuSExDVGltZXN0YW1wUgljdXRvZmZIbGMSKAoQY3V0'
     'b2ZmX2xvY2FsX3NlcRgDIAEoBFIOY3V0b2ZmTG9jYWxTZXESMAoGZm9ybWF0GAQgASgOMhguZ3'
     'JhcGgudjEuU25hcHNob3RGb3JtYXRSBmZvcm1hdBJMChByZWNlaXB0X21ldGFkYXRhGAUgASgL'
-    'MiEuZ3JhcGgudjEuU25hcHNob3RSZWNlaXB0TWV0YWRhdGFSD3JlY2VpcHRNZXRhZGF0YRpFCh'
-    'dDdXRvZmZTZXFQZXJPcmlnaW5FbnRyeRIQCgNrZXkYASABKAlSA2tleRIUCgV2YWx1ZRgCIAEo'
-    'BFIFdmFsdWU6AjgB');
+    'MiEuZ3JhcGgudjEuU25hcHNob3RSZWNlaXB0TWV0YWRhdGFSD3JlY2VpcHRNZXRhZGF0YRJRCh'
+    'RncmFwaF9vcmlnaW5fc2VjdGlvbhgGIAEoCzIfLmdyYXBoLnYxLlNuYXBzaG90T3JpZ2luU2Vj'
+    'dGlvblISZ3JhcGhPcmlnaW5TZWN0aW9uGkUKF0N1dG9mZlNlcVBlck9yaWdpbkVudHJ5EhAKA2'
+    'tleRgBIAEoCVIDa2V5EhQKBXZhbHVlGAIgASgEUgV2YWx1ZToCOAE=');
 
 @$core.Deprecated('Use snapshotFooterDescriptor instead')
 const SnapshotFooter$json = {

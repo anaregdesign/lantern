@@ -11,7 +11,10 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
-const RowBytes = 52
+const (
+	GraphRowBytes = 24
+	RowBytes      = 52
+)
 
 var ErrInvalid = errors.New("invalid Snapshot Origin section")
 
@@ -21,49 +24,63 @@ type Row struct {
 	LastHLC hlc.Timestamp
 }
 
+func AppendGraphRow(dst []byte, origin hlc.NodeID, sequence uint64) []byte {
+	dst = append(dst, origin[:]...)
+	return binary.BigEndian.AppendUint64(dst, sequence)
+}
+
 func AppendRow(dst []byte, row Row) []byte {
-	dst = append(dst, row.Origin[:]...)
-	dst = binary.BigEndian.AppendUint64(dst, row.LastSeq)
+	dst = AppendGraphRow(dst, row.Origin, row.LastSeq)
 	dst = binary.BigEndian.AppendUint64(dst, uint64(row.LastHLC.WallNs))
 	dst = binary.BigEndian.AppendUint32(dst, row.LastHLC.Logical)
 	return append(dst, row.LastHLC.NodeID[:]...)
 }
 
 func decodeRow(raw []byte) (Row, error) {
-	if len(raw) != RowBytes {
+	if len(raw) != GraphRowBytes && len(raw) != RowBytes {
 		return Row{}, ErrInvalid
 	}
-	row := Row{
-		Origin:  hlc.NodeID(raw[:16]),
-		LastSeq: binary.BigEndian.Uint64(raw[16:24]),
-		LastHLC: hlc.Timestamp{
+	row := Row{Origin: hlc.NodeID(raw[:16]), LastSeq: binary.BigEndian.Uint64(raw[16:24])}
+	if row.Origin == (hlc.NodeID{}) || row.LastSeq == 0 {
+		return Row{}, ErrInvalid
+	}
+	if len(raw) == RowBytes {
+		row.LastHLC = hlc.Timestamp{
 			WallNs:  int64(binary.BigEndian.Uint64(raw[24:32])),
 			Logical: binary.BigEndian.Uint32(raw[32:36]),
 			NodeID:  hlc.NodeID(raw[36:]),
-		},
-	}
-	if row.Origin == (hlc.NodeID{}) || row.LastSeq == 0 ||
-		row.LastHLC.NodeID != row.Origin || row.LastHLC.WallNs <= 0 {
-		return Row{}, ErrInvalid
+		}
+		if row.LastHLC.NodeID != row.Origin || row.LastHLC.WallNs <= 0 {
+			return Row{}, ErrInvalid
+		}
 	}
 	return row, nil
 }
 
 // Proof verifies the complete canonical row stream on either side of transfer.
 type Proof struct {
-	cutoff hlc.Timestamp
-	last   hlc.NodeID
-	count  uint64
-	hash   hash.Hash
+	cutoff   hlc.Timestamp
+	rowBytes int
+	last     hlc.NodeID
+	count    uint64
+	hash     hash.Hash
 }
 
 func NewProof(cutoff hlc.Timestamp) *Proof {
-	return &Proof{cutoff: cutoff, hash: sha256.New()}
+	return &Proof{cutoff: cutoff, rowBytes: RowBytes, hash: sha256.New()}
+}
+
+func NewGraphProof() *Proof {
+	return &Proof{rowBytes: GraphRowBytes, hash: sha256.New()}
 }
 
 func (p *Proof) Add(raw []byte) error {
+	if len(raw) != p.rowBytes {
+		return ErrInvalid
+	}
 	row, err := decodeRow(raw)
-	if err != nil || bytes.Compare(p.last[:], row.Origin[:]) >= 0 || p.cutoff.Less(row.LastHLC) {
+	if err != nil || bytes.Compare(p.last[:], row.Origin[:]) >= 0 ||
+		(p.rowBytes == RowBytes && p.cutoff.Less(row.LastHLC)) {
 		return ErrInvalid
 	}
 	p.last = row.Origin
