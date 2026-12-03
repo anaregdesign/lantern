@@ -39,6 +39,7 @@ type graphRead struct {
 	now                   time.Time
 	scope                 *graphcache.QueryView
 	vertexMaterialization *vertexMaterialization
+	projectedPage         *projectedPageMaterialization
 }
 
 func graphReadError(err error) error {
@@ -327,6 +328,11 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 			if n == limit {
 				return true, nil
 			}
+			if keysOnly {
+				if err := r.projectedPage.retain(len(row.Key)); err != nil {
+					return false, err
+				}
+			}
 			emit(row.Key, row.Vertex.Value)
 			n++
 		}
@@ -350,6 +356,9 @@ func (r graphRead) VisitEdgePage(ctx context.Context, page graphread.EdgePage, v
 		}
 		if n == page.Limit {
 			return true, nil
+		}
+		if err := r.projectedPage.retain(len(e.Key.Tail) + len(e.Key.Head)); err != nil {
+			return false, err
 		}
 		visit(e.Key, e.Detail)
 		n++

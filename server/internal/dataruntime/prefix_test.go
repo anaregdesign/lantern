@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -587,6 +588,83 @@ func openNamespacedStoredPrefixRuntime(t *testing.T, dir string) (*ServingRuntim
 	}
 	t.Cleanup(func() { _ = rt.Close() })
 	return rt, rt.Executor()
+}
+
+func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	public := executor.Public()
+	second := "scan:b" + strings.Repeat("b", 4<<10)
+	if _, err := public.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "tail", Head: "scan:a", Weight: 1},
+		{Tail: "tail", Head: second, Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "scan:a", Value: &pb.Vertex_Bytes{Bytes: make([]byte, 32<<10)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		scan func(*testing.T, context.Context, uint32, []byte) ([]string, []byte, error)
+	}{
+		{"vertex keys", func(_ *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+			page, err := public.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "scan:", Limit: limit, Cursor: cursor})
+			return page.GetKeys(), page.GetNextCursor(), err
+		}},
+		{"edge keys", func(t *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+			t.Helper()
+			page, err := public.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: "tail", HeadPrefix: "scan:", Limit: limit, Cursor: cursor})
+			var heads []string
+			for _, edge := range page.GetEdges() {
+				if edge.GetTail() != "tail" || edge.GetWeight() != 1 {
+					t.Fatalf("invalid detached Edge %q/%v", edge.GetTail(), edge.GetWeight())
+				}
+				heads = append(heads, edge.GetHead())
+			}
+			return heads, page.GetNextCursor(), err
+		}},
+	}
+	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("test response reservation"))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, limit := range []uint32{1, 2} {
+				var calls int
+				limited := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+					calls++
+					if calls == 2 {
+						return refused
+					}
+					return nil
+				})
+				keys, cursor, err := tc.scan(t, limited, limit, nil)
+				if len(keys) != 0 || len(cursor) != 0 || calls != 2 || !errors.Is(err, refused) {
+					t.Fatalf("limit %d published past the reservation (%d keys, %d cursor bytes, %d charges): %v", limit, len(keys), len(cursor), calls, err)
+				}
+				if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+					t.Fatalf("refusal kept %d GraphStore pins", pins)
+				}
+			}
+			var charges []uint64
+			admitted := rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+				charges = append(charges, bytes)
+				return nil
+			})
+			keys, cursor, err := tc.scan(t, admitted, 1, nil)
+			if err != nil || !slices.Equal(keys, []string{"scan:a"}) || len(cursor) == 0 ||
+				len(charges) != 2 || charges[0] >= charges[1] || charges[1] >= 32<<10 {
+				t.Fatalf("first page must only retain one key and its cursor, got %v/%d/%v: %v", keys, len(cursor), charges, err)
+			}
+			charges = nil
+			keys, cursor, err = tc.scan(t, admitted, 1, cursor)
+			if err != nil || !slices.Equal(keys, []string{second}) || len(cursor) != 0 ||
+				len(charges) != 1 || charges[0] <= uint64(len(second)) {
+				t.Fatalf("final page returned %d keys, %d cursor bytes, charges %v: %v", len(keys), len(cursor), charges, err)
+			}
+		})
+	}
 }
 
 func TestStoredEdgePrefixDeleteWithoutTombstoneRetention(t *testing.T) {

@@ -164,7 +164,7 @@ func (r *currentOutputRequest) reserveMaterialization(ctx context.Context, bytes
 	}
 	growth := max(bytes, r.materializationCharge) - r.materializationCharge
 	if growth > currentOutputPoolBytes-p.bytes {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data Vertex materialization capacity is saturated"))
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data response materialization capacity is saturated"))
 	}
 	p.bytes += growth
 	r.materializationCharge += growth

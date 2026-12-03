@@ -581,7 +581,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 			t.Fatal("missing authorized bootstrap output", stream.Err())
 		}
 		if want != 0 {
-			if stream.Receive() || connect.CodeOf(stream.Err()) != want || !strings.Contains(stream.Err().Error(), "Vertex materialization") {
+			if stream.Receive() || connect.CodeOf(stream.Err()) != want || !strings.Contains(stream.Err().Error(), "response materialization") {
 				t.Fatal("refused stream materialization did not preserve terminal status", stream.Err())
 			}
 			return
@@ -627,7 +627,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if response, err := call(ctx, "refused"); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if response, err := call(ctx, "refused"); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("second request bypassed the existing pool: %t/%v", response != nil, err)
 	}
 	waitReleased("refused", 1, p.requestCharge+heldBytes)

@@ -168,7 +168,7 @@ func (r *publicDataRequest) reserveMaterialization(bytes uint64) error {
 	defer a.mu.Unlock()
 	growth := max(bytes, r.materializationCharge) - r.materializationCharge
 	if r.released || growth > a.maxBytes-a.bytes {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data Vertex materialization capacity is saturated"))
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data response materialization capacity is saturated"))
 	}
 	a.bytes += growth
 	r.materializationCharge += growth
