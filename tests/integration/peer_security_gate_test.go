@@ -61,11 +61,12 @@ type peerSocketProbe struct {
 	observeConn        func(net.Conn, bool, bool)
 }
 
-type peerClientSocket struct{ err error }
+type peerClientSocket struct {
+	tcp *net.TCPConn
+	err error
+}
 
 func (p *peerSocketProbe) clientTrace() *httptrace.ClientTrace {
-	// Normal receive buffers keep old-stream draining faithful to the transport.
-	// The source Write observation proves actual pressure independently.
 	return &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 		initial := p.observeInitialConn.Load()
 		if p.observeConn != nil {
@@ -74,49 +75,60 @@ func (p *peerSocketProbe) clientTrace() *httptrace.ClientTrace {
 		if !initial {
 			return
 		}
-		var err error
+		var socket peerClientSocket
 		if connection, ok := info.Conn.(*tls.Conn); ok {
-			if _, ok := connection.NetConn().(*net.TCPConn); !ok {
-				err = fmt.Errorf("private client connection is not TCP")
+			socket.tcp, ok = connection.NetConn().(*net.TCPConn)
+			if !ok {
+				socket.err = fmt.Errorf("private client connection is not TCP")
 			}
 		} else {
-			err = fmt.Errorf("private client connection is not TLS")
+			socket.err = fmt.Errorf("private client connection is not TLS")
 		}
-		p.boundClients.Store(info.Conn.LocalAddr().String(), peerClientSocket{err: err})
+		p.boundClients.Store(info.Conn.LocalAddr().String(), socket)
 	}}
 }
 
-func (p *peerSocketProbe) clientSocketError(remote string) error {
+func (p *peerSocketProbe) clientSocket(remote string) (*net.TCPConn, error) {
 	value, ok := p.boundClients.Load(remote)
 	if !ok {
-		return fmt.Errorf("private subscriber did not identify its owned TLS/TCP socket")
+		return nil, fmt.Errorf("private subscriber did not identify its owned TLS/TCP socket")
 	}
-	return value.(peerClientSocket).err
+	socket := value.(peerClientSocket)
+	return socket.tcp, socket.err
 }
 
 // blockedWrite observes real socket backpressure before the test overflows the
 // subscription. No test barrier is inserted in Send or net.Conn.Write.
-func (p *peerSocketProbe) blockedWrite(ctx context.Context, after time.Time) (peerSocketWrite, error) {
+func (p *peerSocketProbe) blockedWrite(ctx context.Context, remote string, after time.Time) (peerSocketWrite, error) {
 	stacks := make([]byte, 1<<20)
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	var observedID uint64
 	var observedAt time.Time
+	var stackBytes int
 	for ctx.Err() == nil {
 		var candidate peerSocketWrite
 		waiting := false
 		p.mu.Lock()
 		if len(p.active) == 1 {
-			n := runtime.Stack(stacks, true)
-			for _, stack := range bytes.Split(stacks[:n], []byte("\n\n")) {
+			for _, write := range p.active {
+				if write.remote == remote && !write.start.Before(after) {
+					candidate = write
+				}
+			}
+		}
+		if candidate.id != 0 {
+			stackBytes = runtime.Stack(stacks, true)
+			for stackBytes == len(stacks) && len(stacks) < 8<<20 {
+				stacks = make([]byte, 2*len(stacks))
+				stackBytes = runtime.Stack(stacks, true)
+			}
+			for _, stack := range bytes.Split(stacks[:stackBytes], []byte("\n\n")) {
 				if bytes.Contains(stack, []byte("[IO wait]")) &&
 					bytes.Contains(stack, []byte("internal/poll.(*FD).Write(")) &&
 					bytes.Contains(stack, []byte("(*peerProbeConn).Write(")) {
-					for _, write := range p.active {
-						if !write.start.Before(after) {
-							candidate, waiting = write, true
-						}
-					}
+					waiting = true
+					break
 				}
 			}
 		}
@@ -135,7 +147,22 @@ func (p *peerSocketProbe) blockedWrite(ctx context.Context, after time.Time) (pe
 		case <-ctx.Done():
 		}
 	}
-	return peerSocketWrite{}, ctx.Err()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var completed, written, pending int
+	for _, write := range p.writes {
+		if write.remote == remote && !write.start.Before(after) {
+			completed++
+			written += write.written
+		}
+	}
+	for _, write := range p.active {
+		if write.remote == remote {
+			pending += write.size
+		}
+	}
+	return peerSocketWrite{}, fmt.Errorf("%w (socket %s, completed writes %d, written bytes %d, pending bytes %d, active writes %d, stack bytes %d, stack truncated %t)",
+		ctx.Err(), remote, completed, written, pending, len(p.active), stackBytes, stackBytes == len(stacks))
 }
 
 type peerProbeListener struct {
@@ -594,6 +621,7 @@ func TestPeerApplyObservationSeparatesUnfinishedDelegate(t *testing.T) {
 func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testing.T) {
 	const phaseTimeout = 15 * time.Second
 	const ringCapacity, subscriberCapacity = 256, 96
+	const pressureReadBuffer, drainReadBuffer = 32 << 10, 1 << 20
 	for _, evict := range []bool{false, true} {
 		name := "retained history"
 		if evict {
@@ -717,13 +745,15 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 			}
 			probe.observeInitialConn.Store(false)
 			ledger.add("initial_socket_identity_recorded")
+			var initialRemote string
 			select {
-			case remote := <-startedRemote:
-				if err := probe.clientSocketError(remote); err != nil {
-					t.Fatal(err)
-				}
+			case initialRemote = <-startedRemote:
 			case <-pressureCtx.Done():
 				t.Fatal("private subscriber did not identify its owned socket", pressureCtx.Err())
+			}
+			initialSocket, err := probe.clientSocket(initialRemote)
+			if err != nil {
+				t.Fatal(err)
 			}
 			// An empty log registers its live subscriber synchronously, so the
 			// pressure below cannot be mistaken for an unbounded replay window.
@@ -743,14 +773,19 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 			case <-pressureCtx.Done():
 				t.Fatal("receiver did not hold second application", pressureCtx.Err())
 			}
+			// Limit only the stalled subscription's receive queue. Otherwise the
+			// host's TCP window can absorb the finite burst before Write blocks.
+			if err := initialSocket.SetReadBuffer(pressureReadBuffer); err != nil {
+				t.Fatalf("limit original subscriber receive buffer: %v", err)
+			}
 			heldAt := time.Now()
-			ledger.add("receiver_held", "apply_started", apply.applyStarted.Load())
+			ledger.add("receiver_held", "apply_started", apply.applyStarted.Load(), "receive_buffer_request", pressureReadBuffer)
 			// Leave one subscriber slot free until the kernel reports a blocked
 			// Write on the original TLS socket. Only then trigger overflow.
 			for range subscriberCapacity - 1 {
 				write(pressureCtx, "data:pressure", payload)
 			}
-			blocked, err := probe.blockedWrite(pressureCtx, heldAt)
+			blocked, err := probe.blockedWrite(pressureCtx, initialRemote, heldAt)
 			if err != nil {
 				t.Fatal("private socket did not enter actual I/O wait before loss", err)
 			}
@@ -783,8 +818,8 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 			if end.proto != 1 || !end.cancelled || pressureCtx.Err() != nil {
 				t.Fatalf("private stream end: HTTP%d cancelled=%t pressure=%v", end.proto, end.cancelled, pressureCtx.Err())
 			}
-			if err := probe.clientSocketError(end.remote); err != nil {
-				t.Fatal(err)
+			if end.remote != initialRemote {
+				t.Fatalf("interrupted socket %s, want original subscriber %s", end.remote, initialRemote)
 			}
 			probe.mu.Lock()
 			interruptedWrite := false
@@ -817,6 +852,11 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 			// Cancel completed phases so later work cannot borrow their context.
 			cancelPressure()
 			probe.boundInitialSend.Store(false)
+			// Let the old stream drain normally before releasing Apply. Its
+			// replacement has never had the artificial buffer limit.
+			if err := initialSocket.SetReadBuffer(drainReadBuffer); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("reopen original subscriber receive buffer for drain: %v", err)
+			}
 			ledger.add("pressure_proof_complete_source_send_control_disabled_for_replacement")
 			if evict {
 				// The interrupted connection can still deliver already-buffered
