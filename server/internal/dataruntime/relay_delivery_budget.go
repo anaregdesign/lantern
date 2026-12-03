@@ -103,23 +103,28 @@ func (d *relayDelivery) release() {
 	}
 }
 
-// withRelayDelivery is the synchronous consumer boundary for ordinary native
-// streams. Ticket resolution lends a Tarp reader the workspace. The callback
-// owns one decoded original until all its projection and Send calls return,
-// even if the stream context is canceled while Send is still unwinding.
-func (r *ServingRuntime) withRelayDelivery(ctx context.Context, subscription *mutationlog.Subscription, ticket mutationlog.Entry,
-	readError func(error) error, deliver func(mutationlog.Entry) error) error {
+// withRelayDelivery lends a retained reader an active workspace. The
+// synchronous consumer owns the credit through projection and Send, even
+// when the context is canceled while Send is still unwinding.
+func (r *ServingRuntime) withRelayDelivery(ctx context.Context, deliver func(context.Context) error) error {
 	if r != nil && r.tarp != nil && r.tarp.relayDeliveryBudget != nil {
 		d := &relayDelivery{budget: r.tarp.relayDeliveryBudget}
 		defer d.release()
 		ctx = context.WithValue(ctx, relayDeliveryKey{}, d)
 	}
-	entry, needed, err := subscription.ResolveDelivery(ctx, ticket)
-	if err != nil {
-		return readError(err)
-	}
-	if !needed {
-		return nil
-	}
-	return deliver(entry)
+	return deliver(ctx)
+}
+
+func (r *ServingRuntime) withRelayTicket(ctx context.Context, subscription *mutationlog.Subscription, ticket mutationlog.Entry,
+	readError func(error) error, deliver func(mutationlog.Entry) error) error {
+	return r.withRelayDelivery(ctx, func(ctx context.Context) error {
+		entry, needed, err := subscription.ResolveDelivery(ctx, ticket)
+		if err != nil {
+			return readError(err)
+		}
+		if !needed {
+			return nil
+		}
+		return deliver(entry)
+	})
 }

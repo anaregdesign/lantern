@@ -336,7 +336,7 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			if err := ready(); err != nil {
 				return err
 			}
-			if err := h.svc.runtime.withRelayDelivery(ctx, subscription, entry, changeSourceError, sendEntry); err != nil {
+			if err := h.svc.runtime.withRelayTicket(ctx, subscription, entry, changeSourceError, sendEntry); err != nil {
 				return err
 			}
 		}

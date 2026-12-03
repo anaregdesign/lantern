@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"github.com/anaregdesign/tarp"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -216,6 +217,80 @@ func TestCountedResumeResponseCreditWaitsBeforeBorrowingView(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("third stream starved after a frame slot was released")
 	}
+}
+
+func TestCountedNativeResumeSharesRelayDeliveryBudget(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	target := hlc.NodeID{9}
+	commitResumeTarget(t, owner, target, 1)
+	replication := rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	budget := rt.tarp.relayDeliveryBudget
+	budget.raw = semaphore.NewWeighted(relayRawReadBytes)
+	budget.decodedLimit = (1 << 20) + (64 << 10)
+	budget.decoded = semaphore.NewWeighted(budget.decodedLimit)
+	replay := func(send func(*pb.Mutation) error) error {
+		t.Helper()
+		upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
+		defer func() { _ = upload.Close() }()
+		return replication.SubscribeCounted(ctx, upload, send)
+	}
+	for _, work := range []struct {
+		name   string
+		pool   *semaphore.Weighted
+		charge int64
+	}{
+		{"raw", budget.raw, relayRawReadBytes},
+		{"decode", budget.decoded, budget.decodedLimit},
+	} {
+		t.Run(work.name, func(t *testing.T) {
+			if !work.pool.TryAcquire(work.charge) {
+				t.Fatal("could not simulate the ordinary relay owner")
+			}
+			defer work.pool.Release(work.charge)
+			err := replay(func(m *pb.Mutation) error {
+				if m != nil {
+					t.Fatal("counted Resume delivered under active relay pressure")
+				}
+				return nil
+			})
+			if connect.CodeOf(err) != connect.CodeResourceExhausted || rt.tarp.replayReadFault.Load() != nil {
+				t.Fatalf("counted Resume pressure became a reset, proof error or storage fault: %v", err)
+			}
+			if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 || len(replication.countedResumeResponses.active) != 0 {
+				t.Fatalf("counted Resume pressure retained %d views and %d frame slots", views, len(replication.countedResumeResponses.active))
+			}
+		})
+	}
+	stop := errors.New("completed exact retained Send")
+	err := replay(func(m *pb.Mutation) error {
+		if m == nil {
+			return nil
+		}
+		if hlc.NodeID(m.GetOrigin()) != target || m.GetSeq() != 1 {
+			t.Fatalf("retry delivered a different retained position: %v", m)
+		}
+		if budget.decoded.TryAcquire(budget.decodedLimit) {
+			budget.decoded.Release(budget.decodedLimit)
+			t.Fatal("counted Resume did not hold ordinary decoded credit during Send")
+		}
+		if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 || len(replication.countedResumeResponses.active) != 1 {
+			t.Fatalf("counted Resume Send owns %d views and %d frame slots", views, len(replication.countedResumeResponses.active))
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("the same counted resume proof could not retry: %v", err)
+	}
+	if !budget.decoded.TryAcquire(budget.decodedLimit) {
+		t.Fatal("counted Resume Send error did not release shared credit")
+	}
+	budget.decoded.Release(budget.decodedLimit)
 }
 
 func TestCountedNativeResumeRejectsMismatchedRetainedPayload(t *testing.T) {

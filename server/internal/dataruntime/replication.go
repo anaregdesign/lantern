@@ -594,7 +594,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 				return snapshotTailError("send", "noncontiguous_local_range", "")
 			}
 			if tail == nil {
-				if err := s.runtime.withRelayDelivery(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
+				if err := s.runtime.withRelayTicket(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
 					return err
 				}
 			} else if err := sendEntry(entry); err != nil {

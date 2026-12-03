@@ -95,6 +95,9 @@ func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry)
 	}
 	op, err := decodeReceiptWALUnionForDelivery(raw[32:], delivery)
 	if err != nil {
+		if errors.Is(err, errRelayDeliveryBudget) {
+			return mutationlog.Entry{}, err
+		}
 		return mutationlog.Entry{}, errors.Join(errInvalidRetainedRelay, err)
 	}
 	if !matchesDecodedRelay(op, identity, ref.HLC, r.owner.namespace) {

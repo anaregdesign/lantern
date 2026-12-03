@@ -70,7 +70,7 @@ func TestNativeRelayDeliveryReservesBeforeReadingRetainedRow(t *testing.T) {
 		defer func() { _ = sub.Close() }()
 		select {
 		case ticket := <-sub.Entries():
-			return r.withRelayDelivery(t.Context(), sub, ticket, func(err error) error { return err }, func(mutationlog.Entry) error {
+			return r.withRelayTicket(t.Context(), sub, ticket, func(err error) error { return err }, func(mutationlog.Entry) error {
 				t.Fatal("missing retained row was delivered")
 				return nil
 			})

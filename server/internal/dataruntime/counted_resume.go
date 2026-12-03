@@ -29,7 +29,7 @@ type countedResumeCut struct {
 func (s *Replication) CountedResumeProfile() (namespace, scratchDir string, receipts, ok bool) {
 	owner, native := s.origins.(*Executor)
 	if !native || owner == nil || s.runtime == nil || owner.runtime != s.runtime ||
-		s.runtime.tarp == nil || s.log == nil || s.namespaceFormat == "" ||
+		s.runtime.tarp == nil || s.runtime.tarp.relayDeliveryBudget == nil || s.log == nil || s.namespaceFormat == "" ||
 		s.frames == nil || s.frames.maxBytes <= 0 {
 		return "", "", false, false
 	}
@@ -222,25 +222,27 @@ func (s *Replication) deliverCountedResumeReference(ctx context.Context, owner *
 		return err
 	}
 	defer release()
-	entry, err := countedResumeEntry(ctx, owner, anchor, ref)
-	if err != nil {
-		return err
-	}
-	frame, err := s.countedResumeFrame(options, entry)
-	if err != nil {
-		return err
-	}
-	if seq < want {
+	return owner.runtime.withRelayDelivery(ctx, func(ctx context.Context) error {
+		entry, err := countedResumeEntry(ctx, owner, anchor, ref)
+		if err != nil {
+			return err
+		}
+		frame, err := s.countedResumeFrame(options, entry)
+		if err != nil {
+			return err
+		}
+		if seq < want {
+			return nil
+		}
+		if err := owner.withReplicationSnapshotCut(func() {}); err != nil {
+			return err
+		}
+		if err := delivery.Send(frame); err != nil {
+			s.metrics.OnSubscribeDropped("send_failed")
+			return err
+		}
 		return nil
-	}
-	if err := owner.withReplicationSnapshotCut(func() {}); err != nil {
-		return err
-	}
-	if err := delivery.Send(frame); err != nil {
-		s.metrics.OnSubscribeDropped("send_failed")
-		return err
-	}
-	return nil
+	})
 }
 
 func countedResumeEntry(ctx context.Context, owner *Executor, anchor countedResumeCut, expected mutationlog.Entry) (mutationlog.Entry, error) {

@@ -269,7 +269,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 				return replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed,
 					errors.New("gapped: identity subscriber stream closed; reconnect from committed cursor"))
 			}
-			if err := s.runtime.withRelayDelivery(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
+			if err := s.runtime.withRelayTicket(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
 				return err
 			}
 		}

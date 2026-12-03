@@ -326,8 +326,8 @@ The configured send cap still applies. Snapshot has its own transport limits. Fu
 identity-only Subscribe, while gRPC-Web text is unsupported. Configure each
 peer/client read cap to accept at least the maximum frame its senders admit.
 
-Native ordinary full and identity Subscribe and public WatchChanges share
-a runtime budget for active relay delivery. Before reading a retained row,
+Native ordinary full, identity and counted Resume streams share a runtime
+budget for active relay delivery with public WatchChanges. Before reading a retained row,
 Lantern reserves a complete Tarp read workspace. It charges ordinary Graph
 and Put effect decoders from their checked binary shape, then holds that
 credit through projection and the synchronous send. Receipt, mixed, other
