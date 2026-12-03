@@ -132,6 +132,9 @@ func (c *GraphCache[S, T]) readOmittedEndpointPreimageLocked(ctx context.Context
 }
 
 func (c *GraphCache[S, T]) readOmittedVertexPreimageLocked(ctx context.Context, view *graphstore.ReadView, key S, entry storedVertexBefore, scope vertexOmissionScope, charge func(uint64) error) (storedVertexBefore, error) {
+	if scope == vertexOmissionReceiptMixed && c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return c.readMixedTopologyVertexPreimageLocked(ctx, view, key, entry, charge)
+	}
 	permanentConnected := entry.present && c.storage.topologyRequired && entry.meta.Expiration.IsZero() && !c.isolatedVertexLocked(key)
 	mixedConnected := permanentConnected && c.storage.receiptVertexHeaders && scope == vertexOmissionReceiptMixed
 	graphOnlyConnected := permanentConnected && !c.storage.receiptVertexHeaders
@@ -175,6 +178,56 @@ func (c *GraphCache[S, T]) readOmittedVertexPreimageLocked(ctx context.Context, 
 	entry.omitted = omitted
 	if graphOnlyConnected {
 		entry.connected = &storedConnectedVertexPreimage{payload: storedVertexPayloadIdentity{digest: sha256.Sum256(raw.Value), bytes: uint64(len(raw.Value))}}
+	}
+	return entry, nil
+}
+
+// A stored mixed stage may touch omitted endpoints of existing durable Edges.
+// Admission uses logical incidence; the writer rechecks the original physical
+// degree plus the canonical Vertex header and attachment key.
+func (c *GraphCache[S, T]) readMixedTopologyVertexPreimageLocked(ctx context.Context, view *graphstore.ReadView, key S, entry storedVertexBefore, charge func(uint64) error) (storedVertexBefore, error) {
+	if charge != nil {
+		if err := charge(512); err != nil {
+			return storedVertexBefore{}, err
+		}
+	}
+	header, err := readVertexHeaderMatching(ctx, c.storage.rows, view.Snapshot, view.Generation, key,
+		storedEdgeEndpointBefore{meta: entry.meta, present: entry.present})
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	entry.omitted, entry.receiptHeader = entry.present, &header
+	if !entry.present {
+		return entry, nil
+	}
+	physical, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	protected := len(c.storage.pendingProtectedIncidence.byEndpoint[key])
+	if charge != nil {
+		edits := len(c.storage.pendingEdgeTopology.byEndpoint[key])
+		if err := charge((uint64(protected) + uint64(edits)) * 256); err != nil {
+			return storedVertexBefore{}, err
+		}
+	}
+	pending := c.capturePendingEndpointHeadersLocked(key)
+	if len(pending) != protected {
+		return storedVertexBefore{}, ErrStoredVertexPutPreimage
+	}
+	applied, err := c.appliedEndpointIncidenceLocked(ctx, view, key, physical, pending, false)
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	entry.physicalDegree = &physical
+	if applied == (graphstore.TopologyDegree{}) {
+		return entry, nil
+	}
+	if !c.storage.omitsPermanentConnectedVertices || !entry.meta.Expiration.IsZero() {
+		return storedVertexBefore{}, fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
+	}
+	if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+		return storedVertexBefore{}, err
 	}
 	return entry, nil
 }
@@ -459,7 +512,11 @@ func (c *GraphCache[S, T]) storedEndpointIncidenceWithPendingLocked(ctx context.
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
-	degree, err = c.pendingEdgeIncidenceOnCutLocked(ctx, view, key, degree)
+	return c.appliedEndpointIncidenceLocked(ctx, view, key, degree, pending, normalizeSettledRetirements)
+}
+
+func (c *GraphCache[S, T]) appliedEndpointIncidenceLocked(ctx context.Context, view *graphstore.ReadView, key S, physical graphstore.TopologyDegree, pending []protectedPendingHeader[S], normalizeSettledRetirements bool) (graphstore.TopologyDegree, error) {
+	degree, err := c.pendingEdgeIncidenceOnCutLocked(ctx, view, key, physical)
 	if err != nil {
 		return graphstore.TopologyDegree{}, err
 	}

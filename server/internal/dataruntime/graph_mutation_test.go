@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -269,6 +270,156 @@ func TestGraphMutationUsesOmittedLargeReceiptVertex(t *testing.T) {
 	vertex, err := reopened.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: large.Key})
 	if err != nil || !proto.Equal(vertex.GetVertex(), large) {
 		t.Fatalf("untouched large Vertex after replay: payload length %d, error %v", len(vertex.GetVertex().GetBytes()), err)
+	}
+}
+
+func TestGraphMutationPreservesCertifiedTopology(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig(t.TempDir())
+	cfg.DefaultTTL = 0
+	cfg.NamespaceFormat = keyspace.Version
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	activate := func(rt *ServingRuntime) *Executor {
+		t.Helper()
+		t.Cleanup(func() { _ = rt.Close() })
+		svc, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+		if err := rt.CertifyInstallation(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.CertifyReceiptBackup(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.ActivatePublicReceipts(svc, replication); err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	seed, err := OpenReceiptDatabase(ctx, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := activate(seed)
+	large := &pb.Vertex{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0x37}, graphcache.GraphMutationMaxScratchBytes+1)}}
+	head := &pb.Vertex{Key: "head", Value: &pb.Vertex_String_{String_: "initial"}}
+	for _, vertex := range []*pb.Vertex{large, head, {Key: "isolated"}} {
+		if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldID := graphcache.ContribID{1}
+	if _, err := svc.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: large.Key, Head: head.Key, Weight: 3}, ContribId: oldID[:],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func() (*ServingRuntime, *Executor) {
+		t.Helper()
+		db, err := graphstore.OpenExisting(ctx, cfg.Path, cfg.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+		if err := cfg.ConfigureGraph(graph); err != nil {
+			t.Fatal(err)
+		}
+		// Exercise the real Receipt relay on a certified topology before
+		// the Receipt provider elects this profile by default.
+		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt, activate(rt)
+	}
+	rt, svc := open()
+	if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.VertexCount() != 3 || rt.graph.EdgeCount() != 1 || len(rt.graph.SnapshotVertices()) != 0 {
+		t.Fatal("predecessor did not reopen with omitted permanent topology")
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	put := func(key, value string) *pb.GraphMutationItem {
+		return &pb.GraphMutationItem{Operation: &pb.GraphMutationItem_PutVertex{
+			PutVertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+		}}
+	}
+	add := func(tail, head string, weight float32, identity byte) *pb.GraphMutationItem {
+		id := graphcache.ContribID{identity}
+		return &pb.GraphMutationItem{Operation: &pb.GraphMutationItem_AddEdge{AddEdge: &pb.GraphMutationEdgeAdd{
+			Edge: &pb.Edge{Tail: tail, Head: head, Weight: weight}, ContribId: id[:],
+		}}}
+	}
+	request := &pb.MutateGraphRequest{ReceiptContext: publicReceiptContext(t, rt, 0x53, 5), Items: []*pb.GraphMutationItem{
+		put(head.Key, "replacement"), put("new", "new"), add(large.Key, head.Key, 4, 2),
+		add("isolated", "new", 5, 3), add(large.Key, "new", 6, 4),
+	}}
+	originalSeq := svc.LocalSeq(cfg.NodeID)
+	write := rt.tarp.stage
+	rejected := false
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := write(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		rejected = true
+		return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse mixed WAL")}
+	}
+	failed, refusal := svc.Public().MutateGraph(ctx, request)
+	rt.tarp.stage = write
+	if !rejected || failed != nil || refusal == nil || svc.LocalSeq(cfg.NodeID) != originalSeq || rt.graph.VertexCount() != 3 ||
+		rt.graph.EdgeCount() != 1 || len(rt.graph.SnapshotVertices()) != 0 || rt.graph.StorageError() != nil {
+		t.Fatalf("definite refusal changed topology or reached the wrong writer: %v/%v", failed, refusal)
+	}
+	result, err := svc.Public().MutateGraph(ctx, request)
+	if err != nil || len(result.GetResults()) != 5 || result.Results[0].GetPutVertex() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+		result.Results[1].GetPutVertex() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || result.Results[2].GetAddEdgeEffectiveWeight() != 7 ||
+		result.Results[3].GetAddEdgeEffectiveWeight() != 5 || result.Results[4].GetAddEdgeEffectiveWeight() != 6 {
+		t.Fatalf("mixed publication = %v/%v", result, err)
+	}
+	if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.VertexCount() != 4 || rt.graph.EdgeCount() != 3 || len(rt.graph.SnapshotVertices()) != 0 {
+		t.Fatal("mixed publication grew eligible permanent Vertex descriptors or lost topology")
+	}
+	if observed, err := svc.CommittedOriginSequence(ctx, cfg.NodeID); err != nil || observed != originalSeq+1 {
+		t.Fatalf("mixed Native Origin = %d/%v", observed, err)
+	}
+	if before, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+head.Key); err != nil || !found || before.Value.GetString_() != "initial" {
+		t.Fatalf("old pin lost the replaced Vertex: %+v/%t/%v", before, found, err)
+	}
+	oldEdge := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + large.Key, Head: keyspace.DataPrefix + head.Key}
+	if _, found, err := rows.GetSource(old.Snapshot, old.Generation, oldEdge, graphstore.SourceID{ContribID: graphcache.ContribID{2}}); err != nil || found {
+		t.Fatalf("old pin found the mixed Source: %t/%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, next := open()
+	duplicate, err := next.Public().MutateGraph(ctx, request)
+	if err != nil || !proto.Equal(duplicate, result) || next.LocalSeq(cfg.NodeID) != originalSeq+1 || !reopened.graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatalf("original mixed Receipt after reopen = %v/%v", duplicate, err)
+	}
+	if vertex, err := next.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: large.Key}); err != nil || !proto.Equal(vertex.GetVertex(), large) {
+		t.Fatalf("untouched large Vertex: bytes=%d, error=%v", len(vertex.GetVertex().GetBytes()), err)
 	}
 }
 

@@ -151,6 +151,13 @@ func (m *stagedGraphMutation[S, T]) readStoredPreimagesLocked(c *GraphCache[S, T
 	if err := m.reserveScratch(uint64(len(keys)) * 128); err != nil {
 		return nil, nil, err
 	}
+	if c.usesSettledUnprojectedEdgeHeadersLocked() {
+		// Keep protected header ownership stable while acquiring the pin
+		// and capturing the exact pending incidence for affected endpoints.
+		incidence := &c.storage.pendingProtectedIncidence
+		incidence.mu.RLock()
+		defer incidence.mu.RUnlock()
+	}
 	cut, err := c.storage.read()
 	if err != nil {
 		return nil, nil, c.storage.fence(err)

@@ -41,6 +41,7 @@ var ErrStoredVertexWriterPreimage = errors.New("graphcache: stored Vertex writer
 type storedVertexWriterPreimage struct {
 	row           storedVertexPhysicalRow
 	degree        graphstore.TopologyDegree
+	checkDegree   bool
 	receiptHeader *graphstore.VertexHeader
 }
 
@@ -59,6 +60,10 @@ func (s *stagedVertexMutation[S, T]) bindCheckedVertexPreimages(keys []S, before
 		checked := storedVertexWriterPreimage{row: storedVertexPhysicalRow{preimage: row.physicalOnly()}, receiptHeader: row.receiptHeader}
 		if row.connected != nil {
 			checked.degree, checked.row.payload = row.connected.degree, row.connected.payload
+			checked.checkDegree = checked.degree != (graphstore.TopologyDegree{})
+		}
+		if row.physicalDegree != nil {
+			checked.degree, checked.checkDegree = *row.physicalDegree, true
 		}
 		s.checkedVertexBefore[key] = checked
 	}
@@ -99,7 +104,7 @@ func (s *stagedVertexMutation[S, T]) checkStoredVertexPreimages(ctx context.Cont
 					return graphstore.ErrInvalidRow
 				}
 			}
-			if expected.degree != (graphstore.TopologyDegree{}) {
+			if expected.checkDegree {
 				if err := checkStoredEndpointDegree(store.rows, view.Snapshot, view.Generation, key, expected.degree); err != nil {
 					return err
 				}
@@ -220,11 +225,26 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[
 // StorageVerticesSettled may retire a committed Put's permanent connected
 // descriptors after all of its floor witnesses have been acknowledged. The
 // stage still owns the Graph lock. A dirty incidence keeps the cold slot.
-func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) (err error) {
+func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) error {
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	s := tx.stage
+	return tx.stage.storageVerticesSettled(ctx, keys)
+}
+
+// StorageVerticesSettled settles the accepted Put part of an acknowledged
+// mixed mutation before the composite stage releases its graph locks.
+func (tx *GraphMutationTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) error {
+	if tx == nil || tx.closed || tx.vertex.closed {
+		return errStorageStageClosed
+	}
+	if !tx.vertex.stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
+		return nil
+	}
+	return tx.vertex.stage.storageVerticesSettled(ctx, keys)
+}
+
+func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S) (err error) {
 	c := s.cache
 	store := c.storage
 	if !s.applied || store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||

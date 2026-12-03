@@ -70,11 +70,12 @@ func (c *GraphCache[S, T]) vertexPreimageReader(ctx context.Context, keys []S) v
 }
 
 type storedVertexBefore struct {
-	meta          graphstore.VertexMetadata
-	present       bool
-	omitted       bool // A checked Vertex is present with no resident descriptor.
-	connected     *storedConnectedVertexPreimage
-	receiptHeader *graphstore.VertexHeader
+	meta           graphstore.VertexMetadata
+	present        bool
+	omitted        bool // A checked Vertex is present with no resident descriptor.
+	connected      *storedConnectedVertexPreimage
+	receiptHeader  *graphstore.VertexHeader
+	physicalDegree *graphstore.TopologyDegree // Selected physical incidence, including zero.
 
 	// A pinned preimage may refer to a counted cold clock without requiring
 	// a resident watermark entry.
@@ -88,6 +89,7 @@ func (b storedVertexBefore) physicalOnly() storedVertexBefore {
 	b.omitted = false
 	b.connected = nil
 	b.receiptHeader = nil
+	b.physicalDegree = nil
 	return b
 }
 

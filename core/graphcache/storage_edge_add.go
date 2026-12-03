@@ -374,10 +374,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					}
 					continue
 				}
-				if vertexPreimages[endpoint].connected != nil {
-					// The mixed stage already proved the connected slot
-					// on this cut and will recheck it before writing. A
-					// new bucket does not need to materialize its endpoint.
+				prior := vertexPreimages[endpoint]
+				if prior.connected != nil || prior.physicalDegree != nil && prior.meta.Expiration.IsZero() {
+					// The mixed writer rechecks this permanent endpoint
+					// on the same lineage. Its new bucket can leave the
+					// descriptor omitted, including for first incidence.
 					continue
 				}
 				kind := c.appliedVertexSlotLocked(endpoint).kind
@@ -966,7 +967,19 @@ func (tx *EdgeAddTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) 
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	stage := tx.stage
+	return tx.stage.storageNewEdgesSettled(ctx)
+}
+
+// StorageNewEdgesSettled settles the accepted Add part of an acknowledged
+// mixed mutation while the composite stage still holds the graph locks.
+func (tx *GraphMutationTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) error {
+	if tx == nil || tx.closed || tx.vertex.closed {
+		return errStorageStageClosed
+	}
+	return tx.edge.storageNewEdgesSettled(ctx)
+}
+
+func (stage *stagedEdgeAdd[S, T]) storageNewEdgesSettled(ctx context.Context) error {
 	c := stage.cache
 	created := func(plan *stagedEdgeAddPlan[S]) bool { return plan.created }
 	if stage.storedAppend == nil || stage.overlapsStoredOwner || !c.usesSettledUnprojectedEdgeHeadersLocked() ||
