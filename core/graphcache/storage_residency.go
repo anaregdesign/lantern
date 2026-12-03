@@ -63,6 +63,7 @@ type storageResidency[S comparable, T any] struct {
 	materializedVertexFloors    materializedVertexFloors
 	graphSnapshotReplay         bool
 	sourceOrderVerified         atomic.Bool
+	topologyRequired            bool // Serving startup completed under the graph lock.
 	pending                     storageSweep[S]
 	structuralCursor            storageStructuralCursor[S]
 	maintenance                 func(func() error) error

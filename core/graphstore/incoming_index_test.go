@@ -70,6 +70,16 @@ func TestIncomingEdgeIndexOrdersHeadsAndCoStagesMutations(t *testing.T) {
 	defer after.Close()
 	readIncoming(t, rows, after, "a\x00", []EdgeKey[string]{updated})
 	readIncoming(t, rows, before, "a\x00", ordered[2:4])
+	if err := rows.CheckIncomingEdge(before.Snapshot, before.Generation, deleted); err != nil {
+		t.Fatalf("old cut incoming row: %v", err)
+	}
+	if err := rows.CheckIncomingEdge(after.Snapshot, after.Generation, updated); err != nil {
+		t.Fatalf("selected incoming row after header-only update: %v", err)
+	}
+	if err := rows.CheckIncomingEdge(after.Snapshot, after.Generation, deleted); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("missing incoming row = %v", err)
+	}
+
 	edge, found, err := rows.GetEdge(after.Snapshot, after.Generation, updated)
 	if err != nil || !found || edge.LastOrdinal != 9 {
 		t.Fatalf("updated Edge = %+v, %v, %v", edge, found, err)

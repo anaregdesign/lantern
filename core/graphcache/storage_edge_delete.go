@@ -14,6 +14,12 @@ import (
 type storedEdgeDeletes[S comparable] struct {
 	generation uint64
 	edits      map[EdgeKey[S]]storedEdgeDeleteEdit[S]
+	endpoints  map[S]storedEdgeDeleteDegree
+}
+
+type storedEdgeDeleteDegree struct {
+	before  graphstore.TopologyDegree
+	removed graphstore.TopologyDegree
 }
 
 type storedEdgeDeleteEdit[S comparable] struct {
@@ -34,6 +40,12 @@ func (tx *EdgeDeleteTransaction[S, T]) StorageEdgesPublished() {
 			continue
 		}
 		for _, endpoint := range [...]S{plan.key.Tail, plan.key.Head} {
+			if s.stored.endpoints != nil {
+				degree, found := s.stored.endpoints[endpoint]
+				if !found || degree.before != degree.removed {
+					continue
+				}
+			}
 			if expiry, retired := s.cache.retireIsolatedStoredEndpointLocked(endpoint); retired {
 				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
 			}
@@ -126,6 +138,63 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 	}
+	return s.planStoredDeleteTopology(ctx, view)
+}
+
+// Use the selected topology only for exact terminal changes. Repeated
+// request slots already share a plan and a retained Source keeps its bucket.
+func (s *stagedEdgeDelete[S, T]) planStoredDeleteTopology(ctx context.Context, view *graphstore.ReadView) error {
+	rows, snap, gen := s.cache.storage.rows, view.Snapshot, view.Generation
+	var endpoints map[S]storedEdgeDeleteDegree
+	var stats graphstore.TopologyStats
+	for _, plan := range s.plans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !s.stored.edits[plan.key].causal.before.present || plan.after != nil {
+			continue
+		}
+		if endpoints == nil {
+			var ready bool
+			var err error
+			stats, ready, err = rows.GetTopologyStats(snap, gen)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				if s.cache.storage.topologyRequired {
+					return fmt.Errorf("%w: selected topology lost its completion record", graphstore.ErrInvalidRow)
+				}
+				// Standalone bindings may stage a Delete before installation.
+				return ctx.Err()
+			}
+			endpoints = make(map[S]storedEdgeDeleteDegree)
+		}
+		if err := rows.CheckIncomingEdge(snap, gen, graphstore.EdgeKey[S](plan.key)); err != nil {
+			return err
+		}
+		tail := endpoints[plan.key.Tail]
+		tail.removed.Out++
+		endpoints[plan.key.Tail] = tail
+		head := endpoints[plan.key.Head]
+		head.removed.In++
+		endpoints[plan.key.Head] = head
+	}
+	for key, degree := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		before, err := rows.GetTopologyDegree(snap, gen, key)
+		if err != nil {
+			return err
+		}
+		if before.In < degree.removed.In || before.Out < degree.removed.Out || before.In > stats.Edges || before.Out > stats.Edges {
+			return fmt.Errorf("%w: terminal Edge edits differ from the selected topology degree", graphstore.ErrInvalidRow)
+		}
+		degree.before = before
+		endpoints[key] = degree
+	}
+	s.stored.endpoints = endpoints
 	return ctx.Err()
 }
 
@@ -154,6 +223,27 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 		return err
 	}
 	return s.cache.storage.withBorrowedEdgeFloorCut(ctx, snap, gen, func(view *graphstore.ReadView) error {
+		if s.stored.endpoints != nil {
+			ready, err := rows.HasTopologyStats(snap, gen)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				return fmt.Errorf("%w: selected topology lost its completion record", graphstore.ErrInvalidRow)
+			}
+			for key, degree := range s.stored.endpoints {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				before, err := rows.GetTopologyDegree(snap, gen, key)
+				if err != nil {
+					return err
+				}
+				if before != degree.before {
+					return fmt.Errorf("%w: Edge Delete topology preimage changed before publication", graphstore.ErrInvalidRow)
+				}
+			}
+		}
 		for _, plan := range s.plans {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -168,6 +258,11 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 				return fmt.Errorf("%w: Edge Delete causal preimage changed before publication", graphstore.ErrInvalidRow)
 			}
 			if edit.causal.before.present {
+				if s.stored.endpoints != nil && plan.after == nil {
+					if err := rows.CheckIncomingEdge(snap, gen, key); err != nil {
+						return err
+					}
+				}
 				if err := rows.StageSourceRemoval(ctx, snap, b, gen, edit.removal); err != nil {
 					return err
 				}

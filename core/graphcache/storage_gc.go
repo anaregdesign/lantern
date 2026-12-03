@@ -120,6 +120,7 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 	if err := c.finishStartupEdgeFloorRecoveryLocked(ctx); err != nil {
 		return c.onlineStorageError(ctx, err)
 	}
+	c.storage.topologyRequired = true
 	return nil
 }
 

@@ -34,6 +34,7 @@ type stagedEdgeDeletePlan[S comparable] struct {
 	after        *weight
 	causalBefore edgeCausalPreimage
 	causalEdited bool
+	touched      bool
 	tailID       vertexID
 	headID       vertexID
 	removedIndex bool
@@ -405,7 +406,9 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	c := s.cache
 	u := &s.undo
 	u.oldEdgeCount = c.edges.edgeCount
-	u.tailsBefore = make(map[vertexID]edgeHeadSet)
+	if s.stored == nil {
+		u.tailsBefore = make(map[vertexID]edgeHeadSet)
+	}
 	if c.edges.df != nil {
 		u.df = make(map[vertexID]stagedValue[int])
 	}
@@ -438,7 +441,9 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 		if plan.before == nil {
 			continue
 		}
-		u.tailsBefore[plan.tailID] = c.edges.tf[plan.tailID]
+		if u.tailsBefore != nil {
+			u.tailsBefore[plan.tailID] = c.edges.tf[plan.tailID]
+		}
 		if u.df != nil {
 			if _, seen := u.df[plan.headID]; !seen {
 				count, present := c.edges.df[plan.headID]
@@ -496,6 +501,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				if !deleted {
 					panic("graphcache: staged edge bucket drift")
 				}
+				plan.touched = true
 				if c.headByTail != nil {
 					index := c.headByTail[plan.tailID]
 					plan.removedIndex = true
@@ -509,6 +515,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 					defer c.edges.mu.Unlock()
 					c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
 				}()
+				plan.touched = true
 			}
 		}
 		s.stageEdgeFloorProjectionLocked(plan, after)
@@ -583,13 +590,29 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 		c.materializeOmittedEndpointLocked(endpoint.key, endpoint.expiration)
 	}
 	c.edges.mu.Lock()
-	// Reattach the original container before restoring touched bucket pointers.
-	for tailID, heads := range u.tailsBefore {
-		c.edges.tf[tailID] = heads
-	}
-	for _, plan := range s.plans {
-		if plan.before != nil {
-			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.before)
+	if s.stored == nil {
+		// Graph-first stages restore their original containers.
+		for tailID, heads := range u.tailsBefore {
+			c.edges.tf[tailID] = heads
+		}
+		for _, plan := range s.plans {
+			if plan.before != nil {
+				c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.before)
+			}
+		}
+	} else {
+		// A clean stored stage owns the exact touched buckets. Reinsert
+		// removed membership without retaining an old tail container.
+		for _, plan := range s.plans {
+			if !plan.touched {
+				continue
+			}
+			if plan.after == nil {
+				c.edges.insertBucketLocked(plan.tailID, plan.headID, plan.before)
+			} else {
+				c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.before)
+			}
+			plan.touched = false
 		}
 	}
 	for headID, old := range u.df {

@@ -59,6 +59,25 @@ func hasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool, error) {
 	return found, err
 }
 
+// CheckIncomingEdge verifies one retained pair's exact projection row.
+// The caller checks the primary and the topology completion record on this cut.
+func (r *Rows[K, V]) CheckIncomingEdge(snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) error {
+	_, incoming, err := r.edgeKeys(gen, key)
+	if err != nil {
+		return err
+	}
+	_, found, err := rowcodec.Read(snap, incoming, func(value []byte) (struct{}, error) {
+		if len(value) != 0 {
+			return struct{}{}, fmt.Errorf("%w: nonempty incoming Edge row", ErrInvalidRow)
+		}
+		return struct{}{}, nil
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("%w: retained Edge has no incoming row", ErrInvalidRow)
+	}
+	return err
+}
+
 // IncomingEdges visits the projected pairs for one exact head, ordered by
 // tail. It reads only keys. Check HasIncomingEdgeIndex on the same snapshot,
 // and use the primary rows to evaluate Edge liveness.
