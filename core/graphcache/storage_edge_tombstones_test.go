@@ -10,6 +10,81 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestEdgeStartupCensusRejectsSelectedFloorDrift(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0).UTC()
+	deadline := at.Add(time.Minute)
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	key := graphstore.EdgeKey[string]{Tail: "t", Head: "present"}
+	barrierOnly := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: "barrier"}
+	tombstoneOnly := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: "tombstone"}
+	barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+	tombstone := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+	oldD4 := graphstore.Floor{HLC: stamp(3), Expiration: deadline}
+	update := func(f func(uint64, graphstore.Writer) error) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			return f(gen, writer)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update(func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(4)}, graphstore.Source{HLC: stamp(4), Weight: 5}),
+			rows.PutFloor(w, gen, barrierOnly, graphstore.Floor{HLC: stamp(2)}),
+			rows.PutFloor(w, gen, tombstoneOnly, oldD4),
+			rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: stamp(2)}),
+			rows.PutFloor(w, gen, tombstone, oldD4),
+			rows.MarkSourceOrder(w, gen),
+		)
+	})
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	writeBarrier := func(ts hlc.Timestamp) {
+		t.Helper()
+		update(func(gen uint64, w graphstore.Writer) error {
+			return rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: ts})
+		})
+	}
+	writeBarrier(stamp(5))
+	if err := graph.CertifyStorageEdgeTombstones(ctx); !errors.Is(err, graphstore.ErrInvalidRow) || graph.appliedEdgeTombstoneWitness().Certified() {
+		t.Fatalf("startup certified a same-count D3 change: %v", err)
+	}
+	writeBarrier(stamp(2))
+	graph.edgeCausalIdentityCount++
+	if err := graph.CertifyStorageEdgeTombstones(ctx); !errors.Is(err, graphstore.ErrInvalidRow) || graph.appliedEdgeTombstoneWitness().Certified() {
+		t.Fatalf("startup certified an inconsistent causal count: %v", err)
+	}
+	graph.edgeCausalIdentityCount--
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := graph.CausalMetadataStats(); got.EdgeEntries != 3 || !got.OldestEdgeRetentionDeadline.Equal(deadline) {
+		t.Fatalf("recovered causal census = %+v", got)
+	}
+}
+
 func TestCertifiedEdgeTombstoneExpiryPreservesCausalUnion(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

@@ -62,7 +62,21 @@ type edgeCausalOverlay struct {
 
 type appliedEdgeCausalEdit struct {
 	edgeCausalOverlay
-	applied bool
+	settled   bool
+	elapsedD4 bool
+	applied   bool
+}
+
+func (r AppliedEdgeRemovals[S]) settledPreimage(key EdgeKey[S]) (edgeCausalPreimage, bool) {
+	edit, found := r.causal[key]
+	if !found || !edit.settled {
+		return edgeCausalPreimage{}, false
+	}
+	before := edit.before
+	if edit.elapsedD4 {
+		before.tombstone = tombstoneEntry{}
+	}
+	return before, true
 }
 
 // prepareAppliedEdgeCausalEditsLocked captures the exact storage predecessor
@@ -107,6 +121,7 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 		if err != nil {
 			return err
 		}
+		edit := appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}, settled: certified}
 		if certified {
 			applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
 			if applied.kind == appliedEdgeOwnedAbsence || applied.kind == appliedEdgeDirty {
@@ -115,8 +130,9 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 			if !applied.agreesWithCommitted(before.header, before.present) || !applied.matchesNormalized(before, now) {
 				return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
 			}
+			edit.elapsedD4 = applied.tombstone.ts == (hlc.Timestamp{}) && before.tombstone.ts != (hlc.Timestamp{})
 		}
-		owner.causal[key] = appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}}
+		owner.causal[key] = edit
 	}
 	return ctx.Err()
 }

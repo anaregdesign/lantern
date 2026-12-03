@@ -3,8 +3,10 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 )
 
 // CertifyStorageEdgeTombstones records the exact private startup cut after
@@ -26,9 +28,57 @@ func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) err
 		if !witness.Certified() {
 			return fmt.Errorf("%w: applied Edge has no certified tombstone projection", graphstore.ErrInvalidRow)
 		}
+		if err := c.verifyEdgeCausalCensusLocked(ctx, view); err != nil {
+			return err
+		}
 		c.storage.edgeD4.Store(&witness)
 		return nil
 	})
+}
+
+// verifyEdgeCausalCensusLocked checks both per-key projections and the
+// cardinality-independent usage that a storage-owning reader will rely on.
+func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, view *graphstore.ReadView) error {
+	var headers, barriers, tombstones, identities int
+	var usageBytes, deadlineBytes uint64
+	var oldest time.Time
+	for record, err := range c.storage.rows.EdgeCausalRecords(ctx, view.Rows()) {
+		if err != nil {
+			return err
+		}
+		key := EdgeKey[S](record.Key)
+		want := edgeCausalPreimage{
+			present: record.HeaderPresent, header: record.Header, barrier: record.Floors.Barrier,
+			tombstone: tombstoneEntry{ts: record.Floors.Tombstone.HLC, expiration: record.Floors.Tombstone.Expiration},
+		}
+		applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
+		if !applied.agreesWithCommitted(want.header, want.present) || !applied.edgeCausalPreimage.equal(want) {
+			return fmt.Errorf("%w: selected Edge differs from the recovered causal state", graphstore.ErrInvalidRow)
+		}
+		if want.present {
+			headers++
+		}
+		if want.barrier != (hlc.Timestamp{}) {
+			barriers++
+		}
+		if !want.tombstone.expiration.IsZero() {
+			tombstones++
+			deadlineBytes += edgeTombstoneEstimatedBytes(key)
+			if oldest.IsZero() || want.tombstone.expiration.Before(oldest) {
+				oldest = want.tombstone.expiration
+			}
+		}
+		if want.state().hasEdgeCausalIdentity() {
+			identities++
+			usageBytes += causalEdgeEstimatedBytes(key)
+		}
+	}
+	if headers != c.edges.count() || barriers != len(c.edgeCausalBarriers) || tombstones != c.edgeTombstoneDeadlines.Len() ||
+		identities != c.edgeCausalIdentityCount || usageBytes != c.edgeCausalUsageBytes || deadlineBytes != c.edgeTombstoneDeadlineBytes ||
+		!oldest.Equal(c.edgeTombstoneMinimumLocked()) {
+		return fmt.Errorf("%w: selected Edge differs from the recovered causal census", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 // AppliedTombstoneWitnesses collects independently acknowledged floor cuts.

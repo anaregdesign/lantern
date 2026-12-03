@@ -265,13 +265,17 @@ func (c *GraphCache[S, T]) accountEdgeTombstoneDeadlineLocked(key EdgeKey[S], be
 	if before.IsZero() == after.IsZero() {
 		return
 	}
-	bytes := causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
+	bytes := edgeTombstoneEstimatedBytes(key)
 	if after.IsZero() {
 		c.edgeTombstoneDeadlineBytes -= bytes
 	} else {
 		c.edgeTombstoneDeadlineBytes += bytes
 		c.updateEdgeCausalBytesHighWaterLocked()
 	}
+}
+
+func edgeTombstoneEstimatedBytes[S comparable](key EdgeKey[S]) uint64 {
+	return causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 }
 
 func (c *GraphCache[S, T]) edgeTombstoneMinimumLocked() time.Time {

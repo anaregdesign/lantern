@@ -156,6 +156,11 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 		if _, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), edge); !errors.Is(err, ErrInvalidRow) {
 			t.Fatalf("point preimage accepted missing Edge companion: %v", err)
 		}
+		for _, err := range rows.EdgeCausalRecords(ctx, view.Rows()) {
+			if !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("Edge causal census accepted missing companion: %v", err)
+			}
+		}
 		for _, err := range rows.VerifiedEdgeTombstones(ctx, view.Rows()) {
 			if !errors.Is(err, ErrInvalidRow) {
 				t.Fatalf("stream accepted missing Edge companion: %v", err)

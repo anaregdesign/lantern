@@ -24,6 +24,7 @@ type stagedEdgeDelete[S comparable, T any] struct {
 	expireAt time.Time
 	applied  bool
 	stored   *storedEdgeDeletes[S]
+	fallback AppliedEdgeRemovals[S]
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
@@ -255,7 +256,10 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	if stored {
 		err = stage.planStoredDeletes(ctx, keys, now)
 	} else {
-		err = stage.planCacheDeletes(keys, now)
+		err = stage.prepareFallbackCausalEditsLocked(ctx, keys, now)
+		if err == nil {
+			err = stage.planCacheDeletes(keys, now)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -288,7 +292,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 // A staged Delete owns only the retained buckets its accepted plans removed.
 // An accepted floor-only operation does not claim an unrelated primary row.
 func (stage *stagedEdgeDelete[S, T]) storageRemovals() storageRemovals[S] {
-	removals := storageRemovals[S]{edge: EdgeWritesWithoutRemovals[S]()}
+	removals := storageRemovals[S]{edge: stage.fallback}
 	if stage.cache.storage == nil {
 		return removals
 	}
@@ -300,11 +304,30 @@ func (stage *stagedEdgeDelete[S, T]) storageRemovals() storageRemovals[S] {
 	return removals
 }
 
+func (stage *stagedEdgeDelete[S, T]) plannedKeys() []EdgeKey[S] {
+	keys := make([]EdgeKey[S], 0, len(stage.plans))
+	for _, plan := range stage.plans {
+		keys = append(keys, plan.key)
+	}
+	return keys
+}
+
+func (stage *stagedEdgeDelete[S, T]) prepareFallbackCausalEditsLocked(ctx context.Context, keys []EdgeKey[S], now time.Time) error {
+	stage.fallback = EdgeWritesWithoutRemovals[S]()
+	return stage.cache.prepareAppliedEdgeCausalEditsLocked(ctx, keys, &stage.fallback, now)
+}
+
 func (stage *stagedEdgeDelete[S, T]) planCacheDeletes(keys []EdgeKey[S], now time.Time) error {
 	c, ts := stage.cache, stage.ts
 	byKey := make(map[EdgeKey[S]]*stagedEdgeDeletePlan[S], len(keys))
 	for i, key := range keys {
-		if !c.edgeWriteAllowedLockedAt(deleteWrite, key.Tail, key.Head, ts, now) {
+		var causal causalState
+		if before, settled := stage.fallback.settledPreimage(key); settled {
+			causal = before.state()
+		} else {
+			causal = c.edgeCausalStateLocked(key.Tail, key.Head)
+		}
+		if causal.transition(deleteWrite, ts, now) != installDelete {
 			continue
 		}
 		stage.outcomes[i].Accepted = true
@@ -480,6 +503,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 			}
 		}
 		c.applyEdgeCausalOverlayWithUndoLocked(plan.key, edgeCausalOverlay{before: before, after: after}, &s.undo.deadlines)
+		c.recordAppliedEdgeCausalEditLocked(plan.key, &s.fallback)
 	}
 	complete = true
 }
