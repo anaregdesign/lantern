@@ -456,3 +456,80 @@ func BenchmarkGetEdgeDetailVsSingleBatchContended(b *testing.B) {
 		})
 	}
 }
+
+func TestVisitStoredConnectedVerticesWithoutColdSlots(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 1}
+	vertex := graphstore.Vertex[string]{Value: "old", HLC: stamp}
+	before := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "a", vertex),
+			rows.PutVertex(w, gen, "b", graphstore.Vertex[string]{Value: "neighbor", HLC: stamp}),
+			putTestResetEdge(rows, w, gen, before, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !c.vertices.Detach("a") || !c.vertices.Detach("b") {
+		t.Fatal("fixture did not detach both connected descriptors")
+	}
+	if _, found, err := c.ReadVertex("a"); found || !errors.Is(err, ErrStoredVertexPutPreimage) || c.StorageError() != nil {
+		t.Fatalf("uncertified connected read: found=%t, err=%v, storage=%v", found, err, c.StorageError())
+	}
+	if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := c.ReadVertex("a"); err != nil || !found || value != "old" {
+		t.Fatalf("point read: value=%q, found=%t, err=%v", value, found, err)
+	}
+	var results []string
+	if err := c.VisitVertices(ctx, []string{"a", "missing", "b", "a"}, func(key, value string, found bool) {
+		if found != (key != "missing") {
+			t.Errorf("Visit(%q): unexpected presence %t", key, found)
+		}
+		if len(results) == 0 {
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutVertex(w, gen, "a", graphstore.Vertex[string]{Value: "new", HLC: stamp})
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		results = append(results, value)
+	}); err != nil || !slices.Equal(results, []string{"old", "", "neighbor", "old"}) {
+		t.Fatalf("Visit crossed its pin: results=%q, err=%v", results, err)
+	}
+	if value, found, err := c.ReadVertex("a"); err != nil || !found || value != "new" || c.vertices.Count() != 0 {
+		t.Fatalf("latest point read: value=%q, found=%t, err=%v, slots=%d", value, found, err, c.vertices.Count())
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		stale := graphstore.EdgeKey[string]{Tail: "b", Head: "a"}
+		return putTestResetEdge(rows, w, gen, stale, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := c.ReadVertex("a"); found || !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("connected read exposed a changed incidence: found=%t, err=%v", found, err)
+	}
+}

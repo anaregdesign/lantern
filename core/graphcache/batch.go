@@ -8,6 +8,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 )
@@ -1103,7 +1104,7 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLC(items []VertexIt
 // rejected item with unchanged meaning. ContribID dedup never contributes
 // here (that is AddEdgesWithExpirationContribHLC's separate count).
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp) (rejected int) {
-	rejected, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, nil, nil, nil, nil)
+	rejected, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, nil, nil, nil, nil, false)
 	return rejected
 }
 
@@ -1111,7 +1112,7 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 // exact result per item. All accepted items share one final-lock liveness sample.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S], ts hlc.Timestamp) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, outcomes, nil, nil, nil)
+	_, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, outcomes, nil, nil, nil, false)
 	return outcomes
 }
 
@@ -1120,7 +1121,7 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S]
 // overflow before changing either graph or retained causal state.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomesChecked(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putEdgesWithExpirationHLC(context.Background(), items, ts, true, outcomes, admission, nil, nil)
+	_, err := c.putEdgesWithExpirationHLC(context.Background(), items, ts, true, outcomes, admission, nil, nil, false)
 	return outcomes, err
 }
 
@@ -1134,14 +1135,25 @@ type EdgePutStorageEffects[S comparable] struct {
 // PutEdgesCapturingStorageEffects also returns the physical effects of the
 // accepted Put batch, sampled under the same lock as its outcomes.
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
+	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, false)
+}
+
+// PutEdgesCapturingStorageEffectsOnCleanCut also qualifies protected
+// endpoints on the committed Edge preimage. The serving caller excludes
+// other publications and proves no graph-first effect is awaiting repair.
+func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnCleanCut(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
+	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, true)
+}
+
+func (c *GraphCache[S, T]) captureEdgePutStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict, clean bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
 	outcomes := make([]PutOutcome, len(items))
 	effects := EdgePutStorageEffects[S]{Removals: EdgeWritesWithoutRemovals[S]()}
 	effects.Removals.floorOwner = &edgeFloorPublication{}
-	_, err := c.putEdgesWithExpirationHLC(ctx, items, ts, strict, outcomes, admission, &effects.EndpointRevivals, &effects.Removals)
+	_, err := c.putEdgesWithExpirationHLC(ctx, items, ts, strict, outcomes, admission, &effects.EndpointRevivals, &effects.Removals, clean)
 	return outcomes, effects, err
 }
 
-func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission, revivals *EdgeEndpointRevivals[S], removals *AppliedEdgeRemovals[S]) (rejected int, err error) {
+func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission, revivals *EdgeEndpointRevivals[S], removals *AppliedEdgeRemovals[S], clean bool) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -1152,19 +1164,29 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 		defer c.publicationGate.Unlock()
 	}
 	now := c.applicationTime()
-	omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
-	if err != nil {
-		return 0, err
-	}
-	if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
-		return 0, err
+	var omitted omittedEdgeEndpoints[S]
+	var prepare func(*graphstore.ReadView) error
+	if clean && c.qualifiesStoredProtectedEdgePutLocked(items) {
+		prepare = func(view *graphstore.ReadView) error {
+			var err error
+			removals.protectedEndpoints, omitted, err = c.prepareStoredProtectedEdgePutEndpointsLocked(ctx, view, items, now, admission)
+			return err
+		}
+	} else {
+		omitted, err = c.prepareOmittedEdgeEndpointsLocked(items)
+		if err != nil {
+			return 0, err
+		}
+		if err := c.validateEdgeEndpointsFromPlanLocked(items, now, admission, omitted); err != nil {
+			return 0, err
+		}
 	}
 	if removals != nil && c.storage != nil {
 		keys := make([]EdgeKey[S], 0, len(items))
 		for _, item := range items {
 			keys = append(keys, EdgeKey[S]{Tail: item.Tail, Head: item.Head})
 		}
-		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
+		if err := c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, removals, prepare); err != nil {
 			return 0, err
 		}
 	}

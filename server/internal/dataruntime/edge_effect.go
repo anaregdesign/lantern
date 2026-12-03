@@ -149,6 +149,12 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if s.receiptCommitFaulted {
 		return nil, nil, err
 	}
+	// The rejected endpoint proof never authorized the staged Add. Let
+	// its deferred Abort restore the graph before a fresh attempt.
+	var refused *mutationlog.DefiniteWALAbort
+	if errors.As(err, &refused) && errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) {
+		return nil, nil, err
+	}
 	scoped := !s.runtime.ReceiptsEnabled()
 	if retainErr := stage.RetainStoredEdgeAppend(scoped); retainErr != nil {
 		s.markReceiptCommitFaultLocked()
@@ -204,6 +210,9 @@ func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Ve
 
 func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
+		if !s.snapshotInstallFaulted && !s.receiptCommitFaulted && s.cleanStoredGraphLocked() == graph {
+			return graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, ts, admission, strict)
+		}
 		return graph.PutEdgesCapturingStorageEffects(ctx, items, ts, admission, strict)
 	}
 	if strict {
@@ -580,13 +589,19 @@ func (s *Executor) checkPendingGraphFirstEdgeKeys(keys graphcache.StorageKeys[st
 		if !ok {
 			return false
 		}
+		conflictsOnEndpoints := !pointDelete && !prior.SkipImplicitVertices
+		if put, ok := op.(*graphPutEffectEnvelope); ok && put.edgeRemovals.HasProtectedEndpointPreimage() {
+			// A disjoint protected Edge leaves the original Vertex proof
+			// valid. An implicit Edge could create or revive that Vertex.
+			conflictsOnEndpoints = conflictsOnEndpoints || !pointDelete && !keys.SkipImplicitVertices
+		}
 		return slices.ContainsFunc(prior.Edges, func(key graphcache.EdgeKey[string]) bool {
 			if matchEdge(key) {
 				return true
 			}
 			_, tail := vertices[key.Tail]
 			_, head := vertices[key.Head]
-			if !prior.SkipImplicitVertices && !pointDelete {
+			if conflictsOnEndpoints {
 				_, tail = endpoints[key.Tail]
 				_, head = endpoints[key.Head]
 			}

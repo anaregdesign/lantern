@@ -13,11 +13,13 @@ import (
 	"connectrpc.com/connect"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -692,5 +694,82 @@ func TestVertexPutReceiptMultiHopReconstructsOriginEffects(t *testing.T) {
 	barriers := c.cache.SnapshotCausalBarriers()
 	if len(barriers.Vertices) != 1 || barriers.Vertices[0].Key != "becomes-barrier" {
 		t.Fatalf("C causal barriers = %#v", barriers.Vertices)
+	}
+}
+
+func TestSparseReceiptVertexPutRollsBackDefiniteWALRefusal(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig("")
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	rt, executor := openTarpReceiptTestRuntimeWithStoragePolicy(t, t.TempDir(), cfg, true, true)
+	const key, peer = "connected", "neighbor"
+	original := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "original"}}
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{original, {Key: peer}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: key, Head: peer, Weight: 3}}}); err != nil {
+		t.Fatal(err)
+	}
+	live, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conditional := &pb.PutVerticesRequest{
+		IfAbsent:       true,
+		Vertices:       []*pb.Vertex{{Key: key}},
+		ReceiptContext: publicReceiptContext(t, rt, 0x71, 1),
+	}
+	got, err := executor.PutVertices(ctx, conditional)
+	if err != nil || !slices.Equal(got.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET}) {
+		t.Fatalf("conditional Receipt Put = %v, %v", got, err)
+	}
+
+	input := &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{
+			{Key: key, Expiration: timestamppb.New(time.Now().Add(-time.Hour))},
+			{Key: key, Value: &pb.Vertex_String_{String_: "replacement"}},
+		},
+		ReceiptContext: publicReceiptContext(t, rt, 0x72, 2),
+	}
+	stage := rt.tarp.stage
+	refusal := errors.New("definite test WAL refusal")
+	called := false
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, writer graphstore.Writer,
+		keys graphcache.StorageKeys[string], operation graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, writer, keys, operation); err != nil {
+			return err
+		}
+		called = true
+		return &tarp.OpError{Operation: "test Receipt WAL", Outcome: tarp.NotApplied, Err: refusal}
+	}
+	seq := executor.LocalSeq(cfg.NodeID)
+	res, err := executor.PutVertices(ctx, input)
+	rt.tarp.stage = stage
+	if res != nil || !called || !errors.Is(err, refusal) || executor.LocalSeq(cfg.NodeID) != seq ||
+		rt.ReceiptStats().Entries != 1 || rt.graph.VertexCount() != 2 {
+		t.Fatalf("definite refusal changed the certified cut: response=%v called=%t err=%v receipts=%+v", res, called, err, rt.ReceiptStats())
+	}
+	before, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+	if err != nil || !proto.Equal(before.GetVertex(), live.GetVertex()) {
+		t.Fatalf("failed Receipt Put lost its old Vertex: %v, %v", before, err)
+	}
+
+	wanted := []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_EXPIRED, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}
+	res, err = executor.PutVertices(ctx, input)
+	if err != nil || !slices.Equal(res.GetOutcomes(), wanted) || executor.LocalSeq(cfg.NodeID) != seq+1 {
+		t.Fatalf("retry did not publish duplicate outcomes once: %v, %v", res, err)
+	}
+	result, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+	if err != nil || result.GetVertex().GetString_() != "replacement" || rt.graph.VertexCount() != 2 {
+		t.Fatalf("receipt retry changed Vertex ownership: %v, %v", result, err)
+	}
+	res, err = executor.PutVertices(ctx, input)
+	if err != nil || !slices.Equal(res.GetOutcomes(), wanted) || executor.LocalSeq(cfg.NodeID) != seq+1 {
+		t.Fatalf("durable Receipt replay changed the original outcomes: %v, %v", res, err)
 	}
 }

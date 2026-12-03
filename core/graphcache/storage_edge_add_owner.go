@@ -160,6 +160,10 @@ func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {
 // expiry edits. A newly created implicit Vertex can be owned independently
 // when its physical preimage is absent and its original deadline is retained.
 func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
+	protected := s.storedAppend.protectedEndpoints
+	if protected != nil && len(s.vertex.keys) != 0 {
+		return
+	}
 	var endpoints map[S]time.Time
 	if len(s.vertex.keys) != 0 {
 		var view *graphstore.ReadView
@@ -204,7 +208,20 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 			slices.ContainsFunc(bucket.sources, func(row storedEdgeAppendSource) bool { return row.before != nil }) {
 			return
 		}
-		if bucket.create {
+		if protected != nil {
+			// The same-cut proof qualified this Edge-only effect before
+			// Apply changed the topology. Its typed retry writes no endpoint
+			// and does not require the historical liveness to remain true.
+			if !bucket.edgeOnly {
+				return
+			}
+			for _, key := range [...]S{bucket.plan.key.Tail, bucket.plan.key.Head} {
+				proof, checked := protected[key]
+				if !checked || proof.ownedAbsence {
+					return
+				}
+			}
+		} else if bucket.create {
 			for _, key := range [...]S{bucket.plan.key.Tail, bucket.plan.key.Head} {
 				if _, owned := endpoints[key]; owned {
 					continue
@@ -219,7 +236,7 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 	token := &storedEdgeAddOwnership{}
 	// A mixed owner must keep every bucket repairable from its first
 	// rejection. A later peer may touch only one member of its row group.
-	token.isolated.Store(createsSharedHeader || len(s.storedAppend.buckets) > 1 || len(endpoints) != 0)
+	token.isolated.Store(protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 || len(endpoints) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
 	s.storedOwner.endpoints = endpoints
 }

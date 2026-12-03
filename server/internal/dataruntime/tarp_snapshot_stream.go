@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	"connectrpc.com/connect"
@@ -58,10 +57,12 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			_ = view.Close()
 		}
 	}()
-	var origins []OriginState
 	var header pb.SnapshotHeader
 	header.Format = format
 	header.NamespaceFormat = s.namespaceFormat
+	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+		header.ReceiptMetadata = &pb.SnapshotReceiptMetadata{}
+	}
 	err = owner.withExclusiveCommittedView(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -88,10 +89,14 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 				return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
 			}
 			header.CutoffSeqPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
-			if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-				// Receipt also includes the exact origin HLC in its signed
-				// evidence and checks Graph causal bounds against it.
-				origins = append(origins, origin)
+			if metadata := header.GetReceiptMetadata(); metadata != nil {
+				// The certified scan is in Origin order. Build the final wire
+				// evidence directly from the same pin as the graph body.
+				metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{
+					Origin:  append([]byte(nil), origin.Origin[:]...),
+					LastSeq: origin.LastSeq,
+					LastHlc: prototime.EncodeHLC(origin.LastHLC),
+				})
 			}
 			return nil
 		}); err != nil {
@@ -112,7 +117,8 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		ts := s.clock.Now()
 		header.CutoffHlc = prototime.EncodeHLC(ts)
 		if reserve != nil {
-			return reserve(local, maps.Clone(header.CutoffSeqPerOrigin), owner.publicationFaultCh)
+			// openSnapshotTail copies the borrowed sequence map into its owner.
+			return reserve(local, header.CutoffSeqPerOrigin, owner.publicationFaultCh)
 		}
 		return nil
 	})
@@ -130,11 +136,11 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err != nil {
 			return err
 		}
-		if activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer, origins); err != nil {
+		if activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer); err != nil {
 			return err
 		}
 		cutoff := hlcFromProto(header.CutoffHlc)
-		originLast, err := validateReceiptSnapshotOrigins(&header, origins, cutoff)
+		originLast, _, err := validateReceiptSnapshotWireOrigins(&header, cutoff, false)
 		if err != nil {
 			return err
 		}

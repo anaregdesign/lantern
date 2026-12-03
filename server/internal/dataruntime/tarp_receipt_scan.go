@@ -7,14 +7,12 @@ import (
 	"errors"
 	"iter"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
-	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -352,11 +350,12 @@ func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptSer
 	return active, retired, identity, err
 }
 
-func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter, origins []OriginState) (tarpActiveReceiptWitness, error) {
-	metadata := &pb.SnapshotReceiptMetadata{ActivePolicy: receiptSnapshotPolicy(t.policies[t.cut.epoch], t.cut.policy), ClockHighWaterUnixMs: uint64(t.cut.highWater)}
-	for _, o := range origins {
-		metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{Origin: slices.Clone(o.Origin[:]), LastSeq: o.LastSeq, LastHlc: prototime.EncodeHLC(o.LastHLC)})
-	}
+// prepareFrames adds Receipt policy and counts to the header whose wire Origin
+// section was already filled by the certified pinned scan.
+func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter) (tarpActiveReceiptWitness, error) {
+	metadata := header.ReceiptMetadata
+	metadata.ActivePolicy = receiptSnapshotPolicy(t.policies[t.cut.epoch], t.cut.policy)
+	metadata.ClockHighWaterUnixMs = uint64(t.cut.highWater)
 	witness, err := t.scanAt(ctx, t.cut.highWater, nil, func(_ mutationreceipt.Epoch, rec mutationreceipt.Receipt) error {
 		_, err := t.frame(rec)
 		return err
@@ -372,7 +371,7 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 		return tarpActiveReceiptWitness{}, errTarpReceiptIndex
 	}
 	footer.ActiveReceiptCount = witness.active.count
-	footer.OriginCount = uint64(len(origins))
+	footer.OriginCount = uint64(len(metadata.OriginCutoffs))
 	for _, epoch := range t.retired {
 		count := witness.retired[epoch]
 		if count == 0 {
@@ -387,7 +386,6 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 		footer.RetiredReceiptCount += count
 		footer.RetiredEpochCount++
 	}
-	header.ReceiptMetadata = metadata
 	return witness.active, ValidateReceiptSnapshotFrame(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}})
 }
 

@@ -59,8 +59,18 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 			}
 			key = c.dict.canonicalKey(key)
 		} else {
-			if clocked || !c.isolatedVertexLocked(key) || !c.storage.omitsFiniteIsolatedVertices && !row.Vertex.Expiration.IsZero() {
+			if clocked || !c.storage.omitsFiniteIsolatedVertices && !row.Vertex.Expiration.IsZero() {
 				return nil, c.storage.fence(fmt.Errorf("%w: ineligible omitted Vertex before GraphOnly replay", graphstore.ErrInvalidRow))
+			}
+			// The paired row walk proves the payload and expiration. For
+			// a connected slot miss, also prove that its incidence and
+			// applied floors still belong to this committed cut before
+			// constructing the private legacy replay descriptor.
+			if !c.isolatedVertexLocked(key) {
+				if err := c.checkConnectedVertexReadLocked(ctx, view, key); err != nil {
+					return nil, err
+				}
+				key = c.dict.canonicalKey(key)
 			}
 			if _, err := c.storage.rows.DecodeVertexBytes(key, row.Vertex); err != nil {
 				return nil, c.onlineStorageError(ctx, err)

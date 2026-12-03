@@ -136,6 +136,12 @@ func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now 
 func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *DB, now time.Time,
 	check func(ExpiryEffects[K]) error, observe func(ExpiryEffects[K]),
 ) error {
+	var checkWriter func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error
+	if check != nil {
+		checkWriter = func(_ uint64, _ *tarp.Snapshot, effects ExpiryEffects[K]) error {
+			return check(effects)
+		}
+	}
 	var cursor ExpiryCursor
 	for !cursor.Done() {
 		plan, err := r.DiscoverExpiryChunk(ctx, db, now, cursor)
@@ -143,7 +149,7 @@ func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *D
 			return err
 		}
 		var effects ExpiryEffects[K]
-		cursor, effects, _, err = r.reclaimExpiredChunk(ctx, db, now, plan, nil, check)
+		cursor, effects, _, err = r.reclaimExpiredChunk(ctx, db, now, plan, nil, checkWriter)
 		if err != nil {
 			return err
 		}
@@ -275,10 +281,10 @@ func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Conte
 }
 
 // ReclaimExpiredChunkChecked lets the serving owner check Edge effects on
-// the writer cut before its batch is applied. check must be read-only and can
-// run more than once if UpdateRows spools the batch.
+// the writer cut before its batch is applied. The borrowed snapshot is only
+// valid during check. Check must be read-only and may run again on a spooled batch.
 func (r *Rows[K, V]) ReclaimExpiredChunkChecked(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected TombstoneWitnesses, check func(ExpiryEffects[K]) error,
+	expected TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if expected.Certified() {
 		return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, check)
@@ -287,7 +293,7 @@ func (r *Rows[K, V]) ReclaimExpiredChunkChecked(ctx context.Context, db *DB, now
 }
 
 func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected *TombstoneWitnesses, check func(ExpiryEffects[K]) error,
+	expected *TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if !plan.Pending() {
 		var unchanged TombstoneWitnesses
@@ -325,7 +331,7 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 			}
 		}
 		if check != nil {
-			if err := check(effects); err != nil {
+			if err := check(gen, snap, effects); err != nil {
 				return err
 			}
 		}

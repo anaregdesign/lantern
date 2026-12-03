@@ -237,7 +237,7 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 		if m.stored {
 			checkedVertices = before // readStoredPreimagesLocked verified these on cut.
 		}
-		if err := edges.planStoredEdgeAppend(m.ctx, m.edges, ts, vertex.applicationTime, nil, cut, checkedVertices); err != nil {
+		if err := edges.planStoredEdgeAppend(m.ctx, m.edges, ts, vertex.applicationTime, nil, cut, checkedVertices, false); err != nil {
 			return err
 		}
 		if m.stored {

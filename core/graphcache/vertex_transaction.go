@@ -47,6 +47,15 @@ func (c *GraphCache[S, T]) BeginVertexPutContext(
 	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageExactCommitted, nil, admission)
 }
 
+// BeginStoredVertexPutContext stages a local Put whose clean storage cut
+// may contain connected Vertex rows without resident descriptors. The
+// serving publisher excludes unapplied WALs through staging and publication.
+func (c *GraphCache[S, T]) BeginStoredVertexPutContext(
+	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission,
+) (*VertexPutTransaction[S, T], error) {
+	return c.beginVertexPut(ctx, items, ts, ifAbsent, true, vertexPreimageExactConnected, nil, admission)
+}
+
 // BeginVertexPutInAppliedViewContext stages a local Put against the applied
 // graph. The serving publisher uses this view while already-applied peer
 // effects wait for their original WAL publication.
@@ -199,7 +208,7 @@ func (c *GraphCache[S, T]) beginVertexPut(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if local && view == vertexPreimageExactCommitted && mixed == nil && c.supportsStagedVertexTerminalLocked() {
+		if local && view.exactCommitted() && mixed == nil && c.supportsStagedVertexTerminalLocked() {
 			capture = &cut
 		}
 		var before map[S]storedVertexBefore

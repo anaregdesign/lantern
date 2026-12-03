@@ -119,6 +119,146 @@ func TestStandaloneBoundVertexReplayRejectsOlderColdEffects(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyLegacyReplayQualifiesOmittedConnectedVertices(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0).UTC()
+	initial := hlc.Timestamp{WallNs: 20}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	originalTail := graphstore.Vertex[string]{Value: "original", HLC: initial}
+	originalHead := graphstore.Vertex[string]{Value: "head", HLC: initial, Expiration: at.Add(time.Hour)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(writer, gen, key.Tail, originalTail),
+			rows.PutVertex(writer, gen, key.Head, originalHead),
+			putTestResetEdge(rows, writer, gen, key, graphstore.Edge{HLC: initial}, graphstore.Source{HLC: initial, Weight: 3}),
+			rows.MarkSourceOrder(writer, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.vertices.Detach(key.Tail) || !graph.vertices.Detach(key.Head) {
+		t.Fatal("test requires both connected slots to be omitted")
+	}
+	sparse := graph.vertices
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); !errors.Is(err, ErrStoredVertexPutPreimage) ||
+		graph.vertices != sparse || graph.storage.graphSnapshotReplay {
+		t.Fatalf("uncertified preparation replaced the sparse projection: %v", err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	if err := graph.BeginStorageGraphSnapshotReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dense := graph.vertices
+	if dense == sparse || dense.Count() != 2 || graph.VertexCount() != 2 {
+		t.Fatal("qualified preparation did not construct the two private descriptors")
+	}
+	replay, err := graph.BeginStoredSnapshotVertexReplay(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := hlc.Timestamp{WallNs: 10}
+	newer := hlc.Timestamp{WallNs: 30}
+	const updated = "updated head"
+	if err := errors.Join(
+		replay.Put(key.Tail, "stale", time.Time{}, older),
+		replay.Put(key.Head, updated, originalHead.Expiration, newer),
+		replay.Close(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	cutoff, err := graph.WriteGraphOnlyReplayStorageGeneration(ctx, rows, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("selector refused replay generation")
+	none, selected, err := target.PublishAndPinSealedGraph(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return refused })
+	stage.Abort()
+	if none != nil || selected || !errors.Is(err, refused) || graph.vertices != dense || !graph.storage.graphSnapshotReplay {
+		t.Fatalf("refused selector changed the replay projection: %v/%t/%v", none, selected, err)
+	}
+	stage, err = projection.Begin(graph, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
+	if err != nil || !selected {
+		t.Fatalf("selector retry: %t/%v", selected, err)
+	}
+	if err := stage.CompletePinned(ctx, view, nil); err != nil {
+		t.Fatal(err)
+	}
+	if graph.storage.graphSnapshotReplay || graph.vertices.Count() != 2 || graph.VertexCount() != 2 {
+		t.Fatal("selection did not leave a valid serving projection")
+	}
+	check := func(view *graphstore.ReadView, head graphstore.Vertex[string]) {
+		t.Helper()
+		for endpoint, want := range map[string]graphstore.Vertex[string]{key.Tail: originalTail, key.Head: head} {
+			if got, present, err := rows.GetVertex(view.Snapshot, view.Generation, endpoint); err != nil || !present || got != want {
+				t.Fatalf("Vertex %q = %+v/%t/%v, want %+v", endpoint, got, present, err, want)
+			}
+		}
+		if row, present, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || !present || row.HLC != initial {
+			t.Fatalf("retained Edge = %+v/%t/%v", row, present, err)
+		}
+	}
+	check(old, originalHead)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		check(view, graphstore.Vertex[string]{Value: updated, HLC: newer, Expiration: originalHead.Expiration})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSparseGraphOnlyLegacyReplaySelectsCompactProjection(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

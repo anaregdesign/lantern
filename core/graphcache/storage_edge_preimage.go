@@ -118,6 +118,12 @@ func (c *GraphCache[S, T]) edgeAdmissionStateLocked(key EdgeKey[S], owner *Appli
 // before a graph-first operation can mutate the resident bucket and floors.
 func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S],
+) error {
+	return c.prepareAppliedEdgeCausalEditsOnCutLocked(ctx, keys, owner, nil)
+}
+
+func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsOnCutLocked(
+	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], prepare func(*graphstore.ReadView) error,
 ) (err error) {
 	if owner == nil || c.storage == nil || len(keys) == 0 {
 		return nil
@@ -135,12 +141,18 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 	defer func() {
 		if closeErr := view.Close(); closeErr != nil {
 			err = c.storage.fence(errors.Join(err, closeErr))
-		} else if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		} else if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) &&
+			!errors.Is(err, ErrEdgeEndpointNotLive) && !errors.Is(err, ErrStoredVertexPutPreimage) && !errors.Is(err, ErrStoredVertexAbsencePending) {
 			err = c.storage.fence(err)
 		}
 	}()
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 		return err
+	}
+	if prepare != nil {
+		if err := prepare(view); err != nil {
+			return err
+		}
 	}
 	owner.lineage = view.Lineage()
 	owner.causal = make(map[EdgeKey[S]]appliedEdgeCausalEdit, len(keys))
@@ -158,6 +170,11 @@ func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
 		before, err := readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key))
 		if err != nil {
 			return err
+		}
+		if owner.protectedEndpoints != nil && !before.present {
+			if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[S](key)); err != nil {
+				return err
+			}
 		}
 		edit := appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}, settled: certified}
 		if certified {
@@ -200,6 +217,11 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 		if view.Lineage() != owner.lineage {
 			return graphstore.ErrGenerationChanged
 		}
+		if owner.protectedEndpoints != nil {
+			if err := c.checkStoredProtectedEdgePutEndpoints(ctx, rows, view, keys, owner.protectedEndpoints); err != nil {
+				return err
+			}
+		}
 		for key := range keys {
 			edit, found := owner.causal[key]
 			if !found || !edit.applied {
@@ -222,6 +244,11 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 			}
 			if !before.equal(edit.before) {
 				return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+			}
+			if owner.protectedEndpoints != nil && !before.present {
+				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
+					return err
+				}
 			}
 			if owner.preservesFloors {
 				continue

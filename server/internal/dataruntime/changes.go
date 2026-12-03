@@ -63,6 +63,54 @@ func changeGapError() error {
 	return connect.NewError(connect.CodeFailedPrecondition, errors.New("authorized cache rebootstrap required"))
 }
 
+// readChangeStartAtCut borrows the same publication cut that will register
+// the subscription. Bootstrap owns its cursor positions directly. Resume
+// checks only retained prefixes while the certified Origin rows pass by.
+func (h *ChangeService) readChangeStartAtCut(ctx context.Context, bootstrap bool, next map[string]uint64) (uint64, map[string]uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, graphReadError(err)
+	}
+	last, _ := h.svc.log.LastSeq()
+	fromLocal := last + 1
+	var check func(string, uint64) error
+	var admissionErr error
+	switch {
+	case last == math.MaxUint64:
+		admissionErr = changeGapError()
+	case bootstrap:
+		next = make(map[string]uint64)
+		check = func(origin string, seq uint64) error {
+			if seq == math.MaxUint64 {
+				return changeGapError()
+			}
+			next[origin] = seq + 1
+			return nil
+		}
+	default:
+		fromLocal, check, admissionErr = prepareRetainedResume(next, h.svc.log.RetainedEntries(), fromLocal)
+	}
+
+	// A replay gap or cursor overflow cannot mask an unreadable Origin
+	// frontier. Complete the proof, including its count and root.
+	count := 0
+	if err := visitOriginsAtCut(ctx, h.svc, func(state OriginState) error {
+		if count == maxChangeOrigins {
+			return changeGapError()
+		}
+		count++
+		if admissionErr == nil {
+			admissionErr = check(hex.EncodeToString(state.Origin[:]), state.LastSeq)
+		}
+		return nil
+	}); err != nil {
+		return 0, nil, err
+	}
+	if admissionErr != nil {
+		return 0, nil, admissionErr
+	}
+	return fromLocal, next, nil
+}
+
 // Watch streams authorized changes using a transport-neutral sender.
 func (h *ChangeService) Watch(ctx context.Context, req *pb.WatchChangesRequest, stream Sender[pb.WatchChangesResponse]) error {
 	return h.watch(ctx, req, stream)
@@ -115,45 +163,10 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 	var openErr error
 	err = h.svc.withReplicationSubscribeCut(func(generation <-chan struct{}) {
 		fault = generation
-		frontier := make(map[string]uint64)
-		openErr = visitOriginsAtCut(ctx, h.svc, func(state OriginState) error {
-			if len(frontier) == maxChangeOrigins {
-				return changeGapError()
-			}
-			frontier[hex.EncodeToString(state.Origin[:])] = state.LastSeq
-			return nil
-		})
+		var fromLocal uint64
+		fromLocal, next, openErr = h.readChangeStartAtCut(ctx, req.GetBootstrap(), next)
 		if openErr != nil {
 			return
-		}
-		last, _ := h.svc.log.LastSeq()
-		if last == math.MaxUint64 {
-			openErr = changeGapError()
-			return
-		}
-		fromLocal := last + 1
-		if req.GetBootstrap() {
-			next = make(map[string]uint64, len(frontier))
-			for origin, seq := range frontier {
-				if seq == math.MaxUint64 {
-					openErr = changeGapError()
-					return
-				}
-				next[origin] = seq + 1
-			}
-		} else {
-			fromLocal, openErr = retainedResumeStart(next, h.svc.log.RetainedEntries(), fromLocal, func(visit func(string, uint64) error) error {
-				for origin, last := range frontier {
-					if err := visit(origin, last); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			if openErr != nil {
-				openErr = changeGapError()
-				return
-			}
 		}
 		// No policy, projection or value lookup inside dispatcher's subsMu.
 		entries, cancel, openErr = h.svc.log.Subscribe(fromLocal)

@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -84,7 +85,7 @@ func (c *GraphCache[S, T]) prepareOmittedEdgeEndpointsLocked(items []EdgeItem[S]
 				}
 				omitted = make(omittedEdgeEndpoints[S])
 			}
-			row, present, err := c.readOmittedVertexLocked(view, key, nil, c.storage.omitsFiniteIsolatedVertices)
+			row, present, err := c.readOmittedVertexLocked(context.Background(), view, key, nil, false)
 			if err != nil {
 				return nil, c.storage.fence(err)
 			}

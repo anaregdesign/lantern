@@ -421,7 +421,13 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 	})
 	reject := errors.New("applied Edge no longer owns the preimage")
 	revision = db.head.revision
-	next, refused, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, now, edgePlan, TombstoneWitnesses{}, func(effects ExpiryEffects[string]) error {
+	next, refused, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, now, edgePlan, TombstoneWitnesses{}, func(gen uint64, snap *tarp.Snapshot, effects ExpiryEffects[string]) error {
+		if current, found, err := rows.GetSource(snap, gen, grew, id(8)); err != nil || !found || !current.Equal(renewed) {
+			t.Fatalf("writer snapshot lost the renewed Source: %+v/%t/%v", current, found, err)
+		}
+		if _, found, err := rows.GetEdge(snap, gen, gone); err != nil || !found {
+			t.Fatalf("writer snapshot did not precede its own staged removal: %t/%v", found, err)
+		}
 		if len(effects.Edges) != 1 || effects.Edges[0].Key != gone || effects.Edges[0].BarrierBefore != (hlc.Timestamp{}) || effects.Edges[0].BarrierAfter != old {
 			t.Fatalf("writer candidate did not carry the exact Edge preimage: %+v", effects)
 		}

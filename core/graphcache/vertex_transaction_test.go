@@ -2,13 +2,16 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestVertexPutTransactionConditionalResultAndCommit(t *testing.T) {
@@ -661,4 +664,163 @@ func TestVertexTransactionsNilClose(t *testing.T) {
 	var del *VertexDeleteTransaction[string, string]
 	del.Abort()
 	assertTransactionPanics(t, del.Commit)
+}
+
+func TestStoredVertexPutUsesCertifiedConnectedOmission(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	before := graphstore.Vertex[string]{
+		Value: "original", HLC: hlc.Timestamp{WallNs: 1}, Expiration: now.Add(time.Hour),
+	}
+	edge := graphstore.EdgeKey[string]{Tail: "connected", Head: "neighbor"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, edge.Tail, before),
+			rows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{Value: "neighbor", HLC: before.HLC}),
+			putTestResetEdge(rows, w, gen, edge, graphstore.Edge{HLC: before.HLC}, graphstore.Source{Weight: 1, HLC: before.HLC}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreReceiptStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Only the test detaches this connected slot. The Vertex count, physical
+	// rows, and Edge references continue to belong to the serving cut.
+	if !c.vertices.Detach(edge.Tail) {
+		t.Fatal("fixture had no connected descriptor")
+	}
+	item := VertexItem[string, string]{Key: edge.Tail, Value: "replacement", Expiration: now.Add(2 * time.Hour)}
+	stamp := hlc.Timestamp{WallNs: 2}
+	if tx, err := c.BeginStoredVertexPutContext(ctx, []VertexItem[string, string]{item}, stamp, true, nil); tx != nil ||
+		!errors.Is(err, ErrStoredVertexPutPreimage) || c.StorageError() != nil {
+		tx.Abort()
+		t.Fatalf("uncertified omission = %v, %v, fault=%v", tx, err, c.StorageError())
+	}
+	if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := original.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	checkVertex := func(value string, resident bool) {
+		t.Helper()
+		got, found, err := c.ReadVertex(edge.Tail)
+		_, _, present, cold := c.vertices.PeekResident(edge.Tail)
+		if err != nil || !found || got != value || present != resident || (present && !cold) || c.VertexCount() != 2 {
+			t.Fatalf("Vertex = %q/%t/%v, slot=%t/%t, count=%d", got, found, err, present, cold, c.VertexCount())
+		}
+	}
+	skip, err := c.BeginStoredVertexPutContext(ctx, []VertexItem[string, string]{item}, stamp, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := skip.Result().Outcomes
+	skip.Abort()
+	if !slices.Equal(outcomes, []PutOutcome{PutOutcomeConditionNotMet}) {
+		t.Fatalf("conditional Put did not see the omitted live row: %v", outcomes)
+	}
+	checkVertex(before.Value, false)
+	beforeCausal := c.CausalMetadataStats()
+
+	begin := func() *VertexPutTransaction[string, string] {
+		t.Helper()
+		tx, err := c.BeginStoredVertexPutContext(ctx, []VertexItem[string, string]{
+			{Key: edge.Tail, Expiration: now.Add(-time.Hour)}, item,
+		}, stamp, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result().Outcomes; !slices.Equal(got, []PutOutcome{PutOutcomeExpired, PutOutcomeAppliedAndLive}) ||
+			c.vertexCountLocked() != 2 {
+			t.Fatalf("duplicate expiry and replacement = %v, count=%d", got, c.vertexCountLocked())
+		}
+		return tx
+	}
+	scope := StorageKeys[string]{Vertices: []string{edge.Tail, edge.Tail}}
+	persist := func(tx *VertexPutTransaction[string, string], refusal error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+				return err
+			}
+			return refusal
+		})
+	}
+	rejected := errors.New("reject staged Vertex WAL")
+	tx := begin()
+	if err := persist(tx, &tarp.OpError{Operation: "test Vertex WAL", Outcome: tarp.NotApplied, Err: rejected}); !errors.Is(err, rejected) {
+		t.Fatalf("stage refused before the injected definite WAL failure: %v", err)
+	}
+	tx.Abort()
+	checkVertex(before.Value, false)
+	if stats := c.CausalMetadataStats(); stats != beforeCausal || c.VertexHLCCount() != 0 {
+		t.Fatalf("rollback changed the applied causal census: before=%+v after=%+v resident=%d", beforeCausal, stats, c.VertexHLCCount())
+	}
+
+	tx = begin()
+	if err := persist(tx, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx.StorageVerticesPublished(scope)
+	tx.Commit()
+	checkVertex(item.Value, true)
+	if stats := c.CausalMetadataStats(); stats.VertexEntries != beforeCausal.VertexEntries || c.VertexHLCCount() != 0 {
+		t.Fatalf("replacement changed the applied causal census: before=%+v after=%+v resident=%d", beforeCausal, stats, c.VertexHLCCount())
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, edge.Tail)
+		if err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+			t.Fatalf("ordinary Put changed Edge incidence: %+v, %v", degree, err)
+		}
+		was, found, err := rows.GetVertex(original.Snapshot, original.Generation, edge.Tail)
+		if err != nil || !found || was.Value != before.Value || was.HLC != before.HLC {
+			t.Fatalf("prior pin = %+v/%t/%v", was, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// An otherwise identical committed Vertex is insufficient when the
+	// stored incidence no longer matches the applied Edge dictionary.
+	if !c.vertices.Detach(edge.Tail) {
+		t.Fatal("successful publication left no cold descriptor")
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		reverse := graphstore.EdgeKey[string]{Tail: edge.Head, Head: edge.Tail}
+		return putTestResetEdge(rows, w, gen, reverse, graphstore.Edge{HLC: before.HLC}, graphstore.Source{Weight: 1, HLC: before.HLC})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = c.BeginStoredVertexPutContext(ctx, []VertexItem[string, string]{item}, hlc.Timestamp{WallNs: 3}, false, nil)
+	if tx != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
+		tx.Abort()
+		t.Fatalf("staged Put used unproved connected incidence: %v, %v", tx, err)
+	}
 }

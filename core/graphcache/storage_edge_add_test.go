@@ -15,6 +15,178 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
+	t.Run("committed", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, false) })
+	t.Run("graph-first", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, true) })
+}
+
+func testCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T, graphFirst bool) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 1}
+	start := time.Unix(100, 0).UTC()
+	now := start
+	tail := graphstore.Vertex[string]{Value: "tail value", HLC: stamp}
+	head := graphstore.Vertex[string]{Value: "head value", HLC: stamp, Expiration: start.Add(time.Hour)}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	dangling := EdgeKey[string]{Tail: key.Tail, Head: "missing"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, tail),
+			rows.PutVertex(w, gen, key.Head, head),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Tail}, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: key.Head, Head: key.Head}, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.vertices.Detach(key.Tail) || !graph.vertices.Detach(key.Head) {
+		t.Fatal("expected both retained endpoints to have cold slots before the test")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	items := []EdgeItem[string]{
+		{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 2, NoEndpointCreation: true},
+		{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 9, NoEndpointCreation: true},
+		{Tail: dangling.Tail, Head: dangling.Head, ContribID: ContribID{2}, Weight: 3, NoEndpointCreation: true},
+	}
+	addStamp := hlc.Timestamp{WallNs: 2}
+	requireLive := &WriteAdmission{RequireLiveEndpoints: true}
+	beginAdd := graph.BeginStoredEdgeAdd
+	if graphFirst {
+		beginAdd = graph.TryStoredEdgeAppend
+	}
+	now = head.Expiration
+	if tx, err := beginAdd(ctx, items[:1], addStamp, requireLive); !errors.Is(err, ErrEdgeEndpointNotLive) || tx != nil {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("local protected Add used an elapsed endpoint: %v/%v", tx, err)
+	}
+	checkApplied := func(accepted bool) {
+		t.Helper()
+		for _, endpoint := range []string{key.Tail, key.Head, dangling.Head} {
+			if _, _, resident, _ := graph.vertices.PeekResident(endpoint); resident {
+				t.Fatalf("protected Add promoted or revived %q", endpoint)
+			}
+		}
+		want := 2
+		if accepted {
+			want = 4
+		}
+		if graph.edges.count() != want || graph.vertexCountLocked() != 2 {
+			t.Fatal("protected Add lost a bucket or changed Vertex membership")
+		}
+	}
+	checkApplied(false)
+	begin := func() *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx, err := beginAdd(ctx, items, addStamp, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		want := EdgeAddOutcomes{{Accepted: true, Effective: 2}, {Effective: 2}, {Accepted: true, Effective: 3}}
+		if !slices.Equal(tx.Result(), want) || tx.stage.storedAppend == nil || len(tx.stage.storedAppend.protectedEndpoints) != 3 {
+			t.Fatalf("protected Add stage=%+v, want exact logical proof and %+v", tx.Result(), want)
+		}
+		return tx
+	}
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{key, dangling}, SkipImplicitVertices: true}
+	publish := func(tx *EdgeAddTransaction[string, string]) error {
+		return db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return tx.StoreRows(ctx, rows, snap, w, g, scope)
+		})
+	}
+	tx := begin()
+	checkApplied(true)
+	putHead := func(vertex graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, g, key.Head, vertex)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := head
+	changed.Expiration = now.Add(time.Hour)
+	putHead(changed)
+	var refusal *tarp.OpError
+	if err := publish(tx); !errors.Is(err, ErrProtectedEdgeAddEndpointChanged) ||
+		!errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &refusal) || refusal.Outcome != tarp.NotApplied {
+		t.Fatalf("protected Add published from obsolete endpoint evidence: %v", err)
+	}
+	tx.Abort()
+	checkApplied(false)
+	if graph.StorageError() != nil {
+		t.Fatal(graph.StorageError())
+	}
+	putHead(head)
+	tx = begin()
+	if err := publish(tx); err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(scope)
+	tx.Commit()
+	checkApplied(true)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for i, edge := range []EdgeKey[string]{key, dangling} {
+			id := graphstore.SourceID{ContribID: ContribID{byte(i + 1)}}
+			if got, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, id); err != nil || !found || got.Weight != float32(i+2) {
+				t.Fatalf("protected Add Source = %+v/%t/%v", got, found, err)
+			}
+			if _, found, err := rows.GetSource(old.Snapshot, old.Generation, edge, id); err != nil || found {
+				t.Fatalf("old pin observed protected Add: %t/%v", found, err)
+			}
+		}
+		if got, present, err := rows.GetVertex(view.Snapshot, view.Generation, key.Head); err != nil || !present || got != head {
+			t.Fatalf("protected Add changed its expired endpoint = %+v/%t/%v", got, present, err)
+		}
+		if _, present, err := rows.GetVertex(view.Snapshot, view.Generation, dangling.Head); err != nil || present {
+			t.Fatalf("protected Add created a dangling endpoint = %t/%v", present, err)
+		}
+		if got, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key.Tail); err != nil || got != (graphstore.TopologyDegree{In: 1, Out: 3}) {
+			t.Fatalf("protected Add tail degree = %+v/%v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStagedEdgeAddRejectsFloorCutDriftBeforeSourceWrite(t *testing.T) {
 	for _, mode := range []string{"stored", "fallback"} {
 		t.Run(mode, func(t *testing.T) {

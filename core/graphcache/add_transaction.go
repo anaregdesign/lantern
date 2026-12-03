@@ -179,12 +179,17 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{cache: c}
 		graphFirst := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOverPending
+		// An acknowledged Contribution Delete can still own a physical
+		// header outside the applied degree until its expired Sources drain.
+		settledGraphFirst := plan == edgeAddStoredAppend && c.storage.readsOmittedVertexSlots() &&
+			c.storage.topologyRequired && len(c.storage.contributionEdgeRetirements) == 0
+		logicalProtected := (plan == edgeAddCommittedView || settledGraphFirst) && c.supportsStoredProtectedAddEndpointsLocked(items)
 		if plan != edgeAddAppliedView && len(items) != 0 {
 			var err error
 			if plan == edgeAddStoredAppendOverPending {
 				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime)
 			} else {
-				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil)
+				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil, logicalProtected)
 			}
 			if err != nil {
 				unlockAll()
@@ -195,6 +200,10 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		if stage.storedAppend != nil {
 			committed = stage.storedAppend.endpoints
 		} else {
+			if logicalProtected {
+				unlockAll()
+				return nil, ErrStoredVertexPutPreimage
+			}
 			omitted, err := c.prepareOmittedEdgeEndpointsLocked(items)
 			if err != nil {
 				unlockAll()
