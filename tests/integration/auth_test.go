@@ -1318,6 +1318,7 @@ func TestAuth_OIDCScopedChangesRealConnect(t *testing.T) {
 	if len(valueFrame.Invalidations) != 1 || valueFrame.Invalidations[0].GetVertex().GetString_() != "visible" || valueFrame.Invalidations[0].GetVertex().GetKey() != "orders:1" {
 		t.Fatal("authorized local value projection", valueFrame)
 	}
+	valueResumed := open("values", pb.ChangeProjection_CHANGE_PROJECTION_VALUE, bytes.Clone(valueFrame.Cursor))
 	resumeCursor := append([]byte(nil), identityFrame.Cursor...)
 	_ = identityStream.Close()
 	resumed := open("identity", pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY, resumeCursor)
@@ -1339,6 +1340,11 @@ func TestAuth_OIDCScopedChangesRealConnect(t *testing.T) {
 			t.Fatal("explicit endpoint CDC", frame)
 		}
 	}
+	frame := nextVisible(valueResumed)
+	if len(frame.Invalidations) != 1 || frame.Invalidations[0].GetVertex().GetKey() != "orders:2" || len(frame.GetCursor()) == 0 {
+		t.Fatal("same-responder VALUE resume lost the exact current image or progress", frame)
+	}
+	_ = valueResumed.Close()
 	if _, err := f.data.PutEdges(ctx, securityWireRequest(writer, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "orders:1", Head: "orders:2", Weight: 3}, {Tail: "orders:1", Head: "orders:private:1", Weight: 99}}})); err != nil {
 		t.Fatal(err)
 	}

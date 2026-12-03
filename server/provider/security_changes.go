@@ -38,12 +38,15 @@ func (r *SecurityRuntime) changeHTTPHandler(svc *dataruntime.Executor, config da
 	}
 	const servicePath = "/" + graphv1connect.LanternChangeServiceName + "/"
 	options = append(options, rpcwire.StrictJSONHandlerOption(), connect.WithReadMaxBytes(watchChangesReadBytes), connect.WithSendMaxBytes(watchChangesSendBytes))
-	path, handler := r.publicRPCHandler(servicePath, func(_ string, options ...connect.HandlerOption) (string, http.Handler) {
+	path, handler := r.publicRPCHandler(servicePath, func(procedure string, options ...connect.HandlerOption) (string, http.Handler) {
 		if r.mode == "off" {
 			if ingress == nil {
 				ingress = newPublicDataAdmission(watchChangesReadBytes)
 			}
 			return servicePath, ingress.watchChangesHandler(changes, options...)
+		}
+		if r.output != nil && procedure == graphv1connect.LanternChangeServiceWatchChangesProcedure {
+			options = append(options, rpcwire.ResponseMaterializationOption(r.output.ResponseMaterialization))
 		}
 		return graphv1connect.NewLanternChangeServiceHandler(changes, options...)
 	}, options...)

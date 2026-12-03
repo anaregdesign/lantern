@@ -467,6 +467,7 @@ func TestCurrentPublicOutputDecodeRefusalTLSProtocols(t *testing.T) {
 func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T) {
 	o, p, server, _ := currentPublicOutputFixture(t)
 	const path = "/graph.v1.LanternService/GetVertices"
+	const streamPath = "/graph.v1.LanternChangeService/WatchChanges"
 	const operation = "X-Materialization-Operation"
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -477,19 +478,24 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 	// Leave room for both existing request reservations and only 1 KiB of
 	// further materialization on their shared HTTP/2 connection.
 	heldBytes := currentOutputPoolBytes - p.connectionCharge - 2*p.requestCharge - 1024
+	bind := func(ctx context.Context) (context.Context, error) {
+		ctx, admission, err := o.WithRequestCredential(ctx, authorityFakeCredentialProducer{})
+		if err != nil {
+			return nil, err
+		}
+		return ctx, admission.BindCurrentSelfOutput(ctx)
+	}
 	authenticate := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			ctx, admission, err := o.WithRequestCredential(ctx, authorityFakeCredentialProducer{})
+			ctx, err := bind(ctx)
 			if err != nil {
-				return nil, err
-			}
-			if err := admission.BindCurrentSelfOutput(ctx); err != nil {
 				return nil, err
 			}
 			return next(ctx, req)
 		}
 	})
-	handler := p.Wrap(p.Handler(func() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(path, p.Handler(func() http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
 			reserve := rpcwire.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
@@ -521,6 +527,29 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 			return connect.NewResponse(&pb.GetVerticesResponse{Vertices: []*pb.Vertex{{Key: "authenticated"}}}), nil
 		}, p.Options(connect.WithInterceptors(authenticate), rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
+	mux.Handle(streamPath, p.Handler(func() http.Handler {
+		return connect.NewServerStreamHandler(streamPath, func(ctx context.Context, _ *connect.Request[pb.WatchChangesRequest], stream *connect.ServerStream[pb.WatchChangesResponse]) error {
+			ctx, err := bind(ctx)
+			if err != nil {
+				return err
+			}
+			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			if reserve == nil {
+				return connect.NewError(connect.CodeInternal, errors.New("missing streaming request reservation"))
+			}
+			if err := reserve(512); err != nil {
+				return err
+			}
+			if err := stream.Send(&pb.WatchChangesResponse{Bootstrap: true, Cursor: []byte("before")}); err != nil {
+				return err
+			}
+			if err := reserve(2048); err != nil {
+				return err
+			}
+			return stream.Send(&pb.WatchChangesResponse{Cursor: []byte("after")})
+		}, p.Options(rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
+	}))
+	handler := p.Wrap(mux)
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() { finished <- r.Header.Get(operation) }()
 		handler.ServeHTTP(w, r)
@@ -531,6 +560,29 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 		req := connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"authenticated"}})
 		req.Header().Set(operation, mode)
 		return client.CallUnary(ctx, req)
+	}
+	watch := func(mode string, want connect.Code) {
+		t.Helper()
+		client := connect.NewClient[pb.WatchChangesRequest, pb.WatchChangesResponse](server.Client(), server.URL+streamPath, connect.WithGRPC())
+		req := connect.NewRequest(&pb.WatchChangesRequest{Bootstrap: true})
+		req.Header().Set(operation, mode)
+		stream, err := client.CallServerStream(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+		if !stream.Receive() || !stream.Msg().GetBootstrap() || string(stream.Msg().GetCursor()) != "before" {
+			t.Fatal("missing authorized bootstrap output", stream.Err())
+		}
+		if want != 0 {
+			if stream.Receive() || connect.CodeOf(stream.Err()) != want || !strings.Contains(stream.Err().Error(), "Vertex materialization") {
+				t.Fatal("refused stream materialization did not preserve terminal status", stream.Err())
+			}
+			return
+		}
+		if !stream.Receive() || string(stream.Msg().GetCursor()) != "after" || stream.Receive() || stream.Err() != nil {
+			t.Fatal("admitted stream did not complete both authorized frames", stream.Err())
+		}
 	}
 	waitReleased := func(mode string, wantActive int, wantBytes uint64) {
 		t.Helper()
@@ -573,6 +625,8 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 		t.Fatalf("second request bypassed the existing pool: %t/%v", response != nil, err)
 	}
 	waitReleased("refused", 1, p.requestCharge+heldBytes)
+	watch("stream refused", connect.CodeResourceExhausted)
+	waitReleased("stream refused", 1, p.requestCharge+heldBytes)
 	stopHold()
 	waitReleased("hold", 0, 0)
 	select {
@@ -584,6 +638,8 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 		t.Fatal(ctx.Err())
 	}
 	checkSuccess()
+	watch("stream admitted", 0)
+	waitReleased("stream admitted", 0, 0)
 	_, err := call(ctx, "detail")
 	var status *connect.Error
 	if !errors.As(err, &status) || status.Code() != connect.CodeFailedPrecondition || status.Message() != "exact detail" || len(status.Details()) != 1 {
