@@ -417,12 +417,13 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				// An omitted permanent endpoint can already be connected
-				// exclusively by durable headers. Its writer proof uses
-				// the original selected degree, independent of residency.
-				if c.storage.topologyRequired && c.retainDanglingEdgeHistory && kind == appliedVertexMissing &&
+				// Certified durable headers can own a permanent endpoint's
+				// incidence independently of the dangling-history policy.
+				// The writer must still prove the original selected degree.
+				settledTopology := c.usesSettledUnprojectedEdgeHeadersLocked()
+				if c.storage.topologyRequired && kind == appliedVertexMissing &&
 					before.present && before.meta.Expiration.IsZero() &&
-					(c.usesSettledUnprojectedEdgeHeadersLocked() || !c.isolatedVertexLocked(endpoint)) {
+					(settledTopology || c.retainDanglingEdgeHistory && !c.isolatedVertexLocked(endpoint)) {
 					prior := storedVertexBefore{meta: before.meta, present: true}
 					if _, err := c.readOmittedEndpointPreimageLocked(ctx, view, endpoint, &prior, true, nil, false); err != nil {
 						return err
@@ -432,7 +433,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 						return err
 					}
 					before.promotionDegree = &degree
-					before.retainOmission = c.usesSettledUnprojectedEdgeHeadersLocked()
+					before.retainOmission = settledTopology
 				} else if err := c.checkStoredFirstBucketEndpointLocked(ctx, view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}

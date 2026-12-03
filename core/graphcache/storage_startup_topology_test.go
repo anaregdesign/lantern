@@ -475,12 +475,17 @@ func TestGraphOnlyStartupCertifiesFreshDurableEdgeTopology(t *testing.T) {
 				return
 			}
 
-			for i, key := range []EdgeKey[string]{{Tail: "first", Head: "second"}, {Tail: "second", Head: "third"}} {
+			loop := EdgeKey[string]{Tail: "second", Head: "second"}
+			deadline := at.Add(time.Hour)
+			for i, key := range []EdgeKey[string]{{Tail: "first", Head: "second"}, {Tail: "second", Head: "third"}, loop} {
 				stamp := hlc.Timestamp{WallNs: int64(i + 1), NodeID: node}
-				id := ContribID{byte(i + 1)}
-				tx, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: id, Weight: 3}}, stamp, nil)
+				item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{byte(i + 1)}, Weight: 3}
+				if key == loop {
+					item.Expiration = deadline
+				}
+				tx, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp, nil)
 				if err != nil || tx == nil {
-					t.Fatalf("first Edge transaction = %v/%v", tx, err)
+					t.Fatalf("Edge transaction %v = %v/%v", key, tx, err)
 				}
 				t.Cleanup(tx.Abort)
 				keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}}
@@ -520,11 +525,28 @@ func TestGraphOnlyStartupCertifiesFreshDurableEdgeTopology(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !recovered.UsesSettledUnprojectedEdgeHeaders() || recovered.edges.count() != 0 ||
-				recovered.EdgeCount() != 2 || recovered.VertexCount() != 3 || reopened.CommittedRevision() != before {
+				recovered.EdgeCount() != 3 || recovered.VertexCount() != 3 || reopened.CommittedRevision() != before {
 				t.Fatal("ordinary reopen changed write occupancy or rehydrated Edge buckets")
 			}
 			if weight, found := recovered.GetWeight("second", "third"); !found || weight != 3 {
 				t.Fatalf("reopened Edge = %g/%t", weight, found)
+			}
+			if err := reopened.WithReadView(func(view *graphstore.ReadView) error {
+				degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, loop.Tail)
+				if err != nil || degree != (graphstore.TopologyDegree{In: 2, Out: 2}) {
+					t.Fatalf("reopened shared endpoint incidence = %+v/%v", degree, err)
+				}
+				endpoint, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, loop.Tail)
+				if err != nil || !present || !endpoint.Expiration.IsZero() {
+					t.Fatalf("self-loop changed its permanent endpoint: %+v/%t/%v", endpoint, present, err)
+				}
+				source, present, err := rows.GetSource(view.Snapshot, view.Generation, graphstore.EdgeKey[string](loop), graphstore.SourceID{ContribID: ContribID{3}})
+				if err != nil || !present || !source.Expiration.Equal(deadline) {
+					t.Fatalf("self-loop changed its finite Source: %+v/%t/%v", source, present, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
