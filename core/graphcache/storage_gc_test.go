@@ -1635,6 +1635,138 @@ func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
 	}
 }
 
+func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		overlap bool
+	}{
+		{name: "pending renewal masks the new committed minimum"},
+		{name: "due floor has its own pending renewal", overlap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(2400, 0).UTC()
+			due, soon, later, renewed := now.Add(time.Minute), now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
+			key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
+			floorOnly, retained, masked, future := key("floor-only"), key("retained"), key("masked"), key("future")
+			floorKey := func(kind graphstore.FloorKind, edge EdgeKey[string]) graphstore.FloorKey[string] {
+				return graphstore.FloorKey[string]{Kind: kind, Tail: edge.Tail, Head: edge.Head}
+			}
+			stamp := hlc.Timestamp{WallNs: 5}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for edge, deadline := range map[EdgeKey[string]]time.Time{floorOnly: due, retained: due, masked: soon, future: later} {
+					if err := rows.PutFloor(w, gen, floorKey(graphstore.EdgeTombstone, edge), graphstore.Floor{HLC: stamp, Expiration: deadline}); err != nil {
+						return err
+					}
+				}
+				return errors.Join(
+					rows.PutVertex(w, gen, retained.Tail, graphstore.Vertex[string]{}),
+					rows.PutVertex(w, gen, retained.Head, graphstore.Vertex[string]{}),
+					putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string](retained), graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 2}),
+					rows.PutFloor(w, gen, floorKey(graphstore.EdgeBarrier, retained), graphstore.Floor{HLC: stamp}),
+					rows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			graph := NewGraphCacheWithStaging[string, string](time.Hour)
+			graph.applicationClock = func() time.Time { return now }
+			if err := graph.restoreActiveStorage(ctx, rows, old, restoreStorageSparseStartup|restoreStorageOmitEdgeDeadlinesStartup); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			ownerKey := masked
+			if tc.overlap {
+				ownerKey = floorOnly
+			}
+			_, removals, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{ownerKey}, hlc.Timestamp{WallNs: 6}, renewed, true)
+			if err != nil || removals.floorOwner == nil {
+				t.Fatalf("retain renewal owner = %v/%v", removals.floorOwner, err)
+			}
+			pending := graph.storage.pendingEdgeFloors[ownerKey]
+			before := graph.CausalMetadataStats()
+			beforeWitness := graph.appliedEdgeTombstoneWitness()
+			_, _, _, err = graph.reclaimOnlineStorage(ctx, func(work func() error) error { return work() }, due)
+			heap := graph.edgeTombstoneDeadlines
+			if !graph.storage.omitsSettledEdgeTombstoneDeadlines || heap.entries != nil || heap.positions != nil || heap.peak != 0 {
+				t.Fatal("online expiry hydrated the omitted deadline heap")
+			}
+			if got := graph.storage.pendingEdgeFloors[ownerKey]; !got.matches(pending.owner, pending.edgeCausalOverlay) {
+				t.Fatal("online expiry changed an independent pending floor owner")
+			}
+			if tc.overlap {
+				if !errors.Is(err, errStoredEdgeAddNeedsOwner) || graph.appliedEdgeTombstoneWitness() != beforeWitness || graph.CausalMetadataStats() != before {
+					t.Fatalf("expiry crossed an owned due floor: %v", err)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					got, err := view.EdgeFloorCensus(ctx)
+					if err != nil || got != (graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 4, OldestDeadline: due}) {
+						t.Fatalf("refused expiry changed the selected census: %+v/%v", got, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil || graph.StorageError() != nil {
+				t.Fatalf("settled expiry = %v/%v", err, graph.StorageError())
+			}
+			if got := graph.storage.edgeFloors.Load(); got.witness == beforeWitness ||
+				got.census != (graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 2, OldestDeadline: soon}) || !got.oldest.Equal(later) {
+				t.Fatalf("selected and applied census diverged from the exact mask: %+v", got)
+			}
+			removedBytes := causalEdgeEstimatedBytes(floorOnly) + edgeTombstoneEstimatedBytes(floorOnly) + edgeTombstoneEstimatedBytes(retained)
+			if got := graph.CausalMetadataStats(); got.EdgeEntries != before.EdgeEntries-1 || got.EdgeEstimatedBytes != before.EdgeEstimatedBytes-removedBytes ||
+				!got.OldestEdgeRetentionDeadline.Equal(later) || graph.EdgeCount() != 1 {
+				t.Fatalf("expiry changed the surviving causal union or effective minimum: %+v", got)
+			}
+			if got, err := old.EdgeFloorCensus(ctx); err != nil || got != (graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 4, OldestDeadline: due}) {
+				t.Fatalf("old pin lost its own deadline order: %+v/%v", got, err)
+			}
+			// The original renewal can still repair against the new selected
+			// witness and releases only its own deadline mask.
+			scope := StorageKeys[string]{Edges: []EdgeKey[string]{ownerKey}, EdgeRemovals: removals, SkipImplicitVertices: true}
+			expected := graph.AppliedTombstoneWitnesses()
+			published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return graph.StoreRows(ctx, rows, snap, w, gen, scope)
+			}, nil, expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, scope); err != nil {
+				t.Fatal(err)
+			}
+			if got := graph.storage.edgeFloors.Load(); graph.storage.hasPendingEdgeFloor(ownerKey) || len(graph.storage.pendingEdgeDeadlines) != 0 ||
+				got.census != (graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 2, OldestDeadline: later}) || !got.oldest.Equal(later) {
+				t.Fatalf("original renewal did not release its exact deadline mask: %+v", got)
+			}
+		})
+	}
+}
+
 // Intercept the primary deletion so the fixture changes only the exact
 // incoming row produced by Rows.DeleteEdge and its derived topology.
 type incomingOnlyEdgeDelete struct {
@@ -1880,6 +2012,11 @@ func TestOnlineExpiryBatchChecksAggregateWriterTopology(t *testing.T) {
 }
 
 func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
+	t.Run("compatibility heap", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, false) })
+	t.Run("durable Edge deadlines", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, true) })
+}
+
+func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, omitDeadlines bool) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -1892,6 +2029,7 @@ func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
 	}
 	now := time.Unix(1000, 0)
 	at := now.Add(time.Minute)
+	deadline := at.Add(-time.Second)
 	masked := graphstore.EdgeKey[string]{Tail: "shared", Head: "owned"}
 	clean := graphstore.EdgeKey[string]{Tail: "clean", Head: "shared"}
 	stamp := hlc.Timestamp{WallNs: 2}
@@ -1909,6 +2047,9 @@ func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
 			rows.PutEdge(w, gen, masked, graphstore.Edge{HLC: stamp}),
 			rows.ReplaceSource(w, gen, masked, graphstore.SourceID{ContribID: id}, nil, &graphstore.Source{HLC: stamp, Weight: 2}),
 			rows.ReplaceSource(w, gen, masked, graphstore.SourceID{ContribID: ContribID{2}}, nil, &expiring),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: masked.Tail, Head: masked.Head},
+				graphstore.Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: deadline}),
+			rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -1919,6 +2060,9 @@ func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.applicationClock = func() time.Time { return now }
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if omitDeadlines {
+			return graph.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageOmitEdgeDeadlinesStartup)
+		}
 		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
 	}); err != nil {
 		t.Fatal(err)
@@ -1950,7 +2094,29 @@ func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
 		graph.edges.bucket(masked.Tail, masked.Head) != nil {
 		t.Fatal("the durable expired Source did not retain its physical predecessor")
 	}
-	if _, removed, _, err := graph.reclaimOnlineStorage(ctx, func(commit func() error) error { return commit() }, now); err != nil || removed != 2 {
+	maintenance := func(commit func() error) error { return commit() }
+	// A sweep at the earlier D4 deadline can retire the floor while the
+	// acknowledged C2 still owns a physically present Source and Edge.
+	if _, removed, _, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); err != nil || removed != 0 {
+		t.Fatalf("D4-only expiry around an acknowledged C2 retirement = %d/%v", removed, err)
+	}
+	retired := graph.storage.contributionEdgeRetirements[masked]
+	if !retired.before.present || retired.before.tombstone != (tombstoneEntry{}) || retired.after.tombstone != (tombstoneEntry{}) ||
+		graph.storage.edgeFloors.Load().census.Tombstones != 0 {
+		t.Fatalf("Edge D4 expiry discarded or failed to update C2 ownership: %+v", retired)
+	}
+	if omitDeadlines && (graph.edgeTombstoneDeadlines.entries != nil || graph.edgeTombstoneDeadlines.positions != nil || graph.edgeTombstoneDeadlines.peak != 0) {
+		t.Fatal("C2-owned D4 expiry hydrated the compatibility heap")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, masked); err != nil || !found {
+			t.Fatalf("D4 expiry removed the C2-owned physical Edge: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, removed, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil || removed != 2 {
 		t.Fatalf("combined clean and C2-masked Edge retirement = %d/%v", removed, err)
 	}
 	if len(graph.storage.contributionEdgeRetirements) != 0 || graph.EdgeCount() != 0 {

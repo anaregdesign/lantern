@@ -152,16 +152,20 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	if err != nil {
 		return err
 	}
+	var omitEdgeDeadlines bool
 	if s.replayVertices != nil {
 		err = s.replayVertices.complete(ctx, view, omitConnected)
 	} else {
-		err = s.rebuildSelected(ctx, view, omitConnected)
+		omitEdgeDeadlines, err = s.rebuildSelected(ctx, view, omitConnected, previous.Edge, published.Edge)
 	}
 	if err != nil {
 		return err
 	}
 	if err := c.acknowledgeSelectedStorageFloorsLocked(ctx, view, previous, published); err != nil {
 		return err
+	}
+	if s.replayVertices == nil {
+		c.storage.omitsSettledEdgeTombstoneDeadlines = omitEdgeDeadlines
 	}
 	completed = true
 	return nil
@@ -190,12 +194,18 @@ func (s *SelectedStorageRebuild[S, T]) qualifySelectedConnectedCut(ctx context.C
 	return true, nil
 }
 
-func (s *SelectedStorageRebuild[S, T]) rebuildSelected(ctx context.Context, view *graphstore.ReadView, omitConnected bool) error {
+func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
+	ctx context.Context, view *graphstore.ReadView, omitConnected bool, previous, published graphstore.EdgeTombstoneWitness,
+) (bool, error) {
 	c := s.stage.cache
+	census, err := s.selectedEdgeDeadlineCensus(ctx, view, previous, published)
+	if err != nil {
+		return false, err
+	}
 	rows := c.storage.rows
 	candidate := s.candidate
 	if err := candidate.bindStorage(rows, view.Database()); err != nil {
-		return err
+		return false, err
 	}
 	candidate.storage.expectedGeneration = view.Generation
 	empty := candidate.wholeStateLocked()
@@ -209,17 +219,79 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(ctx context.Context, view
 	if omitConnected {
 		connectedCut = view
 	}
-	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut); err != nil {
-		return err
+	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut, census != nil); err != nil {
+		return false, err
+	}
+	var omittedEdgeDeadlines bool
+	if census != nil {
+		omittedEdgeDeadlines = !candidate.storage.recoveryExpired
+		if err := candidate.restoreSelectedEdgeDeadlines(ctx, view, *census, omittedEdgeDeadlines); err != nil {
+			return false, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	next := candidate.wholeStateLocked()
 	next.preserveLifetimeLocked(c)
 	c.installWholeStateLocked(next)
 	c.storageGenerationPublishedLocked(candidate.storage.materializedVertexFloors)
-	return c.StorageError()
+	return omittedEdgeDeadlines, c.StorageError()
+}
+
+// An opted-in receiver may use the selected cut's D4 projection only if
+// the Edge witness was co-published and none of its deadlines have elapsed.
+func (s *SelectedStorageRebuild[S, T]) selectedEdgeDeadlineCensus(ctx context.Context, view *graphstore.ReadView,
+	previous, published graphstore.EdgeTombstoneWitness,
+) (*graphstore.EdgeFloorCensus, error) {
+	if !s.stage.cache.storage.requestsSettledEdgeTombstoneDeadlineOmission {
+		return nil, nil
+	}
+	if !previous.Certified() || !published.Certified() {
+		return nil, fmt.Errorf("%w: selected Graph does not acknowledge Edge deadline ownership", graphstore.ErrInvalidRow)
+	}
+	witness, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if witness != published {
+		return nil, fmt.Errorf("%w: selected Graph has a different Edge floor cut", graphstore.ErrInvalidRow)
+	}
+	census, err := view.EdgeFloorCensus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !census.OldestDeadline.IsZero() && !s.at.Before(census.OldestDeadline) {
+		return nil, nil
+	}
+	return &census, nil
+}
+
+// The base restore deferred D4 until any normalization became known. Keep
+// exact logical counts in either case, building a heap if this cut normalized.
+func (c *GraphCache[S, T]) restoreSelectedEdgeDeadlines(ctx context.Context, view *graphstore.ReadView,
+	expected graphstore.EdgeFloorCensus, omit bool,
+) error {
+	var streamed graphstore.EdgeFloorCensus
+	for row, err := range c.storage.rows.VerifiedEdgeTombstones(ctx, view.Rows()) {
+		if err != nil {
+			return err
+		}
+		noteRecoveredEdgeFloors(&streamed, graphstore.EdgeCausalFloors{Tombstone: row.Floor})
+		key := EdgeKey[S]{Tail: row.Key.Tail, Head: row.Key.Head}
+		if omit {
+			c.accountEdgeTombstoneDeadlineLocked(key, time.Time{}, row.Floor.Expiration)
+			c.updateEdgeCausalIdentityLocked(key, c.edgeHasCausalStateLocked(key), true)
+		} else {
+			c.setEdgeTombstoneLocked(key.Tail, key.Head, row.Floor.HLC, row.Floor.Expiration)
+		}
+	}
+	streamed.Barriers = uint64(len(c.edgeCausalBarriers))
+	if streamed.Tombstones != expected.Tombstones || !streamed.OldestDeadline.Equal(expected.OldestDeadline) ||
+		omit && streamed.Barriers != expected.Barriers {
+		return fmt.Errorf("%w: selected Edge floors do not match their certified census", graphstore.ErrInvalidRow)
+	}
+	return ctx.Err()
 }
 
 func checkSelectedVertexAndContributionWitnesses(ctx context.Context, view *graphstore.ReadView,

@@ -287,42 +287,8 @@ func checkReplayBarrierPreimage(ctx context.Context, original, current *ReadView
 func (o *VertexFloorReplayOverlay[K, V]) OldestTombstone(ctx context.Context) (oldest time.Time, err error) {
 	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
 	err = o.read(ctx, func(view *ReadView) error {
-		snap := view.Snapshot
-		scratchPrefix := vertexDeadlinePrefix(o.id, rowcodec.VertexTombstoneDeadlineFamily)
-		lower, upper := tarp.PrefixRange(scratchPrefix)
-		for row, err := range snap.ScanRange(ctx, append(lower, 0), upper) {
-			if err != nil {
-				return err
-			}
-			_, oldest, err = index.readPrimary(ctx, snap, o.id, row)
-			if err != nil {
-				return err
-			}
-			break
-		}
-		basePrefix := vertexDeadlinePrefix(view.Generation, rowcodec.VertexTombstoneDeadlineFamily)
-		lower, upper = tarp.PrefixRange(basePrefix)
-		for row, err := range snap.ScanRange(ctx, append(lower, 0), upper) {
-			if err != nil {
-				return err
-			}
-			primary, deadline, err := index.readPrimary(ctx, snap, view.Generation, row)
-			if err != nil {
-				return err
-			}
-			if !oldest.IsZero() && !deadline.Before(oldest) {
-				break
-			}
-			key := vertexDeadlinePrefix(o.id, byte(VertexTombstone))
-			key = append(key, primary.Key[len(key):]...)
-			if _, err := snap.GetContext(ctx, key); errors.Is(err, tarp.ErrNotFound) {
-				oldest = deadline
-				break
-			} else if err != nil {
-				return err
-			}
-		}
-		return ctx.Err()
+		oldest, err = index.oldestWithScratch(ctx, view.Snapshot, view.Generation, o.id)
+		return err
 	})
 	return oldest, err
 }

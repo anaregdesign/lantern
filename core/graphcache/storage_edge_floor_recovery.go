@@ -15,18 +15,35 @@ type startupEdgeFloorRecovery struct {
 	witness        graphstore.EdgeTombstoneWitness
 	normalized     graphstore.EdgeFloorCensus
 	omittedHeaders int
+	omitDeadlines  bool
+	handoff        *startupEdgeFloorHandoff
 }
 
-func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, view *graphstore.ReadView, rows graphstore.RecoveryRows[S, T]) error {
+// The completed private pass already checked the normalized floor rows. It
+// owns no snapshot after handoff, so certification must select this same cut.
+type startupEdgeFloorHandoff struct {
+	generation, revision uint64
+}
+
+func (c *GraphCache[S, T]) beginStartupEdgeFloorRecovery(ctx context.Context, view *graphstore.ReadView, rows graphstore.RecoveryRows[S, T], omitDeadlines bool) error {
 	witness, err := view.EdgeTombstoneWitness(ctx)
-	if err != nil || !witness.Certified() {
+	if err != nil {
 		return err
 	}
-	ordered, err := rows.HasSourceOrder()
-	if err == nil && ordered {
-		c.storage.startupEdgeFloors = &startupEdgeFloorRecovery{witness: witness}
+	if witness.Certified() {
+		ordered, err := rows.HasSourceOrder()
+		if err != nil {
+			return err
+		}
+		if ordered {
+			c.storage.startupEdgeFloors = &startupEdgeFloorRecovery{witness: witness, omitDeadlines: omitDeadlines}
+			return nil
+		}
 	}
-	return err
+	if omitDeadlines {
+		return fmt.Errorf("%w: omitting the startup Edge deadline heap requires certified Edge floors and Source order", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Context, view *graphstore.ReadView) error {
@@ -133,7 +150,7 @@ func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error
 
 func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Context) error {
 	startup := c.storage.startupEdgeFloors
-	if startup == nil {
+	if startup == nil || startup.handoff != nil {
 		return nil
 	}
 	if startup.omittedHeaders != 0 {
@@ -141,6 +158,7 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 	}
 	var barriers map[EdgeKey[S]]hlc.Timestamp
 	var deadlines indexedCausalDeadlineHeap[EdgeKey[S], hlc.Timestamp]
+	var handoff *startupEdgeFloorHandoff
 	err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 		witness, err := view.EdgeTombstoneWitness(ctx)
 		if err != nil {
@@ -167,16 +185,22 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 			key := EdgeKey[S]{Tail: record.Key.Tail, Head: record.Key.Head}
 			barriers[key] = record.Floor.HLC
 		}
+		streamed := graphstore.EdgeFloorCensus{Barriers: uint64(len(barriers))}
 		for record, err := range rows.VerifiedEdgeTombstones(ctx, cut) {
 			if err != nil {
 				return err
 			}
-			key := EdgeKey[S]{Tail: record.Key.Tail, Head: record.Key.Head}
-			deadlines.upsert(key, record.Floor.Expiration, record.Floor.HLC)
+			noteRecoveredEdgeFloors(&streamed, graphstore.EdgeCausalFloors{Tombstone: record.Floor})
+			if !startup.omitDeadlines {
+				key := EdgeKey[S]{Tail: record.Key.Tail, Head: record.Key.Head}
+				deadlines.upsert(key, record.Floor.Expiration, record.Floor.HLC)
+			}
 		}
-		if uint64(len(barriers)) != census.Barriers || uint64(deadlines.Len()) != census.Tombstones ||
-			deadlines.Len() > 0 && !deadlines.entries[0].deadline.Equal(census.OldestDeadline) {
-			return fmt.Errorf("%w: compatibility Edge rows differ from their normalized census", graphstore.ErrInvalidRow)
+		if !sameEdgeFloorCensus(streamed, census) || !startup.omitDeadlines && uint64(deadlines.Len()) != census.Tombstones {
+			return fmt.Errorf("%w: Edge rows differ from their normalized recovery census", graphstore.ErrInvalidRow)
+		}
+		if startup.omitDeadlines {
+			handoff = &startupEdgeFloorHandoff{generation: view.Generation, revision: view.Revision}
 		}
 		return ctx.Err()
 	})
@@ -185,6 +209,10 @@ func (c *GraphCache[S, T]) finishStartupEdgeFloorRecoveryLocked(ctx context.Cont
 	}
 	c.edgeCausalBarriers = barriers
 	c.edgeTombstoneDeadlines = deadlines
-	c.storage.startupEdgeFloors = nil
+	if handoff != nil {
+		startup.handoff = handoff
+	} else {
+		c.storage.startupEdgeFloors = nil
+	}
 	return nil
 }

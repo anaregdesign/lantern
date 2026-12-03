@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -219,6 +220,264 @@ func TestSelectedGraphOnlyStorageKeepsConnectedOmission(t *testing.T) {
 			}
 			if !tc.legacyWitness && graph.AppliedTombstoneWitnesses() != published {
 				t.Fatal("Graph locks released before acknowledging the selected witnesses")
+			}
+		})
+	}
+}
+
+func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		receipt       bool
+		sparse        bool
+		compatibility bool
+		unwitnessed   bool
+		elapsedEdgeD4 bool
+		elapsedVertex bool
+		wrongWitness  bool
+		cancelled     bool
+	}{
+		{name: "GraphOnly"},
+		{name: "DenseReceipt", receipt: true},
+		{name: "SparseReceipt", receipt: true, sparse: true},
+		{name: "DefaultResidency", compatibility: true},
+		{name: "UnwitnessedLegacyCompletion", unwitnessed: true, compatibility: true},
+		{name: "RejectUnwitnessedOptIn", unwitnessed: true},
+		{name: "NormalizeElapsedEdgeD4", elapsedEdgeD4: true},
+		{name: "NormalizeElapsedVertex", elapsedVertex: true},
+		{name: "RejectWrongEdgeWitness", receipt: true, wrongWitness: true},
+		{name: "CancelledSelectedCompletion", cancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			node := hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+			earlier := hlc.Timestamp{WallNs: 1, NodeID: node}
+			later := hlc.Timestamp{WallNs: 2, NodeID: node}
+			tombstone := func(tail, head string) graphstore.FloorKey[string] {
+				return graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: tail, Head: head}
+			}
+			oldKey := tombstone("old", "head")
+			oldFloor := graphstore.Floor{HLC: earlier, Expiration: at.Add(time.Hour)}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(rows.PutFloor(w, gen, oldKey, oldFloor), rows.MarkSourceOrder(w, gen), rows.MarkIncomingEdgeIndex(w, gen))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return at }
+			mode := restoreStorageStartup
+			if tc.sparse {
+				mode = restoreStorageSparseStartup
+			}
+			optedIn := !tc.compatibility
+			if optedIn {
+				mode |= restoreStorageOmitEdgeDeadlinesStartup
+			}
+			if err := graph.restoreActiveStorage(ctx, rows, old, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			base, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
+			if err != nil || base == nil || graph.storage.omitsSettledEdgeTombstoneDeadlines != optedIn {
+				t.Fatalf("old cut is not qualified: base=%v omitted=%t err=%v", base, graph.storage.omitsSettledEdgeTombstoneDeadlines, err)
+			}
+			previous := graph.AppliedTombstoneWitnesses()
+			before := graph.edges
+
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			bucket := EdgeKey[string]{Tail: "tail", Head: "head"}
+			bucketD4 := tombstone(bucket.Tail, bucket.Head)
+			isolatedD4 := tombstone("removed", "edge")
+			bucketFloor := graphstore.Floor{HLC: earlier, Expiration: at.Add(2 * time.Hour)}
+			isolatedFloor := graphstore.Floor{HLC: later, Expiration: at.Add(3 * time.Hour)}
+			if tc.elapsedEdgeD4 {
+				bucketFloor.Expiration = at
+			}
+			if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+				err := errors.Join(
+					rows.PutVertex(w, gen, bucket.Tail, graphstore.Vertex[string]{Value: "tail"}),
+					rows.PutVertex(w, gen, bucket.Head, graphstore.Vertex[string]{Value: "head"}),
+					rows.PutVertex(w, gen, "isolated", graphstore.Vertex[string]{Value: "isolated"}),
+					putTestResetEdge(rows, w, gen, bucket, graphstore.Edge{HLC: later}, graphstore.Source{HLC: later, Weight: 3}),
+					rows.PutFloor(w, gen, bucketD4, bucketFloor),
+					rows.PutFloor(w, gen, isolatedD4, isolatedFloor),
+					rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "barrier", Head: "only"}, graphstore.Floor{HLC: earlier}),
+					rows.MarkSourceOrder(w, gen),
+					rows.MarkIncomingEdgeIndex(w, gen),
+				)
+				if err != nil || !tc.elapsedVertex {
+					return err
+				}
+				return rows.PutVertex(w, gen, "elapsed", graphstore.Vertex[string]{Value: "elapsed", HLC: earlier, Expiration: at})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(target.BuildTopologyStats(ctx), target.BuildTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+				t.Fatal(err)
+			}
+			begin := func() (*SelectedStorageRebuild[string, string], error) {
+				if tc.receipt {
+					return graph.BeginSelectedReceiptStorageRebuild(graph.NewStorageSnapshotCandidate(), base, target, at)
+				}
+				return graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+			}
+			stage, err := begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			refusal := errors.New("refused selector")
+			view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
+				func(_, _ uint64, _ *tarp.Snapshot) error { return refusal }, previous)
+			stage.Abort()
+			if view != nil || selected || !errors.Is(err, refusal) || graph.edges != before ||
+				graph.AppliedTombstoneWitnesses() != previous || graph.storage.omitsSettledEdgeTombstoneDeadlines != optedIn {
+				t.Fatalf("refused selector changed old custody: view=%v selected=%t err=%v", view, selected, err)
+			}
+
+			stage, err = begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stage.Abort()
+			view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, previous)
+			if err != nil || !selected {
+				t.Fatalf("select Graph: %t/%v", selected, err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				w.Put(append(graphstore.ServicePrefix(gen), 42), []byte("later"))
+				return nil
+			}); err != nil || db.CommittedRevision() <= view.Revision {
+				t.Fatalf("advance Service revision after selector: %v", err)
+			}
+			switch {
+			case tc.cancelled:
+				cancelled, cancel := context.WithCancel(ctx)
+				cancel()
+				err = stage.CompletePinnedWithTombstoneWitnesses(cancelled, view, nil, previous, published)
+			case tc.wrongWitness:
+				published.Edge = previous.Edge
+				err = stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published)
+			case tc.unwitnessed:
+				err = stage.CompletePinned(ctx, view, nil)
+			default:
+				err = stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published)
+			}
+			if floor, found, readErr := rows.GetFloor(old.Snapshot, old.Generation, oldKey); readErr != nil || !found || (floor.HLC != oldFloor.HLC || !floor.Expiration.Equal(oldFloor.Expiration)) {
+				t.Fatalf("old pinned D4 = %+v/%t/%v", floor, found, readErr)
+			}
+			if pins := db.StorageObservation().GraphReadViews; pins != 1 {
+				t.Fatalf("selected completion retained %d pins, want only the old caller pin", pins)
+			}
+			if tc.wrongWitness || tc.unwitnessed && optedIn || tc.cancelled {
+				wantErr := graphstore.ErrInvalidRow
+				if tc.cancelled {
+					wantErr = context.Canceled
+				}
+				if !errors.Is(err, wantErr) || graph.StorageError() == nil || graph.edges != before {
+					t.Fatalf("failed selected completion did not fence before rebuilding: %v/%v", err, graph.StorageError())
+				}
+				selectedCut, err := db.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				recovered := NewGraphCacheWithStaging[string, string](0)
+				recovered.applicationClock = func() time.Time { return at }
+				if err := errors.Join(recovered.restoreActiveStorage(ctx, rows, selectedCut, mode), selectedCut.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if err := recovered.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := recovered.CertifyStorageEdgeTombstones(ctx); err != nil ||
+					!recovered.storage.omitsSettledEdgeTombstoneDeadlines || recovered.edgeCausalIdentityCount != 3 {
+					t.Fatalf("confirmed selection did not recover its D4 cut: identities=%d err=%v", recovered.edgeCausalIdentityCount, err)
+				}
+				return
+			}
+			if err != nil || graph.StorageError() != nil {
+				t.Fatalf("complete selected Graph: %v/%v", err, graph.StorageError())
+			}
+			wantOmitted := optedIn && !tc.unwitnessed && !tc.elapsedEdgeD4 && !tc.elapsedVertex
+			if graph.storage.requestsSettledEdgeTombstoneDeadlineOmission != optedIn ||
+				graph.storage.omitsSettledEdgeTombstoneDeadlines != wantOmitted {
+				t.Fatalf("selected policy=%t omission=%t, want %t/%t",
+					graph.storage.requestsSettledEdgeTombstoneDeadlineOmission, graph.storage.omitsSettledEdgeTombstoneDeadlines, optedIn, wantOmitted)
+			}
+			heap := graph.edgeTombstoneDeadlines
+			if wantOmitted {
+				if heap.entries != nil || heap.positions != nil || heap.peak != 0 {
+					t.Fatal("selected rebuild materialized the opted-in heap")
+				}
+			} else {
+				got, found := graph.edgeTombstoneLocked(EdgeKey[string]{Tail: isolatedD4.Tail, Head: isolatedD4.Head})
+				_, retainedBucketFloor := graph.edgeTombstoneLocked(bucket)
+				if !found || !got.matchesFloor(isolatedFloor) || retainedBucketFloor == tc.elapsedEdgeD4 {
+					t.Fatalf("compatibility heap has wrong retained deadlines: isolated=%v/%t bucket=%t", got, found, retainedBucketFloor)
+				}
+			}
+			if !tc.unwitnessed && graph.AppliedTombstoneWitnesses() != published {
+				t.Fatal("selected D4 proof was not acknowledged")
+			}
+			bucketBytes := edgeTombstoneEstimatedBytes(bucket)
+			if tc.elapsedEdgeD4 {
+				bucketBytes = 0
+			}
+			if want := bucketBytes + edgeTombstoneEstimatedBytes(EdgeKey[string]{Tail: isolatedD4.Tail, Head: isolatedD4.Head}); graph.edgeCausalIdentityCount != 3 ||
+				graph.edgeTombstoneDeadlineBytes != want {
+				t.Fatalf("selected Edge budget identities=%d bytes=%d, want 3/%d", graph.edgeCausalIdentityCount, graph.edgeTombstoneDeadlineBytes, want)
+			}
+			if _, _, resident, _ := graph.vertices.PeekResident("isolated"); resident == tc.sparse || graph.VertexCount() != 3 {
+				t.Fatalf("selected Vertex descriptor policy changed: resident=%t count=%d", resident, graph.VertexCount())
+			}
+			if value, found, err := graph.ReadVertex("isolated"); err != nil || !found || value != "isolated" {
+				t.Fatalf("restored isolated Vertex = %q/%t/%v", value, found, err)
+			}
+			if weight, found := graph.GetWeight(bucket.Tail, bucket.Head); !found || weight != 3 {
+				t.Fatalf("restored Edge = %v/%t", weight, found)
+			}
+			if wantOmitted {
+				stats := graph.CausalMetadataStats()
+				if !stats.OldestEdgeRetentionDeadline.Equal(bucketFloor.Expiration) {
+					t.Fatalf("selected Edge minimum=%v, want %v", stats.OldestEdgeRetentionDeadline, bucketFloor.Expiration)
+				}
 			}
 		})
 	}

@@ -31,15 +31,16 @@ type stagedEdgeDelete[S comparable, T any] struct {
 }
 
 type stagedEdgeDeletePlan[S comparable] struct {
-	key          EdgeKey[S]
-	before       *weight
-	after        *weight
-	causalBefore edgeCausalPreimage
-	causalEdited bool
-	touched      bool
-	tailID       vertexID
-	headID       vertexID
-	removedIndex bool
+	key             EdgeKey[S]
+	before          *weight
+	after           *weight
+	causalBefore    edgeCausalPreimage
+	barrierEdited   bool
+	tombstoneEdited bool
+	touched         bool
+	tailID          vertexID
+	headID          vertexID
+	removedIndex    bool
 }
 
 type stagedValue[V any] struct {
@@ -270,7 +271,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	if err != nil {
 		return nil, err
 	}
-	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 {
+	if strict && ts != (hlc.Timestamp{}) && c.causalLimits.MaxEdgeEntries > 0 && (!stored || !expiration.IsZero()) {
 		if err := stage.checkCausalCapacityLocked(); err != nil {
 			return nil, err
 		}
@@ -533,7 +534,8 @@ func (s *stagedEdgeDelete[S, T]) applyBucketLocked(plan *stagedEdgeDeletePlan[S]
 // The certified stage already owns the original rows. Its rollback needs
 // only these touched keys rather than a journal of heap positions.
 func (s *stagedEdgeDelete[S, T]) stageEdgeFloorProjectionLocked(plan *stagedEdgeDeletePlan[S], after edgeCausalPreimage) {
-	plan.causalEdited = !plan.causalBefore.sameFloors(after)
+	plan.barrierEdited = plan.causalBefore.barrier != after.barrier
+	plan.tombstoneEdited = !plan.causalBefore.tombstone.matchesFloor(after.tombstone.floor())
 	var undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp]
 	if !s.certifiedFloors {
 		undo = &s.undo.deadlines
@@ -554,9 +556,13 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	u := &s.undo
 	if s.certifiedFloors {
 		for _, plan := range s.plans {
-			if plan.causalEdited {
-				c.restoreEdgeFloorProjectionLocked(plan.key, plan.causalBefore)
-				plan.causalEdited = false
+			if plan.barrierEdited {
+				c.setEdgeBarrierProjectionLocked(plan.key, plan.causalBefore.barrier)
+				plan.barrierEdited = false
+			}
+			if plan.tombstoneEdited {
+				c.restoreEdgeTombstoneProjectionLocked(plan.key, plan.causalBefore.tombstone)
+				plan.tombstoneEdited = false
 			}
 		}
 		c.edgeTombstoneDeadlines.peak = max(u.deadlinePeak, c.edgeTombstoneDeadlines.Len())

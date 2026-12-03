@@ -27,7 +27,7 @@ const nativeEdgePartMaxBytes = 1 << 20
 func (r *Native) emitEdge(ctx context.Context, row graphstore.EdgeEntry[string], emit func(*pb.SnapshotResponse) error) error {
 	gen, snap := r.view.Generation, r.view.Snapshot
 	key := row.Key
-	if r.namespace == "" {
+	if r.requireLiveEndpoints {
 		for _, endpoint := range [...]string{key.Tail, key.Head} {
 			_, live, err := r.rows.VertexAt(r.view.Rows(), endpoint, r.now)
 			if err != nil || !live {
@@ -58,7 +58,7 @@ func (r *Native) emitEdge(ctx context.Context, row graphstore.EdgeEntry[string],
 	}
 	parts := nativeEdgeParts{
 		tail: key.Tail, head: key.Head, hlc: prototime.EncodeHLC(putFloor),
-		protected: r.namespace != "",
+		protected: r.namespace != "", singleFrame: r.singleEdgeFrame,
 		emit: func(frame *pb.SnapshotResponse) error {
 			if receipt {
 				if err := receiptsnapshot.ValidateCanonicalEdge(frame.GetEdge(), tomb, r.bounds); err != nil {
@@ -69,7 +69,10 @@ func (r *Native) emitEdge(ctx context.Context, row graphstore.EdgeEntry[string],
 		},
 	}
 	parts.open()
-	parts.limit = min(r.maxFrame, max(nativeEdgePartMaxBytes, parts.sizeWith(128)))
+	parts.limit = r.maxFrame
+	if !r.singleEdgeFrame {
+		parts.limit = min(r.maxFrame, max(nativeEdgePartMaxBytes, parts.sizeWith(128)))
+	}
 	for entry, err := range r.rows.Sources(ctx, snap, gen, key) {
 		if err != nil {
 			return err
@@ -125,11 +128,12 @@ func (r *Native) emitEdge(ctx context.Context, row graphstore.EdgeEntry[string],
 // nativeEdgeParts retains only the encoded-size budget's worth of Sources.
 // Wire-size accounting is incremental and includes protobuf envelope growth.
 type nativeEdgeParts struct {
-	tail, head string
-	hlc        *pb.HLCTimestamp
-	protected  bool
-	limit      int
-	emit       func(*pb.SnapshotResponse) error
+	tail, head  string
+	hlc         *pb.HLCTimestamp
+	protected   bool
+	singleFrame bool
+	limit       int
+	emit        func(*pb.SnapshotResponse) error
 
 	frame                                               *pb.SnapshotEdge
 	headerBytes, contributionBytes, derivedBytes, count int
@@ -146,7 +150,10 @@ func (p *nativeEdgeParts) sizeWith(additionalBytes int) int {
 	// Reserve a full uint32 and the end marker on every frame to keep
 	// grouping independent of the final part number and of lookahead.
 	const partHeaderBytes = 8
-	size := p.headerBytes + partHeaderBytes
+	size := p.headerBytes
+	if !p.singleFrame {
+		size += partHeaderBytes
+	}
 	if p.frame.GetDerivedAggregate() != nil {
 		size += protowire.SizeTag(5) + protowire.SizeBytes(p.derivedBytes+additionalBytes)
 	} else {
@@ -164,15 +171,20 @@ func (p *nativeEdgeParts) add(source *pb.SnapshotEdgeContribution) error {
 		}
 	}
 	size := protowire.SizeTag(tag) + protowire.SizeBytes(proto.Size(source))
-	if p.count > 0 && p.sizeWith(size) > p.limit {
-		if p.part == 0 {
-			p.part = 1
+	if p.sizeWith(size) > p.limit {
+		if p.singleFrame {
+			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("detached snapshot Edge frame exceeds %d bytes", p.limit))
 		}
-		if err := p.send(false); err != nil {
-			return err
+		if p.count > 0 {
+			if p.part == 0 {
+				p.part = 1
+			}
+			if err := p.send(false); err != nil {
+				return err
+			}
+			p.part++
+			p.open()
 		}
-		p.part++
-		p.open()
 	}
 	if aggregate := p.frame.GetDerivedAggregate(); aggregate != nil {
 		aggregate.Adds = append(aggregate.Adds, source)

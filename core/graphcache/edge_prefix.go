@@ -3,10 +3,12 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -332,7 +334,7 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefix(ctx context.Context, tailPrefix, 
 // DeleteEdgesByPrefix. The returned set is collected and committed under one
 // cache lock so replication can preserve the origin's exact bounded scope.
 func (c *GraphCache[S, T]) DeleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int) []EdgeKey[S] {
-	keys, _ := c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, nil)
+	keys, _ := c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, nil, nil)
 	return keys
 }
 
@@ -343,12 +345,36 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefixKeysWithPreflight(ctx context.Cont
 	if preflight == nil {
 		return nil, errors.New("edge prefix delete requires a preflight callback")
 	}
-	return c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, preflight)
+	return c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, preflight, nil)
 }
 
-func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], error) {
+// ErrStoredEdgePrefixPreimage reports an applied prefix whose ordered candidates
+// or Edge row owners cannot be proved before the pending publication settles.
+var ErrStoredEdgePrefixPreimage = errors.New("graphcache: Edge prefix Delete needs a verified applied cut")
+
+// DeleteEdgesByPrefixCapturingRemovals gives the GraphOnly applied prefix
+// Delete an exact row owner. A zero deadline selects floor-free deletion.
+// The serving caller retains the owner and accepted keys through WAL repair.
+func (c *GraphCache[S, T]) DeleteEdgesByPrefixCapturingRemovals(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], AppliedEdgeRemovals[S], error) {
+	if preflight == nil || limit <= 0 {
+		return nil, AppliedEdgeRemovals[S]{}, errors.New("owned edge prefix Delete requires preflight and a positive limit")
+	}
+	removals := EdgeWritesWithoutRemovals[S]()
+	removals.floorOwner = &edgeFloorPublication{}
+	if !expiration.IsZero() {
+		keys, err := c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, true, preflight, &removals)
+		return keys, removals, err
+	}
+	keys, err := c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, preflight, &removals)
+	return keys, removals, err
+}
+
+func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if removals != nil && !c.readsCertifiedServingEdgeFloorsLocked() {
+		return nil, graphstore.ErrGenerationChanged
+	}
 	victims, enabled, collected := c.collectEdgeScanRowsLocked(ctx, tailPrefix, headPrefix, "", "", limit)
 	if err := c.StorageError(); err != nil {
 		return nil, err
@@ -379,6 +405,15 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPref
 			return nil, err
 		}
 	}
+	if removals != nil {
+		if _, _, err := c.deleteEdgesLocked(ctx, keys, false, removals); err != nil {
+			if errors.Is(err, errStoredEdgeAddNeedsOwner) {
+				return nil, ErrStoredEdgePrefixPreimage
+			}
+			return nil, err
+		}
+		return keys, nil
+	}
 	for _, key := range keys {
 		c.deleteEdgeLocked(key.Tail, key.Head)
 		c.clearEdgeCausalBarrierLocked(key.Tail, key.Head)
@@ -394,7 +429,7 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPref
 // the number of edges actually deleted, matching DeleteEdgesByPrefix, and any
 // ctx error observed mid-collection.
 func (c *GraphCache[S, T]) DeleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time) (int, error) {
-	keys, err := c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, false, nil)
+	keys, err := c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, false, nil, nil)
 	return len(keys), err
 }
 
@@ -411,7 +446,7 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefixHLCChecked(ctx context.Context, ta
 // exact DeleteEdges operation so peers cannot widen the delete beyond the
 // origin's limit or causal-metadata admission decision.
 func (c *GraphCache[S, T]) DeleteEdgesByPrefixHLCCheckedKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time) ([]EdgeKey[S], error) {
-	return c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, true, nil)
+	return c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, true, nil, nil)
 }
 
 // DeleteEdgesByPrefixHLCCheckedKeysWithPreflight checks causal capacity, then
@@ -421,12 +456,32 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx co
 	if preflight == nil {
 		return nil, errors.New("HLC edge prefix delete requires a preflight callback")
 	}
-	return c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, true, preflight)
+	return c.deleteEdgesByPrefixHLC(ctx, tailPrefix, headPrefix, limit, ts, expiration, true, preflight, nil)
 }
 
-func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], error) {
+// DeleteCausalEdgePrefixCandidates applies a causally filtered prefix Delete
+// to the ordered, bounded set proved by the GraphOnly publication owner.
+func (c *GraphCache[S, T]) DeleteCausalEdgePrefixCandidates(ctx context.Context, candidates []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], AppliedEdgeRemovals[S], error) {
+	if preflight == nil || expiration.IsZero() {
+		return nil, AppliedEdgeRemovals[S]{}, errors.New("owned causal edge prefix Delete requires preflight and a deadline")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	removals := EdgeWritesWithoutRemovals[S]()
+	removals.floorOwner = &edgeFloorPublication{}
+	keys, err := c.applyCausalEdgePrefixDeleteLocked(ctx, slices.Clone(candidates), ts, expiration, true, preflight, &removals)
+	return keys, removals, err
+}
+
+func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if removals != nil && c.storage != nil && c.storage.omitsPermanentConnectedVertices &&
+		c.vertexCountLocked() > c.vertices.Count() {
+		// The resident scan can skip an earlier omitted endpoint. Without
+		// an exact candidate cut the caller cannot use the later victims.
+		return nil, ErrStoredEdgePrefixPreimage
+	}
 	victims, enabled, collected := c.collectEdgeScanRowsLocked(ctx, tailPrefix, headPrefix, "", "", limit)
 	if err := c.StorageError(); err != nil {
 		return nil, err
@@ -443,15 +498,41 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefi
 	if limit > 0 && len(victims) > limit {
 		victims = victims[:limit]
 	}
-	keys := make([]EdgeKey[S], 0, len(victims))
+	candidates := make([]EdgeKey[S], len(victims))
+	for i, victim := range victims {
+		candidates[i] = EdgeKey[S]{Tail: victim.tail, Head: victim.head}
+	}
+	return c.applyCausalEdgePrefixDeleteLocked(ctx, candidates, ts, expiration, strict, preflight, removals)
+}
+
+func (c *GraphCache[S, T]) applyCausalEdgePrefixDeleteLocked(ctx context.Context, candidates []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
+	if removals != nil {
+		if !c.readsCertifiedServingEdgeFloorsLocked() {
+			return nil, graphstore.ErrGenerationChanged
+		}
+		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, candidates, removals); err != nil {
+			if errors.Is(err, errStoredEdgeAddNeedsOwner) {
+				return nil, ErrStoredEdgePrefixPreimage
+			}
+			return nil, err
+		}
+		if len(removals.causal) != len(candidates) {
+			return nil, errors.New("owned Edge prefix candidates must be unique")
+		}
+	}
+	keys := candidates[:0]
 	now := c.applicationTime()
-	for i := range victims {
-		if c.edgeWriteAllowedLockedAt(deleteWrite, victims[i].tail, victims[i].head, ts, now) {
-			keys = append(keys, EdgeKey[S]{Tail: victims[i].tail, Head: victims[i].head})
+	for _, key := range candidates {
+		state := c.edgeAdmissionStateLocked(key, removals)
+		if removals != nil && !state.hasWatermark {
+			return nil, ErrStoredEdgePrefixPreimage
+		}
+		if state.transition(deleteWrite, ts, now) == installDelete {
+			keys = append(keys, key)
 		}
 	}
 	if strict && ts != (hlc.Timestamp{}) {
-		if err := c.checkEdgeCausalCapacityLocked(keys); err != nil {
+		if err := c.checkEdgeCausalCapacityOnCutLocked(keys, removals); err != nil {
 			return nil, err
 		}
 	}
@@ -469,11 +550,26 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefi
 		}
 	}
 	for _, key := range keys {
+		if removals != nil {
+			before, _ := removals.settledPreimage(key)
+			if c.removeEdgeBucketLocked(key.Tail, key.Head) != nil {
+				removals.record(key)
+			}
+			// Applied prefix Delete historically erases the entire accepted
+			// bucket, including newer Sources. Point Delete can retain them.
+			after := before.afterDelete(nil, ts, expiration)
+			c.applyEdgeCausalOverlayLocked(key, edgeCausalOverlay{before: before, after: after})
+			c.recordAppliedEdgeCausalEditLocked(key, removals, after)
+			continue
+		}
 		c.setEdgeTombstoneLocked(key.Tail, key.Head, ts, expiration)
 		c.deleteEdgeLocked(key.Tail, key.Head)
 		if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
 			c.clearEdgeCausalBarrierLocked(key.Tail, key.Head)
 		}
+	}
+	if removals != nil {
+		return keys, c.StorageError()
 	}
 	return keys, nil
 }

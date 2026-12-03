@@ -22,13 +22,15 @@ import (
 
 // Native projects graph rows from a caller-owned immutable read view.
 type Native struct {
-	view      *graphstore.ReadView
-	rows      *graphstore.Rows[string, *pb.Vertex]
-	now       time.Time
-	format    pb.SnapshotFormat
-	maxFrame  int
-	namespace string
-	bounds    receiptsnapshot.CausalBounds
+	view                 *graphstore.ReadView
+	rows                 *graphstore.Rows[string, *pb.Vertex]
+	now                  time.Time
+	format               pb.SnapshotFormat
+	maxFrame             int
+	namespace            string
+	bounds               receiptsnapshot.CausalBounds
+	requireLiveEndpoints bool
+	singleEdgeFrame      bool
 }
 
 // NewNative keeps the same view and expiry sample for preflight and emission.
@@ -36,7 +38,10 @@ type Native struct {
 func NewNative(rows *graphstore.Rows[string, *pb.Vertex], view *graphstore.ReadView, sampledAt time.Time,
 	format pb.SnapshotFormat, namespace string, maxFrame int, bounds receiptsnapshot.CausalBounds,
 ) *Native {
-	return &Native{rows: rows, view: view, now: sampledAt, format: format, namespace: namespace, maxFrame: maxFrame, bounds: bounds}
+	return &Native{
+		rows: rows, view: view, now: sampledAt, format: format, namespace: namespace, maxFrame: maxFrame, bounds: bounds,
+		requireLiveEndpoints: namespace == "",
+	}
 }
 
 // Walk visits each graph frame in canonical native order.
@@ -112,6 +117,32 @@ func (r *Native) Walk(ctx context.Context, send func(*pb.SnapshotResponse) error
 		}
 	}
 	return ctx.Err()
+}
+
+// WalkCounted emits the same body as Walk and counts logical graph entries
+// in the caller's footer. Multiple Source parts belong to one Edge.
+func (r *Native) WalkCounted(ctx context.Context, footer *pb.SnapshotFooter, send func(*pb.SnapshotResponse) error) error {
+	return r.Walk(ctx, func(frame *pb.SnapshotResponse) error {
+		switch frame.Entry.(type) {
+		case *pb.SnapshotResponse_VertexCausalBarrier:
+			footer.VertexCausalBarrierCount++
+		case *pb.SnapshotResponse_EdgeCausalBarrier:
+			footer.EdgeCausalBarrierCount++
+		case *pb.SnapshotResponse_VertexTombstone:
+			footer.VertexTombstoneCount++
+		case *pb.SnapshotResponse_EdgeTombstone:
+			footer.EdgeTombstoneCount++
+		case *pb.SnapshotResponse_EdgeContributionTombstone:
+			footer.EdgeContributionTombstoneCount++
+		case *pb.SnapshotResponse_Vertex:
+			footer.VertexCount++
+		case *pb.SnapshotResponse_Edge:
+			if frame.GetEdge().GetSourcePart() <= 1 {
+				footer.EdgeCount++
+			}
+		}
+		return send(frame)
+	})
 }
 
 // A durable implicit Vertex inherits its wire HLC from the separate barrier

@@ -97,6 +97,10 @@ type storageRemovals[S comparable] struct {
 }
 
 func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S], removals storageRemovals[S]) error {
+	if c.storage != nil && c.storage.omitsSettledEdgeTombstoneDeadlines &&
+		len(keys.Edges)+len(keys.Contributions) != 0 && removals.edge.causal == nil && !removals.edge.preservesFloors {
+		return errStoredEdgeAddNeedsOwner
+	}
 	vertices := make(map[S]bool, len(keys.Vertices))
 	edges := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
 	for _, key := range keys.Vertices {

@@ -957,3 +957,184 @@ func TestWriteStorageGenerationFiniteOmittedRejectsMissingElapsedPair(t *testing
 		t.Fatalf("missing elapsed pair escaped physical census: export=%v, fault=%v", err, graph.StorageError())
 	}
 }
+
+func TestWriteStorageGenerationStreamsCertifiedEdgeDeadlinesAndPendingEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sparse bool
+	}{
+		{name: "Dense"},
+		{name: "SparseFinite", sparse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			node := hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
+			floorKey := func(head string) graphstore.FloorKey[string] {
+				return graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key(head).Tail, Head: head}
+			}
+			start := time.Unix(1000, 0).UTC()
+			exportAt := start.Add(time.Hour)
+			original := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 1, NodeID: node}, Expiration: exportAt.Add(time.Hour)}
+			elapsed := graphstore.Floor{HLC: original.HLC, Expiration: exportAt}
+			// A newer HLC can replace the floor without changing its deadline.
+			replacement := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2, NodeID: node}, Expiration: original.Expiration}
+			barrier := hlc.Timestamp{WallNs: 3, NodeID: node}
+			retained := map[string]graphstore.Floor{"unchanged": original, "replaced": original, "cleared": original, "elapsed": elapsed}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for head, floor := range retained {
+					if err := rows.PutFloor(w, gen, floorKey(head), floor); err != nil {
+						return err
+					}
+				}
+				return errors.Join(
+					rows.PutVertex(w, gen, "isolated", graphstore.Vertex[string]{Value: "isolated"}),
+					rows.MarkSourceOrder(w, gen), rows.MarkIncomingEdgeIndex(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			c := NewGraphCacheWithStaging[string, string](0)
+			now := start
+			c.applicationClock = func() time.Time { return now }
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if tc.sparse {
+					return c.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+				}
+				return c.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeDeadlinesStartup)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			deleted := []EdgeKey[string]{key("replaced"), key("inserted")}
+			outcomes, removals, err := c.DeleteEdgesCapturingRemovals(ctx, deleted, replacement.HLC, replacement.Expiration, true)
+			if err != nil || len(outcomes) != 2 || !outcomes[0].Accepted || !outcomes[1].Accepted {
+				t.Fatalf("pending Delete outcomes = %v, %v", outcomes, err)
+			}
+			puts, effects, err := c.PutEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{
+				{Tail: key("cleared").Tail, Head: key("cleared").Head, CausalBarrier: true},
+			}, barrier, nil, true)
+			if err != nil || len(puts) != 1 || puts[0] != PutOutcomeExpired {
+				t.Fatalf("pending expired Put outcomes = %v, %v", puts, err)
+			}
+			if c.storage.edgeFloorReplay != nil || !c.storage.omitsSettledEdgeTombstoneDeadlines ||
+				c.edgeTombstoneDeadlines.Len() != 0 || len(c.storage.pendingEdgeFloors) != 3 {
+				t.Fatal("test requires the ordinary bound export with three accepted D4 owners and an empty heap")
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			now = exportAt
+
+			assertExport := func() {
+				t.Helper()
+				target, err := db.BeginGeneration()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer target.Abort()
+				if err := c.WriteStorageGeneration(ctx, rows, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := rows.SealStagedGraph(ctx, target, exportAt); err != nil {
+					t.Fatal(err)
+				}
+				if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+					for _, head := range []string{"unchanged", "replaced", "cleared", "elapsed", "inserted"} {
+						want, present := original, true
+						switch head {
+						case "replaced", "inserted":
+							want = replacement
+						case "cleared", "elapsed":
+							want, present = graphstore.Floor{}, false
+						}
+						got, found, err := rows.Recovery(staged).GetFloor(floorKey(head))
+						if err != nil || found != present || got.HLC != want.HLC || !got.Expiration.Equal(want.Expiration) {
+							t.Fatalf("staged D4 %q = %+v/%t/%v, want %+v/%t", head, got, found, err, want, present)
+						}
+					}
+					barrierKey := floorKey("cleared")
+					barrierKey.Kind = graphstore.EdgeBarrier
+					floor, found, err := rows.Recovery(staged).GetFloor(barrierKey)
+					if err != nil || !found || floor.HLC != barrier {
+						t.Fatalf("staged D3 from pending Put = %+v/%t/%v", floor, found, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertExport()
+			if len(c.storage.pendingEdgeFloors) != 3 || c.edgeTombstoneDeadlines.Len() != 0 {
+				t.Fatal("export changed the original D4 owners")
+			}
+			for head, want := range retained {
+				got, found, err := rows.GetFloor(old.Snapshot, old.Generation, floorKey(head))
+				if err != nil || !found || got.HLC != want.HLC || !got.Expiration.Equal(want.Expiration) {
+					t.Fatalf("export changed pinned D4 %q: %+v/%t/%v", head, got, found, err)
+				}
+			}
+
+			for _, keys := range []StorageKeys[string]{
+				{Edges: deleted, EdgeRemovals: removals, SkipImplicitVertices: true},
+				{Edges: []EdgeKey[string]{key("cleared")}, EdgeRemovals: effects.Removals, SkipImplicitVertices: true},
+			} {
+				before := c.AppliedTombstoneWitnesses()
+				published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					return c.StoreRows(ctx, rows, snap, w, gen, keys)
+				}, nil, before)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.StorageEdgeWritePublished(before.Edge, published.Edge, keys); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(c.storage.pendingEdgeFloors) != 0 || c.edgeTombstoneDeadlines.Len() != 0 {
+				t.Fatal("original floor publications did not settle without allocating the heap")
+			}
+			assertExport()
+
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutFloor(w, gen, floorKey("unchanged"), replacement)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := c.WriteStorageGeneration(ctx, rows, target); !errors.Is(err, graphstore.ErrInvalidRow) ||
+				!errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
+				t.Fatalf("unacknowledged D4 was eligible for export: %v/%v", err, c.StorageError())
+			}
+			if pins := db.StorageObservation().GraphReadViews; pins != 1 {
+				t.Fatalf("export left %d pins, want just the caller's old pin", pins)
+			}
+		})
+	}
+}

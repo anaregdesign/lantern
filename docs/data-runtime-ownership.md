@@ -117,6 +117,24 @@ acknowledgement, so Core readers can reconcile missing endpoint descriptors
 with incidence from the same pin. Existing Edge buckets still own the
 applied topology.
 
+An ordered, certified GraphOnly reopen can keep settled Edge D4 membership
+in Tarp. Scoped writes and expiry verify the original floor and acknowledge
+the selected deadline witness. GraphOnly replay tracks changed floors in
+private scratch and derives its deadline minimum from the ordered scratch
+and selected rows. A co-published Edge witness lets a selected whole-Graph
+rebuild retain that residency policy. A replacement that requires expiry
+normalization takes the materialized projection through selection.
+
+An exact pending Vertex absence is applied before a bounded Edge prefix scan
+selects its candidates. The original prefix Delete owns its accepted Edge keys
+and floor changes through WAL repair. Where a pending mutation prevents proving
+the ordered candidates, the handler returns a retryable error before applying
+the Delete.
+
+Dense durable Receipt archive capture borrows one certified pin for Graph,
+Receipt and Origin rows. Its Graph frames include retained Edge floors and
+the barriers derived from expired Put rows.
+
 Fresh disk Search certifies its Graph and derived index pins under
 the shared publication gate, then ranks once and detaches full Vertices while
 holding the Snapshot-read latch. It releases the disk reader before rechecking

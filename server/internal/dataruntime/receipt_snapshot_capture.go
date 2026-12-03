@@ -13,9 +13,11 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
@@ -50,7 +52,7 @@ type ReceiptWholeStateSource struct {
 	capture func(context.Context, mutationreceipt.Config) (ReceiptWholeStateCapture, error)
 }
 
-// Capture returns one detached publication cut for a fully materialized graph.
+// Capture returns one detached publication cut for a dense graph.
 // A sparse runtime streams the same state through the native Tarp Snapshot.
 func (c *ReceiptWholeStateSource) Capture(
 	ctx context.Context,
@@ -142,7 +144,8 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 	var receipts mutationreceipt.Snapshot
 	var retired mutationreceipt.RetiredCatalogSnapshot
 	var origins []OriginState
-	err = s.withExclusiveCommittedView(func() error {
+	collector := &receiptSnapshotFrameCollector{}
+	err = s.withExclusiveCommittedView(func() (err error) {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
 		}
@@ -150,8 +153,29 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 			return errors.New("sparse graph requires the native Tarp Snapshot")
 		}
 		var captureErr error
+		var view *graphstore.ReadView
+		var sampledAt time.Time
+		visitOrigin := func(origin OriginState) error {
+			origins = append(origins, origin)
+			return nil
+		}
 		if durable {
-			receipts, retired, _, captureErr = s.runtime.tarp.captureReceiptState(ctx, s.runtime.receipt)
+			receipts, retired, view, captureErr = s.runtime.tarp.captureReceiptState(ctx, s.runtime.receipt)
+			if captureErr != nil {
+				return captureErr
+			}
+			// Keep one detached capture at a time and close its pin before
+			// the existing exclusive capture gate admits the next caller.
+			defer func() {
+				err = errors.Join(err, view.Close())
+			}()
+			sampledAt = time.Now()
+			if err := cache.VerifyStoredEdgeFloorCapture(ctx, view); err != nil {
+				return err
+			}
+			if err := s.publishedOriginsOn(view).visit(ctx, visitOrigin); err != nil {
+				return err
+			}
 		} else {
 			receipts, captureErr = c.owner.store.Snapshot()
 			if captureErr != nil {
@@ -161,24 +185,20 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 				return captureErr
 			}
 			retired, captureErr = c.owner.retired.snapshot(policy, receipts.ClockHighWaterMillis)
-		}
-		if captureErr != nil {
-			return captureErr
-		}
-		graph := c.owner.cache.SnapshotReplication()
-		// GraphCache owns the snapshot slices, but their generic Vertex values
-		// still point at protobuf messages. Clone while the publication cut is
-		// held so a later service write cannot change the detached image.
-		for i := range graph.Graph.Vertices {
-			if value := graph.Graph.Vertices[i].Value; value != nil {
-				graph.Graph.Vertices[i].Value = proto.Clone(value).(*pb.Vertex)
+			if captureErr != nil {
+				return captureErr
 			}
-		}
-		if err := visitOriginsAtCut(ctx, s, func(origin OriginState) error {
-			origins = append(origins, origin)
-			return nil
-		}); err != nil {
-			return err
+			graph := c.owner.cache.SnapshotReplication()
+			// Clone RAM Vertex messages before releasing the publication cut.
+			for i := range graph.Graph.Vertices {
+				if value := graph.Graph.Vertices[i].Value; value != nil {
+					graph.Graph.Vertices[i].Value = proto.Clone(value).(*pb.Vertex)
+				}
+			}
+			image.Barriers, image.Tombstones, image.Graph = graph.Barriers, graph.Tombstones, graph.Graph
+			if err := visitOriginsAtCut(ctx, s, visitOrigin); err != nil {
+				return err
+			}
 		}
 		image.CutoffPerOrigin = make(map[string]uint64, len(origins))
 		var previous hlc.NodeID
@@ -206,15 +226,28 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		if image.CutoffHLC.WallNs <= 0 || image.CutoffHLC.NodeID == (hlc.NodeID{}) {
 			return errors.New("receipt whole-state capture has an invalid HLC frontier")
 		}
-		image.Barriers, image.Tombstones, image.Graph = graph.Barriers, graph.Tombstones, graph.Graph
 
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
 		}
 		if atCut != nil {
-			return atCut(image.CutoffLocalSeq, maps.Clone(image.CutoffPerOrigin), s.publicationFaultCh)
+			if err := atCut(image.CutoffLocalSeq, maps.Clone(image.CutoffPerOrigin), s.publicationFaultCh); err != nil {
+				return err
+			}
 		}
-		return nil
+		if view == nil {
+			return nil
+		}
+		rows, err := diskRows()
+		if err != nil {
+			return err
+		}
+		lastByOrigin, err := validateReceiptSnapshotOrigins(&pb.SnapshotHeader{CutoffSeqPerOrigin: image.CutoffPerOrigin}, origins, image.CutoffHLC)
+		if err != nil {
+			return err
+		}
+		bounds := receiptsnapshot.NewCausalBounds(image.CutoffHLC, lastByOrigin)
+		return snapshotgraph.SendStoredDetachedReceipt(ctx, image, rows, view, sampledAt, cache.RetainsDanglingEdgeHistory(), bounds, collector.Send)
 	})
 	if err != nil {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("receipt whole-state capture: %w", err)
@@ -236,9 +269,10 @@ func (c *ReceiptWholeStateSource) captureWithTail(
 		return ReceiptWholeStateCapture{}, rpcwire.ContextError(err)
 	}
 
-	collector := &receiptSnapshotFrameCollector{}
-	if err := snapshotgraph.SendDetached(ctx, image, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, collector.Send); err != nil {
-		return ReceiptWholeStateCapture{}, err
+	if !durable {
+		if err := snapshotgraph.SendDetached(ctx, image, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, collector.Send); err != nil {
+			return ReceiptWholeStateCapture{}, err
+		}
 	}
 	wholeState := ReceiptWholeStateCapture{
 		Graph: collector.frames, Receipts: receipts, Retired: retired, Policy: policy, Origins: origins,

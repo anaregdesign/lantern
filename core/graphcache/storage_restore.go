@@ -57,10 +57,20 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
 }
 
-// RestoreGraphOnlyStorageWithConnectedOmission opts the serving owner into
-// keeping certified permanent connected Vertex primaries on disk.
+// RestoreGraphOnlyStorageWithConnectedOmission serves certified permanent
+// connected Vertex primaries and settled Edge deadlines from durable rows.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, true)
+	mode := restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup
+	if view != nil && view.Revision != 0 {
+		ordered, err := rows.Recovery(view.Rows()).HasSourceOrder()
+		if err != nil {
+			return err
+		}
+		if ordered {
+			mode |= restoreStorageOmitEdgeDeadlinesStartup
+		}
+	}
+	return c.restoreActiveStorage(ctx, rows, view, mode)
 }
 
 // This option belongs to the private GraphOnly startup restore. The
@@ -90,6 +100,8 @@ const (
 	restoreStorageOmitPermanent
 	restoreStorageOmitFinite
 	restoreStorageLimitOmittedPayload
+	// Private startup certification. Serving readers still require migration.
+	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
 
 	restoreStorageDefault                 storageRestoreMode = 0
@@ -144,6 +156,10 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if view == nil {
 		return errors.New("graphcache: recovery requires an active read view")
 	}
+	omitEdgeDeadlines := mode&restoreStorageOmitEdgeDeadlinesStartup != 0
+	if omitEdgeDeadlines && !mode.startup() {
+		return graphstore.ErrGenerationChanged
+	}
 	connectedStartup := mode&restoreStorageOmitConnectedStartup != 0
 	if connectedStartup && view.Revision != view.Database().CommittedRevision() {
 		return graphstore.ErrGenerationChanged
@@ -157,14 +173,14 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.storage.trackVertexBarrierEdits = mode.startup()
 	recovery := rows.Recovery(view.Rows())
 	if mode.startup() {
-		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery); err != nil {
+		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery, omitEdgeDeadlines); err != nil {
 			return err
 		}
 	}
 	now := c.applicationTime()
 	var err error
 	if connectedStartup {
-		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view)
+		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view, false)
 	} else {
 		err = c.restoreStorageLocked(ctx, recovery, now, mode)
 	}
@@ -329,12 +345,14 @@ func (c *GraphCache[S, T]) restoreStorageLocked(ctx context.Context, recovery gr
 // clocks from this cut, then build descriptors and Search documents from
 // the same verified Vertex rows.
 func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode, indexDocument func(S, search.Document, time.Time) error) error {
-	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil)
+	return c.restoreStorageRowsFromCut(ctx, recovery, now, mode, indexDocument, nil, false)
 }
 
+// A verified selector can defer Edge D4 until the candidate knows whether
+// any rows needed normalization at this cut's application sample.
 func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, mode storageRestoreMode,
-	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView,
+	indexDocument func(S, search.Document, time.Time) error, connectedCut *graphstore.ReadView, deferEdgeDeadlines bool,
 ) error {
 	c.storage.recoveryAt = now
 	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
@@ -366,7 +384,8 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	}
 	var unnormalizedHiddenD4 bool
 	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
-		if c.storage.startupEdgeFloors != nil && (kind == graphstore.EdgeBarrier || kind == graphstore.EdgeTombstone) {
+		if c.storage.startupEdgeFloors != nil && (kind == graphstore.EdgeBarrier || kind == graphstore.EdgeTombstone) ||
+			deferEdgeDeadlines && kind == graphstore.EdgeTombstone {
 			continue
 		}
 		for entry, err := range recovery.FloorsOfKind(ctx, kind) {

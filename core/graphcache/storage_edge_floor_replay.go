@@ -2,12 +2,18 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
+
+type replayEdgeFloorStats struct {
+	barriers int
+	oldest   time.Time
+}
 
 func (c *GraphCache[S, T]) residentEdgeFloorsLocked(key EdgeKey[S]) graphstore.EdgeCausalFloors {
 	tombstone, _ := c.edgeTombstoneLocked(key)
@@ -47,6 +53,19 @@ func (c *GraphCache[S, T]) storeReplayedEdgeFloorsLocked(key EdgeKey[S], before,
 		_ = c.storage.fence(err)
 		return false
 	}
+	stats := &c.storage.edgeFloorReplayStats
+	stats.barriers += floorCountChange(before.Barrier, after.Barrier)
+	deadline := after.Tombstone.Expiration
+	if !deadline.IsZero() && (stats.oldest.IsZero() || deadline.Before(stats.oldest)) {
+		stats.oldest = deadline
+	} else if !stats.oldest.IsZero() && stats.oldest.Equal(before.Tombstone.Expiration) && !stats.oldest.Equal(deadline) {
+		oldest, err := c.storage.edgeFloorReplay.OldestTombstone(context.Background())
+		if err != nil {
+			_ = c.storage.fence(err)
+			return false
+		}
+		stats.oldest = oldest
+	}
 	return true
 }
 
@@ -70,7 +89,7 @@ func (c *GraphCache[S, T]) writeStorageGenerationEdgeBarriers(
 }
 
 func (c *GraphCache[S, T]) writeStorageGenerationEdgeTombstones(
-	ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, now time.Time,
+	ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time,
 ) error {
 	emit := func(key graphstore.EdgeKey[S], floor graphstore.Floor) error {
 		if floor.Expiration.After(now) {
@@ -79,8 +98,11 @@ func (c *GraphCache[S, T]) writeStorageGenerationEdgeTombstones(
 		}
 		return chunk.Err()
 	}
-	if c.storage != nil && c.storage.edgeFloorReplay != nil {
+	if c.hasEdgeFloorReplayLocked() {
 		return c.storage.edgeFloorReplay.VisitTombstones(ctx, emit)
+	}
+	if c.storage != nil && c.storage.omitsSettledEdgeTombstoneDeadlines {
+		return c.streamStorageGenerationEdgeTombstones(ctx, source, emit)
 	}
 	for _, entry := range c.edgeTombstoneDeadlines.entries {
 		floor := graphstore.Floor{HLC: entry.value, Expiration: entry.deadline}
@@ -106,8 +128,12 @@ func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyReplayEdgeFloors(ctx, rows.Recovery(staged), replay, census, at); err != nil {
+	matches, err := matchReplayEdgeFloors(ctx, rows.Recovery(staged), replay, census, at)
+	if err != nil {
 		return nil, err
+	}
+	if !matches {
+		return nil, fmt.Errorf("%w: staged Edge floors differ from GraphOnly replay", graphstore.ErrInvalidRow)
 	}
 	accounting := &replayEdgeCausalAccounting{at: at}
 	var headers int
@@ -147,9 +173,13 @@ func (c *GraphCache[S, T]) prepareReplayEdgeCausalAccounting(ctx context.Context
 	return accounting, nil
 }
 
-func verifyReplayEdgeFloors[S comparable, T any](ctx context.Context, recovery graphstore.RecoveryRows[S, T],
+var errReplayEdgeFloorMismatch = errors.New("graphcache: Edge floor differs from replay scratch")
+
+// matchReplayEdgeFloors compares effective scratch membership with the
+// supplied cut. Only a staged export applies an expiration filter.
+func matchReplayEdgeFloors[S comparable, T any](ctx context.Context, recovery graphstore.RecoveryRows[S, T],
 	replay *graphstore.EdgeFloorReplayOverlay[S, T], census graphstore.EdgeFloorCensus, at time.Time,
-) error {
+) (bool, error) {
 	var barriers, tombstones uint64
 	verify := func(kind graphstore.FloorKind, key graphstore.EdgeKey[S], want graphstore.Floor) error {
 		got, found, err := recovery.GetFloor(graphstore.FloorKey[S]{Kind: kind, Tail: key.Tail, Head: key.Head})
@@ -157,7 +187,7 @@ func verifyReplayEdgeFloors[S comparable, T any](ctx context.Context, recovery g
 			return err
 		}
 		if !found || want.HLC != got.HLC || !want.Expiration.Equal(got.Expiration) {
-			return fmt.Errorf("%w: staged Edge floor differs from GraphOnly replay", graphstore.ErrInvalidRow)
+			return errReplayEdgeFloorMismatch
 		}
 		return nil
 	}
@@ -165,21 +195,24 @@ func verifyReplayEdgeFloors[S comparable, T any](ctx context.Context, recovery g
 		barriers++
 		return verify(graphstore.EdgeBarrier, key, graphstore.Floor{HLC: stamp})
 	}); err != nil {
-		return err
+		if errors.Is(err, errReplayEdgeFloorMismatch) {
+			return false, nil
+		}
+		return false, err
 	}
 	if err := replay.VisitTombstones(ctx, func(key graphstore.EdgeKey[S], floor graphstore.Floor) error {
-		if !floor.Expiration.After(at) {
+		if !at.IsZero() && !floor.Expiration.After(at) {
 			return nil
 		}
 		tombstones++
 		return verify(graphstore.EdgeTombstone, key, floor)
 	}); err != nil {
-		return err
+		if errors.Is(err, errReplayEdgeFloorMismatch) {
+			return false, nil
+		}
+		return false, err
 	}
-	if barriers != census.Barriers || tombstones != census.Tombstones {
-		return fmt.Errorf("%w: staged Edge floor membership differs from GraphOnly replay", graphstore.ErrInvalidRow)
-	}
-	return nil
+	return barriers == census.Barriers && tombstones == census.Tombstones, nil
 }
 
 // The selected image omitted elapsed D4 at the original export sample.

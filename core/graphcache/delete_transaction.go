@@ -144,8 +144,9 @@ func (c *GraphCache[S, T]) PrepareReplicatedEdgeDelete(
 }
 
 // PrepareStoredEdgeDelete plans an exact Delete from a clean, committed graph
-// cut. Local mutations enforce the caller's admission quota. Replica effects
-// retain their previously granted admission.
+// cut. A zero deadline removes the entire bucket and its barrier while
+// preserving any existing tombstone. Local causal Deletes enforce the
+// caller's admission quota. Replica effects retain their granted admission.
 func (c *GraphCache[S, T]) PrepareStoredEdgeDelete(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, local bool) (*EdgeDeleteTransaction[S, T], error) {
 	return c.prepareEdgeDelete(ctx, keys, ts, expiration, local, true)
 }

@@ -399,9 +399,9 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 		if err != nil {
 			return nil, err
 		}
-		if s.tombstoneTTL > 0 && limit != 0 {
-			if graph := s.storedEdgePrefixDeleteGraphLocked(ctx, in); graph != nil {
-				deleted, err := s.commitStoredEdgePrefixDelete(ctx, graph, in, limit, ts, tombExp)
+		if limit != 0 {
+			if graph, maskAbsences := s.storedEdgePrefixDeleteGraphLocked(ctx, in); graph != nil {
+				deleted, err := s.commitStoredEdgePrefixDelete(ctx, graph, in, limit, ts, tombExp, maskAbsences)
 				if err != nil {
 					return nil, err
 				}
@@ -415,7 +415,10 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 			return s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp)
 		}
 		var keys []graphcache.EdgeKey[string]
-		if s.tombstoneTTL > 0 {
+		var removals graphcache.AppliedEdgeRemovals[string]
+		if graph := s.graphFirstEdgeStorage(); limit != 0 && graph != nil && graph.UsesStorageKeyPrefixIndex() && graph.AppliedTombstoneWitnesses().Edge.Certified() {
+			keys, removals, err = graph.DeleteEdgesByPrefixCapturingRemovals(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), ts, tombExp, preflight)
+		} else if s.tombstoneTTL > 0 {
 			keys, err = s.mutations.DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), ts, tombExp, preflight)
 		} else {
 			keys, err = s.mutations.DeleteEdgesByPrefixKeysWithPreflight(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), int(limit), preflight)
@@ -424,10 +427,8 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 			return nil, prefixDeleteError(err)
 		}
 		deleted = len(keys)
-		if deleted > 0 {
-			if err := s.publishLocalGraphDeleteLocked(mutationOp, ts, tombExp, allAcceptedIndexes(deleted)); err != nil {
-				return nil, err
-			}
+		if err := s.publishAppliedEdgePrefixDeleteLocked(mutationOp, ts, tombExp, deleted, removals); err != nil {
+			return nil, err
 		}
 	} else {
 		s.replicationCutMu.Lock()
@@ -441,27 +442,43 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 	return &pb.DeleteEdgesByPrefixResponse{Deleted: uint64(deleted)}, nil
 }
 
-func (s *Executor) storedEdgePrefixDeleteGraphLocked(ctx context.Context, in *pb.DeleteEdgesByPrefixRequest) *graphcache.GraphCache[string, *pb.Vertex] {
+func (s *Executor) storedEdgePrefixDeleteGraphLocked(ctx context.Context, in *pb.DeleteEdgesByPrefixRequest) (*graphcache.GraphCache[string, *pb.Vertex], bool) {
 	graph := s.storedEdgeGraphLocked()
+	var maskAbsences bool
 	if graph == nil {
 		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
-		if graph == nil || !s.prefixDeleteIndependentOfPendingAdds(ctx, in) {
-			return nil
+		if graph == nil {
+			return nil, false
+		}
+		var exact bool
+		maskAbsences, exact = s.storedEdgePrefixPendingScope(ctx, in)
+		if !exact {
+			return nil, false
 		}
 	}
 	if !graph.UsesStorageKeyPrefixIndex() {
-		return nil
+		return nil, false
 	}
-	return graph
+	floorFree := s.tombstoneTTL <= 0
+	if (floorFree && s.runtime.ReceiptsEnabled()) ||
+		((floorFree || maskAbsences) && !graph.AppliedTombstoneWitnesses().Edge.Certified()) {
+		return nil, false
+	}
+	return graph, maskAbsences
 }
 
-// A protected Add owns no endpoint changes. A WAL-only Add owns no graph
-// changes at all. When these account for every applied fault outside the
-// admitted prefix, the pinned graph contains the exact victim preimages.
-func (s *Executor) prefixDeleteIndependentOfPendingAdds(ctx context.Context, in *pb.DeleteEdgesByPrefixRequest) bool {
+// Protected Adds outside the admitted prefix cannot change its candidates.
+// Exact owned Vertex absences can mask candidates. Both proofs must account
+// for every applied fault in the current publication cut.
+func (s *Executor) storedEdgePrefixPendingScope(ctx context.Context, in *pb.DeleteEdgesByPrefixRequest) (maskAbsences, exact bool) {
 	scope := graphcache.AdmittedQueryView(ctx)
 	covered := 0
 	blocked := s.anyPendingGraphEffect(func(effect mutationlog.MutationOp) bool {
+		if edgePrefixOwnsVertexAbsences(effect) {
+			covered++
+			maskAbsences = true
+			return false
+		}
 		add, ok := effect.(*graphAddEffectEnvelope)
 		if !ok || add == nil || add.ownedRows == nil || add.receiptBearing() {
 			return true
@@ -477,16 +494,35 @@ func (s *Executor) prefixDeleteIndependentOfPendingAdds(ctx context.Context, in 
 			return strings.HasPrefix(key.Tail, in.GetTailPrefix()) && strings.HasPrefix(key.Head, in.GetHeadPrefix()) && scope.Edge(key.Tail, key.Head)
 		})
 	})
-	return !blocked && covered == s.publicationFaultCount
+	return maskAbsences, !blocked && covered == s.publicationFaultCount
+}
+
+func edgePrefixOwnsVertexAbsences(effect mutationlog.MutationOp) bool {
+	if deleted, ok := effect.(*graphDeleteEffectEnvelope); ok && deleted != nil && deleted.vertexAbsence != nil {
+		return true
+	}
+	owner := ownedVertexEffect(effect)
+	return owner != nil && owner.absence != nil && len(owner.items) != 0 && !slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
+		return item.vertex != nil
+	})
 }
 
 // The caller owns the publication write gate. Mutations, generation switches
 // and storage GC cannot advance the selected cut between discovery and staging.
-func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], in *pb.DeleteEdgesByPrefixRequest, limit uint32, ts hlc.Timestamp, expiration time.Time) (int, error) {
+func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], in *pb.DeleteEdgesByPrefixRequest, limit uint32, ts hlc.Timestamp, expiration time.Time, maskAbsences bool) (int, error) {
 	var candidates []graphcache.EdgeKey[string]
 	err := s.captureGraphRows(ctx, func(read graphRead) error {
-		for edge, err := range read.scopedEdges(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), "", "") {
+		var mask func(string) (bool, error)
+		if maskAbsences {
+			mask = func(key string) (bool, error) {
+				return graph.StoredEdgePrefixEndpointAbsent(ctx, read.cut, key)
+			}
+		}
+		for edge, err := range read.scopedEdgesWithEndpointMask(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), "", "", mask) {
 			if err != nil {
+				if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+					return prefixDeleteError(err)
+				}
 				return graphReadError(err)
 			}
 			candidates = append(candidates, graphcache.EdgeKey[string](edge.Key))
@@ -498,6 +534,9 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 	})
 	if err != nil || len(candidates) == 0 {
 		return 0, err
+	}
+	if maskAbsences && !expiration.IsZero() {
+		return s.commitAppliedCausalEdgePrefixDelete(ctx, graph, candidates, ts, expiration)
 	}
 
 	s.receiptOriginCutMu.Lock()
@@ -531,6 +570,33 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 	return len(accepted), nil
 }
 
+func (s *Executor) commitAppliedCausalEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], candidates []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (int, error) {
+	var op *pb.MutationOp
+	accepted, removals, err := graph.DeleteCausalEdgePrefixCandidates(ctx, candidates, ts, expiration, func(keys []graphcache.EdgeKey[string]) error {
+		op = edgePrefixDeleteOp(keys)
+		return s.preflightLocalGraphDeleteLocked(op, ts, expiration)
+	})
+	if err != nil {
+		return 0, prefixDeleteError(err)
+	}
+	if err := s.publishAppliedEdgePrefixDeleteLocked(op, ts, expiration, len(accepted), removals); err != nil {
+		return 0, err
+	}
+	return len(accepted), nil
+}
+
+func (s *Executor) publishAppliedEdgePrefixDeleteLocked(op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, count int, removals graphcache.AppliedEdgeRemovals[string]) error {
+	if count == 0 {
+		return nil
+	}
+	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, allAcceptedIndexes(count))
+	if err != nil {
+		return err
+	}
+	effect.edgeRemovals = removals
+	return s.publishLocalGraphEffectLocked(effect)
+}
+
 func edgePrefixDeleteOp(keys []graphcache.EdgeKey[string]) *pb.MutationOp {
 	edges := make([]*pb.EdgeKey, len(keys))
 	for i, key := range keys {
@@ -540,7 +606,9 @@ func edgePrefixDeleteOp(keys []graphcache.EdgeKey[string]) *pb.MutationOp {
 }
 
 func prefixDeleteError(err error) error {
-	if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
+	if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) ||
+		errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||
+		errors.Is(err, graphcache.ErrStoredEdgePrefixPreimage) {
 		return connect.NewError(connect.CodeUnavailable, err)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

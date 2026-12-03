@@ -135,7 +135,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	}); err != nil {
 		return err
 	}
-	if err := c.writeStorageGenerationEdgeTombstones(ctx, rows, chunk, now); err != nil {
+	if err := c.writeStorageGenerationEdgeTombstones(ctx, rows, chunk, source, now); err != nil {
 		return err
 	}
 	if err := c.visitContributionTombstonesLocked(ctx, source, func(key EdgeContributionKey[S], floor tombstoneEntry) error {
@@ -155,6 +155,63 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		return err
 	}
 	return target.BuildTopologyStats(ctx)
+}
+
+// Stream the certified D4 base and overlay accepted effects already present in
+// the exported graph. Contribution retirement preserves Edge D4. The caller's
+// graph lock and publication gate keep the borrowed cut and owners stable.
+func (c *GraphCache[S, T]) streamStorageGenerationEdgeTombstones(ctx context.Context, source *graphstore.ReadView,
+	emit func(graphstore.EdgeKey[S], graphstore.Floor) error,
+) error {
+	store := c.storage
+	if !c.readsCertifiedServingEdgeFloorsLocked() || store.checkReadView(source) != nil {
+		return graphstore.ErrGenerationChanged
+	}
+	if c.edgeTombstoneDeadlines.Len() != 0 {
+		return store.fence(fmt.Errorf("%w: omitted Edge deadline profile has resident floors", graphstore.ErrInvalidRow))
+	}
+	if err := store.checkAppliedEdgeTombstoneCut(ctx, source); err != nil {
+		return c.onlineStorageError(ctx, err)
+	}
+	expected := store.edgeFloors.Load().census
+	var scanned graphstore.EdgeFloorCensus
+	var matched int
+	for row, err := range store.rows.VerifiedEdgeTombstones(ctx, source.Rows()) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		noteRecoveredEdgeFloors(&scanned, graphstore.EdgeCausalFloors{Tombstone: row.Floor})
+		key := graphstore.EdgeKey[S]{Tail: row.Key.Tail, Head: row.Key.Head}
+		floor := row.Floor
+		if edit, pending := store.pendingEdgeFloors[EdgeKey[S](key)]; pending {
+			if !edit.before.tombstone.matchesFloor(floor) {
+				return store.fence(fmt.Errorf("%w: exported Edge floor differs from its pending predecessor", graphstore.ErrInvalidRow))
+			}
+			matched++
+			floor = edit.after.tombstone.floor()
+		}
+		if err := emit(key, floor); err != nil {
+			return err
+		}
+	}
+	if scanned.Tombstones != expected.Tombstones || !scanned.OldestDeadline.Equal(expected.OldestDeadline) {
+		return store.fence(fmt.Errorf("%w: exported Edge floors differ from the applied census", graphstore.ErrInvalidRow))
+	}
+	// A nonempty predecessor must have matched exactly once in the unique
+	// durable keys above. Empty predecessors supply only new applied floors.
+	for key, edit := range store.pendingEdgeFloors {
+		if edit.before.tombstone.ts != (hlc.Timestamp{}) {
+			matched--
+			continue
+		}
+		if err := emit(graphstore.EdgeKey[S](key), edit.after.tombstone.floor()); err != nil {
+			return err
+		}
+	}
+	if matched != 0 {
+		return store.fence(fmt.Errorf("%w: missing committed Edge floor for an accepted edit", graphstore.ErrInvalidRow))
+	}
+	return ctx.Err()
 }
 
 func (c *GraphCache[S, T]) writeStorageGenerationVertexBarriers(ctx context.Context, rows *graphstore.Rows[S, T], chunk *graphstore.GenerationBatch, source *graphstore.ReadView) error {

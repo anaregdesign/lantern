@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"sort"
 	"sync"
@@ -400,7 +401,10 @@ func captureTestActiveReceipts(runtime *ServingRuntime) (mutationreceipt.Snapsho
 	if runtime.tarp == nil {
 		return runtime.receipt.store.Snapshot()
 	}
-	active, _, _, err := runtime.tarp.captureReceiptState(context.Background(), runtime.receipt)
+	active, _, view, err := runtime.tarp.captureReceiptState(context.Background(), runtime.receipt)
+	if view != nil {
+		err = errors.Join(err, view.Close())
+	}
 	return active, err
 }
 
@@ -426,8 +430,11 @@ func mustReadDurableRetiredState(t *testing.T, runtime *ServingRuntime) mutation
 	t.Helper()
 	var state mutationreceipt.RetiredCatalogSnapshot
 	err := runtime.Executor().withExclusiveCommittedView(func() error {
-		var err error
-		_, state, _, err = runtime.tarp.captureReceiptState(t.Context(), runtime.receipt)
+		_, captured, view, err := runtime.tarp.captureReceiptState(t.Context(), runtime.receipt)
+		state = captured
+		if view != nil {
+			err = errors.Join(err, view.Close())
+		}
 		return err
 	})
 	if err != nil {

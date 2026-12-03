@@ -424,6 +424,7 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	}
 	var overlay *graphstore.VertexFloorReplayOverlay[S, T]
 	var edgeReplay *graphstore.EdgeFloorReplayOverlay[S, T]
+	var edgeReplayStats replayEdgeFloorStats
 	defer func() {
 		if overlay != nil && c.storage.vertexFloorReplay != overlay {
 			overlay.Close()
@@ -445,6 +446,11 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 				graphstore.EdgeCausalFloors{Barrier: after.barrier, Tombstone: after.tombstone.floor()}); err != nil {
 				return c.onlineStorageError(ctx, err)
 			}
+		}
+		edgeReplayStats.barriers = c.appliedEdgeBarrierCountLocked()
+		edgeReplayStats.oldest, err = edgeReplay.OldestTombstone(ctx)
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
 		}
 	}
 	if c.SupportsMutationStaging() && c.durableVertexTombstones.active {
@@ -496,6 +502,7 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 		}
 	}
 	c.storage.edgeFloorReplay = edgeReplay
+	c.storage.edgeFloorReplayStats = edgeReplayStats
 	c.storage.graphSnapshotReplay = true
 	return nil
 }

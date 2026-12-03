@@ -256,6 +256,25 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 	return plan, owner, nil
 }
 
+// StoredEdgePrefixEndpointAbsent reports exact applied Vertex absences on
+// the caller's selected Graph cut. The serving publisher certifies that
+// its pending writers cannot introduce or reorder an admitted Edge.
+func (c *GraphCache[S, T]) StoredEdgePrefixEndpointAbsent(ctx context.Context, view *graphstore.ReadView, key S) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.storage == nil {
+		return false, graphstore.ErrGenerationChanged
+	}
+	if err := c.storage.checkReadView(view); err != nil {
+		return false, err
+	}
+	masked, err := c.ownedPrefixDeleteMaskLocked(ctx, view, key)
+	if err != nil && !errors.Is(err, ErrStoredVertexAbsencePending) {
+		return false, c.onlineStorageError(ctx, err)
+	}
+	return masked, err
+}
+
 func (c *GraphCache[S, T]) ownedPrefixDeleteMaskLocked(ctx context.Context, view *graphstore.ReadView, key S) (bool, error) {
 	if owner := c.pendingVertexAbsenceLocked(key); owner != nil {
 		before, found := owner.before[key]

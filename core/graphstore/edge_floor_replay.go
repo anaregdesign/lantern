@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -151,12 +152,12 @@ func (o *EdgeFloorReplayOverlay[K, V]) Replace(ctx context.Context, edge EdgeKey
 		}
 		var batch tarp.WriteBatch
 		if before.Barrier != after.Barrier {
-			if err := o.putFloor(&batch, edge, EdgeBarrier, Floor{HLC: after.Barrier}); err != nil {
+			if err := o.putFloor(ctx, view.Snapshot, &batch, edge, EdgeBarrier, Floor{HLC: after.Barrier}); err != nil {
 				return err
 			}
 		}
 		if !sameReplayFloor(before.Tombstone, after.Tombstone) {
-			if err := o.putFloor(&batch, edge, EdgeTombstone, after.Tombstone); err != nil {
+			if err := o.putFloor(ctx, view.Snapshot, &batch, edge, EdgeTombstone, after.Tombstone); err != nil {
 				return err
 			}
 		}
@@ -174,7 +175,9 @@ func sameReplayFloor(a, b Floor) bool {
 	return a.HLC == b.HLC && a.Expiration.Equal(b.Expiration)
 }
 
-func (o *EdgeFloorReplayOverlay[K, V]) putFloor(batch *tarp.WriteBatch, edge EdgeKey[K], kind FloorKind, floor Floor) error {
+func (o *EdgeFloorReplayOverlay[K, V]) putFloor(ctx context.Context, snap *tarp.Snapshot,
+	batch *tarp.WriteBatch, edge EdgeKey[K], kind FloorKind, floor Floor,
+) error {
 	key, err := o.rows.floorKey(o.id, FloorKey[K]{Kind: kind, Tail: edge.Tail, Head: edge.Head})
 	if err != nil {
 		return err
@@ -186,8 +189,44 @@ func (o *EdgeFloorReplayOverlay[K, V]) putFloor(batch *tarp.WriteBatch, edge Edg
 		}
 		row = rowcodec.AppendMetadata(nil, floor.Expiration, floor.HLC)
 	}
+	if kind == EdgeTombstone {
+		index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+		previous, err := snap.GetContext(ctx, key)
+		if err != nil && !errors.Is(err, tarp.ErrNotFound) {
+			return err
+		}
+		if len(previous) != 0 {
+			old, err := decodeFloor(EdgeTombstone, previous)
+			if err != nil {
+				return err
+			}
+			if err := index.checkCompanion(ctx, snap, o.id, key, old.Expiration); err != nil {
+				return err
+			}
+			batch.Delete(index.key(o.id, key, old.Expiration))
+		}
+		if len(row) != 0 {
+			batch.Put(index.key(o.id, key, floor.Expiration), nil)
+		}
+	}
 	batch.Put(key, row)
 	return nil
+}
+
+// OldestTombstone reads the effective replay minimum from the selected and
+// scratch deadline streams on one verified cut.
+func (o *EdgeFloorReplayOverlay[K, V]) OldestTombstone(ctx context.Context) (oldest time.Time, err error) {
+	o.db.mu.Lock()
+	defer o.db.mu.Unlock()
+	if o.db.edgeFloorReplay != o.id {
+		return time.Time{}, ErrGenerationClosed
+	}
+	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+	err = o.read(ctx, func(view *ReadView) error {
+		oldest, err = index.oldestWithScratch(ctx, view.Snapshot, view.Generation, o.id)
+		return err
+	})
+	return oldest, err
 }
 
 // VisitBarriers streams the effective Edge D3 in key order.

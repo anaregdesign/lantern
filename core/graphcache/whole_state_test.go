@@ -1262,6 +1262,99 @@ func TestWholeStateInstallPublishesSnapshotEdgeInsertionOnce(t *testing.T) {
 	}
 }
 
+func TestDetachedStorageGenerationAdoptsItsMaterializedEdgeDeadlines(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0).UTC()
+	key := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: "tail", Head: "head"}
+	before := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: at.Add(time.Hour)}
+	after := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2}, Expiration: at.Add(2 * time.Hour)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(rows.MarkSourceOrder(w, gen), rows.PutFloor(w, gen, key, before))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	live := NewGraphCacheWithStaging[string, string](0)
+	live.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return live.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeDeadlinesStartup)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		return errors.Join(rows.MarkSourceOrder(w, gen), rows.MarkIncomingEdgeIndex(w, gen), rows.PutFloor(w, gen, key, after))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	candidate := live.NewStorageSnapshotCandidate()
+	if err := candidate.RestoreStagedStorage(ctx, rows, target, at); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := live.BeginRestoredStorageGenerationInstall(candidate, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage.Abort()
+	if !live.storage.omitsSettledEdgeTombstoneDeadlines || live.edgeTombstoneDeadlines.Len() != 0 {
+		t.Fatal("aborted selection changed the original D4 residency")
+	}
+	stage, err = live.BeginRestoredStorageGenerationInstall(candidate, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	expected := live.AppliedTombstoneWitnesses()
+	published, err := target.PublishWithTombstoneWitnesses(ctx, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage.CommitStorageGeneration()
+	if err := live.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := live.edgeTombstoneLocked(EdgeKey[string]{Tail: key.Tail, Head: key.Head})
+	if live.storage.omitsSettledEdgeTombstoneDeadlines || !ok || !entry.matchesFloor(after) ||
+		!live.CausalMetadataStats().OldestEdgeRetentionDeadline.Equal(after.Expiration) {
+		t.Fatal("selected detached generation did not adopt its materialized D4")
+	}
+	if floor, found, err := rows.GetFloor(old.Snapshot, old.Generation, key); err != nil || !found || floor.HLC != before.HLC || !floor.Expiration.Equal(before.Expiration) {
+		t.Fatalf("old durable Edge floor = %+v/%t/%v", floor, found, err)
+	}
+}
+
 func TestGraphOnlyStorageGenerationInstallRetainsSparseProjection(t *testing.T) {
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
 	db, err := graphstore.Open(ctx, dir, node)

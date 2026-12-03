@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 // scanEdgesCollect drains ScanEdgesByPrefix into a sorted []string of
@@ -858,4 +860,91 @@ func TestGraphCache_DeleteEdgesByPrefixHLCCheckedKeysWithPreflight(t *testing.T)
 			t.Fatalf("canceled empty HLC edge delete = (%v, %v); preflight called=%t", keys, err, called)
 		}
 	})
+}
+
+func TestCausalEdgePrefixDeleteOwnsWholeBucketWithoutResidentDeadlines(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	physical := graphstore.EdgeKey[string](key)
+	at := time.Unix(100, 0).UTC()
+	stamp := func(wall int64) hlc.Timestamp { return hlc.Timestamp{WallNs: wall} }
+	newer := graphstore.SourceID{ContribID: ContribID{1}}
+	before := graphstore.Floor{HLC: stamp(2), Expiration: at.Add(time.Hour)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
+			rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
+			putTestResetEdge(rows, w, gen, physical, graphstore.Edge{HLC: stamp(4)}, graphstore.Source{HLC: stamp(4), Weight: 1}),
+			rows.ReplaceSource(w, gen, physical, newer, nil, &graphstore.Source{HLC: stamp(8), Weight: 2}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}, graphstore.Floor{HLC: stamp(3)}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}, before),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return at }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.storage.omitsSettledEdgeTombstoneDeadlines || graph.edgeTombstoneDeadlines.Len() != 0 {
+		t.Fatal("expected a certified cut without a resident Edge tombstone")
+	}
+	graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
+	want := graphstore.Floor{HLC: stamp(5), Expiration: at.Add(2 * time.Hour)}
+	victims, owner, err := graph.DeleteCausalEdgePrefixCandidates(ctx, []EdgeKey[string]{key}, want.HLC, want.Expiration, func(accepted []EdgeKey[string]) error {
+		if !slices.Equal(accepted, []EdgeKey[string]{key}) {
+			t.Fatalf("causal prefix preflight = %+v", accepted)
+		}
+		return nil
+	})
+	if err != nil || !slices.Equal(victims, []EdgeKey[string]{key}) || !owner.HasWriteScope() {
+		t.Fatalf("causal prefix accepted %+v, owner %t, err %v", victims, owner.HasWriteScope(), err)
+	}
+	keys := StorageKeys[string]{Edges: victims, EdgeRemovals: owner, SkipImplicitVertices: true}
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return graph.StoreRows(ctx, rows, snap, w, gen, keys)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), physical)
+		if err != nil || got.Barrier != (hlc.Timestamp{}) || got.Tombstone.HLC != want.HLC ||
+			!got.Tombstone.Expiration.Equal(want.Expiration) {
+			t.Fatalf("selected causal floors = %+v/%v, want D4 %+v", got, err, want)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical)
+	}); err != nil {
+		t.Fatalf("causal prefix kept its newer Source or bucket: %v", err)
+	}
+	stats := graph.CausalMetadataStats()
+	if stats.EdgeEntries != 1 || !stats.OldestEdgeRetentionDeadline.Equal(want.Expiration) || graph.edgeTombstoneDeadlines.Len() != 0 {
+		t.Fatalf("unexpected post-publication Edge accounting: %+v", stats)
+	}
 }

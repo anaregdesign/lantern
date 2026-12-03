@@ -14,6 +14,87 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredEdgeDeleteWithoutRetentionClearsNewerBucketAndBarrier(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	stamp := func(at int64) hlc.Timestamp { return hlc.Timestamp{WallNs: at} }
+	now := time.Unix(100, 0)
+	d4 := graphstore.Floor{HLC: stamp(2), Expiration: now.Add(time.Hour)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(4)}, graphstore.Source{HLC: stamp(4), Weight: 1}),
+			rows.ReplaceSource(w, gen, key, graphstore.SourceID{ContribID: ContribID{1}}, nil, &graphstore.Source{HLC: stamp(5), Weight: 2}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}, graphstore.Floor{HLC: stamp(3)}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}, d4),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorage(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
+	graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+	keys := []EdgeKey[string]{EdgeKey[string](key), EdgeKey[string](key), {Tail: "absent", Head: "head"}}
+	want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}, {Accepted: true}}
+	prepare := func() *EdgeDeleteTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp(1), time.Time{}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if actual := tx.Result(); !reflect.DeepEqual(actual, want) {
+			t.Fatalf("floor-free acceptance = %+v, want %+v", actual, want)
+		}
+		tx.Apply()
+		return tx
+	}
+	prepare().Abort()
+	if graph.edgeTombstoneDeadlines.Len() != 0 {
+		t.Fatal("unapplied D3 deletion materialized its unchanged D4")
+	}
+	tx := prepare()
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+		if err != nil || floors.Barrier != (hlc.Timestamp{}) || floors.Tombstone.HLC != d4.HLC || !floors.Tombstone.Expiration.Equal(d4.Expiration) {
+			t.Fatalf("selected floors = %+v/%v, want D4 %+v", floors, err, d4)
+		}
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -183,7 +264,7 @@ func TestStoredEdgeDeleteStreamsSurvivorsAndReleasesRejectedEdit(t *testing.T) {
 }
 
 func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
-	for _, mode := range []string{"stored", "fallback"} {
+	for _, mode := range []string{"stored", "fallback", "stored without deadline heap"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -215,8 +296,19 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			}
 			c := NewGraphCacheWithStaging[string, string](time.Hour)
 			c.applicationClock = func() time.Time { return now }
-			if err := db.WithReadView(func(view *graphstore.ReadView) error { return c.RestoreStorage(ctx, rows, view) }); err != nil {
+			omit := mode == "stored without deadline heap"
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if omit {
+					return c.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeDeadlinesStartup)
+				}
+				return c.RestoreStorage(ctx, rows, view)
+			}); err != nil {
 				t.Fatal(err)
+			}
+			if omit {
+				if err := c.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
@@ -225,11 +317,13 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			usage := c.CausalMetadataStats()
 			// Old resident bytes are neither admission proof nor undo data.
 			c.edgeCausalBarriers[key] = stamp(9)
-			c.edgeTombstoneDeadlines.upsert(key, now.Add(7*time.Hour), stamp(9))
+			if !omit {
+				c.edgeTombstoneDeadlines.upsert(key, now.Add(7*time.Hour), stamp(9))
+			}
 			keys := []EdgeKey[string]{key}
 			deadline := now.Add(2 * time.Hour)
 			var tx *EdgeDeleteTransaction[string, string]
-			if mode == "stored" {
+			if mode != "fallback" {
 				tx, err = c.PrepareStoredEdgeDelete(ctx, keys, stamp(3), deadline, false)
 			} else {
 				tx, err = c.PrepareReplicatedEdgeDelete(keys, stamp(3), deadline)
@@ -242,6 +336,9 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 				t.Fatal("certified rollback captured resident floor proof")
 			}
 			tx.Apply()
+			if omit && c.edgeTombstoneDeadlines.Len() != 0 {
+				t.Fatal("typed Delete allocated a pending D4 heap entry")
+			}
 			refused := errors.New("definite WAL refusal")
 			err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 				if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}); err != nil {
@@ -255,8 +352,38 @@ func TestCertifiedEdgeDeleteRollbackUsesSelectedFloorPreimage(t *testing.T) {
 			tx.Abort()
 			d4, present := c.edgeTombstoneLocked(key)
 			if c.edges.bucket(key.Tail, key.Head) != before || c.edgeCausalBarriers[key] != stamp(1) ||
-				!present || !d4.matchesFloor(old) || c.CausalMetadataStats() != usage {
+				present == omit || present && !d4.matchesFloor(old) || c.CausalMetadataStats() != usage {
 				t.Fatalf("rollback did not restore the selected D3/D4: %+v/%t", d4, present)
+			}
+			if !omit {
+				return
+			}
+			scope := StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return c.StoreRows(ctx, rows, snap, w, gen, scope)
+			}); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+				t.Fatalf("unowned writer could infer D4 from the empty heap: %v", err)
+			}
+			selected, err := c.PrepareStoredEdgeDelete(ctx, keys, stamp(3), deadline, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer selected.Abort()
+			selected.Apply()
+			prior := c.AppliedTombstoneWitnesses()
+			published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return selected.StoreRows(ctx, rows, snap, w, gen, scope)
+			}, nil, prior)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.StorageEdgeTombstonesPublished(prior.Edge, published.Edge); err != nil {
+				t.Fatal(err)
+			}
+			selected.Commit()
+			if c.edgeTombstoneDeadlines.Len() != 0 || c.edgeTombstoneDeadlines.peak != 0 ||
+				!c.CausalMetadataStats().OldestEdgeRetentionDeadline.Equal(deadline) {
+				t.Fatal("committed D4 did not remain exclusively in its certified deadline projection")
 			}
 		})
 	}
