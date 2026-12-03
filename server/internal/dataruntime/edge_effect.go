@@ -270,20 +270,22 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
-	} else if len(items) == 1 && (items[0].CausalBarrier || !items[0].Expiration.IsZero()) &&
+	} else if len(items) == 1 &&
 		s.runtime != nil && !s.runtime.ReceiptsEnabled() {
 		if graph := s.storedEdgeGraphLocked(); graph != nil {
-			terminal, err := graph.TryApplyStoredTerminalEdgePut(ctx, items[0], ts)
+			reset, outcome, err := graph.TryApplyStoredPeerEdgePut(ctx, items[0], ts)
 			if err != nil {
 				return graphApplyResult{}, writeError(err)
 			}
-			if terminal != nil {
-				owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{terminal}
-				outcomes = []graphcache.PutOutcome{graphcache.PutOutcomeExpired}
+			if reset != nil {
+				owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
+			}
+			if outcome != 0 {
+				outcomes = []graphcache.PutOutcome{outcome}
 			}
 		}
 	}
-	if owner == nil {
+	if outcomes == nil {
 		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
 			return graphApplyResult{}, err
 		}
@@ -292,11 +294,11 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
-		if s.tombstoneTTL > 0 && s.onTombstoneClampReject != nil {
-			for _, outcome := range outcomes {
-				if outcome == graphcache.PutOutcomeSuperseded {
-					s.onTombstoneClampReject()
-				}
+	}
+	if s.tombstoneTTL > 0 && s.onTombstoneClampReject != nil {
+		for _, outcome := range outcomes {
+			if outcome == graphcache.PutOutcomeSuperseded {
+				s.onTombstoneClampReject()
 			}
 		}
 	}
