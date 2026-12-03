@@ -110,3 +110,80 @@ func TestGraphSpoolBorrowsScratchAndSealsSequenceRows(t *testing.T) {
 		t.Fatal("closing the spool released its caller's file", err)
 	}
 }
+
+func TestCaptureGraphOriginsDiscardsPartialImageAndBoundsFinalImage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const name = "resume-"
+	const partialRows = 1500
+	limit, _ := GraphStorageBytes(partialRows)
+	first, last := hlc.NodeID{1}, hlc.NodeID{9}
+	captured, err := CaptureGraphOrigins(ctx, dir, name, limit, func(appendRow func(hlc.NodeID, uint64) error, reset func() error) error {
+		// Enough rows to flush part of the rejected attempt to disk.
+		for i := range partialRows {
+			id := hlc.NodeID{8, byte(i >> 8), byte(i)}
+			if err := appendRow(id, 2); err != nil {
+				return err
+			}
+		}
+		if err := reset(); err != nil {
+			return err
+		}
+		if err := appendRow(first, 7); err != nil {
+			return err
+		}
+		return appendRow(last, 19)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = captured.Close() })
+	raw := AppendGraphRow(AppendGraphRow(nil, first, 7), last, 19)
+	if count, digest := captured.Witness(); count != 2 || digest != sha256.Sum256(raw) {
+		t.Fatalf("replacement witness = (%d, %x)", count, digest)
+	}
+	size, _ := GraphStorageBytes(2)
+	if info, err := captured.owned.Stat(); err != nil || uint64(info.Size()) != size {
+		t.Fatalf("replacement retained old scratch: %v, %v", info, err)
+	}
+	if _, found, err := captured.Point(ctx, hlc.NodeID{8}); err != nil || found {
+		t.Fatalf("rejected Origin in captured image: %v, %v", found, err)
+	}
+	want := []Row{{Origin: first, LastSeq: 7}, {Origin: last, LastSeq: 19}}
+	for range 2 {
+		var got []Row
+		for row, err := range captured.Rows(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, row)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("rewound frontier = %v, want %v", got, want)
+		}
+	}
+	if err := captured.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := CaptureGraphOrigins(ctx, dir, name, size-1, func(appendRow func(hlc.NodeID, uint64) error, _ func() error) error {
+		if err := appendRow(first, 7); err != nil {
+			return err
+		}
+		return appendRow(last, 19)
+	}); got != nil || !errors.Is(err, ErrScratchLimit) {
+		t.Fatalf("over-budget frontier = %v, %v", got, err)
+	}
+	empty, err := CaptureGraphOrigins(ctx, dir, name, 0, func(_ func(hlc.NodeID, uint64) error, _ func() error) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, digest := empty.Witness(); count != 0 || digest != sha256.Sum256(nil) {
+		t.Fatalf("empty frontier witness = (%d, %x)", count, digest)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("scratch remains: %v, %v", entries, err)
+	}
+}
