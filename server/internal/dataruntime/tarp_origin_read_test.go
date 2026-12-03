@@ -2,9 +2,13 @@ package dataruntime
 
 import (
 	"encoding/hex"
+	"errors"
+	"maps"
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
 )
@@ -139,5 +143,180 @@ func TestTarpResumeCursorKeepsPublishedCutDuringFault(t *testing.T) {
 	}
 	if !rt.tarp.snapshotOrigins.closed || rt.tarp.snapshotOrigins.prior.view != nil {
 		t.Fatal("shutdown retained the Snapshot Origin pin")
+	}
+}
+
+func TestTarpResumeCursorUsesCurrentCutForCoveredGraphWALFaults(t *testing.T) {
+	ctx := t.Context()
+	rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	peer, firstWrite, unrelated := hlc.NodeID{0xa1}, hlc.NodeID{0xa2}, hlc.NodeID{0xa3}
+	peerFirst := observationMutation(peer, 1)
+	if err := s.ApplyMutation(ctx, peerFirst); err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(origin hlc.NodeID, seq uint64, suffix string, id graphcache.ContribID) *pb.Mutation {
+		t.Helper()
+		tail, head := "tail-"+suffix, "head-"+suffix
+		if _, err := s.AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: tail, Head: head, Weight: 3}, ContribId: id[:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mutation := &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: newHLC(rt.clock.Now().WallNs, origin), Op: &pb.MutationOp{
+			NoEndpointCreation: true,
+			Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: tail, Head: head, Weight: 99}, ContribId: id[:],
+			}},
+		}}
+		rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test definite WAL refusal")}
+		restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 3}}, rejected)
+		err := s.ApplyMutation(ctx, mutation)
+		restore()
+		if !errors.Is(err, rejected) {
+			t.Fatalf("peer Add = %v, want definite WAL rejection", err)
+		}
+		return mutation
+	}
+	peerRetry := refuse(peer, 2, "present", graphcache.ContribID{0xb1})
+	firstRetry := refuse(firstWrite, 1, "absent", graphcache.ContribID{0xb2})
+	for _, seq := range []uint64{1, 3, 2, 5} {
+		next := observationMutation(unrelated, seq)
+		next.GetOp().GetPutVertex().GetVertex().Key = "unrelated"
+		if err := s.ApplyMutation(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	local := rt.NodeID()
+	want := map[string]uint64{
+		hex.EncodeToString(local[:]):     3,
+		hex.EncodeToString(peer[:]):      2,
+		hex.EncodeToString(unrelated[:]): 4,
+	}
+	check := func() {
+		t.Helper()
+		if cursor, err := s.SubscribeResumeCursor(); err != nil || !maps.Equal(cursor, want) {
+			t.Fatalf("resume cursor = %v, %v, want %v", cursor, err, want)
+		}
+	}
+	check()
+	if rt.tarp.snapshotOrigins.prior.view != nil {
+		t.Fatal("graph-first recovery retained a historical pin")
+	}
+
+	// A held proof owns this row. The healthy rows in this same cursor
+	// still need exact agreement with the acknowledged current frontier.
+	prior := originRow{seq: 1, hlc: hlcFromProto(peerFirst.GetHlc())}
+	s.replicationCutMu.Lock()
+	s.origins.mu.Lock()
+	s.origins.m[peer] = originRow{seq: 2, hlc: hlcFromProto(peerRetry.GetHlc())}
+	s.origins.mu.Unlock()
+	s.replicationCutMu.Unlock()
+	check()
+	s.replicationCutMu.Lock()
+	s.origins.mu.Lock()
+	s.origins.m[peer] = prior
+	s.origins.mu.Unlock()
+	s.replicationCutMu.Unlock()
+
+	write := func(change func(uint64, *tarp.WriteBatch)) {
+		t.Helper()
+		if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			change(gen, batch)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectCorrupt := func() {
+		t.Helper()
+		if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Fatalf("unproved resume cursor = %v, %v", cursor, err)
+		}
+	}
+	write(func(gen uint64, batch *tarp.WriteBatch) {
+		batch.Delete(tarpOriginKey(gen, peer))
+		batch.Put(tarpOriginKey(gen, firstWrite), encodeTarpOrigin(1, hlcFromProto(firstRetry.GetHlc())))
+	})
+	expectCorrupt()
+	write(func(gen uint64, batch *tarp.WriteBatch) {
+		batch.Delete(tarpOriginKey(gen, firstWrite))
+		batch.Put(tarpOriginKey(gen, peer), encodeTarpOrigin(prior.seq, prior.hlc))
+	})
+	other, _ := s.origins.rowAndCount(unrelated)
+	write(func(gen uint64, batch *tarp.WriteBatch) {
+		altered := other.hlc
+		altered.Logical++
+		batch.Put(tarpOriginKey(gen, unrelated), encodeTarpOrigin(other.seq, altered))
+	})
+	expectCorrupt()
+
+	// An unaccounted fault retains the existing ambiguity fallback.
+	unknown := new(pendingMutation)
+	s.replicationCutMu.Lock()
+	s.markPublicationFault(unknown)
+	s.replicationCutMu.Unlock()
+	check()
+	s.replicationCutMu.Lock()
+	s.clearPublicationFault(unknown)
+	s.replicationCutMu.Unlock()
+	write(func(gen uint64, batch *tarp.WriteBatch) {
+		batch.Put(tarpOriginKey(gen, unrelated), encodeTarpOrigin(other.seq, other.hlc))
+	})
+	for _, retry := range []*pb.Mutation{peerRetry, firstRetry} {
+		if err := s.ApplyMutation(ctx, retry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want[hex.EncodeToString(peer[:])] = 3
+	want[hex.EncodeToString(firstWrite[:])] = 2
+	check()
+}
+
+func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
+	ctx := t.Context()
+	rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	add := func(weight float32, id graphcache.ContribID) error {
+		_, err := s.AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: weight}, ContribId: id[:],
+		})
+		return err
+	}
+	if err := add(3, graphcache.ContribID{0xb1}); err != nil {
+		t.Fatal(err)
+	}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test definite WAL refusal")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 5, Accepted: true}}, rejected)
+	err := add(2, graphcache.ContribID{0xb2})
+	restore()
+	if !errors.Is(err, rejected) {
+		t.Fatalf("local Add = %v, want definite WAL rejection", err)
+	}
+	id := rt.NodeID()
+	key := hex.EncodeToString(id[:])
+	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[key] != 2 {
+		t.Fatalf("pending local resume cursor = %v, %v", cursor, err)
+	}
+	prior, _ := s.origins.rowAndCount(id)
+	write := func(stamp hlc.Timestamp) {
+		t.Helper()
+		if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(tarpOriginKey(gen, id), encodeTarpOrigin(prior.seq, stamp))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	altered := prior.hlc
+	altered.Logical++
+	write(altered)
+	if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("unproved local resume cursor = %v, %v", cursor, err)
+	}
+	write(prior.hlc)
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "after repair"}}); err != nil {
+		t.Fatal(err)
+	}
+	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[key] != 4 {
+		t.Fatalf("repaired local resume cursor = %v, %v", cursor, err)
 	}
 }

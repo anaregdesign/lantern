@@ -63,6 +63,50 @@ func (s *Executor) originPendingWithProof(id hlc.NodeID) *pendingMutation {
 	return nil
 }
 
+// graphFirstResumeProofs accounts for the entire fault independently of the
+// committed Origin table. An unapplied queue entry owns no publication fault.
+// Receipt or Snapshot faults have different owners and keep their read paths.
+func (s *Executor) graphFirstResumeProofs() (map[hlc.NodeID]originRow, bool) {
+	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
+		s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
+		return nil, false
+	}
+	covered := make(map[hlc.NodeID]originRow)
+	record := func(id hlc.NodeID, seq uint64, pending *pendingMutation) bool {
+		if pending == nil {
+			return true
+		}
+		if !pending.faulted {
+			return !pending.applied
+		}
+		proof := pending.originProof
+		if !pending.applied || proof == nil || proof.err != nil || pending.walOp == nil ||
+			pending.receipt != nil || pending.localReceipt != nil || id == (hlc.NodeID{}) ||
+			!bytes.Equal(pending.mutation.GetOrigin(), id[:]) || pending.mutation.GetSeq() != seq ||
+			!nextContiguousOriginSeq(seq, proof.previous, proof.previous.seq != 0) {
+			return false
+		}
+		if _, duplicate := covered[id]; duplicate {
+			return false
+		}
+		covered[id] = proof.previous
+		return true
+	}
+	if local := s.pendingLocalMutation; local != nil {
+		if s.clock == nil || !record(s.clock.NodeID(), local.mutation.GetSeq(), local) {
+			return nil, false
+		}
+	}
+	for origin, queue := range s.pendingMutations {
+		for seq, pending := range queue {
+			if !record(origin, seq, pending) {
+				return nil, false
+			}
+		}
+	}
+	return covered, len(covered) == s.publicationFaultCount
+}
+
 func (s *Executor) verifyPendingOriginBeforeRepair(ctx context.Context, pending *pendingMutation) error {
 	if pending.originProof == nil {
 		return nil

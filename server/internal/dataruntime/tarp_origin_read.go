@@ -40,14 +40,16 @@ func (s *Executor) pinSnapshotPriorOrigins(ctx context.Context) (tarpPublishedOr
 			cut.close()
 		}
 	}()
-	if err := s.visitAcknowledgedOrigins(ctx, cut, func(OriginState) error { return nil }); err != nil {
+	if err := s.visitAcknowledgedOrigins(ctx, cut, nil, func(OriginState) error { return nil }); err != nil {
 		return tarpPublishedOriginCut{}, err
 	}
 	ok = true
 	return cut, nil
 }
 
-func (s *Executor) visitAcknowledgedOrigins(ctx context.Context, cut tarpPublishedOriginCut, visit func(OriginState) error) error {
+// Pending proofs are owned by this read. Consume them to detect both a
+// missing previously committed Origin and an unexpected first publication.
+func (s *Executor) visitAcknowledgedOrigins(ctx context.Context, cut tarpPublishedOriginCut, pending map[hlc.NodeID]originRow, visit func(OriginState) error) error {
 	manifest, err := cut.manifest(ctx)
 	if err != nil {
 		return err
@@ -58,12 +60,41 @@ func (s *Executor) visitAcknowledgedOrigins(ctx context.Context, cut tarpPublish
 	if manifest.origins != uint64(len(tracker.m)) {
 		return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
 	}
-	return cut.visitRows(ctx, manifest, func(row OriginState) error {
-		if tracker.m[row.Origin] != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
+	if err := cut.visitRows(ctx, manifest, func(row OriginState) error {
+		expected, owned := pending[row.Origin]
+		if owned {
+			delete(pending, row.Origin)
+		} else {
+			expected = tracker.m[row.Origin]
+		}
+		if expected != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
 			return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
 		}
 		return visit(row)
-	})
+	}); err != nil {
+		return err
+	}
+	for _, expected := range pending {
+		if expected.seq != 0 {
+			return connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
+		}
+	}
+	return nil
+}
+
+// The publication read cut keeps the acknowledged frontier stable while the
+// latest durable vector and all definite pending preimages are checked.
+func (s *Executor) visitGraphFirstResumeOrigins(ctx context.Context, visit func(OriginState) error) (bool, error) {
+	pending, covered := s.graphFirstResumeProofs()
+	if !covered {
+		return false, nil
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		return true, err
+	}
+	defer cut.close()
+	return true, s.visitAcknowledgedOrigins(ctx, cut, pending, visit)
 }
 
 func (state *tarpSnapshotOriginCut) adopt(cut tarpPublishedOriginCut) error {

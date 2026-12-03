@@ -599,7 +599,7 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 			if prior {
 				return cut.visit(ctx, add)
 			}
-			return s.visitAcknowledgedOrigins(ctx, cut, add)
+			return s.visitAcknowledgedOrigins(ctx, cut, nil, add)
 		})
 		if handled {
 			s.replicationCutMu.RUnlock()
@@ -618,6 +618,13 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 		}
 		defer cut.close()
 		if err := cut.visit(ctx, add); err != nil {
+			return nil, err
+		}
+		return cursor, nil
+	}
+	if handled, err := s.visitGraphFirstResumeOrigins(context.Background(), add); handled {
+		s.replicationCutMu.RUnlock()
+		if err != nil {
 			return nil, err
 		}
 		return cursor, nil
