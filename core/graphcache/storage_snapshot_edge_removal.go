@@ -1,11 +1,15 @@
 package graphcache
 
-import "github.com/anaregdesign/lantern/core/graphstore"
+import (
+	"context"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+)
 
 // BeginSnapshotEdgeRemovalStorageGenerationInstall keeps the old topology and
 // D4 intact until the exact staged terminal Delete has been selected.
 func (c *GraphCache[S, T]) BeginSnapshotEdgeRemovalStorageGenerationInstall(
-	candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, removal *graphstore.SnapshotEdgeRemoval[S],
+	ctx context.Context, candidate *GraphCache[S, T], base *ColdVertexSnapshotBase, removal *graphstore.SnapshotEdgeRemoval[S],
 ) (*WholeStateInstall[S, T], error) {
 	if removal == nil {
 		return nil, graphstore.ErrGenerationChanged
@@ -15,17 +19,40 @@ func (c *GraphCache[S, T]) BeginSnapshotEdgeRemovalStorageGenerationInstall(
 		return nil, err
 	}
 	key, header, count, tombstone := removal.Bucket()
-	if c.storage.vertexOmissionPolicy().sparse() || c.edgeHasFloorsLocked(EdgeKey[S](key)) ||
+	appliedKey := EdgeKey[S](key)
+	if c.storage.vertexOmissionPolicy().sparse() || c.edgeHasFloorsLocked(appliedKey) ||
+		c.storage.hasPendingEdgeFloor(appliedKey) || c.storage.hasContributionEdgeDependencyLocked(appliedKey) ||
 		!matchesSnapshotRemovedBucket(c.edges.bucket(key.Tail, key.Head), header, count) {
 		stage.Abort()
 		return nil, graphstore.ErrGenerationChanged
 	}
+	if err := c.storage.db.WithReadView(func(active *graphstore.ReadView) error {
+		if !base.Matches(active) {
+			return graphstore.ErrGenerationChanged
+		}
+		if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, active); err != nil {
+			return err
+		}
+		floors, err := c.storage.rows.ReadEdgeCausalFloors(ctx, active.Rows(), key)
+		if err != nil {
+			return err
+		}
+		if floors != (graphstore.EdgeCausalFloors{}) {
+			return graphstore.ErrGenerationChanged
+		}
+		return ctx.Err()
+	}); err != nil {
+		stage.Abort()
+		return nil, err
+	}
 	stage.commitDescriptors = func() {
-		// Set D4 while the prior header still owns any causal identity. The
-		// ordinary detach then keeps that identity owned by D4 and updates
-		// endpoint refs and derived topology without reading either cut.
-		c.setEdgeTombstoneLocked(key.Tail, key.Head, tombstone.HLC, tombstone.Expiration)
-		c.deleteEdgeLocked(key.Tail, key.Head)
+		// The exact floor-free header loses its bucket after selection.
+		// Transfer the causal identity directly to the selected D4.
+		c.removeEdgeBucketLocked(key.Tail, key.Head)
+		c.applyEdgeCausalOverlayLocked(appliedKey, edgeCausalOverlay{
+			before: edgeCausalPreimage{present: true, header: header},
+			after:  edgeCausalPreimage{tombstone: tombstoneEntry{ts: tombstone.HLC, expiration: tombstone.Expiration}},
+		})
 	}
 	return stage, nil
 }

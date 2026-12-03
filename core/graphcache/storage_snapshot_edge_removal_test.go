@@ -93,7 +93,7 @@ func TestSnapshotEdgeRemovalPublishesOnlyAfterSelector(t *testing.T) {
 	}
 	begin := func() *WholeStateInstall[string, string] {
 		t.Helper()
-		stage, err := live.BeginSnapshotEdgeRemovalStorageGenerationInstall(config, base, removal)
+		stage, err := live.BeginSnapshotEdgeRemovalStorageGenerationInstall(ctx, config, base, removal)
 		if err != nil {
 			t.Fatal(err)
 		}

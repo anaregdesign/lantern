@@ -156,7 +156,7 @@ func (p snapshotProjectionSelection) begin(ctx context.Context, runtime *Serving
 	case snapshotProjectionReceiptVertexReset:
 		stage, err = runtime.graph.BeginVertexReplacementStorageGenerationInstallWithEdgeReset(p.candidate, p.coldBase, p.vertexReplacement, p.edgeReset)
 	case snapshotProjectionReceiptEdgeRemoval:
-		stage, err = runtime.graph.BeginSnapshotEdgeRemovalStorageGenerationInstall(p.candidate, p.coldBase, p.edgeRemoval)
+		stage, err = runtime.graph.BeginSnapshotEdgeRemovalStorageGenerationInstall(ctx, p.candidate, p.coldBase, p.edgeRemoval)
 	default:
 		return nil, errors.New("service: unknown Snapshot projection method")
 	}
