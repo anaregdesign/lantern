@@ -87,13 +87,19 @@ func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.Ed
 // Graph owner is outside the request's endpoint scope. Count only exact
 // fault owners, independently of the backlog of unapplied deliveries.
 func (s *Executor) canStageDisjointEdgeEndpointsLocked(endpoints map[string]struct{}) bool {
+	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+		return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
+	})
+}
+
+func (s *Executor) allTrackedGraphWALOwnersMatchLocked(matches func(mutationlog.MutationOp) bool) bool {
 	if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted || s.storageFault() != nil {
 		return false
 	}
 	covered := 0
-	disjoint := func(origin hlc.NodeID, pending *pendingMutation) bool {
+	check := func(origin hlc.NodeID, pending *pendingMutation) bool {
 		if pending == nil || !pending.ownsGraphWALOrigin(origin, pending.mutation.GetSeq()) ||
-			pendingGraphEffectTouchesEdgeEndpoints(pending.walOp, endpoints) {
+			!matches(pending.walOp) {
 			return false
 		}
 		covered++
@@ -105,12 +111,12 @@ func (s *Executor) canStageDisjointEdgeEndpointsLocked(endpoints map[string]stru
 			return false
 		}
 		localOrigin = s.clock.NodeID()
-		if !disjoint(localOrigin, pending) {
+		if !check(localOrigin, pending) {
 			return false
 		}
 	}
 	for origin := range s.pendingGraphOwners {
-		if origin == localOrigin || !disjoint(origin, s.provedPeerGraphOwner(origin)) {
+		if origin == localOrigin || !check(origin, s.provedPeerGraphOwner(origin)) {
 			return false
 		}
 	}
@@ -125,6 +131,10 @@ func pendingGraphEffectTouchesEdgeEndpoints(op mutationlog.MutationOp, endpoints
 	touchesEdge := func(key graphcache.EdgeKey[string]) bool {
 		return touchesVertex(key.Tail) || touchesVertex(key.Head)
 	}
+	return pendingGraphEffectTouchesKeys(op, touchesVertex, touchesEdge)
+}
+
+func pendingGraphEffectTouchesKeys(op mutationlog.MutationOp, touchesVertex func(string) bool, touchesEdge func(graphcache.EdgeKey[string]) bool) bool {
 	if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows != nil {
 		return effect.contributionRows.TouchesEdges(touchesEdge)
 	}
@@ -147,7 +157,7 @@ func pendingGraphEffectTouchesEdgeEndpoints(op mutationlog.MutationOp, endpoints
 	case *graphDeleteEffectEnvelope:
 		keys = graphOnlyDeleteStorageKeys(keys, effect)
 	}
-	return slices.ContainsFunc(keys.Vertices, touchesVertex) || slices.ContainsFunc(keys.Edges, touchesEdge)
+	return touchesVertex != nil && slices.ContainsFunc(keys.Vertices, touchesVertex) || slices.ContainsFunc(keys.Edges, touchesEdge)
 }
 
 func (s *Executor) commitLocalStoredDelete(

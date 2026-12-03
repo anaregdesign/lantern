@@ -5137,10 +5137,10 @@ func TestGraphOnlyImplicitEdgeRevivesElapsedEndpointAfterProtectedRepair(t *test
 	}
 }
 
-func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
+func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	for _, tc := range []struct {
-		name                                                 string
-		peerPut, protected, repairOwnerFirst, changedPayload bool
+		name                                                                 string
+		peerPut, protected, repairOwnerFirst, changedPayload, sharedEndpoint bool
 	}{
 		{name: "local Put repairs first"},
 		{name: "peer Put repairs first", peerPut: true},
@@ -5148,6 +5148,8 @@ func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 		{name: "original writer checks prior payload", peerPut: true, changedPayload: true},
 		{name: "protected peer Put repairs first", peerPut: true, protected: true},
 		{name: "unrelated Add repairs before protected peer Put", peerPut: true, protected: true, repairOwnerFirst: true},
+		{name: "shared endpoint protected Put repairs first", peerPut: true, protected: true, sharedEndpoint: true},
+		{name: "shared endpoint Add repairs first", peerPut: true, protected: true, sharedEndpoint: true, repairOwnerFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -5156,10 +5158,13 @@ func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 			public := executor.Public()
 			vertex := &pb.Vertex{Key: "finite", Value: &pb.Vertex_String_{String_: "exact original"}, Expiration: timestamppb.New(time.Now().Add(time.Minute))}
 			incident, incidentID, incidentStamp := repairProtectedAddsConnectingFiniteTestVertex(t, runtime, executor, vertex)
-			if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "queued", Head: "queued", Weight: 1}}); err != nil {
+			queued := graphstore.EdgeKey[string]{Tail: "data:queued", Head: "data:queued"}
+			queuedWeight := float32(3)
+			if tc.sharedEndpoint {
+				queued, queuedWeight = incident, 5
+			} else if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "queued", Head: "queued", Weight: 1}}); err != nil {
 				t.Fatal(err)
 			}
-			queued := graphstore.EdgeKey[string]{Tail: "data:queued", Head: "data:queued"}
 			put := graphstore.EdgeKey[string]{Tail: incident.Tail, Head: "data:fresh"}
 			origin, putOrigin := hlc.NodeID{0xb1}, hlc.NodeID{0xb2}
 			queuedID := graphcache.ContribID{0xb3}
@@ -5170,11 +5175,34 @@ func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 				}}},
 			}
 			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original publication")}
-			restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refusal)
+			restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: queuedWeight}}, refusal)
 			err := executor.ApplyMutation(ctx, owner)
 			restore()
 			if !errors.Is(err, refusal) || executor.provedPeerGraphOwner(origin) == nil || requireCommittedOriginSequence(t, executor, origin) != 0 {
-				t.Fatalf("disjoint remote owner = %v", err)
+				t.Fatalf("protected remote Add owner = %v", err)
+			}
+			if tc.sharedEndpoint {
+				func() {
+					executor.replicationCutMu.Lock()
+					defer executor.replicationCutMu.Unlock()
+					endpoints := map[string]struct{}{put.Tail: {}, put.Head: {}}
+					candidate := []graphcache.EdgeItem[string]{{Tail: put.Tail, Head: put.Head, NoEndpointCreation: true}}
+					if executor.canStageDisjointEdgeEndpointsLocked(endpoints) || !executor.canStageProtectedEdgePutWithPendingOwnersLocked(candidate, endpoints) {
+						t.Fatal("shared endpoint must use the protected proof exclusively")
+					}
+					if executor.canStageProtectedEdgePutWithPendingOwnersLocked([]graphcache.EdgeItem[string]{{
+						Tail: queued.Tail, Head: queued.Head, NoEndpointCreation: true,
+					}}, map[string]struct{}{queued.Tail: {}, queued.Head: {}}) {
+						t.Fatal("protected proof admitted the Edge and Sources of the pending Add")
+					}
+					tracked := executor.pendingGraphOwners[origin]
+					delete(executor.pendingGraphOwners, origin)
+					admitted := executor.canStageProtectedEdgePutWithPendingOwnersLocked(candidate, endpoints)
+					executor.pendingGraphOwners[origin] = tracked
+					if admitted {
+						t.Fatal("applied owner without tracked WAL evidence qualified the protected proof")
+					}
+				}()
 			}
 			rows, err := diskRows()
 			if err != nil {
@@ -5208,7 +5236,7 @@ func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 			) error {
 				if writer != nil || !keys.EdgeRemovals.HasWriteScope() || keys.SkipImplicitVertices != tc.protected ||
 					!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](put)}) {
-					t.Fatalf("unexpected disjoint Put writer = %T/%v", writer, keys.Edges)
+					t.Fatalf("unexpected Put writer = %T/%v", writer, keys.Edges)
 				}
 				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
 					return err
@@ -5219,7 +5247,7 @@ func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 			err = apply()
 			runtime.tarp.stage = stage
 			if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != prior.Revision || executor.publicationFaultCount != 2 {
-				t.Fatalf("disjoint Put did not retain its original without publishing the remote owner: %v", err)
+				t.Fatalf("Put did not retain its original without publishing the remote Add: %v", err)
 			}
 			original := executor.pendingLocalMutation
 			if tc.peerPut {
@@ -5281,7 +5309,10 @@ func TestGraphOnlyDisjointPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
 				t.Fatal("both original WALs committed without settling their owners")
 			}
 			if _, found, err := rows.GetSource(prior.Snapshot, prior.Generation, put, graphstore.SourceID{}); err != nil || found {
-				t.Fatalf("old pin acquired the disjoint Put Source = %t/%v", found, err)
+				t.Fatalf("old pin acquired the protected Put Source = %t/%v", found, err)
+			}
+			if _, found, err := rows.GetSource(prior.Snapshot, prior.Generation, queued, graphstore.SourceID{ContribID: queuedID}); err != nil || found {
+				t.Fatalf("old pin acquired the original Add Source = %t/%v", found, err)
 			}
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				got, present, err := rows.GetVertex(view.Snapshot, view.Generation, incident.Tail)

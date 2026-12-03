@@ -323,8 +323,8 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 			for _, item := range items {
 				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
 			}
-			if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
-				return graph.PutEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission, strict)
+			if s.canStageDisjointEdgeEndpointsLocked(endpoints) || s.canStageProtectedEdgePutWithPendingOwnersLocked(items, endpoints) {
+				return graph.PutEdgesCapturingStorageEffectsWithPendingOwners(ctx, items, ts, admission, strict)
 			}
 		}
 		return graph.PutEdgesCapturingStorageEffects(ctx, items, ts, admission, strict)
@@ -334,6 +334,27 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 		return outcomes, graphcache.EdgePutStorageEffects[string]{}, err
 	}
 	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), graphcache.EdgePutStorageEffects[string]{}, nil
+}
+
+// A protected Put can borrow shared endpoint rows if the tracked owners
+// preserve them. The accepted Edge pairs also scope every Source identity.
+func (s *Executor) canStageProtectedEdgePutWithPendingOwnersLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) bool {
+	if len(items) == 0 || slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return !item.NoEndpointCreation }) {
+		return false
+	}
+	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(items))
+	for _, item := range items {
+		edges[graphcache.EdgeKey[string]{Tail: item.Tail, Head: item.Head}] = struct{}{}
+	}
+	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+		if !pendingEffectPreservesEndpointKeys(op, endpoints) {
+			return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
+		}
+		return !pendingGraphEffectTouchesKeys(op, nil, func(key graphcache.EdgeKey[string]) bool {
+			_, found := edges[key]
+			return found
+		})
+	})
 }
 
 func (s *Executor) applyGraphFirstEdgeDeletes(ctx context.Context, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, graphcache.AppliedEdgeRemovals[string], error) {

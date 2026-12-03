@@ -1148,7 +1148,7 @@ type edgePutCut uint8
 const (
 	edgePutAppliedCut edgePutCut = iota
 	edgePutCleanCut
-	edgePutDisjointCut
+	edgePutPendingCut
 )
 
 // PutEdgesCapturingStorageEffects also returns the physical effects of the
@@ -1165,11 +1165,13 @@ func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnCleanCut(ctx context
 	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutCleanCut)
 }
 
-// PutEdgesCapturingStorageEffectsOnDisjointCut keeps the normal ordered Put
-// and its original WAL owner. The caller excludes competing publication and
-// proves that all pending Graph WAL owners are disjoint from these endpoints.
-func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnDisjointCut(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
-	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutDisjointCut)
+// PutEdgesCapturingStorageEffectsWithPendingOwners keeps the ordered Put and
+// its original WAL owner. The caller excludes competing publication and
+// proves that all pending Graph WAL owners are disjoint from these Edges and
+// endpoints. A protected Put may share endpoints with an owner proved to
+// preserve their Vertex rows.
+func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsWithPendingOwners(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
+	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutPendingCut)
 }
 
 func (c *GraphCache[S, T]) captureEdgePutStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool, cut edgePutCut) ([]PutOutcome, EdgePutStorageEffects[S], error) {
@@ -1193,7 +1195,7 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	settledTopology := removals != nil && c.usesSettledUnprojectedEdgeHeadersLocked() &&
 		c.storage.expectedGeneration == 0 && !c.storage.graphSnapshotReplay
 	promotesStoredEdges := clean && settledTopology
-	disjoint := cut == edgePutDisjointCut && settledTopology && !c.storage.receiptVertexHeaders
+	checkedPending := cut == edgePutPendingCut && settledTopology && !c.storage.receiptVertexHeaders
 	if c.publicationGate != nil && c.storage != nil && (c.storage.omitsPermanentIsolatedVertices || promotesStoredEdges) {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
@@ -1201,17 +1203,17 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 	now := c.applicationTime()
 	var omitted omittedEdgeEndpoints[S]
 	var prepare func(*graphstore.ReadView) error
-	if (clean || disjoint) && c.qualifiesStoredProtectedEdgePutLocked(items) {
+	if (clean || checkedPending) && c.qualifiesStoredProtectedEdgePutLocked(items) {
 		prepare = func(view *graphstore.ReadView) error {
 			var err error
 			removals.protectedEndpoints, omitted, err = c.prepareStoredProtectedEdgePutEndpointsLocked(ctx, view, items, now, admission)
 			return err
 		}
-	} else if disjoint || promotesStoredEdges && !c.storage.receiptVertexHeaders {
+	} else if checkedPending || promotesStoredEdges && !c.storage.receiptVertexHeaders {
 		prepare = func(view *graphstore.ReadView) error {
 			var err error
 			var endpointPreimages *map[S]storedVertexPhysicalRow
-			if disjoint {
+			if checkedPending {
 				endpointPreimages = &removals.disjointEndpointPreimages
 			}
 			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, endpointPreimages)
