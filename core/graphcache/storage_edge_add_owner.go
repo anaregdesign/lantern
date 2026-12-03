@@ -962,13 +962,14 @@ func (o *StoredEdgeAddOwner[S, T]) StorageRepairPublished() error {
 // StorageFiniteEndpointsSettled rechecks the endpoints of this original's
 // accepted buckets after the publisher acknowledges all floor witnesses.
 func (o *StoredEdgeAddOwner[S, T]) StorageFiniteEndpointsSettled(ctx context.Context) error {
-	if o == nil || o.WALOnly() || len(o.buckets) == 0 {
+	if o == nil || o.WALOnly() || len(o.buckets) == 0 || !o.storage.requestsFiniteConnectedOmission {
 		return nil
 	}
 	c := o.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.storage != o.storage || !c.releasesFiniteConnectedVerticesLocked() {
+	if c.storage != o.storage || (o.storage.receiptVertexHeaders && o.lineage != o.storage.settledEdgeHeaderLineage) ||
+		!c.releasesFiniteConnectedVerticesLocked() {
 		return nil
 	}
 	// A different original may have promoted the endpoint while both

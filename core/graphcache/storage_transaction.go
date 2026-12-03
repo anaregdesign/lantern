@@ -244,7 +244,7 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	return tx.stage.storageVerticesSettled(ctx, keys)
+	return tx.stage.storageVerticesSettled(ctx, keys, true)
 }
 
 // StorageVerticesSettled settles the accepted Put part of an acknowledged
@@ -256,7 +256,7 @@ func (tx *GraphMutationTransaction[S, T]) StorageVerticesSettled(ctx context.Con
 	if !tx.vertex.stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
 		return nil
 	}
-	return tx.vertex.stage.storageVerticesSettled(ctx, keys)
+	return tx.vertex.stage.storageVerticesSettled(ctx, keys, false)
 }
 
 // StorageVerticesSettled retires connected descriptors for graph-first Put
@@ -274,14 +274,14 @@ func (c *GraphCache[S, T]) StorageVerticesSettled(ctx context.Context, keys []S)
 	return c.storageVerticesSettledLocked(ctx, keys, nil)
 }
 
-func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S) error {
+func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S, allowReceiptFinite bool) error {
 	if !s.applied {
 		return nil
 	}
-	return s.cache.storageVerticesSettledLocked(ctx, keys, func(key S) bool {
+	return s.cache.storageVerticesSettledOnCutLocked(ctx, keys, func(key S) bool {
 		_, owned := s.slots[key]
 		return owned
-	})
+	}, nil, allowReceiptFinite)
 }
 
 // StorageImplicitAddEndpointsSettled releases eligible endpoint descriptors
@@ -302,7 +302,8 @@ func (c *GraphCache[S, T]) storageImplicitEdgeEndpointsSettled(ctx context.Conte
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.usesSettledUnprojectedEdgeHeadersLocked() || (requireFinitePolicy && !c.releasesFiniteConnectedVerticesLocked()) {
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() ||
+		(requireFinitePolicy && (!c.releasesFiniteConnectedVerticesLocked() || c.storage.receiptVertexHeaders)) {
 		return nil
 	}
 	endpoints := make([]S, 0, 2*len(keys.Edges))
@@ -320,16 +321,16 @@ func (c *GraphCache[S, T]) storageImplicitEdgeEndpointsSettled(ctx context.Conte
 
 func (c *GraphCache[S, T]) releasesFiniteConnectedVerticesLocked() bool {
 	store := c.storage
-	return store != nil && store.requestsFiniteConnectedOmission && !store.receiptVertexHeaders &&
+	return store != nil && store.requestsFiniteConnectedOmission &&
 		c.usesSettledUnprojectedEdgeHeadersLocked()
 }
 
 func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, keys []S, owns func(S) bool) error {
-	return c.storageVerticesSettledOnCutLocked(ctx, keys, owns, nil)
+	return c.storageVerticesSettledOnCutLocked(ctx, keys, owns, nil, true)
 }
 
 func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
-	ctx context.Context, keys []S, owns func(S) bool, view *graphstore.ReadView,
+	ctx context.Context, keys []S, owns func(S) bool, view *graphstore.ReadView, allowReceiptFinite bool,
 ) (err error) {
 	store := c.storage
 	if store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() {
@@ -337,6 +338,9 @@ func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
 	}
 	allowPermanent := c.canProveCleanConnectedVertexLocked()
 	allowFinite := c.releasesFiniteConnectedVerticesLocked()
+	if store.receiptVertexHeaders {
+		allowFinite = allowFinite && allowReceiptFinite && allowPermanent
+	}
 	if !allowPermanent && !allowFinite {
 		return nil
 	}
@@ -374,7 +378,7 @@ func (c *GraphCache[S, T]) storageVerticesSettledOnCutLocked(
 		var proofErr error
 		if useSelectedIncidence {
 			var degree graphstore.TopologyDegree
-			if permanent {
+			if permanent || store.receiptVertexHeaders {
 				degree, proofErr = c.selectedVertexReleaseDegreeLocked(ctx, view, key)
 			} else {
 				incidence := &store.pendingProtectedIncidence

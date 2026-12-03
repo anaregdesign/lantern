@@ -128,7 +128,7 @@ func (c *GraphCache[S, T]) checkSettledFiniteVertexIncidenceScopeLocked(view *gr
 	// A terminal Reset can keep a detached bucket for masked Sources even
 	// after its topology edit was acknowledged. Check the owner itself.
 	if store.hasDetachedReset.Load() &&
-		(!allowDisjointDetached || !c.releasesFiniteConnectedVerticesLocked() || store.detachedResetTouchesVertex(key)) {
+		(!allowDisjointDetached || store.receiptVertexHeaders || !c.releasesFiniteConnectedVerticesLocked() || store.detachedResetTouchesVertex(key)) {
 		return ErrStoredVertexPutPreimage
 	}
 	ready, err := store.rows.HasIncomingEdgeIndex(view.Snapshot, view.Generation)

@@ -1033,7 +1033,7 @@ func (tx *EdgeAddTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) 
 		return stage.cache.storageVerticesSettledLocked(ctx, keys, nil)
 	}
 	if stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
-		return stage.vertex.storageVerticesSettled(ctx, stage.vertex.keys)
+		return stage.vertex.storageVerticesSettled(ctx, stage.vertex.keys, true)
 	}
 	return nil
 }
