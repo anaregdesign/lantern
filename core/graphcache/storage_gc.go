@@ -761,8 +761,9 @@ func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
 		c.storage.recoveryExpired || c.storage.hasDetachedReset.Load() || c.hasPendingVertexAbsencesLocked() {
 		return 0, graphstore.ErrGenerationChanged
 	}
+	settledTopology := c.usesSettledUnprojectedEdgeHeadersLocked()
 	omitted := 0
-	var connected []graphstore.VertexExpiryEffect[S]
+	var checked []graphstore.VertexExpiryEffect[S]
 	for _, effect := range effects {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -778,10 +779,13 @@ func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
 		switch {
 		case slot.kind == appliedVertexCold && slot.expiration.Equal(effect.Metadata.Expiration):
 			// The resident deletion accounts for this row.
+		case slot.kind == appliedVertexMissing && settledTopology:
+			checked = append(checked, effect)
+			omitted++
 		case slot.kind == appliedVertexMissing && c.canOmitVertexDescriptorLocked(key, effect.Metadata.Expiration, c.storage.omitsFiniteIsolatedVertices):
 			omitted++
 		case slot.kind == appliedVertexMissing && !c.isolatedVertexLocked(key):
-			connected = append(connected, effect)
+			checked = append(checked, effect)
 			omitted++
 		default:
 			return 0, fmt.Errorf("%w: expired Vertex disagrees with applied membership", graphstore.ErrInvalidRow)
@@ -790,12 +794,58 @@ func (c *GraphCache[S, T]) countOmittedVertexExpiryLocked(
 	if omitted > c.storage.vertexCount-c.vertices.Count() {
 		return 0, fmt.Errorf("%w: expired omitted Vertices exceed the applied census", graphstore.ErrInvalidRow)
 	}
-	if len(connected) != 0 {
-		if err := c.checkConnectedVertexExpiryPreimagesLocked(ctx, snap, gen, connected); err != nil {
+	if len(checked) != 0 {
+		check := c.checkConnectedVertexExpiryPreimagesLocked
+		if settledTopology {
+			check = c.checkSettledVertexExpiryPreimagesLocked
+		}
+		if err := check(ctx, snap, gen, checked); err != nil {
 			return 0, err
 		}
 	}
 	return omitted, nil
+}
+
+// The active topology may omit the dictionary entries for incident Edges.
+// Confirm the canonical header/attachment and both incidence directions
+// from the expiry writer's cut. Acknowledged Contribution retirements
+// can leave physical incidence until the later Source and Edge GC turns;
+// expiring a Vertex neither requires zero degree nor changes that ownership.
+func (c *GraphCache[S, T]) checkSettledVertexExpiryPreimagesLocked(
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects []graphstore.VertexExpiryEffect[S],
+) error {
+	store := c.storage
+	if !store.readsSettledVertexBarriers() || !c.readsSettledVertexTombstones() || !c.AppliedVertexTombstoneWitness().Certified() {
+		return fmt.Errorf("%w: finite Vertex expiry has no certified causal cut", graphstore.ErrInvalidRow)
+	}
+	return store.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+		if view.Lineage() != store.settledEdgeHeaderLineage {
+			return graphstore.ErrGenerationChanged
+		}
+		if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+			return err
+		}
+		ready, err := store.rows.HasIncomingEdgeIndex(snap, gen)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("%w: finite Vertex expiry has no certified incoming Edge index", graphstore.ErrInvalidRow)
+		}
+		for _, effect := range effects {
+			header, found, err := store.rows.GetVertexHeader(ctx, snap, gen, effect.Key)
+			if err != nil {
+				return err
+			}
+			if !found || header.Metadata.HLC != effect.Metadata.HLC || !header.Metadata.Expiration.Equal(effect.Metadata.Expiration) {
+				return fmt.Errorf("%w: finite Vertex expiry differs from the canonical header", graphstore.ErrInvalidRow)
+			}
+			if _, err := c.committedEndpointIncidenceLocked(ctx, view, effect.Key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // An accepted protected peer Add can connect an omitted finite Vertex without
