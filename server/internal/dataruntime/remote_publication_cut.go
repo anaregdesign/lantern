@@ -116,7 +116,7 @@ func (s *Executor) verifyPendingOriginBeforeRepair(ctx context.Context, pending 
 		return current.err
 	}
 	if pending.originProof.err == nil && pending.originProof.previous != current.previous {
-		return connect.NewError(connect.CodeDataLoss, errors.New("Tarp Origin repair preimage differs from its refused WAL cut"))
+		return connect.NewError(connect.CodeDataLoss, errors.New("durable Origin repair preimage differs from its refused WAL cut"))
 	}
 	return nil
 }
