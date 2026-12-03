@@ -80,7 +80,7 @@ func Render(specs []envconfig.Spec) (string, error) {
 	b.WriteString("In OFF mode, public API and browser Data requests reserve decoding credit\n")
 	b.WriteString("before reading the body. They share 2 GiB of capacity for input buffers,\n")
 	b.WriteString("decoding, response encoding and compression. Uncompressed requests with\n")
-	b.WriteString("a known length and chunked unary Connect bodies reserve for their own bytes.\n")
+	b.WriteString("a known length and unary Connect or native gRPC bodies reserve for their own bytes.\n")
 	b.WriteString("Public API and browser \x60WatchChanges\x60 streams borrow bytes from the same pool\n")
 	b.WriteString("for request decoding and frame encoding.\n")
 	b.WriteString("VALUE streams also reserve before fetching each stored Vertex attachment.\n")

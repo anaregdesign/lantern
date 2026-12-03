@@ -65,7 +65,7 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		}
 		defer request.release()
 		if read == 0 {
-			bound, cancel, err := publicDataCaptureContext(req)
+			bound, cancel, err := publicDataCaptureContext(req, request.inputFraming)
 			if cancel != nil {
 				defer cancel()
 			}
@@ -99,6 +99,8 @@ type publicDataRequest struct {
 	response  protoreflect.MessageDescriptor
 	input     uint64
 
+	inputFraming int
+
 	// The admission mutex protects both the aggregate and this owner's
 	// encoding high-water and one pending handoff to the codec.
 	encodingCharge        uint64
@@ -113,19 +115,22 @@ func (a *publicDataAdmission) reserveRequest(req *http.Request) (*publicDataRequ
 	method := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods().ByName(protoreflect.Name(name))
 	read := a.readBytes
 	initial := read
+	var framing int
 	if uncompressedPublicDataInput(req) {
 		if req.ContentLength >= 0 {
 			read = max(1, int(min(int64(a.readBytes), req.ContentLength)))
 			initial = read
-		} else if method != nil && !method.IsStreamingClient() && !method.IsStreamingServer() &&
-			req.Body != nil && unaryConnectBody(req) {
-			read, initial = 0, 1
+		} else if method != nil && !method.IsStreamingClient() && !method.IsStreamingServer() && req.Body != nil {
+			if overhead, ok := publicUnaryInputFraming(req); ok {
+				read, initial, framing = 0, 1, overhead
+			}
 		}
 	}
 	request := a.reserve(req, a.inputCharge(initial), 0)
 	if request == nil {
 		return nil, 0
 	}
+	request.inputFraming = framing
 	if method != nil {
 		request.response = method.Output()
 	}

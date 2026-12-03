@@ -28,7 +28,7 @@ Snapshot keeps its independent bounded transport contract.
 In OFF mode, public API and browser Data requests reserve decoding credit
 before reading the body. They share 2 GiB of capacity for input buffers,
 decoding, response encoding and compression. Uncompressed requests with
-a known length and chunked unary Connect bodies reserve for their own bytes.
+a known length and unary Connect or native gRPC bodies reserve for their own bytes.
 Public API and browser `WatchChanges` streams borrow bytes from the same pool
 for request decoding and frame encoding.
 VALUE streams also reserve before fetching each stored Vertex attachment.

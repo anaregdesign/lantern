@@ -91,7 +91,7 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.Header.Set("Content-Type", "application/grpc")
-			req.Header.Set("Connect-Protocol-Version", "1")
+			req.Header.Set("Grpc-Encoding", "gzip")
 			req.Header.Set("Test-Request", "hold")
 			go func() {
 				response, err := server.Client().Do(req)
@@ -262,6 +262,142 @@ func TestPublicDataAdmissionBoundsStalledChunkedRequestByConnectTimeout(t *testi
 	<-returned
 	if len(entered) != 0 {
 		t.Fatal("expired chunked request reached Connect decoding")
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("expired request retained active=%d bytes=%d", admission.active, admission.bytes)
+	}
+}
+
+func TestPublicDataAdmissionAllowsConcurrentUncompressedNativeGRPC(t *testing.T) {
+	const parallel = 16
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	admission := newPublicDataAdmission(publicDataMessageBytes)
+	entered := make(chan struct{}, parallel)
+	release := make(chan struct{})
+	data := admission.handler(publicDataResponseFixture{onGet: func() {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.ProtoMajor != 2 || req.ContentLength >= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		data.ServeHTTP(w, req)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	defer cancel()
+	results := make(chan error, parallel)
+	for range parallel {
+		go func() {
+			body := []byte{0, 0, 0, 0, 3, 0x0a, 0x01, 'x'}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+				server.URL+graphv1connect.LanternServiceGetVerticesProcedure, io.NopCloser(bytes.NewReader(body)))
+			if err != nil {
+				results <- err
+				return
+			}
+			req.Header.Set("Content-Type", "application/grpc")
+			req.Header.Set("Grpc-Timeout", "5S")
+			req.Header.Set("TE", "trailers")
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				results <- err
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				results <- err
+				return
+			}
+			if status := resp.Header.Get("Grpc-Status"); status != "" || resp.StatusCode != http.StatusOK ||
+				resp.Trailer.Get("Grpc-Status") != "0" {
+				results <- fmt.Errorf("gRPC response returned %s with status %q and trailer %q", resp.Status, status, resp.Trailer.Get("Grpc-Status"))
+				return
+			}
+			results <- nil
+		}()
+	}
+	for range parallel {
+		select {
+		case <-entered:
+		case err := <-results:
+			t.Fatalf("gRPC request returned before all unary inputs were admitted: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(release)
+	for range parallel {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("returned requests retained active=%d bytes=%d", admission.active, admission.bytes)
+	}
+}
+
+func TestPublicDataAdmissionBoundsStalledNativeGRPCByWireTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	admission := newPublicDataAdmission(8)
+	entered := make(chan struct{}, 1)
+	finished := make(chan struct{}, 1)
+	handler := admission.handler(admittedPublicDataFixture{}, connect.WithRequestInitializer(func(connect.Spec, any) error {
+		entered <- struct{}{}
+		return nil
+	}))
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	input, write := io.Pipe()
+	defer func() { _ = write.Close() }()
+	go func() {
+		// Preserve the open request stream after one complete gRPC envelope.
+		_, _ = write.Write([]byte{0, 0, 0, 0, 3, 0x0a, 0x01, 'x'})
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		server.URL+graphv1connect.LanternServiceGetVerticesProcedure, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/grpc+proto")
+	req.Header.Set("Grpc-Timeout", "75m")
+	req.Header.Set("TE", "trailers")
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		t.Fatal(err)
+	}
+	if code := response.Trailer.Get("Grpc-Status"); code != "4" {
+		t.Fatalf("expired gRPC input returned HTTP %d, headers=%v trailers=%v, want DeadlineExceeded",
+			response.StatusCode, response.Header, response.Trailer)
+	}
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if len(entered) != 0 {
+		t.Fatal("expired gRPC input reached Connect decoding")
 	}
 	admission.mu.Lock()
 	defer admission.mu.Unlock()

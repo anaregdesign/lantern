@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -29,24 +30,69 @@ func uncompressedPublicDataInput(req *http.Request) bool {
 	return true
 }
 
-func unaryConnectBody(req *http.Request) bool {
+func publicUnaryInputFraming(req *http.Request) (int, bool) {
 	mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
-	return err == nil && (mediaType == "application/proto" || mediaType == "application/json")
+	if err != nil {
+		return 0, false
+	}
+	switch mediaType {
+	case "application/proto", "application/json":
+		return 0, true
+	case "application/grpc", "application/grpc+proto", "application/grpc+json":
+		return 5, true // One flags byte and a four-byte message length.
+	default:
+		return 0, false
+	}
 }
 
-// The regular Connect handler parses this relative timeout when it starts.
-// Chunked capture starts earlier, so its parent context owns that same interval.
-func publicDataCaptureContext(req *http.Request) (context.Context, context.CancelFunc, error) {
+// Capture starts before Connect interprets the wire timeout. Its parent
+// context carries the same deadline through decode and RPC application.
+func publicDataCaptureContext(req *http.Request, framing int) (context.Context, context.CancelFunc, error) {
 	timeout := req.Header.Get("Connect-Timeout-Ms")
+	unit, maximum := time.Millisecond, int64(9_999_999_999)
+	if framing != 0 {
+		timeout = req.Header.Get("Grpc-Timeout")
+		if timeout != "" {
+			unit = publicDataGRPCTimeoutUnit(timeout[len(timeout)-1])
+			timeout = timeout[:len(timeout)-1]
+			maximum = 99_999_999
+			if timeout == "" || unit == 0 {
+				return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid gRPC timeout"))
+			}
+		}
+	}
 	if timeout == "" {
 		return req.Context(), nil, nil
 	}
-	millis, err := strconv.ParseInt(timeout, 10, 64)
-	if len(timeout) > 10 || err != nil || millis < 0 {
-		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid Connect timeout"))
+	value, err := strconv.ParseInt(timeout, 10, 64)
+	if err != nil || value < 0 || value > maximum || (framing == 0 && len(timeout) > 10) {
+		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid RPC timeout"))
 	}
-	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(millis)*time.Millisecond)
+	if value > math.MaxInt64/int64(unit) {
+		// Connect interprets an out-of-range gRPC hour count as unbounded.
+		return req.Context(), nil, nil
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(value)*unit)
 	return ctx, cancel, nil
+}
+
+func publicDataGRPCTimeoutUnit(unit byte) time.Duration {
+	switch unit {
+	case 'H':
+		return time.Hour
+	case 'M':
+		return time.Minute
+	case 'S':
+		return time.Second
+	case 'm':
+		return time.Millisecond
+	case 'u':
+		return time.Microsecond
+	case 'n':
+		return time.Nanosecond
+	default:
+		return 0
+	}
 }
 
 func (a *publicDataAdmission) inputCharge(read int) uint64 {
@@ -56,12 +102,14 @@ func (a *publicDataAdmission) inputCharge(read int) uint64 {
 	return 4*uint64(read) + rpcwire.RequestDecodeChargeForInput(a.readBytes, read)
 }
 
-// The chunked unary POST has no usable HTTP length. Borrow the request's
-// fixed scratch before reading and grow its reservation before retaining each
-// uncompressed chunk. Connect receives the bounded full body and owns its
-// normal framing and structural validation.
+// A unary POST with no usable HTTP length borrows fixed scratch before
+// reading and grows its reservation before retaining each uncompressed
+// chunk. Connect keeps ownership of framing and structural validation.
 func (r *publicDataRequest) captureInput(w http.ResponseWriter) (int, error) {
 	ctx := r.request.Context()
+	if err := ctx.Err(); err != nil {
+		return 0, rpcwire.ContextError(err)
+	}
 	controller := http.NewResponseController(w)
 	deadline, bounded := ctx.Deadline()
 	if bounded && controller.SetReadDeadline(deadline) != nil {
@@ -70,7 +118,7 @@ func (r *publicDataRequest) captureInput(w http.ResponseWriter) (int, error) {
 	capture := publicDataInput{request: r}
 	var scratch [4 << 10]byte
 	body := r.request.Body
-	if _, err := io.CopyBuffer(&capture, io.LimitReader(body, int64(r.admission.readBytes)+1), scratch[:]); err != nil {
+	if _, err := io.CopyBuffer(&capture, io.LimitReader(body, int64(r.admission.readBytes+r.inputFraming)+1), scratch[:]); err != nil {
 		if bounded && errors.Is(err, os.ErrDeadlineExceeded) {
 			return 0, rpcwire.ContextError(context.DeadlineExceeded)
 		}
@@ -86,6 +134,9 @@ func (r *publicDataRequest) captureInput(w http.ResponseWriter) (int, error) {
 	if err := body.Close(); err != nil {
 		return 0, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, rpcwire.ContextError(err)
+	}
 	if bounded {
 		_ = controller.SetReadDeadline(time.Time{})
 	}
@@ -93,7 +144,7 @@ func (r *publicDataRequest) captureInput(w http.ResponseWriter) (int, error) {
 	r.request.Body = io.NopCloser(bytes.NewReader(capture.body.Bytes()))
 	r.request.ContentLength = int64(size)
 	r.request.TransferEncoding = nil
-	return max(size, 1), nil
+	return max(size-r.inputFraming, 1), nil
 }
 
 type publicDataInput struct {
@@ -105,7 +156,8 @@ func (b *publicDataInput) Write(raw []byte) (int, error) {
 	size := b.body.Len() + len(raw)
 	r := b.request
 	a := r.admission
-	if size > a.readBytes {
+	payload := size - r.inputFraming
+	if payload > a.readBytes {
 		return 0, connect.NewError(connect.CodeResourceExhausted, errors.New("public Data request exceeds its message limit"))
 	}
 	if err := r.request.Context().Err(); err != nil {
@@ -113,7 +165,7 @@ func (b *publicDataInput) Write(raw []byte) (int, error) {
 	}
 	// Keep the additional capture buffer charged through HTTP completion,
 	// including its previous allocation while bytes.Buffer grows.
-	charge := a.inputCharge(max(size, 1)) + 4*uint64(size)
+	charge := a.inputCharge(max(payload, 1)) + 4*uint64(size)
 	a.mu.Lock()
 	growth := max(charge, r.input) - r.input
 	if growth > a.maxBytes-a.bytes {
