@@ -66,7 +66,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	} else if err := rt.ClearDiskSearchSelection(ctx); err != nil {
 		return nil, errors.Join(fmt.Errorf("clear Tarp Search selection: %w", err), rt.Close())
 	}
-	db.StartMaintenance()
+	rt.StartStorageMaintenance()
 	return rt, nil
 }
 

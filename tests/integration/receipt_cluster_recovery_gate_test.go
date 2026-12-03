@@ -420,8 +420,10 @@ func TestPublicReceiptClusterLossBackupRestore_RealConnectWire(t *testing.T) {
 			local = row
 		}
 	}
-	if local == nil || local.GetLastSeq() != 1 ||
-		local.GetLastHlc().GetWallNs() <= beforeClock*int64(time.Millisecond) ||
+	stamp := local.GetLastHlc()
+	floor := hlc.Timestamp{WallNs: beforeClock * int64(time.Millisecond), NodeID: joinConfig.NodeID}
+	advanced := hlc.Timestamp{WallNs: stamp.GetWallNs(), Logical: stamp.GetLogical(), NodeID: joinConfig.NodeID}
+	if local == nil || local.GetLastSeq() != 1 || !floor.Less(advanced) ||
 		!bytes.Equal(local.GetLastHlc().GetNodeId(), joinConfig.NodeID[:]) {
 		t.Fatalf("post-restart local HLC did not advance past receipt clock %d: %+v", beforeClock, local)
 	}

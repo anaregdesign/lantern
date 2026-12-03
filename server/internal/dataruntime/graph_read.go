@@ -321,6 +321,28 @@ func (r graphRead) VisitEdgePage(ctx context.Context, page graphread.EdgePage, v
 	return false, rpcwire.ContextError(ctx.Err())
 }
 
+func (r graphRead) CountEdges(ctx context.Context, tailPrefix, headPrefix string, limit int) (int, error) {
+	count := 0
+	if r.cut == nil {
+		r.backend.ScanEdgesByPrefixPage(ctx, tailPrefix, headPrefix, "", "", limit,
+			func(string, string, string, string, float32, time.Time) bool {
+				count++
+				return true
+			})
+		return count, rpcwire.ContextError(ctx.Err())
+	}
+	for _, err := range r.scopedEdges(ctx, tailPrefix, headPrefix, "", "") {
+		if err != nil {
+			return 0, graphReadError(err)
+		}
+		count++
+		if count == limit {
+			break
+		}
+	}
+	return count, rpcwire.ContextError(ctx.Err())
+}
+
 func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		for tails := range r.scope.RangesFrom(tailPrefix, graphcache.RangeCursor{Key: afterTail, Inclusive: true}, true, false) {

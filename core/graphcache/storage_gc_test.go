@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1439,6 +1440,126 @@ func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
 			}
 			if got, err := rows.ReadEdgeCausalFloors(ctx, pin.Rows(), key); err != nil || got.Tombstone != tombstone {
 				t.Fatalf("old pin lost its D4: %+v/%v", got, err)
+			}
+		})
+	}
+}
+
+// Intercept the primary deletion so the fixture changes only the exact
+// incoming row produced by Rows.DeleteEdge and its derived topology.
+type incomingOnlyEdgeDelete struct {
+	graphstore.Writer
+	skippedPrimary bool
+}
+
+func (w *incomingOnlyEdgeDelete) Delete(key []byte) {
+	if !w.skippedPrimary {
+		w.skippedPrimary = true
+		return
+	}
+	w.Writer.Delete(key)
+}
+
+func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
+	for _, mode := range []string{"adjacent incidence", "missing incoming"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			neighbor := graphstore.EdgeKey[string]{Tail: "head", Head: "other"}
+			now := time.Unix(1000, 0)
+			stamp := hlc.Timestamp{WallNs: 2}
+			source := graphstore.Source{HLC: stamp}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail"}),
+					rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{Value: "head"}),
+					putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, source),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restore := func() *GraphCache[string, string] {
+				t.Helper()
+				graph := NewGraphCacheWithStaging[string, string](0)
+				graph.applicationClock = func() time.Time { return now }
+				graph.RetainDanglingEdgeHistory()
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return graph
+			}
+			graph := restore()
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			before := graph.edges.bucket(key.Tail, key.Head)
+			gates := 0
+			maintenance := func(commit func() error) error {
+				gates++
+				// Discovery has identified the zero Edge. Change the
+				// writer cut without updating the in-memory projection.
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					if mode == "missing incoming" {
+						return rows.DeleteEdge(&incomingOnlyEdgeDelete{Writer: w}, gen, key)
+					}
+					return putTestResetEdge(rows, w, gen, neighbor, graphstore.Edge{}, graphstore.Source{Weight: 4})
+				}); err != nil {
+					return err
+				}
+				return commit()
+			}
+			var stats GCSweepStats
+			zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, maintenance, now, &stats)
+			if mode == "missing incoming" {
+				if !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "retained Edge has no incoming row") ||
+					!errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+					t.Fatalf("selected missing incoming row = %v, storage fault %v", err, graph.StorageError())
+				}
+				if graph.edges.bucket(key.Tail, key.Head) != before {
+					t.Fatal("refused terminal GC changed the applied bucket")
+				}
+			} else {
+				if err != nil || zero != 1 || dangling != 0 || more || graph.edges.bucket(key.Tail, key.Head) != nil {
+					t.Fatalf("structural retirement = %d/%d/%t/%v", zero, dangling, more, err)
+				}
+				for _, current := range []*GraphCache[string, string]{graph, restore()} {
+					if _, _, resident, _ := current.vertices.PeekResident(key.Head); !resident {
+						t.Fatal("writer-cut incidence lost its endpoint descriptor")
+					}
+					if _, _, resident, _ := current.vertices.PeekResident(key.Tail); resident {
+						t.Fatal("isolated endpoint descriptor remained resident")
+					}
+				}
+			}
+			if gates != 1 {
+				t.Fatalf("maintenance gates = %d, want 1", gates)
+			}
+			if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{}); err != nil || !found || !got.Equal(source) {
+				t.Fatalf("old pin Source = %+v/%t/%v", got, found, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{}); err != nil || found != (mode == "missing incoming") {
+					t.Fatalf("selected Source = %t/%v", found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

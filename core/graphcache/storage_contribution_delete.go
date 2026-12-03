@@ -75,10 +75,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		physical := graphstore.EdgeKey[S](pair)
 		bucket := s.stored.buckets[pair]
 		if bucket == nil {
-			if storage.hasPendingEdgeFloor(pair) || storage.hasContributionEdgeDependencyLocked(pair) {
-				return errStoredEdgeAddNeedsOwner
-			}
-			committed, err := readStoredEdgeCausalPreimage(ctx, storage.rows, view, physical)
+			committed, err := c.readSettledEdgeWritePreimageLocked(ctx, view, pair)
 			if err != nil {
 				return err
 			}
@@ -86,8 +83,8 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
-			if !preimage.agreesWithCommitted(committed.header, committed.present) {
-				return fmt.Errorf("%w: committed contribution bucket differs from the cache", graphstore.ErrInvalidRow)
+			if err := committed.requireCompleteProjection(preimage); err != nil {
+				return err
 			}
 			bucket = &storedContributionBucket{edgeCausalPreimage: committed}
 			s.stored.buckets[pair] = bucket
@@ -135,7 +132,7 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		plan.after = projectStoredBucket(bucket.header, summary.Retained)
 		s.base.plans = append(s.base.plans, plan)
 	}
-	return ctx.Err()
+	return s.base.planStoredDeleteTopology(ctx, view)
 }
 
 func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(ctx context.Context, view *graphstore.ReadView, key EdgeContributionKey[S]) (bool, error) {
@@ -203,6 +200,9 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer,
 ) error {
+	if err := s.base.checkStoredDeleteTopology(ctx, rows, view); err != nil {
+		return err
+	}
 	generation := view.Generation
 	for _, plan := range s.base.plans {
 		if err := ctx.Err(); err != nil {

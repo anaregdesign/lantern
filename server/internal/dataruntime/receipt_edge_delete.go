@@ -156,6 +156,8 @@ func receiptDeleteResponse(receipts []mutationreceipt.Receipt) (*pb.DeleteEdgesR
 
 func receiptStoreError(err error) error {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return rpcwire.ContextError(err)
 	case errors.Is(err, mutationreceipt.ErrInvalidID), errors.Is(err, mutationreceipt.ErrInvalidBatch),
 		errors.Is(err, mutationreceipt.ErrIntentConflict), errors.Is(err, mutationreceipt.ErrContributionConflict):
 		return connect.NewError(connect.CodeInvalidArgument, err)

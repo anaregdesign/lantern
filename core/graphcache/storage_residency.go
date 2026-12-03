@@ -39,6 +39,7 @@ type storageResidency[S comparable, T any] struct {
 	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
 	recoveryAt                  time.Time
 	recoveryExpired             bool
+	startupEdgeFloors           *startupEdgeFloorRecovery
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
@@ -62,6 +63,7 @@ type storageResidency[S comparable, T any] struct {
 	materializedVertexFloors    materializedVertexFloors
 	graphSnapshotReplay         bool
 	sourceOrderVerified         atomic.Bool
+	topologyRequired            bool // Serving startup completed under the graph lock.
 	pending                     storageSweep[S]
 	structuralCursor            storageStructuralCursor[S]
 	maintenance                 func(func() error) error

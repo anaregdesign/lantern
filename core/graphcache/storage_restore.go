@@ -131,8 +131,19 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.storage.trackVertexBarrierEdits = mode.startup()
-	if err := c.restoreStorageLocked(ctx, rows.Recovery(view.Rows()), c.applicationTime(), mode); err != nil {
+	recovery := rows.Recovery(view.Rows())
+	if mode.startup() {
+		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery); err != nil {
+			return err
+		}
+	}
+	if err := c.restoreStorageLocked(ctx, recovery, c.applicationTime(), mode); err != nil {
 		return err
+	}
+	if c.storage.startupEdgeFloors != nil {
+		if err := c.prepareStartupEdgeFloorCensusLocked(ctx, view); err != nil {
+			return err
+		}
 	}
 	c.storage.omitsPermanentIsolatedVertices = mode.sparse()
 	c.storage.omitsFiniteIsolatedVertices = mode.finite()
@@ -313,6 +324,9 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 	}
 	var unnormalizedHiddenD4 bool
 	for kind := graphstore.EdgeBarrier; kind <= graphstore.ContributionTombstone; kind++ {
+		if c.storage.startupEdgeFloors != nil && (kind == graphstore.EdgeBarrier || kind == graphstore.EdgeTombstone) {
+			continue
+		}
 		for entry, err := range recovery.FloorsOfKind(ctx, kind) {
 			if err != nil {
 				return err
@@ -421,7 +435,11 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery gra
 		// Source live or changing startup reclamation.
 		if entry.Count == 0 && (!keepEmptyEdges || entry.Retained.Count != 0) {
 			c.storage.recoveryExpired = true
-			c.recordEdgeCausalBarrierLocked(entry.Key.Tail, entry.Key.Head, entry.Edge.HLC)
+			if startup := c.storage.startupEdgeFloors; startup != nil {
+				startup.omittedHeaders++
+			} else {
+				c.recordEdgeCausalBarrierLocked(entry.Key.Tail, entry.Key.Head, entry.Edge.HLC)
+			}
 			continue
 		}
 		c.storage.recoveryExpired = c.storage.recoveryExpired || entry.Expired

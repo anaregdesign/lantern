@@ -205,8 +205,8 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		hits = hits[:retainedLimit]
 	}
 	pageEnd := min(int(limit), len(hits))
-	// hits already own their vertex payloads; cursor sessions clone their
-	// retained copy separately.
+	// The first page already owns its payloads. The session snapshots the
+	// remaining hits separately.
 	pageHits := hits[:pageEnd]
 	if pageEnd != 0 && pageEnd < cap(hits) {
 		// Keep only the returned page alive through transport delivery.

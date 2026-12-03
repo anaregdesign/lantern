@@ -38,13 +38,22 @@ point and that binary. For graph-only transfers, export the public graph with
 the old binary and import it into a fresh directory. Receipt epochs, source identities and causal history
 require a private recovery point and a compatible binary.
 
-Receipt-enabled Tarp directories use the `LNRC2` ledger manifest. A committed
-active Receipt carries generation-local group and contribution bindings and
-contributes its original logical bytes to the ledger total. Node restart checks
-the exact index entries and totals before serving. Open `LNRC1` directories and
-physical backups with their original binary. To move Receipt state to a fresh
-`LNRC2` directory, transfer a complete private Receipt Snapshot through the
-verified baseline workflow.
+Receipt-enabled Tarp directories use the `LNRC3` ledger manifest. It binds the
+active Receipt deadline index alongside group and contribution bindings and
+the original logical byte count. Reverse postings retain the original Receipt
+ID so expiry and later reuse of a binding can be verified independently.
+Restart verifies the primary rows and indexes before serving. Status and
+capability observations persist the Receipt clock independently of cleanup.
+Expired rows can remain in a physical recovery point. Receipt status, live
+usage and private Snapshot evidence use the certified clock and omit expired
+results. Serving maintenance removes expired active rows in bounded turns at that clock.
+Receipt writers reserve against live usage and prune only the expired rows
+needed to fit the admitted write within retained count and byte limits.
+The current binary rejects older Receipt manifests. Keep a verified physical
+recovery point and its matching binary for rollback. To
+move state between compatible graph versions, serve the old directory with
+its original binary and transfer a complete private Receipt Snapshot through
+the verified baseline workflow into a fresh `LNRC3` directory.
 
 The Tarp relay manifest `LNRR2` binds the released Origin frontier to its
 durable proof root. Open `LNRR1` directories and physical backups with their

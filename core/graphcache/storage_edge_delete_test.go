@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,7 +353,10 @@ func testStoredTerminalEndpointRetirement(t *testing.T, finite, interrupt bool) 
 	if err := graph.PutVertexWithExpiration("warm", "new applied value", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	keys := []EdgeKey[string]{EdgeKey[string](terminal), EdgeKey[string](warmTerminal), EdgeKey[string](survives), {Tail: "unused", Head: "missing"}}
+	keys := []EdgeKey[string]{
+		EdgeKey[string](terminal), EdgeKey[string](warmTerminal), EdgeKey[string](survives),
+		{Tail: "unused", Head: "missing"}, EdgeKey[string](terminal), EdgeKey[string](survives),
+	}
 	scope := StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}
 	prepare := func() *EdgeDeleteTransaction[string, string] {
 		t.Helper()
@@ -361,9 +365,20 @@ func testStoredTerminalEndpointRetirement(t *testing.T, finite, interrupt bool) 
 			t.Fatal(err)
 		}
 		t.Cleanup(tx.Abort)
-		want := DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true}}
+		want := DeleteOutcomes{
+			{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true, Existed: true},
+			{Accepted: true}, {Accepted: true}, {Accepted: true, Existed: true},
+		}
 		if got := tx.Result(); !reflect.DeepEqual(got, want) {
 			t.Fatalf("Delete outcomes = %v, want %v", got, want)
+		}
+		wantRemoved := graphstore.TopologyDegree{Out: 1}
+		if finite {
+			wantRemoved.In = 1
+		}
+		degree := tx.stage.topology[terminal.Tail]
+		if degree.before != wantRemoved || degree.removed != wantRemoved || tx.stage.undo.tailsBefore != nil {
+			t.Fatalf("terminal endpoint degree = %+v, want one removal of %+v", degree, wantRemoved)
 		}
 		tx.Apply()
 		if graph.vertices.Count() != 5 || graph.vertexCountLocked() != len(vertices) {
@@ -483,5 +498,68 @@ func testStoredTerminalEndpointRetirement(t *testing.T, finite, interrupt bool) 
 		if _, _, present, _ := graph.vertices.PeekResident(terminal.Tail); present || graph.VertexCount() != len(vertices) {
 			t.Fatal("aborted first Edge retained or recounted its endpoint descriptor")
 		}
+	}
+}
+
+func TestStoredEdgeDeleteChecksTouchedDegreeBeforePublishing(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	peer := EdgeKey[string]{Tail: "tail", Head: "other"}
+	write := func(edge EdgeKey[string]) error {
+		return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return putTestResetEdge(rows, w, gen, edge, graphstore.Edge{}, graphstore.Source{Weight: 3})
+		})
+	}
+	if err := write(key); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	now := time.Unix(100, 0)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := graph.edges.bucket(key.Tail, key.Head)
+	tx, err := graph.PrepareStoredEdgeDelete(ctx, []EdgeKey[string]{key}, hlc.Timestamp{WallNs: 2}, now.Add(time.Hour), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tx.Abort)
+	tx.Apply()
+	if err := write(peer); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true})
+	}); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "Edge Delete topology preimage changed before publication") {
+		t.Fatalf("publication did not reject the changed adjacent degree: %v", err)
+	}
+	tx.Abort()
+	if graph.edges.bucket(key.Tail, key.Head) != old || graph.EdgeCount() != 1 {
+		t.Fatal("refused publication did not restore the exact prior bucket and count")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, edge := range []EdgeKey[string]{key, peer} {
+			if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, edge); err != nil || !found {
+				t.Fatalf("selected Edge %v = %t/%v", edge, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -32,10 +32,28 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	first, later := now.Add(time.Hour), now.Add(2*time.Hour)
 	oldD4 := graphstore.Floor{HLC: stamp(1), Expiration: later}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "tail", graphstore.Vertex[string]{}); err != nil {
+			return err
+		}
+		for _, bucket := range []struct {
+			head string
+			HLC  hlc.Timestamp
+		}{{"overlap", stamp(3)}, {"zero header", hlc.Timestamp{}}} {
+			if err := errors.Join(
+				rows.PutVertex(w, gen, bucket.head, graphstore.Vertex[string]{}),
+				rows.PutEdge(w, gen, key(bucket.head), graphstore.Edge{HLC: bucket.HLC, LastOrdinal: 1}),
+				rows.ReplaceSource(w, gen, key(bucket.head), graphstore.SourceID{Ordinal: 1}, nil, &graphstore.Source{Weight: 1}),
+			); err != nil {
+				return err
+			}
+		}
 		return errors.Join(
+			rows.MarkSourceOrder(w, gen),
 			rows.PutFloor(w, gen, floorKey(graphstore.EdgeBarrier, "delete"), graphstore.Floor{HLC: stamp(2)}),
+			rows.PutFloor(w, gen, floorKey(graphstore.EdgeBarrier, "overlap"), graphstore.Floor{HLC: stamp(3)}),
 			rows.PutFloor(w, gen, floorKey(graphstore.EdgeTombstone, "barrier"), oldD4),
 			rows.PutFloor(w, gen, floorKey(graphstore.EdgeTombstone, "elapsed"), graphstore.Floor{HLC: stamp(1), Expiration: first}),
+			rows.PutFloor(w, gen, floorKey(graphstore.EdgeTombstone, "overlap"), oldD4),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -95,7 +113,7 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 		t.Fatal("a lower Add bypassed the unrelated retained barrier")
 	}
 	now = first
-	prepare := func() (*graphstore.Generation, *SelectedStorageRebuild[string, string]) {
+	writeImage := func() (*graphstore.Generation, time.Time) {
 		t.Helper()
 		target, err := db.BeginGeneration()
 		if err != nil {
@@ -106,6 +124,11 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 		if err != nil || !at.Equal(first) {
 			t.Fatalf("export sample = %v/%v, want %v", at, err, first)
 		}
+		return target, at
+	}
+	prepare := func() (*graphstore.Generation, *SelectedStorageRebuild[string, string]) {
+		t.Helper()
+		target, at := writeImage()
 		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -120,6 +143,22 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 		t.Cleanup(stage.Abort)
 		return target, stage
 	}
+	// A different HLC at the same key preserves the staged census and
+	// minimum. The replay still has to refuse the inconsistent image.
+	wrong, at := writeImage()
+	if err := wrong.Apply(func(gen uint64, w graphstore.Writer) error {
+		return rows.PutFloor(w, gen, floorKey(graphstore.EdgeBarrier, "overlap"), graphstore.Floor{HLC: stamp(4)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrong.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, wrong, at); projection != nil || !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("changed Edge D3 survived exact preparation: %v/%v", projection, err)
+	}
+	wrong.Abort()
+	before := graph.CausalMetadataStats()
 	target, stage := prepare()
 	refused := errors.New("definite selector refusal")
 	if view, selected, err := target.PublishAndPinSealedGraph(ctx, func(uint64, uint64, *tarp.Snapshot) error { return refused }); view != nil || selected || !errors.Is(err, refused) {
@@ -127,6 +166,9 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	}
 	stage.Abort()
 	target.Abort()
+	if after := graph.CausalMetadataStats(); after != before {
+		t.Fatalf("refused selector changed applied causal accounting: %+v, want %+v", after, before)
+	}
 	if err := db.Reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +182,9 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	if !graph.ApplyEdgeCausalBarrierHLC(key("second replay").Tail, "second replay", stamp(6)) {
 		t.Fatalf("retry could not accept an independent Edge edit: %v", graph.StorageError())
 	}
+	// Selected accounting must not depend on finding the elapsed D4 as the
+	// resident heap minimum. Its original row is still in scratch and old.
+	graph.edgeTombstoneDeadlines.remove(key("elapsed"))
 	target, stage = prepare()
 	expected = graph.AppliedTombstoneWitnesses()
 	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, expected)
@@ -155,13 +200,23 @@ func TestDenseGraphOnlyReplayRetainsEdgeFloorScratchThroughSelectorRefusal(t *te
 	if _, err := replay.Floors(ctx, key("barrier")); !errors.Is(err, graphstore.ErrGenerationClosed) || graph.storage.edgeFloorReplay != nil {
 		t.Fatalf("selection retained the scratch: %v", err)
 	}
-	want := graphstore.EdgeFloorCensus{Barriers: 3, Tombstones: 1, OldestDeadline: later}
-	if got := graph.storage.edgeFloors.Load().census; got != want || graph.edgeTombstoneDeadlines.Len() != 1 {
+	want := graphstore.EdgeFloorCensus{Barriers: 4, Tombstones: 2, OldestDeadline: later}
+	if got := graph.storage.edgeFloors.Load().census; got != want || graph.edgeTombstoneDeadlines.Len() != 2 {
 		t.Fatalf("selected or resident census = %+v/%d, want %+v", got, graph.edgeTombstoneDeadlines.Len(), want)
+	}
+	wantBytes := edgeTombstoneEstimatedBytes(key("delete")) + edgeTombstoneEstimatedBytes(key("overlap"))
+	for _, head := range []string{"barrier", "delete", "overlap", "second replay", "unrelated"} {
+		wantBytes += causalEdgeEstimatedBytes(key(head))
+	}
+	if got := graph.CausalMetadataStats(); got.EdgeEntries != 5 || got.EdgeEstimatedBytes != wantBytes || !got.OldestEdgeRetentionDeadline.Equal(later) {
+		t.Fatalf("selected Edge accounting = %+v, want 5 identities, %d bytes and %v", got, wantBytes, later)
 	}
 	if got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key("barrier")); got.Barrier != (hlc.Timestamp{}) ||
 		!got.Tombstone.Expiration.Equal(later) || got.Tombstone.HLC != oldD4.HLC || err != nil {
 		t.Fatalf("retry changed the old selected pin: %+v/%v", got, err)
+	}
+	if got, err := old.EdgeFloorCensus(ctx); err != nil || got != (graphstore.EdgeFloorCensus{Barriers: 3, Tombstones: 3, OldestDeadline: first}) {
+		t.Fatalf("old pin Edge census = %+v/%v", got, err)
 	}
 }
 

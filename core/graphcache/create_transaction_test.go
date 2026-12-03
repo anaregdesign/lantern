@@ -449,3 +449,156 @@ func TestEdgeCreateWithSparseStoredEndpoints(t *testing.T) {
 		})
 	}
 }
+
+func TestEdgeCreateUsesCertifiedAbsenceAndCausalFloors(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	now := time.Unix(100, 0).UTC()
+	oldSource := graphstore.Source{HLC: stamp(2), Weight: 2, Expiration: now.Add(time.Minute)}
+	retained := graphstore.EdgeKey[string]{Tail: "tail", Head: "retained"}
+	occupied := graphstore.EdgeKey[string]{Tail: "tail", Head: "occupied"}
+	barrier := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: retained.Tail, Head: retained.Head}
+	d4 := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: retained.Tail, Head: "D4 only"}
+	d4Floor := graphstore.Floor{HLC: stamp(7), Expiration: now.Add(time.Hour)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, endpoint := range []string{"tail", "retained", "occupied", "D4 only"} {
+			if err := rows.PutVertex(w, gen, endpoint, graphstore.Vertex[string]{Value: endpoint}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, retained, graphstore.Edge{HLC: stamp(2)}, oldSource),
+			putTestResetEdge(rows, w, gen, occupied, graphstore.Edge{HLC: stamp(4)}, graphstore.Source{HLC: stamp(4), Weight: 1}),
+			rows.ReplaceSource(w, gen, occupied, graphstore.SourceID{ContribID: ContribID{1}}, nil, &graphstore.Source{HLC: stamp(5), Weight: -1}),
+			rows.PutFloor(w, gen, barrier, graphstore.Floor{HLC: stamp(6)}),
+			rows.PutFloor(w, gen, d4, d4Floor),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.RestoreStorageForServing(ctx, rows, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = oldSource.Expiration
+	graph.edgeCausalBarriers = nil
+	graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
+	for _, head := range []string{retained.Head, d4.Head} {
+		items := []EdgeItem[string]{{Tail: "tail", Head: head, Weight: 3}}
+		if tx, err := graph.BeginEdgeCreate(items, stamp(5)); err == nil {
+			tx.Abort()
+			t.Fatalf("stale Create ignored a durable floor for %q", head)
+		}
+		tx, err := graph.BeginEdgeCreateReplay(items, stamp(5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := tx.Result(); !slices.Equal(got, []CreateOutcome{CreateOutcomeEdgeExists}) {
+			tx.Abort()
+			t.Fatalf("replayed stale Create returned %v for %q", got, head)
+		}
+		tx.Abort()
+	}
+
+	stats := graph.CausalMetadataStats()
+	graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: stats.EdgeEntries})
+	stats = graph.CausalMetadataStats()
+	oldBucket := graph.edges.bucket(retained.Tail, retained.Head)
+	d4Only := EdgeKey[string]{Tail: d4.Tail, Head: d4.Head}
+	edges := []EdgeItem[string]{{Tail: retained.Tail, Head: retained.Head, Weight: 3}, {Tail: occupied.Tail, Head: occupied.Head, Weight: 4}, {Tail: d4Only.Tail, Head: d4Only.Head, Weight: 5}}
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{retained, occupied, d4Only}, SkipImplicitVertices: true}
+	begin := func() *EdgeCreateTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.BeginEdgeCreate(edges, stamp(9))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result(); !slices.Equal(got, []CreateOutcome{CreateOutcomeCreatedAndLive, CreateOutcomeEdgeExists, CreateOutcomeCreatedAndLive}) {
+			t.Fatalf("Create across elapsed and zero aggregate Edges = %v", got)
+		}
+		return tx
+	}
+	publish := func(tx *EdgeCreateTransaction[string, string]) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return tx.StoreRows(ctx, rows, snap, writer, gen, scope)
+		})
+	}
+	tx := begin()
+	changed := oldSource
+	changed.Expiration = now.Add(time.Minute)
+	replaceSource := func(before, after graphstore.Source) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			return rows.ReplaceSource(writer, gen, retained, graphstore.SourceID{}, &before, &after)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only the Source changed. The persisted header, D3, D4 and
+	// all resident floor counters still agree with the admitted cut.
+	replaceSource(oldSource, changed)
+	var refused *tarp.OpError
+	if err := publish(tx); !errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &refused) || refused.Outcome != tarp.NotApplied {
+		t.Fatalf("Create on a changed Source cut = %v", err)
+	}
+	tx.Abort()
+	if graph.edges.bucket(retained.Tail, retained.Head) != oldBucket || graph.CausalMetadataStats() != stats {
+		t.Fatal("refused Create did not restore its exact local bucket and usage")
+	}
+	replaceSource(changed, oldSource)
+	tx = begin()
+	if err := publish(tx); err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(StorageKeys[string]{Edges: []EdgeKey[string]{retained, d4Only}, SkipImplicitVertices: true})
+	tx.Commit()
+	if got := graph.CausalMetadataStats(); got != stats {
+		t.Fatalf("accepted Create duplicated a retained causal identity: %+v, want %+v", got, stats)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), retained)
+		if err != nil || cut.Barrier != stamp(6) {
+			t.Fatalf("Create modified its retained D3: %+v/%v", cut, err)
+		}
+		cut, err = rows.ReadEdgeCausalFloors(ctx, view.Rows(), d4Only)
+		if err != nil || cut.Tombstone != d4Floor {
+			t.Fatalf("Create modified its retained D4: %+v/%v", cut, err)
+		}
+		got, found, err := rows.GetSource(view.Snapshot, view.Generation, retained, graphstore.SourceID{})
+		if err != nil || !found || got != (graphstore.Source{HLC: stamp(9), Weight: 3}) {
+			t.Fatalf("new Source = %+v/%t/%v", got, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, retained, graphstore.SourceID{}); err != nil || !found || got != oldSource {
+		t.Fatalf("Create changed the original pinned Source: %+v/%t/%v", got, found, err)
+	}
+}

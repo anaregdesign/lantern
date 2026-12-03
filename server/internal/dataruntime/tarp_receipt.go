@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -41,6 +42,7 @@ type tarpReceiptCut struct {
 	retiredCount   uint64
 	retiredDigest  [32]byte
 	baselineDigest [32]byte
+	deadlineRoot   [32]byte
 }
 
 // matchesPublished checks the serving identity while the caller holds the
@@ -52,7 +54,7 @@ func (c tarpReceiptCut) matchesPublished(runtime *receiptServingRuntime) bool {
 }
 
 func (c tarpReceiptCut) encode() []byte {
-	out := append([]byte("LNRC2"), c.epoch[:]...)
+	out := append([]byte("LNRC3"), c.epoch[:]...)
 	out = append(out, c.policy[:]...)
 	out = append(out, c.endpoint[:]...)
 	out = binary.BigEndian.AppendUint64(out, uint64(c.highWater))
@@ -61,7 +63,8 @@ func (c tarpReceiptCut) encode() []byte {
 	out = binary.BigEndian.AppendUint64(out, c.retiredCount)
 	out = append(out, c.retiredDigest[:]...)
 	out = append(out, c.baselineDigest[:]...)
-	return binary.BigEndian.AppendUint64(out, c.bytes)
+	out = binary.BigEndian.AppendUint64(out, c.bytes)
+	return append(out, c.deadlineRoot[:]...)
 }
 func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error) {
 	var c tarpReceiptCut
@@ -69,10 +72,10 @@ func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error)
 	if err != nil {
 		return c, err
 	}
-	if len(raw) >= 5 && string(raw[:5]) != "LNRC2" {
+	if len(raw) >= 5 && string(raw[:5]) != "LNRC3" {
 		return c, fmt.Errorf("unsupported Tarp receipt manifest format %q", raw[:5])
 	}
-	if len(raw) != 197 {
+	if len(raw) != 229 {
 		return c, errors.New("invalid Tarp receipt manifest")
 	}
 	copy(c.epoch[:], raw[5:21])
@@ -85,6 +88,7 @@ func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error)
 	copy(c.retiredDigest[:], raw[125:157])
 	copy(c.baselineDigest[:], raw[157:189])
 	c.bytes = binary.BigEndian.Uint64(raw[189:197])
+	copy(c.deadlineRoot[:], raw[197:229])
 	if c.epoch == (mutationreceipt.Epoch{}) || c.endpoint == ([16]byte{}) || c.highWater < 0 || c.highWater > math.MaxInt64/int64(time.Millisecond) {
 		return c, errors.New("invalid Tarp receipt binding or high-water")
 	}
@@ -105,7 +109,10 @@ func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error)
 // Each row contributes its canonical hash to the order-independent active
 // ledger checksum. Updates and removals change the checksum in the same batch.
 func (c *tarpReceiptCut) toggleRow(data []byte) {
-	hash := sha256.Sum256(data)
+	c.xorRowHash(sha256.Sum256(data))
+}
+
+func (c *tarpReceiptCut) xorRowHash(hash [sha256.Size]byte) {
 	for i, v := range hash {
 		c.digest[i] ^= v
 	}
@@ -245,14 +252,14 @@ func readTarpRetiredReceiptRetention(view *graphstore.ReadView, epoch mutationre
 	return cfg.Retention.Milliseconds(), nil
 }
 
-func (c *tarpReceiptCut) addActiveReceipt(policy mutationreceipt.Config, row mutationreceipt.Receipt, raw []byte) error {
+func (c *tarpReceiptCut) addActiveReceipt(policy mutationreceipt.Config, row mutationreceipt.Receipt, digest [sha256.Size]byte) error {
 	cost := row.LogicalBytes()
 	if c.count >= uint64(policy.MaxEntries) || c.bytes > policy.MaxBytes || cost > policy.MaxBytes-c.bytes {
 		return mutationreceipt.ErrCapacity
 	}
 	c.count++
 	c.bytes += cost
-	c.toggleRow(raw)
+	c.xorRowHash(digest)
 	return nil
 }
 
@@ -269,7 +276,12 @@ func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.
 	if cut.epoch != meta.epoch || cut.policy != meta.policy {
 		return errors.New("Tarp receipt epoch or policy mismatch")
 	}
-	indexes := tarpReceiptIndexChanges{tarpReceiptAdmission: tarpReceiptAdmission{gen, snap}, writer: b}
+	indexes := tarpReceiptIndexChanges{
+		tarpReceiptAdmission: tarpReceiptAdmission{gen: gen, snap: snap, policy: *r.receiptPolicy, highWater: cut.highWater},
+		writer:               b,
+	}
+	prior := cut.deadlineWitness()
+	var effects []receiptdeadline.Effect
 	for _, receipt := range meta.receipts {
 		if receipt.DeadlineMillis <= cut.highWater {
 			continue
@@ -292,83 +304,22 @@ func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.
 		if !errors.Is(e, tarp.ErrNotFound) {
 			return e
 		}
-		if err := cut.addActiveReceipt(*r.receiptPolicy, receipt, raw); err != nil {
+		digest := sha256.Sum256(raw)
+		if err := cut.addActiveReceipt(*r.receiptPolicy, receipt, digest); err != nil {
 			return err
 		}
 		if err := indexes.add(receipt); err != nil {
 			return err
 		}
 		b.Put(key, raw)
+		effects = append(effects, receiptdeadline.Effect{Entry: receiptDeadlineEntry(receipt, digest)})
 	}
 	indexes.flushGroups()
+	if err := stageTarpReceiptDeadlineEffects(context.Background(), gen, snap, b, prior, &cut, effects); err != nil {
+		return err
+	}
 	b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
 	return nil
-}
-
-// advanceReceiptClock is the synchronous time observation boundary, including
-// read-only status and rejected admission. Active IDs are ordered by issue time
-// within their fixed epoch and retention policy. Physically expired rows can
-// be cleared in bounded commits once the high-water is durable.
-func (r *tarpRelay) advanceReceiptClock(ms int64) error {
-	if ms < 0 || ms > math.MaxInt64/int64(time.Millisecond) {
-		return mutationreceipt.ErrInvalidClock
-	}
-	for {
-		more := false
-		err := r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
-			cut, err := readTarpReceiptCut(snap, gen)
-			if err != nil {
-				return err
-			}
-			if ms < cut.highWater {
-				return mutationreceipt.ErrInvalidClock
-			}
-			changed := ms > cut.highWater
-			cut.highWater = ms
-			lo, hi := tarp.PrefixRange(tarpServiceKey(gen, tarpReceiptRow))
-			count := 0
-			indexes := tarpReceiptIndexChanges{tarpReceiptAdmission: tarpReceiptAdmission{gen, snap}, writer: b}
-			for row, e := range snap.ScanRange(context.Background(), lo, hi) {
-				if e != nil {
-					return e
-				}
-				rec, e := decodeTarpReceipt(row.Value, row.Key[len(lo):])
-				if e != nil {
-					return e
-				}
-				if rec.DeadlineMillis > ms {
-					break
-				}
-				// Each expired row removes at most four fixed-size keys.
-				// The manifest and all corresponding bindings share this batch.
-				if count == 256 {
-					more = true
-					break
-				}
-				cost := rec.LogicalBytes()
-				if cut.count == 0 || cut.bytes < cost {
-					return errors.New("tarp receipt usage underflow")
-				}
-				if err := indexes.remove(rec); err != nil {
-					return err
-				}
-				b.Delete(row.Key)
-				cut.count--
-				cut.bytes -= cost
-				cut.toggleRow(row.Value)
-				changed = true
-				count++
-			}
-			indexes.flushGroups()
-			if changed {
-				b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
-			}
-			return nil
-		})
-		if err != nil || !more {
-			return err
-		}
-	}
 }
 
 // NewTarpReceiptServingRuntime binds a fresh or existing Tarp data cut to
@@ -466,6 +417,12 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 	if err != nil {
 		return tarpReceiptCut{}, err
 	}
+	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
+		return tarpReceiptCut{}, mutationreceipt.ErrCapacity
+	}
+	if err := verifyTarpReceiptDeadlines(ctx, gen, snap, policy, t.cut, nil); err != nil {
+		return tarpReceiptCut{}, err
+	}
 	retiredConfig, _, err := retiredCatalogConfig(policy, t.cut.highWater)
 	if err != nil {
 		return tarpReceiptCut{}, err
@@ -484,7 +441,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		if err != nil {
 			return tarpReceiptCut{}, err
 		}
-		return t.cut, t.validateStartupRows(ctx, policy, retired)
+		return t.cut, t.validateStartupRows(ctx, retired)
 	}
 	if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
 		return tarpReceiptCut{}, err
@@ -496,7 +453,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 			if err != nil {
 				return err
 			}
-			return t.validateStartupRows(ctx, policy, retired)
+			return t.validateStartupRows(ctx, retired)
 		})
 	return t.cut, err
 }

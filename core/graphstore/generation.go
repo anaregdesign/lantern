@@ -442,6 +442,13 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 // scheduling this work.
 // Close stops the worker and joins it before releasing directory ownership.
 func (db *DB) StartMaintenance() {
+	db.StartMaintenanceWithApplicationTurn(nil)
+}
+
+// StartMaintenanceWithApplicationTurn also runs one application maintenance
+// turn on each idle tick. The caller must bound the work and honor cancellation.
+// The turn runs outside the GraphStore writer lock and shares its lifecycle.
+func (db *DB) StartMaintenanceWithApplicationTurn(turn func(context.Context)) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed || db.cancelReclaim != nil {
@@ -451,7 +458,7 @@ func (db *DB) StartMaintenance() {
 	db.cancelReclaim = cancel
 	db.reclaimDone = make(chan struct{})
 	sample := db.layoutSample()
-	go db.reclaimLoop(ctx, sample)
+	go db.reclaimLoop(ctx, sample, turn)
 	if db.head.allocated > 1 {
 		db.requestReclamation()
 	}
@@ -464,7 +471,7 @@ func (db *DB) requestReclamation() {
 	}
 }
 
-func (db *DB) reclaimLoop(ctx context.Context, initial layoutSample) {
+func (db *DB) reclaimLoop(ctx context.Context, initial layoutSample, turn func(context.Context)) {
 	defer close(db.reclaimDone)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -475,6 +482,9 @@ func (db *DB) reclaimLoop(ctx context.Context, initial layoutSample) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if turn != nil && ctx.Err() == nil {
+				turn(ctx)
+			}
 			// Reclamation can delay delivery. Date the actual observation.
 			db.maintainKeyOrder(ctx, time.Now(), &layout)
 			continue

@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"iter"
@@ -257,9 +258,6 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 			observed.hasRetired = true
 			return nil
 		}
-		if err := mutationreceipt.ValidateActiveSnapshotRow(receiptRuntime.policy, table.cut.highWater, row); err != nil {
-			return err
-		}
 		observed.hasActive = true
 		return dominance.retain(row)
 	}); err != nil {
@@ -402,7 +400,7 @@ func witnessActiveReceiptBaseline(policy mutationreceipt.Config, candidate mutat
 		if err != nil {
 			return tarpActiveReceiptWitness{}, err
 		}
-		if err := cut.addActiveReceipt(policy, receipt, raw); err != nil {
+		if err := cut.addActiveReceipt(policy, receipt, sha256.Sum256(raw)); err != nil {
 			return tarpActiveReceiptWitness{}, err
 		}
 	}

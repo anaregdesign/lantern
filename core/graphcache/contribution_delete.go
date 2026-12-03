@@ -378,7 +378,9 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 		return nil, err
 	}
 	stage.durableBefore = c.durableContributionTombstones
-	base.captureUndoLocked()
+	if err := base.captureBucketUndoLocked(); err != nil {
+		return nil, err
+	}
 	if stored && !c.durableContributionTombstones.active {
 		stage.original = make(map[EdgeContributionKey[S]]stagedValue[tombstoneEntry], len(stage.accepted))
 		for _, entry := range stage.accepted {
@@ -388,19 +390,6 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 	}
 	stage.tombstones.capture(&c.edgeContributionTombstones)
 	stage.tombstoneBytes = c.edgeContributionTombstoneBytes
-	needed := make(map[vertexID]uint32)
-	for _, plan := range base.plans {
-		if plan.before != nil && plan.after == nil {
-			needed[plan.tailID]++
-			needed[plan.headID]++
-		}
-	}
-	for id, count := range needed {
-		current := base.undo.dictRefs[id].count
-		if current == freedRefcount || current < count {
-			return nil, errors.New("graphcache: staged contribution Delete dictionary refcount drift")
-		}
-	}
 	owned = false
 	return &EdgeContributionDeleteTransaction[S, T]{stage: stage}, nil
 }
@@ -515,30 +504,9 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 	}
 	for _, plan := range base.plans {
 		after := plan.causalBefore.withBucket(plan.after)
-		if plan.before == nil {
-			base.stageEdgeFloorProjectionLocked(plan, after)
-			continue
-		}
-		if plan.after == nil {
-			c.edges.mu.Lock()
-			deleted := c.edges.deleteLocked(plan.tailID, plan.headID)
-			c.edges.mu.Unlock()
-			if deleted == nil {
-				panic("graphcache: staged contribution Delete bucket drift")
-			}
-			if c.headByTail != nil {
-				index := c.headByTail[plan.tailID]
-				plan.removedIndex = true
-				if index.delete(plan.headID, c.prefixKeys.encode(plan.key.Head)) {
-					delete(c.headByTail, plan.tailID)
-				}
-			}
-			retirement := plan.causalBefore.retireBucket()
-			after = retirement.after
-		} else {
-			c.edges.mu.Lock()
-			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)
-			c.edges.mu.Unlock()
+		base.applyBucketLocked(plan)
+		if plan.before != nil && plan.after == nil {
+			after = plan.causalBefore.retireBucket().after
 		}
 		base.stageEdgeFloorProjectionLocked(plan, after)
 	}

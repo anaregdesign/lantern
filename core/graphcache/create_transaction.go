@@ -1,12 +1,16 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 // CreateOutcome describes an existing-endpoints-only conditional Edge create.
@@ -29,12 +33,18 @@ type EdgeCreateTransaction[S comparable, T any] struct {
 	stage  *stagedEdgeAdd[S, T]
 	dict   stagedVertexDictionaryUndo[S]
 	result []CreateOutcome
+	cut    *storedEdgeCreateCut
 
 	usageCount int
 	usageBytes uint64
 	highWater  int
 	bytesHigh  uint64
 	stagedMutationLifecycle
+}
+
+type storedEdgeCreateCut struct {
+	generation uint64
+	revision   uint64
 }
 
 // BeginEdgeCreate checks input TTL, both endpoint liveness and absence at one
@@ -75,8 +85,54 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		}
 	}()
 	now := c.applicationTime()
-	var omitted omittedEdgeEndpoints[S]
-	if c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	candidate := &EdgeCreateTransaction[S, T]{
+		cache: c, stage: &stagedEdgeAdd[S, T]{cache: c}, result: make([]CreateOutcome, len(items)),
+		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes,
+		highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater,
+	}
+	ctx := context.Background()
+	if c.readsCertifiedServingEdgeFloorsLocked() {
+		err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+			if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+				return c.storage.fence(err)
+			}
+			if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+				return err
+			}
+			candidate.cut = &storedEdgeCreateCut{generation: view.Generation, revision: view.Revision}
+			return candidate.planLocked(ctx, view, items, ts, now, replay)
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if err := candidate.planLocked(ctx, nil, items, ts, now, replay); err != nil {
+		return nil, err
+	}
+	keys := make([]S, 0, 2*len(candidate.stage.plans))
+	for _, plan := range candidate.stage.plans {
+		keys = append(keys, plan.key.Tail, plan.key.Head)
+	}
+	candidate.dict.capture(c.dict, uniqueVertexKeys(keys), len(keys))
+	tx = candidate
+	tx.stage.applyOnlyEdgesLocked()
+	for _, plan := range tx.stage.plans {
+		if tx.cut == nil {
+			c.updateEdgeWatermarkUsageLocked(plan.key, plan.before.lastPutTimestamp(), ts)
+			continue
+		}
+		before := plan.causalBefore
+		c.updateEdgeCausalIdentityLocked(plan.key, before.state().hasEdgeCausalIdentity(), before.withBucket(plan.after).state().hasEdgeCausalIdentity())
+	}
+	owned = false
+	return tx, nil
+}
+
+func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, replay bool) error {
+	c := tx.cache
+	if view == nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		live := make([]EdgeItem[S], 0, len(items))
 		for _, item := range items {
 			if cache.IsLiveAt(item.Expiration, now) {
@@ -84,78 +140,199 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 			}
 		}
 		var err error
-		omitted, err = c.prepareOmittedEdgeEndpointsLocked(live)
+		tx.stage.omittedEndpoints, err = c.prepareOmittedEdgeEndpointsLocked(live)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	result := make([]CreateOutcome, len(items))
+	endpointLive := func(key S) (bool, error) {
+		return c.edgeEndpointLiveLocked(key, tx.stage.omittedEndpoints, now), nil
+	}
+	if view != nil {
+		checked := make(map[S]bool)
+		endpointLive = func(key S) (bool, error) {
+			if live, known := checked[key]; known {
+				return live, nil
+			}
+			live, promote, err := c.readStoredCreateEndpointLocked(view, key, now)
+			if err != nil {
+				return false, err
+			}
+			checked[key] = live
+			if promote.present {
+				if tx.stage.omittedEndpoints == nil {
+					tx.stage.omittedEndpoints = make(omittedEdgeEndpoints[S])
+				}
+				tx.stage.omittedEndpoints[key] = promote
+			}
+			return live, nil
+		}
+	}
 	plans := make([]*stagedEdgeAddPlan[S], 0, len(items))
 	created := make(map[EdgeKey[S]]bool, len(items))
-	var keys []S
+	var growth int
 	for i, item := range items {
 		if !cache.IsLiveAt(item.Expiration, now) {
-			result[i] = CreateOutcomeExpired
+			tx.result[i] = CreateOutcomeExpired
 			continue
 		}
-		if !c.edgeEndpointLiveLocked(item.Tail, omitted, now) || !c.edgeEndpointLiveLocked(item.Head, omitted, now) {
-			result[i] = CreateOutcomeEndpointNotLive
+		live, err := createEndpointsLive(item, endpointLive)
+		if err != nil {
+			return err
+		}
+		if !live {
+			tx.result[i] = CreateOutcomeEndpointNotLive
 			continue
 		}
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		before := c.edges.bucket(item.Tail, item.Head)
-		if created[key] || before != nil && before.hasLiveContributionAt(now, c.edges.edgeReader(key.Tail, key.Head).load) {
-			if replay {
-				return nil, errors.New("graphcache: accepted Create replay collided with a live Edge")
+		collision := created[key]
+		var causalBefore edgeCausalPreimage
+		if !collision {
+			if view != nil {
+				var err error
+				causalBefore, collision, err = c.readStoredEdgeCreate(ctx, view, key, before, now)
+				if err != nil {
+					return err
+				}
+			} else {
+				collision = before != nil && before.hasLiveContributionAt(now, c.edges.edgeReader(key.Tail, key.Head).load)
+				if err := c.StorageError(); err != nil {
+					return err
+				}
 			}
-			result[i] = CreateOutcomeEdgeExists
+		}
+		if collision {
+			if replay {
+				return errors.New("graphcache: accepted Create replay collided with a live Edge")
+			}
+			tx.result[i] = CreateOutcomeEdgeExists
 			continue
 		}
-		// Never reinterpret a stale local creation as a new causal write.
-		// Durable replay uses the stored accepted effect, not this condition.
-		if ts != (hlc.Timestamp{}) && !c.edgeWriteAllowedLockedAt(addWrite, item.Tail, item.Head, ts, now) {
+		var causal causalState
+		if view != nil {
+			causal = causalBefore.state()
+		} else {
+			causal = c.edgeCausalStateLocked(key.Tail, key.Head)
+			if err := c.StorageError(); err != nil {
+				return err
+			}
+		}
+		if ts != (hlc.Timestamp{}) && causal.transition(addWrite, ts, now) == supersededWrite {
 			if replay {
-				result[i] = CreateOutcomeEdgeExists
+				tx.result[i] = CreateOutcomeEdgeExists
 				continue
 			}
-			return nil, errors.New("graphcache: Create timestamp does not advance the causal floor")
+			return errors.New("graphcache: Create timestamp does not advance the causal floor")
 		}
 		after := newWeight()
 		after.values = []weightValue{{value: item.Weight, expiration: item.Expiration, hlc: ts}}
 		after.fold.Weight, after.fold.Count, after.lastHLC = item.Weight, 1, ts
 		after.noteExpirationLocked(item.Expiration)
-		plan := &stagedEdgeAddPlan[S]{key: key, before: before, after: after}
+		plan := &stagedEdgeAddPlan[S]{key: key, before: before, after: after, causalBefore: causalBefore}
 		if before != nil {
 			var ok bool
 			plan.tailID, plan.headID, ok = c.edges.lookupIDs(item.Tail, item.Head)
 			if !ok {
-				return nil, errors.New("graphcache: staged Create dictionary drift")
+				return errors.New("graphcache: staged Create dictionary drift")
 			}
 		}
 		plans = append(plans, plan)
-		keys = append(keys, item.Tail, item.Head)
 		created[key] = true
-		result[i] = CreateOutcomeCreatedAndLive
+		tx.result[i] = CreateOutcomeCreatedAndLive
+		if view != nil && !causalBefore.state().hasEdgeCausalIdentity() {
+			growth++
+		}
 	}
+	tx.stage.plans = plans
 	if ts != (hlc.Timestamp{}) {
+		if view != nil {
+			return c.checkEdgeCausalGrowthLocked(growth)
+		}
 		causalKeys := make([]EdgeKey[S], len(plans))
 		for i, plan := range plans {
 			causalKeys[i] = plan.key
 		}
-		if err := c.checkEdgeCausalCapacityLocked(causalKeys); err != nil {
-			return nil, err
+		return c.checkEdgeCausalCapacityLocked(causalKeys)
+	}
+	return nil
+}
+
+func createEndpointsLive[S comparable](item EdgeItem[S], check func(S) (bool, error)) (bool, error) {
+	live, err := check(item.Tail)
+	if err != nil || !live || item.Tail == item.Head {
+		return live, err
+	}
+	return check(item.Head)
+}
+
+func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before *weight, now time.Time) (edgeCausalPreimage, bool, error) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
+	}
+	applied := c.appliedEdgeHeaderLocked(key, before)
+	if applied.kind == appliedEdgeDirty || applied.kind == appliedEdgeOwnedAbsence {
+		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
+	}
+	rows, physical := c.storage.rows, graphstore.EdgeKey[S](key)
+	cut, err := readStoredEdgeCausalPreimage(ctx, rows, view, physical)
+	if err != nil {
+		return edgeCausalPreimage{}, false, c.storage.fence(err)
+	}
+	if !applied.agreesWithCommitted(cut.header, cut.present) {
+		return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Edge header differs from the applied topology", graphstore.ErrInvalidRow))
+	}
+	for source, err := range rows.Sources(ctx, view.Snapshot, view.Generation, physical) {
+		if err != nil {
+			return edgeCausalPreimage{}, false, c.storage.fence(err)
+		}
+		if !cut.present || source.ID.Ordinal > cut.header.LastOrdinal {
+			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Source disagrees with its Edge header", graphstore.ErrInvalidRow))
+		}
+		if cache.IsLiveAt(source.Source.Expiration, now) {
+			return cut, true, nil
 		}
 	}
-	candidate := &EdgeCreateTransaction[S, T]{cache: c, stage: &stagedEdgeAdd[S, T]{cache: c, plans: plans, omittedEndpoints: omitted}, result: result,
-		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes, highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater}
-	candidate.dict.capture(c.dict, uniqueVertexKeys(keys), len(keys))
-	tx = candidate
-	tx.stage.applyOnlyEdgesLocked()
-	for _, plan := range plans {
-		c.updateEdgeWatermarkUsageLocked(plan.key, plan.before.lastPutTimestamp(), ts)
+	return cut, false, nil
+}
+
+// StoreRows writes accepted Create buckets on the same logical Tarp cut that
+// established absence. Source-only writes can leave the Edge header and floors
+// unchanged, so those rows alone cannot authorize refreshing this preimage.
+func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {
+	if tx == nil || tx.closed {
+		return errStorageStageClosed
 	}
-	owned = false
-	return tx, nil
+	removals := storageRemovals[S]{edge: EdgeAppendsPreservingCausalFloors[S]()}
+	if tx.cut == nil {
+		return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, removals)
+	}
+	if snapshot == nil {
+		return graphstore.ErrGenerationChanged
+	}
+	if len(keys.Vertices) != 0 || len(keys.Contributions) != 0 {
+		return fmt.Errorf("%w: Create does not own endpoint or contribution rows", graphstore.ErrInvalidRow)
+	}
+	scope := make(map[EdgeKey[S]]struct{}, len(keys.Edges))
+	for _, key := range keys.Edges {
+		scope[key] = struct{}{}
+	}
+	accepted := StorageKeys[S]{Edges: make([]EdgeKey[S], 0, len(tx.stage.plans)), SkipImplicitVertices: true}
+	for _, plan := range tx.stage.plans {
+		if _, included := scope[plan.key]; !included {
+			return fmt.Errorf("%w: accepted Create Edge is absent from the writer scope", graphstore.ErrInvalidRow)
+		}
+		accepted.Edges = append(accepted.Edges, plan.key)
+	}
+	return tx.cache.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
+		if view.Generation != tx.cut.generation || view.Revision != tx.cut.revision {
+			return &tarp.OpError{Operation: "stage Edge Create", Phase: "prepare", Outcome: tarp.NotApplied, Err: graphstore.ErrGenerationChanged}
+		}
+		if err := tx.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+			return err
+		}
+		return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, accepted, removals)
+	})
 }
 
 func (w *weight) hasLiveContributionAt(now time.Time, load weightReaderLoader) bool {

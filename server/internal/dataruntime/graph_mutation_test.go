@@ -434,8 +434,9 @@ func TestGraphMutationExpiredCallerAbortObservation(t *testing.T) {
 		t.Fatal("expired call changed state", response, err)
 	}
 	stages := graphMutationDiagnosticStages(t, capture)
-	if !stages["admission"].HasDeadline || stages["admission"].DeadlineLeft >= 0 || stages["publication_enter"].Object != 0 || stages["graph_begin"].Object == 0 {
-		t.Fatal("pre-publication deadline evidence missing", stages)
+	if !stages["admission"].HasDeadline || stages["admission"].DeadlineLeft >= 0 ||
+		stages["receipt_begin"].Object == 0 || stages["graph_begin"].Object != 0 || stages["publication_enter"].Object != 0 {
+		t.Fatal("expired call did not stop at Receipt admission before entering Graph", stages)
 	}
 }
 

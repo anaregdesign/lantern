@@ -15,9 +15,9 @@ import (
 type appliedEdgeKind uint8
 
 const (
-	// The current complete topology establishes absence when neither a
-	// bucket nor a scoped terminal owner claims this key.
-	appliedEdgeMissing appliedEdgeKind = iota
+	// No applied bucket or scoped terminal owner is resident for this key.
+	// The selected primary, rather than this state, decides durable absence.
+	appliedEdgeUnprojected appliedEdgeKind = iota
 	appliedEdgeCold
 	appliedEdgeDirty
 	appliedEdgeOwnedAbsence
@@ -364,7 +364,7 @@ func edgeBucketHeader(bucket *weight) graphstore.Edge {
 // its fold and journal, which ordinary readers can also access.
 func (c *GraphCache[S, T]) appliedEdgePreimageLocked(key EdgeKey[S], bucket *weight) appliedEdgePreimage {
 	applied := c.appliedEdgeHeaderLocked(key, bucket)
-	if applied.kind == appliedEdgeCold || applied.kind == appliedEdgeMissing {
+	if applied.kind == appliedEdgeCold || applied.kind == appliedEdgeUnprojected {
 		applied.edgeCausalPreimage = c.appliedEdgeCausalPreimageLocked(key, applied.header, applied.present)
 	}
 	return applied
@@ -375,7 +375,7 @@ func (c *GraphCache[S, T]) appliedEdgeHeaderLocked(key EdgeKey[S], bucket *weigh
 		return appliedEdgePreimage{kind: appliedEdgeOwnedAbsence}
 	}
 	if bucket == nil {
-		return appliedEdgePreimage{kind: appliedEdgeMissing}
+		return appliedEdgePreimage{kind: appliedEdgeUnprojected}
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
@@ -392,9 +392,31 @@ func (c *GraphCache[S, T]) appliedEdgeHeaderLocked(key EdgeKey[S], bucket *weigh
 
 func (p appliedEdgePreimage) agreesWithCommitted(header graphstore.Edge, present bool) bool {
 	if !present {
-		return p.kind == appliedEdgeMissing
+		return p.kind == appliedEdgeUnprojected
 	}
 	return p.kind == appliedEdgeCold && p.header == header
+}
+
+// readSettledEdgeWritePreimageLocked borrows the attempt's selected cut.
+// A pending edit has its own predecessor and cannot use this reader.
+func (c *GraphCache[S, T]) readSettledEdgeWritePreimageLocked(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) (edgeCausalPreimage, error) {
+	if c.storage.hasPendingEdgeFloor(key) || c.storage.hasContributionEdgeDependencyLocked(key) {
+		return edgeCausalPreimage{}, errStoredEdgeAddNeedsOwner
+	}
+	return readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key))
+}
+
+// Clean writes still need a complete applied topology for installation and
+// rollback. Keep this check separate from the durable predecessor decision.
+// A checked primary without a resident bucket must never become an insert.
+func (p edgeCausalPreimage) requireCompleteProjection(applied appliedEdgePreimage) error {
+	if p.present && applied.kind == appliedEdgeUnprojected {
+		return fmt.Errorf("%w: committed Edge has no applied topology descriptor", graphstore.ErrInvalidRow)
+	}
+	if !applied.agreesWithCommitted(p.header, p.present) {
+		return fmt.Errorf("%w: committed Edge differs from its applied topology", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 func readStoredEdgeCausalPreimage[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key graphstore.EdgeKey[S]) (edgeCausalPreimage, error) {

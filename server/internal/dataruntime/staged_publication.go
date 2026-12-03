@@ -101,7 +101,7 @@ func (p *stagedPublication) originalReceipts(ctx context.Context, store *mutatio
 	var prior []mutationreceipt.Receipt
 	var err error
 	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
-		classification, prior, err = runtime.tarp.classifyLocalReceipt(runtime.receipt, store, intents)
+		classification, prior, err = runtime.tarp.classifyLocalReceipt(ctx, runtime.receipt, store, intents)
 	} else {
 		classification, prior, err = store.Classify(intents)
 	}
@@ -148,6 +148,9 @@ func (p *stagedPublication) admitLocal(ctx context.Context, store *mutationrecei
 		}
 		if err := p.store.Reserve(results); err != nil {
 			return nil, receiptStoreError(err)
+		}
+		if err := p.reserveReceiptPhysicalCapacity(ctx); err != nil {
+			return nil, err
 		}
 	}
 	p.mark(ctx, "prepare_local_mutation")
@@ -207,19 +210,16 @@ func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceip
 	var err error
 	if runtime := p.service.runtime; runtime != nil && runtime.tarp != nil {
 		err = p.store.PrepareCommittedFrom(rows, acceptedAtMillis, func(highWater int64, use func(mutationreceipt.AdmissionCut) error) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return runtime.tarp.withReceiptAdmissionCut(runtime.receipt, highWater, use)
+			return runtime.tarp.withReceiptAdmissionCut(ctx, runtime.receipt, highWater, use)
 		})
 	} else {
 		err = p.store.PrepareCommitted(rows, acceptedAtMillis)
 	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return rpcwire.ContextError(ctxErr)
-		}
 		return receiptStoreError(err)
+	}
+	if err := p.reserveReceiptPhysicalCapacity(ctx); err != nil {
+		return err
 	}
 	floor, err := receiptClockFloor(p.store)
 	if err != nil {
@@ -234,6 +234,17 @@ func (p *stagedPublication) admitPeer(ctx context.Context, store *mutationreceip
 		if err := p.service.clock.RestoreFloor(floor); err != nil {
 			return connect.NewError(connect.CodeInternal, err)
 		}
+	}
+	return nil
+}
+
+func (p *stagedPublication) reserveReceiptPhysicalCapacity(ctx context.Context) error {
+	runtime := p.service.runtime
+	if runtime == nil || runtime.tarp == nil {
+		return nil
+	}
+	if err := runtime.tarp.reserveReceiptPhysicalCapacity(ctx, runtime.receipt, p.store); err != nil {
+		return receiptStoreError(err)
 	}
 	return nil
 }

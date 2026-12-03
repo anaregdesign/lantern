@@ -909,29 +909,10 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	projection.candidate = graph
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
-	activeRows := target.NewBatch(ctx, 128, 1<<20)
-	for row, err := range receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource) {
-		if err != nil {
-			return nil, err
-		}
-		if err := activeRows.Err(); err != nil {
-			return nil, err
-		}
-		raw, err := encodeTarpReceipt(row)
-		if err != nil {
-			return nil, err
-		}
-		if err := cut.addActiveReceipt(s.runtime.receipt.policy, row, raw); err != nil {
-			return nil, err
-		}
-		putTarpReceiptBindings(activeRows, activeRows.ID(), row)
-		activeRows.Put(append(tarpServiceKey(activeRows.ID(), tarpReceiptRow), row.ID[:]...), raw)
-	}
-	if err = activeRows.Flush(); err != nil {
-		return nil, err
-	}
-	if err = stageTarpReceiptGroups(ctx, target, cut.count); err != nil {
-		return nil, err
+	receiptSeal, err := stageTarpActiveReceipts(ctx, target, activePolicy, &cut,
+		receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource))
+	if err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	if spool := item.capture.RetiredSpool; spool != nil {
 		if err := spool.stage(ctx, target, &cut); err != nil {
@@ -950,7 +931,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	ok = true
 	return &tarpReceiptInstall{
-		projection: projection, ledger: cut, origins: origins, tombstoneAdmission: tombstoneAdmission,
+		projection: projection, ledger: cut, origins: origins, receiptSeal: receiptSeal, tombstoneAdmission: tombstoneAdmission,
 	}, nil
 }
 
@@ -1155,6 +1136,7 @@ type tarpReceiptInstall struct {
 	projection         snapshotProjectionSelection
 	ledger             tarpReceiptCut
 	origins            tarpSealedOrigins
+	receiptSeal        graphstore.GenerationServiceSeal
 	tombstoneAdmission time.Time
 }
 
@@ -1208,7 +1190,8 @@ func (s *Executor) publishTarpReceiptBaseline(
 					return &mutationlog.DefiniteWALAbort{Cause: err}
 				}
 			}
-			if !stage.origins.matches(projection.target, staged, cut) {
+			if !stage.origins.matches(projection.target, staged, cut) ||
+				!stage.receiptSeal.Matches(projection.target, staged, tarpActiveReceiptFamilies[:]...) {
 				return &mutationlog.DefiniteWALAbort{Cause: graphstore.ErrGenerationServiceUnverified}
 			}
 			got, err := r.readCut(snap, staged)

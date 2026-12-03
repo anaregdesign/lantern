@@ -92,6 +92,9 @@ func (id ID) Epoch() (Epoch, error) {
 	return epoch, err
 }
 
+// EpochAndIssuedMillis returns the validated epoch and ordered issue time.
+func (id ID) EpochAndIssuedMillis() (Epoch, int64, error) { return id.parts() }
+
 func (id ID) parts() (Epoch, int64, error) {
 	var epoch Epoch
 	if id[0] != idVersion {

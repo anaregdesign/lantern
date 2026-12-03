@@ -365,19 +365,8 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 	limit := clampLimit(in.GetLimit(), scan.DeleteByPrefixDefaultLimit, scan.DeleteByPrefixMaxLimit)
 
 	if in.GetDryRun() {
-		// Count would-be deletions by walking the same bounded edge scan
-		// without mutating state; the page collector caps the count at the
-		// effective limit and applies the identical live-visibility filter.
-		n := 0
-		if err := s.withPublicGraphReadRetry(ctx, func() error {
-			n = 0
-			s.cache.ScanEdgesByPrefixPage(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), "", "", int(limit),
-				func(string, string, string, string, float32, time.Time) bool {
-					n++
-					return true
-				})
-			return nil
-		}); err != nil {
+		n, err := graphread.CountEdges(ctx, borrowEdgeRead(s.withGraphRows), in.GetTailPrefix(), in.GetHeadPrefix(), int(limit))
+		if err != nil {
 			return nil, err
 		}
 		s.metrics.OnScan("DeleteEdgesByPrefix", n, time.Since(start))

@@ -240,7 +240,7 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := image.capture.Receipts.Receipts[0]
-	reader := tarpReceiptAdmission{view.Generation, view.Snapshot}
+	reader := tarpReceiptAdmission{gen: view.Generation, snap: view.Snapshot, policy: rt.receipt.policy, highWater: cut.highWater}
 	row, found, err := reader.Receipt(want.ID)
 	if err != nil || !found || !bytes.Equal(row.Result, want.Result) || cut.bytes != want.LogicalBytes() {
 		t.Fatalf("selected baseline active proof = %+v, %t, %v, bytes %d", row, found, err, cut.bytes)

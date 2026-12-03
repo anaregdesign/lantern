@@ -106,7 +106,7 @@ topology. Edge D3/D4 edits are held in unselectable scratch through refusal and
 retry. The selected cut and its acknowledged floor witness replace those edits.
 An interrupted projection after selection fences the runtime until recovery.
 
-Fresh GraphOnly disk Search certifies its Graph and derived index pins under
+Fresh disk Search certifies its Graph and derived index pins under
 the shared publication gate, then ranks once and detaches full Vertices while
 holding the Snapshot-read latch. It releases the disk reader before rechecking
 storage and publication faults. A fault that was repaired during ranking still
@@ -123,8 +123,9 @@ existing callback ordering and resource shutdown joins.
 Vertex Get, value and key Scan, Count, Edge Get and Scan, Degree and Illuminate
 use [graphread](../server/internal/application/graphread/). The caller lends an
 admitted view for each attempt. The application returns detached results and
-continuation positions from the successful attempt. A Vertex prefix Delete dry
-run shares the Count path and supplies its victim limit.
+continuation positions from the successful attempt. Vertex prefix Delete dry
+run shares the Count path. Edge prefix Delete dry run counts authorized
+live Edges from the ordered durable read view. Each applies its victim limit.
 
 The durable Degree and Illuminate adapters visit the ordered topology under
 the borrowed cut and require the certified Source fold for each live Edge they

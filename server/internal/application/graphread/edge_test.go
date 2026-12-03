@@ -31,6 +31,13 @@ func (v *edgeTestView) VisitEdgePage(_ context.Context, page EdgePage, visit fun
 	return v.more, nil
 }
 
+func (v *edgeTestView) CountEdges(_ context.Context, _, _ string, limit int) (int, error) {
+	if limit > 0 {
+		return min(len(v.keys), limit), nil
+	}
+	return len(v.keys), nil
+}
+
 func TestGetEdgesKeepsDuplicateSlotsFromTheAdmittedAttempt(t *testing.T) {
 	live := graph.EdgeKey[string]{Tail: "a", Head: "b"}
 	gone := graph.EdgeKey[string]{Tail: "a", Head: "c"}
@@ -95,5 +102,29 @@ func TestScanEdgesDiscardsThePageWhenPublicationFails(t *testing.T) {
 	got, next, err := ScanEdges(t.Context(), borrow, EdgePage{Limit: 1}, present)
 	if !errors.Is(err, fault) || got != nil || next != (graph.EdgeKey[string]{}) {
 		t.Fatalf("edges=%v next=%+v err=%v", got, next, err)
+	}
+}
+
+func TestCountEdgesUsesOnlyTheAdmittedAttempt(t *testing.T) {
+	first := graph.EdgeKey[string]{Tail: "a", Head: "b"}
+	last := graph.EdgeKey[string]{Tail: "a", Head: "c"}
+	fault := errors.New("publication failed")
+	for _, readErr := range []error{nil, fault} {
+		borrow := func(_ context.Context, read func(EdgeView) error) error {
+			if err := read(&edgeTestView{keys: []graph.EdgeKey[string]{first, last}}); err != nil {
+				return err
+			}
+			if err := read(&edgeTestView{keys: []graph.EdgeKey[string]{last}}); err != nil {
+				return err
+			}
+			return readErr
+		}
+		want := 1
+		if readErr != nil {
+			want = 0
+		}
+		if n, err := CountEdges(t.Context(), borrow, "a", "", 2); n != want || !errors.Is(err, readErr) {
+			t.Fatalf("count = %d, %v, want %d, %v", n, err, want, readErr)
+		}
 	}
 }

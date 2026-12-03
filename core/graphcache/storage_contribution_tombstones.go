@@ -319,10 +319,18 @@ func (c *GraphCache[S, T]) StorageContributionTombstonesPublished(previous, publ
 	return c.storageContributionTombstonesPublishedLocked(previous, published, keys)
 }
 
-// StorageContributionTombstonesPublished acknowledges while the staged
-// Contribution transaction holds the aggregate lock.
+// StorageContributionTombstonesPublished acknowledges the selected cut while
+// the staged Contribution transaction still owns graph visibility. A clean
+// terminal edit can then release its certified isolated endpoint descriptors.
 func (tx *EdgeContributionDeleteTransaction[S, T]) StorageContributionTombstonesPublished(previous, published graphstore.ContributionTombstoneWitness, keys []EdgeContributionKey[S]) error {
-	return tx.stage.base.cache.storageContributionTombstonesPublishedLocked(previous, published, keys)
+	stage := tx.stage
+	if err := stage.base.cache.storageContributionTombstonesPublishedLocked(previous, published, keys); err != nil {
+		return err
+	}
+	if stage.base.topology != nil {
+		stage.base.storageTerminalEdgesPublished()
+	}
+	return nil
 }
 
 func (c *GraphCache[S, T]) storageContributionTombstonesPublishedLocked(previous, published graphstore.ContributionTombstoneWitness, keys []EdgeContributionKey[S]) error {

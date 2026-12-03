@@ -79,10 +79,9 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 	return dense, ctx.Err()
 }
 
-// GraphOnlyReplayVertexProjection binds the replay's Vertex accounting to its
-// sealed export. The replay keeps its Edge projection and history. The caller
-// owns the target's Graph writes and excludes other Graph publication from
-// export through selection.
+// GraphOnlyReplayVertexProjection binds the replay's Vertex and Edge accounting
+// to its sealed export. The replay keeps its Edge buckets and history. The
+// caller excludes other Graph publication from export through selection.
 type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	graph       *GraphCache[S, T]
 	store       *storageResidency[S, T]
@@ -92,6 +91,7 @@ type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	vertexCount int
 	causal      *replayVertexCausalAccounting
 	edgeFloors  *graphstore.EdgeFloorReplayOverlay[S, T]
+	edgeCausal  *replayEdgeCausalAccounting
 }
 
 type replayVertexCausalAccounting struct {
@@ -105,6 +105,7 @@ type replayVertexCausalAccounting struct {
 
 // PrepareGraphOnlyReplayVertexProjection verifies the normalized hidden cut at
 // the export sample without building a second set of Vertex descriptors.
+// Certified Edge floors require the staged deadline projections.
 func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Context, target *graphstore.Generation, at time.Time) (*GraphOnlyReplayVertexProjection[S, T], error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -156,6 +157,15 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 	}
 	if err := store.rows.SealStagedGraph(ctx, target, at); err != nil {
 		return nil, err
+	}
+	if projection.edgeFloors != nil {
+		if err := target.InspectBase(ctx, func(_ *graphstore.ReadView, staged graphstore.GenerationRows) error {
+			accounting, err := c.prepareReplayEdgeCausalAccounting(ctx, staged, at)
+			projection.edgeCausal = accounting
+			return err
+		}); err != nil {
+			return nil, err
+		}
 	}
 	return projection, nil
 }
@@ -335,8 +345,8 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, vi
 	if p.causal != nil {
 		c.installReplayVertexCausalAccountingLocked(p.causal)
 	}
-	if p.edgeFloors != nil {
-		c.finishReplayEdgeFloorProjectionLocked(p.at)
+	if p.edgeCausal != nil {
+		c.installReplayEdgeCausalAccountingLocked(p.edgeCausal)
 	}
 	c.storageGenerationPublishedLocked(materializedVertexFloors{})
 	c.gcSweepPlan = nil

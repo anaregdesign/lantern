@@ -1,0 +1,222 @@
+package dataruntime
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"log/slog"
+	"math"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
+	"github.com/anaregdesign/tarp"
+)
+
+const (
+	tarpReceiptPruneRows  = 256
+	tarpReceiptPruneBytes = 4 << 20
+)
+
+// advanceReceiptClock linearizes time observation independently of reclaim.
+// It also serves read-only status and capability requests.
+func (r *tarpRelay) advanceReceiptClock(ms int64) error {
+	if ms < 0 || ms > math.MaxInt64/int64(time.Millisecond) {
+		return mutationreceipt.ErrInvalidClock
+	}
+	return r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+		cut, err := readTarpReceiptCut(snap, gen)
+		if err != nil {
+			return err
+		}
+		if ms < cut.highWater {
+			return mutationreceipt.ErrInvalidClock
+		}
+		if ms > cut.highWater {
+			cut.highWater = ms
+			b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+		}
+		return nil
+	})
+}
+
+// receiptPhysicalLimit caps the count and logical bytes of retained physical
+// rows before adding the authenticated reservation.
+type receiptPhysicalLimit struct {
+	entries uint64
+	bytes   uint64
+}
+
+func (l *receiptPhysicalLimit) fits(cut tarpReceiptCut) bool {
+	return l != nil && cut.count <= l.entries && cut.bytes <= l.bytes
+}
+
+// reserveReceiptPhysicalCapacity runs after logical reservation under the Store
+// and publication gates, before graph ownership. It advances only physical
+// expiry. The normal WAL still publishes every new result and graph effect.
+func (r *tarpRelay) reserveReceiptPhysicalCapacity(ctx context.Context, runtime *receiptServingRuntime, tx *mutationreceipt.Tx) error {
+	entries, bytes, err := tx.ReservedUsage()
+	if err != nil || entries == 0 {
+		return err
+	}
+	highWater, err := tx.ClockHighWaterMillis()
+	if err != nil {
+		return err
+	}
+	if entries > uint64(runtime.policy.MaxEntries) || bytes > runtime.policy.MaxBytes {
+		return errTarpReceiptIndex
+	}
+	limit := receiptPhysicalLimit{entries: uint64(runtime.policy.MaxEntries) - entries, bytes: runtime.policy.MaxBytes - bytes}
+	for {
+		more, err := r.pruneExpiredReceiptTurn(ctx, runtime, highWater, &limit)
+		if err != nil || !more {
+			return err
+		}
+	}
+}
+
+// pruneExpiredReceiptTurn removes one bounded chronological prefix from the
+// selected ledger. Bindings, deadline aggregates and physical usage move in
+// the same WAL write, while older pinned views keep their own rows and clock.
+// A nil limit uses the whole maintenance turn.
+func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receiptServingRuntime, highWater int64, limit *receiptPhysicalLimit) (more bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	err = r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+		cut, err := readTarpReceiptCut(snap, gen)
+		if err != nil {
+			return err
+		}
+		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
+			return errTarpReceiptIndex
+		}
+		if limit.fits(cut) {
+			return nil
+		}
+		prior := cut.deadlineWitness()
+		prefix := tarpServiceKey(gen, tarpReceiptRow)
+		var effects []receiptdeadline.Effect
+		var bytesRead int
+		indexes := tarpReceiptIndexChanges{
+			tarpReceiptAdmission: tarpReceiptAdmission{gen: gen, snap: snap, policy: runtime.policy, highWater: highWater},
+			writer:               b,
+		}
+		for key, err := range snap.KeysPrefix(ctx, prefix) {
+			if err != nil {
+				return err
+			}
+			id, err := mutationreceipt.DecodeID(key[len(prefix):])
+			if err != nil {
+				return errors.Join(errTarpReceiptIndex, err)
+			}
+			deadline, err := indexes.deadline(id)
+			if err != nil {
+				return err
+			}
+			if deadline > highWater {
+				break
+			}
+			if len(effects) == tarpReceiptPruneRows {
+				more = true
+				break
+			}
+			raw, err := snap.GetContext(ctx, key)
+			if err != nil {
+				return err
+			}
+			// A single legal row may exceed the soft budget; always make
+			// progress on that row without buffering the rest of the wave.
+			if len(effects) > 0 && len(raw) > tarpReceiptPruneBytes-bytesRead {
+				more = true
+				break
+			}
+			row, err := decodeTarpReceipt(raw, id[:])
+			if err != nil {
+				return err
+			}
+			if row.DeadlineMillis != deadline {
+				return errTarpReceiptIndex
+			}
+			cost := row.LogicalBytes()
+			if cut.count == 0 || cut.bytes < cost {
+				return errors.New("tarp receipt usage underflow")
+			}
+			if err := indexes.remove(row); err != nil {
+				return err
+			}
+			b.Delete(key)
+			cut.count--
+			cut.bytes -= cost
+			digest := sha256.Sum256(raw)
+			cut.xorRowHash(digest)
+			effects = append(effects, receiptdeadline.Effect{Entry: receiptDeadlineEntry(row, digest), Remove: true})
+			bytesRead += len(raw)
+			if limit.fits(cut) {
+				break
+			}
+		}
+		if limit != nil && !more && !limit.fits(cut) {
+			return errTarpReceiptIndex
+		}
+		if len(effects) == 0 {
+			return nil
+		}
+		indexes.flushGroups()
+		if err := stageTarpReceiptDeadlineEffects(ctx, gen, snap, b, prior, &cut, effects); err != nil {
+			return err
+		}
+		b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+		return nil
+	})
+	return more, err
+}
+
+// StartStorageMaintenance enables the same joined GraphStore maintenance
+// worker in the provider and embedded runtime.
+func (r *ServingRuntime) StartStorageMaintenance() {
+	db := r.GraphStore()
+	if db == nil || r.closed.Load() {
+		return
+	}
+	if r.receipt == nil {
+		db.StartMaintenance()
+		return
+	}
+	executor := r.Executor()
+	db.StartMaintenanceWithApplicationTurn(func(ctx context.Context) {
+		err := executor.pruneReceiptMaintenanceTurn(ctx)
+		if err != nil && ctx.Err() == nil && !r.closed.Load() {
+			slog.Default().WarnContext(ctx, "prune expired Tarp receipts", "error", err)
+		}
+	})
+}
+
+func (s *Executor) pruneReceiptMaintenanceTurn(ctx context.Context) error {
+	r := s.runtime
+	if r == nil || r.tarp == nil || r.receipt == nil {
+		return nil
+	}
+	if r.closed.Load() {
+		return tarp.ErrClosed
+	}
+	release, ok := r.receipt.operationAdmission.tryAcquireShared()
+	if !ok {
+		return nil
+	}
+	defer release()
+	if !s.replicationCutMu.TryRLock() {
+		return nil
+	}
+	defer s.replicationCutMu.RUnlock()
+	if s.publicGraphFaultLocked() || s.snapshotInstallFaulted {
+		return nil
+	}
+	return r.receipt.store.WithClock(func(highWater int64) error {
+		if r.closed.Load() {
+			return tarp.ErrClosed
+		}
+		_, err := r.tarp.pruneExpiredReceiptTurn(ctx, r.receipt, highWater, nil)
+		return err
+	})
+}

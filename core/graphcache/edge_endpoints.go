@@ -122,14 +122,21 @@ func (c *GraphCache[S, T]) materializeOmittedEndpointLocked(key S, expiration ti
 // Check whether one committed isolated Vertex may be missing its cache
 // descriptor before a newly retained bucket makes it an endpoint.
 func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
-	view *graphstore.ReadView, key S, kind appliedVertexKind, before storedEdgeEndpointBefore, allowFinite bool,
+	view *graphstore.ReadView, key S, kind appliedVertexKind, before storedEdgeEndpointBefore, checkedVertex storedVertexBefore,
 ) error {
+	allowFinite := c.storage.omitsFiniteIsolatedVertices
 	if !c.storage.readsOmittedVertexSlots() || kind != appliedVertexMissing || !before.present ||
 		!before.meta.Expiration.IsZero() && !allowFinite {
 		return fmt.Errorf("%w: new Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
 	}
 	if !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, allowFinite) {
 		return fmt.Errorf("%w: retained Edge endpoint has no applied Vertex slot", graphstore.ErrInvalidRow)
+	}
+	// Mixed mutation preparation has already checked the omitted Vertex's
+	// primary on this exact borrowed cut. First bucket creation still needs
+	// the independent incidence proof. The later writer checks both again.
+	if checkedVertex.omitted && before.matches(checkedVertex.meta, checkedVertex.present) {
+		return checkStoredEndpointIsolation(c.storage.rows, view.Snapshot, view.Generation, key)
 	}
 	return checkStoredIsolatedEndpoint(c.storage.rows, view.Snapshot, view.Generation, key, before, c.storage.limitOmittedVertexPayload)
 }

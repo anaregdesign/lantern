@@ -10,6 +10,7 @@ import (
 type EdgeView interface {
 	VisitEdges(ctx context.Context, keys []graph.EdgeKey[string], visit func(graph.EdgeKey[string], graph.EdgeDetail)) error
 	VisitEdgePage(ctx context.Context, page EdgePage, visit func(graph.EdgeKey[string], graph.EdgeDetail)) (more bool, err error)
+	CountEdges(ctx context.Context, tailPrefix, headPrefix string, limit int) (int, error)
 }
 
 // BorrowEdges manages admission, retry and release for one Edge read.
@@ -67,4 +68,19 @@ func ScanEdges[V any](ctx context.Context, borrow BorrowEdges, page EdgePage, pr
 		after = graph.EdgeKey[string]{}
 	}
 	return edges, after, nil
+}
+
+// CountEdges counts admitted live Edges from the successful attempt. Zero
+// limit counts the entire range.
+func CountEdges(ctx context.Context, borrow BorrowEdges, tailPrefix, headPrefix string, limit int) (int, error) {
+	var count int
+	err := borrow(ctx, func(view EdgeView) error {
+		var err error
+		count, err = view.CountEdges(ctx, tailPrefix, headPrefix, limit)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
 }
