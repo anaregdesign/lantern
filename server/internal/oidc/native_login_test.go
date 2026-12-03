@@ -14,15 +14,31 @@ func TestNativeRegistrationPurposeIsolation(t *testing.T) {
 	for _, kind := range []string{security.GoogleIDToken, security.AppleNative, security.AppleAndroidWeb} {
 		t.Run(kind, func(t *testing.T) {
 			p := newNativeProviderFixture(t, kind)
+			p.mu.Lock()
+			p.discovery.ResponseTypes = make([]string, 9800)
+			p.discovery.ResponseTypes[0] = "code"
+			p.discovery.CodeChallengeMethods = make([]string, 100)
+			p.discovery.CodeChallengeMethods[0] = "S256"
+			p.mu.Unlock()
+			discovery, err := p.fetcher.Discover(t.Context(), p.trust.Issuer)
+			if err != nil || len(discovery.ResponseTypes)+len(discovery.CodeChallengeMethods) != 9900 {
+				t.Fatalf("fixture did not fetch the accepted large discovery document: %v", err)
+			}
 			for _, purpose := range []security.NativeRegistrationPurpose{{Kind: "registration"}, {Kind: "registration-recovery", Original: [32]byte{9}}} {
 				t.Run(purpose.Kind, func(t *testing.T) {
-					start, err := p.transactions.BeginRegistration(p.trust, p.profile, "mobile", p.discovery, purpose)
+					start, err := p.transactions.BeginRegistration(p.trust, p.profile, "mobile", discovery, purpose)
 					if err != nil {
 						t.Fatal(err)
 					}
 					a, err := p.transactions.Lookup(start.AttemptID, start.CompletionSecret, start.Affinity)
 					if err != nil || a.IsLogin() || a.RegistrationPurpose() != purpose {
 						t.Fatal("attempt purpose lost", err)
+					}
+					saved := a.transaction.discovery
+					if saved.Issuer != discovery.Issuer || saved.AuthorizationEndpoint != discovery.AuthorizationEndpoint ||
+						saved.TokenEndpoint != discovery.TokenEndpoint || saved.JWKSURI != discovery.JWKSURI ||
+						len(saved.ResponseTypes) != 0 || len(saved.CodeChallengeMethods) != 0 {
+						t.Fatal("native attempt must retain only its approved discovery endpoints")
 					}
 					claims := p.claims(start)
 					claims["auth_time"] = p.now().Add(-48 * time.Hour).Unix()
@@ -59,6 +75,11 @@ func TestNativeRegistrationPurposeIsolation(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
+					}
+					// This fixture uses ordinary short trust and token fields. Its
+					// retained proof charge must be independent of the discarded lists.
+					if charge, err := completion.RetainedBytes(tokens); err != nil || charge > 64<<10 {
+						t.Fatalf("native registration proof materialization charge = %d, %v", charge, err)
 					}
 					if _, err := p.verifier.VerifyNativeCompletion(t.Context(), completion, tokens); err == nil {
 						t.Fatal("registration completion entered ordinary login")

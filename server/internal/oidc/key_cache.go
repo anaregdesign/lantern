@@ -32,7 +32,6 @@ func (t Trust) detached() Trust {
 
 type cachedKeys struct {
 	keys         map[keyID]crypto.PublicKey
-	discovery    Discovery
 	expires      time.Time
 	refreshAfter time.Time
 	used         uint64
@@ -136,11 +135,11 @@ func (c *KeyCache) Key(ctx context.Context, trust Trust, kid, algorithm string) 
 		entry.refreshAfter = now.Add(keyRefreshFloor)
 		c.mu.Unlock()
 
-		discovery, keys, fetchErr := c.refresh(ctx, trust)
+		keys, fetchErr := c.refresh(ctx, trust)
 		c.mu.Lock()
 		entry.fetchFailed = fetchErr != nil
 		if fetchErr == nil {
-			entry.keys, entry.discovery, entry.expires = keys, discovery, c.now().Add(keyCacheTTL)
+			entry.keys, entry.expires = keys, c.now().Add(keyCacheTTL)
 		}
 		close(entry.pending)
 		entry.pending = nil
@@ -157,23 +156,22 @@ func (c *KeyCache) Key(ctx context.Context, trust Trust, kid, algorithm string) 
 	}
 }
 
-func (c *KeyCache) refresh(ctx context.Context, trust Trust) (Discovery, map[keyID]crypto.PublicKey, error) {
+func (c *KeyCache) refresh(ctx context.Context, trust Trust) (map[keyID]crypto.PublicKey, error) {
 	select {
 	case c.refreshSlots <- struct{}{}:
 		defer func() { <-c.refreshSlots }()
 	case <-ctx.Done():
-		return Discovery{}, nil, ErrFetch
+		return nil, ErrFetch
 	}
 	discovery, err := c.fetcher.Discover(ctx, trust.Issuer)
 	if err != nil {
-		return Discovery{}, nil, err
+		return nil, err
 	}
 	var document struct {
 		Keys []jsonKey `json:"keys"`
 	}
 	if err := c.fetcher.GetJSON(ctx, discovery.JWKSURI, &document); err != nil {
-		return Discovery{}, nil, err
+		return nil, err
 	}
-	keys, err := decodeKeys(document.Keys, trust.Issuer.Algorithms)
-	return discovery, keys, err
+	return decodeKeys(document.Keys, trust.Issuer.Algorithms)
 }
