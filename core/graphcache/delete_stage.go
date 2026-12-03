@@ -255,6 +255,10 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	if c.dict == nil {
 		return nil, errors.New("graphcache: staged Delete requires a dictionary")
 	}
+	if c.storage != nil && c.storage.omitsSettledEdgeBarriers &&
+		(!c.storage.readsSettledEdgeBarrierPoints || !c.readsCertifiedServingEdgeFloorsLocked()) {
+		return nil, graphstore.ErrGenerationChanged
+	}
 	stage := &stagedEdgeDelete[S, T]{
 		cache: c, outcomes: make(DeleteOutcomes, len(keys)),
 		accepted: make([]IndexedEdgeDelete[S], 0, len(keys)), ts: ts, expireAt: expiration,
@@ -534,7 +538,8 @@ func (s *stagedEdgeDelete[S, T]) applyBucketLocked(plan *stagedEdgeDeletePlan[S]
 // The certified stage already owns the original rows. Its rollback needs
 // only these touched keys rather than a journal of heap positions.
 func (s *stagedEdgeDelete[S, T]) stageEdgeFloorProjectionLocked(plan *stagedEdgeDeletePlan[S], after edgeCausalPreimage) {
-	plan.barrierEdited = plan.causalBefore.barrier != after.barrier
+	store := s.cache.storage
+	plan.barrierEdited = plan.causalBefore.barrier != after.barrier && (store == nil || !store.omitsSettledEdgeBarriers)
 	plan.tombstoneEdited = !plan.causalBefore.tombstone.matchesFloor(after.tombstone.floor())
 	var undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp]
 	if !s.certifiedFloors {

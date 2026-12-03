@@ -329,6 +329,11 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 }
 
 func (c *GraphCache[S, T]) setEdgeBarrierProjectionLocked(key EdgeKey[S], barrier hlc.Timestamp) {
+	if c.storage != nil && c.storage.omitsSettledEdgeBarriers {
+		// The caller still owns the causal edit and its accounting. Its
+		// original WAL or staged row writer owns the durable replacement.
+		return
+	}
 	if barrier == (hlc.Timestamp{}) {
 		delete(c.edgeCausalBarriers, key)
 		if len(c.edgeCausalBarriers) == 0 {
