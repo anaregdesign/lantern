@@ -32,11 +32,12 @@ type graphReadBackend interface {
 }
 
 type graphRead struct {
-	backend graphReadBackend
-	cut     *graphstore.ReadView
-	rows    *graphstore.Rows[string, *pb.Vertex]
-	now     time.Time
-	scope   *graphcache.QueryView
+	backend               graphReadBackend
+	cut                   *graphstore.ReadView
+	rows                  *graphstore.Rows[string, *pb.Vertex]
+	now                   time.Time
+	scope                 *graphcache.QueryView
+	vertexMaterialization *vertexMaterialization
 }
 
 func graphReadError(err error) error {
@@ -163,6 +164,9 @@ func vertexReadResult(key string, value *pb.Vertex) *pb.Vertex {
 // VisitVertices transfers a separate Vertex for each visited position.
 func (r graphRead) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	if r.cut == nil {
+		if r.vertexMaterialization != nil {
+			return graphReadError(graphstore.ErrGenerationChanged)
+		}
 		return graphReadError(r.backend.VisitVertices(ctx, keys, func(key string, v *pb.Vertex, found bool) {
 			if found {
 				v = detachedGraphVertex(v)
@@ -173,6 +177,14 @@ func (r graphRead) VisitVertices(ctx context.Context, keys []string, visit func(
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
+		}
+		if r.vertexMaterialization != nil {
+			v, found, err := r.vertexMaterialization.fetch(ctx, r, key)
+			if err != nil {
+				return err
+			}
+			visit(key, v, found)
+			continue
 		}
 		v, found, err := r.rows.VertexAt(r.cut.Rows(), key, r.now)
 		if err != nil {

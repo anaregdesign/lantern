@@ -8,13 +8,21 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/service"
 )
 
 type admittedPublicDataFixture struct {
@@ -145,11 +153,12 @@ type publicDataResponseFixture struct {
 
 func (f publicDataResponseFixture) vertex(mode string) *pb.Vertex {
 	payload := f.small
-	if mode == "large" {
+	switch mode {
+	case "large":
 		payload = f.large
-	} else if mode == "expanded" {
+	case "expanded":
 		payload = f.large[:100<<10]
-	} else if mode == "wire" {
+	case "wire":
 		payload = f.wire
 	}
 	return &pb.Vertex{Key: "vertex", Value: &pb.Vertex_Bytes{Bytes: payload}}
@@ -366,4 +375,85 @@ func TestPublicDataDecodeAndResponseShareOnePoolUntilHTTPReturn(t *testing.T) {
 	if admission.active != 0 || admission.bytes != 0 {
 		t.Fatalf("pool after cancel and reuse: active=%d bytes=%d", admission.active, admission.bytes)
 	}
+}
+
+func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	small := bytes.Repeat([]byte{3}, 32<<10)
+	if _, err := runtime.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "small", Value: &pb.Vertex_Bytes{Bytes: small}},
+		{Key: "tiny", Value: &pb.Vertex_String_{String_: "tiny"}},
+		{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{2}, 400<<10)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	admission.maxBytes = admission.decodeCharge + 3<<20
+	handler := admission.handler(service.NewLanternServiceConnectHandler(runtime.Executor()))
+	done := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { done <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	waitReleased := func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("public request did not refund materialization credit", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.bytes != 0 || admission.active != 0 {
+			t.Fatalf("returned request retained %d bytes in %d reservations", admission.bytes, admission.active)
+		}
+	}
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON())
+	large, err := client.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "large"}))
+	if large != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("oversized singular attachment started encoding: %v", err)
+	}
+	waitReleased()
+	many := make([]string, 64)
+	for i := range many {
+		many[i] = "small"
+	}
+	duplicated, err := client.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: many}))
+	if duplicated != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("duplicate copies escaped materialization admission: %v", err)
+	}
+	waitReleased()
+	ordered, err := client.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"small", "absent", "tiny", "small", "absent"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertices := ordered.Msg.GetVertices()
+	if len(vertices) != 3 || vertices[0].GetKey() != "small" || vertices[1].GetKey() != "tiny" || vertices[2].GetKey() != "small" ||
+		!slices.Equal(ordered.Msg.GetMissing(), []string{"absent", "absent"}) ||
+		!bytes.Equal(vertices[0].GetBytes(), small) || !bytes.Equal(vertices[2].GetBytes(), small) {
+		t.Fatal("admitted materialization changed logical keys, order or payload")
+	}
+	waitReleased()
+	single, err := client.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "small"}))
+	if err != nil || single.Msg.GetVertex().GetKey() != "small" || !bytes.Equal(single.Msg.GetVertex().GetBytes(), small) {
+		t.Fatalf("singular read did not reuse returned credit: %v", err)
+	}
+	waitReleased()
 }

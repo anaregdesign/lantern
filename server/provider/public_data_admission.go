@@ -68,6 +68,10 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		owned = append(owned, rpcwire.BoundedRequestOptions(a.readBytes, request.beforeMarshal)...)
 		// Connect's codecs and buffer pools belong to this HTTP request's
 		// handler, as does the reservation they borrow.
+		switch req.URL.Path {
+		case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure:
+			req = req.WithContext(rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization))
+		}
 		newDataRPCHandler(req.URL.Path, svc, owned...).ServeHTTP(w, req)
 	})
 }
@@ -79,10 +83,11 @@ type publicDataRequest struct {
 
 	// The admission mutex protects both the aggregate and this owner's
 	// encoding high-water and one pending handoff to the codec.
-	encodingCharge uint64
-	approved       proto.Message
-	approvedBinary bool
-	released       bool
+	encodingCharge        uint64
+	materializationCharge uint64
+	approved              proto.Message
+	approvedBinary        bool
+	released              bool
 }
 
 func (a *publicDataAdmission) reserveRequest(req *http.Request) *publicDataRequest {
@@ -106,9 +111,25 @@ func (r *publicDataRequest) release() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.active--
-	a.bytes -= a.decodeCharge + r.encodingCharge
+	a.bytes -= a.decodeCharge + r.encodingCharge + r.materializationCharge
 	r.approved = nil
 	r.released = true
+}
+
+func (r *publicDataRequest) reserveMaterialization(bytes uint64) error {
+	if err := r.request.Context().Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	growth := max(bytes, r.materializationCharge) - r.materializationCharge
+	if r.released || growth > a.maxBytes-a.bytes {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data Vertex materialization capacity is saturated"))
+	}
+	a.bytes += growth
+	r.materializationCharge += growth
+	return nil
 }
 
 func (r *publicDataRequest) reserveEncoding(ctx context.Context, m proto.Message, binary, handoff bool) error {
