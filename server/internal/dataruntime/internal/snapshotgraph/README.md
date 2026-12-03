@@ -9,9 +9,12 @@ keep each part within the frame budget and retain canonical Source order.
 The data runtime captures and releases the view, owns the publication and
 receipt cuts, reserves the catch-up tail and orders the receipt stream.
 It uses the same `Native` projection for receipt preflight and emission.
-The native projection reads Core graph rows and uses the private receipt
-validator for admitted frame shapes and causal bounds. Detached projection
-consumes Core graph snapshots. Both use shared HLC and contribution ID codecs.
+The native projection reads Core graph rows and uses the private Receipt
+validator for admitted frame shapes and causal bounds. Dense Tarp Receipt
+archive capture shares that projection, with a single frame per Edge and
+the detached archive's frame limit. Its Graph, Receipt and Origin sections
+come from the same pin. Standalone detached capture consumes Core graph
+snapshots. Both paths use shared HLC and contribution ID codecs.
 [Data runtime](../../README.md)
 [Receipt Snapshot validation](../receiptsnapshot/README.md)
 [Graph store](../../../../../core/graphstore/README.md)

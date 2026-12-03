@@ -306,17 +306,6 @@ func certifiedTarpReceiptIdentity(view *graphstore.ReadView, cut tarpReceiptCut,
 	return tarpReceiptIdentity{lineage: view.Lineage(), cut: cut}, nil
 }
 
-func (r *tarpRelay) withReceiptTable(ctx context.Context, runtime *receiptServingRuntime, read func(*tarpReceiptTable, tarpReceiptIdentity) error) error {
-	return runtime.store.WithClock(func(highWater int64) error {
-		view, table, identity, err := r.pinReceiptTable(ctx, runtime, highWater)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = view.Close() }()
-		return read(table, identity)
-	})
-}
-
 // The caller owns the Store clock and the publication cut while selecting
 // the view. The returned pin may outlive those locks.
 func (r *tarpRelay) pinReceiptTable(ctx context.Context, runtime *receiptServingRuntime, highWater int64) (*graphstore.ReadView, *tarpReceiptTable, tarpReceiptIdentity, error) {
@@ -335,19 +324,29 @@ func (r *tarpRelay) pinReceiptTable(ctx context.Context, runtime *receiptServing
 	return nil, nil, tarpReceiptIdentity{}, errors.Join(err, view.Close())
 }
 
-// captureReceiptState detaches the active and retired sections from the same
-// certified ledger cut. The caller owns the temporary export rows.
-func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptServingRuntime) (active mutationreceipt.Snapshot, retired mutationreceipt.RetiredCatalogSnapshot, identity tarpReceiptIdentity, err error) {
-	err = r.withReceiptTable(ctx, runtime, func(table *tarpReceiptTable, selected tarpReceiptIdentity) error {
-		identity = selected
-		var err error
+// captureReceiptState detaches the active and retired sections and returns
+// their certified pin. The caller closes it after borrowing matching Graph
+// and Origin rows. A failed capture releases its own pin.
+func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptServingRuntime) (
+	active mutationreceipt.Snapshot, retired mutationreceipt.RetiredCatalogSnapshot, view *graphstore.ReadView, err error,
+) {
+	err = runtime.store.WithClock(func(highWater int64) error {
+		pin, table, _, err := r.pinReceiptTable(ctx, runtime, highWater)
+		if err != nil {
+			return err
+		}
+		view = pin
 		active, retired, err = table.capture(ctx)
 		if err != nil {
 			return err
 		}
 		return validateTarpRetiredReceiptState(runtime.policy, retired)
 	})
-	return active, retired, identity, err
+	if err != nil && view != nil {
+		err = errors.Join(err, view.Close())
+		view = nil
+	}
+	return active, retired, view, err
 }
 
 // prepareFrames adds Receipt policy and counts to the header whose wire Origin

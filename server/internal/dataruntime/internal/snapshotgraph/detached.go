@@ -9,8 +9,10 @@ import (
 
 	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
@@ -28,25 +30,51 @@ type DetachedCut struct {
 	Graph           graphcache.GraphSnapshot[string, *pb.Vertex]
 }
 
+// SendStoredDetachedReceipt materializes the archive's Graph frames from a
+// caller-owned certified pin. It uses the same expiry and floor projection
+// as native Snapshot, with the archive's single frame per Edge.
+func SendStoredDetachedReceipt(
+	ctx context.Context, cut DetachedCut, rows *graphstore.Rows[string, *pb.Vertex], view *graphstore.ReadView,
+	sampledAt time.Time, retainDangling bool, bounds receiptsnapshot.CausalBounds, send func(*pb.SnapshotResponse) error,
+) error {
+	const format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
+	reader := NewNative(rows, view, sampledAt, format, cut.NamespaceFormat, receiptsnapshot.MaxFrameBytes, bounds)
+	reader.requireLiveEndpoints = !retainDangling
+	reader.singleEdgeFrame = true
+	header := detachedHeader(cut, format)
+	if err := receiptsnapshot.ValidateFrame(header); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	if err := send(header); err != nil {
+		return err
+	}
+	footer := &pb.SnapshotFooter{}
+	if err := reader.WalkCounted(ctx, footer, send); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	return send(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Footer{Footer: footer}})
+}
+
+func detachedHeader(cut DetachedCut, format pb.SnapshotFormat) *pb.SnapshotResponse {
+	return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: &pb.SnapshotHeader{
+		NamespaceFormat:    cut.NamespaceFormat,
+		CutoffSeqPerOrigin: cut.CutoffPerOrigin,
+		CutoffHlc:          prototime.EncodeHLC(cut.CutoffHLC),
+		CutoffLocalSeq:     cut.CutoffLocalSeq,
+		Format:             format,
+	}}}
+}
+
 // SendDetached projects a detached graph cut into graph frames. A
 // RECEIPT capture uses these frames as an intermediate representation;
 // PrepareReceiptSnapshotFrames adds the receipt metadata and rows before the
 // public producer sends anything.
 func SendDetached(ctx context.Context, cut DetachedCut, format pb.SnapshotFormat, send func(*pb.SnapshotResponse) error) error {
-	cutoffPerOrigin, cutoffHLC, cutoffLocalSeq := cut.CutoffPerOrigin, cut.CutoffHLC, cut.CutoffLocalSeq
 	barriers, tombstones, graph := cut.Barriers, cut.Tombstones, cut.Graph
-	header := &pb.SnapshotResponse{
-		Entry: &pb.SnapshotResponse_Header{
-			Header: &pb.SnapshotHeader{
-				NamespaceFormat:    cut.NamespaceFormat,
-				CutoffSeqPerOrigin: cutoffPerOrigin,
-				CutoffHlc:          prototime.EncodeHLC(cutoffHLC),
-				CutoffLocalSeq:     cutoffLocalSeq,
-				Format:             format,
-			},
-		},
-	}
-	if err := send(header); err != nil {
+	if err := send(detachedHeader(cut, format)); err != nil {
 		return err
 	}
 	var vertexBarrierCount uint64

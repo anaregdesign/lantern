@@ -16,10 +16,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/tarp"
 )
 
 func receiptCapturePolicy(epoch mutationreceipt.Epoch) mutationreceipt.Config {
@@ -516,6 +519,169 @@ func TestReceiptWholeStateSourceReadsOneSelectedTarpLedger(t *testing.T) {
 	}
 	if len(recorder.frames) != 0 {
 		t.Fatalf("unknown durable receipt format sent %d partial frames", len(recorder.frames))
+	}
+}
+
+func TestReceiptWholeStateCaptureProjectsCertifiedEdgeFloors(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig("")
+	cfg.BaselineCodec = &receiptBaselineTestCodec{}
+	runtime, executor := openTarpReceiptTestRuntime(t, filepath.Join(t.TempDir(), "store"), cfg, true)
+	source, policy, err := runtime.ReceiptWholeStateBackupSource(executor, runtime.Replication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "a", Value: &pb.Vertex_String_{String_: "tail"}},
+		{Key: "b", Value: &pb.Vertex_String_{String_: "head"}},
+		{Key: "c", Value: &pb.Vertex_String_{String_: "head"}},
+		{Key: "d", Value: &pb.Vertex_String_{String_: "head"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "a", Head: "b", Weight: 2},
+		{Tail: "a", Head: "c", Weight: 3},
+		{Tail: "a", Head: "d", Weight: 4},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "c", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: "a", Head: "d"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := runtime.GraphStore()
+	var resets [2]graphstore.Source
+	var bornExpired, deleted graphstore.Floor
+	deadline := time.Now().Add(-time.Hour)
+	expired, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+		Tail: "a", Head: "born-expired", Weight: 5, Expiration: timestamppb.New(deadline),
+	}})
+	if err != nil || expired.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+		t.Fatalf("born-expired Edge Put = %v, %v", expired, err)
+	}
+	expiredKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: "a", Head: "born-expired"}
+	deletedKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: "a", Head: "d"}
+	// Reproduce the physical cut after both reset Sources have elapsed
+	// and before TTL GC, without waiting for a wall-clock deadline.
+	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		for i, head := range [...]string{"b", "c"} {
+			key := graphstore.EdgeKey[string]{Tail: "a", Head: head}
+			before, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{})
+			if err != nil || !found {
+				t.Fatalf("reset %q = %+v, %t, %v", head, before, found, err)
+			}
+			after := before
+			after.Expiration = deadline
+			resets[i] = after
+			if err := rows.ReplaceSource(writer, gen, key, graphstore.SourceID{}, &before, &after); err != nil {
+				return err
+			}
+		}
+		var found bool
+		var err error
+		bornExpired, found, err = rows.GetFloor(snap, gen, expiredKey)
+		if err != nil || !found {
+			t.Fatalf("born-expired Put floor = %+v, %t, %v", bornExpired, found, err)
+		}
+		deleted, found, err = rows.GetFloor(snap, gen, deletedKey)
+		if err != nil || !found {
+			t.Fatalf("Delete floor = %+v, %t, %v", deleted, found, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	capture, err := source.Capture(ctx, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareReceiptSnapshotFrames(capture, policy); err != nil {
+		t.Fatalf("detached archive rejects its captured Graph: %v", err)
+	}
+	if len(capture.Origins) != 1 || capture.Origins[0].LastSeq != 5 {
+		t.Fatalf("capture origin = %+v, want five mutations", capture.Origins)
+	}
+	barriers := make(map[string]*pb.HLCTimestamp, len(resets)+1)
+	var surviving *pb.SnapshotEdge
+	var tombstone *pb.SnapshotEdgeTombstone
+	for _, frame := range capture.Graph {
+		if floor := frame.GetEdgeCausalBarrier(); floor.GetTail() == "a" {
+			barriers[floor.GetHead()] = floor.GetHlc()
+		}
+		if edge := frame.GetEdge(); edge.GetTail() == "a" {
+			if surviving != nil {
+				t.Fatalf("unexpected second Edge frame: %v", edge)
+			}
+			surviving = edge
+		}
+		if floor := frame.GetEdgeTombstone(); floor.GetTail() == "a" {
+			tombstone = floor
+		}
+	}
+	if len(barriers) != 3 || !proto.Equal(barriers["b"], prototime.EncodeHLC(resets[0].HLC)) ||
+		!proto.Equal(barriers["c"], prototime.EncodeHLC(resets[1].HLC)) ||
+		!proto.Equal(barriers["born-expired"], prototime.EncodeHLC(bornExpired.HLC)) {
+		t.Fatalf("captured Put barriers = %v, want all three original clocks", barriers)
+	}
+	if surviving.GetHead() != "c" || surviving.GetSourcePart() != 0 ||
+		len(surviving.GetContributions()) != 1 || surviving.GetContributions()[0].GetWeight() != 1 ||
+		len(surviving.GetContributions()[0].GetContribId()) == 0 {
+		t.Fatalf("surviving Edge = %v, want one unpartitioned Add-only Edge", surviving)
+	}
+	if tombstone.GetHead() != "d" || !proto.Equal(tombstone.GetHlc(), prototime.EncodeHLC(deleted.HLC)) ||
+		!tombstone.GetExpiration().AsTime().Equal(deleted.Expiration) {
+		t.Fatalf("retained Delete floor = %v, want %+v", tombstone, deleted)
+	}
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		for i, head := range [...]string{"b", "c"} {
+			got, found, err := rows.GetSource(snap, gen, graphstore.EdgeKey[string]{Tail: "a", Head: head}, graphstore.SourceID{})
+			if err != nil || !found || !got.Equal(resets[i]) {
+				t.Fatalf("capture changed physical reset %q = %+v, %t, %v", head, got, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	partial, err := source.captureWithTail(cancelled, policy, func(_ uint64, _ map[string]uint64, _ <-chan struct{}) error {
+		if pins := db.StorageObservation().GraphReadViews; pins != 1 {
+			t.Fatalf("reserved cut owns %d Graph read pins, want one", pins)
+		}
+		cancel()
+		return nil
+	})
+	if connect.CodeOf(err) != connect.CodeCanceled || !reflect.DeepEqual(partial, ReceiptWholeStateCapture{}) {
+		t.Fatalf("cancelled capture = %+v, %v", partial, err)
+	}
+	if pins := db.StorageObservation().GraphReadViews; pins != 0 {
+		t.Fatalf("cancelled capture retained %d Graph read pins", pins)
+	}
+
+	deleted.Expiration = deleted.Expiration.Add(time.Second)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.PutFloor(writer, gen, deletedKey, deleted)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused, err := source.Capture(ctx, policy)
+	if !errors.Is(err, graphstore.ErrInvalidRow) || !reflect.DeepEqual(refused, ReceiptWholeStateCapture{}) {
+		t.Fatalf("capture of unacknowledged D4 = %+v, %v", refused, err)
+	}
+	if pins := db.StorageObservation().GraphReadViews; pins != 0 {
+		t.Fatalf("refused capture retained %d Graph read pins", pins)
 	}
 }
 

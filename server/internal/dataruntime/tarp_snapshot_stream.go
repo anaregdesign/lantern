@@ -181,27 +181,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return errors.New("tarp Snapshot active receipts differ from preflight")
 		}
 	}
-	err = reader.Walk(ctx, func(frame *pb.SnapshotResponse) error {
-		switch frame.Entry.(type) {
-		case *pb.SnapshotResponse_VertexCausalBarrier:
-			footer.VertexCausalBarrierCount++
-		case *pb.SnapshotResponse_EdgeCausalBarrier:
-			footer.EdgeCausalBarrierCount++
-		case *pb.SnapshotResponse_VertexTombstone:
-			footer.VertexTombstoneCount++
-		case *pb.SnapshotResponse_EdgeTombstone:
-			footer.EdgeTombstoneCount++
-		case *pb.SnapshotResponse_EdgeContributionTombstone:
-			footer.EdgeContributionTombstoneCount++
-		case *pb.SnapshotResponse_Vertex:
-			footer.VertexCount++
-		case *pb.SnapshotResponse_Edge:
-			if frame.GetEdge().GetSourcePart() <= 1 {
-				footer.EdgeCount++
-			}
-		}
-		return stream.Send(frame)
-	})
+	err = reader.WalkCounted(ctx, footer, stream.Send)
 	if err != nil {
 		return err
 	}

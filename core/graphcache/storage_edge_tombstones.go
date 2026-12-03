@@ -118,6 +118,21 @@ func (c *GraphCache[S, T]) appliedEdgeTombstoneWitness() graphstore.EdgeTombston
 	return graphstore.EdgeTombstoneWitness{}
 }
 
+// VerifyStoredEdgeFloorCapture checks the requested pin against the
+// acknowledged Edge floors before the owning publisher releases its cut.
+// The caller retains the immutable pin for the subsequent capture.
+func (c *GraphCache[S, T]) VerifyStoredEdgeFloorCapture(ctx context.Context, view *graphstore.ReadView) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	if view == nil || !c.readsCertifiedServingEdgeFloorsLocked() || view.Database() != c.storage.db || len(c.storage.pendingEdgeFloors) != 0 {
+		return graphstore.ErrGenerationChanged
+	}
+	return c.storage.checkAppliedEdgeTombstoneCut(ctx, view)
+}
+
 func (s *storageResidency[S, T]) checkAppliedEdgeTombstoneCut(ctx context.Context, view *graphstore.ReadView) error {
 	expected := s.edgeFloors.Load()
 	if expected == nil {
