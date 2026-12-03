@@ -694,10 +694,13 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 	return nil
 }
 
-// publishLocalGraphMutationLocked runs after a successful local graph apply
+// publishLocalGraphPutLocked runs after a successful local graph apply
 // while the caller still holds replicationCutMu. A failed WAL append leaves
 // one owned, exact mutation for append-only repair and poisons CDC until then.
-func (s *Executor) publishLocalGraphPutLocked(op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome, effects graphcache.EdgePutStorageEffects[string]) error {
+func (s *Executor) publishLocalGraphPutLocked(
+	op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome,
+	effects graphcache.EdgePutStorageEffects[string], resets graphcache.StoredEdgeResetBatch[string, *pb.Vertex],
+) error {
 	mutation := s.newLocalMutationLocked(op, ts)
 	effect, err := newGraphPutEffectEnvelope(mutation, outcomes)
 	if err != nil {
@@ -705,6 +708,7 @@ func (s *Executor) publishLocalGraphPutLocked(op *pb.MutationOp, ts hlc.Timestam
 	}
 	effect.endpointRevivals = effects.EndpointRevivals
 	effect.edgeRemovals = effects.Removals
+	effect.ownedReset = resets
 	return s.publishLocalGraphEffectLocked(effect)
 }
 

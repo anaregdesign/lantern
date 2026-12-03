@@ -11,13 +11,15 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-func TestStoredPeerPutRepairsAnUnprojectedEdge(t *testing.T) {
+func TestStoredPutRepairsAnUnprojectedEdge(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		barrier, terminal bool
-		dangling          bool
+		dangling, local   bool
 	}{
 		{name: "live"},
+		{name: "strict local", local: true},
+		{name: "strict local born expired", local: true, barrier: true},
 		{name: "live with expired endpoint", dangling: true},
 		{name: "barrier with newer Source", barrier: true},
 		{name: "terminal barrier", barrier: true, terminal: true},
@@ -90,15 +92,46 @@ func TestStoredPeerPutRepairsAnUnprojectedEdge(t *testing.T) {
 				now = vertex.Expiration
 			}
 
-			item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: 11, CausalBarrier: tc.barrier, NoEndpointCreation: tc.dangling}
-			if owner, outcome, err := graph.TryApplyStoredPeerEdgePut(ctx, item, stamp(1)); err != nil || owner != nil || outcome != PutOutcomeSuperseded {
+			item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: 11, CausalBarrier: tc.barrier && !tc.local, NoEndpointCreation: tc.dangling || tc.local}
+			if tc.local && tc.barrier {
+				item.Expiration = now
+			}
+			admission := &WriteAdmission{RequireLiveEndpoints: true}
+			apply := func(item EdgeItem[string], stamp hlc.Timestamp) (*StoredEdgeResetOwner[string, string], PutOutcome, error) {
+				if tc.local {
+					return graph.TryApplyStoredLocalEdgePut(ctx, item, stamp, admission)
+				}
+				return graph.TryApplyStoredPeerEdgePut(ctx, item, stamp)
+			}
+			if tc.local {
+				graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
+				shorter := item
+				shorter.Expiration = now.Add(time.Minute)
+				admission.DenyReduction(0, 1)
+				if owner, outcome, err := apply(shorter, stamp(5)); owner != nil || outcome != 0 || !errors.Is(err, ErrLifecycleEffectDenied) {
+					t.Fatalf("lifecycle reduction = %v/%v/%v", owner, outcome, err)
+				}
+				shorter.Expiration = vertex.Expiration
+				originalNow := now
+				now = vertex.Expiration
+				for _, ts := range []hlc.Timestamp{stamp(1), stamp(5)} {
+					if owner, outcome, err := apply(shorter, ts); owner != nil || outcome != 0 || !errors.Is(err, ErrEdgeEndpointNotLive) {
+						t.Fatalf("Put with expired endpoints at %v = %v/%v/%v", ts, owner, outcome, err)
+					}
+				}
+				now = originalNow
+				if tc.barrier {
+					admission.DenyLifecycleReduction = nil
+				}
+			}
+			if owner, outcome, err := apply(item, stamp(1)); err != nil || owner != nil || outcome != PutOutcomeSuperseded {
 				t.Fatalf("older Put = %v/%v/%v", owner, outcome, err)
 			}
 			wantOutcome := PutOutcomeAppliedAndLive
 			if tc.barrier {
 				wantOutcome = PutOutcomeExpired
 			}
-			owner, outcome, err := graph.TryApplyStoredPeerEdgePut(ctx, item, stamp(5))
+			owner, outcome, err := apply(item, stamp(5))
 			if err != nil || owner == nil || outcome != wantOutcome || !owner.unprojected {
 				t.Fatalf("unprojected Put = %v/%v/%v, want %v", owner, outcome, err, wantOutcome)
 			}
@@ -211,6 +244,22 @@ func TestStoredPeerPutRepairsAnUnprojectedEdge(t *testing.T) {
 			}
 			checkCurrent(true)
 			checkCut(pinned, false)
+			if tc.local && !tc.barrier {
+				equal, outcome, err := apply(item, stamp(5))
+				if err != nil || equal == nil || outcome != PutOutcomeAppliedAndLive || !equal.before.equal(equal.after) {
+					t.Fatalf("identical equal-HLC local Put = %v/%v/%v", equal, outcome, err)
+				}
+				batch = StoredEdgeResetBatch[string, string]{equal}
+				if err := write(nil); err != nil {
+					t.Fatalf("publish identical equal-HLC local Put: %v", err)
+				}
+				batch.StoragePublished()
+				if graph.edges.bucket(key.Tail, key.Head) != nil {
+					t.Fatal("exact acknowledgment retained the equal reset")
+				}
+				checkCurrent(true)
+				checkCut(pinned, false)
+			}
 		})
 	}
 }

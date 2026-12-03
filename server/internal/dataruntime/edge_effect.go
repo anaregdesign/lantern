@@ -221,6 +221,29 @@ func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Ve
 	return graph
 }
 
+func (s *Executor) applyLocalGraphEdgePutsLocked(
+	ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
+) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], graphcache.StoredEdgeResetBatch[string, *pb.Vertex], error) {
+	var effects graphcache.EdgePutStorageEffects[string]
+	if len(items) == 1 && s.runtime != nil && !s.runtime.ReceiptsEnabled() {
+		if graph := s.storedEdgeGraphLocked(); graph != nil {
+			reset, outcome, err := graph.TryApplyStoredLocalEdgePut(ctx, items[0], ts, admission)
+			if err != nil {
+				return nil, effects, nil, err
+			}
+			if outcome != 0 {
+				var resets graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
+				if reset != nil {
+					resets = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
+				}
+				return []graphcache.PutOutcome{outcome}, effects, resets, nil
+			}
+		}
+	}
+	outcomes, effects, err := s.applyGraphFirstEdgePuts(ctx, items, ts, admission, true)
+	return outcomes, effects, nil, err
+}
+
 func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
 		if !s.snapshotInstallFaulted && !s.receiptCommitFaulted && s.cleanStoredGraphLocked() == graph {

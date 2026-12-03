@@ -14,6 +14,7 @@ import (
 
 func (c *GraphCache[S, T]) planUnprojectedEdgePutLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], item EdgeItem[S], stamp hlc.Timestamp, op causalWrite, now time.Time,
+	local bool, admission *WriteAdmission,
 ) (plannedStoredEdgeReset[S, T], PutOutcome, error) {
 	var plan plannedStoredEdgeReset[S, T]
 	header, present, err := c.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
@@ -31,38 +32,54 @@ func (c *GraphCache[S, T]) planUnprojectedEdgePutLocked(
 	if err != nil {
 		return plan, 0, c.onlineStorageError(ctx, err)
 	}
+	var endpoints *[2]storedEdgeEndpointBefore
+	if local && admission != nil && admission.RequireLiveEndpoints {
+		endpoints, err = c.readUnprojectedPutEndpoints(ctx, view, key, now, true)
+		if err != nil {
+			return plan, 0, err
+		}
+	}
+	if local && admission != nil && len(admission.DenyLifecycleReduction) != 0 && len(admission.DenyLifecycleReduction) != 1 {
+		return plan, 0, errors.New("graphcache: lifecycle admission is not input-aligned")
+	}
 	effect := before.state().transition(op, stamp, now)
 	if effect == supersededWrite {
 		return plan, effect.putOutcome(), nil
 	}
-	if !header.HLC.Less(stamp) {
-		return plan, 0, nil // Equal resets retain their existing replay rules.
+	if !local && !header.HLC.Less(stamp) {
+		return plan, 0, nil // Equal peer resets retain their existing replay rules.
 	}
-
-	reset := storedReset{dropThrough: stamp, watermark: stamp}
-	var endpoints *[2]storedEdgeEndpointBefore
-	if op == resetWrite {
-		if err := c.checkStoredProtectedEdgePutCut(ctx, view); err != nil {
+	if op == resetWrite && endpoints == nil {
+		// Protected replay may keep a dangling Source. A local staged Put
+		// owns no implicit Vertex writes and requires live endpoints.
+		requireLive := local || !item.NoEndpointCreation || !c.retainDanglingEdgeHistory
+		endpoints, err = c.readUnprojectedPutEndpoints(ctx, view, key, now, requireLive)
+		if !local && errors.Is(err, ErrEdgeEndpointNotLive) {
+			return plan, 0, nil
+		}
+		if err != nil {
 			return plan, 0, err
 		}
-		// Protected replay may keep a dangling Source. Check both endpoint
-		// preimages without creating or extending either Vertex.
-		requireLive := !item.NoEndpointCreation || !c.retainDanglingEdgeHistory
-		endpoints = new([2]storedEdgeEndpointBefore)
-		for i, endpoint := range [...]S{key.Tail, key.Head} {
-			if i == 1 && key.Tail == key.Head {
-				endpoints[i] = endpoints[0]
-				break
-			}
-			proof, err := c.readStoredResetEndpoint(view, endpoint, true)
+	}
+	if local {
+		if admission != nil && len(admission.DenyLifecycleReduction) == 1 && admission.DenyLifecycleReduction[0] {
+			old, err := c.storage.rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, physical, header, now)
 			if err != nil {
 				return plan, 0, c.onlineStorageError(ctx, err)
 			}
-			if requireLive && (!proof.present || !cache.IsLiveAt(proof.meta.Expiration, now)) {
-				return plan, 0, nil // An implicit Vertex write needs a combined owner.
+			if lifecycleReduction(lifetimeBefore{expiration: old.Expiration(), live: old.Count != 0}, item.Expiration, now) {
+				return plan, 0, ErrLifecycleEffectDenied
 			}
-			endpoints[i] = proof
 		}
+		if !before.state().hasEdgeCausalIdentity() {
+			if err := c.checkEdgeCausalGrowthLocked(1); err != nil {
+				return plan, 0, err
+			}
+		}
+	}
+
+	reset := storedReset{dropThrough: stamp, watermark: stamp}
+	if op == resetWrite {
 		reset.hasReplacement = true
 		reset.replacement = weightValue{value: item.Weight, expiration: item.Expiration, hlc: stamp}
 	}
@@ -81,6 +98,33 @@ func (c *GraphCache[S, T]) planUnprojectedEdgePutLocked(
 	reader.reset.unprojected = true
 	reader.reset.protectedEndpoints = endpoints
 	return plannedStoredEdgeReset[S, T]{key: key, reader: reader, summary: summary, effect: effect}, effect.putOutcome(), nil
+}
+
+func (c *GraphCache[S, T]) readUnprojectedPutEndpoints(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], now time.Time, requireLive bool,
+) (*[2]storedEdgeEndpointBefore, error) {
+	if err := c.checkStoredProtectedEdgePutCut(ctx, view); err != nil {
+		return nil, err
+	}
+	var endpoints [2]storedEdgeEndpointBefore
+	for i, endpoint := range [...]S{key.Tail, key.Head} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if i == 1 && key.Tail == key.Head {
+			endpoints[i] = endpoints[0]
+			break
+		}
+		proof, err := c.readStoredResetEndpoint(view, endpoint, true)
+		if err != nil {
+			return nil, c.onlineStorageError(ctx, err)
+		}
+		if requireLive && (!proof.present || !cache.IsLiveAt(proof.meta.Expiration, now)) {
+			return nil, ErrEdgeEndpointNotLive
+		}
+		endpoints[i] = proof
+	}
+	return &endpoints, nil
 }
 
 func (c *GraphCache[S, T]) qualifiesStoredProtectedEdgePutLocked(items []EdgeItem[S]) bool {

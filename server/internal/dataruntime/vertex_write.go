@@ -455,7 +455,7 @@ func (s *Executor) putLocalVerticesLocked(
 		return nil, err
 	}
 	if op := replicatedPutVerticesMutation(in, outcomes); op != nil {
-		if err := s.publishLocalGraphPutLocked(op, ts, acceptedPutOutcomes(outcomes), graphcache.EdgePutStorageEffects[string]{}); err != nil {
+		if err := s.publishLocalGraphPutLocked(op, ts, acceptedPutOutcomes(outcomes), graphcache.EdgePutStorageEffects[string]{}, nil); err != nil {
 			return nil, err
 		}
 	}
