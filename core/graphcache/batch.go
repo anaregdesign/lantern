@@ -804,6 +804,10 @@ func (c *GraphCache[S, T]) deleteEdges(ctx context.Context, keys []EdgeKey[S], w
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.deleteEdgesLocked(ctx, keys, withOutcomes, removals)
+}
+
+func (c *GraphCache[S, T]) deleteEdgesLocked(ctx context.Context, keys []EdgeKey[S], withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
 	if removals != nil && c.storage != nil {
 		if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, removals); err != nil {
 			return 0, nil, err

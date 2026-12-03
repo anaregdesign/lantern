@@ -344,6 +344,10 @@ func (r graphRead) CountEdges(ctx context.Context, tailPrefix, headPrefix string
 }
 
 func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string) iter.Seq2[graphstore.FoldedEdge[string], error] {
+	return r.scopedEdgesWithEndpointMask(ctx, tailPrefix, headPrefix, afterTail, afterHead, nil)
+}
+
+func (r graphRead) scopedEdgesWithEndpointMask(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, mask func(string) (bool, error)) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		for tails := range r.scope.RangesFrom(tailPrefix, graphcache.RangeCursor{Key: afterTail, Inclusive: true}, true, false) {
 			for tail, err := range r.rows.EdgeTailsRange(ctx, r.cut.Rows(), tails.Lower, tails.Upper) {
@@ -353,6 +357,16 @@ func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afte
 				}
 				if !r.scope.Vertex(tail) {
 					continue
+				}
+				if mask != nil {
+					masked, err := mask(tail)
+					if err != nil {
+						yield(graphstore.FoldedEdge[string]{}, err)
+						return
+					}
+					if masked {
+						continue
+					}
 				}
 				var cursor graphcache.RangeCursor
 				if tail == afterTail {
@@ -366,6 +380,16 @@ func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afte
 						}
 						if !r.scope.Edge(tail, head) {
 							continue
+						}
+						if mask != nil && head != tail {
+							masked, err := mask(head)
+							if err != nil {
+								yield(graphstore.FoldedEdge[string]{}, err)
+								return
+							}
+							if masked {
+								continue
+							}
 						}
 						d, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), graphstore.EdgeKey[string]{Tail: tail, Head: head}, r.now)
 						if err != nil {

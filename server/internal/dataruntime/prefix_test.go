@@ -566,30 +566,32 @@ func TestStoredEdgePrefixDeleteRollbackScopeAndReopen(t *testing.T) {
 	}
 }
 
+func openNamespacedStoredPrefixRuntime(t *testing.T, dir string) (*ServingRuntime, *Executor) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	graphcache.EnableStorageKeyPrefixIndex(graph)
+	stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	return rt, rt.Executor()
+}
+
 func TestStoredEdgePrefixDeleteWithoutTombstoneRetention(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	open := func() (*ServingRuntime, *Executor) {
-		t.Helper()
-		db, err := graphstore.Open(ctx, dir, hlc.NodeID{1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-		graph.RetainDanglingEdgeHistory()
-		graphcache.EnableStorageKeyPrefixIndex(graph)
-		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
-		if err != nil {
-			t.Fatal(errors.Join(err, db.Close()))
-		}
-		rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
-		if err != nil {
-			t.Fatal(errors.Join(err, db.Close()))
-		}
-		t.Cleanup(func() { _ = rt.Close() })
-		return rt, rt.Executor()
-	}
-	rt, svc := open()
+	rt, svc := openNamespacedStoredPrefixRuntime(t, dir)
 	svc.WithTombstoneTTL(time.Hour)
 	public := svc.Public()
 	edge := func(head string) *pb.Edge { return &pb.Edge{Tail: "tail", Head: head, Weight: 1} }
@@ -684,7 +686,7 @@ func TestStoredEdgePrefixDeleteWithoutTombstoneRetention(t *testing.T) {
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, next := open()
+	reopened, next := openNamespacedStoredPrefixRuntime(t, dir)
 	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, false); return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -692,6 +694,214 @@ func TestStoredEdgePrefixDeleteWithoutTombstoneRetention(t *testing.T) {
 		if _, err := next.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: survivor}); err != nil {
 			t.Fatalf("floor-free Delete widened into %q: %v", survivor, err)
 		}
+	}
+}
+
+func TestFloorFreeEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T) {
+	for _, endpoint := range []string{"tail", "head"} {
+		t.Run(endpoint, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			seed, svc := openNamespacedStoredPrefixRuntime(t, dir)
+			vertices := make([]*pb.Vertex, 0, 4)
+			for _, key := range []string{"common", "p:a", "p:b", "p:c"} {
+				vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}})
+			}
+			if _, err := svc.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+				t.Fatal(err)
+			}
+			var edges []*pb.Edge
+			request := &pb.DeleteEdgesByPrefixRequest{TailPrefix: "p:", Limit: 1}
+			for _, key := range []string{"p:a", "p:b", "p:c"} {
+				edge := &pb.Edge{Tail: key, Head: "common", Weight: 1}
+				if endpoint == "head" {
+					edge.Tail, edge.Head = edge.Head, edge.Tail
+					request.TailPrefix, request.HeadPrefix = "", "p:"
+				}
+				edges = append(edges, edge)
+			}
+			if _, err := svc.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: edges}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, svc := openNamespacedStoredPrefixRuntime(t, dir)
+			if resident := rt.GraphCache().SnapshotVertices(); len(resident) != 0 || rt.graph.VertexCount() != 4 {
+				t.Fatalf("startup did not omit all permanent connected descriptors: %v", resident)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkEdges := func(view *graphstore.ReadView, middlePresent bool) {
+				t.Helper()
+				for i, edge := range edges {
+					key := graphstore.EdgeKey[string]{Tail: "data:" + edge.Tail, Head: "data:" + edge.Head}
+					_, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+					if err != nil || found != (i != 1 || middlePresent) {
+						t.Fatalf("physical Edge %v present=%t, middle=%t, err=%v", key, found, middlePresent, err)
+					}
+				}
+			}
+			peer := hlc.NodeID{8}
+			remove := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, peer),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "data:p:a"}}}}
+			write := rt.tarp.stage
+			vertexRejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Vertex Delete")}
+			rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				return vertexRejected
+			}
+			if err := svc.ApplyMutation(ctx, remove); !errors.Is(err, vertexRejected) {
+				t.Fatalf("pending floor-free Vertex Delete = %v", err)
+			}
+			pending := svc.pendingMutations[peer][remove.Seq]
+			if pending == nil || !pending.applied || !edgePrefixOwnsVertexAbsences(pending.walOp) {
+				t.Fatal("missing original applied endpoint absence")
+			}
+			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Edge prefix Delete")}
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if _, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !staged {
+					t.Fatalf("dirty prefix writer = %T", writer)
+				}
+				if err := write(ctx, gen, snap, w, keys, writer); err != nil {
+					return err
+				}
+				return rejected
+			}
+			local := rt.NodeID()
+			seq := svc.LocalSeq(local)
+			if res, err := svc.Public().DeleteEdgesByPrefix(ctx, request); res != nil || !errors.Is(err, rejected) || svc.LocalSeq(local) != seq {
+				t.Fatalf("rejected exact prefix Delete = %v/%v at %d", res, err, svc.LocalSeq(local))
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { checkEdges(view, true); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			rt.tarp.stage = write
+			if res, err := svc.Public().DeleteEdgesByPrefix(ctx, request); err != nil || res.GetDeleted() != 1 {
+				t.Fatalf("prefix Delete treated the masked endpoint as a candidate: %v/%v", res, err)
+			}
+			wal := latestPrefixMutation(t, rt.log)
+			victims := wal.GetOp().GetDeleteEdges().GetEdges()
+			if len(victims) != 1 || victims[0].GetTail() != "data:"+edges[1].Tail || victims[0].GetHead() != "data:"+edges[1].Head || wal.GetTombstoneExpiration() != nil {
+				t.Fatalf("masked prefix selected the wrong accepted slot: %v", wal)
+			}
+			if svc.pendingMutations[peer][1] != pending || svc.LocalSeq(peer) != 0 {
+				t.Fatal("prefix Delete released another origin's absence")
+			}
+			if err := svc.ApplyMutation(ctx, remove); err != nil || svc.LocalSeq(peer) != 1 {
+				t.Fatalf("original Vertex Delete could not repair: %v", err)
+			}
+			checkEdges(old, true)
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { checkEdges(view, false); return nil }); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFloorFreeAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T) {
+	ctx := t.Context()
+	rt, svc := openStoredPrefixRuntime(t, t.TempDir())
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "p:a"}
+	base := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 1}
+	other := &pb.Edge{Tail: "tail", Head: "p:b", Weight: 2}
+	if _, err := svc.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{base, other}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: key.Tail, Head: key.Head, Weight: 1,
+		Expiration: timestamppb.New(time.Now().Add(-time.Minute))}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{base}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	floors, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key)
+	if err != nil || floors.Barrier == (hlc.Timestamp{}) {
+		t.Fatalf("fixture lacks D3: %+v/%v", floors, err)
+	}
+	peer := hlc.NodeID{7}
+	contribution := graphcache.ContribID{1}
+	remote := &pb.Mutation{Origin: peer[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, peer),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: other.Tail, Head: other.Head, Weight: 3}, ContribId: contribution[:],
+		}}}}
+	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject scoped WAL")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 5}}, rejected)
+	err = svc.ApplyMutation(ctx, remote)
+	restore()
+	if !errors.Is(err, rejected) {
+		t.Fatalf("pending peer Add: %v", err)
+	}
+	if res, err := svc.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail", HeadPrefix: "p:b", Limit: 1}); res != nil || connect.CodeOf(err) != connect.CodeUnavailable || svc.pendingLocalMutation != nil {
+		t.Fatalf("overlapping prefix Delete crossed the original Add owner: %v/%v", res, err)
+	}
+	write := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if _, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); staged || !keys.EdgeRemovals.HasWriteScope() ||
+			!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](key)}) {
+			t.Fatalf("applied prefix Delete lost its bounded writer scope: %T, %+v", writer, keys)
+		}
+		if err := write(ctx, gen, snap, b, keys, writer); err != nil {
+			return err
+		}
+		return rejected
+	}
+	seq := svc.LocalSeq(rt.NodeID())
+	request := &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail", HeadPrefix: "p:", Limit: 1}
+	if res, err := svc.DeleteEdgesByPrefix(ctx, request); res != nil || !errors.Is(err, rejected) || svc.LocalSeq(rt.NodeID()) != seq {
+		t.Fatalf("applied prefix definite rejection: %v/%v", res, err)
+	}
+	local := svc.pendingLocalMutation
+	if local == nil || !local.applied {
+		t.Fatal("missing original applied local prefix owner")
+	}
+	effect, ok := local.walOp.(*graphDeleteEffectEnvelope)
+	if !ok || !effect.edgeRemovals.HasWriteScope() || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+		t.Fatalf("wrong retained accepted effect: %T", local.walOp)
+	}
+	rt.tarp.stage = write
+	gate := svc.lockPublicationGate("test_prefix_repair", false)
+	err = svc.prepareLocalMutationLocked()
+	gate.Unlock()
+	if err != nil || svc.LocalSeq(rt.NodeID()) != seq+1 || svc.LocalSeq(peer) != 0 {
+		t.Fatalf("repair did not preserve related origin cuts: %v", err)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+			return err
+		}
+		got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+		if err != nil || got.Barrier != (hlc.Timestamp{}) {
+			t.Fatalf("repaired Delete left its original D3: %+v/%v", got, err)
+		}
+		otherKey := graphstore.EdgeKey[string]{Tail: other.Tail, Head: other.Head}
+		if _, found, err := rows.GetSource(view.Snapshot, view.Generation, otherKey, graphstore.SourceID{ContribID: contribution}); err != nil || found {
+			t.Fatalf("prefix repair published an unrelated pending Source: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key); err != nil || got.Barrier != floors.Barrier {
+		t.Fatalf("original pin changed after exact repair: %+v/%v", got, err)
+	}
+	if err := svc.ApplyMutation(ctx, remote); err != nil || svc.LocalSeq(peer) != 1 {
+		t.Fatalf("unrelated peer owner could not repair: %v", err)
 	}
 }
 
@@ -894,7 +1104,7 @@ func TestStoredEdgePrefixDeleteCapsCandidatesBeforeCausalFiltering(t *testing.T)
 		if err := svc.prepareLocalMutationLocked(); err != nil {
 			return 0, err
 		}
-		return svc.commitStoredEdgePrefixDelete(ctx, rt.graph, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail"}, limit, cut, time.Now().Add(time.Hour))
+		return svc.commitStoredEdgePrefixDelete(ctx, rt.graph, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail"}, limit, cut, time.Now().Add(time.Hour), false)
 	}
 	origin := rt.clock.NodeID()
 	seq := svc.LocalSeq(origin)

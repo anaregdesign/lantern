@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -332,7 +333,7 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefix(ctx context.Context, tailPrefix, 
 // DeleteEdgesByPrefix. The returned set is collected and committed under one
 // cache lock so replication can preserve the origin's exact bounded scope.
 func (c *GraphCache[S, T]) DeleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int) []EdgeKey[S] {
-	keys, _ := c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, nil)
+	keys, _ := c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, nil, nil)
 	return keys
 }
 
@@ -343,12 +344,28 @@ func (c *GraphCache[S, T]) DeleteEdgesByPrefixKeysWithPreflight(ctx context.Cont
 	if preflight == nil {
 		return nil, errors.New("edge prefix delete requires a preflight callback")
 	}
-	return c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, preflight)
+	return c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, preflight, nil)
 }
 
-func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], error) {
+// DeleteEdgesByPrefixCapturingRemovals gives the GraphOnly floor-free applied
+// prefix Delete the same exact row owner as the point Delete. The serving
+// caller keeps this owner and the original accepted keys through WAL repair.
+func (c *GraphCache[S, T]) DeleteEdgesByPrefixCapturingRemovals(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], AppliedEdgeRemovals[S], error) {
+	if preflight == nil || limit <= 0 {
+		return nil, AppliedEdgeRemovals[S]{}, errors.New("owned edge prefix Delete requires preflight and a positive limit")
+	}
+	removals := EdgeWritesWithoutRemovals[S]()
+	removals.floorOwner = &edgeFloorPublication{}
+	keys, err := c.deleteEdgesByPrefixKeys(ctx, tailPrefix, headPrefix, limit, preflight, &removals)
+	return keys, removals, err
+}
+
+func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPrefix, headPrefix string, limit int, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if removals != nil && !c.readsCertifiedServingEdgeFloorsLocked() {
+		return nil, graphstore.ErrGenerationChanged
+	}
 	victims, enabled, collected := c.collectEdgeScanRowsLocked(ctx, tailPrefix, headPrefix, "", "", limit)
 	if err := c.StorageError(); err != nil {
 		return nil, err
@@ -378,6 +395,12 @@ func (c *GraphCache[S, T]) deleteEdgesByPrefixKeys(ctx context.Context, tailPref
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if removals != nil {
+		if _, _, err := c.deleteEdgesLocked(ctx, keys, false, removals); err != nil {
+			return nil, err
+		}
+		return keys, nil
 	}
 	for _, key := range keys {
 		c.deleteEdgeLocked(key.Tail, key.Head)
