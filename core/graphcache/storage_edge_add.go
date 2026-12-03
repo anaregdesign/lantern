@@ -928,7 +928,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 			pruneExpired:    retained.pruneExpired,
 			created:         retained.create,
 			sharedHeader:    retained.sharedHeader && stage.storedOwner != nil,
-			reelideAfterAck: unprojected,
+			reelideAfterAck: unprojected || retained.create && stage.cache.usesSettledUnprojectedEdgeHeadersLocked(),
 		}
 		bucket.mu.Unlock()
 		if unprojected {
@@ -939,6 +939,58 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 	}
 	stage.retainedIncidence = scoped
 	stage.storedAppend = nil
+	return nil
+}
+
+// StorageNewEdgesSettled transfers newly published headers to the selected
+// topology after the caller has acknowledged the WAL on the stage's locks.
+func (tx *EdgeAddTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) error {
+	if tx == nil || tx.closed {
+		return errStorageStageClosed
+	}
+	stage := tx.stage
+	c := stage.cache
+	created := func(plan *stagedEdgeAddPlan[S]) bool { return plan.created }
+	if stage.storedAppend == nil || stage.overlapsStoredOwner || !c.usesSettledUnprojectedEdgeHeadersLocked() ||
+		!slices.ContainsFunc(stage.plans, created) {
+		return nil
+	}
+	store := c.storage
+	err := store.db.WithReadView(func(view *graphstore.ReadView) error {
+		if view.Lineage() != stage.storedAppend.lineage || view.Lineage() != store.settledEdgeHeaderLineage {
+			return graphstore.ErrGenerationChanged
+		}
+		if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+			return err
+		}
+		for _, plan := range stage.plans {
+			if !created(plan) {
+				continue
+			}
+			key := graphstore.EdgeKey[S](plan.key)
+			header, found, err := store.rows.GetEdge(view.Snapshot, view.Generation, key)
+			if err != nil {
+				return err
+			}
+			if !found || header != edgeBucketHeader(plan.after) {
+				return fmt.Errorf("%w: published Add does not own the new Edge header", graphstore.ErrInvalidRow)
+			}
+			if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, key); err != nil {
+				return err
+			}
+		}
+		for _, plan := range stage.plans {
+			if created(plan) {
+				if err := c.reelideSettledEdgeLocked(plan.key, plan.after, view.Lineage()); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return store.fence(err)
+	}
 	return nil
 }
 

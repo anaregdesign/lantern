@@ -199,6 +199,34 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 	}
 	verifyCurrent(7, 5)
 	verify(old, large, 1)
+
+	reverse := EdgeKey[string]{Tail: key.Head, Head: key.Tail}
+	newStage, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{
+		{Tail: reverse.Tail, Head: reverse.Head, ContribID: ContribID{6}, Weight: 2},
+	}, stamp(5), &WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || newStage == nil || !slices.Equal(newStage.Result(), EdgeAddOutcomes{{Accepted: true, Effective: 2}}) {
+		t.Fatalf("new Edge stage = %v/%v", newStage, err)
+	}
+	defer newStage.Abort()
+	newScope := StorageKeys[string]{Edges: []EdgeKey[string]{reverse}}
+	witness := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return newStage.StoreRows(ctx, rows, snap, w, gen, newScope)
+	}, nil, witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(newScope)
+	if err := graph.StorageEdgeWritePublished(witness.Edge, published.Edge, newScope); err != nil {
+		t.Fatal(err)
+	}
+	if err := newStage.StorageNewEdgesSettled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newStage.Commit()
+	if graph.EdgeCount() != 2 || graph.storage.unprojectedEdgeCount != 2 || graph.edges.bucket(reverse.Tail, reverse.Head) != nil {
+		t.Fatal("the new published Edge did not transfer its occupancy to the selected cut")
+	}
 }
 
 func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {

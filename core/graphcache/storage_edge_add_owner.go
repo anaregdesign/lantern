@@ -439,8 +439,11 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, nil
 		}
 		pending = &pendingStoredEdgeReader[S, T]{
-			base:    &storedEdgeReader[S, T]{store: store, key: key},
-			lineage: view.Lineage(), created: true, sharedHeader: true,
+			base:            &storedEdgeReader[S, T]{store: store, key: key},
+			lineage:         view.Lineage(),
+			created:         true,
+			sharedHeader:    true,
+			reelideAfterAck: c.usesSettledUnprojectedEdgeHeadersLocked(),
 		}
 	} else {
 		before.mu.Lock()
@@ -487,6 +490,9 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	rows := store.rows
 	committed, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err == nil && present && before == nil {
+		if c.usesSettledUnprojectedEdgeHeadersLocked() {
+			return nil, nil // This path owns a new bucket or an existing applied journal.
+		}
 		return nil, fmt.Errorf("%w: committed Edge Add has no projection", graphstore.ErrInvalidRow)
 	}
 	if err != nil || present && committed != header || !present && !pending.created {

@@ -125,6 +125,15 @@ membership only when the borrowed view still contains its predecessor.
 Contribution retirement can keep a physical header under separate custody.
 Settled Edge headers and their adjacency still have resident descriptors.
 
+GraphOnly startup and staged Snapshot verify the durable Edge headers,
+incoming rows, endpoint degrees and totals on the same cut. The private
+topology projection can serve a retained header directly from that cut and
+track its occupancy as a scalar. A checked Add or Put that needs a temporary
+bucket transfers its occupancy to the bucket. The final acknowledgement
+returns a retained header to durable-only ownership. A terminal Delete
+removes the occupancy once. Cutover to this projection requires all live
+mutation and Snapshot paths to preserve those rules.
+
 The namespaced GraphOnly provider keeps settled Edge D3 barriers and D4
 deadlines in Tarp after certifying Source order and the Edge floor census.
 Startup owns each normalization write and certifies the resulting Graph cut
@@ -135,6 +144,10 @@ D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
+A signed replay containing only Edge D3 and D4 can use an entirely
+durable-only base. It keeps one attempt-owned base pin through refusal,
+streams untouched headers into the replacement and checks changed Source
+bytes against their accepted owner before selecting it.
 
 An exact pending Vertex absence is applied before a bounded Edge prefix scan
 selects its candidates. The original prefix Delete owns its accepted Edge keys
