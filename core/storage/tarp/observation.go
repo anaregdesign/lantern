@@ -20,8 +20,9 @@ type Observation struct {
 	// first uninterrupted pin until the last view closes. It is zero with no pins.
 	GraphOldestPinnedGenerationAge time.Duration
 	// Retired GraphStore pins belong to physical generations older than the
-	// latest acknowledged selector. These counts are independent of Tarp's
-	// retained DATA bytes and are available before a reclaim pass runs.
+	// latest acknowledged selector, including replacements in the same logical
+	// lineage. The counts are independent of Tarp's retained DATA bytes and
+	// are available before a reclaim pass runs.
 	GraphRetiredReadViews         uint64
 	GraphRetiredPinnedGenerations uint64
 	// Age of the oldest uninterrupted pin among retired graph generations.

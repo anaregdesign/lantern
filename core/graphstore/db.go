@@ -92,6 +92,10 @@ type DB struct {
 	closed        bool
 	closeErr      error
 
+	// The acknowledged physical selector moves only after a successful Tarp
+	// commit. It can advance within the same logical graph lineage.
+	acknowledgedGeneration uint64 // guarded by pinMu
+
 	// The private replay range owns no selector slot and never becomes active.
 	vertexFloorReplay    uint64
 	vertexFloorReplayPin *ReadView
@@ -199,7 +203,11 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	db := &DB{raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]generationReadPins), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}
+	db := &DB{
+		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head,
+		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
+		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),
+	}
 	db.revision.Store(head.revision)
 	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
@@ -224,9 +232,10 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 		if oldest.IsZero() || pin.since.Before(oldest) {
 			oldest = pin.since
 		}
-		// The acknowledged lineage advances only on successful publication.
-		// Reads may already see the candidate during a selector commit.
-		if generation < db.lineage {
+		// An in-flight reader can already see the candidate before GraphStore
+		// acknowledges it. Only generations older than that acknowledgment
+		// are retired.
+		if generation < db.acknowledgedGeneration {
 			observation.GraphRetiredReadViews += uint64(pin.count)
 			observation.GraphRetiredPinnedGenerations++
 			if oldestRetired.IsZero() || pin.since.Before(oldestRetired) {
@@ -250,10 +259,16 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 // sample grants no read access during a commit or after a storage fault.
 func (db *DB) CommittedRevision() uint64 { return db.revision.Load() }
 
+// The caller holds the writer gate and has successfully committed next.
 func (db *DB) setCommittedHead(next manifest) {
-	previous := db.head.revision
+	previous := db.head
 	db.head = next
-	if previous != next.revision {
+	if previous.active != next.active {
+		db.pinMu.Lock()
+		db.acknowledgedGeneration = next.active
+		db.pinMu.Unlock()
+	}
+	if previous.revision != next.revision {
 		db.revision.Store(next.revision)
 	}
 }
