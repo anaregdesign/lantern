@@ -584,14 +584,36 @@ func (s *Executor) OriginStates() []OriginState {
 // a Pump can only retry its unapplied log entry after reconnecting to a peer.
 func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 	cursor := make(map[string]uint64)
-	s.replicationCutMu.RLock()
-	defer s.replicationCutMu.RUnlock()
-	for _, state := range s.OriginStates() {
+	add := func(state OriginState) error {
 		if state.LastSeq == ^uint64(0) {
-			return nil, connect.NewError(connect.CodeResourceExhausted,
+			return connect.NewError(connect.CodeResourceExhausted,
 				fmt.Errorf("subscribe cursor exhausted for origin %x", state.Origin))
 		}
 		cursor[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
+		return nil
+	}
+	s.replicationCutMu.RLock()
+	if s.runtime != nil && s.runtime.tarp != nil && !s.publicGraphFaultLocked() {
+		ctx := context.Background()
+		cut, err := s.pinPublishedOrigins(ctx)
+		s.replicationCutMu.RUnlock()
+		if err != nil {
+			return nil, err
+		}
+		defer cut.close()
+		if err := cut.visit(ctx, add); err != nil {
+			return nil, err
+		}
+		return cursor, nil
+	}
+	// An interrupted publication can have a durable postimage ahead of this
+	// process's published cut. Preserve the mirror's exact retry position.
+	states := s.OriginStates()
+	s.replicationCutMu.RUnlock()
+	for _, state := range states {
+		if err := add(state); err != nil {
+			return nil, err
+		}
 	}
 	return cursor, nil
 }

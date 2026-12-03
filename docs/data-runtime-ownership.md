@@ -77,6 +77,13 @@ undo state. The serving origin tracker stages those advances before selector
 publication and releases them in the Log boundary callback. A refused selector
 restores the tracker to its prior values. Old readers retain their original pin.
 
+`PeerStatus` and a healthy local Subscribe resume cursor enumerate ordered
+Tarp origin rows from a pinned publication cut. The manifest must agree with
+the captured relay tip and the origin rows must satisfy its count and profile.
+During a publication fault, the local recovery cursor takes the last published
+positions from the serving origin tracker. This lets recovery retry an operation
+whose durable rows may already be ahead of process-visible publication.
+
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
 shared committed fallback. Never replace pointer proof with numeric generation
