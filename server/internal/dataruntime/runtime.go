@@ -34,6 +34,7 @@ type ServingRuntime struct {
 	owner           io.Closer
 	namespaceFormat string
 	frames          *certifiedReplicationFrames
+	activeBackups   atomic.Int32 // public logical backups, through release of their read cuts
 	closed          atomic.Bool
 	close           sync.Once
 	closeErr        error

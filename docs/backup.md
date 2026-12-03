@@ -99,7 +99,12 @@ just restored from a recovery point. Receipt restart requires an
 existing data directory, including one explicitly restored as described above.
 
 Public `BackupSnapshot` and `lantern-cli dump` export the authorized logical
-graph. Keep private graph storage recovery points accessible only to operators.
+graph. Each Server process admits up to two concurrent logical exports on its
+Tarp graph. Each export keeps its slot until it closes its read cut, including
+on cancellation or a send error. When both slots are occupied, the Server
+immediately returns `ResourceExhausted` before sending any records. Retry the
+entire export after a slot is available.
+Keep private graph storage recovery points accessible only to operators.
 
 ## Configuration
 
