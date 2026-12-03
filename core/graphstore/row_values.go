@@ -26,8 +26,7 @@ func (r *Rows[K, V]) encodeVertex(key K, v Vertex[V]) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	buf := rowcodec.AppendMetadata(make([]byte, 0, rowcodec.MetadataSize+len(data)), v.Expiration, v.HLC)
-	return append(buf, data...), nil
+	return rowcodec.EncodeVertexValue(v.Expiration, v.HLC, data)
 }
 
 // VertexPayloadSize reports the encoded payload length when the codec can

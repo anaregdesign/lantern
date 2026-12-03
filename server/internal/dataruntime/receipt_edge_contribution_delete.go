@@ -93,7 +93,7 @@ func edgeContributionDeleteDigest(key graphcache.EdgeContributionKey[string], na
 	}
 	key.Head = logical
 
-	canonical := make([]byte, 0, 1+8+len(key.Tail)+8+len(key.Head)+8+len(key.ContribID))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.DeleteEdgeContribution))
 	canonical = appendReceiptCanonicalString(canonical, key.Tail)
 	canonical = appendReceiptCanonicalString(canonical, key.Head)

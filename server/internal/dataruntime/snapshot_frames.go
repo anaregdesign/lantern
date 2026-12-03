@@ -635,15 +635,16 @@ func decodeReceiptSnapshotFrames(
 		capture.Graph[0], capture.Graph[len(capture.Graph)-1] = headerFrame, footerFrame
 		return capture, nil
 	}
-	capture.Graph = make([]*pb.SnapshotResponse, 0, len(body)+2)
-	capture.Graph = append(capture.Graph, headerFrame)
-	for _, frame := range body {
+	// The existing suffix has a slot for each graph frame and both envelope slots.
+	capture.Graph = make([]*pb.SnapshotResponse, len(frames[bodyStart-1:]))
+	capture.Graph[0] = headerFrame
+	for i, frame := range body {
 		if err := ctx.Err(); err != nil {
 			return ReceiptWholeStateCapture{}, err
 		}
-		capture.Graph = append(capture.Graph, proto.CloneOf(frame))
+		capture.Graph[i+1] = proto.CloneOf(frame)
 	}
-	capture.Graph = append(capture.Graph, footerFrame)
+	capture.Graph[len(capture.Graph)-1] = footerFrame
 	return capture, nil
 }
 

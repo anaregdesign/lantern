@@ -46,8 +46,7 @@ func (r *Rows[K, V]) vertexKey(generation uint64, family byte, key K) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	encoded := rowcodec.AppendHeader(make([]byte, 0, 12+len(p)), h)
-	return rowcodec.AppendKeyString(encoded, p), nil
+	return rowcodec.EncodeVertexKey(h, p)
 }
 
 func (r *Rows[K, V]) edgeTuple(generation uint64, family byte, k EdgeKey[K]) (rowcodec.EdgeTuple, error) {
@@ -71,7 +70,7 @@ func (r *Rows[K, V]) edgeKey(generation uint64, family byte, key EdgeKey[K]) ([]
 	if err != nil {
 		return nil, err
 	}
-	return rowcodec.EncodeEdgeKey(tuple), nil
+	return rowcodec.EncodeEdgeKey(tuple)
 }
 
 func (id SourceID) diskIdentity() (byte, [24]byte, error) {

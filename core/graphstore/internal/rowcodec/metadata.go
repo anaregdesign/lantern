@@ -63,3 +63,12 @@ func ParseMetadata(buf []byte) (time.Time, hlc.Timestamp, error) {
 	}
 	return expiry, DecodeHLC(buf[13:]), nil
 }
+
+// EncodeVertexValue prefixes an opaque Vertex payload with row metadata.
+func EncodeVertexValue(expiration time.Time, stamp hlc.Timestamp, payload []byte) ([]byte, error) {
+	buf, err := newRowBuffer(MetadataSize, len(payload))
+	if err != nil {
+		return nil, err
+	}
+	return append(AppendMetadata(buf, expiration, stamp), payload...), nil
+}

@@ -2,7 +2,6 @@ package dataruntime
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -107,15 +106,10 @@ func edgeDeleteDigest(tail, head string, namespace ...string) [32]byte {
 	}
 	head = logical
 
-	canonical := make([]byte, 0, 1+8+len(tail)+8+len(head))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.DeleteEdge))
-	var length [8]byte
-	binary.BigEndian.PutUint64(length[:], uint64(len(tail)))
-	canonical = append(canonical, length[:]...)
-	canonical = append(canonical, tail...)
-	binary.BigEndian.PutUint64(length[:], uint64(len(head)))
-	canonical = append(canonical, length[:]...)
-	canonical = append(canonical, head...)
+	canonical = appendReceiptCanonicalString(canonical, tail)
+	canonical = appendReceiptCanonicalString(canonical, head)
 	return mutationreceipt.IntentDigest(canonical)
 }
 

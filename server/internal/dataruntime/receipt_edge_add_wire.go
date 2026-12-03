@@ -99,7 +99,7 @@ func receiptEdgeAddDigest(edge *pb.Edge, contribID graphcache.ContribID, namespa
 	if err := protoschema.RejectUnknownFields(edge.ProtoReflect()); err != nil {
 		return [32]byte{}, fmt.Errorf("edge Add %w", err)
 	}
-	canonical := make([]byte, 0, 66+len(edge.GetTail())+len(edge.GetHead()))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.AddEdge))
 	tail, err := receiptLogicalKey(edge.GetTail(), namespace)
 	if err != nil {

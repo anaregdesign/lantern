@@ -75,6 +75,9 @@ func (s *Executor) commitPublicReceiptVertexPut(
 	})
 }
 
+// Canonical receipt encoders grow this scratch buffer as fields are appended.
+const receiptCanonicalScratchBytes = 128
+
 func appendReceiptCanonicalU64(dst []byte, value uint64) []byte {
 	return binary.BigEndian.AppendUint64(dst, value)
 }
@@ -101,7 +104,7 @@ func vertexPutDigest(vertex *pb.Vertex, ifAbsent bool, namespace ...string) ([32
 	if err != nil {
 		return [32]byte{}, err
 	}
-	canonical := make([]byte, 0, 64+len(logicalKey))
+	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
 	canonical = append(canonical, byte(mutationreceipt.PutVertex))
 	canonical = appendReceiptCanonicalString(canonical, logicalKey)
 	switch value := vertex.GetValue().(type) {

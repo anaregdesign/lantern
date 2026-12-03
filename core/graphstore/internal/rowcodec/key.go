@@ -82,12 +82,25 @@ func FamilyPrefix(generation uint64, family byte) ([]byte, error) {
 	return HeaderCodec.Encode(h)
 }
 
+// EncodeVertexKey encodes the row header and ordered logical key.
+func EncodeVertexKey(header Header, key string) ([]byte, error) {
+	buf, err := newRowBuffer(12, len(key))
+	if err != nil {
+		return nil, err
+	}
+	return AppendKeyString(AppendHeader(buf, header), key), nil
+}
+
 // EncodeEdgeKey emits the fixed graph row tuple without reflection. Its
 // bytes must match NewOrderedCodec[EdgeTuple] (the persisted decoder).
-func EncodeEdgeKey(tuple EdgeTuple) []byte {
-	out := AppendHeader(make([]byte, 0, 14+len(tuple.Tail)+len(tuple.Head)), tuple.Header)
-	out = AppendKeyString(out, tuple.Tail)
-	return AppendKeyString(out, tuple.Head)
+func EncodeEdgeKey(tuple EdgeTuple) ([]byte, error) {
+	buf, err := newRowBuffer(14, len(tuple.Tail), len(tuple.Head))
+	if err != nil {
+		return nil, err
+	}
+	buf = AppendHeader(buf, tuple.Header)
+	buf = AppendKeyString(buf, tuple.Tail)
+	return AppendKeyString(buf, tuple.Head), nil
 }
 
 func AppendHeader(dst []byte, header Header) []byte {
