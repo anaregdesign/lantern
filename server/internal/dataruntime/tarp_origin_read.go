@@ -6,6 +6,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -37,22 +38,60 @@ func (cut tarpPublishedOriginCut) close() {
 	}
 }
 
-func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginState) error) error {
+func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, error) {
 	view := cut.view
 	raw, err := view.Snapshot.GetContext(ctx, tarpServiceKey(view.Generation, tarpRelayManifest))
 	if errors.Is(err, tarp.ErrNotFound) {
-		return connect.NewError(connect.CodeDataLoss, errors.New("missing Tarp relay manifest"))
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("missing Tarp relay manifest"))
 	}
 	if err != nil {
-		return graphReadError(err)
+		return tarpRelayCut{}, graphReadError(err)
 	}
 	manifest, err := decodeTarpRelayCut(raw, cut.relay.namespace, cut.relay.db.NodeID())
 	if err != nil || manifest.receipts != (cut.relay.receiptPolicy != nil) {
-		return connect.NewError(connect.CodeDataLoss, errors.New("invalid Tarp relay manifest"))
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("invalid Tarp relay manifest"))
 	}
 	if manifest.last != cut.relayTip {
-		return connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin frontier differs from the published relay"))
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin frontier differs from the published relay"))
 	}
+	return manifest, nil
+}
+
+func (cut tarpPublishedOriginCut) origin(ctx context.Context, id hlc.NodeID, expected originRow, count int) (uint64, error) {
+	manifest, err := cut.manifest(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if manifest.origins != uint64(count) {
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin count differs from the published frontier"))
+	}
+	view := cut.view
+	raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, id))
+	if errors.Is(err, tarp.ErrNotFound) {
+		if expected.seq != 0 {
+			return 0, connect.NewError(connect.CodeDataLoss, errors.New("missing published Tarp origin"))
+		}
+		return 0, nil
+	}
+	if err != nil {
+		return 0, graphReadError(err)
+	}
+	row, err := readTarpOrigin(raw, id)
+	if err != nil || (manifest.receipts && row.LastHLC.NodeID != row.Origin) {
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
+	}
+	if (originRow{seq: row.LastSeq, hlc: row.LastHLC}) != expected {
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("Tarp origin row differs from the published frontier"))
+	}
+	return row.LastSeq, nil
+}
+
+func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginState) error) error {
+	manifest, err := cut.manifest(ctx)
+	if err != nil {
+		return err
+	}
+	view := cut.view
 	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
 	var count uint64
 	for item, scanErr := range view.Snapshot.ScanRange(ctx, lower, upper) {

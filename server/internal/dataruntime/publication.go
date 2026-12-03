@@ -1152,7 +1152,7 @@ func (s *Executor) publishRemoteMutation(
 	m *pb.Mutation,
 	receipt receiptMutationEnvelope,
 ) error {
-	cut, err := s.checkRemotePublicationAtCut(m, receipt)
+	cut, err := s.checkRemotePublicationAtCut(ctx, m, receipt)
 	if err != nil {
 		return err
 	}
@@ -1207,7 +1207,7 @@ func (s *Executor) publishRemoteMutation(
 		s.pendingCount++
 		s.pendingBytes += size
 	}
-	return s.drainRemoteOrigin(ctx, origin)
+	return s.drainRemoteOriginFrom(ctx, origin, committed)
 }
 
 // proto.Clone normalizes nil elements in repeated message fields into empty
@@ -1270,12 +1270,24 @@ func zeroNodeID(b []byte) bool {
 // the already-applied frontier queued and retryable, with no cursor advance.
 // The next delivery (including a duplicate) retries it before later seqs.
 func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) error {
+	if len(s.pendingMutations[origin]) == 0 {
+		return nil
+	}
+	committed, err := s.remoteOriginAtPublicationCut(ctx, origin)
+	if err != nil {
+		return err
+	}
+	return s.drainRemoteOriginFrom(ctx, origin, committed)
+}
+
+// The writer owns this origin's frontier through the entire drain. Each
+// successful graph or receipt publication commits the next contiguous row.
+func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID, committed uint64) error {
 	queue := s.pendingMutations[origin]
-	for len(queue) > 0 {
+	for seq := committed + 1; seq != 0 && len(queue) > 0; seq++ {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
 		}
-		seq := s.origins.LocalSeq(origin) + 1
 		pending := queue[seq]
 		if pending == nil {
 			return nil

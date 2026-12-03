@@ -307,9 +307,14 @@ func sortOriginStates(out []OriginState) {
 // LocalSeq returns the contiguous committed cutoff for origin, or 0 when
 // the origin has never been seen. Safe to call concurrently with Record.
 func (t *originStateTracker) LocalSeq(origin hlc.NodeID) uint64 {
+	row, _ := t.rowAndCount(origin)
+	return row.seq
+}
+
+func (t *originStateTracker) rowAndCount(origin hlc.NodeID) (originRow, int) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.m[origin].seq
+	return t.m[origin], len(t.m)
 }
 
 // OriginCount returns the number of distinct origin NodeIDs currently

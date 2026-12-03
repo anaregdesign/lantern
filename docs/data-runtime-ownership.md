@@ -84,6 +84,13 @@ During a publication fault, the local recovery cursor takes the last published
 positions from the serving origin tracker. This lets recovery retry an operation
 whose durable rows may already be ahead of process-visible publication.
 
+Healthy peer mutation admission proves the requested origin on that durable
+cut before acknowledging a duplicate or reserving pending work. The live
+mirror checks the durable position and distinguishes a new origin from a
+missing published row. Once admitted, a writer drains from the proved frontier
+and advances one position per successful publication. Graph-first WAL repair
+uses its original process-visible frontier until the append completes.
+
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
 shared committed fallback. Never replace pointer proof with numeric generation
