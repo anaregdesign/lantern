@@ -37,7 +37,8 @@ type searchSessionStore struct {
 	mu          sync.Mutex
 	pageCloneMu sync.Mutex
 
-	sessions *lru.Cache[string, *searchSessionEntry]
+	sessions      *lru.Cache[string, *searchSessionEntry]
+	creatingBytes int64 // reserved before cloning, independent of retained sessions
 
 	ttl      time.Duration
 	maxHits  int
@@ -110,12 +111,17 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 			continue
 		}
 		count++
-		size += int64(proto.Size(hit)) + 24
-		if count > s.maxHits || size > s.maxBytes {
+		hitBytes := int64(proto.Size(hit)) + 24
+		if count > s.maxHits || hitBytes > s.maxBytes-size {
 			return nil, false, nil
 		}
+		size += hitBytes
 	}
-	owned := cloneSearchHits(hits)
+	if count <= firstOffset || !s.reserveSessionCopy(size) {
+		return nil, false, nil
+	}
+	defer s.releaseSessionCopy(size)
+	owned := cloneSearchHits(hits, count)
 	idBytes := make([]byte, 18)
 	if _, err := rand.Read(idBytes); err != nil {
 		return nil, false, fmt.Errorf("mint search session id: %w", err)
@@ -281,8 +287,24 @@ func (s *searchSessionStore) remove(id string) {
 	s.mu.Unlock()
 }
 
-func cloneSearchHits(hits []*pb.SearchHit) []*pb.SearchHit {
-	out := make([]*pb.SearchHit, 0, len(hits))
+func (s *searchSessionStore) reserveSessionCopy(size int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if size > s.maxBytes-s.creatingBytes {
+		return false
+	}
+	s.creatingBytes += size
+	return true
+}
+
+func (s *searchSessionStore) releaseSessionCopy(size int64) {
+	s.mu.Lock()
+	s.creatingBytes -= size
+	s.mu.Unlock()
+}
+
+func cloneSearchHits(hits []*pb.SearchHit, count int) []*pb.SearchHit {
+	out := make([]*pb.SearchHit, 0, count)
 	for _, hit := range hits {
 		if hit == nil {
 			continue
