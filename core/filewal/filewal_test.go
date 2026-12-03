@@ -283,7 +283,7 @@ func TestFileWALTipProvenancePinsLogWALAndPath(t *testing.T) {
 		t.Fatalf("wrong-path provenance = %+v, %v", witness, err)
 	}
 	foreign := mutationlog.New(mutationlog.Options{})
-	defer foreign.Close()
+	defer func() { _ = foreign.Close() }()
 	if got, err := BindTipProvenance(foreign, wal, lease.Path()); got != nil ||
 		!errors.Is(err, ErrFileWALProvenance) || !errors.Is(err, ErrFileWALTipBinding) {
 		t.Fatalf("wrong Log provenance = %v, %v", got, err)

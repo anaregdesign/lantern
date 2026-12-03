@@ -10,7 +10,7 @@ import (
 func TestObserveWALBorrowsOnlyExactConfirmedFrontier(t *testing.T) {
 	wal := &recordingWAL{}
 	log := New(Options{WAL: wal})
-	defer log.Close()
+	defer func() { _ = log.Close() }()
 	observe := func(want uint64) func(uint64) error {
 		return func(seq uint64) error {
 			if seq != want {

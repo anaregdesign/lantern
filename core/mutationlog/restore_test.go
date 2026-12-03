@@ -32,7 +32,7 @@ func TestResumeReplayedBoundsTailAndChecksWriterFrontier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer log.Close()
+	defer func() { _ = log.Close() }()
 	if !slices.Equal(restored, []uint64{3, 4, 5}) || log.Len() != 2 || log.Evicted() != 3 {
 		t.Fatalf("replay restored %v, retained %d, evicted %d", restored, log.Len(), log.Evicted())
 	}

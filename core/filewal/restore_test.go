@@ -44,7 +44,7 @@ func TestResumeLogFromFileWALRestoresBoundedTailAndNextWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
+	defer func() { _ = owner.Close() }()
 	if len(restored) != 5 {
 		t.Fatalf("restored %d entries, want 5", len(restored))
 	}
@@ -67,7 +67,7 @@ func TestResumeLogFromFileWALRestoresBoundedTailAndNextWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cancel()
+	defer func() { _ = cancel() }()
 	for seq := uint64(4); seq <= 5; seq++ {
 		select {
 		case entry := <-ch:
@@ -153,7 +153,7 @@ func TestResumeLogFromFileWALSuffixValidatesAllButRestoresOnlySuffix(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
+	defer func() { _ = owner.Close() }()
 	if len(restored) != 2 || restored[0].Seq != 4 || restored[1].Seq != 5 {
 		t.Fatalf("restored suffix = %+v", restored)
 	}
@@ -196,7 +196,7 @@ func TestResumeLeasedLogFromFileWALOwnsPathUntilShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
+	defer func() { _ = owner.Close() }()
 	if len(restored) != 2 || restored[0].Seq != 1 || restored[1].Seq != 2 {
 		t.Fatalf("restored entries = %+v", restored)
 	}
@@ -223,7 +223,7 @@ func TestResumeLeasedLogFromFileWALOwnsPathUntilShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WAL lease remained held after shutdown: %v", err)
 	}
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 	var replayed []mutationlog.Entry
 	if err := lease.WithPath(func(path string) error {
 		return ReplayFileWAL(path, fileWALStringDecode, func(entry mutationlog.Entry) error {
@@ -261,7 +261,7 @@ func TestCreateLeasedLogWithFileWALOwnsNewPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new WAL lease remained held after shutdown: %v", err)
 	}
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 	var replayed []mutationlog.Entry
 	if err := lease.WithPath(func(path string) error {
 		return ReplayFileWAL(path, fileWALStringDecode, func(entry mutationlog.Entry) error {
@@ -286,7 +286,7 @@ func TestCreateLeasedLogWithFileWALRejectsExistingFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed create leaked the WAL lease: %v", err)
 	}
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("failed create modified WAL: %v", err)
@@ -462,7 +462,7 @@ func TestResumeLogFromFileWALWithTipBindsFutureCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resumedTip.Close()
+	defer func() { _ = resumedTip.Close() }()
 	var restored []mutationlog.Entry
 	log, owner, err := ResumeLogFromFileWALWithTip(lease.Path(), mutationlog.Options{Capacity: 2}, fileWALStringEncode,
 		fileWALStringDecode, fileWALCutValidEntry, func(e mutationlog.Entry) error {
@@ -505,7 +505,7 @@ func TestResumeLogFromFileWALWithTipRejectsLostPublishedSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resumedTip.Close()
+	defer func() { _ = resumedTip.Close() }()
 	log, owner, err := ResumeLogFromFileWALWithTip(lease.Path(), mutationlog.Options{}, fileWALStringEncode,
 		fileWALStringDecode, fileWALCutValidEntry, func(mutationlog.Entry) error { return nil }, resumedTip)
 	if log != nil || owner != nil || !errors.Is(err, ErrFileWALCutUnavailable) {
@@ -550,13 +550,13 @@ func TestCreateLeasedLogWithFileWALTipOwnsFreshAndRestartPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tip.Close()
+	defer func() { _ = tip.Close() }()
 	resumed, resumedOwner, err := ResumeLogFromFileWALWithTip(lease.Path(), mutationlog.Options{Capacity: 2},
 		fileWALStringEncode, fileWALStringDecode, fileWALCutValidEntry, func(mutationlog.Entry) error { return nil }, tip)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resumedOwner.Close()
+	defer func() { _ = resumedOwner.Close() }()
 	if seq, ok := resumed.LastSeq(); !ok || seq != 1 {
 		t.Fatalf("fresh Log restart frontier = %d, %v", seq, ok)
 	}

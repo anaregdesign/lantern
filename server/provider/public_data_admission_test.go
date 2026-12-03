@@ -87,19 +87,25 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("request with an unread body did not take credit", ctx.Err())
 			}
-			browser := graphv1connect.NewLanternServiceClient(server.Client(), server.URL+"/browser", connect.WithProtoJSON())
-			get := func() error {
+			get := func(option connect.ClientOption) error {
+				browser := graphv1connect.NewLanternServiceClient(server.Client(), server.URL+"/browser", option)
 				_, err := browser.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{}))
 				return err
 			}
-			if err := get(); connect.CodeOf(err) != connect.CodeResourceExhausted || len(initializers) != 0 {
-				t.Fatalf("competing route reached request initialization: %v", err)
+			protocols := []connect.ClientOption{connect.WithProtoJSON(), connect.WithGRPCWeb()}
+			if http2 {
+				protocols = append(protocols, connect.WithGRPC())
 			}
-			wait("")
+			for index, protocol := range protocols {
+				if err := get(protocol); connect.CodeOf(err) != connect.CodeResourceExhausted || len(initializers) != 0 {
+					t.Fatalf("competing route %d reached request initialization: %v", index, err)
+				}
+				wait("")
+			}
 			cancelHold()
 			_ = writer.Close()
 			wait("hold")
-			if err := get(); err != nil {
+			if err := get(connect.WithProtoJSON()); err != nil {
 				t.Fatal("new JSON request could not use released credit", err)
 			}
 			wait("")
@@ -122,7 +128,7 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 				t.Fatalf("dense request = %d, %q, %v", response.StatusCode, failure, err)
 			}
 			wait("")
-			if err := get(); err != nil {
+			if err := get(connect.WithProtoJSON()); err != nil {
 				t.Fatal("decoder refusal leaked transport credit", err)
 			}
 		})
