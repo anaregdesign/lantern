@@ -14,9 +14,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn codegen() -> Result<(), Box<dyn Error>> {
-    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("xtask must be nested in sdks/rust")?;
+    // A shared Cargo target directory can reuse this executable across
+    // worktrees. Resolve the source checkout from the invocation directory.
+    let working_dir = env::current_dir()?;
+    let crate_root = working_dir
+        .ancestors()
+        .find(|path| path.join("xtask/Cargo.toml").is_file() && path.join("src/lib.rs").is_file())
+        .ok_or("run cargo xtask codegen from sdks/rust")?;
     let proto_root = crate_root.join("../../proto");
     if proto_root.is_symlink() {
         return Err(format!("refusing symlinked proto root: {}", proto_root.display()).into());
