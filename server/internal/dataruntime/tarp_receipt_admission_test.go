@@ -288,6 +288,39 @@ func TestTarpReceiptGroupAndBytesPruneWithEachExpiredMember(t *testing.T) {
 	}
 }
 
+func TestTarpReceiptReopenRejectsWrongGroupLiveCount(t *testing.T) {
+	config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
+	runtime, svc, _ := newActivatedReceiptServiceWithConfig(t, config)
+	receiptContext := publicReceiptContext(t, runtime, 0x57, 2)
+	if _, err := svc.PutVertices(t.Context(), &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "first"}, {Key: "second"}}, ReceiptContext: receiptContext,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	group, err := mutationreceipt.DecodeGroupID(receiptContext.GetLogicalCallId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		// Both original members and their position bindings remain intact.
+		batch.Put(receiptGroupKey(gen, group), tarpReceiptGroupState{count: 2, live: 1}.encode())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenReceiptDatabase(t.Context(), config, false)
+	if reopened != nil {
+		_ = reopened.Close()
+		t.Fatal("reopened with a false group live count")
+	}
+	if !errors.Is(err, errTarpReceiptIndex) {
+		t.Fatal(err)
+	}
+}
+
 func TestTarpReceiptReopenCertifiesIndexesAndFinishesPruning(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -3,7 +3,9 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -306,11 +308,13 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+			config.Receipt.MaxEntries = 512
 			image := newReceiptBaselineTestImage(t, config)
 			highWater := image.capture.Receipts.ClockHighWaterMillis
 			retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x53)
 			member := &retired.Epochs[0]
 			row := &member.State.Receipts[0]
+			filler := *row
 			if tc.conflictContribution {
 				row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, mutationreceipt.ContribID{0x53}
 				row.Result = []byte{0x3f, 0x80, 0, 0}
@@ -340,12 +344,27 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 				identity := append(append([]byte(nil), member.Policy.Epoch[:]...), duplicate.ID[:]...)
 				cut.addRetired(tarpRetiredRow, identity, raw)
 				batch.Put(append(tarpServiceKey(gen, tarpRetiredRow), identity...), raw)
+				for i := 1; i <= 256; i++ {
+					issued := time.UnixMilli(highWater - int64(i))
+					filler.ID = receiptOperationID(t, member.Policy.Epoch, issued, 0x55)
+					filler.DeadlineMillis = issued.Add(member.Policy.Retention).UnixMilli()
+					filler.Group[0] = 0xff
+					binary.BigEndian.PutUint32(filler.Group[1:], uint32(i))
+					raw, err := encodeTarpReceipt(filler)
+					if err != nil {
+						return err
+					}
+					identity := append(append([]byte(nil), member.Policy.Epoch[:]...), filler.ID[:]...)
+					cut.addRetired(tarpRetiredRow, identity, raw)
+					batch.Put(append(tarpServiceKey(gen, tarpRetiredRow), identity...), raw)
+				}
 				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
 				return nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
+			scratch := runtime.receipt.retiredSpoolPath
 			if err := runtime.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -355,6 +374,9 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 			}
 			if reopened != nil || !errors.Is(err, mutationreceipt.ErrInvalidSnapshot) {
 				t.Fatalf("restart with conflicting retired evidence = %v, %v", reopened, err)
+			}
+			if _, err := os.Lstat(scratch); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected restart retained the receipt verification workspace: %v", err)
 			}
 		})
 	}
