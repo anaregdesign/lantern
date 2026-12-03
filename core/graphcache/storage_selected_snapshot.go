@@ -148,10 +148,14 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 			return err
 		}
 	}
+	omitConnected, err := s.qualifySelectedConnectedCut(ctx, view, previous, published)
+	if err != nil {
+		return err
+	}
 	if s.replayVertices != nil {
-		err = s.replayVertices.complete(ctx, view)
+		err = s.replayVertices.complete(ctx, view, omitConnected)
 	} else {
-		err = s.rebuildSelected(ctx, view)
+		err = s.rebuildSelected(ctx, view, omitConnected)
 	}
 	if err != nil {
 		return err
@@ -163,7 +167,30 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	return nil
 }
 
-func (s *SelectedStorageRebuild[S, T]) rebuildSelected(ctx context.Context, view *graphstore.ReadView) error {
+// Only the GraphOnly routes can borrow the startup's connected omission
+// policy. Every selection supplies its own co-published floor witnesses.
+func (s *SelectedStorageRebuild[S, T]) qualifySelectedConnectedCut(ctx context.Context, view *graphstore.ReadView,
+	previous, published graphstore.TombstoneWitnesses,
+) (bool, error) {
+	store := s.stage.cache.storage
+	if !store.omitsPermanentConnectedVertices || !store.omitsPermanentIsolatedVertices ||
+		(s.replayVertices == nil && s.mode&restoreStorageGraphOnlySnapshot == 0) ||
+		!previous.Vertex.Certified() || !previous.Edge.Certified() || !published.Vertex.Certified() || !published.Edge.Certified() {
+		return false, nil
+	}
+	// The selected Vertex witness was already checked above. Check Edge's
+	// witness before the old map is released or a descriptor is omitted.
+	edge, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return false, err
+	}
+	if edge != published.Edge {
+		return false, fmt.Errorf("%w: selected Graph has a different Edge floor cut", graphstore.ErrInvalidRow)
+	}
+	return true, nil
+}
+
+func (s *SelectedStorageRebuild[S, T]) rebuildSelected(ctx context.Context, view *graphstore.ReadView, omitConnected bool) error {
 	c := s.stage.cache
 	rows := c.storage.rows
 	candidate := s.candidate
@@ -178,7 +205,11 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(ctx context.Context, view
 	c.resetStorageGenerationMaintenanceLocked()
 	// All references reachable from the receiver now name the empty
 	// projection. The old durable Backup pins do not own its descriptors.
-	if err := candidate.restoreStorageRows(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil); err != nil {
+	var connectedCut *graphstore.ReadView
+	if omitConnected {
+		connectedCut = view
+	}
+	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

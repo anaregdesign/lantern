@@ -1484,7 +1484,7 @@ func TestRestoreGraphOnlyStartupConnectedVertexOmission(t *testing.T) {
 				graph.mu.Lock()
 				id := graph.dict.intern(live.Head)
 				err := db.WithReadView(func(view *graphstore.ReadView) error {
-					return graph.checkStartupConnectedIncidence(ctx, view, live.Head)
+					return graph.checkRestoredConnectedIncidence(ctx, view, live.Head)
 				})
 				graph.dict.release(id)
 				graph.mu.Unlock()
