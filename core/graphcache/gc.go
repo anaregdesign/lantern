@@ -476,7 +476,7 @@ func (c *GraphCache[S, T]) Watch(ctx context.Context, interval time.Duration) {
 		c.hookMu.RUnlock()
 		var err error
 		if maintenance != nil {
-			result, err = c.reclaimOnlineStorageTurn(ctx, maintenance, c.applicationTime(), onlineExpiryTurnPages)
+			result, err = c.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, c.applicationTime(), onlineExpiryTurnPages)
 		} else {
 			result.vertices, result.edges, result.dangling, err = c.flushWatchTick(ctx, c.applicationTime())
 			result.duration = time.Since(start)

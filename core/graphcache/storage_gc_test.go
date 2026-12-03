@@ -17,6 +17,10 @@ import (
 // Existing storage GC tests exercise the effects and observations of one
 // complete sweep. Drive the production turns directly with no clock waits.
 func (c *GraphCache[S, T]) reclaimOnlineStorage(ctx context.Context, maintenance func(func() error) error, now time.Time) (int, int, int, error) {
+	return c.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance}, now)
+}
+
+func (c *GraphCache[S, T]) reclaimOnlineStorageWithOwner(ctx context.Context, maintenance storageMaintenance, now time.Time) (int, int, int, error) {
 	for {
 		result, err := c.reclaimOnlineStorageTurn(ctx, maintenance, now, onlineExpiryTurnPages)
 		if err != nil || !result.more {
@@ -102,7 +106,7 @@ func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
 				first, resumed = late, early
 			}
 			maintenance := func(commit func() error) error { return commit() }
-			if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, first, 1); err != nil || !turn.more {
+			if turn, err := graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: maintenance}, first, 1); err != nil || !turn.more {
 				t.Fatalf("first turn = %+v, %v", turn, err)
 			}
 			if readPresent("000") || !readPresent("129") || graph.VertexCount() != 129 {
@@ -110,7 +114,7 @@ func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
 			}
 			if scenario.replaceBase {
 				for !graph.storage.onlineExpiry.cursor.Done() {
-					if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, first, 1); err != nil || !turn.more {
+					if turn, err := graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: maintenance}, first, 1); err != nil || !turn.more {
 						t.Fatalf("primary turn completed the structural phase: %+v, %v", turn, err)
 					}
 				}
@@ -130,7 +134,7 @@ func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
 					t.Fatal(err)
 				}
 				graph.EquivalentStorageGenerationPublished()
-				if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, resumed, 1); err != nil || !turn.more {
+				if turn, err := graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: maintenance}, resumed, 1); err != nil || !turn.more {
 					t.Fatalf("replaced base used a stale completed cursor: %+v, %v", turn, err)
 				}
 				if cursor := graph.storage.onlineExpiry.cursor; cursor.Generation() == old || cursor.Generation() != target.ID() || cursor.Done() {
@@ -139,7 +143,7 @@ func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
 			}
 			pause, stop := context.WithCancel(ctx)
 			stop()
-			if _, err := graph.reclaimOnlineStorageTurn(pause, maintenance, resumed, 1); !errors.Is(err, context.Canceled) {
+			if _, err := graph.reclaimOnlineStorageTurn(pause, storageMaintenance{run: maintenance}, resumed, 1); !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled turn = %v", err)
 			}
 
@@ -1272,7 +1276,7 @@ func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
 		for i, want := range []struct{ backlog, edges int }{{2, 2}, {1, 1}, {0, 1}} {
 			var stats GCSweepStats
 			for {
-				zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, unexpectedWrite, time.Unix(100, 0), &stats)
+				zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, storageMaintenance{run: unexpectedWrite}, time.Unix(100, 0), &stats)
 				if err != nil || zero != 0 || dangling != 0 {
 					t.Fatalf("step %d: pruned %d/%d, err %v", i, zero, dangling, err)
 				}
@@ -1348,7 +1352,7 @@ func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
 				if turns > largeTail+20 {
 					t.Fatal("structural sweep did not finish")
 				}
-				result, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, now, onlineExpiryTurnPages)
+				result, err := graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: maintenance}, now, onlineExpiryTurnPages)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1783,8 +1787,16 @@ func (w *incomingOnlyEdgeDelete) Delete(key []byte) {
 }
 
 func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
-	for _, mode := range []string{"adjacent incidence", "missing incoming"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "adjacent incidence"},
+		{name: "missing incoming", want: "retained Edge has no incoming row"},
+		{name: "endpoint descriptor drift", want: "terminal endpoint descriptor differs from the writer cut"},
+		{name: "protected Add owner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 			if err != nil {
@@ -1809,6 +1821,9 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
 			restore := func() *GraphCache[string, string] {
 				t.Helper()
 				graph := NewGraphCacheWithStaging[string, string](0)
@@ -1822,6 +1837,9 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 				if err := graph.CompleteStorageRecovery(ctx); err != nil {
 					t.Fatal(err)
 				}
+				if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
 				return graph
 			}
 			graph := restore()
@@ -1831,27 +1849,65 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = old.Close() })
 			before := graph.edges.bucket(key.Tail, key.Head)
+			var pending *StoredEdgeAddOwner[string, string]
+			pendingEdge := graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Tail}
+			id := ContribID{8}
+			if tc.name == "protected Add owner" {
+				stage, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{{
+					Tail: pendingEdge.Tail, Head: pendingEdge.Head, ContribID: id, Weight: 3, NoEndpointCreation: true,
+				}}, hlc.Timestamp{WallNs: 4}, &WriteAdmission{RequireLiveEndpoints: true})
+				if err != nil || stage == nil {
+					t.Fatalf("protected Add did not obtain a stage: %v", err)
+				}
+				t.Cleanup(stage.Abort)
+				rejected := errors.New("reject protected Add")
+				if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := stage.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+						return err
+					}
+					return rejected
+				}); !errors.Is(err, rejected) {
+					t.Fatalf("protected Add refusal = %v", err)
+				}
+				if err := stage.RetainStoredEdgeAppend(true); err != nil {
+					t.Fatal(err)
+				}
+				pending = stage.StoredEdgeAddOwner()
+				stage.Commit()
+				if pending == nil || len(graph.storage.pendingProtectedIncidence.byEndpoint) == 0 {
+					t.Fatal("protected Add lost its exact pending header")
+				}
+			}
 			gates := 0
 			maintenance := func(commit func() error) error {
 				gates++
+				if pending != nil {
+					// Exercise defensive Core admission even if the
+					// serving gate failed to refuse this outstanding owner.
+					return commit()
+				}
 				// Discovery has identified the zero Edge. Change the
 				// writer cut without updating the in-memory projection.
 				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					if mode == "missing incoming" {
+					switch tc.name {
+					case "missing incoming":
 						return rows.DeleteEdge(&incomingOnlyEdgeDelete{Writer: w}, gen, key)
+					case "endpoint descriptor drift":
+						return rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail", Expiration: now.Add(time.Minute)})
+					default:
+						return putTestResetEdge(rows, w, gen, neighbor, graphstore.Edge{}, graphstore.Source{Weight: 4})
 					}
-					return putTestResetEdge(rows, w, gen, neighbor, graphstore.Edge{}, graphstore.Source{Weight: 4})
 				}); err != nil {
 					return err
 				}
 				return commit()
 			}
 			var stats GCSweepStats
-			zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, maintenance, now, &stats)
-			if mode == "missing incoming" {
-				if !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "retained Edge has no incoming row") ||
+			zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, now, &stats)
+			if tc.want != "" {
+				if !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), tc.want) ||
 					!errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
-					t.Fatalf("selected missing incoming row = %v, storage fault %v", err, graph.StorageError())
+					t.Fatalf("invalid writer topology = %v, storage fault %v", err, graph.StorageError())
 				}
 				if graph.edges.bucket(key.Tail, key.Head) != before {
 					t.Fatal("refused terminal GC changed the applied bucket")
@@ -1860,12 +1916,30 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 				if err != nil || zero != 1 || dangling != 0 || more || graph.edges.bucket(key.Tail, key.Head) != nil {
 					t.Fatalf("structural retirement = %d/%d/%t/%v", zero, dangling, more, err)
 				}
-				for _, current := range []*GraphCache[string, string]{graph, restore()} {
-					if _, _, resident, _ := current.vertices.PeekResident(key.Head); !resident {
-						t.Fatal("writer-cut incidence lost its endpoint descriptor")
+				if pending != nil {
+					for _, endpoint := range [...]string{key.Tail, key.Head} {
+						if _, _, resident, _ := graph.vertices.PeekResident(endpoint); !resident {
+							t.Fatalf("unknown topology released descriptor %q", endpoint)
+						}
 					}
-					if _, _, resident, _ := current.vertices.PeekResident(key.Tail); resident {
-						t.Fatal("isolated endpoint descriptor remained resident")
+					keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](pendingEdge)}, SkipImplicitVertices: true}
+					if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+						return pending.StoreRows(ctx, rows, snap, w, gen, keys)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					pending.StoragePublished()
+					if len(graph.storage.pendingProtectedIncidence.byEndpoint) != 0 {
+						t.Fatal("the original repair did not release its owner")
+					}
+				} else {
+					for _, current := range []*GraphCache[string, string]{graph, restore()} {
+						if _, _, resident, _ := current.vertices.PeekResident(key.Head); !resident {
+							t.Fatal("writer-cut incidence lost its endpoint descriptor")
+						}
+						if _, _, resident, _ := current.vertices.PeekResident(key.Tail); resident {
+							t.Fatal("isolated endpoint descriptor remained resident")
+						}
 					}
 				}
 			}
@@ -1876,8 +1950,13 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 				t.Fatalf("old pin Source = %+v/%t/%v", got, found, err)
 			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{}); err != nil || found != (mode == "missing incoming") {
+				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{}); err != nil || found != (tc.want != "") {
 					t.Fatalf("selected Source = %t/%v", found, err)
+				}
+				if pending != nil {
+					if got, found, err := rows.GetSource(view.Snapshot, view.Generation, pendingEdge, graphstore.SourceID{ContribID: id}); err != nil || !found || got.Weight != 3 {
+						t.Fatalf("protected Add did not repair its exact Source: %+v/%t/%v", got, found, err)
+					}
 				}
 				return nil
 			}); err != nil {
@@ -1969,7 +2048,7 @@ func TestOnlineExpiryBatchChecksAggregateWriterTopology(t *testing.T) {
 				return commit()
 			}
 			now = at
-			_, removed, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, at)
+			_, removed, dangling, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, at)
 			refused := mode == "missing incoming refuses chunk"
 			if refused {
 				if !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "retained Edge has no incoming row") ||
@@ -2097,7 +2176,7 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 	maintenance := func(commit func() error) error { return commit() }
 	// A sweep at the earlier D4 deadline can retire the floor while the
 	// acknowledged C2 still owns a physically present Source and Edge.
-	if _, removed, _, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); err != nil || removed != 0 {
+	if _, removed, _, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, deadline); err != nil || removed != 0 {
 		t.Fatalf("D4-only expiry around an acknowledged C2 retirement = %d/%v", removed, err)
 	}
 	retired := graph.storage.contributionEdgeRetirements[masked]
@@ -2116,7 +2195,7 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, removed, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil || removed != 2 {
+	if _, removed, _, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, now); err != nil || removed != 2 {
 		t.Fatalf("combined clean and C2-masked Edge retirement = %d/%v", removed, err)
 	}
 	if len(graph.storage.contributionEdgeRetirements) != 0 || graph.EdgeCount() != 0 {
