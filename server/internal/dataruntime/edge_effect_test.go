@@ -1480,7 +1480,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 			var published [2]bool
 			check(published, -1)
 			if !tc.survivor {
-				checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept, false)
+				checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept)
 				check(published, -1)
 			}
 			for _, i := range order {
@@ -1490,7 +1490,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 				published[i] = true
 				check(published, i)
 				if !tc.survivor && (!published[0] || !published[1]) {
-					checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept, published[1])
+					checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept)
 					check(published, -1)
 				}
 			}
@@ -1514,6 +1514,12 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 			if connect.CodeOf(err) != connect.CodeNotFound {
 				t.Fatalf("terminal Edge after both repairs = %+v/%v", got, err)
 			}
+			frontier, revision := s.LocalSeq(rt.NodeID()), rt.GraphStore().CommittedRevision()
+			prefix, err := s.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: key.Tail})
+			if err != nil || prefix == nil || prefix.GetDeleted() != 0 ||
+				s.LocalSeq(rt.NodeID()) != frontier || rt.GraphStore().CommittedRevision() != revision {
+				t.Fatalf("prefix Delete after both repairs must be a durable no-op: %+v/%v", prefix, err)
+			}
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				matches, err := rt.graph.MatchesCleanStorageGeneration(ctx, rows, view)
 				if err != nil || !matches {
@@ -1534,7 +1540,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 	}
 }
 
-func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor, key graphstore.EdgeKey[string], original, deletion, peerAdd *pb.Mutation, deleteCommitted bool) {
+func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor, key graphstore.EdgeKey[string], original, deletion, peerAdd *pb.Mutation) {
 	t.Helper()
 	ctx := t.Context()
 	edge := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 5}
@@ -1556,13 +1562,13 @@ func checkDetachedEdgeThirdWrites(t *testing.T, rt *ServingRuntime, s *Executor,
 		Tail: key.Tail, Head: key.Head, ContribId: original.GetOp().GetAddEdge().GetContribId(),
 	})
 	wantBlocked("local contribution Delete", err)
+	// A detached owner still prevents the prefix path from certifying its
+	// candidate order, even after the terminal Delete reached the WAL.
+	frontier, revision := s.LocalSeq(rt.NodeID()), rt.GraphStore().CommittedRevision()
 	prefix, err := s.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: key.Tail})
-	if deleteCommitted {
-		if err != nil || prefix.GetDeleted() != 0 {
-			t.Fatalf("prefix Delete after terminal rows were removed = %+v/%v", prefix, err)
-		}
-	} else {
-		wantBlocked("prefix Delete", err)
+	if prefix != nil || connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, graphcache.ErrStoredEdgePrefixOrder) ||
+		s.LocalSeq(rt.NodeID()) != frontier || rt.GraphStore().CommittedRevision() != revision {
+		t.Fatalf("prefix Delete with detached ownership must refuse before publication: %+v/%v", prefix, err)
 	}
 	remotePut, remoteDelete := hlc.NodeID{0x41}, hlc.NodeID{0x42}
 	stamp := peerAdd.GetHlc().GetWallNs()
