@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -441,10 +442,10 @@ func runMain() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) > 1 && os.Args[1] == "compact-graph-store" {
-		return compactGraphStore(ctx, os.Args[2:], os.Stdout)
+		return compactGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
 	}
 	if len(os.Args) > 1 && os.Args[1] == "restore-graph-store" {
-		return restoreGraphStore(ctx, os.Args[2:], os.Stdout)
+		return restoreGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
 	}
 	if len(os.Args) > 1 && os.Args[1] == "provision-security" {
 		return provisionSecurity(ctx, os.Args[2:], os.Stdout)

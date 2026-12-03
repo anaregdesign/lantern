@@ -14,6 +14,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
@@ -46,7 +47,7 @@ func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := durableRuntimeTestConfig("")
 	runtime, executor := openTarpReceiptTestRuntime(t, filepath.Join(dir, "graph"), cfg, true)
-	derived, err := openTarpSearchStore(ctx, filepath.Join(dir, "search"))
+	derived, err := tarp.OpenContext(ctx, filepath.Join(dir, "search"), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +287,7 @@ func checkTarpSearchGracefulClose(t *testing.T, committed bool) {
 		return project(keyName, v)
 	}
 	put("docs:alpha", "original")
-	derived, err := openTarpSearchStore(ctx, indexDir)
+	derived, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +304,7 @@ func checkTarpSearchGracefulClose(t *testing.T, committed bool) {
 	}
 	old := runtime.tarp.diskSearch.base.Load()
 	put(key, "addedword")
-	runtime.startSearchWorker(derived, config, id, indexDir, time.Millisecond, 12*time.Second)
+	runtime.startSearchWorker(derived, config, id, indexDir, searchStorageOptions(t), time.Millisecond, 12*time.Second)
 	canceled, signalCanceled := gate()
 	oldCancel := runtime.tarp.searchRefresh.cancel
 	runtime.tarp.searchRefresh.cancel = func() {
@@ -362,7 +363,7 @@ func checkTarpSearchGracefulClose(t *testing.T, committed bool) {
 
 	reopened, public := openTarpTestRuntime(t, graphDir, 16)
 	public.WithSearchLimits(SearchLimits{Enabled: true})
-	after, err := openTarpSearchStore(ctx, indexDir)
+	after, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,5 +763,61 @@ func TestTarpSearchRefreshRetriesInterruptedReplacementAfterSidecarLoss(t *testi
 	if err != nil || result.BackendError != nil || len(result.Hits) != 1 ||
 		result.Hits[0].GetKey() != "docs:kept" || result.Hits[0].GetVertex().GetString_() != "retained" {
 		t.Fatalf("recovered Search lost the authoritative vertex: %+v %v", result, err)
+	}
+}
+
+func searchStorageOptions(t *testing.T) tarp.Options {
+	t.Helper()
+	options, err := (tarpstorage.Budgets{}).SearchOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return options
+}
+
+func TestSearchTarpBudgetAppliesToInitialAndDeferredOpen(t *testing.T) {
+	for _, mode := range []string{"initial", "deferred"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			runtime, _ := openTarpTestRuntime(t, t.TempDir(), 16)
+			project := func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }
+			indexDir := filepath.Join(t.TempDir(), "index")
+			budgets := tarpstorage.Budgets{ValueCacheBytes: 6 << 20, BTreeMemoryBytes: 2 << 20}
+			if err := runtime.StartDiskSearchWithBudgets(ctx, indexDir, false, search.SearchAnalysisLimits{}, project,
+				tarpstorage.Budgets{ValueCacheBytes: 1}); !errors.Is(err, tarp.ErrInvalidOptions) {
+				t.Fatalf("invalid startup budget = %v", err)
+			}
+			var blocker *tarp.DB
+			if mode == "deferred" {
+				var err error
+				blocker, err = tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = blocker.Close() })
+			}
+			if err := runtime.StartDiskSearchWithBudgets(ctx, indexDir, false, search.SearchAnalysisLimits{}, project, budgets); err != nil {
+				t.Fatal(err)
+			}
+			worker := runtime.tarp.searchRefresh
+			worker.stop()
+			if blocker != nil {
+				if worker.derived != nil {
+					t.Fatal("startup opened the locked Search store")
+				}
+				if err := blocker.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := worker.refreshWithin(ctx, ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if worker.derived == nil {
+				t.Fatal("Search store was not opened")
+			}
+			if got := worker.derived.Stats().ValueCache.LimitBytes; got != uint64(budgets.ValueCacheBytes) {
+				t.Fatalf("effective Search cache budget = %d, want %d", got, budgets.ValueCacheBytes)
+			}
+		})
 	}
 }

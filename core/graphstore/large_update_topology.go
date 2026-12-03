@@ -35,7 +35,7 @@ func (p *rowUpdate) finishSpilledTopology(ctx context.Context, snap *tarp.Snapsh
 		increase = 1 << iota
 		incoming
 	)
-	deltas := rowrun.New(ctx, planDir, storageOptions().MaxRecordBytes)
+	deltas := rowrun.New(ctx, planDir, maxRecordBytes)
 	defer func() { result = errors.Join(result, deltas.Close()) }()
 	var stats, initial TopologyStats
 	var loaded bool

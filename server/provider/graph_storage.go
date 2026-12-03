@@ -26,7 +26,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	if replication.nodeIDExplicit {
 		expected = replication.NodeID
 	}
-	open := graphstore.Open
+	open := graphstore.OpenWithBudgets
 	switch receipt.Mode {
 	case ReceiptModeFresh:
 		if backups.RestoreRequired {
@@ -36,16 +36,16 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		// A self-consistent old backup cannot prove that the same receipt
 		// epoch acknowledged no later writes. Operators restore a witnessed
 		// final cut explicitly before restarting a missing node.
-		open = graphstore.OpenExisting
+		open = graphstore.OpenExistingWithBudgets
 	case ReceiptModeGraphOnly:
-		if err := backup.RestoreGraphStoreOnStartup(ctx, dir, expected, backups); err != nil {
+		if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets); err != nil {
 			return nil, err
 		}
 		if backups.RestoreRequired {
-			open = graphstore.OpenExisting
+			open = graphstore.OpenExistingWithBudgets
 		}
 	}
-	db, err := open(ctx, dir, expected)
+	db, err := open(ctx, dir, expected, cacheConfig.TarpBudgets)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +60,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		if cacheConfig.namespaceFormat != "" {
 			project = namespacedVertexSearchDocument
 		}
-		if err := rt.StartDiskSearch(ctx, dir+".search", search.Positions, search.AnalysisLimits, project); err != nil {
+		if err := rt.StartDiskSearchWithBudgets(ctx, dir+".search", search.Positions, search.AnalysisLimits, project, search.TarpBudgets); err != nil {
 			return nil, errors.Join(fmt.Errorf("open Tarp Search: %w", err), rt.Close())
 		}
 	} else if err := rt.ClearDiskSearchSelection(ctx); err != nil {

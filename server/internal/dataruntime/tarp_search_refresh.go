@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
@@ -17,10 +18,11 @@ import (
 // tarpSearchRefresh owns the derived database for one selected Graph
 // runtime. Only this worker advances, builds, or retires bases.
 type tarpSearchRefresh struct {
-	relay     *tarpRelay
-	derived   *tarp.DB
-	config    tarpSearchStartup
-	directory string
+	relay          *tarpRelay
+	derived        *tarp.DB
+	config         tarpSearchStartup
+	directory      string
+	storageOptions tarp.Options
 
 	active       uint64
 	pending      uint64                      // one unconfirmed build or obsolete base awaiting proof
@@ -34,8 +36,17 @@ type tarpSearchRefresh struct {
 
 // StartDiskSearch opens the owned derived index before request admission.
 func (r *ServingRuntime) StartDiskSearch(ctx context.Context, directory string, positions bool, limits search.SearchAnalysisLimits, project func(string, *pb.Vertex) search.Document) error {
+	return r.StartDiskSearchWithBudgets(ctx, directory, positions, limits, project, tarpstorage.Budgets{})
+}
+
+// StartDiskSearchWithBudgets applies the same options on startup and deferred open.
+func (r *ServingRuntime) StartDiskSearchWithBudgets(ctx context.Context, directory string, positions bool, limits search.SearchAnalysisLimits, project func(string, *pb.Vertex) search.Document, budgets tarpstorage.Budgets) error {
 	if r == nil || r.tarp == nil || r.tarp.searchRefresh != nil || r.closed.Load() {
 		return errTarpSearchCut
+	}
+	storageOptions, err := budgets.SearchOptions()
+	if err != nil {
+		return err
 	}
 	if err := r.tarp.ensureTarpSearchSource(ctx); err != nil {
 		return err
@@ -57,7 +68,7 @@ func (r *ServingRuntime) StartDiskSearch(ctx context.Context, directory string, 
 	}
 	const startupAttempt = 2 * time.Second
 	startupCtx, cancel := context.WithTimeout(ctx, startupAttempt)
-	derived, err := openTarpSearchStore(startupCtx, directory)
+	derived, err := tarp.OpenContext(startupCtx, directory, storageOptions)
 	var id uint64
 	if err == nil {
 		id, err = r.tarp.openDiskSearch(startupCtx, derived, config)
@@ -79,15 +90,8 @@ func (r *ServingRuntime) StartDiskSearch(ctx context.Context, directory string, 
 		r.tarp.trackSearch = true
 	}
 	r.tarp.diskAdmission = true
-	r.startSearchWorker(derived, config, id, directory, 50*time.Millisecond, startupAttempt)
+	r.startSearchWorker(derived, config, id, directory, storageOptions, 50*time.Millisecond, startupAttempt)
 	return nil
-}
-
-func openTarpSearchStore(ctx context.Context, directory string) (*tarp.DB, error) {
-	return tarp.OpenContext(ctx, directory, tarp.Options{
-		OpenValidation: tarp.Indexed,
-		MaxRecordBytes: 4 << 20,
-	})
 }
 
 // startOwnedDiskSearch takes ownership of derived only on success. Call before
@@ -102,15 +106,15 @@ func (r *ServingRuntime) startOwnedDiskSearch(ctx context.Context, derived *tarp
 	if err != nil {
 		return err
 	}
-	r.startSearchWorker(derived, config, id, "", interval, attempt)
+	r.startSearchWorker(derived, config, id, "", tarp.Options{}, interval, attempt)
 	return nil
 }
 
-func (r *ServingRuntime) startSearchWorker(derived *tarp.DB, config tarpSearchStartup, id uint64, directory string, interval, attempt time.Duration) {
+func (r *ServingRuntime) startSearchWorker(derived *tarp.DB, config tarpSearchStartup, id uint64, directory string, storageOptions tarp.Options, interval, attempt time.Duration) {
 	workerCtx, cancel := context.WithCancel(context.Background())
 	worker := &tarpSearchRefresh{
 		relay: r.tarp, derived: derived, config: config, active: id,
-		directory: directory, cancel: cancel, done: make(chan struct{}),
+		directory: directory, storageOptions: storageOptions, cancel: cancel, done: make(chan struct{}),
 	}
 	r.tarp.searchRefresh = worker
 	go worker.run(workerCtx, interval, attempt)
@@ -195,7 +199,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	}
 	if w.derived == nil {
 		var err error
-		w.derived, err = openTarpSearchStore(rebuildCtx, w.directory)
+		w.derived, err = tarp.OpenContext(rebuildCtx, w.directory, w.storageOptions)
 		if err != nil {
 			return err
 		}
