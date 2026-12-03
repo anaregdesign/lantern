@@ -60,8 +60,11 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
             if phase == "test":
                 command += ["-race", "-shuffle=on", "-coverpkg=./...",
                             "-covermode=atomic", f"-coverprofile={coverage / (slug + '.out')}"]
-                # The full Server security suite can exceed Go's default under hosted load.
-                if module == "server":
+                # Root integrates the normal-build child and controlled OFF
+                # lifecycle. Its package timeout also covers the other
+                # shuffled integration cases. Give it the existing Server
+                # envelope and keep each fixture's own deadline.
+                if module in (".", "server"):
                     command.append("-timeout=15m")
             command += ["./..."]
             log = coverage / f"{slug}-{phase}.log"
