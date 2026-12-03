@@ -13,6 +13,15 @@ directory using the stored node identity. Keep an independent persistent
 volume for each node. A backup volume can hold recovery points from multiple
 nodes if each producer uses its own `LANTERN_BACKUP_INSTANCE_ID`.
 
+Use the same [Graph Tarp budgets](env.md) for serving,
+`restore-graph-store`, and `compact-graph-store`. Restore checks value-cache
+admission for the destination and verifies the restored image with a Full open.
+The derived Search store has independent budgets and is rebuilt from the
+selected Graph as needed. In both stores, zero selects the Tarp defaults.
+These settings bound logical cache charges and B+tree workspace. Size process
+and container limits separately for in-flight work, runtime overhead and the
+filesystem page cache.
+
 A Vertex row's key identifies the Vertex. Its header carries the absolute
 expiration and causal HLC. The small TTL projection copies this header in
 the same commit so endpoint checks can skip the payload. An explicit Vertex
@@ -99,7 +108,12 @@ just restored from a recovery point. Receipt restart requires an
 existing data directory, including one explicitly restored as described above.
 
 Public `BackupSnapshot` and `lantern-cli dump` export the authorized logical
-graph. Keep private graph storage recovery points accessible only to operators.
+graph. Each Server process admits up to two concurrent logical exports on its
+Tarp graph. Each export keeps its slot until it closes its read cut, including
+on cancellation or a send error. When both slots are occupied, the Server
+immediately returns `ResourceExhausted` before sending any records. Retry the
+entire export after a slot is available.
+Keep private graph storage recovery points accessible only to operators.
 
 ## Configuration
 

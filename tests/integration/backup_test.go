@@ -164,6 +164,51 @@ func TestBackupSnapshot_ImplicitEndpoints_E2E(t *testing.T) {
 	}
 }
 
+func TestBackupSnapshot_ProductionStoredAdmission_RealConnectWire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cfg := productionOFFBackupConfig(t, t.TempDir())
+	_, svc, _ := productionOFFBackupper(t, cfg, io.Discard)
+	srv := newConnectTestServer(t, svc, nil)
+	raw := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)
+	put := func(key string) {
+		t.Helper()
+		if _, err := raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("before")
+	// Pause two calls at the first frame, after they have taken their cuts.
+	backup := svc.Public().BackupSnapshot
+	resumeFirst := pinNativeSnapshotBackup(t, ctx, backup)
+	resumeSecond := pinNativeSnapshotBackup(t, ctx, backup)
+	stream, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
+	if err == nil {
+		defer func() { _ = stream.Close() }()
+		if stream.Receive() {
+			t.Fatal("saturated wire backup emitted a record")
+		}
+		err = stream.Err()
+	}
+	if connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("saturated wire backup = %v, want ResourceExhausted", err)
+	}
+
+	put("after")
+	checkOldCut := func(frames []*pb.BackupSnapshotResponse) {
+		t.Helper()
+		if len(frames) != 1 || frames[0].GetVertex().GetKey() != "before" {
+			t.Fatalf("paused backup changed its pinned cut: %v", frames)
+		}
+	}
+	checkOldCut(resumeFirst())
+	vertices, edges := drainBackup(t, ctx, raw, &pb.BackupSnapshotRequest{})
+	if len(vertices) != 2 || vertices["before"] == nil || vertices["after"] == nil || len(edges) != 0 {
+		t.Fatalf("fresh wire backup did not reuse the released slot: vertices=%v edges=%v", vertices, edges)
+	}
+	checkOldCut(resumeSecond())
+}
+
 // drainBackup runs BackupSnapshot to completion and returns the streamed
 // vertices (by key) and folded edges (by "tail->head").
 func drainBackup(t *testing.T, ctx context.Context, raw graphv1connect.LanternServiceClient, req *pb.BackupSnapshotRequest) (map[string]*pb.Vertex, map[string]*pb.Edge) {

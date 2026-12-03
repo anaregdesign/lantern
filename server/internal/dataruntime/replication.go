@@ -561,21 +561,10 @@ func (s *Replication) loggerOrDefault() *slog.Logger {
 	return slog.Default()
 }
 
-// Snapshot produces the private replication Snapshot stream.
-//
-// Flow:
-//  1. GRAPH_ONLY_V1 captures the per-origin/local-log cutoffs, cutoff_hlc,
-//     causal floors, vertices, and edges in one Snapshot cut.
-//  2. An explicitly configured RECEIPT producer instead calls its
-//     executor-owned source once and preflights the complete detached receipt,
-//     graph, clock, and cutoff image before sending anything.
-//  3. Send SnapshotHeader first, each owned body frame in phase order, and a
-//     counted SnapshotFooter last. No commit gate is held while sending.
-//
-// The implementation deliberately materialises the snapshot in memory.
-// Replication bootstrap is bounded (one peer per call, infrequent), so
-// the O(N+E) memory overhead is acceptable. True streaming is a follow-up
-// once the snapshot path is wired end-to-end.
+// Snapshot produces the private replication stream. Native GraphOnly and
+// Receipt profiles stream from a pinned Tarp cut. Standalone profiles capture
+// detached state. Both send the header before the ordered body and counted
+// footer, and release the publication gate before network delivery.
 func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, stream Sender[pb.SnapshotResponse]) error {
 	reserveTail, metadata, err := s.snapshotTailRequest(ctx)
 	if err != nil {

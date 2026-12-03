@@ -18,7 +18,7 @@ func (f *Failover) AddEdge(ctx context.Context, tail, head string, weight float3
 func (f *Failover) AddEdgeAt(ctx context.Context, tail, head string, weight float32, expiration time.Time) (float32, error) {
 	ids := f.nextContribIDs(1)
 	var effective float32
-	err := f.call(ctx, "AddEdgeAt", func(l failoverNode) error {
+	err := f.call(ctx, "AddEdgeAt", func(l *Lantern) error {
 		w, e := l.addEdgeAtWithIDs(ctx, tail, head, weight, expiration, ids)
 		effective = w
 		return e
@@ -33,7 +33,7 @@ func (f *Failover) AddEdgeAt(ctx context.Context, tail, head string, weight floa
 func (f *Failover) AddEdges(ctx context.Context, inputs []EdgeInput) ([]float32, error) {
 	ids := f.nextContribIDs(len(inputs))
 	var effective []float32
-	err := f.call(ctx, "AddEdges", func(l failoverNode) error {
+	err := f.call(ctx, "AddEdges", func(l *Lantern) error {
 		w, e := l.addEdgesWithIDs(ctx, inputs, ids)
 		effective = w
 		return e
@@ -53,7 +53,7 @@ func (f *Failover) AddEdgesWithIDs(ctx context.Context, inputs []EdgeAddInput) (
 		return []float32{}, nil
 	}
 	var effective []float32
-	err = f.call(ctx, "AddEdgesWithIDs", func(node failoverNode) error {
+	err = f.call(ctx, "AddEdgesWithIDs", func(node *Lantern) error {
 		var callErr error
 		effective, callErr = node.addEdgesWithIDs(ctx, edges, ids)
 		return callErr
@@ -97,7 +97,7 @@ func (f *Failover) AddDecayingEdge(ctx context.Context, tail, head string, opts 
 	}
 	ids := f.nextContribIDs(len(inputs))
 	var effective []float32
-	err = f.call(ctx, "AddDecayingEdge", func(l failoverNode) error {
+	err = f.call(ctx, "AddDecayingEdge", func(l *Lantern) error {
 		w, e := l.addEdgesWithIDs(ctx, inputs, ids)
 		effective = w
 		return e
@@ -132,7 +132,7 @@ func (f *Failover) PutEdge(ctx context.Context, tail, head string, weight float3
 
 func (f *Failover) putEdgeAt(ctx context.Context, method, tail, head string, weight float32, expiration time.Time, initiallyLive bool) (PutOutcome, error) {
 	var outcome PutOutcome
-	err := f.call(ctx, method, func(l failoverNode) error {
+	err := f.call(ctx, method, func(l *Lantern) error {
 		var err error
 		outcome, err = l.PutEdgeAt(ctx, tail, head, weight, expiration)
 		return err
@@ -151,7 +151,7 @@ func (f *Failover) PutEdgeAt(ctx context.Context, tail, head string, weight floa
 func (f *Failover) PutEdges(ctx context.Context, inputs []EdgeInput) ([]EdgePutResult, error) {
 	initiallyLive := edgeInitialLiveness(inputs, f.now())
 	var results []EdgePutResult
-	err := f.call(ctx, "PutEdges", func(l failoverNode) error {
+	err := f.call(ctx, "PutEdges", func(l *Lantern) error {
 		var err error
 		results, err = l.PutEdges(ctx, inputs)
 		return err
@@ -163,7 +163,7 @@ func (f *Failover) PutEdges(ctx context.Context, inputs []EdgeInput) ([]EdgePutR
 // ErrUnavailable.
 func (f *Failover) GetEdge(ctx context.Context, tail, head string) (*Edge, error) {
 	var out *Edge
-	err := f.call(ctx, "GetEdge", func(l failoverNode) error {
+	err := f.call(ctx, "GetEdge", func(l *Lantern) error {
 		e, ie := l.GetEdge(ctx, tail, head)
 		out = e
 		return ie
@@ -174,7 +174,7 @@ func (f *Failover) GetEdge(ctx context.Context, tail, head string) (*Edge, error
 // GetEdges forwards to the current endpoint's GetEdges, failing over on
 // ErrUnavailable.
 func (f *Failover) GetEdges(ctx context.Context, refs []EdgeRef) (found []*Edge, missing []EdgeRef, err error) {
-	e := f.call(ctx, "GetEdges", func(l failoverNode) error {
+	e := f.call(ctx, "GetEdges", func(l *Lantern) error {
 		var ie error
 		found, missing, ie = l.GetEdges(ctx, refs)
 		return ie
@@ -186,7 +186,7 @@ func (f *Failover) GetEdges(ctx context.Context, refs []EdgeRef) (found []*Edge,
 // ErrUnavailable. As with ScanVertices the cursor is a shared-keyspace
 // radix position, so a mid-scan rotation resumes correctly.
 func (f *Failover) ScanEdges(ctx context.Context, opts ...EdgeScanOption) (edges []*Edge, nextCursor []byte, err error) {
-	e := f.call(ctx, "ScanEdges", func(l failoverNode) error {
+	e := f.call(ctx, "ScanEdges", func(l *Lantern) error {
 		var ie error
 		edges, nextCursor, ie = l.ScanEdges(ctx, opts...)
 		return ie
@@ -198,7 +198,7 @@ func (f *Failover) ScanEdges(ctx context.Context, opts ...EdgeScanOption) (edges
 // delete the next capped set of edges.
 func (f *Failover) DeleteEdgesByPrefix(ctx context.Context, opts ...DeleteEdgesByPrefixOption) (uint64, error) {
 	var deleted uint64
-	err := f.call(ctx, "DeleteEdgesByPrefix", func(l failoverNode) error {
+	err := f.call(ctx, "DeleteEdgesByPrefix", func(l *Lantern) error {
 		d, e := l.DeleteEdgesByPrefix(ctx, opts...)
 		deleted = d
 		return e
@@ -210,7 +210,7 @@ func (f *Failover) DeleteEdgesByPrefix(ctx context.Context, opts ...DeleteEdgesB
 // leaves the original existed result unknown and is never replayed.
 func (f *Failover) DeleteEdge(ctx context.Context, tail, head string) (bool, error) {
 	var existed bool
-	err := f.call(ctx, "DeleteEdge", func(l failoverNode) error {
+	err := f.call(ctx, "DeleteEdge", func(l *Lantern) error {
 		b, e := l.DeleteEdge(ctx, tail, head)
 		existed = b
 		return e
@@ -222,7 +222,7 @@ func (f *Failover) DeleteEdge(ctx context.Context, tail, head string) (bool, err
 // unavailable response leaves the current chunk's result unknown.
 func (f *Failover) DeleteEdges(ctx context.Context, refs []EdgeRef) (int, error) {
 	var deleted int
-	err := f.call(ctx, "DeleteEdges", func(l failoverNode) error {
+	err := f.call(ctx, "DeleteEdges", func(l *Lantern) error {
 		d, e := l.DeleteEdges(ctx, refs)
 		deleted = d
 		return e
@@ -242,7 +242,7 @@ func (f *Failover) DeleteEdgeContributions(ctx context.Context, refs []EdgeContr
 	}
 	var existed []bool
 	var deleted int
-	err := f.call(ctx, "DeleteEdgeContributions", func(node failoverNode) error {
+	err := f.call(ctx, "DeleteEdgeContributions", func(node *Lantern) error {
 		var callErr error
 		existed, deleted, callErr = node.DeleteEdgeContributions(ctx, refs)
 		return callErr

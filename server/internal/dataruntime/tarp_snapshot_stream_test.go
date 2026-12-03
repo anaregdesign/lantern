@@ -1,7 +1,9 @@
 package dataruntime
 
 import (
+	"context"
 	"encoding/hex"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -209,5 +211,76 @@ func TestNativeSnapshotOriginHeaderUsesThePinnedPublishedRows(t *testing.T) {
 	refused := &replicationSnapshotRecorder{}
 	if err := producer.Snapshot(ctx, request, refused); connect.CodeOf(err) != connect.CodeDataLoss || len(refused.frames) != 0 {
 		t.Fatalf("uncertified origin table emitted %d frames, err=%v", len(refused.frames), err)
+	}
+}
+
+func TestTarpSnapshotBoundsNativeCutsBeforeSending(t *testing.T) {
+	for _, format := range []pb.SnapshotFormat{pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT} {
+		t.Run(format.String(), func(t *testing.T) {
+			var runtime *ServingRuntime
+			var executor *Executor
+			if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+				cfg := durableRuntimeTestConfig("")
+				cfg.BaselineCodec = &receiptBaselineTestCodec{}
+				runtime, executor = openTarpReceiptTestRuntime(t, t.TempDir(), cfg, true)
+			} else {
+				runtime, executor = openTarpTestRuntime(t, t.TempDir(), 8)
+			}
+			replication := runtime.Replication()
+			request := &pb.SnapshotRequest{RequiredFormat: format}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			entered := make(chan struct{}, 2)
+			finish := make(chan struct{})
+			sendErr := errors.New("delivery failed")
+			done := make(chan error, 2)
+			for _, end := range []error{nil, sendErr} {
+				go func() {
+					sender := &replicationSnapshotRecorder{onSend: func(frame *pb.SnapshotResponse) error {
+						if frame.GetHeader() == nil {
+							return nil
+						}
+						entered <- struct{}{}
+						select {
+						case <-finish:
+							return end
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}}
+					done <- replication.Snapshot(ctx, request, sender)
+				}()
+			}
+			for range 2 {
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("Snapshot did not reach the first send")
+				}
+			}
+			rejected := &replicationSnapshotRecorder{}
+			if err := replication.Snapshot(ctx, request, rejected); connect.CodeOf(err) != connect.CodeResourceExhausted || len(rejected.frames) != 0 {
+				t.Errorf("saturated Snapshot sent %d frames, err=%v", len(rejected.frames), err)
+			}
+			if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "new-vertex"}}); err != nil {
+				t.Errorf("foreground write blocked by pinned Snapshot: %v", err)
+			}
+			close(finish)
+			var failed int
+			for range 2 {
+				if err := <-done; errors.Is(err, sendErr) {
+					failed++
+				} else if err != nil {
+					t.Errorf("Snapshot ended with %v", err)
+				}
+			}
+			if failed != 1 || runtime.activeSnapshots.Load() != 0 {
+				t.Fatalf("completion: failed=%d active=%d", failed, runtime.activeSnapshots.Load())
+			}
+			next := &replicationSnapshotRecorder{}
+			if err := replication.Snapshot(ctx, request, next); err != nil || len(next.frames) == 0 || next.frames[len(next.frames)-1].GetFooter() == nil {
+				t.Fatalf("next Snapshot: %d frames, err=%v", len(next.frames), err)
+			}
+		})
 	}
 }

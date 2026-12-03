@@ -16,9 +16,13 @@ to ordered row lookups, scans, and edits.
   primary and incoming Edge rows on one pinned cut.
   [Stored topology](internal/topology/)
 
-GraphStore uses Tarp, the shared TTL rule from Cache, logical Edge identities
+GraphStore uses the [Tarp storage options](../storage/tarp/) with Full
+validation on open. When restoring with explicit budgets, use the same budgets
+for the destination open. GraphStore also uses the shared TTL rule from Cache, logical Edge identities
 and folds from Graph, and causal timestamps from HLC. GraphCache orchestrates
 live mutation admission and residency above the durable APIs. Server storage,
-backup, and replication consume pinned views through these APIs.
+backup, and replication consume pinned views through these APIs. Public Edge
+reads and stored logical Backup fold through the certified Source order, with
+bounded Source processing on the pinned cut.
 [Cache](../cache/) [Graph](../graph/) [HLC](../hlc/)
 [GraphCache](../graphcache/) [Graph package boundaries](../README.md#graph-package-boundaries)

@@ -9,10 +9,13 @@ import (
 	"io"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/internal/config"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
-func restoreGraphStore(ctx context.Context, args []string, out io.Writer) error {
+func restoreGraphStore(ctx context.Context, args []string, out io.Writer, environment []string) error {
 	flags := flag.NewFlagSet("restore-graph-store", flag.ContinueOnError)
 	flags.SetOutput(out)
 	source := flags.String("source", "", "private recovery point directory")
@@ -41,9 +44,26 @@ func restoreGraphStore(ctx context.Context, args []string, out io.Writer) error 
 		}
 		node = hlc.NodeID(id)
 	}
-	if err := backup.RestoreGraphStore(ctx, *source, *target, *instance, node, [32]byte(hash)); err != nil {
+	budgets, err := graphCommandBudgets(environment)
+	if err != nil {
+		return err
+	}
+	if err := backup.RestoreGraphStoreWithBudgets(ctx, *source, *target, *instance, node, [32]byte(hash), budgets); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(out, "Restored and verified private graph storage.")
 	return err
+}
+
+func graphCommandBudgets(environment []string) (tarpstorage.Budgets, error) {
+	reader := envconfig.NewReader(environment)
+	budgets := config.ReadGraphTarpBudgets(reader)
+	if findings := reader.Findings(); len(findings) != 0 {
+		finding := findings[0]
+		return tarpstorage.Budgets{}, fmt.Errorf("%s: %s", finding.Key, finding.Reason)
+	}
+	if _, err := budgets.GraphOptions(); err != nil {
+		return tarpstorage.Budgets{}, fmt.Errorf("%s / %s: %w", envconfig.GraphTarpBTreeBudget.Key(), envconfig.GraphTarpValueBudget.Key(), err)
+	}
+	return budgets, nil
 }

@@ -775,6 +775,8 @@ func (s *Executor) appendPreparedLocalMutationLocked(effect mutationlog.Mutation
 	return s.appendLocalGraphWALLocked(effect, nil, nil)
 }
 
+var errLocalMutationOriginGap = errors.New("local mutation origin is not contiguous")
+
 func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writer *localVertexWALWriter, release func(mutationlog.Entry)) error {
 	mutation, err := graphEffectMutation(effect)
 	if err != nil {
@@ -783,15 +785,27 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 	origin := s.clock.NodeID()
 	ts := hlcFromProto(mutation.GetHlc())
 	if writer == nil {
-		err = s.appendGraphLog(effect, ts)
+		if err := s.appendGraphLog(effect, ts); err != nil {
+			return err
+		}
+		if !s.origins.Record(origin, mutation.GetSeq(), ts) {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
+		}
 	} else {
-		err = s.commitLocalVertexWALLocked(effect, ts, writer, release)
-	}
-	if err != nil {
-		return err
-	}
-	if !s.origins.Record(origin, mutation.GetSeq(), ts) {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
+		originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
+		if !ok {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x, seq %d", errLocalMutationOriginGap, origin, mutation.GetSeq()))
+		}
+		defer originStage.Abort()
+		err := s.commitLocalVertexWALLocked(effect, ts, writer, func(entry mutationlog.Entry) {
+			if release != nil {
+				release(entry)
+			}
+			originStage.Commit()
+		})
+		if err != nil {
+			return err
+		}
 	}
 	if s.onAppend != nil {
 		s.onAppend()

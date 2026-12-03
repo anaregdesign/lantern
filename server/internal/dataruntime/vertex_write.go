@@ -404,26 +404,11 @@ func (w *localVertexWALWriter) StorageApplicationTime() time.Time {
 func (s *Executor) commitLocalVertexWALLocked(
 	effect mutationlog.MutationOp, ts hlc.Timestamp, writer *localVertexWALWriter, release func(mutationlog.Entry),
 ) error {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			s.markReceiptCommitFaultLocked()
-			panic(recovered)
-		}
-	}()
-	relay := s.runtime.tarp
 	var window graphstore.RowApplyWindow
 	if !writer.repairing && writer.requiresSearchAdmission() {
-		window = s.replicationCutMu.priorGraphApplyWindow(relay.db)
+		window = s.replicationCutMu.priorGraphApplyWindow(s.runtime.tarp.db)
 	}
-	_, err := s.log.CommitPrepared(effect, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
-		if wal != relay || !writer.matches(entry.Op) {
-			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged Vertex publication requires the original Tarp owner and operation")}
-		}
-		return relay.writeWithApplyWindow(entry, writer, window)
-	}, release)
-	if stagedPublicationRequiresRecovery(err) {
-		s.markReceiptCommitFaultLocked()
-	}
+	_, err := s.commitStagedMutationLocked(effect, ts, writer, window, release)
 	return err
 }
 
@@ -754,6 +739,9 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		released = true
 	})
 	if err != nil {
+		if errors.Is(err, errLocalMutationOriginGap) {
+			return err
+		}
 		if released {
 			// The write is durable and must not enter append-only repair.
 			s.markReceiptCommitFaultLocked()

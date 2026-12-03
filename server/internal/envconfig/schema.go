@@ -54,6 +54,8 @@ var (
 	GraphSnapshotSpoolDir           = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR", "", (*Reader).String)
 	GraphSnapshotSpoolMaxDiskBytes  = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES", "0", (*Reader).String)
 	GraphSnapshotSpoolMaxFrameBytes = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES", "0", (*Reader).String)
+	GraphTarpBTreeBudget            = setting[int]("LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES", 0, (*Reader).Int)
+	GraphTarpValueBudget            = setting[int]("LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES", 0, (*Reader).Int)
 	IlluminateMaxK                  = setting[int]("LANTERN_ILLUMINATE_MAX_K", 1024, (*Reader).Int)
 	IlluminateMaxStep               = setting[int]("LANTERN_ILLUMINATE_MAX_STEP", 16, (*Reader).Int)
 	LLMAPIKey                       = setting[string]("LANTERN_LLM_API_KEY", "", (*Reader).String)
@@ -138,6 +140,8 @@ var (
 	SearchMaxSessionBytes           = setting[int]("LANTERN_SEARCH_MAX_SESSION_BYTES", 64<<20, (*Reader).Int)
 	SearchMaxSessionHits            = setting[int]("LANTERN_SEARCH_MAX_SESSION_HITS", 10_000, (*Reader).Int)
 	SearchPositions                 = setting[bool]("LANTERN_SEARCH_POSITIONS", true, (*Reader).Bool)
+	SearchTarpBTreeBudget           = setting[int]("LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES", 0, (*Reader).Int)
+	SearchTarpValueBudget           = setting[int]("LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES", 0, (*Reader).Int)
 	SearchTimeoutMS                 = setting[int]("LANTERN_SEARCH_TIMEOUT_MS", 5000, (*Reader).Int)
 	ShutdownTimeoutSeconds          = setting[int]("LANTERN_SHUTDOWN_TIMEOUT_SECONDS", 30, (*Reader).Int)
 	SlowRPCThresholdMS              = setting[int]("LANTERN_SLOW_RPC_THRESHOLD_MS", 500, (*Reader).Int)
@@ -277,6 +281,8 @@ var descriptions = map[string]string{
 	SearchMaxLiveTerms.Key():         "Maximum distinct terms retained across the live search index.",
 	SearchMaxLivePostings.Key():      "Maximum live term-document posting entries.",
 	SearchMaxPositionEntries.Key():   "Maximum live positional entries when search positions are enabled.",
+	SearchTarpBTreeBudget.Key():      "Derived Search Tarp B+tree workspace in bytes. The minimum is 1 MiB. Zero selects the engine default (128 MiB).",
+	SearchTarpValueBudget.Key():      "Derived Search Tarp logical value LRU budget in bytes. The minimum is 4 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB).",
 	SearchCompactionRatio.Key():      "Retained-to-live high-water ratio that triggers index compaction.",
 	SearchCompactionMinRetired.Key(): "Minimum retired term/ordinal slots before ratio-triggered compaction.",
 
@@ -286,6 +292,8 @@ var descriptions = map[string]string{
 	GraphSnapshotSpoolMaxDiskBytes.Key():  "Positive logical disk budget for graph-only Snapshot frame, index, sort and merge files, charged in 4096-byte extents plus 4096 bytes per file including the owner lease. Required with the spool directory; zero/empty settings disable staging only when graph-only HA is disabled. Staged data remains invisible until the active Tarp generation changes.",
 	GraphSnapshotSpoolMaxFrameBytes.Key(): "Positive finite graph-only Snapshot protobuf frame limit, no larger than the configured disk allowance, required with an explicit spool directory and disk budget. Decoded frame, contribution rows and per-frame maps consume additional memory; this is not a whole-heap quota. Independent of public request/send caps.",
 	ReceiptMode.Key():                     "Select graph-only (default), fresh receipt initialization or receipt restart in the node-owned Tarp database. Receipt capability and status become available after runtime, recovery, replication, Snapshot, backup and authentication certification. GetReceiptCapability reports the operations enabled at that endpoint.",
+	GraphTarpBTreeBudget.Key():            "Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
+	GraphTarpValueBudget.Key():            "Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	DataDir.Key():                         "Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory.",
 	ReceiptEpoch.Key():                    "Nonzero 32-hex-character deployment epoch required by fresh/restart mode and immutable for restart.",
 	ReceiptRetention.Key():                "Receipt retention policy required by fresh/restart mode: a millisecond-aligned Go duration from 1h through 720h, immutable for restart.",
