@@ -1069,11 +1069,9 @@ func TestGraphOnlyEdgePrefixDeleteChecksPendingCandidateOrder(t *testing.T) {
 					var attempts int
 					rt.tarp.stage = func(ctx context.Context, gen uint64, view *tarp.Snapshot, b graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 						attempts++
-						if tc.bounded {
-							_, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex])
-							if (policy.ttl != 0) != staged || policy.ttl == 0 && !keys.EdgeRemovals.HasWriteScope() {
-								t.Fatalf("proved window lost its typed writer: %T %+v", writer, keys)
-							}
+						if tc.bounded && (writer != nil || !keys.EdgeRemovals.HasWriteScope() ||
+							!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{{Tail: tail, Head: committedHead}})) {
+							t.Fatalf("proved window lost its exact applied writer: %T %+v", writer, keys)
 						}
 						return write(ctx, gen, view, b, keys, writer)
 					}
