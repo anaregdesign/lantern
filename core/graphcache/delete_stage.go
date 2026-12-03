@@ -25,7 +25,7 @@ type stagedEdgeDelete[S comparable, T any] struct {
 	applied          bool
 	stored           *storedEdgeDeletes[S]
 	storedProjection bool
-	topology         map[S]storedEdgeDeleteDegree
+	topology         terminalEdgeTopology[S]
 	fallback         AppliedEdgeRemovals[S]
 	certifiedFloors  bool
 }

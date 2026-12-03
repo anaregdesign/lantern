@@ -603,9 +603,10 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, generation uint64, key graphstore.EdgeKey[S], now time.Time) (structuralEdgeExpiry, error) {
 	var reason structuralEdgeExpiry
 	var retirement edgeCausalOverlay
+	var topology terminalEdgeTopology[S]
 	rows := c.storage.rows
 	prepare := func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
-		reason = structuralEdgeLive
+		reason, topology = structuralEdgeLive, nil
 		if gen != generation {
 			return nil
 		}
@@ -625,6 +626,10 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 			return err
 		}
 		retirement, err = c.edgeExpiryOverlayLocked(effect, false)
+		if err != nil || !retirement.before.present {
+			return err
+		}
+		topology, err = c.readTerminalEdgeTopology(ctx, snap, gen, slices.Values([]graphstore.EdgeKey[S]{key}))
 		return err
 	}
 	expected := c.appliedEdgeTombstoneWitness()
@@ -639,7 +644,7 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		return structuralEdgeLive, c.onlineStorageError(ctx, err)
 	}
 	if reason != structuralEdgeLive {
-		if err := c.installEdgeExpiryLocked(EdgeKey[S](key), retirement); err != nil {
+		if err := c.installEdgeExpiryLocked(EdgeKey[S](key), retirement, topology); err != nil {
 			return structuralEdgeLive, c.storage.fence(err)
 		}
 	}
@@ -888,7 +893,7 @@ func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(effects []graphstore.E
 		if err != nil {
 			return err
 		}
-		if err := c.installEdgeExpiryLocked(EdgeKey[S](effect.Key), retirement); err != nil {
+		if err := c.installEdgeExpiryLocked(EdgeKey[S](effect.Key), retirement, nil); err != nil {
 			return err
 		}
 	}
@@ -945,7 +950,7 @@ func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[
 	return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: after}, nil
 }
 
-func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement edgeCausalOverlay) error {
+func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement edgeCausalOverlay, topology terminalEdgeTopology[S]) error {
 	if !retirement.before.present {
 		if startup := c.storage.startupEdgeFloors; startup != nil {
 			if startup.omittedHeaders == 0 {
@@ -963,8 +968,11 @@ func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement ed
 	if c.storage.startupEdgeFloors == nil {
 		c.applyEdgeCausalOverlayLocked(key, retirement)
 	}
-	c.retireIsolatedStoredEndpointLocked(key.Tail)
-	c.retireIsolatedStoredEndpointLocked(key.Head)
+	for _, endpoint := range [...]S{key.Tail, key.Head} {
+		if topology.permitsRetiringEndpoint(endpoint) {
+			c.retireIsolatedStoredEndpointLocked(endpoint)
+		}
+	}
 	return nil
 }
 

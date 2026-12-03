@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -19,6 +20,16 @@ type storedEdgeDeletes[S comparable] struct {
 type storedEdgeDeleteDegree struct {
 	before  graphstore.TopologyDegree
 	removed graphstore.TopologyDegree
+}
+
+type terminalEdgeTopology[S comparable] map[S]storedEdgeDeleteDegree
+
+func (proof terminalEdgeTopology[S]) permitsRetiringEndpoint(key S) bool {
+	if proof == nil {
+		return true // The caller still checks its complete applied topology.
+	}
+	degree, found := proof[key]
+	return found && degree.before == degree.removed
 }
 
 type storedEdgeDeleteEdit[S comparable] struct {
@@ -44,11 +55,8 @@ func (s *stagedEdgeDelete[S, T]) storageTerminalEdgesPublished() {
 			continue
 		}
 		for _, endpoint := range [...]S{plan.key.Tail, plan.key.Head} {
-			if s.topology != nil {
-				degree, found := s.topology[endpoint]
-				if !found || degree.before != degree.removed {
-					continue
-				}
+			if !s.topology.permitsRetiringEndpoint(endpoint) {
+				continue
 			}
 			if expiry, retired := s.cache.retireIsolatedStoredEndpointLocked(endpoint); retired {
 				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
@@ -145,62 +153,75 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	return s.planStoredDeleteTopology(ctx, view)
 }
 
-// Use the selected topology only for exact terminal changes. Repeated
-// request slots already share a plan and a retained Source keeps its bucket.
-func (s *stagedEdgeDelete[S, T]) planStoredDeleteTopology(ctx context.Context, view *graphstore.ReadView) error {
+// Repeated request slots share a plan and a retained Source keeps its bucket.
+func (s *stagedEdgeDelete[S, T]) planStoredDeleteTopology(ctx context.Context, view *graphstore.ReadView) (err error) {
 	s.storedProjection = true
-	rows, snap, gen := s.cache.storage.rows, view.Snapshot, view.Generation
-	var endpoints map[S]storedEdgeDeleteDegree
-	var stats graphstore.TopologyStats
-	for _, plan := range s.plans {
-		if err := ctx.Err(); err != nil {
-			return err
+	s.topology, err = s.cache.readTerminalEdgeTopology(ctx, view.Snapshot, view.Generation, func(yield func(graphstore.EdgeKey[S]) bool) {
+		for _, plan := range s.plans {
+			if ctx.Err() != nil {
+				return
+			}
+			if plan.causalBefore.present && plan.after == nil && !yield(graphstore.EdgeKey[S](plan.key)) {
+				return
+			}
 		}
-		if !plan.causalBefore.present || plan.after != nil {
-			continue
+	})
+	return err
+}
+
+// Read the exact incoming memberships and only the endpoint degrees
+// affected by these distinct retirements from the caller's selected cut.
+func (c *GraphCache[S, T]) readTerminalEdgeTopology(
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, retired iter.Seq[graphstore.EdgeKey[S]],
+) (terminalEdgeTopology[S], error) {
+	rows := c.storage.rows
+	var endpoints terminalEdgeTopology[S]
+	var stats graphstore.TopologyStats
+	for key := range retired {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if endpoints == nil {
 			var ready bool
 			var err error
 			stats, ready, err = rows.GetTopologyStats(snap, gen)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !ready {
-				if s.cache.storage.topologyRequired {
-					return fmt.Errorf("%w: selected topology lost its completion record", graphstore.ErrInvalidRow)
+				if c.storage.topologyRequired {
+					return nil, fmt.Errorf("%w: selected topology lost its completion record", graphstore.ErrInvalidRow)
 				}
 				// Standalone bindings may stage a Delete before installation.
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			endpoints = make(map[S]storedEdgeDeleteDegree)
+			endpoints = make(terminalEdgeTopology[S])
 		}
-		if err := rows.CheckIncomingEdge(snap, gen, graphstore.EdgeKey[S](plan.key)); err != nil {
-			return err
+		if err := rows.CheckIncomingEdge(snap, gen, key); err != nil {
+			return nil, err
 		}
-		tail := endpoints[plan.key.Tail]
+		tail := endpoints[key.Tail]
 		tail.removed.Out++
-		endpoints[plan.key.Tail] = tail
-		head := endpoints[plan.key.Head]
+		endpoints[key.Tail] = tail
+		head := endpoints[key.Head]
 		head.removed.In++
-		endpoints[plan.key.Head] = head
+		endpoints[key.Head] = head
 	}
 	for key, degree := range endpoints {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		before, err := rows.GetTopologyDegree(snap, gen, key)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if before.In < degree.removed.In || before.Out < degree.removed.Out || before.In > stats.Edges || before.Out > stats.Edges {
-			return fmt.Errorf("%w: terminal Edge edits differ from the selected topology degree", graphstore.ErrInvalidRow)
+			return nil, fmt.Errorf("%w: terminal Edge edits differ from the selected topology degree", graphstore.ErrInvalidRow)
 		}
 		degree.before = before
 		endpoints[key] = degree
 	}
-	s.topology = endpoints
-	return ctx.Err()
+	return endpoints, ctx.Err()
 }
 
 // Recheck the selected projection before a terminal write. The adjacency
