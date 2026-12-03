@@ -338,9 +338,10 @@ func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T)
 			t.Fatal(err)
 		}
 		result, err := selection.selected().Install(ctx, stream)
+		committed, originErr := receiver.CommittedOriginSequence(ctx, sourceID)
 		if err != nil || result.Graph.Vertices != 1 || result.Header.GetCutoffLocalSeq() != seq ||
-			receiver.LocalSeq(sourceID) != seq {
-			t.Fatalf("native provider receipt selection = %+v/%v, receiver seq %d", result, err, receiver.LocalSeq(sourceID))
+			originErr != nil || committed != seq {
+			t.Fatalf("native provider receipt selection = %+v/%v, receiver seq %d/%v", result, err, committed, originErr)
 		}
 	}
 	search(sender, prior, false)

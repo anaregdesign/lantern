@@ -525,9 +525,9 @@ func TestInitializeAppDurableProductionWritesRestart(t *testing.T) {
 		cleanup()
 		t.Fatalf("fresh local origin sequence = %d, want 4", got)
 	}
-	if got := app.svc.LocalSeq(remote); got != 4 {
+	if got, err := app.svc.CommittedOriginSequence(ctx, remote); err != nil || got != 4 {
 		cleanup()
-		t.Fatalf("fresh remote origin sequence = %d, want 4", got)
+		t.Fatalf("fresh remote origin sequence = %d/%v, want 4", got, err)
 	}
 	cleanup()
 
@@ -560,9 +560,9 @@ func TestInitializeAppDurableProductionWritesRestart(t *testing.T) {
 		cleanupRestart()
 		t.Fatalf("restarted local origin sequence = %d, want 4", got)
 	}
-	if got := restarted.svc.LocalSeq(remote); got != 4 {
+	if got, err := restarted.svc.CommittedOriginSequence(ctx, remote); err != nil || got != 4 {
 		cleanupRestart()
-		t.Fatalf("restarted remote origin sequence = %d, want 4", got)
+		t.Fatalf("restarted remote origin sequence = %d/%v, want 4", got, err)
 	}
 	for _, key := range []string{"local-live", "remote-live"} {
 		response, err := restarted.svc.GetVertex(ctx, &pb.GetVertexRequest{Key: "data:" + key})
@@ -843,9 +843,9 @@ func TestInitializeAppGraphOnlyDefault(t *testing.T) {
 		cleanup()
 		t.Fatalf("graph-only receipt follower apply = %v, want Unimplemented", err)
 	}
-	if got := app.svc.LocalSeq(hlc.NodeID{0x72}); got != 0 {
+	if got, err := app.svc.CommittedOriginSequence(t.Context(), hlc.NodeID{0x72}); err != nil || got != 0 {
 		cleanup()
-		t.Fatalf("graph-only receipt rejection advanced origin to %d", got)
+		t.Fatalf("graph-only receipt rejection left origin at %d/%v, want absent", got, err)
 	}
 	if length, _, _ := app.runtime.MutationLogStats(); length != 0 {
 		cleanup()

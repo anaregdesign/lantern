@@ -4788,8 +4788,8 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 			default:
 			}
 			if fixture.primary[node].SnapshotInstallActive() || fixture.primary[node].SnapshotRepairRequired() ||
-				fixture.primary[node].LocalSeq(hlc.NodeID{byte(node + 3)}) != 10 ||
-				fixture.primary[node].LocalSeq(hlc.NodeID{byte(4 - node)}) != 0 {
+				requireOriginSequence(t, fixture.primary[node], hlc.NodeID{byte(node + 3)}) != 10 ||
+				requireOriginSequence(t, fixture.primary[node], hlc.NodeID{byte(4 - node)}) != 0 {
 				t.Fatalf("node%d changed live publication while %s", node, phase)
 			}
 			response, err := public[node].GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: fmt.Sprintf("mutual-%d-seed-0", node)}))
@@ -4962,7 +4962,7 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 					t.Fatalf("receiver%d missing origin%d tail%d: %v, %v", receiver, origin, sequence, response, err)
 				}
 			}
-			if got := fixture.primary[receiver].LocalSeq(hlc.NodeID{byte(origin + 3)}); got != 10 {
+			if got := requireOriginSequence(t, fixture.primary[receiver], hlc.NodeID{byte(origin + 3)}); got != 10 {
 				t.Fatalf("receiver%d origin%d committed=%d, want 10", receiver, origin, got)
 			}
 		}
@@ -5225,14 +5225,14 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 			}
 			check := func(runtime *service.ServingRuntime) {
 				t.Helper()
-				if got, found := runtime.GraphCache().GetWeight(tail, head); !found || got != 1 || runtime.Executor().LocalSeq(origin) != 5 {
-					t.Fatalf("selected fold or origin changed: %g/%t seq=%d", got, found, runtime.Executor().LocalSeq(origin))
+				if got, found := runtime.GraphCache().GetWeight(tail, head); !found || got != 1 || requireOriginSequence(t, runtime.Executor(), origin) != 5 {
+					t.Fatalf("selected fold or origin changed: %g/%t seq=%d", got, found, requireOriginSequence(t, runtime.Executor(), origin))
 				}
 				if runtime.GraphCache().VertexCount() != 3 {
 					t.Fatalf("selected Vertex census = %d", runtime.GraphCache().VertexCount())
 				}
 				if tc.finite {
-					if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || runtime.Executor().LocalSeq(predecessorOrigin) != 1 {
+					if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || requireOriginSequence(t, runtime.Executor(), predecessorOrigin) != 1 {
 						t.Fatal("selection or reopen lost the certified provider topology")
 					}
 					if weight, found := runtime.GraphCache().GetWeight(head, head); !found || weight != 6 {
@@ -5669,9 +5669,9 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 		t.Fatalf("reopen returned canceled Put: %v", err)
 	}
 	if weight, ok := graph.GetWeight(tail, head); !ok || weight != 25 ||
-		primary.LocalSeq(origin) != sourceCut || primary.LocalSeq(hlc.NodeID{4}) != receiverLocal+1 || primary.LocalSeq(sender) != 3 {
+		requireOriginSequence(t, primary, origin) != sourceCut || requireOriginSequence(t, primary, hlc.NodeID{4}) != receiverLocal+1 || requireOriginSequence(t, primary, sender) != 3 {
 		t.Fatalf("reopen GraphOnly selection/tail diverged: Edge=%g/%t origins=%d/%d/%d", weight, ok,
-			primary.LocalSeq(origin), primary.LocalSeq(hlc.NodeID{4}), primary.LocalSeq(sender))
+			requireOriginSequence(t, primary, origin), requireOriginSequence(t, primary, hlc.NodeID{4}), requireOriginSequence(t, primary, sender))
 	}
 }
 
@@ -5943,8 +5943,8 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		}
 		want, found := f.data[0].GraphCache().GetWeight("data:"+tail, "data:"+head)
 		got, retained := runtime.GraphCache().GetWeight("data:"+tail, "data:"+head)
-		if !found || !retained || math.Float32bits(got) != math.Float32bits(want) || runtime.Executor().LocalSeq(senderID) != cutoff+1 {
-			t.Fatalf("selected fold/continuation frontier = %g/%t/%d, want %g/%t/%d", got, retained, runtime.Executor().LocalSeq(senderID), want, found, cutoff+1)
+		if !found || !retained || math.Float32bits(got) != math.Float32bits(want) || requireOriginSequence(t, runtime.Executor(), senderID) != cutoff+1 {
+			t.Fatalf("selected fold/continuation frontier = %g/%t/%d, want %g/%t/%d", got, retained, requireOriginSequence(t, runtime.Executor(), senderID), want, found, cutoff+1)
 		}
 	}
 	check(f.data[1])
