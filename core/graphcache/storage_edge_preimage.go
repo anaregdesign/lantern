@@ -282,17 +282,7 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 		}
 	}
 	if before.barrier != after.barrier {
-		if after.barrier == (hlc.Timestamp{}) {
-			delete(c.edgeCausalBarriers, key)
-			if len(c.edgeCausalBarriers) == 0 {
-				c.edgeCausalBarriers = nil
-			}
-		} else {
-			if c.edgeCausalBarriers == nil {
-				c.edgeCausalBarriers = make(map[EdgeKey[S]]hlc.Timestamp)
-			}
-			c.edgeCausalBarriers[key] = after.barrier
-		}
+		c.setEdgeBarrierProjectionLocked(key, after.barrier)
 	}
 	if !before.tombstone.matchesFloor(after.tombstone.floor()) {
 		heap := &c.edgeTombstoneDeadlines
@@ -310,6 +300,29 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
 		c.accountEdgeTombstoneDeadlineLocked(key, before.tombstone.expiration, after.tombstone.expiration)
 	}
 	c.updateEdgeCausalIdentityLocked(key, before.state().hasEdgeCausalIdentity(), after.state().hasEdgeCausalIdentity())
+}
+
+func (c *GraphCache[S, T]) setEdgeBarrierProjectionLocked(key EdgeKey[S], barrier hlc.Timestamp) {
+	if barrier == (hlc.Timestamp{}) {
+		delete(c.edgeCausalBarriers, key)
+		if len(c.edgeCausalBarriers) == 0 {
+			c.edgeCausalBarriers = nil
+		}
+		return
+	}
+	if c.edgeCausalBarriers == nil {
+		c.edgeCausalBarriers = make(map[EdgeKey[S]]hlc.Timestamp)
+	}
+	c.edgeCausalBarriers[key] = barrier
+}
+
+func (c *GraphCache[S, T]) restoreEdgeFloorProjectionLocked(key EdgeKey[S], before edgeCausalPreimage) {
+	c.setEdgeBarrierProjectionLocked(key, before.barrier)
+	if before.tombstone.ts == (hlc.Timestamp{}) {
+		c.edgeTombstoneDeadlines.remove(key)
+	} else {
+		c.edgeTombstoneDeadlines.upsert(key, before.tombstone.expiration, before.tombstone.ts)
+	}
 }
 
 func stageEdgeCausalFloors[S comparable, T any](

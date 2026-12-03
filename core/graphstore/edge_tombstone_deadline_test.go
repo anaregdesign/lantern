@@ -99,7 +99,8 @@ func TestEdgeTombstoneDeadlineProvesRetainedBucketAndBarrier(t *testing.T) {
 		t.Fatalf("exact reclaim effects=%+v witness=%+v error=%v", effects.Floors, reclaimed, err)
 	}
 	effect := effects.Floors[0]
-	if effect.Key != floorKey(b, EdgeTombstone) || effect.RetainedEdgeWatermark != stamp(2) || effect.RetainedEdgeBarrier != stamp(3) {
+	if effect.Key != floorKey(b, EdgeTombstone) || !effect.RetainedEdgePresent ||
+		effect.RetainedEdge != (Edge{HLC: stamp(2)}) || effect.RetainedEdgeBarrier != stamp(3) {
 		t.Fatalf("reclaim did not prove both remaining Edge floors: %+v", effect)
 	}
 	if plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor); err != nil || plan.scanned != 0 || plan.Pending() {

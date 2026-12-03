@@ -82,15 +82,12 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			if err != nil {
 				return err
 			}
-			preimage := c.appliedEdgePreimageLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
+			preimage := c.appliedEdgeHeaderLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
 			if !preimage.agreesWithCommitted(committed.header, committed.present) {
 				return fmt.Errorf("%w: committed contribution bucket differs from the cache", graphstore.ErrInvalidRow)
-			}
-			if c.appliedEdgeTombstoneWitness().Certified() && !preimage.matchesNormalized(committed, s.now) {
-				return fmt.Errorf("%w: committed contribution bucket floors differ from the applied union", graphstore.ErrInvalidRow)
 			}
 			bucket = &storedContributionBucket{edgeCausalPreimage: committed}
 			s.stored.buckets[pair] = bucket
@@ -118,7 +115,11 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 		if len(bucket.removed) == 0 {
 			continue
 		}
-		plan, err := s.base.planBucketLocked(pair)
+		var committed *edgeCausalPreimage
+		if c.readsCertifiedServingEdgeFloorsLocked() {
+			committed = &bucket.edgeCausalPreimage
+		}
+		plan, err := s.base.planBucketLocked(pair, committed)
 		if err != nil {
 			return err
 		}
@@ -132,9 +133,6 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			return err
 		}
 		plan.after = projectStoredBucket(bucket.header, summary.Retained)
-		if c.appliedEdgeTombstoneWitness().Certified() {
-			plan.causalBefore = bucket.edgeCausalPreimage
-		}
 		s.base.plans = append(s.base.plans, plan)
 	}
 	return ctx.Err()

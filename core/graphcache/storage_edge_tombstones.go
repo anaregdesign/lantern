@@ -16,6 +16,12 @@ type appliedEdgeFloorCut struct {
 	oldest  time.Time // Applied deadline after pending D4 edits.
 }
 
+func (c *GraphCache[S, T]) readsCertifiedServingEdgeFloorsLocked() bool {
+	store := c.storage
+	return store != nil && store.expectedGeneration == 0 && !store.recoveryExpired &&
+		!store.graphSnapshotReplay && c.appliedEdgeTombstoneWitness().Certified()
+}
+
 // CertifyStorageEdgeTombstones records the exact private startup cut after
 // normalizing expired rows and completing the ordered deadline projection.
 func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) error {
