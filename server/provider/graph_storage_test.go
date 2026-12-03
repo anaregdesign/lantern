@@ -53,6 +53,8 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	config.MutationLog.Capacity = 2
+	config.Cache.namespaceFormat = keyspace.Version
 	open := func(node ReplicationConfig) (*dataruntime.ServingRuntime, func(), error) {
 		return NewServingRuntime(config.Receipts, config.Cache, config.Search, config.MutationLog, node, backup.Config{}, nil)
 	}
@@ -69,6 +71,9 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	if _, err := primary.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:sys:literal", Value: &pb.Vertex_String_{String_: "retained"}}}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := primary.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:second", Value: &pb.Vertex_String_{String_: "second"}}}); err != nil {
+		t.Fatal(err)
+	}
 	closeRT()
 	if _, cleanup, err := open(ReplicationConfig{NodeID: hlc.NodeID{9}, nodeIDExplicit: true}); !errors.Is(err, graphstore.ErrNodeMismatch) {
 		if cleanup != nil {
@@ -76,6 +81,7 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 		}
 		t.Fatalf("foreign node opened database: %v", err)
 	}
+	config.MutationLog.Capacity = 1
 	reopened, cleanup, err := open(config.Replication)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +92,8 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	}
 	primary = reopened.Executor()
 	got, err := primary.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "data:sys:literal"})
-	if err != nil || got.GetVertex().GetString_() != "retained" || primary.LocalSeq(id) != 1 {
+	if err != nil || got.GetVertex().GetString_() != "retained" || primary.LocalSeq(id) != 2 ||
+		!reopened.GraphCache().AppliedTombstoneWitnesses().Edge.Certified() {
 		t.Fatalf("reopen got %v, seq %d, err %v", got, primary.LocalSeq(id), err)
 	}
 }
