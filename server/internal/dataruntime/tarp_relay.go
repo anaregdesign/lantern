@@ -280,9 +280,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		return nil, abort(err)
 	}
 	var endpointRevivals graphcache.EdgeEndpointRevivals[string]
+	ordinaryPut, hasPutPlan := entry.Op.(*graphPutEffectEnvelope)
+	usesOwnedPutCut := hasPutPlan && ordinaryPut.edgeRemovals.HasWriteScope()
 	if addOwner.WALOnly() {
 		keys = graphcache.StorageKeys[string]{}
-	} else if r.receiptPolicy == nil && staged == nil {
+	} else if staged == nil && (r.receiptPolicy == nil || usesOwnedPutCut) {
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
 			keys = graphOnlyAddStorageKeys(keys, effect)

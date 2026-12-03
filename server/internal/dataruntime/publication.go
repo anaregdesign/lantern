@@ -1457,6 +1457,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
 			return err
 		}
+		if err := s.checkReceiptEdgePutCut(m); err != nil {
+			return err
+		}
 		if s.ledger != nil {
 			ts := hlcFromProto(m.GetHlc())
 			if _, err := s.checkDurableGraphMutationPreflight(m); err != nil {
