@@ -719,7 +719,7 @@ func TestPeerSecurityOverflowInterruptsRealPrivateSendAndRepairsCursor(t *testin
 			defer func() {
 				ledger.add("apply_summary", "started", apply.applyStarted.Load(), "finished", apply.applyFinished.Load(), "calls", apply.applyCalls.Load(), "backend_nanos", apply.applyNanos.Load(), "last_backend_nanos", apply.lastApplyNanos.Load(), "error_code", apply.applyError.Load(), "last_observed_cursor", observedCursor, "target", targetCursor, "backend_observation", fmt.Sprintf("%+v", applyObservation.snapshot()))
 			}()
-			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1471,7 +1471,7 @@ func TestPeerSecurityEdgeOnlyHistorySubscribeSnapshotAndTombstoneRealConnect(t *
 	}
 	apply(1, &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 2}}}})
 	apply(2, &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 3}}}})
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

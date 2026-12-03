@@ -565,7 +565,7 @@ func startClusterRecoveryReceiptPump(
 		},
 	})
 	t.Cleanup(source.server.rep.CloseSnapshotTails)
-	transport, err := provider.NewWorkloadPeerTransport(native.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(native.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

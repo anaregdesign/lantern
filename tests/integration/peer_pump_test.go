@@ -3185,7 +3185,7 @@ func TestPeerPump_SnapshotTailHandoffDuringInstall(t *testing.T) {
 			for index := range 8 {
 				put(fmt.Sprintf("data:seed-%d", index))
 			}
-			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3401,7 +3401,7 @@ func TestPeerPump_GraphOnlyBackupAggregateRelaysAcrossAuthenticatedSnapshots(t *
 				}
 			},
 		})
-		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4333,7 +4333,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 				t.Fatal(err)
 			}
 			finish(false) // Force the same repair path even when the source ring retains all history.
-			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4759,7 +4759,7 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 		}
 	}()
 	for receiver := range 2 {
-		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[receiver])
+		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[receiver], provider.NetConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5205,7 +5205,7 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 		case <-ctx.Done():
 		}
 	}}
-	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5455,7 +5455,7 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 			finishBackup := pinNativeSnapshotBackup(t, ctx, f.primary[1].BackupSnapshot)
 			var audit bytes.Buffer
 			f.primary[1].WithLogger(slog.New(slog.NewTextHandler(&audit, nil)))
-			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5727,7 +5727,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	checkDegree(ctx, raw, 19)
 
 	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6087,7 +6087,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		}
 		return result.Msg.GetStatus()
 	}
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
