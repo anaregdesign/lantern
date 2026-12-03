@@ -126,6 +126,9 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 			if code := privateSnapshotWireError(t, client, malformed(true), major); code != connect.CodeInvalidArgument.String() {
 				t.Fatalf("admitted malformed request did not reach the decoder: %s", code)
 			}
+			// The response may arrive before the outer handler returns the
+			// credit. Start the stalled request only after that cleanup.
+			waitForPrivateSnapshotCredit(t, ctx, replication)
 
 			reading := make(chan struct{}, 1)
 			trace := &httptrace.ClientTrace{Got100Continue: func() { reading <- struct{}{} }}
@@ -139,10 +142,8 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 			case <-reading:
 				// net/http sends 100 Continue on the first body read.
 			case response := <-finished:
-				if response.result != nil {
-					_ = response.result.Body.Close()
-				}
-				t.Fatalf("stalled request finished before reading: %v", response.err)
+				code := privateSnapshotResponseCode(t, response.result, response.err, major)
+				t.Fatalf("stalled request finished before reading with Connect code %q", code)
 			case <-ctx.Done():
 				t.Fatal("Snapshot did not start reading the admitted body")
 			}
