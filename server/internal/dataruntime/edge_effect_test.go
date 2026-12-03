@@ -4593,6 +4593,138 @@ func TestSparseGraphFirstProtectedAddRefusalAndOriginalRepair(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyOrdinaryAddAfterProtectedFiniteEndpointRepair(t *testing.T) {
+	ctx := t.Context()
+	rt, service := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	api := service.Public()
+	const anchor, finite, other = "anchor", "finite", "other"
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	vertex := &pb.Vertex{Key: finite, Value: &pb.Vertex_String_{String_: "finite"}, Expiration: timestamppb.New(deadline)}
+	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: anchor}, vertex, {Key: other}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: anchor, Head: anchor, Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || len(rt.graph.SnapshotVertices()) != 0 {
+		t.Fatal("test requires durable Vertex and Edge membership")
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := func(key string) string { return keyspace.DataPrefix + key }
+	protected := func(node hlc.NodeID, tail, head string, id graphcache.ContribID) *pb.Mutation {
+		return &pb.Mutation{Origin: node[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, node), NamespaceFormat: keyspace.Version,
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: physical(tail), Head: physical(head), Weight: 3}, ContribId: id[:],
+			}}},
+		}
+	}
+	firstID, linkedID, nextID := graphcache.ContribID{0xa1}, graphcache.ContribID{0xa2}, graphcache.ContribID{0xa3}
+	pending := protected(hlc.NodeID{2}, anchor, anchor, firstID)
+	linked := protected(hlc.NodeID{3}, finite, anchor, linkedID)
+	linkedDeadline := deadline.Add(-time.Minute)
+	linked.GetOp().GetAddEdge().GetEdge().Expiration = timestamppb.New(linkedDeadline)
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse original protected Add")}
+	for _, attempt := range []struct {
+		mutation  *pb.Mutation
+		effective float32
+	}{{pending, 4}, {linked, 3}} {
+		restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: attempt.effective}}, refusal)
+		err := service.ApplyMutation(ctx, attempt.mutation)
+		restore()
+		if !errors.Is(err, refusal) {
+			t.Fatalf("protected Add did not retain a definite original: %v", err)
+		}
+		owner := service.pendingMutations[hlc.NodeID(attempt.mutation.GetOrigin())][1]
+		if owner == nil || !owner.applied || !owner.faulted {
+			t.Fatal("definite rejection lost the original applied owner")
+		}
+	}
+	for _, original := range []*pb.Mutation{pending, linked} {
+		if err := service.ApplyMutation(ctx, original); err != nil || requireCommittedOriginSequence(t, service, hlc.NodeID(original.GetOrigin())) != 1 {
+			t.Fatalf("repair protected Add = %v", err)
+		}
+	}
+	if len(rt.graph.SnapshotVertices()) != 0 || rt.graph.VertexCount() != 3 || rt.graph.EdgeCount() != 2 {
+		t.Fatal("repaired protected Add did not leave the finite connected descriptor omitted")
+	}
+	afterRepair, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = afterRepair.Close() })
+	first := graphstore.EdgeKey[string]{Tail: physical(finite), Head: physical(anchor)}
+	source, present, err := rows.GetSource(afterRepair.Snapshot, afterRepair.Generation, first, graphstore.SourceID{ContribID: linkedID})
+	if err != nil || !present || source.HLC != hlcFromProto(linked.GetHlc()) || !source.Expiration.Equal(linkedDeadline) || source.Weight != 3 {
+		t.Fatalf("protected original Source = %+v/%t/%v", source, present, err)
+	}
+	if _, present, err := rows.GetSource(old.Snapshot, old.Generation, first, graphstore.SourceID{ContribID: linkedID}); err != nil || present {
+		t.Fatalf("older pin acquired the repaired Source: %t/%v", present, err)
+	}
+	next := graphstore.EdgeKey[string]{Tail: physical(finite), Head: physical(other)}
+	originalVertex, present, err := rows.GetVertex(old.Snapshot, old.Generation, physical(finite))
+	if err != nil || !present {
+		t.Fatalf("older pin lost the original finite Vertex: %t/%v", present, err)
+	}
+	assertVertex := func(view *graphstore.ReadView) {
+		t.Helper()
+		got, present, err := rows.GetVertex(view.Snapshot, view.Generation, physical(finite))
+		if err != nil || !present || !got.Expiration.Equal(deadline) || got.HLC != originalVertex.HLC || !proto.Equal(got.Value, originalVertex.Value) {
+			t.Fatalf("finite Vertex changed = %+v/%t/%v", got, present, err)
+		}
+	}
+	nextDeadline := deadline.Add(time.Minute)
+	req := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: finite, Head: other, Weight: 7, Expiration: timestamppb.New(nextDeadline)}, ContribId: nextID[:]}
+	refusedEndpoint := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: graphcache.ErrProtectedEdgeAddEndpointChanged}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 7}}, refusedEndpoint)
+	_, err = api.AddEdge(ctx, req)
+	restore()
+	if !errors.Is(err, refusedEndpoint) || service.pendingLocalMutation != nil || rt.graph.StorageError() != nil ||
+		len(rt.graph.SnapshotVertices()) != 0 || rt.graph.EdgeCount() != 2 || rt.GraphStore().CommittedRevision() != afterRepair.Revision {
+		t.Fatalf("ordinary Add did not reach the exact writer or failed to roll back: %v", err)
+	}
+	result, err := api.AddEdge(ctx, req)
+	if err != nil || result.GetEffectiveWeight() != 7 {
+		t.Fatalf("ordinary Add after exact repair = %v/%v", result, err)
+	}
+	if descriptors := rt.graph.SnapshotVertices(); len(descriptors) != 1 || descriptors[0].Key != physical(finite) ||
+		!descriptors[0].Expiration.Equal(deadline) {
+		t.Fatalf("ordinary Add lost the existing finite descriptor policy: %+v", descriptors)
+	}
+	assertVertex(old)
+	assertVertex(afterRepair)
+	for _, pin := range []*graphstore.ReadView{old, afterRepair} {
+		if _, present, err := rows.GetSource(pin.Snapshot, pin.Generation, next, graphstore.SourceID{ContribID: nextID}); err != nil || present {
+			t.Fatalf("older pin acquired the subsequent Source: %t/%v", present, err)
+		}
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		assertVertex(view)
+		for _, expect := range []struct {
+			edge   graphstore.EdgeKey[string]
+			id     graphcache.ContribID
+			weight float32
+			expiry time.Time
+		}{{first, linkedID, 3, linkedDeadline}, {next, nextID, 7, nextDeadline}} {
+			current, present, err := rows.GetSource(view.Snapshot, view.Generation, expect.edge, graphstore.SourceID{ContribID: expect.id})
+			if err != nil || !present || current.Weight != expect.weight || !current.Expiration.Equal(expect.expiry) ||
+				expect.edge == first && !current.Equal(source) {
+				t.Fatalf("selected Source %v = %+v/%t/%v", expect.edge, current, present, err)
+			}
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)

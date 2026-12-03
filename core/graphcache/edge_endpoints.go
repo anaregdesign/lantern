@@ -155,6 +155,42 @@ func (c *GraphCache[S, T]) checkStoredFirstBucketEndpointLocked(
 	return checkStoredPromotedEndpoint(ctx, c.storage.rows, view.Snapshot, view.Generation, key, before)
 }
 
+// A normal stored Append can follow a protected original that attached a
+// disk-only finite Vertex. Borrow its settled physical incidence and keep
+// the compatibility promotion scoped to this Append.
+func (c *GraphCache[S, T]) checkStoredAppendFirstBucketEndpointLocked(
+	ctx context.Context, view *graphstore.ReadView, key S, kind appliedVertexKind, before *storedEdgeEndpointBefore,
+	checkedVertex storedVertexBefore, live bool,
+) error {
+	store := c.storage
+	if kind == appliedVertexMissing && live && before.present && !before.meta.Expiration.IsZero() &&
+		store.readsOmittedVertexSlots() && store.omitsFiniteIsolatedVertices &&
+		c.usesSettledUnprojectedEdgeHeadersLocked() && !store.receiptVertexHeaders {
+		degree, err := store.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return err
+		}
+		if degree != (graphstore.TopologyDegree{}) {
+			// A repaired protected Add can leave a finite endpoint without a
+			// slot. Borrow the actual selected incidence and keep that degree
+			// for the writer. The ordinary Add still promotes a cold slot.
+			selected, err := c.selectedVertexReleaseDegreeLocked(ctx, view, key)
+			if err != nil {
+				return err
+			}
+			if selected != degree {
+				return errStoredEndpointIncidenceMismatch
+			}
+			if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+				return err
+			}
+			before.promotionDegree = &degree
+			return checkStoredPromotedEndpoint(ctx, store.rows, view.Snapshot, view.Generation, key, *before)
+		}
+	}
+	return c.checkStoredFirstBucketEndpointLocked(ctx, view, key, kind, *before, checkedVertex)
+}
+
 func checkStoredPromotedEndpoint[S comparable, T any](
 	ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, gen uint64, key S, before storedEdgeEndpointBefore,
 ) error {
