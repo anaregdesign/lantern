@@ -20,6 +20,7 @@ type startupEdgeFloorRecovery struct {
 	omitBarriers   bool
 	writerCut      startupEdgeFloorHandoff
 	handoff        *startupEdgeFloorHandoff
+	topology       *startupEdgeTopology
 }
 
 // The completed private pass already checked the normalized floor rows. It
@@ -60,6 +61,11 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 		return err
 	}
 	at := c.storage.recoveryAt
+	startup := c.storage.startupEdgeFloors
+	expectedHeaders := c.edges.count()
+	if startup.topology != nil {
+		expectedHeaders = c.storage.unprojectedEdgeCount
+	}
 	var physical, normalized graphstore.EdgeFloorCensus
 	var headers, omittedHeaders, identities int
 	var identityBytes, deadlineBytes uint64
@@ -69,6 +75,12 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 		}
 		key := EdgeKey[S](record.Key)
 		header, present := c.appliedEdgeBucketHeaderLocked(key)
+		if startup.topology != nil {
+			if present {
+				return fmt.Errorf("%w: qualified startup retained an Edge descriptor", graphstore.ErrInvalidRow)
+			}
+			header, present = record.Header, record.HeaderPresent
+		}
 		if present {
 			if !record.HeaderPresent || header != record.Header {
 				return fmt.Errorf("%w: private Edge topology differs from its recovery row", graphstore.ErrInvalidRow)
@@ -98,10 +110,9 @@ func (c *GraphCache[S, T]) prepareStartupEdgeFloorCensusLocked(ctx context.Conte
 			identityBytes += causalEdgeEstimatedBytes(key)
 		}
 	}
-	if headers != c.edges.count() || omittedHeaders != c.storage.startupEdgeFloors.omittedHeaders || !sameEdgeFloorCensus(physical, census) {
+	if headers != expectedHeaders || omittedHeaders != startup.omittedHeaders || !sameEdgeFloorCensus(physical, census) {
 		return fmt.Errorf("%w: private Edge rows differ from their recovery census", graphstore.ErrInvalidRow)
 	}
-	startup := c.storage.startupEdgeFloors
 	startup.normalized = normalized
 	c.edgeCausalIdentityCount = identities
 	c.edgeCausalUsageBytes = identityBytes

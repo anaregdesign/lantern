@@ -60,14 +60,31 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 // RestoreGraphOnlyStorageWithConnectedOmission serves certified permanent
 // connected Vertex primaries and settled Edge floors from durable rows.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, false)
+}
+
+func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, durableTopology bool) error {
 	mode := restoreStorageSparseStartup | restoreStorageOmitFinite |
 		restoreStorageOmitConnectedStartup | restoreStorageOmitEdgeBarriersStartup
+	if durableTopology {
+		mode |= restoreStorageOmitStartupEdgeHeaders
+	}
 	if view != nil && view.Revision != 0 {
 		ordered, err := rows.Recovery(view.Rows()).HasSourceOrder()
 		if err != nil {
 			return err
 		}
-		if ordered {
+		omitDeadlines := ordered
+		// An explicit topology trial may still use ordinary restore
+		// when this cut needs its first deadline certification.
+		if omitDeadlines && durableTopology {
+			witness, err := view.EdgeTombstoneWitness(ctx)
+			if err != nil {
+				return err
+			}
+			omitDeadlines = witness.Certified()
+		}
+		if omitDeadlines {
 			mode |= restoreStorageOmitEdgeDeadlinesStartup
 		}
 	}
@@ -106,8 +123,10 @@ const (
 	restoreStorageOmitConnectedStartup
 	// Serving GraphOnly uses certified durable Edge barriers.
 	restoreStorageOmitEdgeBarriersStartup
-	// A clean sealed selection owns the complete Edge topology.
+	// A clean selected cut owns the complete Edge topology.
 	restoreStorageOmitSelectedEdgeHeaders
+	// Startup qualification remains private until the serving owner elects it.
+	restoreStorageOmitStartupEdgeHeaders
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -184,6 +203,16 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 		}
 	}
 	now := c.applicationTime()
+	if mode&restoreStorageOmitStartupEdgeHeaders != 0 {
+		topology, err := c.qualifyStartupEdgeTopologyLocked(ctx, view, recovery, now)
+		if err != nil {
+			return err
+		}
+		if topology != nil {
+			c.storage.startupEdgeFloors.topology = topology
+			mode |= restoreStorageOmitSelectedEdgeHeaders
+		}
+	}
 	var err error
 	if connectedStartup {
 		err = c.restoreStorageRowsFromCut(ctx, recovery, now, mode, nil, view, restoreEdgeFloorDeferral{})
@@ -193,9 +222,12 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if err != nil {
 		return err
 	}
-	if c.storage.startupEdgeFloors != nil {
+	if startup := c.storage.startupEdgeFloors; startup != nil {
 		if err := c.prepareStartupEdgeFloorCensusLocked(ctx, view); err != nil {
 			return err
+		}
+		if startup.topology != nil && c.storage.recoveryExpired {
+			return fmt.Errorf("%w: qualified startup topology needs expiry normalization", graphstore.ErrInvalidRow)
 		}
 	}
 	if (connectedStartup || omitEdgeBarriers) && view.Revision != view.Database().CommittedRevision() {
@@ -403,7 +435,14 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		}
 		c.durableContributionTombstones.active = certified && (startup || oldest.IsZero() || now.Before(oldest))
 	}
-	if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0, omitEdgeHeaders); err != nil {
+	if startup := c.storage.startupEdgeFloors; omitEdgeHeaders && startup != nil && startup.topology != nil {
+		// Qualification already exhausted the Source stream on this cut.
+		if !startup.topology.matches(connectedCut) {
+			return graphstore.ErrGenerationChanged
+		}
+		c.storage.unprojectedEdgeCount = int(startup.topology.stats.Edges)
+		c.storage.sourceOrderVerified.Store(true)
+	} else if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0, omitEdgeHeaders); err != nil {
 		return err
 	}
 	var unnormalizedHiddenD4 bool
