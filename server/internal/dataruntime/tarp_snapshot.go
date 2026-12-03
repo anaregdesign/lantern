@@ -447,8 +447,8 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	return projection, nil
 }
 
-// selectedGraphSnapshotRebuild owns both the Graph stage and the pin, if
-// the selector took one before Search could advance its Service revision.
+// selectedGraphSnapshotRebuild owns the Graph stage and any exact pin taken
+// at the selector before a concurrent Service commit can advance the revision.
 type selectedGraphSnapshotRebuild struct {
 	stage   *graphcache.SelectedStorageRebuild[string, *pb.Vertex]
 	withPin bool
@@ -575,7 +575,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil)
+	selectedRebuild := graphStage.selectedRebuild(r.diskSearch != nil || projection.replayVertices != nil)
 	d4 := &snapshotTombstonePublication{graph: r.graph, expected: r.graph.AppliedTombstoneWitnesses()}
 	defer func() {
 		if rebuild != nil {

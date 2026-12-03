@@ -13,11 +13,12 @@ import (
 // descriptors before allocating the new ones. The caller owns the serving
 // publication fence until the rebuild has completed.
 type SelectedStorageRebuild[S comparable, T any] struct {
-	stage     *WholeStateInstall[S, T]
-	candidate *GraphCache[S, T]
-	target    *graphstore.Generation
-	at        time.Time
-	mode      storageRestoreMode
+	stage          *WholeStateInstall[S, T]
+	candidate      *GraphCache[S, T]
+	target         *graphstore.Generation
+	at             time.Time
+	mode           storageRestoreMode
+	replayVertices *GraphOnlyReplayVertexProjection[S, T]
 }
 
 // BeginSelectedGraphOnlyStorageRebuild reserves the same live Graph locks as
@@ -126,6 +127,11 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.replayVertices != nil {
+		err := s.replayVertices.complete(ctx, view)
+		completed = err == nil
 		return err
 	}
 

@@ -4444,10 +4444,24 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	applier.onBegin = nil
-	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+	installCtx, cancelInstall := context.WithCancel(ctx)
+	defer cancelInstall()
+	var selectedRevision uint64
+	target.Executor().WithLogger(slog.New(selectedGraphOnlySnapshotTestHandler{
+		Handler: slog.Default().Handler(),
+		selected: func() {
+			selectedRevision = target.GraphStore().CommittedRevision()
+			advanceSnapshotTestServiceRevision(t, target.GraphStore())
+			cancelInstall()
+		},
+	}))
+	result, err := installer.Install(installCtx, &initialSnapshotTestStream{frames: sink.frames})
 	if err != nil || probe.installed || result.Graph != (replication.SnapshotGraphCounts{Vertices: 2, VertexCausalBarriers: 1, VertexTombstones: 1}) ||
 		target.Executor().SnapshotRepairRequired() {
 		t.Fatalf("unordered replay failed: result=%+v direct=%t error=%v", result, probe.installed, err)
+	}
+	if current := target.GraphStore().CommittedRevision(); selectedRevision != old.Revision+1 || current != selectedRevision+1 {
+		t.Fatalf("legacy rebuild did not use its retained selector pin: old=%d selected=%d current=%d", old.Revision, selectedRevision, current)
 	}
 	rows, err := diskRows()
 	if err != nil {

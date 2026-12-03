@@ -79,16 +79,16 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 	return dense, ctx.Err()
 }
 
-// GraphOnlyReplayVertexProjection owns the compact Vertex slots of a
-// materialized replay and any selected Vertex causal accounting. The replay
-// keeps ownership of its Edge projection and history.
-// The caller excludes all other publication from export through selection.
+// GraphOnlyReplayVertexProjection binds the replay's Vertex accounting to its
+// sealed export. The replay keeps its Edge projection and history. The caller
+// owns the target's Graph writes and excludes other Graph publication from
+// export through selection.
 type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	graph       *GraphCache[S, T]
 	store       *storageResidency[S, T]
 	target      *graphstore.Generation
 	before      *cache.Cache[S, T]
-	vertices    *cache.Cache[S, T]
+	at          time.Time
 	vertexCount int
 	causal      *replayVertexCausalAccounting
 }
@@ -103,8 +103,7 @@ type replayVertexCausalAccounting struct {
 }
 
 // PrepareGraphOnlyReplayVertexProjection verifies the normalized hidden cut at
-// the export sample. Keep the replay's retained endpoints and the slots
-// required by its Vertex residency policy.
+// the export sample without building a second set of Vertex descriptors.
 func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Context, target *graphstore.Generation, at time.Time) (*GraphOnlyReplayVertexProjection[S, T], error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -121,34 +120,24 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 		return nil, graphstore.ErrGenerationChanged
 	}
 	projection := &GraphOnlyReplayVertexProjection[S, T]{
-		graph: c, store: store, target: target, before: c.vertices,
+		graph: c, store: store, target: target, before: c.vertices, at: at,
 	}
 	if dense {
-		projection.vertices, projection.vertexCount = c.vertices, c.vertexCountLocked()
-	} else {
-		projection.vertices = cache.NewCache[S, T](c.defaultTTL)
-		projection.vertices.SetValueLoader(store.vertex)
+		projection.vertexCount = c.vertexCountLocked()
 	}
-	restoreVertex := func(row graphstore.VertexEntry[S, T]) error {
+	countVertex := func(row graphstore.VertexEntry[S, T]) error {
 		if !cache.IsLiveAt(row.Vertex.Expiration, at) {
 			return fmt.Errorf("%w: elapsed Vertex after GraphOnly replay export", graphstore.ErrInvalidRow)
 		}
-		if dense {
-			return nil
+		if !dense {
+			projection.vertexCount++
 		}
-		if !c.isolatedVertexLocked(row.Key) || !finite && !row.Vertex.Expiration.IsZero() {
-			key := c.dict.canonicalKey(row.Key)
-			var zero T
-			projection.vertices.UpsertWithExpiration(key, zero, row.Vertex.Expiration)
-			projection.vertices.ReleaseValue(key)
-		}
-		projection.vertexCount++
 		return nil
 	}
-	if err := target.Inspect(ctx, func(_, staged graphstore.GenerationRows) error {
+	if err := target.InspectBase(ctx, func(_ *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		recovery := store.rows.Recovery(staged)
 		if dense || finite || store.vertexFloorReplay != nil {
-			accounting, err := c.prepareReplayVertexCausalAccounting(ctx, recovery, at, restoreVertex)
+			accounting, err := c.prepareReplayVertexCausalAccounting(ctx, recovery, at, countVertex)
 			projection.causal = accounting
 			return err
 		}
@@ -156,12 +145,15 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 			if err != nil {
 				return err
 			}
-			if err := restoreVertex(row); err != nil {
+			if err := countVertex(row); err != nil {
 				return err
 			}
 		}
 		return ctx.Err()
 	}); err != nil {
+		return nil, err
+	}
+	if err := store.rows.SealStagedGraph(ctx, target, at); err != nil {
 		return nil, err
 	}
 	return projection, nil
@@ -289,9 +281,9 @@ func (c *GraphCache[S, T]) installReplayVertexCausalAccountingLocked(p *replayVe
 	c.updateVertexCausalBytesHighWaterLocked()
 }
 
-// Begin binds the prepared Vertex projection to the original Graph and
-// generation. Only the durable selector may release it to serving readers.
-func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], target *graphstore.Generation) (*WholeStateInstall[S, T], error) {
+// Begin reserves the replay projection. A refused selector releases the
+// reservation without changing it. Completion needs the exact selected cut.
+func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], target *graphstore.Generation) (*SelectedStorageRebuild[S, T], error) {
 	if p == nil || p.graph != graph || p.target != target || graph.publicationGate == nil {
 		return nil, graphstore.ErrGenerationChanged
 	}
@@ -306,13 +298,46 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 		graph.mu.Unlock()
 		return nil, graphstore.ErrGenerationChanged
 	}
-	stage := &WholeStateInstall[S, T]{cache: graph, previous: graph.wholeStateLocked(), requiresStorageSelector: true}
-	graph.vertices = p.vertices
-	graph.storage.vertexCount = p.vertexCount
-	if p.causal != nil {
-		stage.commitDescriptors = func() { graph.installReplayVertexCausalAccountingLocked(p.causal) }
+	stage := &WholeStateInstall[S, T]{cache: graph, reuseStorageProjection: true}
+	return &SelectedStorageRebuild[S, T]{stage: stage, target: target, replayVertices: p}, nil
+}
+
+func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, view *graphstore.ReadView) error {
+	c := p.graph
+	// The exact selected pin outlives the applied replay descriptors. Release
+	// both references before building the compact map so their backing storage
+	// can be collected independently of the size of the selected projection.
+	p.before = nil
+	if p.store.omitsPermanentIsolatedVertices {
+		c.vertices = cache.NewCache[S, T](c.defaultTTL)
+		count := 0
+		for row, err := range p.store.rows.LiveVertexRange(ctx, view.Rows(), "", "", nil, false, true, p.at) {
+			if err != nil {
+				return err
+			}
+			count++
+			if !c.isolatedVertexLocked(row.Key) || !p.store.omitsFiniteIsolatedVertices && !row.Vertex.Expiration.IsZero() {
+				key := c.dict.canonicalKey(row.Key)
+				var zero T
+				c.vertices.UpsertWithExpiration(key, zero, row.Vertex.Expiration)
+				c.vertices.ReleaseValue(key)
+			}
+		}
+		if count != p.vertexCount {
+			return fmt.Errorf("%w: selected GraphOnly replay Vertex census changed", graphstore.ErrInvalidRow)
+		}
 	}
-	return stage, nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.storage.vertexCount = p.vertexCount
+	if p.causal != nil {
+		c.installReplayVertexCausalAccountingLocked(p.causal)
+	}
+	c.storageGenerationPublishedLocked(materializedVertexFloors{})
+	c.gcSweepPlan = nil
+	c.gcSweepPos = 0
+	return c.StorageError()
 }
 
 // StoredSnapshotVertexReplay shares one committed base across live Snapshot

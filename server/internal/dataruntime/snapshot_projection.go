@@ -94,7 +94,7 @@ func (p snapshotProjectionSelection) begin(runtime *ServingRuntime) (*snapshotPr
 			return nil, nil
 		}
 		stage, err := p.replayVertices.Begin(runtime.graph, p.target)
-		return prepareSnapshotWholeState(stage, err)
+		return prepareSnapshotSelectedRebuild(stage, err)
 	}
 	switch p.method {
 	case snapshotProjectionSelectedRebuild:
