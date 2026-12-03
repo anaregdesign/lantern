@@ -1724,11 +1724,14 @@ func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
 
 func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		overlap bool
+		name        string
+		overlap     bool
+		unprojected bool
 	}{
 		{name: "pending renewal masks the new committed minimum"},
 		{name: "due floor has its own pending renewal", overlap: true},
+		{name: "unprojected header with a disjoint pending renewal", unprojected: true},
+		{name: "unprojected header with an overlapping pending renewal", unprojected: true, overlap: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1744,7 +1747,7 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			now := time.Unix(2400, 0).UTC()
 			due, soon, later, renewed := now.Add(time.Minute), now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
 			key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
-			floorOnly, retained, masked, future := key("floor-only"), key("retained"), key("masked"), key("future")
+			floorOnly, retained, masked, future := key("floor-only"), key("earlier-retained"), key("masked"), key("future")
 			floorKey := func(kind graphstore.FloorKind, edge EdgeKey[string]) graphstore.FloorKey[string] {
 				return graphstore.FloorKey[string]{Kind: kind, Tail: edge.Tail, Head: edge.Head}
 			}
@@ -1775,7 +1778,11 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			t.Cleanup(func() { _ = old.Close() })
 			graph := NewGraphCacheWithStaging[string, string](time.Hour)
 			graph.applicationClock = func() time.Time { return now }
-			if err := graph.restoreActiveStorage(ctx, rows, old, restoreStorageSparseStartup|restoreStorageOmitEdgeDeadlinesStartup); err != nil {
+			mode := restoreStorageSparseStartup | restoreStorageOmitEdgeDeadlinesStartup
+			if tc.unprojected {
+				mode |= restoreStorageOmitFinite
+			}
+			if err := graph.restoreActiveStorage(ctx, rows, old, mode); err != nil {
 				t.Fatal(err)
 			}
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {
@@ -1783,6 +1790,12 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			}
 			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if tc.unprojected {
+				graph.storage.settledEdgeHeaderLineage = old.Lineage()
+				if graph.removeEdgeBucketLocked(retained.Tail, retained.Head) == nil {
+					t.Fatal("fixture lost its settled Edge projection")
+				}
 			}
 			ownerKey := masked
 			if tc.overlap {
@@ -1826,12 +1839,29 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 				t.Fatalf("selected and applied census diverged from the exact mask: %+v", got)
 			}
 			removedBytes := causalEdgeEstimatedBytes(floorOnly) + edgeTombstoneEstimatedBytes(floorOnly) + edgeTombstoneEstimatedBytes(retained)
+			wantResident := 1
+			if tc.unprojected {
+				wantResident = 0
+			}
 			if got := graph.CausalMetadataStats(); got.EdgeEntries != before.EdgeEntries-1 || got.EdgeEstimatedBytes != before.EdgeEstimatedBytes-removedBytes ||
-				!got.OldestEdgeRetentionDeadline.Equal(later) || graph.EdgeCount() != 1 {
+				!got.OldestEdgeRetentionDeadline.Equal(later) || graph.EdgeCount() != wantResident {
 				t.Fatalf("expiry changed the surviving causal union or effective minimum: %+v", got)
 			}
 			if got, err := old.EdgeFloorCensus(ctx); err != nil || got != (graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 4, OldestDeadline: due}) {
 				t.Fatalf("old pin lost its own deadline order: %+v/%v", got, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				physical := graphstore.EdgeKey[string](retained)
+				if floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), physical); err != nil ||
+					floors.Barrier != stamp || floors.Tombstone != (graphstore.Floor{}) {
+					t.Fatalf("selected D4 expiry changed retained D3 or left D4: %+v/%v", floors, err)
+				}
+				if source, found, err := rows.GetSource(view.Snapshot, view.Generation, physical, graphstore.SourceID{}); err != nil || !found || source.Weight != 2 {
+					t.Fatalf("selected D4 expiry removed the retained Source: %+v/%t/%v", source, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			// The original renewal can still repair against the new selected
 			// witness and releases only its own deadline mask.
