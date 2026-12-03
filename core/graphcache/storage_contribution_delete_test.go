@@ -166,13 +166,29 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 	if _, retained := c.edgeCausalBarriers[EdgeKey[string](emptyPair)]; retained {
 		t.Fatal("rejected last-Source transfer left a D3 floor")
 	}
-	committed := prepare()
-	if err := db.UpdateRows(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
-		return committed.StoreRows(ctx, rows, s, w, g, storageKeys)
+	// Restoring the injected floor's original absence restores its rows. The
+	// two physical edits advanced the witness and the fixture must acknowledge it.
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		witness, err := view.EdgeTombstoneWitness(ctx)
+		if err != nil {
+			return err
+		}
+		return c.StorageEdgeTombstonesPublished(c.appliedEdgeTombstoneWitness(), witness)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	committed := prepare()
+	expected := c.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, s *tarp.Snapshot, w graphstore.Writer) error {
+		return committed.StoreRows(ctx, rows, s, w, g, storageKeys)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.StoragePublished(storageKeys)
+	if err := c.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+		t.Fatal(err)
+	}
 	committed.Commit()
 	if committed.stage.stored != nil {
 		t.Fatal("committed contribution Delete retained its source edits")

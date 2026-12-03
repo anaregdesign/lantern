@@ -2635,7 +2635,9 @@ func seedReceiptRelayEdgeBarriers(t *testing.T, wire receiptProtocolWireServer, 
 		t.Fatal(err)
 	}
 	barrier := hlc.Timestamp{WallNs: time.Now().Add(time.Minute).UnixNano(), NodeID: origin}
-	if err := wire.runtime.GraphStore().UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+	graph := wire.runtime.GraphCache()
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := wire.runtime.GraphStore().UpdateRowsWithTombstoneWitnesses(t.Context(), func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
 		for _, key := range keys {
 			floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
 			if err := rows.PutFloor(writer, gen, floor, graphstore.Floor{HLC: barrier}); err != nil {
@@ -2643,13 +2645,17 @@ func seedReceiptRelayEdgeBarriers(t *testing.T, wire receiptProtocolWireServer, 
 			}
 		}
 		return nil
-	}); err != nil {
+	}, nil, expected)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range keys {
-		if !wire.runtime.GraphCache().ApplyEdgeCausalBarrierHLC(key.Tail, key.Head, barrier) {
+		if !graph.ApplyEdgeCausalBarrierHLC(key.Tail, key.Head, barrier) {
 			t.Fatalf("cannot seed Edge causal barrier for %v", key)
 		}
+	}
+	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+		t.Fatal(err)
 	}
 }
 
