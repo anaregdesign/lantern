@@ -802,6 +802,14 @@ message PeerStatusResponse {
   // state. Snapshot rejects an unspecified or graph-only request when
   // RECEIPT is required.
   SnapshotFormat required_snapshot_format = 4;
+  // Present on authenticated peer status when the responder accepts counted
+  // Resume requests for the same durable state profile.
+  NativeResumeLimits native_resume = 5;
+}
+
+message NativeResumeLimits {
+  uint32 max_frame_bytes = 1;
+  uint64 max_origins = 2;
 }
 
 // Private binary native Subscribe requests send exactly one header, contiguous
