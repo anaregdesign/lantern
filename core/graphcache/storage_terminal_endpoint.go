@@ -20,7 +20,7 @@ func (c *GraphCache[S, T]) planMaintenanceEndpointReleaseLocked(
 ) ([]S, error) {
 	store := c.storage
 	if !ownsSettledGraph || topology == nil || !store.topologyRequired || !c.readsCertifiedServingEdgeFloorsLocked() ||
-		!store.omitsFiniteIsolatedVertices || store.receiptVertexHeaders {
+		!store.omitsFiniteIsolatedVertices || store.receiptVertexHeaders && !c.usesSettledUnprojectedEdgeHeadersLocked() {
 		return nil, nil
 	}
 	var release []S

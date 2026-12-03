@@ -474,7 +474,8 @@ const (
 func (c *GraphCache[S, T]) readsCommittedEndpointIncidenceLocked() bool {
 	store := c.storage
 	return c.readsCertifiedServingEdgeFloorsLocked() && store.readsOmittedVertexSlots() &&
-		store.topologyRequired && store.omitsFiniteIsolatedVertices && !store.receiptVertexHeaders &&
+		store.topologyRequired && store.omitsFiniteIsolatedVertices &&
+		(!store.receiptVertexHeaders || c.usesSettledUnprojectedEdgeHeadersLocked()) &&
 		!store.hasDetachedReset.Load() && len(store.contributionEdgeRetirements) == 0
 }
 

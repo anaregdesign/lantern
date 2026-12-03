@@ -377,6 +377,36 @@ func newStoredEdgeReadTestGraph(t *testing.T, tailDeadline time.Time, extend fun
 	return c, db, rows
 }
 
+func recoverTestReceiptTopology(t *testing.T, db *graphstore.DB, rows *graphstore.Rows[string, string], applicationClock func() time.Time) *GraphCache[string, string] {
+	t.Helper()
+	ctx := t.Context()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = applicationClock
+	graph.RetainDanglingEdgeHistory()
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreReceiptStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("Receipt restore published its private topology")
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx),
+		graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.storage.receiptVertexHeaders || !graph.UsesSettledUnprojectedEdgeHeaders() || graph.edges.count() != 0 {
+		t.Fatal("Receipt header and settled Edge topology did not qualify independently")
+	}
+	return graph
+}
+
 // Start the private sparse-header fixture from a complete, acknowledged
 // topology. The scalar is the exact difference from that selected cut.
 func prepareTestUnprojectedEdges[S comparable, T any](t *testing.T, graph *GraphCache[S, T], view *graphstore.ReadView, keys ...EdgeKey[S]) {

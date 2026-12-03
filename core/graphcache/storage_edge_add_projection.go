@@ -21,7 +21,7 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 	}
 	var handled []bool
 	err := c.withAppliedEdgeWriteCutLocked(ctx, func(view *graphstore.ReadView) error {
-		if err := c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, &now, false); err != nil {
+		if err := c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, &now, true); err != nil {
 			return err
 		}
 		var inputs []EdgeItem[S]

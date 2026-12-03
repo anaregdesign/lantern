@@ -942,7 +942,7 @@ func TestTarpReceiptVertexPublicationUsesCertifiedConnectedTopology(t *testing.T
 	if err := cfg.ConfigureGraph(graph); err != nil {
 		t.Fatal(err)
 	}
-	stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	stage, err := restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission)
 	if err != nil {
 		t.Fatal(err)
 	}

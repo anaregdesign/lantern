@@ -11,7 +11,7 @@ import (
 
 type settledEdgeHeaderLookup[S comparable] func(EdgeKey[S]) (graphstore.Edge, bool, error)
 
-// UsesSettledUnprojectedEdgeHeaders reports whether the current GraphOnly
+// UsesSettledUnprojectedEdgeHeaders reports whether the current certified
 // storage cut may serve Edge headers with no compatibility bucket.
 func (c *GraphCache[S, T]) UsesSettledUnprojectedEdgeHeaders() bool {
 	c.mu.RLock()
@@ -22,7 +22,7 @@ func (c *GraphCache[S, T]) UsesSettledUnprojectedEdgeHeaders() bool {
 func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
 	store := c.storage
 	return store != nil && store.settledEdgeHeaderLineage != 0 && store.topologyRequired &&
-		store.omitsFiniteIsolatedVertices && !store.receiptVertexHeaders &&
+		store.omitsFiniteIsolatedVertices &&
 		store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
 }
 
