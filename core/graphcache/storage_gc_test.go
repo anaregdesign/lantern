@@ -1555,6 +1555,89 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 	}
 }
 
+func TestOnlineEdgeRetirementUsesItsOriginalProjectionAfterSelection(t *testing.T) {
+	ctx := t.Context()
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, nil)
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	before, found, err := rows.GetEdge(old.Snapshot, old.Generation, key)
+	if err != nil || !found {
+		t.Fatalf("original Edge header = %+v/%t/%v", before, found, err)
+	}
+
+	graph.mu.Lock()
+	defer graph.mu.Unlock()
+	var projection onlineExpiryProjection[string]
+	var effects graphstore.ExpiryEffects[string]
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.DeleteSources(ctx, snap, w, gen, key); err != nil {
+			return err
+		}
+		retired, err := rows.StageEdgeRetirement(ctx, snap, w, gen, key, before)
+		if err != nil {
+			return err
+		}
+		effects = graphstore.ExpiryEffects[string]{Edges: []graphstore.EdgeExpiry[string]{retired}}
+		projection, err = graph.checkOnlineExpiryEffectsLocked(ctx, snap, gen, effects, true)
+		return err
+	}, nil, expected)
+	if err != nil || len(projection.edgeRetirements) != 1 {
+		t.Fatalf("selected Edge retirement proof count = %d/%v", len(projection.edgeRetirements), err)
+	}
+	original := graph.edges.bucket(key.Tail, key.Head)
+	if got := projection.edgeRetirements[0]; got.projection != original || got.causal.before.header != before || got.causal.after.barrier != before.HLC {
+		t.Fatalf("wrong retirement owner: %+v", got)
+	}
+
+	tail, head, found := graph.edges.lookupIDs(key.Tail, key.Head)
+	if !found {
+		t.Fatal("original Edge projection lost its endpoint IDs")
+	}
+	replace := func(bucket *weight) {
+		graph.edges.mu.Lock()
+		defer graph.edges.mu.Unlock()
+		graph.edges.replaceBucketLocked(tail, head, bucket)
+	}
+	other := projectStoredBucket(before, original.fold)
+	replace(other)
+	if _, err := graph.installExpiryEffectsLocked(effects, projection); !errors.Is(err, graphstore.ErrInvalidRow) ||
+		graph.edges.bucket(key.Tail, key.Head) != other {
+		t.Fatalf("retirement consumed a different projection with the same header: %v", err)
+	}
+
+	replace(original)
+	if removed, err := graph.installExpiryEffectsLocked(effects, projection); err != nil || removed != 1 ||
+		graph.edges.bucket(key.Tail, key.Head) != nil {
+		t.Fatalf("retirement could not consume its original projection: %d/%v", removed, err)
+	}
+	if err := graph.StorageEdgeTombstonesPublished(expected.Edge, published.Edge); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found || got != before {
+		t.Fatalf("old pin header after retirement = %+v/%t/%v", got, found, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+			return err
+		}
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+		if err != nil || floors.Barrier != before.HLC {
+			t.Fatalf("selected writer did not retain the original watermark: %+v/%v", floors, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
 	for _, drift := range []bool{false, true} {
 		t.Run(fmt.Sprintf("header drift %t", drift), func(t *testing.T) {
