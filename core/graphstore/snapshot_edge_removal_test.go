@@ -112,8 +112,9 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 			return nil
 		}},
 		{name: "selector changed floor", floor: tombstone, want: true, wantPublishError: ErrGenerationChanged, tamperCut: func(gen uint64, w Writer) error {
-			w.Delete(deadlineRow(gen, tombstone.Expiration))
-			return rows.DeleteFloor(w, gen, floorKey)
+			changed := tombstone
+			changed.HLC.Logical++
+			return rows.PutFloor(w, gen, floorKey, changed)
 		}},
 		{name: "selector changed companion", floor: tombstone, want: true, wantPublishError: ErrInvalidRow, tamperCut: func(gen uint64, w Writer) error {
 			w.Put(deadlineRow(gen, tombstone.Expiration), []byte{1})
