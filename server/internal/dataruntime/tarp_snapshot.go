@@ -594,6 +594,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 		}
 		clockStage.Commit()
+		r.snapshotOrigins.publish()
 	})
 	if err == nil && selectedRebuild != nil {
 		// Keep the Core publication locks until the caller completes local

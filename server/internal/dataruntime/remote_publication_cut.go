@@ -67,6 +67,16 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 	if err := s.storageFault(); err != nil {
 		return 0, graphReadError(err)
 	}
+	if s.snapshotInstallFaulted {
+		var seq uint64
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut) (err error) {
+			seq, err = cut.origin(ctx, origin, expected, count)
+			return err
+		})
+		if handled {
+			return seq, err
+		}
+	}
 	if s.publicationFaultCount != 0 {
 		return expected.seq, nil
 	}

@@ -281,6 +281,17 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			return nil, publicationGapError()
 		}
 	}
+	var priorOrigins tarpPublishedOriginCut
+	defer func() { priorOrigins.close() }()
+	if s.runtime != nil && s.runtime.tarp != nil && !s.snapshotInstallFaulted {
+		priorOrigins, err = s.pinSnapshotPriorOrigins(ctx)
+		if err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
+		}
+	}
 	if initial != nil {
 		if s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
 			s.publicationFaultCount == 1 && !initial.supersedesAdds {
@@ -311,6 +322,15 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			s.snapshotInstallMu.Unlock()
 			return nil, writeError(err)
 		}
+	}
+	if priorOrigins.view != nil {
+		if err := s.runtime.tarp.snapshotOrigins.adopt(priorOrigins); err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
+		}
+		priorOrigins = tarpPublishedOriginCut{}
 	}
 	s.snapshotReplayStarted = replication.SnapshotReplayStarted(ctx)
 	s.snapshotGenerationAttempted = false

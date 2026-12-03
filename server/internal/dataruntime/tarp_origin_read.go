@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -14,6 +15,101 @@ type tarpPublishedOriginCut struct {
 	relay    *tarpRelay
 	view     *graphstore.ReadView
 	relayTip uint64
+}
+
+// tarpSnapshotOriginCut owns one prior cut while native Snapshot publication
+// is faulted. A successful marker releases it at the Origin/log publication
+// boundary even if the selected Graph projection still needs rebuilding.
+type tarpSnapshotOriginCut struct {
+	mu       sync.RWMutex
+	prior    tarpPublishedOriginCut
+	selected bool
+	closed   bool
+}
+
+// pinSnapshotPriorOrigins proves the complete acknowledged frontier before a
+// live Snapshot attempt can change it. Refused retries retain the same pin.
+func (s *Executor) pinSnapshotPriorOrigins(ctx context.Context) (tarpPublishedOriginCut, error) {
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		return tarpPublishedOriginCut{}, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			cut.close()
+		}
+	}()
+	manifest, err := cut.manifest(ctx)
+	if err != nil {
+		return tarpPublishedOriginCut{}, err
+	}
+	tracker := s.origins
+	tracker.mu.RLock()
+	defer tracker.mu.RUnlock()
+	if manifest.origins != uint64(len(tracker.m)) {
+		return tarpPublishedOriginCut{}, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin count differs from frontier"))
+	}
+	if err := cut.visitRows(ctx, manifest, func(row OriginState) error {
+		if tracker.m[row.Origin] != (originRow{seq: row.LastSeq, hlc: row.LastHLC}) {
+			return connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin row differs from frontier"))
+		}
+		return nil
+	}); err != nil {
+		return tarpPublishedOriginCut{}, err
+	}
+	ok = true
+	return cut, nil
+}
+
+func (state *tarpSnapshotOriginCut) adopt(cut tarpPublishedOriginCut) error {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.prior.view != nil {
+		return publicationGapError()
+	}
+	state.prior = cut
+	state.selected = false
+	return nil
+}
+
+func (state *tarpSnapshotOriginCut) publish() {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.prior.close()
+	state.prior = tarpPublishedOriginCut{}
+	state.selected = true
+}
+
+func (state *tarpSnapshotOriginCut) close() {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.closed = true
+	state.prior.close()
+	state.prior = tarpPublishedOriginCut{}
+}
+
+// The caller holds the publication read cut. Keep the prior pin borrowed
+// during the read so marker publication and shutdown cannot release it.
+func (s *Executor) readSnapshotOrigins(ctx context.Context, read func(tarpPublishedOriginCut) error) (bool, error) {
+	state := &s.runtime.tarp.snapshotOrigins
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
+		return true, publicationGapError()
+	}
+	if state.prior.view != nil {
+		return true, read(state.prior)
+	}
+	if !state.selected {
+		return false, nil
+	}
+	cut, err := s.pinPublishedOrigins(ctx)
+	if err != nil {
+		return true, err
+	}
+	defer cut.close()
+	return true, read(cut)
 }
 
 // pinPublishedOrigins is called under the publication gate. The caller must

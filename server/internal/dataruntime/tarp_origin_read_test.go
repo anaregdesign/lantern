@@ -80,6 +80,9 @@ func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 			if seq, err := s.CommittedOriginSequence(ctx, rt.NodeID()); seq != 0 || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved committed origin = %d, %v", seq, err)
 			}
+			if finish, err := s.BeginSnapshotInstall(); finish != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("Snapshot admitted an unproved Origin cut: %v, %v", finish != nil, err)
+			}
 		})
 	}
 }
@@ -95,7 +98,10 @@ func TestTarpResumeCursorKeepsPublishedCutDuringFault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer finish(false)
+	t.Cleanup(func() { finish(false) })
+	if rt.tarp.snapshotOrigins.prior.view == nil {
+		t.Fatal("native Snapshot retained no published Origin cut")
+	}
 	// Inject a durable postimage whose visibility step has not run. A
 	// recovering consumer must keep using the process's published frontier.
 	stamp := rt.clock.Now()
@@ -114,7 +120,16 @@ func TestTarpResumeCursorKeepsPublishedCutDuringFault(t *testing.T) {
 	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
 		t.Fatalf("faulted recovery cursor = %v, %v", cursor, err)
 	}
+	if seq, err := s.CommittedOriginSequence(ctx, id); err != nil || seq != 1 {
+		t.Fatalf("faulted point read = %d, %v", seq, err)
+	}
 	if status, err := rt.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{}); status != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("faulted PeerStatus = %v, %v", status, err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !rt.tarp.snapshotOrigins.closed || rt.tarp.snapshotOrigins.prior.view != nil {
+		t.Fatal("shutdown retained the Snapshot Origin pin")
 	}
 }

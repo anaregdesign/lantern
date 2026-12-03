@@ -593,6 +593,19 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 		return nil
 	}
 	s.replicationCutMu.RLock()
+	if s.runtime != nil && s.runtime.tarp != nil && s.snapshotInstallFaulted {
+		ctx := context.Background()
+		handled, err := s.readSnapshotOrigins(ctx, func(cut tarpPublishedOriginCut) error {
+			return cut.visit(ctx, add)
+		})
+		if handled {
+			s.replicationCutMu.RUnlock()
+			if err != nil {
+				return nil, err
+			}
+			return cursor, nil
+		}
+	}
 	if s.runtime != nil && s.runtime.tarp != nil && !s.publicGraphFaultLocked() {
 		ctx := context.Background()
 		cut, err := s.pinPublishedOrigins(ctx)
