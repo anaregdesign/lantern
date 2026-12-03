@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -42,16 +43,27 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	r, s = openTarpTestRuntime(t, dir, 2)
 	checkRefs()
 	finalViews := make(chan uint64, 1)
-	st, err := r.log.SubscribeStream(1, func(entry mutationlog.Entry) bool {
+	refBytes := uint64(unsafe.Sizeof(relayOrigin{}))
+	budget, err := mutationlog.NewReplayBudget(2*(uint64(unsafe.Sizeof(mutationlog.Entry{}))+refBytes), refBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := r.log.SubscribeStreamWithReplayBudget(1, func(entry mutationlog.Entry) bool {
 		if entry.Seq == 2 {
 			finalViews <- r.GraphStore().StorageObservation().GraphReadViews
 		}
 		return true
-	})
+	}, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if _, err := r.log.SubscribeStreamWithReplayBudget(2, nil, budget); !errors.Is(err, mutationlog.ErrReplayBudgetExceeded) {
+		t.Fatalf("second replay under pressure = %v", err)
+	}
+	if views := r.GraphStore().StorageObservation().GraphReadViews; views != 1 {
+		t.Fatalf("refused replay left %d Graph views, want the original view only", views)
+	}
 	// No subscriber payload has been consumed. Evict the entire original
 	// physical suffix and retain its two records through the pin only.
 	for _, k := range []string{"c", "d", "e"} {
@@ -88,7 +100,7 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	if st.Err() != mutationlog.ErrGapped {
 		t.Fatalf("wanted actual post-window gap, got %v", st.Err())
 	}
-	canceled, err := r.log.SubscribeStream(4, nil)
+	canceled, err := r.log.SubscribeStreamWithReplayBudget(4, nil, budget)
 	if err != nil {
 		t.Fatal(err)
 	}

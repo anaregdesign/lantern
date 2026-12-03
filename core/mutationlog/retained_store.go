@@ -34,21 +34,39 @@ type RetainedReader interface {
 }
 
 type replayWindow struct {
-	entries []Entry
-	reader  RetainedReader
-	unpin   func()
+	entries        []Entry
+	reader         RetainedReader
+	unpin          func()
+	budget         *ReplayBudget
+	referenceBytes uint64
 }
 
-func (l *Log) replayWindowLocked(from uint64) (replayWindow, error) {
-	w := replayWindow{entries: l.retainedFromLocked(from)}
-	if len(w.entries) == 0 || l.retained == nil {
-		return w, nil
+func (l *Log) replayWindowLocked(from uint64, budget *ReplayBudget) (replayWindow, error) {
+	if l.size == 0 || from > l.lastSeq {
+		return replayWindow{}, nil
 	}
-	if l.closed {
+	if l.retained != nil && l.closed {
 		return replayWindow{}, ErrClosed
+	}
+	start := 0
+	if from > l.firstSeq {
+		start = int(from - l.firstSeq)
+	}
+	count := l.size - start
+	referenceBytes, err := budget.reserve(count)
+	if err != nil {
+		return replayWindow{}, err
+	}
+	w := replayWindow{entries: make([]Entry, count), budget: budget, referenceBytes: referenceBytes}
+	for i := range w.entries {
+		w.entries[i] = l.ring[(l.head+start+i)%l.capacity]
+	}
+	if l.retained == nil {
+		return w, nil
 	}
 	reader, err := l.retained.Pin()
 	if err != nil {
+		w.close()
 		return replayWindow{}, err
 	}
 	l.replayPins.Add(1)
@@ -61,9 +79,16 @@ func (w *replayWindow) close() {
 	if w.reader != nil {
 		_ = w.reader.Close()
 		w.reader = nil
-		w.unpin()
 	}
 	w.entries = nil
+	if w.referenceBytes != 0 {
+		w.budget.remaining.Add(w.referenceBytes)
+		w.referenceBytes = 0
+	}
+	if w.unpin != nil {
+		w.unpin()
+		w.unpin = nil
+	}
 }
 
 func (w *replayWindow) read(ref Entry) (Entry, error) {
@@ -79,7 +104,7 @@ func (w *replayWindow) read(ref Entry) (Entry, error) {
 // the visitor returns.
 func (l *Log) VisitRetained(visit func(Entry) error) error {
 	l.mu.RLock()
-	w, err := l.replayWindowLocked(l.firstSeq)
+	w, err := l.replayWindowLocked(l.firstSeq, nil)
 	l.mu.RUnlock()
 	if err != nil {
 		return err

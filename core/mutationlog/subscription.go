@@ -63,6 +63,15 @@ func (s *Subscription) finish(err error) {
 // into this Log. Overflow reports ErrSubscriptionLost; the
 // consumer must revalidate its committed cursor to decide if Snapshot is needed.
 func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscription, error) {
+	return l.SubscribeStreamWithReplayBudget(fromSeq, filter, nil)
+}
+
+// SubscribeStreamWithReplayBudget reserves the exact retained suffix before
+// copying references or pinning storage. A nil budget uses the ordinary
+// subscription policy. Subscribers at the live boundary need no replay bytes.
+// A later replay window refused by the budget reports ErrReplayBudgetExceeded
+// through Subscription.Err.
+func (l *Log) SubscribeStreamWithReplayBudget(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -79,7 +88,7 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 	// Each replay window is copied under mu. A subsequent window may have
 	// been evicted while the previous one was delivered; detect that gap
 	// before sending any later entries.
-	replay, err := l.replayWindowLocked(fromSeq)
+	replay, err := l.replayWindowLocked(fromSeq, budget)
 	if err != nil {
 		l.mu.Unlock()
 		return nil, err
@@ -201,7 +210,7 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 				}
 				return
 			}
-			replay, err = l.replayWindowLocked(next)
+			replay, err = l.replayWindowLocked(next, budget)
 			if err != nil {
 				l.mu.Unlock()
 				state.finish(err)

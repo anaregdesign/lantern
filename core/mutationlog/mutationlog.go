@@ -543,23 +543,6 @@ func (l *Log) SubscribeFiltered(fromSeq uint64, filter func(Entry) bool) (<-chan
 	return stream.Entries(), stream.Close, nil
 }
 
-// retainedFromLocked copies one bounded ring window in sequence order.
-// The caller holds mu while checking the gap and choosing the live boundary.
-func (l *Log) retainedFromLocked(fromSeq uint64) []Entry {
-	if l.size == 0 || fromSeq > l.lastSeq {
-		return nil
-	}
-	start := 0
-	if fromSeq > l.firstSeq {
-		start = int(fromSeq - l.firstSeq)
-	}
-	entries := make([]Entry, l.size-start)
-	for i := range entries {
-		entries[i] = l.ring[(l.head+start+i)%l.capacity]
-	}
-	return entries
-}
-
 // Close stops accepting appends, signals the dispatcher to drain, and
 // waits for it to exit. The dispatcher closes every still-live
 // subscriber channel on its way out. Calling Close more than once
