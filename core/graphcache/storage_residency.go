@@ -29,6 +29,7 @@ type storageResidency[S comparable, T any] struct {
 	expectedGeneration uint64
 	fault              atomic.Pointer[error]
 	vertexD4           atomic.Pointer[graphstore.VertexTombstoneWitness]
+	contributionD4     atomic.Pointer[graphstore.ContributionTombstoneWitness]
 	recoveryAt         time.Time
 	recoveryExpired    bool
 

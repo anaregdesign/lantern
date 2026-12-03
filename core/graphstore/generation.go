@@ -174,27 +174,35 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness,
 ) (VertexTombstoneWitness, error) {
-	db := g.db
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	var selected VertexTombstoneWitness
-	if err := g.publishLocked(ctx, g.vertexTombstoneSelection(ctx, validate, expected, &selected)); err != nil {
-		return VertexTombstoneWitness{}, err
+	published, err := g.PublishWithTombstoneWitnesses(ctx, validate, TombstoneWitnesses{Vertex: expected})
+	return published.Vertex, err
+}
+
+// PublishWithTombstoneWitnesses returns both certified projections of the
+// selected Graph and verifies the applied owner before committing selection.
+func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+) (TombstoneWitnesses, error) {
+	g.db.mu.Lock()
+	defer g.db.mu.Unlock()
+	var selected TombstoneWitnesses
+	if err := g.publishLocked(ctx, g.tombstoneSelection(ctx, validate, expected, &selected)); err != nil {
+		return TombstoneWitnesses{}, err
 	}
 	return selected, nil
 }
 
-func (g *Generation) vertexTombstoneSelection(ctx context.Context,
-	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness, selected *VertexTombstoneWitness,
+func (g *Generation) tombstoneSelection(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses, selected *TombstoneWitnesses,
 ) func(active, staged uint64, snap *tarp.Snapshot) error {
 	db := g.db
 	return func(active, staged uint64, snap *tarp.Snapshot) error {
-		if expected.Certified() {
+		if expected.Vertex.Certified() {
 			revision, err := readVertexTombstoneRevision(ctx, snap, active)
 			if err != nil {
 				return err
 			}
-			if found := db.vertexTombstoneWitness(db.lineage, revision); expected != found {
+			if found := db.vertexTombstoneWitness(db.lineage, revision); expected.Vertex != found {
 				return fmt.Errorf("%w: Vertex tombstone selector cut differs from applied witness", ErrInvalidRow)
 			}
 		}
@@ -202,9 +210,27 @@ func (g *Generation) vertexTombstoneSelection(ctx context.Context,
 		if err != nil {
 			return err
 		}
-		*selected = db.vertexTombstoneWitness(staged, revision)
-		if expected.Certified() && !selected.Certified() {
+		selected.Vertex = db.vertexTombstoneWitness(staged, revision)
+		if expected.Vertex.Certified() && !selected.Vertex.Certified() {
 			return fmt.Errorf("%w: selected Graph has no Vertex tombstone revision", ErrInvalidRow)
+		}
+		if expected.Contribution.Certified() {
+			index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+			revision, err := index.revision(ctx, snap, active)
+			if err != nil {
+				return err
+			}
+			if db.contributionTombstoneWitness(db.lineage, revision) != expected.Contribution {
+				return fmt.Errorf("%w: Contribution tombstone selector cut differs from applied witness", ErrInvalidRow)
+			}
+			revision, err = index.revision(ctx, snap, staged)
+			if err != nil {
+				return err
+			}
+			selected.Contribution = db.contributionTombstoneWitness(staged, revision)
+			if !selected.Contribution.Certified() {
+				return fmt.Errorf("%w: selected Graph has no Contribution tombstone revision", ErrInvalidRow)
+			}
 		}
 		if validate != nil {
 			return validate(active, staged, snap)

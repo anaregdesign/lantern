@@ -57,10 +57,19 @@ func (g *Generation) PublishAndPinSealedGraph(
 // A failed pin can follow confirmed selection; that returns selected=true.
 func (g *Generation) PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected VertexTombstoneWitness,
-) (view *ReadView, witness VertexTombstoneWitness, selected bool, err error) {
-	view, selected, err = g.PublishAndPinSealedGraph(ctx, g.vertexTombstoneSelection(ctx, validate, expected, &witness))
+) (*ReadView, VertexTombstoneWitness, bool, error) {
+	view, published, selected, err := g.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, validate, TombstoneWitnesses{Vertex: expected})
+	return view, published.Vertex, selected, err
+}
+
+// PublishAndPinSealedGraphWithTombstoneWitnesses returns the selected pin and
+// both certified floor witnesses from the same serialized selection.
+func (g *Generation) PublishAndPinSealedGraphWithTombstoneWitnesses(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+) (view *ReadView, witness TombstoneWitnesses, selected bool, err error) {
+	view, selected, err = g.PublishAndPinSealedGraph(ctx, g.tombstoneSelection(ctx, validate, expected, &witness))
 	if !selected {
-		return nil, VertexTombstoneWitness{}, false, err
+		return nil, TombstoneWitnesses{}, false, err
 	}
 	return view, witness, true, err
 }

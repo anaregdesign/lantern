@@ -49,12 +49,17 @@ func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Contex
 
 func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Context, view *graphstore.ReadView, keys []EdgeContributionKey[S]) error {
 	storage := s.base.cache.storage
+	if s.base.cache.durableContributionTombstones.active {
+		if err := s.base.cache.checkContributionTombstoneWitness(ctx, view); err != nil {
+			return err
+		}
+	}
 	s.stored = &storedContributionDelete[S]{generation: view.Generation, buckets: make(map[EdgeKey[S]]*storedContributionBucket)}
 	for index, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		allowed, err := s.storedDeleteAllowed(view, key)
+		allowed, err := s.storedDeleteAllowed(ctx, view, key)
 		if err != nil {
 			return err
 		}
@@ -124,8 +129,19 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 	return ctx.Err()
 }
 
-func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(view *graphstore.ReadView, key EdgeContributionKey[S]) (bool, error) {
+func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(ctx context.Context, view *graphstore.ReadView, key EdgeContributionKey[S]) (bool, error) {
 	c := s.base.cache
+	if c.durableContributionTombstones.active {
+		floor, err := c.storage.rows.CertifiedContributionTombstone(ctx, view.Rows(), contributionDeleteFloor(key))
+		if err != nil {
+			return false, err
+		}
+		if edit, pending := c.residentContributionFloorLocked(key); pending && !edit.matchesFloor(floor) {
+			return false, errStoredEdgeAddNeedsOwner
+		}
+		state := causalState{contribution: tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}}
+		return state.transition(contributionDeleteWrite, s.base.ts, s.now) == removeSource, nil
+	}
 	floor, found, err := c.storage.rows.GetFloor(view.Snapshot, view.Generation, contributionDeleteFloor(key))
 	if err != nil {
 		return false, err
@@ -152,6 +168,11 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 	}
 	if err := s.base.cache.StorageError(); err != nil {
 		return err
+	}
+	for _, change := range s.durablePlan.changes {
+		if err := storeFloor(rows, batch, generation, contributionDeleteFloor(change.key), change.after); err != nil {
+			return err
+		}
 	}
 	for key, before := range s.original {
 		if err := ctx.Err(); err != nil {

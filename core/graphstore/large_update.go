@@ -35,7 +35,7 @@ type RowApplyWindow func(generation, revision uint64, active bool)
 // UpdateRowsWithApplyWindow has UpdateRows' publication semantics and exposes
 // its ordinary synchronous Apply window without acquiring another read pin.
 func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow) error {
-	return db.updateRows(ctx, prepare, window, VertexTombstoneWitness{}, nil)
+	return db.updateRows(ctx, prepare, window, TombstoneWitnesses{}, nil)
 }
 
 // UpdateRowsWithVertexTombstoneWitness couples the selected D4 postimage to
@@ -45,15 +45,24 @@ func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64
 func (db *DB) UpdateRowsWithVertexTombstoneWitness(ctx context.Context,
 	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected VertexTombstoneWitness,
 ) (VertexTombstoneWitness, error) {
-	var published VertexTombstoneWitness
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, window, TombstoneWitnesses{Vertex: expected})
+	return published.Vertex, err
+}
+
+// UpdateRowsWithTombstoneWitnesses guards the two independent applied cuts
+// before the writer runs and returns their exact committed postimages.
+func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
+	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses,
+) (TombstoneWitnesses, error) {
+	var published TombstoneWitnesses
 	if err := db.updateRows(ctx, prepare, window, expected, &published); err != nil {
-		return VertexTombstoneWitness{}, err
+		return TombstoneWitnesses{}, err
 	}
 	return published, nil
 }
 
 func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow,
-	expected VertexTombstoneWitness, published *VertexTombstoneWitness,
+	expected TombstoneWitnesses, published *TombstoneWitnesses,
 ) (result error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -79,10 +88,21 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			return err
 		}
 		before := db.vertexTombstoneWitness(db.lineage, revision)
-		if expected.Certified() && expected != before {
+		if expected.Vertex.Certified() && expected.Vertex != before {
 			return fmt.Errorf("%w: Vertex tombstone writer cut differs from applied witness", ErrInvalidRow)
 		}
 		batch.deadlines[vertexDeadlineIndex].revision, batch.deadlines[vertexDeadlineIndex].checked = revision, true
+		if expected.Contribution.Certified() {
+			revision, err := tombstoneDeadlineIndexes[contributionDeadlineIndex].revision(ctx, snap, db.head.active)
+			if err != nil {
+				return err
+			}
+			before := db.contributionTombstoneWitness(db.lineage, revision)
+			if expected.Contribution != before {
+				return fmt.Errorf("%w: Contribution tombstone writer cut differs from applied witness", ErrInvalidRow)
+			}
+			batch.deadlines[contributionDeadlineIndex].revision, batch.deadlines[contributionDeadlineIndex].checked = revision, true
+		}
 	}
 	if err := prepare(db.head.active, snap, &batch); err != nil {
 		return err
@@ -93,7 +113,8 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		}
 	}
 	if published != nil {
-		*published = db.vertexTombstoneWitness(db.lineage, batch.deadlines[vertexDeadlineIndex].revision)
+		published.Vertex = db.vertexTombstoneWitness(db.lineage, batch.deadlines[vertexDeadlineIndex].revision)
+		published.Contribution = db.contributionTombstoneWitness(db.lineage, batch.deadlines[contributionDeadlineIndex].revision)
 	}
 	if !batch.oversized && batch.err == nil {
 		if err := batch.topology.Apply(ctx, snap, db.head.active, &batch); err != nil {
@@ -141,7 +162,8 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	if published != nil {
-		*published = db.vertexTombstoneWitness(db.lineage, plan.deadlineRevisions[vertexDeadlineIndex])
+		published.Vertex = db.vertexTombstoneWitness(db.lineage, plan.deadlineRevisions[vertexDeadlineIndex])
+		published.Contribution = db.contributionTombstoneWitness(db.lineage, plan.deadlineRevisions[contributionDeadlineIndex])
 	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err

@@ -130,6 +130,9 @@ type GraphCache[S comparable, T any] struct {
 	vertexTombstoneEdits         map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
 	edgeTombstones               map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones   indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
+	// Serving owners opt in before restore and resolve each publication witness.
+	restoreDurableContributionTombstones bool
+	durableContributionTombstones        durableContributionTombstones
 	// Once a contribution floor exists, the non-HLC Add fast path must use
 	// the aggregate lock to consult it before appending to a live bucket.
 	contributionTombstonesPresent  atomic.Bool

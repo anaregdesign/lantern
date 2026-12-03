@@ -404,3 +404,34 @@ func verifySelectedContributionDeadlines(ctx context.Context, snap *tarp.Snapsho
 	}
 	return nil
 }
+func (index tombstoneDeadlineIndex) oldest(ctx context.Context, v GenerationRows, skip func(tarp.Entry) (bool, error)) (time.Time, bool, error) {
+	if v.generationCut == nil || v.snapshot == nil {
+		return time.Time{}, false, ErrGenerationChanged
+	}
+	revision, err := index.revision(ctx, v.snapshot, v.generation)
+	if err != nil || revision == 0 {
+		return time.Time{}, false, err
+	}
+	prefix := deadlineRowPrefix(v.generation, index.family)
+	lo, hi := tarp.PrefixRange(prefix)
+	for row, err := range v.snapshot.ScanRange(ctx, append(lo, 0), hi) {
+		if err != nil {
+			return time.Time{}, true, err
+		}
+		primary, deadline, err := index.readPrimary(ctx, v.snapshot, v.generation, row)
+		if err != nil {
+			return time.Time{}, true, err
+		}
+		if skip != nil {
+			masked, err := skip(primary)
+			if err != nil {
+				return time.Time{}, true, err
+			}
+			if masked {
+				continue
+			}
+		}
+		return deadline, true, nil
+	}
+	return time.Time{}, true, ctx.Err()
+}

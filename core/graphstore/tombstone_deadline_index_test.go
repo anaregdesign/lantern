@@ -54,6 +54,10 @@ func TestContributionTombstoneDeadlineDiscoveryChecksWriterPreimage(t *testing.T
 			t.Fatalf("Contribution revision=%d, want %d: %v", got, want, err)
 		}
 	}
+	witness, err := pinned.ContributionTombstoneWitness(ctx)
+	if err != nil || !witness.Certified() {
+		t.Fatalf("seed witness=%+v: %v", witness, err)
+	}
 	revisionAt(pinned, 1)
 	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
 	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 {
@@ -78,6 +82,13 @@ func TestContributionTombstoneDeadlineDiscoveryChecksWriterPreimage(t *testing.T
 	}
 	if err := db.UpdateRows(ctx, write); err != nil {
 		t.Fatal(err)
+	}
+	called := false
+	if _, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(uint64, *tarp.Snapshot, Writer) error {
+		called = true
+		return nil
+	}, nil, TombstoneWitnesses{Contribution: witness}); !errors.Is(err, ErrInvalidRow) || called {
+		t.Fatalf("stale witness reached a writer: called=%t, error=%v", called, err)
 	}
 	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan); err != nil || len(effects.Floors) != 0 {
 		t.Fatalf("an older HLC plan removed a replacement: %+v/%v", effects.Floors, err)

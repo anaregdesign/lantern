@@ -523,15 +523,19 @@ func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
 			c.clearEdgeTombstoneLocked(k.Tail, k.Head)
 		}
 	}
-	for c.edgeContributionTombstones.Len() > 0 {
-		first := c.edgeContributionTombstones.entries[0]
-		if first.deadline.IsZero() || now.Before(first.deadline) {
-			break
+	// A serving Contribution floor belongs to the checked physical expiry
+	// writer. The heap contains only unpublished overlays in that mode.
+	if !c.durableContributionTombstones.active {
+		for c.edgeContributionTombstones.Len() > 0 {
+			first := c.edgeContributionTombstones.entries[0]
+			if first.deadline.IsZero() || now.Before(first.deadline) {
+				break
+			}
+			if c.storage != nil {
+				c.storage.pending.floors = append(c.storage.pending.floors, contributionDeleteFloor(first.key))
+			}
+			c.clearEdgeContributionTombstoneLocked(first.key)
 		}
-		if c.storage != nil {
-			c.storage.pending.floors = append(c.storage.pending.floors, contributionDeleteFloor(first.key))
-		}
-		c.clearEdgeContributionTombstoneLocked(first.key)
 	}
 	c.edgeTombstoneDeadlines.shrink()
 	c.edgeContributionTombstones.shrink()

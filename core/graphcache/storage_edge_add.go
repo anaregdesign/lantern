@@ -109,6 +109,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			err = c.storage.fence(err)
 		}
 	}()
+	if c.durableContributionTombstones.active {
+		if err := c.checkContributionTombstoneWitness(ctx, view); err != nil {
+			return err
+		}
+	}
 	rows := c.storage.rows
 	var endpoints map[S]bool
 	var endpointPreimages map[S]storedEdgeEndpointBefore
@@ -193,8 +198,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			buckets = append(buckets, bucket)
 		}
 
-		floor, floorFound, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
-			Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		floor, floorFound, err := c.readCommittedContributionFloorOnCut(ctx, view, EdgeContributionKey[S]{
+			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
 		})
 		if err != nil {
 			return err

@@ -52,6 +52,9 @@ func restoreGraphStorage(
 	if err != nil {
 		return nil, err
 	}
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		return nil, errors.Join(err, view.Close())
+	}
 	err = restore(ctx, rows, view)
 	if err = errors.Join(err, view.Close()); err != nil {
 		return nil, err

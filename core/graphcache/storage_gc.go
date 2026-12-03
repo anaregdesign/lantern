@@ -324,13 +324,15 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			if fault := c.StorageError(); fault != nil {
 				return fault
 			}
-			expected := c.AppliedVertexTombstoneWitness()
+			expected := graphstore.TombstoneWitnesses{
+				Vertex: c.AppliedVertexTombstoneWitness(), Contribution: c.AppliedContributionTombstoneWitness(),
+			}
 			var next graphstore.ExpiryCursor
 			var effects graphstore.ExpiryEffects[S]
-			var published graphstore.VertexTombstoneWitness
+			var published graphstore.TombstoneWitnesses
 			var err error
 			if expected.Certified() {
-				next, effects, published, err = storage.rows.ReclaimExpiredChunkWithVertexTombstoneWitness(ctx, storage.db, sweep.at, plan, expected)
+				next, effects, published, err = storage.rows.ReclaimExpiredChunkWithTombstoneWitnesses(ctx, storage.db, sweep.at, plan, expected)
 			} else {
 				next, effects, err = storage.rows.ReclaimExpiredChunk(ctx, storage.db, sweep.at, plan)
 			}
@@ -341,10 +343,16 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 			if err != nil {
 				return c.storage.fence(err)
 			}
-			if err := c.StorageVertexTombstonesPublished(expected, published); err != nil {
+			if err := c.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex); err != nil {
+				return err
+			}
+			if err := c.acknowledgeContributionWitness(expected.Contribution, published.Contribution); err != nil {
 				return err
 			}
 			if err := c.refreshDurableVertexTombstoneAfterExpiryLocked(effects.Floors); err != nil {
+				return err
+			}
+			if err := c.refreshContributionMinimumAfterExpiryLocked(effects.Floors); err != nil {
 				return err
 			}
 			sweep.vertices += len(effects.Vertices)
@@ -729,8 +737,16 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
 	case graphstore.ContributionTombstone:
 		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID}
-		current, present := c.edgeContributionTombstoneLocked(contribution)
-		if present && current.matchesFloor(floor.Floor) {
+		current, present := c.residentContributionFloorLocked(contribution)
+		if c.durableContributionTombstones.active {
+			if present && !current.matchesFloor(floor.Floor) {
+				return
+			}
+			c.edgeContributionTombstones.remove(contribution)
+			c.durableContributionTombstones.count--
+			c.edgeContributionTombstoneBytes -= edgeContributionEstimatedBytes(contribution)
+			c.contributionTombstonesPresent.Store(c.durableContributionTombstones.count > 0)
+		} else if present && current.matchesFloor(floor.Floor) {
 			c.clearEdgeContributionTombstoneLocked(contribution)
 		}
 	}

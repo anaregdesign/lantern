@@ -447,6 +447,9 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 	if err := c.materializeVertexFloorsForReplayLocked(ctx, overlay != nil, overlay.TracksBarriers()); err != nil {
 		return err
 	}
+	if err := c.materializeContributionTombstonesForReplayLocked(ctx); err != nil {
+		return err
+	}
 	if dense != nil {
 		c.vertices = dense
 	}

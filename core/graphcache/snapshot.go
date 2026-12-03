@@ -198,6 +198,7 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 		}
 	}()
 	wantCount := 0
+	contributionsChecked := false
 	for want, err := range expected {
 		if err != nil {
 			return false, err
@@ -223,9 +224,26 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 		case graphstore.EdgeTombstone:
 			actual = c.edgeTombstones[EdgeKey[S]{Tail: want.Key.Tail, Head: want.Key.Head}]
 		case graphstore.ContributionTombstone:
-			actual, _ = c.edgeContributionTombstoneLocked(EdgeContributionKey[S]{
-				Tail: want.Key.Tail, Head: want.Key.Head, ContribID: ContribID(want.Key.ContribID),
-			})
+			if !live {
+				continue
+			}
+			key := EdgeContributionKey[S]{Tail: want.Key.Tail, Head: want.Key.Head, ContribID: ContribID(want.Key.ContribID)}
+			if c.durableContributionTombstones.active && view == nil {
+				view, err = c.storage.read()
+				if err != nil {
+					return false, c.storage.fence(err)
+				}
+			}
+			if c.durableContributionTombstones.active && !contributionsChecked {
+				if err := c.checkContributionTombstoneWitness(ctx, view); err != nil {
+					return false, c.onlineStorageError(ctx, err)
+				}
+				contributionsChecked = true
+			}
+			actual, _, err = c.contributionFloorOnCutLocked(ctx, view, key)
+			if err != nil {
+				return false, c.onlineStorageError(ctx, err)
+			}
 		default:
 			return false, nil
 		}
@@ -251,13 +269,13 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 		return false, err
 	}
 	var contributions int
-	for _, entry := range c.edgeContributionTombstones.entries {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if !entry.deadline.IsZero() && now.Before(entry.deadline) {
+	if err := c.visitContributionTombstonesLocked(ctx, view, func(_ EdgeContributionKey[S], floor tombstoneEntry) error {
+		if !floor.expiration.IsZero() && now.Before(floor.expiration) {
 			contributions++
 		}
+		return nil
+	}); err != nil {
+		return false, err
 	}
 	return wantCount == vertices+edges+contributions, ctx.Err()
 }
@@ -279,7 +297,7 @@ func (c *GraphCache[S, T]) snapshotTombstonesRLocked(now time.Time) TombstoneSna
 	out := TombstoneSnapshot[S]{
 		Vertices:          make([]SnapshotVertexTombstone[S], 0, c.vertexTombstoneCountLocked()),
 		Edges:             make([]SnapshotEdgeTombstone[S], 0, len(c.edgeTombstones)),
-		EdgeContributions: make([]SnapshotEdgeContributionTombstone[S], 0, c.edgeContributionTombstones.Len()),
+		EdgeContributions: make([]SnapshotEdgeContributionTombstone[S], 0, c.contributionTombstoneCountLocked()),
 	}
 	if err := c.visitVertexTombstonesLocked(context.Background(), nil, func(key S, tombstone tombstoneEntry) error {
 		if now.Before(tombstone.expiration) {
@@ -295,12 +313,15 @@ func (c *GraphCache[S, T]) snapshotTombstonesRLocked(now time.Time) TombstoneSna
 		}
 		out.Edges = append(out.Edges, SnapshotEdgeTombstone[S]{Tail: key.Tail, Head: key.Head, HLC: tombstone.ts, Expiration: tombstone.expiration})
 	}
-	for _, entry := range c.edgeContributionTombstones.entries {
-		if !entry.deadline.IsZero() && now.Before(entry.deadline) {
+	if err := c.visitContributionTombstonesLocked(context.Background(), nil, func(key EdgeContributionKey[S], floor tombstoneEntry) error {
+		if !floor.expiration.IsZero() && now.Before(floor.expiration) {
 			out.EdgeContributions = append(out.EdgeContributions, SnapshotEdgeContributionTombstone[S]{
-				EdgeContributionKey: entry.key, HLC: entry.value, Expiration: entry.deadline,
+				EdgeContributionKey: key, HLC: floor.ts, Expiration: floor.expiration,
 			})
 		}
+		return nil
+	}); err != nil {
+		return TombstoneSnapshot[S]{}
 	}
 	return out
 }

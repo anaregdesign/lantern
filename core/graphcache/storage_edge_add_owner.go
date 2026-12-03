@@ -390,6 +390,11 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 	if pending.base.store != store || pending.base.key != key {
 		return nil, nil
 	}
+	if c.durableContributionTombstones.active {
+		if err := c.checkContributionTombstoneWitness(ctx, view); err != nil {
+			return nil, err
+		}
+	}
 	rows := store.rows
 	committed, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
 	if err == nil && present && before == nil {
@@ -432,8 +437,8 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 		id := graphstore.SourceID{ContribID: item.ContribID}
-		floor, floorFound, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[S]{
-			Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		floor, floorFound, err := c.readCommittedContributionFloorOnCut(ctx, view, EdgeContributionKey[S]{
+			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
 		})
 		if err != nil {
 			return nil, err

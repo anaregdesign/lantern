@@ -47,6 +47,7 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexDeadlinesOwnMembership   bool
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
 	edgeContributionTombstones     indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
+	durableContributionTombstones  durableContributionTombstones
 	vertexDeadlines                indexedCausalDeadlineHeap[S, struct{}]
 	durableVertexTombstones        durableVertexTombstoneStats
 	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S], struct{}]
@@ -316,11 +317,11 @@ func (c *GraphCache[S, T]) canInstallSnapshotEdgeBucketLocked(key graphstore.Edg
 	}
 	for id := range sources {
 		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
-		if _, retained := c.edgeContributionTombstones.lookup(contribution); retained {
+		if _, retained := c.edgeContributionTombstoneLocked(contribution); retained {
 			return false
 		}
 	}
-	return true
+	return c.StorageError() == nil
 }
 
 func (c *GraphCache[S, T]) canInstallSnapshotEdgeLocked(key graphstore.EdgeKey[S], sources iter.Seq[[24]byte]) bool {
@@ -481,6 +482,7 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexDeadlinesOwnMembership:   c.vertexDeadlinesOwnMembership,
 		edgeTombstones:                 c.edgeTombstones,
 		edgeContributionTombstones:     c.edgeContributionTombstones,
+		durableContributionTombstones:  c.durableContributionTombstones,
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
 		durableVertexTombstones:        c.durableVertexTombstones,
 		edgeDeadlines:                  c.edgeTombstoneDeadlines,
@@ -528,7 +530,8 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexDeadlinesOwnMembership = state.vertexDeadlinesOwnMembership
 	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
-	c.contributionTombstonesPresent.Store(state.edgeContributionTombstones.Len() > 0)
+	c.durableContributionTombstones = state.durableContributionTombstones
+	c.contributionTombstonesPresent.Store(c.contributionTombstoneCountLocked() > 0)
 	c.vertexTombstoneDeadlines = state.vertexDeadlines
 	c.durableVertexTombstones = state.durableVertexTombstones
 	c.edgeTombstoneDeadlines = state.edgeDeadlines

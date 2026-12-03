@@ -37,6 +37,9 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err = graph.CertifyStorageVertexTombstones(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
+	if err = graph.CertifyStorageContributionTombstones(ctx); err != nil {
+		return nil, errors.Join(err, r.log.Close())
+	}
 	return r, nil
 }
 

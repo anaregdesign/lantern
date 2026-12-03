@@ -228,12 +228,7 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 		stats.OldestVertexRetentionDeadline = c.vertexTombstoneDeadlines.entries[0].deadline
 	}
 	stats.OldestEdgeRetentionDeadline = c.oldestEdgeTombstoneDeadline
-	if c.edgeContributionTombstones.Len() > 0 {
-		deadline := c.edgeContributionTombstones.entries[0].deadline
-		if !deadline.IsZero() && (stats.OldestEdgeRetentionDeadline.IsZero() || deadline.Before(stats.OldestEdgeRetentionDeadline)) {
-			stats.OldestEdgeRetentionDeadline = deadline
-		}
-	}
+	stats.OldestEdgeRetentionDeadline = earlierContributionDeadline(stats.OldestEdgeRetentionDeadline, c.contributionTombstoneMinimumLocked())
 	return stats
 }
 
@@ -303,7 +298,7 @@ func (c *GraphCache[S, T]) edgeCausalEstimatedBytesLocked() uint64 {
 }
 
 func (c *GraphCache[S, T]) edgeCausalEntriesLocked() int {
-	return c.edgeCausalIdentityCount + c.edgeContributionTombstones.Len()
+	return c.edgeCausalIdentityCount + c.contributionTombstoneCountLocked()
 }
 
 func (c *GraphCache[S, T]) updateEdgeCausalHighWaterLocked() {
@@ -493,7 +488,11 @@ func (c *GraphCache[S, T]) checkEdgeContributionCausalCapacityLocked(keys []Edge
 			continue
 		}
 		seen[key] = struct{}{}
-		if _, retained := c.edgeContributionTombstones.lookup(key); !retained {
+		_, retained, err := c.appliedContributionTombstoneLocked(key)
+		if err != nil {
+			return err
+		}
+		if !retained {
 			requested++
 		}
 	}

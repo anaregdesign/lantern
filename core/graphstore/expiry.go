@@ -251,21 +251,28 @@ func (r *Rows[K, V]) ReclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 // with the guarded D4 publication handshake. A caller can advance its
 // applied witness after installing the exact returned effects.
 func (r *Rows[K, V]) ReclaimExpiredChunkWithVertexTombstoneWitness(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan, expected VertexTombstoneWitness) (ExpiryCursor, ExpiryEffects[K], VertexTombstoneWitness, error) {
+	next, effects, published, err := r.ReclaimExpiredChunkWithTombstoneWitnesses(ctx, db, now, plan, TombstoneWitnesses{Vertex: expected})
+	return next, effects, published.Vertex, err
+}
+
+// ReclaimExpiredChunkWithTombstoneWitnesses advances both caller-owned floor
+// cuts only after the complete durable expiry chunk commits.
+func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan, expected TombstoneWitnesses) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected)
 }
 
 func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected *VertexTombstoneWitness,
-) (ExpiryCursor, ExpiryEffects[K], VertexTombstoneWitness, error) {
+	expected *TombstoneWitnesses,
+) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if !plan.Pending() {
-		var unchanged VertexTombstoneWitness
+		var unchanged TombstoneWitnesses
 		if expected != nil {
 			unchanged = *expected
 		}
 		return plan.next, ExpiryEffects[K]{}, unchanged, nil
 	}
 	if plan.db != db {
-		return plan.start, ExpiryEffects[K]{}, VertexTombstoneWitness{}, ErrInvalidRow
+		return plan.start, ExpiryEffects[K]{}, TombstoneWitnesses{}, ErrInvalidRow
 	}
 	var next ExpiryCursor
 	var effects ExpiryEffects[K]
@@ -297,15 +304,15 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 		}
 		return nil
 	}
-	var witness VertexTombstoneWitness
+	var witness TombstoneWitnesses
 	var err error
 	if expected == nil {
 		err = db.UpdateRows(ctx, prepare)
 	} else {
-		witness, err = db.UpdateRowsWithVertexTombstoneWitness(ctx, prepare, nil, *expected)
+		witness, err = db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, nil, *expected)
 	}
 	if err != nil {
-		return plan.start, ExpiryEffects[K]{}, VertexTombstoneWitness{}, err
+		return plan.start, ExpiryEffects[K]{}, TombstoneWitnesses{}, err
 	}
 	return next, effects, witness, nil
 }

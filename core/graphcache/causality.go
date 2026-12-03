@@ -360,7 +360,11 @@ func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {
 func (c *GraphCache[S, T]) edgeAddEffectLocked(tail, head S, id ContribID, ts hlc.Timestamp, now time.Time) causalEffect {
 	state := c.edgeCausalStateLocked(tail, head)
 	if !id.IsZero() {
-		state.contribution, _ = c.edgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: id})
+		var err error
+		state.contribution, _, err = c.appliedContributionTombstoneLocked(EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: id})
+		if err != nil {
+			return supersededWrite
+		}
 	}
 	return state.transition(addWrite, ts, now)
 }

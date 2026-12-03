@@ -20,6 +20,7 @@ func (c *GraphCache[S, T]) NewStorageSnapshotCandidate() *GraphCache[S, T] {
 	defer c.mu.RUnlock()
 	candidate := NewGraphCacheWithStaging[S, T](c.defaultTTL)
 	candidate.retainDanglingEdgeHistory = c.retainDanglingEdgeHistory
+	candidate.restoreDurableContributionTombstones = c.restoreDurableContributionTombstones
 	candidate.causalLimits = c.causalLimits
 	candidate.gcEdgeBudget = c.gcEdgeBudget
 	if c.prefixKeys != nil {
@@ -300,6 +301,13 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			defer func() { c.storage.recoveryVertexTombstones = nil }()
 		}
 	}
+	if c.restoreDurableContributionTombstones && (startup || c.storage.expectedGeneration != 0 && mode != restoreStorageDefault) {
+		oldest, certified, err := recovery.OldestContributionTombstoneDeadline(ctx)
+		if err != nil {
+			return err
+		}
+		c.durableContributionTombstones.active = certified && (startup || oldest.IsZero() || now.Before(oldest))
+	}
 	if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0); err != nil {
 		return err
 	}
@@ -319,6 +327,12 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			if kind == graphstore.VertexTombstone && c.durableVertexTombstones.active {
 				c.setVertexTombstoneDeadlineLocked(entry.Key.Key, time.Time{}, entry.Floor.Expiration, true)
 				c.updateVertexCausalIdentityLocked(entry.Key.Key, false, true)
+				continue
+			}
+			if kind == graphstore.ContributionTombstone && c.durableContributionTombstones.active {
+				key := EdgeContributionKey[S]{entry.Key.Tail, entry.Key.Head, entry.Key.ContribID}
+				c.accountNewContributionFloorLocked(key)
+				c.durableContributionTombstones.oldest = earlierContributionDeadline(c.durableContributionTombstones.oldest, entry.Floor.Expiration)
 				continue
 			}
 			c.restoreStorageFloor(entry.Key, entry.Floor, now)
