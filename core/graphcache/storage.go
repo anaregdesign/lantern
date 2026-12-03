@@ -50,12 +50,13 @@ func (c *GraphCache[S, T]) storeRowsLocked(ctx context.Context, rows *graphstore
 // The serving owner holds the graph publication cut through apply and uses
 // this evidence only for the original mutation's WAL append and repair.
 type AppliedEdgeRemovals[S comparable] struct {
-	byKey           map[EdgeKey[S]]struct{}
-	exact           bool
-	lineage         uint64
-	causal          map[EdgeKey[S]]appliedEdgeCausalEdit
-	preservesFloors bool
-	floorOwner      *edgeFloorPublication
+	byKey              map[EdgeKey[S]]struct{}
+	exact              bool
+	lineage            uint64
+	causal             map[EdgeKey[S]]appliedEdgeCausalEdit
+	preservesFloors    bool
+	floorOwner         *edgeFloorPublication
+	protectedEndpoints map[S]storedLogicalEndpoint
 }
 
 // EdgeWritesWithoutRemovals proves a write leaves Edge removals to other
@@ -73,6 +74,12 @@ func EdgeAppendsPreservingCausalFloors[S comparable]() AppliedEdgeRemovals[S] {
 // HasWriteScope reports whether this operation declared exact Edge custody.
 func (r AppliedEdgeRemovals[S]) HasWriteScope() bool {
 	return r.exact
+}
+
+// HasProtectedEndpointPreimage reports whether an ordinary Put still owns
+// the endpoint preimage required by its exact WAL writer.
+func (r AppliedEdgeRemovals[S]) HasProtectedEndpointPreimage() bool {
+	return r.protectedEndpoints != nil
 }
 
 func (r *AppliedEdgeRemovals[S]) record(key EdgeKey[S]) {

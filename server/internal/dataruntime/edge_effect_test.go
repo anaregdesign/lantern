@@ -2940,6 +2940,63 @@ func TestProtectedPeerRejectsLegacyEndpointEffectsBeforeProgress(t *testing.T) {
 	}
 }
 
+func TestSparseLocalProtectedEdgePutKeepsEndpointRows(t *testing.T) {
+	ctx := t.Context()
+	rt := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1, "")
+	service := rt.Executor()
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	headExpiration := timestamppb.New(time.Unix(0, rt.clock.Now().WallNs).Add(time.Hour))
+	if _, err := service.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: key.Tail, Value: &pb.Vertex_String_{String_: "tail value"}},
+		{Key: key.Head, Value: &pb.Vertex_String_{String_: "head value"}, Expiration: headExpiration},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	service.dataAuthorization = true
+	first := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 4}
+	last := &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 7}
+	missing := &pb.Edge{Tail: key.Tail, Head: "missing", Weight: 9}
+	seq := service.localOriginSequence()
+	if _, err := service.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{first, missing}}); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		service.localOriginSequence() != seq || rt.graph.EdgeCount() != 0 {
+		t.Fatalf("missing endpoint changed the protected batch or Origin: %v", err)
+	}
+	got, err := service.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{first, last}})
+	want := []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}
+	if err != nil || !slices.Equal(got.GetOutcomes(), want) || service.localOriginSequence() != seq+1 {
+		t.Fatalf("duplicate protected Put = %v/%v", got, err)
+	}
+	if err := rt.GraphStore().WithReadView(func(current *graphstore.ReadView) error {
+		source, found, err := rows.GetSource(current.Snapshot, current.Generation, key, graphstore.SourceID{})
+		if err != nil || !found || source.Weight != last.GetWeight() {
+			t.Fatalf("selected Reset Source = %+v/%t/%v", source, found, err)
+		}
+		for _, endpoint := range []string{key.Tail, key.Head} {
+			before, beforeFound, err := rows.GetVertex(old.Snapshot, old.Generation, endpoint)
+			if err != nil || !beforeFound {
+				t.Fatalf("missing endpoint in original cut for %q: %t/%v", endpoint, beforeFound, err)
+			}
+			after, afterFound, err := rows.GetVertex(current.Snapshot, current.Generation, endpoint)
+			if err != nil || !afterFound || before.HLC != after.HLC || !before.Expiration.Equal(after.Expiration) ||
+				!proto.Equal(before.Value, after.Value) {
+				t.Fatalf("protected Put changed endpoint %q: %+v/%t/%v", endpoint, after, afterFound, err)
+			}
+		}
+		return rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExactVertexDeleteRepairsAcrossProtectedAdd(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -3374,6 +3431,9 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 	}
 	overlap := makeAdd(writer, 2, key, addID)
 	disjoint := makeAdd(other, 3, graphstore.EdgeKey[string]{Tail: head, Head: tail}, independentID)
+	implicitOrigin := hlc.NodeID{0x65}
+	implicit := makeAdd(implicitOrigin, 4, graphstore.EdgeKey[string]{Tail: tail, Head: "implicit-head"}, graphcache.ContribID{0x65})
+	implicit.Op.NoEndpointCreation = false
 	originalStage := rt.tarp.stage
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject terminal peer Put")}
 	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
@@ -3412,7 +3472,7 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 	}
 	effect, ok := pending.walOp.(*graphPutEffectEnvelope)
 	if !ok || len(effect.ownedReset) != wantResetOwners || !proto.Equal(effect.GraphMutation(), reset) ||
-		!slices.Equal(effect.Accepted, wantEffects) {
+		!slices.Equal(effect.Accepted, wantEffects) || effect.edgeRemovals.HasProtectedEndpointPreimage() != mixed {
 		t.Fatalf("original terminal Put owner = %+v", pending)
 	}
 	wantRelay, err := encodeRelayRecord(effect, 0)
@@ -3437,6 +3497,11 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 			t.Fatalf("blocked Add leaked its Source: %t/%v", found, err)
 		}
 		return nil
+	}
+	if mixed {
+		if err := s.ApplyMutation(ctx, implicit); connect.CodeOf(err) != connect.CodeUnavailable || s.LocalSeq(implicitOrigin) != 0 {
+			t.Fatalf("implicit Edge crossed a pending qualified Put: %v (frontier %d)", err, s.LocalSeq(implicitOrigin))
+		}
 	}
 	if err := s.ApplyMutation(ctx, disjoint); err != nil || s.LocalSeq(other) != 1 {
 		t.Fatalf("disjoint Add = %v (frontier %d)", err, s.LocalSeq(other))
@@ -3470,6 +3535,13 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 	if err := s.ApplyMutation(ctx, overlap); err != nil || s.LocalSeq(writer) != 1 {
 		t.Fatalf("repair original queued Add = %v (frontier %d)", err, s.LocalSeq(writer))
 	}
+	var extraBuckets int
+	if mixed {
+		if err := s.ApplyMutation(ctx, implicit); err != nil || s.LocalSeq(implicitOrigin) != 1 {
+			t.Fatalf("implicit Edge after proof release = %v (frontier %d)", err, s.LocalSeq(implicitOrigin))
+		}
+		extraBuckets = 1
+	}
 	if err := assertPreimage(old); err != nil {
 		t.Fatal(err)
 	}
@@ -3479,7 +3551,7 @@ func checkPeerTerminalEdgePutKeepsOriginalWAL(t *testing.T, explicit, mixed bool
 	rt = openSparseTarpGraphOnlyTestRuntime(t, dir, 1, "")
 	s = rt.Executor()
 	if s.LocalSeq(owner) != 1 || s.LocalSeq(writer) != 1 || s.LocalSeq(other) != 1 ||
-		rt.graph.EdgeCount() != wantAppliedBuckets+2 || rt.graph.StorageError() != nil {
+		rt.graph.EdgeCount() != wantAppliedBuckets+2+extraBuckets || rt.graph.StorageError() != nil {
 		t.Fatalf("reopened frontiers %d/%d/%d, buckets %d, fault %v",
 			s.LocalSeq(owner), s.LocalSeq(writer), s.LocalSeq(other), rt.graph.EdgeCount(), rt.graph.StorageError())
 	}
