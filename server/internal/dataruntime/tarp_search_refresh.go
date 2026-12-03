@@ -258,11 +258,11 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if certified && reader.badBase.Load() == selected {
 		reader.base.CompareAndSwap(selected, nil)
 		reader.badBase.CompareAndSwap(selected, nil)
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	if !certified {
 		reader.base.Store(nil)
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	if input.changeCut.first <= ref.Source.Sequence {
 		// Reclamation may have stopped at the previous attempt deadline.
@@ -290,11 +290,11 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	// The same immutable base cannot advance through a suffix exceeding
 	// these work limits. Rebuild from the bounded Graph stream instead.
 	if errors.Is(err, search.ErrBudgetExceeded) || errors.Is(err, errTarpSearchCut) {
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	if _, openErr := search.OpenDiskIndex(ctx, derived, ref.ID, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...); isDerivedSearchFault(openErr) {
 		reader.base.Store(nil)
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	return err
 }
@@ -381,7 +381,7 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 	return nil
 }
 
-func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInput, selectedID uint64) error {
+func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadView, input tarpDiskSearchInput, selectedID uint64) error {
 	if w.pending != 0 {
 		// Preserve a finite amount of staging after ambiguous selection or
 		// retirement. Do not allocate another generation until it is resolved.
@@ -393,7 +393,11 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInp
 		return err
 	}
 	w.pending = id
-	if err := input.build(ctx, derived, id, w.config.analyzer, w.config.options...); err != nil {
+	err = input.build(ctx, derived, id, w.config.analyzer, w.config.options...)
+	// The build has consumed its source. Selector admission can wait, and
+	// selection verifies the sealed base against the current Graph writer cut.
+	_ = view.Close()
+	if err != nil {
 		return err
 	}
 	reader := w.relay.diskSearch

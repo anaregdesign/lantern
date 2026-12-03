@@ -514,6 +514,132 @@ func TestOwnedTarpSearchRefreshRebuildsAfterNativeGeneration(t *testing.T) {
 
 }
 
+func TestTarpSearchRebuildReleasesGraphPinBeforeSelectorAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	runtime, executor := openTarpTestRuntime(t, filepath.Join(dir, "graph"), 16)
+	derived, err := tarp.OpenContext(ctx, filepath.Join(dir, "search"), searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derived.Close()
+	const key = "docs:prior"
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: key, Value: &pb.Vertex_String_{String_: "prior"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var rebuilding atomic.Bool
+	buildStarted, allowBuild := make(chan struct{}), make(chan struct{})
+	signalBuild := sync.OnceFunc(func() { close(buildStarted) })
+	releaseBuild := sync.OnceFunc(func() { close(allowBuild) })
+	defer releaseBuild()
+	config := tarpSearchStartup{
+		corpus: "vertices", fingerprint: "pin-lifetime/v1", maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+		analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
+		project: func(_ string, value *pb.Vertex) search.Document {
+			if rebuilding.Load() {
+				signalBuild()
+				<-allowBuild
+			}
+			return search.Text(value.GetString_())
+		},
+	}
+	id, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, reader := runtime.GraphStore(), runtime.tarp.diskSearch
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	admission, err := reader.holdAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseAdmission := sync.OnceFunc(admission)
+	defer releaseAdmission()
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: id}
+	worker.derived.Store(derived)
+	reader.badBase.Store(reader.base.Load())
+	rebuilding.Store(true)
+	done, stopped := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		done <- worker.refreshWithin(ctx, ctx)
+	}()
+	defer func() {
+		cancel()
+		releaseBuild()
+		releaseAdmission()
+		<-stopped
+	}()
+	select {
+	case <-buildStarted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := db.StorageObservation().GraphReadViews; got != 2 {
+		t.Fatalf("Search build and admitted reader should pin the source, got %d pins", got)
+	}
+
+	releaseBuild()
+	awaitSearchRefresh(t, func() bool { return db.StorageObservation().GraphReadViews == 1 })
+	select {
+	case err := <-done:
+		t.Fatalf("rebuild exited through occupied Search selector admission: %v", err)
+	default:
+	}
+
+	finish, err := executor.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{2}
+	stamp := hlc.Timestamp{NodeID: peer, WallNs: time.Now().UnixNano()}
+	runtime.graph.PutVertexWithExpirationHLC("docs:peer", &pb.Vertex{
+		Key: "docs:peer", Value: &pb.Vertex_String_{String_: "peer"},
+	}, time.Time{}, stamp)
+	if err := executor.ApplySnapshotWatermarks(map[string]uint64{"02000000000000000000000000000000": 1}, stamp); err != nil {
+		_ = finish(false)
+		t.Fatal(err)
+	}
+	if err := finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.StorageObservation(); got.GraphRetiredReadViews != 1 || got.GraphRetiredPinnedGenerations != 1 {
+		t.Fatalf("only the admitted reader should keep the previous generation alive: %+v", got)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vertex, ok, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !ok || vertex.Value.GetString_() != "prior" {
+		t.Fatalf("older admitted cut lost its row after selection: %+v/%t/%v", vertex, ok, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.StorageObservation().GraphRetiredReadViews; got != 0 {
+		t.Fatalf("replaced generation still has %d read pins", got)
+	}
+	releaseAdmission()
+	select {
+	case err := <-done:
+		if !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, errTarpSearchCut) {
+			t.Fatalf("selector accepted a base from the retired Search source: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
