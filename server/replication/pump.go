@@ -1507,37 +1507,47 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		if err := ctx.Err(); err != nil {
 			return disconnect(err)
 		}
-		resume := resumeAfterSnapshot(header)
-		skipSelf := false
-		fresh, found, cursorErr := committedResumeCursor(ctx, p.apply)
-		if cursorErr != nil {
-			return disconnect(fmt.Errorf("local Subscribe cursor after Snapshot: %w", cursorErr))
-		}
-		if found {
-			// Another peer may already have committed an origin beyond this
-			// Snapshot's cutoff; do not request its evicted prefix again.
-			if resume.origins == nil {
-				resume.origins = make(map[string]uint64, len(fresh))
+		if tailToken != "" {
+			from := header.GetCutoffLocalSeq() + 1
+			if from == 0 {
+				return disconnect(connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted")))
 			}
-			for origin, next := range fresh {
-				if err := ctx.Err(); err != nil {
-					return disconnect(err)
+			if err := p.checkOwnOriginAfterSnapshot(ctx, status.Msg); err != nil {
+				return disconnect(err)
+			}
+			err = p.subscribeWithTail(ctx, cli, addr, nil, from, false, tailToken)
+		} else {
+			resume := resumeAfterSnapshot(header)
+			skipSelf := false
+			fresh, found, cursorErr := committedResumeCursor(ctx, p.apply)
+			if cursorErr != nil {
+				return disconnect(fmt.Errorf("local Subscribe cursor after Snapshot: %w", cursorErr))
+			}
+			if found {
+				// Another peer may already have committed past this Snapshot.
+				if resume.origins == nil {
+					resume.origins = make(map[string]uint64, len(fresh))
 				}
-				if next > resume.origins[origin] {
-					resume.origins[origin] = next
+				for origin, next := range fresh {
+					if err := ctx.Err(); err != nil {
+						return disconnect(err)
+					}
+					if next > resume.origins[origin] {
+						resume.origins[origin] = next
+					}
 				}
+				own, planErr := p.selfEchoResume(status.Msg, fresh)
+				if planErr != nil {
+					return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
+				}
+				if own.needsSnapshot {
+					return disconnect(connect.NewError(connect.CodeFailedPrecondition,
+						errors.New("gapped: Snapshot did not cover peer's committed local-origin history")))
+				}
+				skipSelf = own.skip
 			}
-			own, planErr := p.selfEchoResume(status.Msg, fresh)
-			if planErr != nil {
-				return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
-			}
-			if own.needsSnapshot {
-				return disconnect(connect.NewError(connect.CodeFailedPrecondition,
-					errors.New("gapped: Snapshot did not cover peer's committed local-origin history")))
-			}
-			skipSelf = own.skip
+			err = p.subscribe(ctx, cli, addr, resume.origins, resume.local, skipSelf)
 		}
-		err = p.subscribeWithTail(ctx, cli, addr, resume.origins, resume.local, skipSelf, tailToken)
 		if err == nil {
 			p.cfg.Metrics.OnPumpDisconnect(addr, "clean")
 			log.Info("replication pump: peer transition",
@@ -1568,6 +1578,27 @@ var errSelfEchoUpgrade = errors.New("reopen Subscribe to filter committed self-o
 type selfEchoResumePlan struct {
 	skip          bool
 	needsSnapshot bool
+}
+
+func (p *Pump) checkOwnOriginAfterSnapshot(ctx context.Context, status *pb.PeerStatusResponse) error {
+	if p.cfg.NodeID == (hlc.NodeID{}) {
+		return nil
+	}
+	seq, known, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
+	if err != nil || !known {
+		return err
+	}
+	if seq == math.MaxUint64 {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("local Origin sequence exhausted"))
+	}
+	own, err := p.selfEchoResume(status, map[string]uint64{hex.EncodeToString(p.cfg.NodeID[:]): seq + 1})
+	if err != nil {
+		return err
+	}
+	if own.needsSnapshot {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: Snapshot did not cover peer's committed local-origin history"))
+	}
+	return nil
 }
 
 func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, cursor map[string]uint64) (selfEchoResumePlan, error) {

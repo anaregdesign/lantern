@@ -374,9 +374,13 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	default:
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unknown Subscribe projection %d", req.GetProjection()))
 	}
-	cursor, err := parseOriginCursor(req.GetFromSeqPerOrigin())
-	if err != nil {
-		return err
+	var cursor map[string]uint64
+	if token == "" {
+		var err error
+		cursor, err = parseOriginCursor(req.GetFromSeqPerOrigin())
+		if err != nil {
+			return err
+		}
 	}
 	fromLocalSeq := req.GetFromLocalSeq()
 	if fromLocalSeq == 0 {
@@ -394,7 +398,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	register := func(generation <-chan struct{}) {
 		faultCh = generation
 		if token != "" {
-			tail, openErr = s.claimSnapshotTail(ctx, token, req, cursor, generation, finite)
+			tail, openErr = s.claimSnapshotTail(ctx, token, req, generation, finite)
 			if openErr == nil {
 				subscription = tail.currentSubscription()
 				ch, cancel = subscription.Entries(), subscription.Close
@@ -608,9 +612,9 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 			tail.Close()
 		}
 	}()
-	openTail := func(local uint64, origins map[string]uint64, fault <-chan struct{}) error {
+	openTail := func(local uint64, fault <-chan struct{}) error {
 		var openErr error
-		tail, openErr = s.openSnapshotTail(ctx, local, origins, fault, metadata.finite)
+		tail, openErr = s.openSnapshotTail(ctx, local, fault, metadata.finite)
 		if openErr == nil {
 			metadata.header.Set(SnapshotTailHeader, tail.token)
 		}
@@ -632,7 +636,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		return connect.NewError(connect.CodeUnavailable, errors.New("snapshot is not enabled on this server"))
 	}
 	streamTarp := func(format pb.SnapshotFormat) error {
-		var reserve func(uint64, map[string]uint64, <-chan struct{}) error
+		var reserve func(uint64, <-chan struct{}) error
 		if reserveTail {
 			reserve = openTail
 		}
@@ -736,7 +740,7 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 			// A native reservation requires the production publication owner;
 			// its fault generation is sampled under this same cut.
 			owner := s.origins.(*Executor) // checked before native reservation
-			captureErr = openTail(cutoffLocalSeq, cutoffPerOrigin, owner.publicationFaultCh)
+			captureErr = openTail(cutoffLocalSeq, owner.publicationFaultCh)
 		}
 	}
 	if gate, ok := s.origins.(snapshotCutProvider); ok {

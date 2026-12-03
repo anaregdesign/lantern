@@ -57,7 +57,7 @@ func (s *Replication) ReserveSnapshotRequest(ctx context.Context) (context.Conte
 	}, nil
 }
 
-func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
+func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
 		return errors.New("serving publication owner required for Tarp Snapshot")
@@ -152,8 +152,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		ts := s.clock.Now()
 		header.CutoffHlc = prototime.EncodeHLC(ts)
 		if reserve != nil {
-			// openSnapshotTail copies the borrowed sequence map into its owner.
-			return reserve(local, header.CutoffSeqPerOrigin, owner.publicationFaultCh)
+			return reserve(local, owner.publicationFaultCh)
 		}
 		return nil
 	})

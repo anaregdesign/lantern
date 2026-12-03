@@ -140,12 +140,8 @@ func reserveSnapshotTail(t *testing.T, replica *Replication, ctx context.Context
 }
 
 func snapshotTailSubscribeRequest(header *pb.SnapshotHeader) *pb.SubscribeRequest {
-	req := &pb.SubscribeRequest{FromLocalSeq: header.GetCutoffLocalSeq() + 1, FromSeqPerOrigin: make(map[string]uint64),
+	return &pb.SubscribeRequest{FromLocalSeq: header.GetCutoffLocalSeq() + 1,
 		AcceptReceiptEnvelopes: true, AcceptGraphMutations: true}
-	for origin, cutoff := range header.GetCutoffSeqPerOrigin() {
-		req.FromSeqPerOrigin[origin] = cutoff + 1
-	}
-	return req
 }
 
 func assertSnapshotTailEmpty(t *testing.T, replica *Replication) {

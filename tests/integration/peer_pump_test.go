@@ -3076,6 +3076,7 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 				subscribe.Msg.FromSeqPerOrigin = nil
 				subscribe.Header().Set(service.SnapshotTailHeader, "finite."+token)
 			} else if test.reserve {
+				subscribe.Msg.FromSeqPerOrigin = nil
 				subscribe.Header().Set(service.SnapshotTailHeader, token)
 			}
 			feed, err := client.Subscribe(ctx, subscribe)

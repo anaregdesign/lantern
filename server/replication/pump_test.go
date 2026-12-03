@@ -2554,7 +2554,7 @@ func TestPumpSnapshotTailMetadata(t *testing.T) {
 				t.Fatalf("Subscribe tail metadata = %v", peer.subscribeTailMetadata)
 			}
 			resume := peer.subscribeRequests[1]
-			if resume.GetFromLocalSeq() != 21 || resume.GetFromSeqPerOrigin()[key] != 8 || installer.installCount() != 1 {
+			if resume.GetFromLocalSeq() != 21 || len(resume.GetFromSeqPerOrigin()) != 0 || installer.installCount() != 1 {
 				t.Fatalf("reserved tail resume=%v installs=%d", resume, installer.installCount())
 			}
 		})

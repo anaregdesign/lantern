@@ -181,8 +181,9 @@ On claim the responder compares the committed relay tip with the acknowledged
 Tarp witness. It sends every local position through that declared tip and
 finishes with explicit completion on the same private stream. The receiver
 checks the range length and the committed Origin of each applied mutation.
-The reservation borrows no Origin vector. The ordinary live Pump keeps its
-existing portable Origin cursor and same-responder reservation semantics.
+Both reserved tail modes start from the same responder’s exact local cut
+and omit the Origin vector. Ordinary reconnects continue to use the portable
+Origin cursor across responders.
 
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers

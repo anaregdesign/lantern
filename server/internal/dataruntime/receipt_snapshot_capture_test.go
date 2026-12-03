@@ -656,7 +656,7 @@ func TestReceiptWholeStateCaptureProjectsCertifiedEdgeFloors(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	t.Cleanup(cancel)
-	partial, err := source.captureWithTail(cancelled, policy, func(_ uint64, _ map[string]uint64, _ <-chan struct{}) error {
+	partial, err := source.captureWithTail(cancelled, policy, func(_ uint64, _ <-chan struct{}) error {
 		if pins := db.StorageObservation().GraphReadViews; pins != 1 {
 			t.Fatalf("reserved cut owns %d Graph read pins, want one", pins)
 		}
@@ -829,10 +829,10 @@ func TestReceiptWholeStateCaptureWithTailReservesInsideExactCut(t *testing.T) {
 		}
 	}()
 	called := false
-	capture, err := source.captureWithTail(t.Context(), receiptCapturePolicy(f.epoch), func(local uint64, origins map[string]uint64, fault <-chan struct{}) error {
+	capture, err := source.captureWithTail(t.Context(), receiptCapturePolicy(f.epoch), func(local uint64, fault <-chan struct{}) error {
 		called = true
-		if local != 1 || origins[origin] != 1 || len(origins) != 1 || fault != f.service.publicationFaultCh {
-			t.Fatalf("tail cut = %d, %v, %v", local, origins, fault)
+		if local != 1 || fault != f.service.publicationFaultCh {
+			t.Fatalf("tail cut = %d, %v", local, fault)
 		}
 		if f.service.replicationCutMu.TryRLock() {
 			f.service.replicationCutMu.RUnlock()
@@ -845,8 +845,6 @@ func TestReceiptWholeStateCaptureWithTailReservesInsideExactCut(t *testing.T) {
 		}
 		var err error
 		subscription, err = f.log.SubscribeStream(local+1, nil)
-		// Callback ownership must not let a reservation mutate Snapshot metadata.
-		origins[origin] = 99
 		return err
 	})
 	if err != nil || !called || subscription == nil {
@@ -883,7 +881,7 @@ func TestReceiptWholeStateCaptureWithTailFailsClosed(t *testing.T) {
 	policy := receiptCapturePolicy(f.epoch)
 	want := errors.New("tail reservation unavailable")
 	called := false
-	capture, err := source.captureWithTail(t.Context(), policy, func(uint64, map[string]uint64, <-chan struct{}) error {
+	capture, err := source.captureWithTail(t.Context(), policy, func(uint64, <-chan struct{}) error {
 		called = true
 		return want
 	})
@@ -892,7 +890,7 @@ func TestReceiptWholeStateCaptureWithTailFailsClosed(t *testing.T) {
 	}
 	policy.Epoch = mutationreceipt.Epoch{0x43}
 	called = false
-	capture, err = source.captureWithTail(t.Context(), policy, func(uint64, map[string]uint64, <-chan struct{}) error {
+	capture, err = source.captureWithTail(t.Context(), policy, func(uint64, <-chan struct{}) error {
 		called = true
 		return nil
 	})
@@ -905,7 +903,7 @@ func TestReceiptWholeStateCaptureWithTailFailsClosed(t *testing.T) {
 	}
 	defer finish(false)
 	called = false
-	capture, err = source.captureWithTail(t.Context(), receiptCapturePolicy(f.epoch), func(uint64, map[string]uint64, <-chan struct{}) error {
+	capture, err = source.captureWithTail(t.Context(), receiptCapturePolicy(f.epoch), func(uint64, <-chan struct{}) error {
 		called = true
 		return nil
 	})

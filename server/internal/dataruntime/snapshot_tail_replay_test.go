@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -80,11 +79,7 @@ func requireSnapshotTailReplayStandby(t *testing.T, tail *snapshotTail) {
 func snapshotTailReplayClaim(t *testing.T, fixture snapshotTailServiceFixture, ctx context.Context, token string, header *pb.SnapshotHeader, fault <-chan struct{}) (*snapshotTail, error) {
 	t.Helper()
 	request := snapshotTailSubscribeRequest(header)
-	cursor, err := parseOriginCursor(request.GetFromSeqPerOrigin())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fixture.replica.claimSnapshotTail(ctx, token, request, cursor, fault, nil)
+	return fixture.replica.claimSnapshotTail(ctx, token, request, fault, nil)
 }
 
 func TestSnapshotTailReplayFinishesAndClaimsFromOriginalCut(t *testing.T) {
@@ -118,12 +113,11 @@ func TestSnapshotTailReplayFinishesAndClaimsFromOriginalCut(t *testing.T) {
 	if header.GetCutoffLocalSeq() != 8 || recorder.frames[len(recorder.frames)-1].GetFooter() == nil {
 		t.Fatal("overflow changed the captured cut or Snapshot completion")
 	}
-	wantOrigins := maps.Clone(tail.origins)
 	cancelOriginal() // Successful request teardown must not discard the original owner.
 	appendSnapshotTailReplayWrites(t, fixture, 2)
 	requireSnapshotTailReplayStandby(t, tail)
-	if tail.local != 8 || tail.deadline != deadline || !maps.Equal(tail.origins, wantOrigins) {
-		t.Fatal("standby rebased its cut, origins, or original deadline")
+	if tail.local != 8 || tail.deadline != deadline {
+		t.Fatal("standby rebased its cut or original deadline")
 	}
 	current, cancelCurrent := auth.context(t, 0, 10*time.Second)
 	duplicate := &replicationSnapshotRecorder{}
@@ -271,7 +265,7 @@ func TestSnapshotTailReplayPreservesPeerCursorAndGenerationGuards(t *testing.T) 
 			case "local cut":
 				request.FromLocalSeq++
 			case "origin cut":
-				request.FromSeqPerOrigin = nil
+				request.FromSeqPerOrigin = map[string]uint64{strings.Repeat("a", 32): 1}
 			case "namespace":
 				request.NamespaceFormat = "foreign-domain"
 			case "generation":
@@ -298,11 +292,7 @@ func TestSnapshotTailReplayPreservesPeerCursorAndGenerationGuards(t *testing.T) 
 					t.Fatalf("foreign namespace claimed standby: err=%v frames=%d", err, len(recorder.frames))
 				}
 			} else {
-				cursor, err := parseOriginCursor(request.GetFromSeqPerOrigin())
-				if err != nil {
-					t.Fatal(err)
-				}
-				claimed, err := fixture.replica.claimSnapshotTail(current, token, request, cursor, fault, nil)
+				claimed, err := fixture.replica.claimSnapshotTail(current, token, request, fault, nil)
 				if claimed != nil || err == nil {
 					t.Fatalf("invalid standby claim acquired ownership: claimed=%t err=%v", claimed != nil, err)
 				}
@@ -591,7 +581,6 @@ func TestSnapshotTailReplayFinishDiagnosticConflatesEvictionAndCommittedBoundary
 				if tail == nil || header.GetCutoffLocalSeq() != 8 || cap(tail.subscription.Entries()) != maxSnapshotTailEntries {
 					t.Fatal("Snapshot did not capture cut 8 with the production 512-entry queue")
 				}
-				origins := maps.Clone(tail.origins)
 				admission := tail.admission
 				writes := 0
 				appendBounded := func(count int) {
@@ -637,7 +626,7 @@ func TestSnapshotTailReplayFinishDiagnosticConflatesEvictionAndCommittedBoundary
 				first, _ := fixture.log.FirstSeq()
 				last, _ := fixture.log.LastSeq()
 				if first != scenario.first || last != scenario.last || tail.local != 8 || tail.deadline != deadline ||
-					tail.admission != admission || !maps.Equal(tail.origins, origins) {
+					tail.admission != admission {
 					t.Fatalf("controlled history or original owner changed: first=%d last=%d cut=%d", first, last, tail.local)
 				}
 				if scenario.unavailable {
