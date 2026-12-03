@@ -96,7 +96,7 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexPutContext(
 func (c *GraphCache[S, T]) BeginStoredReplicatedVertexPutContext(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp,
 ) (*VertexPutTransaction[S, T], error) {
-	return c.beginVertexPut(ctx, items, ts, false, false, vertexPreimageExactCommitted, nil, nil)
+	return c.beginVertexPut(ctx, items, ts, false, false, vertexPreimageExactReceipt, nil, nil)
 }
 
 func (c *GraphCache[S, T]) beginVertexPut(
@@ -216,7 +216,8 @@ func (c *GraphCache[S, T]) beginVertexPut(
 
 		var cut storedVertexCut
 		var capture *storedVertexCut
-		if view.exactCommitted() && mixed == nil && c.supportsStagedVertexTerminalLocked() && (local || c.storage.receiptVertexHeaders) {
+		if view.exactCommitted() && mixed == nil && c.supportsStagedVertexTerminalLocked() &&
+			(local || c.storage.receiptVertexHeaders || view.receiptTopology() && c.usesSettledUnprojectedEdgeHeadersLocked()) {
 			capture = &cut
 		}
 		var before map[S]storedVertexBefore
@@ -444,6 +445,14 @@ func (c *GraphCache[S, T]) BeginVertexDeleteContext(
 	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false, vertexPreimageExactCommitted)
 }
 
+// BeginStoredVertexDeleteContext stages a local Receipt Delete using the
+// exact selected topology. The publisher owns the clean cut through WAL.
+func (c *GraphCache[S, T]) BeginStoredVertexDeleteContext(
+	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
+) (*VertexDeleteTransaction[S, T], error) {
+	return c.beginVertexDelete(ctx, keys, ts, expiration, true, false, vertexPreimageExactReceipt)
+}
+
 // BeginStoredVertexDeleteWithoutTombstones stages an unconditional local
 // Delete. The caller owns a clean serving cut and preserves the original WAL
 // owner if a definite write rejection leaves its graph change applied.
@@ -499,7 +508,7 @@ func (c *GraphCache[S, T]) BeginReplicatedVertexDeleteContext(
 func (c *GraphCache[S, T]) BeginStoredReplicatedVertexDeleteContext(
 	ctx context.Context, keys []S, ts hlc.Timestamp, expiration time.Time,
 ) (*VertexDeleteTransaction[S, T], error) {
-	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false, vertexPreimageExactCommitted)
+	return c.beginVertexDelete(ctx, keys, ts, expiration, false, false, vertexPreimageExactReceipt)
 }
 
 func (c *GraphCache[S, T]) beginVertexDelete(
@@ -574,7 +583,8 @@ func (c *GraphCache[S, T]) beginVertexDelete(
 		exactTerminal := view.exactCommitted() && c.supportsStagedVertexTerminalLocked()
 		captureTerminal := exactTerminal && strict && !expiration.IsZero() ||
 			withoutTombstones && c.storage != nil && c.storage.omitsPermanentIsolatedVertices
-		if captureTerminal || exactTerminal && c.storage.receiptVertexHeaders {
+		if captureTerminal || exactTerminal &&
+			(c.storage.receiptVertexHeaders || view.receiptTopology() && c.usesSettledUnprojectedEdgeHeadersLocked()) {
 			capture = &cut
 		}
 		before, err := c.vertexStagePreimagesLocked(ctx, keys, view, capture)

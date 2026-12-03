@@ -232,6 +232,38 @@ func (c *GraphCache[S, T]) readMixedTopologyVertexPreimageLocked(ctx context.Con
 	return entry, nil
 }
 
+// Receipt stages own a settled publication cut. Refuse incident structural
+// owners and deferred C2 retirements before using the committed degree.
+func (c *GraphCache[S, T]) readReceiptTopologyVertexPreimageLocked(ctx context.Context, view *graphstore.ReadView, key S, entry storedVertexBefore, missing bool) (storedVertexBefore, error) {
+	store := c.storage
+	if !c.canProveCleanConnectedVertexLocked() || len(store.pendingEdgeTopology.byEndpoint[key]) != 0 ||
+		len(store.pendingProtectedIncidence.byEndpoint[key]) != 0 {
+		return storedVertexBefore{}, ErrStoredVertexPutPreimage
+	}
+	header, err := readVertexHeaderMatching(ctx, store.rows, view.Snapshot, view.Generation, key,
+		storedEdgeEndpointBefore{meta: entry.meta, present: entry.present})
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	physical, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+	if err != nil {
+		return storedVertexBefore{}, err
+	}
+	if _, err := c.settledEndpointIncidenceLocked(ctx, view, key, physical, false); err != nil {
+		return storedVertexBefore{}, err
+	}
+	entry.omitted, entry.receiptHeader, entry.physicalDegree = missing && entry.present, &header, &physical
+	if entry.omitted && physical != (graphstore.TopologyDegree{}) {
+		if !store.omitsPermanentConnectedVertices || !entry.meta.Expiration.IsZero() {
+			return storedVertexBefore{}, fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
+		}
+		if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+			return storedVertexBefore{}, err
+		}
+	}
+	return entry, nil
+}
+
 func (c *GraphCache[S, T]) readNativeOmittedVertexPreimageLocked(ctx context.Context, view *graphstore.ReadView, key S, entry storedVertexBefore) (storedVertexBefore, error) {
 	raw, err := readVertexPrimaryMatching(c.storage.rows, view.Snapshot, view.Generation, key, entry.meta, entry.present)
 	if err != nil || !entry.present {
