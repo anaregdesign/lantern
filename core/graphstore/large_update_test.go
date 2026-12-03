@@ -318,7 +318,7 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 		}
 	}
 	checkRetired(0, 0)
-	plan := newRowUpdate(ctx, old.Generation, db.planDir)
+	plan := newRowUpdate(ctx, old.Generation, db.planDir, &db.rowRunFiles)
 	defer plan.sorter.Close()
 	for i := uint32(4); i <= 4096+4; i++ {
 		plan.Put(key(old.Generation, i), []byte("added"))
@@ -515,7 +515,7 @@ func ReplaceRowsForOwnerTest(ctx context.Context, db *DB) error {
 		return err
 	}
 	next := db.head
-	plan := newRowUpdate(ctx, next.active, db.planDir)
+	plan := newRowUpdate(ctx, next.active, db.planDir, &db.rowRunFiles)
 	plan.Put(append(ServicePrefix(next.active), 0x6f), []byte("copy witness"))
 	err = errors.Join(plan.err, next.advance())
 	if err == nil {
@@ -564,12 +564,19 @@ func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
 			if plan.err != nil || !plan.sorter.Spilled() {
 				t.Fatalf("expected scratch before cancellation: %v", plan.err)
 			}
+			if found := db.StorageObservation(); found.GraphRowRunOpenFiles != 1 || found.GraphRowRunEncodedBytes == 0 {
+				t.Fatalf("live ordinary update scratch was not observed: %+v", found)
+			}
 			cancel()
 		}
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation returned %v", err)
+	}
+	if found := db.StorageObservation(); found.GraphRowRunOpenFiles != 0 || found.GraphRowRunEncodedBytes != 0 ||
+		found.GraphRowRunPeakOpenFiles == 0 || found.GraphRowRunPeakEncodedBytes == 0 {
+		t.Fatalf("canceled update did not release its scratch: %+v", found)
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		if view.Generation != old.Generation || view.Revision != old.Revision || view.Lineage() != old.Lineage() {

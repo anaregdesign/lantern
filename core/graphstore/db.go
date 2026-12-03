@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
@@ -77,6 +78,7 @@ type DB struct {
 	head          manifest
 	revision      atomic.Uint64 // selected GraphStore revision after a successful commit
 	graphInput    uint64        // estimated bytes of committed graph-row mutations since Open
+	rowRunFiles   rowrun.Workspace
 	staging       *Generation
 	pinMu         sync.Mutex
 	pins          map[uint64]generationReadPins
@@ -224,6 +226,11 @@ func (db *DB) Directory() string { return db.planDir }
 // StorageObservation returns the Tarp accounting for this Graph handle.
 func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
+	rowRuns := db.rowRunFiles.Observe()
+	observation.GraphRowRunOpenFiles = rowRuns.OpenFiles
+	observation.GraphRowRunEncodedBytes = rowRuns.EncodedBytes
+	observation.GraphRowRunPeakOpenFiles = rowRuns.PeakOpenFiles
+	observation.GraphRowRunPeakEncodedBytes = rowRuns.PeakEncodedBytes
 	db.pinMu.Lock()
 	observation.GraphPinnedGenerations = uint64(len(db.pins))
 	var oldest, oldestRetired time.Time

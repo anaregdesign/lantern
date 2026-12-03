@@ -151,7 +151,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	batch.batch = tarp.WriteBatch{}
 	batch.topology = topology.Changes{}
 	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
-	plan := newRowUpdate(ctx, db.head.active, db.planDir)
+	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
 	defer func() {
 		if err := plan.sorter.Close(); err != nil {
 			if result == nil && db.head.revision == next.revision {
@@ -484,14 +484,17 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 
 type rowUpdate struct {
 	sorter            *rowrun.Sorter
+	workspace         *rowrun.Workspace
 	generation        uint64
 	deadlineRevisions [len(tombstoneDeadlineIndexes)]uint64
 	edgeCensus        EdgeFloorCensus
 	err               error
 }
 
-func newRowUpdate(ctx context.Context, generation uint64, directory string) rowUpdate {
-	return rowUpdate{generation: generation, sorter: rowrun.New(ctx, directory, maxRecordBytes)}
+func newRowUpdate(ctx context.Context, generation uint64, directory string, workspace *rowrun.Workspace) rowUpdate {
+	return rowUpdate{
+		generation: generation, sorter: rowrun.New(ctx, directory, maxRecordBytes, workspace), workspace: workspace,
+	}
 }
 
 func (p *rowUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp.Snapshot, dir string) (result error) {
@@ -513,7 +516,7 @@ func (p *rowUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp.Sna
 	if !ready {
 		return nil
 	}
-	deltas := newRowUpdate(ctx, p.generation, dir)
+	deltas := newRowUpdate(ctx, p.generation, dir, p.workspace)
 	defer func() { result = errors.Join(result, deltas.sorter.Close()) }()
 	graphPrefix := string(deadlineRowPrefix(p.generation, 0)[:9])
 	var changed [len(tombstoneDeadlineIndexes)]bool

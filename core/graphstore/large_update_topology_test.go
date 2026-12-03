@@ -56,6 +56,11 @@ func TestSpilledUpdateFoldsFinalTopologyByEndpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	scratch := db.StorageObservation()
+	if scratch.GraphRowRunOpenFiles != 0 || scratch.GraphRowRunEncodedBytes != 0 ||
+		scratch.GraphRowRunPeakOpenFiles < 4 || scratch.GraphRowRunPeakEncodedBytes == 0 {
+		t.Fatalf("ordinary rows and topology workspace were not observed and released: %+v", scratch)
+	}
 	view, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

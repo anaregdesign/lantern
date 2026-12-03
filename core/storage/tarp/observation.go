@@ -27,6 +27,13 @@ type Observation struct {
 	GraphRetiredPinnedGenerations uint64
 	// Age of the oldest uninterrupted pin among retired graph generations.
 	GraphOldestRetiredPinAge time.Duration
+	// Open files and logical encoded lengths of GraphStore's ordinary
+	// oversized update runs, including overlapping merge inputs and output.
+	GraphRowRunOpenFiles    uint64
+	GraphRowRunEncodedBytes uint64
+	// Per-open high waters from the same row-run owner.
+	GraphRowRunPeakOpenFiles    uint64
+	GraphRowRunPeakEncodedBytes uint64
 }
 
 // Observe reads engine accounting and the last cleaner observation without
