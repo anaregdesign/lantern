@@ -39,6 +39,7 @@ type storageResidency[S comparable, T any] struct {
 	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
 	recoveryAt                  time.Time
 	recoveryExpired             bool
+	startupEdgeFloors           *startupEdgeFloorRecovery
 
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]

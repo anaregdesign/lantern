@@ -70,6 +70,9 @@ func (c *GraphCache[S, T]) CapacityFootprint() (vertices, edges int) {
 }
 
 func (c *GraphCache[S, T]) appliedEdgeBarrierCountLocked() int {
+	if c.storage != nil && c.storage.startupEdgeFloors != nil {
+		return int(c.storage.startupEdgeFloors.normalized.Barriers)
+	}
 	if cut := c.appliedEdgeCensusForStatsLocked(); cut != nil {
 		count := int(cut.census.Barriers)
 		for _, edit := range c.storage.pendingEdgeFloors {
@@ -93,6 +96,9 @@ func (c *GraphCache[S, T]) appliedEdgeCensusForStatsLocked() *appliedEdgeFloorCu
 
 func (c *GraphCache[S, T]) appliedEdgeTombstoneMinimumLocked() time.Time {
 	store := c.storage
+	if store != nil && store.startupEdgeFloors != nil {
+		return store.startupEdgeFloors.normalized.OldestDeadline
+	}
 	if store != nil && !store.recoveryExpired && !store.graphSnapshotReplay {
 		if cut := store.edgeFloors.Load(); cut != nil {
 			return cut.oldest

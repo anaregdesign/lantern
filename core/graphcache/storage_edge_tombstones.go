@@ -27,7 +27,7 @@ func (c *GraphCache[S, T]) readsCertifiedServingEdgeFloorsLocked() bool {
 func (c *GraphCache[S, T]) CertifyStorageEdgeTombstones(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.storage == nil || c.storage.recoveryExpired || c.storage.graphSnapshotReplay || c.storage.edgeFloors.Load() != nil {
+	if c.storage == nil || c.storage.recoveryExpired || c.storage.startupEdgeFloors != nil || c.storage.graphSnapshotReplay || c.storage.edgeFloors.Load() != nil {
 		return graphstore.ErrGenerationChanged
 	}
 	return c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
