@@ -244,7 +244,7 @@ func TestCreateLeasedLogWithFileWALOwnsNewPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
+	defer func() { _ = owner.Close() }()
 	if competing, err := AcquireFileWALLease(path); competing != nil || !errors.Is(err, ErrFileWALLeaseBusy) {
 		if competing != nil {
 			_ = competing.Close()
@@ -309,7 +309,7 @@ func TestResumeLeasedLogFromFileWALReleasesPathOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed restore leaked the WAL lease: %v", err)
 	}
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("failed restore modified WAL: %v", err)
@@ -332,7 +332,7 @@ func TestResumeLeasedLogFromFileWALReleasesPathOnRestorePanic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore panic leaked the WAL lease: %v", err)
 	}
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 }
 
 func TestResumeLogFromFileWALEmptyStartsAtOne(t *testing.T) {
@@ -352,7 +352,7 @@ func TestResumeLogFromFileWALEmptyStartsAtOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
+	defer func() { _ = owner.Close() }()
 	if visits != 0 || log.Len() != 0 || log.Evicted() != 0 {
 		t.Fatalf("empty restore = visits %d, len %d, evicted %d", visits, log.Len(), log.Evicted())
 	}
@@ -472,7 +472,7 @@ func TestResumeLogFromFileWALWithTipBindsFutureCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
+	defer func() { _ = owner.Close() }()
 	if len(restored) != 1 || restored[0].Seq != 1 {
 		t.Fatalf("restored entries = %+v", restored)
 	}
@@ -545,7 +545,7 @@ func TestCreateLeasedLogWithFileWALTipOwnsFreshAndRestartPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 	tip, err := ResumeFileWALTipJournal(lease.Path(), binding)
 	if err != nil {
 		t.Fatal(err)
