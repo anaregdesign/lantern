@@ -125,7 +125,7 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 }
 
 func (c *GraphCache[S, T]) installStartupExpiryLocked(effects graphstore.ExpiryEffects[S]) {
-	if err := c.installEdgeExpiryEffectsLocked(effects.Edges); err != nil {
+	if err := c.installEdgeExpiryEffectsLocked(effects.Edges, nil); err != nil {
 		_ = c.storage.fence(err)
 		return
 	}
@@ -356,11 +356,16 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 				return fault
 			}
 			expected := c.AppliedTombstoneWitnesses()
-			next, effects, published, err := storage.rows.ReclaimExpiredChunkChecked(ctx, storage.db, sweep.at, plan, expected, c.checkExpiryEffectsLocked)
+			var topology terminalEdgeTopology[S]
+			check := func(gen uint64, snap *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) (err error) {
+				topology, err = c.checkOnlineExpiryEffectsLocked(ctx, snap, gen, effects)
+				return err
+			}
+			next, effects, published, err := storage.rows.ReclaimExpiredChunkChecked(ctx, storage.db, sweep.at, plan, expected, check)
 			if err != nil {
 				return c.onlineStorageError(ctx, err)
 			}
-			removedEdges, err := c.installExpiryEffectsLocked(effects)
+			removedEdges, err := c.installExpiryEffectsLocked(effects, topology)
 			if err != nil {
 				return c.storage.fence(err)
 			}
@@ -644,8 +649,15 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		return structuralEdgeLive, c.onlineStorageError(ctx, err)
 	}
 	if reason != structuralEdgeLive {
-		if err := c.installEdgeExpiryLocked(EdgeKey[S](key), retirement, topology); err != nil {
+		if err := c.installEdgeExpiryLocked(EdgeKey[S](key), retirement); err != nil {
 			return structuralEdgeLive, c.storage.fence(err)
+		}
+		if retirement.before.present {
+			for _, endpoint := range [...]S{key.Tail, key.Head} {
+				if topology.permitsRetiringEndpoint(endpoint) {
+					c.retireIsolatedStoredEndpointLocked(endpoint)
+				}
+			}
 		}
 	}
 	if err := c.StorageEdgeTombstonesPublished(expected, published.Edge); err != nil {
@@ -673,7 +685,7 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 
 // installExpiryEffectsLocked is called only after a durable chunk commits
 // under the serving maintenance gate, which excludes unpublished effects.
-func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) (int, error) {
+func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryEffects[S], topology terminalEdgeTopology[S]) (int, error) {
 	if len(effects.Vertices) != 0 && c.storage.omitsFiniteIsolatedVertices {
 		omitted, err := c.countOmittedVertexExpiryLocked(effects.Vertices)
 		if err != nil {
@@ -697,7 +709,7 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 			return 0, err
 		}
 	}
-	if err := c.installEdgeExpiryEffectsLocked(effects.Edges); err != nil {
+	if err := c.installEdgeExpiryEffectsLocked(effects.Edges, topology); err != nil {
 		return 0, err
 	}
 	for _, floor := range effects.Floors {
@@ -834,6 +846,27 @@ func (c *GraphCache[S, T]) invalidateStoredExpirySource(effect graphstore.Source
 	return nil
 }
 
+// Use only the actual terminal effects left after revalidation. The input
+// is one GraphStore expiry chunk, so the proof holds at most two endpoint
+// keys per retired Edge regardless of the size of the selected graph.
+func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, effects graphstore.ExpiryEffects[S],
+) (terminalEdgeTopology[S], error) {
+	if err := c.checkExpiryEffectsLocked(effects); err != nil {
+		return nil, err
+	}
+	if len(effects.Edges) == 0 || !c.storage.topologyRequired || !c.readsCertifiedServingEdgeFloorsLocked() {
+		return nil, nil
+	}
+	return c.readTerminalEdgeTopology(ctx, snap, gen, func(yield func(graphstore.EdgeKey[S]) bool) {
+		for _, effect := range effects.Edges {
+			if !yield(effect.Key) {
+				return
+			}
+		}
+	})
+}
+
 func (c *GraphCache[S, T]) checkExpiryEffectsLocked(effects graphstore.ExpiryEffects[S]) error {
 	var omitted int
 	for _, effect := range effects.Edges {
@@ -887,15 +920,31 @@ func (c *GraphCache[S, T]) edgeDeadlineExpiryOverlayLocked(effect graphstore.Flo
 	return edgeCausalOverlay{before: before, after: after}, nil
 }
 
-func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(effects []graphstore.EdgeExpiry[S]) error {
+func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(effects []graphstore.EdgeExpiry[S], topology terminalEdgeTopology[S]) error {
+	var isolated []S
 	for _, effect := range effects {
 		retirement, err := c.edgeExpiryOverlayLocked(effect, c.storage.recoveryExpired)
 		if err != nil {
 			return err
 		}
-		if err := c.installEdgeExpiryLocked(EdgeKey[S](effect.Key), retirement, nil); err != nil {
+		if err := c.installEdgeExpiryLocked(EdgeKey[S](effect.Key), retirement); err != nil {
 			return err
 		}
+		if !retirement.before.present {
+			continue
+		}
+		for _, endpoint := range [...]S{effect.Key.Tail, effect.Key.Head} {
+			if topology == nil {
+				c.retireIsolatedStoredEndpointLocked(endpoint)
+			} else if topology.permitsRetiringEndpoint(endpoint) {
+				isolated = append(isolated, endpoint)
+			}
+		}
+	}
+	// A C2 retirement that already removed its applied bucket participated
+	// in the physical degree delta, but cannot demote an endpoint alone.
+	for _, endpoint := range isolated {
+		c.retireIsolatedStoredEndpointLocked(endpoint)
 	}
 	return nil
 }
@@ -950,7 +999,7 @@ func (c *GraphCache[S, T]) edgeExpiryOverlayLocked(effect graphstore.EdgeExpiry[
 	return edgeCausalOverlay{before: applied.edgeCausalPreimage, after: after}, nil
 }
 
-func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement edgeCausalOverlay, topology terminalEdgeTopology[S]) error {
+func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement edgeCausalOverlay) error {
 	if !retirement.before.present {
 		if startup := c.storage.startupEdgeFloors; startup != nil {
 			if startup.omittedHeaders == 0 {
@@ -967,11 +1016,6 @@ func (c *GraphCache[S, T]) installEdgeExpiryLocked(key EdgeKey[S], retirement ed
 	}
 	if c.storage.startupEdgeFloors == nil {
 		c.applyEdgeCausalOverlayLocked(key, retirement)
-	}
-	for _, endpoint := range [...]S{key.Tail, key.Head} {
-		if topology.permitsRetiringEndpoint(endpoint) {
-			c.retireIsolatedStoredEndpointLocked(endpoint)
-		}
 	}
 	return nil
 }

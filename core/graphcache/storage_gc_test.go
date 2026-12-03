@@ -1564,3 +1564,221 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlineExpiryBatchChecksAggregateWriterTopology(t *testing.T) {
+	for _, mode := range []string{"retained writer-cut incidence", "missing incoming refuses chunk"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			type edge = graphstore.EdgeKey[string]
+			targets := []edge{{Tail: "shared", Head: "shared"}, {Tail: "shared", Head: "head"},
+				{Tail: "tail", Head: "shared"}, {Tail: "protected", Head: "last"}}
+			endpoints := []string{"shared", "head", "tail", "protected", "last", "additional"}
+			protected := edge{Tail: "protected", Head: "additional"}
+			now := time.Unix(1000, 0)
+			at := now.Add(time.Minute)
+			stamp := hlc.Timestamp{WallNs: 2}
+			source := graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for _, key := range endpoints {
+					if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+						return err
+					}
+				}
+				for _, key := range targets {
+					if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, source); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			restore := func() *GraphCache[string, string] {
+				t.Helper()
+				graph := NewGraphCacheWithStaging[string, string](0)
+				graph.applicationClock = func() time.Time { return now }
+				graph.RetainDanglingEdgeHistory()
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return graph
+			}
+			graph := restore()
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			gates := 0
+			maintenance := func(commit func() error) error {
+				gates++
+				if gates == 2 {
+					// The Source chunk has published. Change incidence
+					// after discovering the empty Edge header chunk.
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						if mode == "missing incoming refuses chunk" {
+							return rows.DeleteEdge(&incomingOnlyEdgeDelete{Writer: w}, gen, targets[0])
+						}
+						return putTestResetEdge(rows, w, gen, protected, graphstore.Edge{}, graphstore.Source{Weight: 9})
+					}); err != nil {
+						return err
+					}
+				}
+				return commit()
+			}
+			now = at
+			_, removed, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, at)
+			refused := mode == "missing incoming refuses chunk"
+			if refused {
+				if !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "retained Edge has no incoming row") ||
+					!errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) || graph.EdgeCount() != len(targets) {
+					t.Fatalf("invalid writer cut = removed %d, %v, storage fault %v", removed, err, graph.StorageError())
+				}
+			} else {
+				if err != nil || removed != len(targets) || dangling != 0 || graph.VertexCount() != len(endpoints) {
+					t.Fatalf("batch retired %d Edges, %d dangling, %v", removed, dangling, err)
+				}
+				for _, current := range []*GraphCache[string, string]{graph, restore()} {
+					for _, key := range []string{"shared", "tail", "head", "last"} {
+						if _, _, resident, _ := current.vertices.PeekResident(key); resident {
+							t.Fatalf("aggregate retirement retained isolated endpoint %q", key)
+						}
+					}
+					if _, _, resident, _ := current.vertices.PeekResident("protected"); !resident {
+						t.Fatal("an incidence added on the writer cut lost its endpoint descriptor")
+					}
+				}
+			}
+			if gates != 2 {
+				t.Fatalf("maintenance gates = %d, want one Source chunk and one Edge chunk", gates)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				for _, key := range targets {
+					if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || found != refused {
+						t.Fatalf("selected Edge %v = %t/%v after refused=%t", key, found, err, refused)
+					}
+					if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{}); err != nil || !found || !got.Equal(source) {
+						t.Fatalf("old pin Source %v = %+v/%t/%v", key, got, found, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	at := now.Add(time.Minute)
+	masked := graphstore.EdgeKey[string]{Tail: "shared", Head: "owned"}
+	clean := graphstore.EdgeKey[string]{Tail: "clean", Head: "shared"}
+	stamp := hlc.Timestamp{WallNs: 2}
+	id := ContribID{1}
+	target := EdgeContributionKey[string]{Tail: masked.Tail, Head: masked.Head, ContribID: id}
+	expiring := graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{"shared", "owned", "clean"} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, clean, graphstore.Edge{HLC: stamp}, expiring),
+			rows.PutEdge(w, gen, masked, graphstore.Edge{HLC: stamp}),
+			rows.ReplaceSource(w, gen, masked, graphstore.SourceID{ContribID: id}, nil, &graphstore.Source{HLC: stamp, Weight: 2}),
+			rows.ReplaceSource(w, gen, masked, graphstore.SourceID{ContribID: ContribID{2}}, nil, &expiring),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = at
+	outcomes, owner, err := graph.ApplyContributionDeletesCapturingRows(
+		[]EdgeContributionKey[string]{target}, hlc.Timestamp{WallNs: 3}, at.Add(time.Hour), false,
+	)
+	if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted || !outcomes[0].Existed {
+		t.Fatalf("graph-first Contribution Delete = %v/%v", outcomes, err)
+	}
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return owner.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageContributionEdgeFloorsPublished(expected.Edge, published.Edge, owner); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.storage.contributionEdgeRetirements[masked].before.present || graph.storage.pendingContributionDeletes[masked] != 0 ||
+		graph.edges.bucket(masked.Tail, masked.Head) != nil {
+		t.Fatal("the durable expired Source did not retain its physical predecessor")
+	}
+	if _, removed, _, err := graph.reclaimOnlineStorage(ctx, func(commit func() error) error { return commit() }, now); err != nil || removed != 2 {
+		t.Fatalf("combined clean and C2-masked Edge retirement = %d/%v", removed, err)
+	}
+	if len(graph.storage.contributionEdgeRetirements) != 0 || graph.EdgeCount() != 0 {
+		t.Fatal("expiry left a settled Edge or prior C2 retirement behind")
+	}
+	if _, _, resident, _ := graph.vertices.PeekResident("shared"); resident {
+		t.Fatal("shared endpoint retained the incidence of the already-applied C2 retirement")
+	}
+	if _, _, resident, _ := graph.vertices.PeekResident("owned"); !resident {
+		t.Fatal("expiry changed endpoint ownership for the already-applied C2 retirement")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, contributionDeleteFloor(target))
+		if err != nil || !found || floor.HLC.WallNs != 3 {
+			t.Fatalf("C2 tombstone after expiry = %+v/%t/%v", floor, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
