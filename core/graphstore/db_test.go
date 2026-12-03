@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
@@ -255,17 +256,34 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 		t.Cleanup(func() { _ = view.Close() })
 		return view
 	}
-	check := func(views, generations uint64) {
+	check := func(views, generations uint64) time.Duration {
 		t.Helper()
 		got := db.StorageObservation()
 		if got.GraphReadViews != views || got.GraphPinnedGenerations != generations {
 			t.Fatalf("open Graph views and generations = %d, %d, want %d, %d",
 				got.GraphReadViews, got.GraphPinnedGenerations, views, generations)
 		}
+		return got.GraphOldestPinnedGenerationAge
 	}
-	check(0, 0)
-	oldFirst, oldSecond := read(), read()
-	check(2, 1)
+	if age := check(0, 0); age != 0 {
+		t.Fatalf("empty graph read pin age = %v", age)
+	}
+	oldFirst := read()
+	// Age this generation without sleeping, then verify that overlapping
+	// views and selection preserve its original continuous pin.
+	db.pinMu.Lock()
+	pin := db.pins[oldFirst.Generation]
+	if pin.since.IsZero() {
+		db.pinMu.Unlock()
+		t.Fatal("first view did not start the generation's pin age")
+	}
+	pin.since = time.Now().Add(-2 * time.Hour)
+	db.pins[oldFirst.Generation] = pin
+	db.pinMu.Unlock()
+	oldSecond := read()
+	if age := check(2, 1); age < 2*time.Hour {
+		t.Fatalf("overlapping view reset oldest pin age: %v", age)
+	}
 	image, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -278,11 +296,35 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 	if current.Generation == oldFirst.Generation {
 		t.Fatal("generation was not selected")
 	}
-	check(3, 2)
-	for _, view := range []*ReadView{oldFirst, oldSecond, current} {
-		if err := view.Close(); err != nil {
-			t.Fatal(err)
-		}
+	if age := check(3, 2); age < 2*time.Hour {
+		t.Fatalf("selection reset oldest pin age: %v", age)
 	}
-	check(0, 0)
+	if err := oldFirst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if age := check(2, 2); age < 2*time.Hour {
+		t.Fatalf("closing the oldest view reset its generation's still-live pin: %v", age)
+	}
+	if err := oldSecond.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if age := check(1, 1); age <= 0 || age >= time.Hour {
+		t.Fatalf("new generation did not become oldest: %v", age)
+	}
+	if err := current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if age := check(0, 0); age != 0 {
+		t.Fatalf("unpin left a stale age: %v", age)
+	}
+	reopened := read()
+	if reopened.Generation != current.Generation {
+		t.Fatal("read after an unpinned interval did not keep the same physical generation")
+	}
+	if age := check(1, 1); age <= 0 || age >= time.Hour {
+		t.Fatalf("new pin age after an unpinned interval = %v", age)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

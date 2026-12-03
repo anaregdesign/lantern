@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +17,8 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 )
 
@@ -87,8 +91,7 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 			t.Fatal("absent or equal-valued foreign validator accepted certification")
 		}
 	}
-	server.Config.Handler = listener.Server().Handler
-	server.Config.Protocols = listener.Server().Protocols
+	server.Config = listener.Server()
 	server.Start()
 	control := graphv1connect.NewLanternSecurityServiceClient(server.Client(), server.URL)
 	capabilities, err := control.GetAuthCapabilities(context.Background(), connect.NewRequest(&pb.GetAuthCapabilitiesRequest{}))
@@ -113,6 +116,9 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	protocols.SetUnencryptedHTTP2(true)
 	reflectionClient := &http.Client{Transport: &http.Transport{Protocols: protocols}}
 	defer reflectionClient.CloseIdleConnections()
+	t.Run("FlowControlledBackup", func(t *testing.T) {
+		checkFlowControlledBackupRelease(t, server, reflectionClient, data)
+	})
 	for _, serviceName := range []string{grpcreflect.ReflectV1ServiceName, grpcreflect.ReflectV1AlphaServiceName} {
 		t.Run(serviceName, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -152,4 +158,130 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 			}
 		})
 	}
+}
+
+func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, client *http.Client, data *dataruntime.ServingRuntime) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	raw := graphv1connect.NewLanternServiceClient(client, server.URL)
+	if _, err := raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "held-by-wire-backup", Value: &pb.Vertex_String_{String_: "one complete receipt-free graph record"},
+	}})); err != nil {
+		t.Fatal(err)
+	}
+	addr := server.Listener.Addr().String()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	framer := http2.NewFramer(conn, conn)
+	// A single byte cannot carry a Connect record. Withhold WINDOW_UPDATE
+	// so both real Sends stay blocked without a test ResponseWriter.
+	if err := framer.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var header bytes.Buffer
+	encoder := hpack.NewEncoder(&header)
+	pause := func(stream uint32, path string) {
+		t.Helper()
+		header.Reset()
+		for _, field := range []hpack.HeaderField{
+			{Name: ":method", Value: http.MethodPost}, {Name: ":scheme", Value: "http"},
+			{Name: ":authority", Value: addr}, {Name: ":path", Value: path},
+			{Name: "content-type", Value: "application/connect+proto"},
+			{Name: "connect-protocol-version", Value: "1"},
+		} {
+			if err := encoder.WriteField(field); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := framer.WriteHeaders(http2.HeadersFrameParam{StreamID: stream, BlockFragment: header.Bytes(), EndHeaders: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := framer.WriteData(stream, true, make([]byte, 5)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch f := frame.(type) {
+			case *http2.SettingsFrame:
+				if !f.IsAck() {
+					if err := framer.WriteSettingsAck(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case *http2.RSTStreamFrame:
+				t.Fatalf("backup stream reset before its client canceled: %v", f.ErrCode)
+			case *http2.DataFrame:
+				if f.StreamID != stream || len(f.Data()) != 1 || f.StreamEnded() {
+					t.Fatalf("backup did not stop at the flow-control limit on stream %d: %v", stream, f)
+				}
+				return
+			}
+		}
+	}
+	waitForPins := func(want uint64) time.Duration {
+		t.Helper()
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			sample := data.GraphStore().StorageObservation()
+			if sample.GraphReadViews == want {
+				if (want == 0) != (sample.GraphOldestPinnedGenerationAge == 0) {
+					t.Fatalf("graph views %d report pin age %v", want, sample.GraphOldestPinnedGenerationAge)
+				}
+				return sample.GraphOldestPinnedGenerationAge
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("graph read views = %d, want %d: %v", sample.GraphReadViews, want, ctx.Err())
+			case <-tick.C:
+			}
+		}
+	}
+	pause(1, graphv1connect.LanternServiceBackupSnapshotProcedure)
+	pause(3, "/browser"+graphv1connect.LanternServiceBackupSnapshotProcedure)
+	oldest := waitForPins(2)
+	stream, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
+	if err == nil {
+		defer func() { _ = stream.Close() }()
+		if stream.Receive() {
+			t.Fatal("saturated backup returned a graph record")
+		}
+		err = stream.Err()
+	}
+	if connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("saturated backup returned %v", err)
+	}
+	if err := framer.WriteRSTStream(1, http2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	if age := waitForPins(1); age < oldest {
+		t.Fatalf("closing one backup reset the shared generation's age: %v, previously %v", age, oldest)
+	}
+	resumed, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resumed.Close() }()
+	if !resumed.Receive() || resumed.Msg().GetVertex().GetKey() != "held-by-wire-backup" || resumed.Receive() || resumed.Err() != nil {
+		t.Fatal("next backup did not reuse the canceled stream's credit", resumed.Err())
+	}
+	if err := framer.WriteRSTStream(3, http2.ErrCodeCancel); err != nil {
+		t.Fatal(err)
+	}
+	waitForPins(0)
 }
