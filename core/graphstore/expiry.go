@@ -242,15 +242,33 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 // cursor without writing. Effects and cursor progress are returned only on
 // success. Empty plans do not acquire the writer gate.
 func (r *Rows[K, V]) ReclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan) (ExpiryCursor, ExpiryEffects[K], error) {
+	next, effects, _, err := r.reclaimExpiredChunk(ctx, db, now, plan, nil)
+	return next, effects, err
+}
+
+// ReclaimExpiredChunkWithVertexTombstoneWitness extends ReclaimExpiredChunk
+// with the guarded D4 publication handshake. A caller can advance its
+// applied witness after installing the exact returned effects.
+func (r *Rows[K, V]) ReclaimExpiredChunkWithVertexTombstoneWitness(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan, expected VertexTombstoneWitness) (ExpiryCursor, ExpiryEffects[K], VertexTombstoneWitness, error) {
+	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected)
+}
+
+func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
+	expected *VertexTombstoneWitness,
+) (ExpiryCursor, ExpiryEffects[K], VertexTombstoneWitness, error) {
 	if !plan.Pending() {
-		return plan.next, ExpiryEffects[K]{}, nil
+		var unchanged VertexTombstoneWitness
+		if expected != nil {
+			unchanged = *expected
+		}
+		return plan.next, ExpiryEffects[K]{}, unchanged, nil
 	}
 	if plan.db != db {
-		return plan.start, ExpiryEffects[K]{}, ErrInvalidRow
+		return plan.start, ExpiryEffects[K]{}, VertexTombstoneWitness{}, ErrInvalidRow
 	}
 	var next ExpiryCursor
 	var effects ExpiryEffects[K]
-	err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, b Writer) error {
+	prepare := func(gen uint64, snap *tarp.Snapshot, b Writer) error {
 		effects = ExpiryEffects[K]{}
 		next = plan.next
 		if gen != plan.next.generation {
@@ -277,11 +295,18 @@ func (r *Rows[K, V]) ReclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 			return StageVertexExpiryWatermark(ctx, snap, b, gen, reclaimedDeadline)
 		}
 		return nil
-	})
-	if err != nil {
-		return plan.start, ExpiryEffects[K]{}, err
 	}
-	return next, effects, nil
+	var witness VertexTombstoneWitness
+	var err error
+	if expected == nil {
+		err = db.UpdateRows(ctx, prepare)
+	} else {
+		witness, err = db.UpdateRowsWithVertexTombstoneWitness(ctx, prepare, nil, *expected)
+	}
+	if err != nil {
+		return plan.start, ExpiryEffects[K]{}, VertexTombstoneWitness{}, err
+	}
+	return next, effects, witness, nil
 }
 
 func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, b Writer, now time.Time, gen uint64, family byte, row tarp.Entry, reclaimedDeadline *time.Time, effects *ExpiryEffects[K]) error {

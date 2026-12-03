@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -15,6 +16,10 @@ import (
 const vertexTombstoneDeadlineMarker = "vertex-tombstone-deadline-v1"
 
 const vertexDeadlineTimeBytes = 12
+
+// This S family is GraphStore-owned. The revision is local publication
+// evidence, so equivalent Graph images can differ in their witness.
+const vertexTombstoneRevisionFamily byte = 255
 
 func vertexDeadlinePrefix(gen uint64, family byte) []byte {
 	return rowcodec.AppendHeader(nil, rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: gen, Family: family})
@@ -33,18 +38,74 @@ func vertexDeadlineKey(gen uint64, primary []byte, deadline time.Time) []byte {
 }
 
 func vertexDeadlineReady(ctx context.Context, snap *tarp.Snapshot, gen uint64) (bool, error) {
+	revision, err := readVertexTombstoneRevision(ctx, snap, gen)
+	return revision != 0, err
+}
+
+func vertexTombstoneRevisionKey(gen uint64) []byte {
+	return append(ServicePrefix(gen), vertexTombstoneRevisionFamily)
+}
+
+func readVertexTombstoneRevision(ctx context.Context, snap *tarp.Snapshot, gen uint64) (uint64, error) {
 	key := vertexDeadlinePrefix(gen, rowcodec.VertexTombstoneDeadlineFamily)
 	value, err := snap.GetContext(ctx, key)
 	switch {
 	case errors.Is(err, tarp.ErrNotFound):
-		return false, nil
+		return 0, nil
 	case err != nil:
-		return false, err
+		return 0, err
 	case string(value) != vertexTombstoneDeadlineMarker:
-		return false, fmt.Errorf("%w: invalid Vertex tombstone deadline marker", ErrInvalidRow)
-	default:
-		return true, nil
+		return 0, fmt.Errorf("%w: invalid Vertex tombstone deadline marker", ErrInvalidRow)
 	}
+	value, err = snap.GetContext(ctx, vertexTombstoneRevisionKey(gen))
+	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
+		return 0, err
+	}
+	if len(value) != 8 || binary.BigEndian.Uint64(value) == 0 {
+		return 0, fmt.Errorf("%w: invalid Vertex tombstone revision", ErrInvalidRow)
+	}
+	return binary.BigEndian.Uint64(value), nil
+}
+
+func stageNextVertexTombstoneRevision(writer Writer, gen, revision uint64) error {
+	if revision == math.MaxUint64 {
+		return fmt.Errorf("%w: exhausted Vertex tombstone revisions", ErrInvalidRow)
+	}
+	writer.Put(vertexTombstoneRevisionKey(gen), binary.BigEndian.AppendUint64(nil, revision+1))
+	return nil
+}
+
+// VertexTombstoneRevision identifies physical D4 publication within this
+// image. Zero means the deadline projection has not been certified. Active
+// consumers pair the result with the owning ReadView's database and Lineage.
+func (v GenerationRows) VertexTombstoneRevision(ctx context.Context) (uint64, error) {
+	if v.generationCut == nil || v.snapshot == nil {
+		return 0, ErrGenerationChanged
+	}
+	return readVertexTombstoneRevision(ctx, v.snapshot, v.generation)
+}
+
+// VertexTombstoneWitness identifies the certified D4 cut of one selected
+// image. It is comparable across cuts borrowed from the same open database.
+type VertexTombstoneWitness struct {
+	db                *DB
+	lineage, revision uint64
+}
+
+// Certified reports whether the witness was issued for a completed projection.
+func (w VertexTombstoneWitness) Certified() bool { return w.revision != 0 }
+
+func (db *DB) vertexTombstoneWitness(lineage, revision uint64) VertexTombstoneWitness {
+	if revision == 0 {
+		return VertexTombstoneWitness{}
+	}
+	return VertexTombstoneWitness{db: db, lineage: lineage, revision: revision}
+}
+
+// VertexTombstoneWitness returns the exact D4 witness of this pinned view.
+func (v *ReadView) VertexTombstoneWitness(ctx context.Context) (VertexTombstoneWitness, error) {
+	revision, err := v.Rows().VertexTombstoneRevision(ctx)
+	return v.db.vertexTombstoneWitness(v.Lineage(), revision), err
 }
 
 // CertifiedVertexTombstone reads a physical D4 and verifies its companion on
@@ -55,7 +116,8 @@ func (r *Rows[K, V]) CertifiedVertexTombstone(ctx context.Context, cut Generatio
 	if cut.generationCut == nil || cut.snapshot == nil {
 		return Floor{}, false, ErrGenerationChanged
 	}
-	ready, err := vertexDeadlineReady(ctx, cut.snapshot, cut.generation)
+	revision, err := cut.VertexTombstoneRevision(ctx)
+	ready := revision != 0
 	if err != nil || !ready {
 		return Floor{}, false, err
 	}
@@ -166,8 +228,26 @@ func discoverVertexDeadlineRows(ctx context.Context, snap *tarp.Snapshot, now ti
 // this exact generation. The second result reports projection certification;
 // a certified empty table returns a zero deadline.
 func (v GenerationRows) OldestVertexTombstoneDeadline(ctx context.Context) (time.Time, bool, error) {
-	ready, err := vertexDeadlineReady(ctx, v.snapshot, v.generation)
-	if err != nil || !ready {
+	return v.oldestVertexTombstoneDeadline(ctx, nil)
+}
+
+// OldestVertexTombstoneDeadlineExcluding uses the exact generation cut and
+// skips only identities replaced by the caller's pending overlay. It checks
+// at most len(excluded)+1 distinct entries of a certified projection.
+func (r *Rows[K, V]) OldestVertexTombstoneDeadlineExcluding(ctx context.Context, v GenerationRows, excluded map[K]struct{}) (time.Time, bool, error) {
+	if len(excluded) == 0 {
+		return v.OldestVertexTombstoneDeadline(ctx)
+	}
+	return v.oldestVertexTombstoneDeadline(ctx, func(row tarp.Entry) (bool, error) {
+		key, err := r.decodeFloorKey(VertexTombstone, row.Key)
+		_, found := excluded[key.Key]
+		return found, err
+	})
+}
+
+func (v GenerationRows) oldestVertexTombstoneDeadline(ctx context.Context, skip func(tarp.Entry) (bool, error)) (time.Time, bool, error) {
+	revision, err := v.VertexTombstoneRevision(ctx)
+	if err != nil || revision == 0 {
 		return time.Time{}, false, err
 	}
 	prefix := vertexDeadlinePrefix(v.generation, rowcodec.VertexTombstoneDeadlineFamily)
@@ -176,8 +256,20 @@ func (v GenerationRows) OldestVertexTombstoneDeadline(ctx context.Context) (time
 		if err != nil {
 			return time.Time{}, true, err
 		}
-		_, deadline, err := readVertexDeadline(ctx, v.snapshot, v.generation, row)
-		return deadline, true, err
+		primary, deadline, err := readVertexDeadline(ctx, v.snapshot, v.generation, row)
+		if err != nil {
+			return time.Time{}, true, err
+		}
+		if skip != nil {
+			masked, err := skip(primary)
+			if err != nil {
+				return time.Time{}, true, err
+			}
+			if masked {
+				continue
+			}
+		}
+		return deadline, true, nil
 	}
 	return time.Time{}, true, ctx.Err()
 }
@@ -194,6 +286,13 @@ func verifyVertexDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 		// unpublished generation must either finish its build or have no
 		// projection rows before it becomes the selected generation.
 		if hidden {
+			_, err := snap.GetContext(ctx, vertexTombstoneRevisionKey(gen))
+			if !errors.Is(err, tarp.ErrNotFound) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%w: Vertex tombstone revision without a deadline marker", ErrInvalidRow)
+			}
 			prefix := vertexDeadlinePrefix(gen, rowcodec.VertexTombstoneDeadlineFamily)
 			for _, err := range snap.KeysPrefix(ctx, prefix) {
 				if err != nil {
@@ -293,19 +392,27 @@ func buildVertexDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64, 
 			return err
 		}
 	}
+	// Flush data first. Completion and its starting revision must become
+	// visible together, including when the last data chunk filled the batch.
+	if err := batch.Flush(); err != nil {
+		return err
+	}
+	if err := stageNextVertexTombstoneRevision(batch, gen, 0); err != nil {
+		return err
+	}
 	batch.Put(prefix, []byte(vertexTombstoneDeadlineMarker))
 	return batch.Flush()
 }
 
 // Stage secondary edits from a final primary row and its exact writer
 // preimage. Distinct primary keys cannot produce the same secondary row.
-func stageVertexDeadline(ctx context.Context, snap *tarp.Snapshot, gen uint64, writer Writer, key, value []byte, remove bool) error {
+func stageVertexDeadline(ctx context.Context, snap *tarp.Snapshot, gen uint64, writer Writer, key, value []byte, remove bool) (bool, error) {
 	var next, old Floor
 	var err error
 	if !remove {
 		next, err = decodeFloor(VertexTombstone, value)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	raw, err := snap.GetContext(ctx, key)
@@ -315,10 +422,10 @@ func stageVertexDeadline(ctx context.Context, snap *tarp.Snapshot, gen uint64, w
 		err = nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if old.Expiration.Equal(next.Expiration) {
-		return nil
+		return old.HLC != next.HLC, nil
 	}
 	if !old.Expiration.IsZero() {
 		writer.Delete(vertexDeadlineKey(gen, key, old.Expiration))
@@ -326,5 +433,5 @@ func stageVertexDeadline(ctx context.Context, snap *tarp.Snapshot, gen uint64, w
 	if !next.Expiration.IsZero() {
 		writer.Put(vertexDeadlineKey(gen, key, next.Expiration), nil)
 	}
-	return nil
+	return true, nil
 }

@@ -46,8 +46,9 @@ func (g *Generation) ID() uint64 { return g.id }
 // Database identifies the owner that a successful publication will serve.
 func (g *Generation) Database() *DB { return g.db }
 
-// ServicePrefix returns the ordered prefix reserved for the caller's private
-// service records. Append a family byte and its key components before storing.
+// ServicePrefix returns the ordered prefix for the caller's private service
+// records. Append a family byte and its key components before storing.
+// Family 255 is reserved for GraphStore.
 func ServicePrefix(generation uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{'S'}, generation)
 }
@@ -112,7 +113,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == rowcodec.GraphDomain
+	w.graph = w.graph || key[0] == rowcodec.GraphDomain || key[9] == vertexTombstoneRevisionFamily
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {

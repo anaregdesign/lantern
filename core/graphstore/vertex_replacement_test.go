@@ -480,12 +480,19 @@ func TestCompareGraphVertexReplacementShapeWithDeadlineProjection(t *testing.T) 
 			unchanged := FloorKey[string]{Kind: VertexTombstone, Key: "shared"}
 			before := Vertex[string]{Value: "original", Expiration: at.Add(time.Hour), HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
 			floor := Floor{Expiration: at.Add(time.Minute), HLC: hlc.Timestamp{WallNs: 2, NodeID: node}}
+			oldFloor := floor
+			oldFloor.HLC = before.HLC
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
-				return errors.Join(rows.PutVertex(w, gen, removed.Key, before), rows.PutFloor(w, gen, unchanged, floor))
+				return errors.Join(rows.PutVertex(w, gen, removed.Key, before), rows.PutFloor(w, gen, unchanged, oldFloor))
 			}); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				return rows.PutFloor(w, gen, unchanged, floor)
+			}); err != nil {
 				t.Fatal(err)
 			}
 			if tc.missingActiveDeadline {
@@ -529,9 +536,12 @@ func TestCompareGraphVertexReplacementShapeWithDeadlineProjection(t *testing.T) 
 				}
 			}
 			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
-				for _, cut := range []GenerationRows{active.Rows(), staged} {
-					if ready, err := vertexDeadlineReady(ctx, cut.snapshot, cut.generation); err != nil || !ready {
-						t.Fatalf("projection marker missing on generation %d: %t/%v", cut.generation, ready, err)
+				for _, cut := range []struct {
+					rows     GenerationRows
+					revision uint64
+				}{{active.Rows(), 2}, {staged, 1}} {
+					if revision, err := cut.rows.VertexTombstoneRevision(ctx); err != nil || revision != cut.revision {
+						t.Fatalf("D4 revision on generation %d: %d/%v, want %d", cut.rows.ID(), revision, err, cut.revision)
 					}
 				}
 				plan, err := rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)

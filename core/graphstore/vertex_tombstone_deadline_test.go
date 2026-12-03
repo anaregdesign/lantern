@@ -76,6 +76,12 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 		t.Fatalf("index build advanced revision %d to %d", legacy.Revision, pinned.Revision)
 	}
 	assertOldest(pinned, first, true)
+	if deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, pinned.Rows(), map[string]struct{}{a.Key: {}}); err != nil || !certified || !deadline.Equal(second) {
+		t.Fatalf("masked oldest = %v/%t/%v, want %v", deadline, certified, err, second)
+	}
+	if deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, pinned.Rows(), map[string]struct{}{a.Key: {}, b.Key: {}}); err != nil || !certified || !deadline.IsZero() {
+		t.Fatalf("all masked oldest = %v/%t/%v", deadline, certified, err)
+	}
 	cursor := ExpiryCursor{generation: pinned.Generation, family: slices.Index(expiryFamilies[:], byte(VertexTombstone))}
 	plan, err := rows.DiscoverExpiryChunk(ctx, db, first, cursor)
 	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 {
@@ -102,11 +108,34 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 	if plan, err := rows.DiscoverExpiryChunk(ctx, db, first, cursor); err != nil || plan.Pending() || plan.scanned != 0 {
 		t.Fatalf("no-due discovery = %d/%t/%v", plan.scanned, plan.Pending(), err)
 	}
-	if err := rows.ReclaimExpired(ctx, db, second); err != nil {
+	reclaimPin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reclaimPin.Close()
+	expected, err := reclaimPin.VertexTombstoneWitness(ctx)
+	if err != nil || !expected.Certified() {
+		t.Fatalf("reclaim preimage has no witness: %+v/%v", expected, err)
+	}
+	plan, err = rows.DiscoverExpiryChunk(ctx, db, second, cursor)
+	if err != nil || !plan.Pending() {
+		t.Fatalf("due discovery = %t/%v", plan.Pending(), err)
+	}
+	_, effects, reclaimed, err := rows.ReclaimExpiredChunkWithVertexTombstoneWitness(ctx, db, second, plan, expected)
+	if err != nil || len(effects.Floors) != 1 || effects.Floors[0].Key != b || !reclaimed.Certified() || expected == reclaimed {
+		t.Fatalf("owned reclamation = %+v/%+v/%v", effects.Floors, reclaimed, err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		current, err := view.VertexTombstoneWitness(ctx)
+		if err != nil || current != reclaimed {
+			t.Fatalf("reclamation witness = %+v, want %+v: %v", current, reclaimed, err)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	assertCurrent(last)
-	if err := errors.Join(legacy.Close(), pinned.Close(), db.Close()); err != nil {
+	if err := errors.Join(legacy.Close(), pinned.Close(), reclaimPin.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := OpenExisting(ctx, dir, node)
@@ -143,7 +172,7 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 
 func TestVertexTombstoneDeadlinesRejectCorruptGenerationOrReopen(t *testing.T) {
 	ctx := t.Context()
-	for _, mode := range []string{"missing", "orphan", "wrong-expiration", "bad-marker"} {
+	for _, mode := range []string{"missing", "orphan", "wrong-expiration", "bad-marker", "missing-revision", "zero-revision"} {
 		t.Run(mode, func(t *testing.T) {
 			node, dir := hlc.NodeID{1}, t.TempDir()
 			db, err := Open(ctx, dir, node)
@@ -172,6 +201,10 @@ func TestVertexTombstoneDeadlinesRejectCorruptGenerationOrReopen(t *testing.T) {
 					w.Put(vertexDeadlineKey(gen, primary, floor.Expiration.Add(time.Second)), nil)
 				case "bad-marker":
 					w.Put(vertexDeadlinePrefix(gen, rowcodec.VertexTombstoneDeadlineFamily), []byte("not the certified layout"))
+				case "missing-revision":
+					w.Delete(vertexTombstoneRevisionKey(gen))
+				case "zero-revision":
+					w.Put(vertexTombstoneRevisionKey(gen), make([]byte, 8))
 				}
 				return nil
 			}
@@ -266,8 +299,15 @@ func TestVertexTombstoneDeadlinesTrackSpilledUpdates(t *testing.T) {
 	}
 	const cardinality = 8000
 	floor := Floor{HLC: hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}, Expiration: time.Unix(0, 1)}
+	var before VertexTombstoneWitness
+	if err := db.WithReadView(func(view *ReadView) (err error) {
+		before, err = view.VertexTombstoneWitness(ctx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var preparations int
-	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+	published, err := db.UpdateRowsWithVertexTombstoneWitness(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 		preparations++
 		// Force the ordinary input-count gate, then spill the distinct D4
 		// edit set beyond the rowrun's 4,096-entry memory threshold.
@@ -282,13 +322,19 @@ func TestVertexTombstoneDeadlinesTrackSpilledUpdates(t *testing.T) {
 			}
 		}
 		return nil
-	}); err != nil {
+	}, nil, before)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if preparations < 2 {
 		t.Fatal("update did not coalesce and spill")
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
+		assertVertexTombstoneRevision(t, view.Rows(), 2)
+		current, err := view.VertexTombstoneWitness(ctx)
+		if err != nil || !published.Certified() || published == before || current != published {
+			t.Fatalf("spilled update witness = %+v, cut %+v, %v", published, current, err)
+		}
 		prefix := vertexDeadlinePrefix(view.Generation, rowcodec.VertexTombstoneDeadlineFamily)
 		var counted int
 		for _, err := range view.Snapshot.KeysPrefix(ctx, prefix) {
@@ -303,6 +349,140 @@ func TestVertexTombstoneDeadlinesTrackSpilledUpdates(t *testing.T) {
 		return verifyVertexDeadlines(ctx, view.Snapshot, view.Generation, false)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVertexTombstoneRevisionTracksPhysicalChangesWithinLineage(t *testing.T) {
+	ctx := t.Context()
+	dir, node := t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertActive := func(want uint64) {
+		t.Helper()
+		if err := db.WithReadView(func(view *ReadView) error {
+			assertVertexTombstoneRevision(t, view.Rows(), want)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update := func(prepare func(uint64, Writer) error) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			return prepare(gen, w)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertActive(0)
+	if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(1)
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	before, err := pin.VertexTombstoneWitness(ctx)
+	if err != nil || !before.Certified() {
+		t.Fatalf("initial witness = %+v, %v", before, err)
+	}
+	one, two := FloorKey[string]{Kind: VertexTombstone, Key: "one"}, FloorKey[string]{Kind: VertexTombstone, Key: "two"}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1, NodeID: node}, Expiration: time.Unix(5, 0)}
+	published, err := db.UpdateRowsWithVertexTombstoneWitness(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(rows.PutFloor(w, gen, one, floor), rows.PutFloor(w, gen, two, floor))
+	}, nil, before)
+	if err != nil || !published.Certified() || published == before {
+		t.Fatalf("owned D4 update did not issue its postimage witness: %+v, %v", published, err)
+	}
+	assertActive(2)
+	update(func(gen uint64, w Writer) error {
+		if err := rows.DeleteFloor(w, gen, one); err != nil {
+			return err
+		}
+		return rows.PutFloor(w, gen, one, floor)
+	})
+	assertActive(2)
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(append(ServicePrefix(gen), 250), []byte("unrelated"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(2)
+	floor.HLC.Logical++
+	update(func(gen uint64, w Writer) error { return rows.PutFloor(w, gen, one, floor) })
+	assertActive(3)
+	if got, err := db.UpdateRowsWithVertexTombstoneWitness(ctx, func(uint64, *tarp.Snapshot, Writer) error {
+		t.Fatal("writer prepared after an unowned D4 change")
+		return nil
+	}, nil, published); !errors.Is(err, ErrInvalidRow) || got.Certified() {
+		t.Fatalf("stale owner got a witness: %+v, %v", got, err)
+	}
+	update(func(gen uint64, w Writer) error { return rows.DeleteFloor(w, gen, two) })
+	assertActive(4)
+	update(func(gen uint64, w Writer) error { return rows.DeleteFloor(w, gen, two) })
+	assertActive(4)
+	assertVertexTombstoneRevision(t, pin.Rows(), 1)
+	found, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer found.Close()
+	if found.Lineage() != pin.Lineage() {
+		t.Fatal("ordinary updates changed the D4 image lineage")
+	}
+	if err := errors.Join(pin.Close(), found.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	db, err = OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertActive(4)
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		w.Put(vertexTombstoneRevisionKey(gen), []byte("interrupted"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("selected an unmarked witness: %v", err)
+	}
+	if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Inspect(ctx, func(active, hidden GenerationRows) error {
+		assertVertexTombstoneRevision(t, active, 4)
+		assertVertexTombstoneRevision(t, hidden, 1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(1)
+}
+
+func assertVertexTombstoneRevision(t *testing.T, cut GenerationRows, want uint64) {
+	t.Helper()
+	got, err := cut.VertexTombstoneRevision(t.Context())
+	if err != nil || got != want {
+		t.Fatalf("D4 revision = %d/%v, want %d", got, err, want)
 	}
 }
 
@@ -388,7 +568,16 @@ func TestVertexTombstoneDeadlinesAllowActiveBuildRetryAndRejectPartialSelection(
 	}
 }
 
-func TestVertexTombstoneDeadlinesSkipUnmarkedRowsDuringPhysicalReplacement(t *testing.T) {
+func TestVertexTombstoneDeadlinesPhysicalReplacement(t *testing.T) {
+	for _, certified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("certified=%t", certified), func(t *testing.T) {
+			testVertexTombstoneDeadlinesPhysicalReplacement(t, certified)
+		})
+	}
+}
+
+func testVertexTombstoneDeadlinesPhysicalReplacement(t *testing.T, certified bool) {
+	t.Helper()
 	ctx := t.Context()
 	node := hlc.NodeID{1}
 	db, err := Open(ctx, t.TempDir(), node)
@@ -412,8 +601,17 @@ func TestVertexTombstoneDeadlinesSkipUnmarkedRowsDuringPhysicalReplacement(t *te
 		t.Fatal(err)
 	}
 	stale := vertexDeadlineKey(db.head.active, primary, floor.Expiration.Add(-time.Second))
-	if err := db.raw.Put(stale, nil); err != nil {
-		t.Fatal(err)
+	if certified {
+		if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		var interrupted tarp.WriteBatch
+		interrupted.Put(stale, nil)
+		interrupted.Put(vertexTombstoneRevisionKey(db.head.active), []byte("interrupted"))
+		if err := db.raw.Apply(&interrupted); err != nil {
+			t.Fatal(err)
+		}
 	}
 	pinned, err := db.Read()
 	if err != nil {
@@ -438,16 +636,33 @@ func TestVertexTombstoneDeadlinesSkipUnmarkedRowsDuringPhysicalReplacement(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pinned.Snapshot.Get(stale); err != nil {
+	if _, err := pinned.Snapshot.Get(stale); !certified && err != nil {
 		t.Fatalf("old pin lost its physical rows: %v", err)
+	}
+	before, err := pinned.VertexTombstoneWitness(ctx)
+	if err != nil || before.Certified() != certified {
+		t.Fatalf("old physical image witness: %+v/%v", before, err)
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		if view.Generation == pinned.Generation {
 			t.Fatal("physical generation was not replaced")
 		}
-		projected := vertexDeadlinePrefix(view.Generation, rowcodec.VertexTombstoneDeadlineFamily)
-		for row, err := range view.Snapshot.KeysPrefix(ctx, projected) {
-			t.Fatalf("uncertified projection row copied to replacement: %x/%v", row, err)
+		after, err := view.VertexTombstoneWitness(ctx)
+		if err != nil || after != before {
+			t.Fatalf("physical replacement changed the D4 witness: %+v -> %+v/%v", before, after, err)
+		}
+		if certified {
+			if err := verifyVertexDeadlines(ctx, view.Snapshot, view.Generation, true); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			projected := vertexDeadlinePrefix(view.Generation, rowcodec.VertexTombstoneDeadlineFamily)
+			for row, err := range view.Snapshot.KeysPrefix(ctx, projected) {
+				t.Fatalf("uncertified projection row copied to replacement: %x/%v", row, err)
+			}
+			if _, err := view.Snapshot.Get(vertexTombstoneRevisionKey(view.Generation)); !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("uncertified revision copied to replacement: %v", err)
+			}
 		}
 		got, found, err := rows.GetFloor(view.Snapshot, view.Generation, key)
 		if err != nil || !found || got.HLC != floor.HLC || !got.Expiration.Equal(floor.Expiration) {
