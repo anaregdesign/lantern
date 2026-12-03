@@ -201,43 +201,13 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			return nil, err
 		}
 		if checkOmitted && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
-			permanentConnected := entry.present && c.storage.topologyRequired && entry.meta.Expiration.IsZero() && !c.isolatedVertexLocked(key)
-			mixedConnected := permanentConnected && c.storage.limitOmittedVertexPayload && scope == vertexOmissionReceiptMixed
-			graphOnlyConnected := permanentConnected && !c.storage.limitOmittedVertexPayload
-			if graphOnlyConnected && scope != vertexOmissionPermanentConnected ||
-				(mixedConnected || graphOnlyConnected) && !c.canProveCleanConnectedVertexLocked() {
-				return nil, ErrStoredVertexPutPreimage
+			if scope == vertexOmissionPermanentConnected && c.readsCommittedEndpointIncidenceLocked() {
+				entry, err = c.readNativeOmittedVertexPreimageLocked(ctx, view, key, entry)
+			} else {
+				entry, err = c.readOmittedVertexPreimageLocked(ctx, view, key, entry, scope, charge)
 			}
-			if mixedConnected {
-				if _, retained := c.storage.largeVertexDescriptors[key]; retained {
-					return nil, graphstore.ErrInvalidRow
-				}
-			}
-			allowConnected := mixedConnected || graphOnlyConnected || scope == vertexOmissionConnected && c.storage.topologyRequired
-			raw, omitted, err := c.readOmittedVertexOnCutLocked(ctx, view, key, &entry, allowConnected, nil, graphOnlyConnected)
 			if err != nil {
 				return nil, err
-			}
-			if charge != nil {
-				bytes := uint64(len(raw.Value))
-				if mixedConnected {
-					// The mixed stage keeps the digest/degree in both
-					// the admission map and the writer's map.
-					bytes += 512
-				}
-				if err := charge(bytes); err != nil {
-					return nil, err
-				}
-			}
-			entry.omitted = omitted
-			if mixedConnected || graphOnlyConnected {
-				entry.connected = &storedConnectedVertexPreimage{payload: sha256.Sum256(raw.Value)}
-				if mixedConnected {
-					entry.connected.degree, err = c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
-					if err != nil {
-						return nil, err
-					}
-				}
 			}
 		}
 		if _, edited := c.vertexTombstoneEdits[key]; c.readsSettledVertexTombstones() && !edited &&

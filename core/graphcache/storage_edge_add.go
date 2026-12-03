@@ -151,7 +151,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			return live, nil
 		}
 		if logicalProtected {
-			proof, err := c.readStoredLogicalEndpointLocked(view, key, now, true)
+			proof, err := c.readStoredLogicalEndpointLocked(ctx, view, key, now, true, endpointIncidenceCommitted)
 			if err != nil {
 				return false, err
 			}

@@ -38,7 +38,7 @@ func (c *GraphCache[S, T]) prepareStoredProtectedEdgePutEndpointsLocked(
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}
-			proof, err := c.readStoredLogicalEndpointLocked(view, key, now, !requireLive)
+			proof, err := c.readStoredLogicalEndpointLocked(ctx, view, key, now, !requireLive, endpointIncidenceCommitted)
 			if err != nil {
 				return nil, nil, err
 			}
