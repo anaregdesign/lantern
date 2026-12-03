@@ -148,12 +148,25 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 				return false, nil
 			}
 			if topology != nil {
-				// The whole topology proof owns isolation even for keys that
-				// have no projected Edge or dictionary reference.
+				// The verified topology owns incidence even for keys with
+				// no projected Edge or dictionary reference. A repaired
+				// protected Add can leave a finite endpoint unprojected.
 				if !row.Vertex.Expiration.IsZero() {
 					degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, row.Key)
-					if err != nil || degree != (graphstore.TopologyDegree{}) {
+					if err != nil {
 						return false, err
+					}
+					if degree != (graphstore.TopologyDegree{}) {
+						if len(adds) != 0 || !c.storage.omitsPermanentConnectedVertices {
+							return false, nil
+						}
+						err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, row.Key)
+						if errors.Is(err, ErrStoredVertexPutPreimage) {
+							return false, nil
+						}
+						if err != nil {
+							return false, err
+						}
 					}
 				}
 			} else if !c.canOmitVertexDescriptorLocked(row.Key, row.Vertex.Expiration, c.storage.omitsFiniteIsolatedVertices) {

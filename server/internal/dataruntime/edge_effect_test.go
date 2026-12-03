@@ -4884,6 +4884,10 @@ func TestGraphOnlyPeerVertexPutAfterProtectedFiniteEndpointRepair(t *testing.T) 
 	if err != nil || !found || before.Value.GetString_() != "original" || !before.Expiration.Equal(deadline.AsTime()) {
 		t.Fatalf("old admitted finite endpoint = %+v/%t/%v", before, found, err)
 	}
+	base, err := runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
+	if err != nil || !base.CanRebuildSelectedProjection(old) || base.CanReuseDescriptors(old) {
+		t.Fatalf("finite endpoint prevented certification of the exact Snapshot base: %t/%v", base != nil, err)
+	}
 	checkSelected := func(want string, stamp hlc.Timestamp) {
 		t.Helper()
 		if value, found, err := runtime.graph.ReadVertex(physicalKey); err != nil || !found || value.GetString_() != want {
