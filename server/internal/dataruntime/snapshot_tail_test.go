@@ -681,6 +681,18 @@ func TestSnapshotTailOriginMetadataBoundRejectsBeforeReservation(t *testing.T) {
 		t.Fatalf("oversized origin metadata retained reservation: tail=%v err=%v", tail != nil, openErr)
 	}
 	assertSnapshotTailEmpty(t, f.replica)
+	if err := f.primary.withReplicationSnapshotCut(func() {
+		tail, openErr = f.replica.openSnapshotTail(ctx, 8, origins, f.primary.publicationFaultCh, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if openErr != nil || tail == nil {
+		t.Fatalf("finite reservation needs only the native local cutoff: %v", openErr)
+	}
+	defer tail.Close()
+	if len(tail.origins) != 0 || !tail.finite || tail.local != 8 {
+		t.Fatal("finite reservation retained the large Origin vector")
+	}
 }
 
 func assertSnapshotTailDiagnostic(t *testing.T, err error, stage, guard string, terminal snapshotTailReason) {

@@ -511,7 +511,7 @@ func decodeReceiptSnapshotFrames(
 		retiredConfig.MaxEntries = min(retiredConfig.MaxEntries, config.MaxEntries)
 		retiredConfig.MaxBytes = min(retiredConfig.MaxBytes, config.MaxBytes)
 	}
-	originLast, origins, err := validateReceiptSnapshotWireOrigins(header, cutoff, true)
+	bounds, origins, err := validateReceiptSnapshotWireOrigins(header, cutoff, true)
 	if err != nil {
 		return ReceiptWholeStateCapture{}, err
 	}
@@ -640,7 +640,7 @@ func decodeReceiptSnapshotFrames(
 		body,
 		source,
 		footer,
-		receiptsnapshot.NewCausalBounds(cutoff, originLast),
+		bounds,
 		header.GetNamespaceFormat(), true,
 	); err != nil {
 		return ReceiptWholeStateCapture{}, err
@@ -877,25 +877,24 @@ func validateReceiptSnapshotOrigins(
 }
 
 // validateReceiptSnapshotWireOrigins checks the ordered wire sections and
-// returns the causal lookup. A receiver can also take detached Origin rows.
+// borrows them for causal lookup. The capture can also take detached Origin rows.
 func validateReceiptSnapshotWireOrigins(
 	header *pb.SnapshotHeader,
 	cutoff hlc.Timestamp,
 	retainRows bool,
-) (map[hlc.NodeID]hlc.Timestamp, []OriginState, error) {
-	metadata := header.GetReceiptMetadata()
-	if len(header.GetCutoffSeqPerOrigin()) != len(metadata.GetOriginCutoffs()) {
-		return nil, nil, fmt.Errorf("receipt Snapshot origin metadata count mismatch")
+) (receiptsnapshot.CausalBounds, []OriginState, error) {
+	rows := header.GetReceiptMetadata().GetOriginCutoffs()
+	if len(header.GetCutoffSeqPerOrigin()) != len(rows) {
+		return receiptsnapshot.CausalBounds{}, nil, fmt.Errorf("receipt Snapshot origin metadata count mismatch")
 	}
 	var previous hlc.NodeID
-	lastByOrigin := make(map[hlc.NodeID]hlc.Timestamp, len(metadata.GetOriginCutoffs()))
 	var origins []OriginState
 	if retainRows {
-		origins = make([]OriginState, 0, len(metadata.GetOriginCutoffs()))
+		origins = make([]OriginState, 0, len(rows))
 	}
-	for i, row := range metadata.GetOriginCutoffs() {
+	for i, row := range rows {
 		if row == nil || len(row.GetOrigin()) != len(hlc.NodeID{}) || row.GetLastSeq() == 0 {
-			return nil, nil, fmt.Errorf("receipt Snapshot origin metadata is invalid")
+			return receiptsnapshot.CausalBounds{}, nil, fmt.Errorf("receipt Snapshot origin metadata is invalid")
 		}
 		var origin hlc.NodeID
 		copy(origin[:], row.GetOrigin())
@@ -904,13 +903,12 @@ func validateReceiptSnapshotWireOrigins(
 			(i != 0 && bytes.Compare(previous[:], origin[:]) >= 0) ||
 			cutoff.Less(last) ||
 			header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] != row.GetLastSeq() {
-			return nil, nil, fmt.Errorf("receipt Snapshot origin metadata is invalid")
+			return receiptsnapshot.CausalBounds{}, nil, fmt.Errorf("receipt Snapshot origin metadata is invalid")
 		}
-		lastByOrigin[origin] = last
 		if retainRows {
 			origins = append(origins, OriginState{Origin: origin, LastSeq: row.GetLastSeq(), LastHLC: last})
 		}
 		previous = origin
 	}
-	return lastByOrigin, origins, nil
+	return receiptsnapshot.NewOrderedCausalBounds(cutoff, rows), origins, nil
 }

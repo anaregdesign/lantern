@@ -175,6 +175,15 @@ Receipt-backed writes retain only the affected ownership evidence, and a native
 selection can carry the topology witness into the replacement generation while
 admitted readers finish on their old cuts.
 
+Native anti-entropy can reserve a finite tail before installation. Its token
+binds the admitted peer and the responder's local position at the Snapshot.
+On claim the responder compares the committed relay tip with the acknowledged
+Tarp witness. It sends every local position through that declared tip and
+finishes with explicit completion on the same private stream. The receiver
+checks the range length and the committed Origin of each applied mutation.
+The reservation borrows no Origin vector. The ordinary live Pump keeps its
+existing portable Origin cursor and same-responder reservation semantics.
+
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
 use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as

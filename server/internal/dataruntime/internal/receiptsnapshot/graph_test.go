@@ -40,7 +40,7 @@ func TestReceiptSnapshotOrderedVertexAndEdgeFloorOverlap(t *testing.T) {
 	older := &pb.HLCTimestamp{WallNs: 1, NodeId: node[:]}
 	newer := &pb.HLCTimestamp{WallNs: 2, NodeId: node[:]}
 	cutoff := hlc.Timestamp{WallNs: 2, NodeID: node}
-	bounds := CausalBounds{cutoff: cutoff, originLast: map[hlc.NodeID]hlc.Timestamp{node: cutoff}}
+	bounds := NewCausalBounds(cutoff, map[hlc.NodeID]hlc.Timestamp{node: cutoff})
 	expired := timestamppb.New(time.Unix(1, 0))
 	vertex := &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: "data:a", Value: &pb.Vertex_Nil{Nil: true}}, Hlc: older}
 	implicit := &pb.SnapshotVertex{Vertex: &pb.Vertex{Key: "data:b", Value: &pb.Vertex_Nil{Nil: true}}}
@@ -102,7 +102,7 @@ func BenchmarkReceiptSnapshotD4Overlap(b *testing.B) {
 		b.Run(fmt.Sprintf("tombstones-%d", n), func(b *testing.B) {
 			node := hlc.NodeID{1}
 			stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
-			bounds := CausalBounds{cutoff: stamp, originLast: map[hlc.NodeID]hlc.Timestamp{node: stamp}}
+			bounds := NewCausalBounds(stamp, map[hlc.NodeID]hlc.Timestamp{node: stamp})
 			wire := &pb.HLCTimestamp{WallNs: 1, NodeId: node[:]}
 			body := make([]*pb.SnapshotResponse, 0, n+max(1, n))
 			for i := range n {
@@ -129,7 +129,7 @@ func BenchmarkReceiptSnapshotOrderedVertexEdgeFloors(b *testing.B) {
 	node := hlc.NodeID{1}
 	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
 	wire := &pb.HLCTimestamp{WallNs: stamp.WallNs, NodeId: node[:]}
-	bounds := CausalBounds{cutoff: stamp, originLast: map[hlc.NodeID]hlc.Timestamp{node: stamp}}
+	bounds := NewCausalBounds(stamp, map[hlc.NodeID]hlc.Timestamp{node: stamp})
 	until := timestamppb.New(time.Unix(2, 0))
 	body := make([]*pb.SnapshotResponse, 0, 4*n)
 	for i := range n {

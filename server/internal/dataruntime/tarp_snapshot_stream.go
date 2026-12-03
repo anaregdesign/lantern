@@ -175,11 +175,10 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return err
 		}
 		cutoff := hlcFromProto(header.CutoffHlc)
-		originLast, _, err := validateReceiptSnapshotWireOrigins(&header, cutoff, false)
+		bounds, _, err = validateReceiptSnapshotWireOrigins(&header, cutoff, false)
 		if err != nil {
 			return err
 		}
-		bounds = receiptsnapshot.NewCausalBounds(cutoff, originLast)
 	}
 	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, s.namespaceFormat, maxFrame, bounds)
 	if ledger != nil {
