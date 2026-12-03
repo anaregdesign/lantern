@@ -18,19 +18,20 @@ func (r *Rows[K, V]) VertexAt(view GenerationRows, key K, now time.Time) (V, boo
 	return r.VertexAtWithReadCharge(view, key, now, nil)
 }
 
-// VertexAtWithReadCharge calls charge with encoded key/value bytes before
-// decoding each stored row. A missing key charges its probe.
+// VertexAtWithReadCharge charges the existing encoded Vertex key and
+// attachment allowance before decoding the application payload. A missing
+// Vertex charges its attachment probe.
 func (r *Rows[K, V]) VertexAtWithReadCharge(view GenerationRows, key K, now time.Time, charge func(int) error) (V, bool, error) {
 	var zero V
-	physical, err := r.vertexKey(view.generation, rowcodec.VertexFamily, key)
-	if err != nil {
+	v, found, err := r.readVertexBytes(view.snapshot, view.generation, key, charge)
+	if err != nil || !found {
 		return zero, false, err
 	}
-	v, found, err := rowcodec.ReadCharged(view.snapshot, physical, func(data []byte) (Vertex[V], error) { return r.decodeVertex(key, data) }, charge)
-	if err != nil || !found || !cache.IsLiveAt(v.Expiration, now) {
+	value, err := r.decodeVertexValue(key, v.Expiration, v.Value)
+	if err != nil || !cache.IsLiveAt(v.Expiration, now) {
 		return zero, false, err
 	}
-	return v.Value, true, nil
+	return value, true, nil
 }
 
 // HasVertexAt checks TTL from the row header without decoding the application

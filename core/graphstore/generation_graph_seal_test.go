@@ -223,10 +223,31 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 		}},
 		{name: "wrong Vertex projection HLC or TTL", tamper: func(gen uint64, w Writer) error {
 			key, err := rows.vertexKey(gen, rowcodec.VertexMetadataFamily, edge.Tail)
-			if err == nil {
-				w.Put(key, rowcodec.AppendMetadata(nil, at.Add(time.Nanosecond), hlc.Timestamp{}))
+			if err != nil {
+				return err
 			}
-			return err
+			data, err := rows.encodeVertex(edge.Tail, Vertex[string]{Value: "finite", Expiration: at.Add(time.Nanosecond)})
+			if err != nil {
+				return err
+			}
+			header, err := encodeVertexHeader(data)
+			if err != nil {
+				return err
+			}
+			w.Put(key, header)
+			return nil
+		}},
+		{name: "changed Vertex attachment retaining its clock size and expiry", tamper: func(gen uint64, w Writer) error {
+			key, err := rows.vertexKey(gen, rowcodec.VertexFamily, edge.Tail)
+			if err != nil {
+				return err
+			}
+			data, err := rows.encodeVertex(edge.Tail, Vertex[string]{Value: "forged", Expiration: at, HLC: stamp})
+			if err != nil {
+				return err
+			}
+			w.Put(key, data)
+			return nil
 		}},
 		{name: "untimed D4", tamper: func(gen uint64, w Writer) error {
 			key, err := rows.floorKey(gen, floor)

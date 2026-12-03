@@ -25,7 +25,7 @@ var (
 )
 
 const manifestKey = "H"
-const manifestFormat = "LGS3"
+const manifestFormat = "LGS4"
 
 const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
 

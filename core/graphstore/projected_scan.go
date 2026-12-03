@@ -25,49 +25,63 @@ func projectedBounds(prefix []byte, lower, upper string) scanBounds {
 	return bounds
 }
 
-// LiveVertexRange performs one ordered Tarp scan. Keys-only consumers inspect
-// the fixed expiration metadata and never decode the application value.
+// LiveVertexRange walks headers in order. Keys-only consumers never read
+// attachments. Value consumers verify both families on the same cut.
 func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse, keysOnly bool, now time.Time) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
 		var zero VertexEntry[K, V]
-		family := rowcodec.VertexFamily
-		if keysOnly {
-			family = rowcodec.VertexMetadataFamily
+		rangeBounds := func(family byte, p []byte) (scanBounds, error) {
+			bounds := projectedBounds(p, lower, upper)
+			if after != nil {
+				cursor, err := r.vertexKey(cut.generation, family, *after)
+				if err != nil {
+					return scanBounds{}, err
+				}
+				bounds = bounds.after(cursor, reverse)
+			}
+			return bounds, nil
 		}
-		p, err := rowcodec.FamilyPrefix(cut.generation, family)
+		if !keysOnly {
+			for row, err := range r.vertexRecordsInBounds(ctx, cut.snapshot, cut.generation, reverse, nil, rangeBounds) {
+				if err != nil {
+					yield(zero, err)
+					return
+				}
+				if !cache.IsLiveAt(row.entry.Vertex.Expiration, now) {
+					continue
+				}
+				vertex, err := r.DecodeVertexBytes(row.entry.Key, row.entry.Vertex)
+				if err != nil {
+					yield(zero, err)
+					return
+				}
+				if !yield(VertexEntry[K, V]{row.entry.Key, vertex}, nil) {
+					return
+				}
+			}
+			return
+		}
+		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.VertexMetadataFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		bounds := projectedBounds(p, lower, upper)
-		if after != nil {
-			cursor, err := r.vertexKey(cut.generation, family, *after)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			bounds = bounds.after(cursor, reverse)
+		bounds, err := rangeBounds(rowcodec.VertexMetadataFamily, p)
+		if err != nil {
+			yield(zero, err)
+			return
 		}
-		scan := cut.snapshot.ScanRange(ctx, bounds.lower, bounds.upper, scanOptions(reverse)...)
-		if keysOnly {
-			scan = projectedEntries(ctx, cut.snapshot, bounds, reverse)
-		}
-		for row, err := range scan {
+		for row, err := range projectedEntries(ctx, cut.snapshot, bounds, reverse) {
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			var v Vertex[V]
-			if keysOnly {
-				v.Expiration, v.HLC, err = parseVertexProjection(row.Value)
-			} else {
-				v.Expiration, v.HLC, err = rowcodec.ParseMetadata(row.Value)
-			}
+			expiration, stamp, err := parseVertexProjection(row.Value)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			if !cache.IsLiveAt(v.Expiration, now) {
+			if !cache.IsLiveAt(expiration, now) {
 				continue
 			}
 			k, err := r.decodeVertexKey(row.Key)
@@ -75,14 +89,7 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lo
 				yield(zero, err)
 				return
 			}
-			if !keysOnly {
-				v.Value, err = r.decodeVertexValue(k, v.Expiration, row.Value[rowcodec.MetadataSize:])
-				if err != nil {
-					yield(zero, err)
-					return
-				}
-			}
-			if !yield(VertexEntry[K, V]{k, v}, nil) {
+			if !yield(VertexEntry[K, V]{k, Vertex[V]{Expiration: expiration, HLC: stamp}}, nil) {
 				return
 			}
 		}
@@ -107,14 +114,14 @@ func (r *Rows[K, V]) decodeVertexKey(raw []byte) (K, error) {
 func (r *Rows[K, V]) VertexKeysRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse bool) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
-		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.VertexFamily)
+		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.VertexMetadataFamily)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
 		bounds := projectedBounds(p, lower, upper)
 		if after != nil {
-			k, err := r.vertexKey(cut.generation, rowcodec.VertexFamily, *after)
+			k, err := r.vertexKey(cut.generation, rowcodec.VertexMetadataFamily, *after)
 			if err != nil {
 				yield(zero, err)
 				return

@@ -3,6 +3,8 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
@@ -20,28 +22,123 @@ type VertexMetadata struct {
 	HLC        hlc.Timestamp
 }
 
-// GetVertexMetadata reports physical presence, including expired rows,
-// without loading the application payload.
+// VertexHeader is the authoritative Vertex row. PayloadDigest commits to the
+// original application bytes in its separate attachment, including an empty
+// attachment for an implicit endpoint.
+type VertexHeader struct {
+	Metadata      VertexMetadata
+	PayloadBytes  uint64
+	PayloadDigest [sha256.Size]byte
+}
+
+const vertexHeaderSize = rowcodec.MetadataSize + 8 + sha256.Size
+
+func encodeVertexHeader(attachment []byte) ([]byte, error) {
+	if _, _, err := rowcodec.ParseMetadata(attachment); err != nil {
+		return nil, err
+	}
+	payload := attachment[rowcodec.MetadataSize:]
+	digest := sha256.Sum256(payload)
+	header := append(make([]byte, 0, vertexHeaderSize), attachment[:rowcodec.MetadataSize]...)
+	header = binary.BigEndian.AppendUint64(header, uint64(len(payload)))
+	return append(header, digest[:]...), nil
+}
+
+func parseVertexHeader(data []byte) (VertexHeader, error) {
+	if len(data) != vertexHeaderSize {
+		return VertexHeader{}, fmt.Errorf("%w: invalid Vertex header size", ErrInvalidRow)
+	}
+	expiration, ts, err := rowcodec.ParseMetadata(data)
+	if err != nil {
+		return VertexHeader{}, err
+	}
+	result := VertexHeader{Metadata: VertexMetadata{Expiration: expiration, HLC: ts}, PayloadBytes: binary.BigEndian.Uint64(data[rowcodec.MetadataSize:])}
+	copy(result.PayloadDigest[:], data[rowcodec.MetadataSize+8:])
+	return result, nil
+}
+
+// GetVertexHeader checks the header and exact attachment key on one snapshot.
+// The index proof does not load or verify the attachment's DATA bytes. A full
+// read validates those bytes against the header before decoding them.
+func (r *Rows[K, V]) GetVertexHeader(ctx context.Context, snap *tarp.Snapshot, gen uint64, key K) (VertexHeader, bool, error) {
+	headerKey, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, key)
+	if err != nil {
+		return VertexHeader{}, false, err
+	}
+	var header VertexHeader
+	data, err := snap.GetContext(ctx, headerKey)
+	found := !errors.Is(err, tarp.ErrNotFound)
+	if found {
+		if err != nil {
+			return VertexHeader{}, false, err
+		}
+		header, err = parseVertexHeader(data)
+		if err != nil {
+			return VertexHeader{}, false, err
+		}
+	}
+	attachmentKey, err := r.vertexKey(gen, rowcodec.VertexFamily, key)
+	if err != nil {
+		return VertexHeader{}, false, err
+	}
+	attached, err := rowExists(ctx, snap, string(attachmentKey))
+	if err != nil {
+		return VertexHeader{}, false, err
+	}
+	if found != attached {
+		return VertexHeader{}, false, fmt.Errorf("%w: unpaired Vertex header and attachment", ErrInvalidRow)
+	}
+	return header, found, nil
+}
+
+// GetVertexMetadata reports the authoritative header's metadata and
+// presence, including expired rows. GetVertexHeader also checks the index
+// for the attached payload.
 func (r *Rows[K, V]) GetVertexMetadata(snap *tarp.Snapshot, gen uint64, key K) (VertexMetadata, bool, error) {
 	return r.readVertexMetadata(snap, gen, key, nil)
 }
 
 func (r *Rows[K, V]) readVertexMetadata(snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexMetadata, bool, error) {
+	header, found, err := r.readVertexHeader(snap, gen, key, charge)
+	return header.Metadata, found, err
+}
+
+func (r *Rows[K, V]) readVertexHeader(snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexHeader, bool, error) {
 	physical, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, key)
 	if err != nil {
-		return VertexMetadata{}, false, err
+		return VertexHeader{}, false, err
 	}
-	return rowcodec.ReadCharged(snap, physical, func(data []byte) (VertexMetadata, error) {
-		expiration, ts, err := parseVertexProjection(data)
-		return VertexMetadata{Expiration: expiration, HLC: ts}, err
-	}, charge)
+	return rowcodec.ReadCharged(snap, physical, parseVertexHeader, charge)
 }
 
 func parseVertexProjection(data []byte) (time.Time, hlc.Timestamp, error) {
-	if len(data) != rowcodec.MetadataSize {
-		return time.Time{}, hlc.Timestamp{}, fmt.Errorf("%w: invalid vertex projection size", ErrInvalidRow)
+	header, err := parseVertexHeader(data)
+	return header.Metadata.Expiration, header.Metadata.HLC, err
+}
+
+func matchVertexAttachment(header VertexHeader, data []byte) (Vertex[[]byte], error) {
+	expiration, ts, err := rowcodec.ParseMetadata(data)
+	if err != nil {
+		return Vertex[[]byte]{}, err
 	}
-	return rowcodec.ParseMetadata(data)
+	payload := data[rowcodec.MetadataSize:]
+	if ts != header.Metadata.HLC || !expiration.Equal(header.Metadata.Expiration) || uint64(len(payload)) != header.PayloadBytes ||
+		sha256.Sum256(payload) != header.PayloadDigest {
+		return Vertex[[]byte]{}, fmt.Errorf("%w: Vertex attachment differs from its header", ErrInvalidRow)
+	}
+	return Vertex[[]byte]{Value: payload, Expiration: header.Metadata.Expiration, HLC: header.Metadata.HLC}, nil
+}
+
+func matchVertexPair(attachment, header tarp.Entry, prefixBytes int) (Vertex[[]byte], error) {
+	if len(attachment.Key) <= prefixBytes || len(header.Key) <= prefixBytes ||
+		!bytes.Equal(attachment.Key[prefixBytes:], header.Key[prefixBytes:]) {
+		return Vertex[[]byte]{}, fmt.Errorf("%w: mismatched Vertex header key", ErrInvalidRow)
+	}
+	proof, err := parseVertexHeader(header.Value)
+	if err != nil {
+		return Vertex[[]byte]{}, err
+	}
+	return matchVertexAttachment(proof, attachment.Value)
 }
 
 // ScanRange reads DATA directly. Use the ordered key iterator and the same
@@ -68,14 +165,14 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 	}
 }
 
-// VerifiedVertexBytes checks the narrow ordered projection against the retained
-// Vertex records, yielding the original application bytes without decoding
-// the payload. Expired records are included.
+// VerifiedVertexBytes checks the ordered headers and attachments, yielding
+// the original application bytes without decoding them. Expired records
+// are included.
 func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[VertexEntry[K, []byte], error] {
 	return r.VerifiedVertexBytesMatching(ctx, snap, gen, nil)
 }
 
-// VerifiedVertexBytesMatching verifies selected Vertex primary and projection
+// VerifiedVertexBytesMatching verifies selected Vertex headers and attachments
 // rows in physical key order. A caller supplying includes owns the applied
 // key set and must keep it stable across both scans. Unselected rows contribute
 // no values or proof of presence to the result.
@@ -99,6 +196,21 @@ func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snaps
 }
 
 func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[verifiedVertexRecord[K], error] {
+	return r.vertexRecordsInBounds(ctx, snap, gen, false, includes, func(family byte, prefix []byte) (scanBounds, error) {
+		if family == rowcodec.VertexFamily {
+			if err := verifyGraphFamilyBounds(ctx, snap, gen, prefix); err != nil {
+				return scanBounds{}, err
+			}
+		}
+		return prefixBounds(prefix), nil
+	})
+}
+
+// Scan each family once on the same snapshot. Keeping the narrow header as
+// the pulled iterator avoids holding two large payloads while advancing it.
+func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
+	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error),
+) iter.Seq2[verifiedVertexRecord[K], error] {
 	return func(yield func(verifiedVertexRecord[K], error) bool) {
 		var zero verifiedVertexRecord[K]
 		first, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexFamily)
@@ -111,15 +223,21 @@ func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *ta
 			yield(zero, err)
 			return
 		}
-		if err := verifyGraphFamilyBounds(ctx, snap, gen, first); err != nil {
+		vertices, err := bounds(rowcodec.VertexFamily, first)
+		if err != nil {
 			yield(zero, err)
 			return
 		}
-		vertices, metadata := prefixBounds(first), prefixBounds(projection)
-		metadataRows := r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper), includes)
+		metadata, err := bounds(rowcodec.VertexMetadataFamily, projection)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		options := scanOptions(reverse)
+		metadataRows := r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper, options...), includes)
 		next, stop := iter.Pull2(metadataRows)
 		defer stop()
-		for row, err := range snap.ScanRange(ctx, vertices.lower, vertices.upper) {
+		for row, err := range snap.ScanRange(ctx, vertices.lower, vertices.upper, options...) {
 			if err != nil {
 				yield(zero, err)
 				return
@@ -141,18 +259,13 @@ func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *ta
 				yield(zero, fmt.Errorf("%w: missing vertex projection", ErrInvalidRow))
 				return
 			}
-			expiry, ts, err := rowcodec.ParseMetadata(row.Value)
+			vertex, err := matchVertexPair(row, meta, len(first))
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			encodedKey := row.Key[len(first):]
-			if !bytes.Equal(encodedKey, meta.Key[len(projection):]) || !bytes.Equal(row.Value[:rowcodec.MetadataSize], meta.Value) {
-				yield(zero, fmt.Errorf("%w: mismatched vertex projection", ErrInvalidRow))
-				return
-			}
-			if !yield(verifiedVertexRecord[K]{encodedKey, VertexEntry[K, []byte]{
-				Key: k, Vertex: Vertex[[]byte]{Value: row.Value[rowcodec.MetadataSize:], Expiration: expiry, HLC: ts},
+			if !yield(verifiedVertexRecord[K]{row.Key[len(first):], VertexEntry[K, []byte]{
+				Key: k, Vertex: vertex,
 			}}, nil) {
 				return
 			}

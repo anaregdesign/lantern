@@ -9,6 +9,11 @@ to ordered row lookups, scans, and edits.
 - The row codec defines the physical key, timestamp, expiration, and ordered
   Source fields. The typed row APIs supply the logical keys and values.
   [Row codec](internal/rowcodec/)
+- A `LGS4` Vertex header owns expiration, HLC and the size and SHA-256 of its
+  separate application payload. Both rows share a transaction and key
+  identity. A checked header lookup proves the attached key exists on the
+  same cut. Full reads and staged or startup recovery also hash the attachment
+  and validate its application codec.
 - Oversized atomic updates consume rewindable, coalesced row runs.
   GraphStore holds the write gate through staging and publication and
   owns the outcome of each commit. [Row runs](internal/rowrun/)

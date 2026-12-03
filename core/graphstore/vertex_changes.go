@@ -1,15 +1,14 @@
 package graphstore
 
 import (
-	"bytes"
 	"context"
-	"errors"
+	"encoding/binary"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
-// TrackVertexWrites observes writes to the authoritative Vertex row family.
+// TrackVertexWrites observes the encoded Vertex postimages for Search.
 // The callback receives the logical identity, whether the row differs from
 // the pinned preimage, and a borrowed encoded value (nil on Delete). It must
 // not publish anything, because a caller may repeat the same batch plan.
@@ -53,34 +52,43 @@ func (w *VertexWriteTracker[K, V]) observe(key, value []byte) {
 		w.err = err
 		return
 	}
-	w.err = w.observeVertex(k, key, value)
+	var header []byte
+	if value != nil {
+		header, err = encodeVertexHeader(value)
+		if err != nil {
+			w.err = err
+			return
+		}
+	}
+	w.err = w.observeVertex(k, binary.BigEndian.Uint64(key[1:9]), value, header)
 }
 
 // A typed Vertex writer already owns the identity and both physical rows.
 // Observe its postimage once and let it write directly to the batch. A writer
 // with different codecs, or a raw stager, stays on the physical-key adapter.
-func (r *Rows[K, V]) vertexWriter(b Writer, k K, key, value []byte) (Writer, error) {
+func (r *Rows[K, V]) vertexWriter(b Writer, k K, gen uint64, value, header []byte) (Writer, error) {
 	if w, ok := b.(*VertexWriteTracker[K, V]); ok && w.rows == r {
 		if w.err == nil {
-			w.err = w.observeVertex(k, key, value)
+			w.err = w.observeVertex(k, gen, value, header)
 		}
 		return w.Writer, w.err
 	}
 	return b, nil
 }
 
-func (w *VertexWriteTracker[K, V]) observeVertex(k K, key, value []byte) error {
-	old, err := w.preimage.GetContext(w.ctx, key)
-	var changed bool
-	switch {
-	case err == nil:
-		changed = value == nil || !bytes.Equal(old, value)
-	case errors.Is(err, tarp.ErrNotFound):
-		changed = value != nil
-	default:
+func (w *VertexWriteTracker[K, V]) observeVertex(k K, gen uint64, value, header []byte) error {
+	old, found, err := w.rows.GetVertexHeader(w.ctx, w.preimage, gen, k)
+	if err != nil {
 		return err
 	}
-	return w.visit(k, changed, value)
+	if header == nil {
+		return w.visit(k, found, nil)
+	}
+	next, err := parseVertexHeader(header)
+	if err != nil {
+		return err
+	}
+	return w.visit(k, !found || old != next, value)
 }
 
 func (w *VertexWriteTracker[K, V]) Err() error { return w.err }

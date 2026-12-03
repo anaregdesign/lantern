@@ -92,7 +92,7 @@ func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
 	}
 	m := manifest{node: hlc.NodeID{3}, active: 1, allocated: 1}
 	old := m.encode()
-	copy(old[:4], "LGS2")
+	copy(old[:4], "LGS3")
 	var batch tarp.WriteBatch
 	batch.Put([]byte(manifestKey), old)
 	batch.Put(generationMarker(1), nil)
@@ -109,7 +109,7 @@ func TestDBRejectsEarlierGraphFormatBeforeWriting(t *testing.T) {
 	}
 	for _, open := range []func(context.Context, string, hlc.NodeID) (*DB, error){Open, OpenExisting} {
 		if _, err := open(ctx, dir, m.node); !errors.Is(err, ErrInvalidManifest) {
-			t.Fatalf("opened LGS2 format: %v", err)
+			t.Fatalf("opened LGS3 format: %v", err)
 		}
 	}
 	raw, err = tarp.OpenExisting(ctx, dir, tarp.Options{MaxRecordBytes: maxRecordBytes})

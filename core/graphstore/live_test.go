@@ -267,8 +267,8 @@ func TestVertexLivenessChargesPinnedMetadata(t *testing.T) {
 			size int
 			live bool
 		}{
-			{active, key, rowcodec.MetadataSize, true},
-			{staged, key, rowcodec.MetadataSize, false},
+			{active, key, vertexHeaderSize, true},
+			{staged, key, vertexHeaderSize, false},
 			{active, "missing", 0, false},
 		} {
 			physical, err := rows.vertexKey(tc.cut.ID(), rowcodec.VertexMetadataFamily, tc.key)
