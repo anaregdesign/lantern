@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -143,6 +146,113 @@ func TestCreateEdgesGraphOnlyPublishesOriginalOutcomesAndKeepsOldPin(t *testing.
 		return nil
 	}); err != nil || !durable {
 		t.Fatalf("Create did not publish its original WAL outcome = %t/%v", durable, err)
+	}
+}
+
+func TestCreateEdgesWaitsForDiskSearchCutBeforeStaging(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	service := runtime.Executor()
+	api := service.Public()
+	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "tail"}, {Key: "head"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	relay := runtime.tarp
+	projecting, projectRelease := make(chan struct{}), make(chan struct{})
+	markProjecting := sync.OnceFunc(func() { close(projecting) })
+	releaseProject := sync.OnceFunc(func() { close(projectRelease) })
+	defer releaseProject()
+	config := tarpSearchStartup{
+		corpus: "vertices", fingerprint: "create-cut/v1",
+		analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+		project: func(_ string, v *pb.Vertex) search.Document {
+			if v.GetString_() == "selector" {
+				markProjecting()
+				<-projectRelease
+			}
+			return search.Text(v.GetString_())
+		},
+	}
+	id, err := relay.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Build the journal entry before selecting the proposed base, so only
+	// incremental Search projection can pause the actual maintenance writer.
+	if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "projection", Value: &pb.Vertex_String_{String_: "selector"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	relay.diskAdmission = true
+	reader := relay.diskSearch
+	before := relay.db.CommittedRevision()
+	advanced := make(chan error, 1)
+	go func() {
+		ref, retry, err := reader.advance(ctx, relay.db, derived, id, config.analyzer, config.scorer, search.Budget{})
+		if err == nil && (ref.ID != id || retry != nil) {
+			err = errTarpSearchCut
+		}
+		advanced <- err
+	}()
+	select {
+	case <-projecting:
+	case err := <-advanced:
+		t.Fatalf("Search exited before advancing its selector: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	request := &pb.CreateEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}}
+	startCreate := func(ctx context.Context) (<-chan *pb.CreateEdgeResponse, <-chan error) {
+		t.Helper()
+		observed := &searchAdmissionObservedContext{Context: ctx, waiting: make(chan struct{})}
+		response, done := make(chan *pb.CreateEdgeResponse, 1), make(chan error, 1)
+		go func() {
+			reply, err := api.CreateEdge(observed, request)
+			response <- reply
+			done <- err
+		}()
+		select {
+		case <-observed.waiting:
+		case err := <-done:
+			t.Fatalf("Create returned before the Search writer released its cut: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return response, done
+	}
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	_, refused := startCreate(waitCtx)
+	cancelWait()
+	if err := <-refused; connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("Create canceled during Search admission: %v", err)
+	}
+	if got := relay.db.CommittedRevision(); got != before {
+		t.Fatalf("canceled Create advanced Graph revision: %d to %d", before, got)
+	}
+	reply, created := startCreate(ctx)
+	releaseProject()
+	if err := <-advanced; err != nil {
+		t.Fatalf("Search selector commit: %v", err)
+	}
+	if err := <-created; err != nil {
+		t.Fatal(err)
+	}
+	if got := (<-reply).GetOutcome(); got != pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
+		t.Fatalf("Create after Search selector commit: %v", got)
+	}
+	if got := relay.db.CommittedRevision(); got != before+2 {
+		t.Fatalf("expected one Search and one Create revision: %d to %d", before, got)
 	}
 }
 

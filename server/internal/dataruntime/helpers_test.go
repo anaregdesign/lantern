@@ -72,6 +72,17 @@ func (o *publicationReleaseObserver) OnPublicationGate(category string, _, _, _ 
 	}
 }
 
+type searchAdmissionObservedContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *searchAdmissionObservedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 func holdTestSearchPublication(t *testing.T, ctx context.Context, reader *tarpDiskSearchReader) func() {
 	t.Helper()
 	entered, release := make(chan struct{}), make(chan struct{})

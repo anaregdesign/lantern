@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -145,7 +146,32 @@ func TestTarpSearchReclaimBatchesWholeCoveredSequences(t *testing.T) {
 			t.Fatalf("maxRows=%d: next=%d, rows=%d, err=%v", tc.rows, next, batch.Len(), err)
 		}
 	}
-	if err := reclaimTarpSearchChanges(ctx, db, ref); err != nil {
+	reader := &tarpDiskSearchReader{}
+	release, err := reader.holdAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	observed := &searchAdmissionObservedContext{Context: waitCtx, waiting: make(chan struct{})}
+	reclaimed := make(chan error, 1)
+	go func() { reclaimed <- reader.reclaimChanges(observed, db, ref) }()
+	select {
+	case <-observed.waiting:
+		cancel()
+		if err := <-reclaimed; !errors.Is(err, context.Canceled) {
+			t.Errorf("reclaim waiting behind a graph stage: %v", err)
+		}
+	case err := <-reclaimed:
+		t.Errorf("reclaim wrote without Search admission: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Error("reclaim did not reach the Search admission gate")
+	}
+	release()
+	if got := db.CommittedRevision(); got != before.Revision {
+		t.Fatalf("canceled reclamation advanced Graph revision: %d to %d", before.Revision, got)
+	}
+	if err := reader.reclaimChanges(ctx, db, ref); err != nil {
 		t.Fatal(err)
 	}
 	after, err := db.Read()

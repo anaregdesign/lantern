@@ -165,17 +165,22 @@ func openSelectedTarpSearchBase(ctx context.Context, graph *graphstore.ReadView,
 	return index, nil
 }
 
-// reclaimTarpSearchChanges removes coverable changes after Graph durably
+// reclaimChanges removes coverable changes after Graph durably
 // selects their replacement base. Older already-pinned Graph snapshots keep
-// their keys through Tarp's normal isolation.
-func reclaimTarpSearchChanges(ctx context.Context, graph *graphstore.DB, activated tarpSearchBaseRef) error {
+// their keys through Tarp's normal isolation. Each writer turn borrows the
+// same admission as base selection and yields it between bounded batches.
+func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *graphstore.DB, activated tarpSearchBaseRef) error {
 	expected, err := json.Marshal(activated)
 	if err != nil {
 		return err
 	}
 	for {
+		release, err := reader.holdAdmission(ctx)
+		if err != nil {
+			return err
+		}
 		done := false
-		err := graph.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		err = graph.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
 			selected, err := snapshot.GetContext(ctx, tarpServiceKey(gen, tarpSearchBase))
 			if err != nil {
 				return err
@@ -203,6 +208,7 @@ func reclaimTarpSearchChanges(ctx context.Context, graph *graphstore.DB, activat
 			done = cut.first > activated.Source.Sequence
 			return ctx.Err()
 		})
+		release()
 		if err != nil || done {
 			return err
 		}

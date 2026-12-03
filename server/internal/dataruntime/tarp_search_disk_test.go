@@ -332,7 +332,7 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	if err != nil || retry != nil {
 		t.Fatalf("advance retry=%+v err=%v", retry, err)
 	}
-	if err := reclaimTarpSearchChanges(ctx, runtime.GraphStore(), published); err != nil {
+	if err := runtime.tarp.diskSearch.reclaimChanges(ctx, runtime.GraphStore(), published); err != nil {
 		t.Fatal(err)
 	}
 	advanced, err := runtime.GraphStore().Read()

@@ -188,7 +188,13 @@ func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView
 		return nil, err
 	}
 	// A true incoming graph replacement omitted the local Search source.
-	// Initialize a new epoch from the currently committed Graph relay.
+	// Initialize a new epoch from the currently committed Graph relay. Borrow
+	// the same admission as base selection because this advances Graph revision.
+	release, err := w.relay.diskSearch.holdAdmission(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if err := w.relay.ensureTarpSearchSource(ctx); err != nil {
 		return nil, err
 	}
@@ -214,7 +220,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			w.advanceRetry = nil
 			slog.Info("Tarp Search resumed committed advance", "base_id", retry.after.ID,
 				"previous_sequence", retry.before.Source.Sequence, "selected_sequence", retry.after.Source.Sequence)
-			return reclaimTarpSearchChanges(ctx, w.relay.db, retry.after)
+			return w.relay.diskSearch.reclaimChanges(ctx, w.relay.db, retry.after)
 		}
 		if ctx.Err() != nil || errors.Is(err, tarp.ErrUnhealthy) ||
 			(!errors.Is(err, errTarpSearchCut) && !errors.Is(err, search.ErrBudgetExceeded)) {
@@ -270,7 +276,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if input.changeCut.first <= ref.Source.Sequence {
 		// Reclamation may have stopped at the previous attempt deadline.
 		// Retry it even if no new graph change or deadline will advance B.
-		if err := reclaimTarpSearchChanges(ctx, w.relay.db, ref); err != nil {
+		if err := reader.reclaimChanges(ctx, w.relay.db, ref); err != nil {
 			return err
 		}
 	}
@@ -281,7 +287,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	}
 	if err == nil {
 		if published.ID != 0 {
-			if err := reclaimTarpSearchChanges(ctx, w.relay.db, published); err != nil {
+			if err := reader.reclaimChanges(ctx, w.relay.db, published); err != nil {
 				return err
 			}
 		}
@@ -448,5 +454,5 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadVi
 	}); err != nil {
 		return err
 	}
-	return reclaimTarpSearchChanges(ctx, w.relay.db, ref)
+	return reader.reclaimChanges(ctx, w.relay.db, ref)
 }
