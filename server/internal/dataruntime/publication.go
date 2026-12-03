@@ -424,7 +424,10 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			if prepared != nil {
 				if initial != nil && initial.supersedesAdds {
 					owners, covered := s.coveredSnapshotAddRepairs(func(origin hlc.NodeID, seq uint64, stamp hlc.Timestamp) bool {
-						return prepared.watermarks != nil && prepared.origins[origin].seq >= seq && !prepared.watermarks.stamp.Less(stamp)
+						// An unpublished next sequence must be covered by an
+						// actual advance from the committed durable origin row.
+						advance := prepared.origins.advances[origin]
+						return prepared.watermarks != nil && advance.seq >= seq && !prepared.watermarks.stamp.Less(stamp)
 					})
 					if !covered || !maps.Equal(owners, initial.pendingAdds) ||
 						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {

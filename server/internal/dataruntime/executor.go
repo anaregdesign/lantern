@@ -636,9 +636,13 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 		}
 		validated = append(validated, snapshotOriginCutoff{origin: origin, seq: seq})
 	}
+	tarpSnapshot := s.runtime != nil && s.runtime.tarp != nil
+	var watermarks *graphSnapshotWatermarks
+	if tarpSnapshot {
+		watermarks = newGraphSnapshotWatermarks(validated, ts)
+	}
 	s.replicationCutMu.Lock()
 	defer s.replicationCutMu.Unlock()
-	tarpSnapshot := s.runtime != nil && s.runtime.tarp != nil
 	if s.pendingLocalMutation != nil {
 		local := s.clock.NodeID()
 		for _, item := range validated {
@@ -657,7 +661,7 @@ func (s *Executor) ApplySnapshotWatermarks(cutoffs map[string]uint64, ts hlc.Tim
 				return errors.New("Tarp snapshot cutoff has no valid timestamp")
 			}
 		}
-		attempt.watermarks = &graphSnapshotWatermarks{cutoffs: validated, stamp: ts}
+		attempt.watermarks = watermarks
 		return nil
 	}
 	for _, item := range validated {

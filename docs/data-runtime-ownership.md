@@ -70,6 +70,13 @@ Snapshot-read latch -> checked publication gate. Recheck original authority and
 context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
+Graph-only Snapshot stages its origin union by merging the incoming cutoffs
+with ordered origin rows from the reserved active Tarp cut. Two fixed-size
+row buffers bound its row workspace, and only actual frontier advances retain
+undo state. The serving origin tracker stages those advances before selector
+publication and releases them in the Log boundary callback. A refused selector
+restores the tracker to its prior values. Old readers retain their original pin.
+
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
 shared committed fallback. Never replace pointer proof with numeric generation
