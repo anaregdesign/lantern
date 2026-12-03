@@ -84,6 +84,15 @@ func TestStagedGraphSealSharesRestoreValidation(t *testing.T) {
 }
 
 func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
+	for _, certified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("certified=%t", certified), func(t *testing.T) {
+			testServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t, certified)
+		})
+	}
+}
+
+func testServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T, certified bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -102,6 +111,7 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: k}
 	}
 	tombstone := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key(2)}
+	expiredTombstone := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key(3)}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for i := range wave {
 			if err := rows.PutVertex(w, gen, key(i), graphstore.Vertex[string]{Value: "elapsed", Expiration: at, HLC: stamp}); err != nil {
@@ -114,9 +124,15 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 			rows.PutFloor(w, gen, barrier(key(0)), graphstore.Floor{HLC: low}),
 			rows.PutFloor(w, gen, barrier(key(1)), graphstore.Floor{HLC: high}),
 			rows.PutFloor(w, gen, tombstone, graphstore.Floor{HLC: stamp, Expiration: at.Add(time.Hour)}),
+			rows.PutFloor(w, gen, expiredTombstone, graphstore.Floor{HLC: stamp, Expiration: at}),
 		)
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if certified {
+		if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	old, err := db.Read()
@@ -140,6 +156,11 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 			graph.CausalMetadataStats().VertexEntries != 4 || !graph.storage.recoveryVertexFloorsPending {
 			t.Fatalf("validation retained synthetic floors: barriers=%d, stats=%+v", count, graph.CausalMetadataStats())
 		}
+		if certified && (!graph.durableVertexTombstones.active || graph.durableVertexTombstones.count != 1 ||
+			graph.vertexTombstoneDeadlines.entries != nil || graph.vertexTombstoneDeadlines.positions != nil ||
+			graph.storage.recoveryVertexTombstones != nil) {
+			t.Fatal("certified private startup built a D4 heap or retained its borrowed cut")
+		}
 	}
 	checkPending()
 	canceled, cancel := context.WithCancel(ctx)
@@ -159,7 +180,21 @@ func TestServingRestoreInstallsOnlyCommittedVertexExpiryFloors(t *testing.T) {
 	if graph.vertexCausalBarriers != nil || graph.vertexBarrierEdits != nil {
 		t.Fatal("startup retained settled floors in the applied maps")
 	}
+	if certified {
+		if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !graph.AppliedVertexTombstoneWitness().Certified() || graph.vertexTombstoneDeadlines.Len() != 0 {
+			t.Fatal("owned startup reinstated per-row D4 state")
+		}
+	}
+	if floor, found, err := rows.GetFloor(old.Snapshot, old.Generation, expiredTombstone); err != nil || !found || !floor.Expiration.Equal(at) {
+		t.Fatalf("startup reclamation changed the old D4 pin: %+v/%t/%v", floor, found, err)
+	}
 	if err := db.WithReadView(func(active *graphstore.ReadView) error {
+		if _, found, err := rows.GetFloor(active.Snapshot, active.Generation, expiredTombstone); err != nil || found {
+			t.Fatalf("startup preserved the elapsed physical D4: %t/%v", found, err)
+		}
 		for i := range wave {
 			want := stamp
 			if i == 1 {
@@ -879,6 +914,15 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 }
 
 func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
+	for _, profile := range []string{"unmarked", "certified", "elapsed"} {
+		t.Run(profile, func(t *testing.T) {
+			testRestoreStorageProjectionFromHiddenCut(t, profile)
+		})
+	}
+}
+
+func testRestoreStorageProjectionFromHiddenCut(t *testing.T, profile string) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -924,10 +968,42 @@ func TestRestoreStorageProjectionFromHiddenCut(t *testing.T) {
 	if err := target.BuildTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
+	at := time.Now()
+	if profile != "unmarked" {
+		if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+			key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "same"}
+			if err := rows.PutFloor(w, gen, key, graphstore.Floor{HLC: floor, Expiration: at.Add(time.Hour)}); err != nil {
+				return err
+			}
+			if profile == "elapsed" {
+				key.Key = "elapsed-floor"
+				return rows.PutFloor(w, gen, key, graphstore.Floor{HLC: floor, Expiration: at})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
 	candidate.EnableSearchIndex(textExtract, compareStringID)
-	if err := candidate.RestoreStagedStorage(ctx, rows, target, time.Now()); err != nil {
+	if err := candidate.RestoreStagedStorage(ctx, rows, target, at); err != nil {
 		t.Fatal(err)
+	}
+	switch profile {
+	case "certified":
+		if !candidate.durableVertexTombstones.active || candidate.durableVertexTombstones.count != 1 ||
+			candidate.vertexTombstoneDeadlines.entries != nil || candidate.vertexTombstoneDeadlines.positions != nil ||
+			!candidate.CausalMetadataStats().OldestVertexRetentionDeadline.Equal(at.Add(time.Hour)) {
+			t.Fatal("normalized hidden restore built resident D4 entries")
+		}
+	case "elapsed":
+		if candidate.durableVertexTombstones.active || !candidate.storage.materializedVertexFloors.tombstones ||
+			candidate.vertexTombstoneDeadlines.Len() != 1 || len(candidate.vertexTombstones) != 1 {
+			t.Fatal("elapsed hidden D4 did not retain the private normalized image")
+		}
 	}
 	if results := candidate.SearchVertices("hidden", 3, ""); len(results) != 1 || results[0].ID != "same" {
 		t.Fatalf("hidden Search results = %+v", results)

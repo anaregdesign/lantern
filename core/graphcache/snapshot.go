@@ -209,7 +209,7 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 			if !live {
 				continue
 			}
-			if view == nil && c.readsSettledVertexTombstones() && c.vertexTombstoneCountLocked() != 0 {
+			if view == nil && c.readsSettledVertexTombstones() && (c.durableVertexTombstones.active || c.vertexTombstoneCountLocked() != 0) {
 				view, err = c.storage.read()
 				if err != nil {
 					return false, c.storage.fence(err)
@@ -238,13 +238,12 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 		wantCount++
 	}
 	var vertices int
-	c.rangeVertexTombstoneDeadlinesLocked(func(_ S, deadline time.Time) bool {
+	if err := c.rangeVertexTombstoneDeadlinesLocked(ctx, view, func(_ S, deadline time.Time) error {
 		if now.Before(deadline) {
 			vertices++
 		}
-		return ctx.Err() == nil
-	})
-	if err := ctx.Err(); err != nil {
+		return ctx.Err()
+	}); err != nil {
 		return false, err
 	}
 	edges, err := countLiveSnapshotTombstones(ctx, c.edgeTombstones, now)

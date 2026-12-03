@@ -104,4 +104,8 @@ func TestDurableVertexTombstoneMinimumAndCapacityFollowAppliedOverlay(t *testing
 	if got := c.CausalMetadataStats(); got != stats {
 		t.Fatalf("sampling Stats accessed the closed database: %+v -> %+v", stats, got)
 	}
+	empty := func(func(graphstore.FloorEntry[string], error) bool) {}
+	if match, err := c.MatchesUniqueReplicationTombstones(ctx, empty); match || err == nil {
+		t.Fatalf("unreadable D4 rows proved an empty Snapshot: %t/%v", match, err)
+	}
 }

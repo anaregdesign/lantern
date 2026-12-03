@@ -287,6 +287,18 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
 		c.vertexDeadlinesOwnMembership = true
+		oldest, certified, err := recovery.OldestVertexTombstoneDeadline(ctx)
+		if err != nil {
+			return err
+		}
+		// Startup reclaims pre-existing elapsed rows before admission. A
+		// hidden candidate that still contains an elapsed D4 instead owns a
+		// normalized materialized image until its physical rows are selected.
+		if certified && (startup || oldest.IsZero() || oldest.After(now)) {
+			c.durableVertexTombstones.active = true
+			c.storage.recoveryVertexTombstones = &recovery
+			defer func() { c.storage.recoveryVertexTombstones = nil }()
+		}
 	}
 	if err := c.restoreStorageEdges(ctx, recovery, now, mode&restoreStorageGraphOnlySnapshot != 0); err != nil {
 		return err
@@ -302,6 +314,11 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 				if kind == graphstore.VertexTombstone && c.storage.expectedGeneration != 0 {
 					unnormalizedHiddenD4 = true
 				}
+				continue
+			}
+			if kind == graphstore.VertexTombstone && c.durableVertexTombstones.active {
+				c.setVertexTombstoneDeadlineLocked(entry.Key.Key, time.Time{}, entry.Floor.Expiration, true)
+				c.updateVertexCausalIdentityLocked(entry.Key.Key, false, true)
 				continue
 			}
 			c.restoreStorageFloor(entry.Key, entry.Floor, now)
@@ -321,7 +338,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 			}
 		}
 	}
-	return recovery.VisitSizedVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], payloadSize int, hasBarrier bool) error {
+	err := recovery.VisitSizedVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], payloadSize int, hasBarrier bool) error {
 		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
@@ -370,6 +387,7 @@ func (c *GraphCache[S, T]) restoreStorageRows(ctx context.Context, recovery grap
 		c.installSettledVertexBarrierLocked(entry.Key.Key, hlc.Timestamp{}, entry.Floor.HLC, false)
 		return nil
 	})
+	return errors.Join(err, c.StorageError())
 }
 
 func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time, keepEmptyEdges bool) error {

@@ -63,6 +63,9 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 			}
 			return err
 		}
+		if err := c.StorageError(); err != nil {
+			return err
+		}
 		c.storage.recoveryExpired = false
 		c.storage.recoveryVertexFloorsPending = false
 	}
@@ -203,20 +206,19 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 	}
 	const floorChunkRows = 128
 	var vertexFloors []graphstore.FloorKey[S]
-	var floorErr error
-	c.rangeVertexTombstoneDeadlinesLocked(func(key S, deadline time.Time) bool {
+	if err := c.rangeVertexTombstoneDeadlinesLocked(ctx, nil, func(key S, deadline time.Time) error {
 		if cache.IsLiveAt(deadline, now) {
-			return true
+			return ctx.Err()
 		}
 		vertexFloors = append(vertexFloors, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: key})
 		if len(vertexFloors) == floorChunkRows {
-			floorErr = apply(StorageKeys[S]{}, vertexFloors)
+			err := apply(StorageKeys[S]{}, vertexFloors)
 			vertexFloors = vertexFloors[:0]
+			return err
 		}
-		return floorErr == nil
-	})
-	if floorErr != nil {
-		return floorErr
+		return ctx.Err()
+	}); err != nil {
+		return err
 	}
 	if len(vertexFloors) != 0 {
 		if err := apply(StorageKeys[S]{}, vertexFloors); err != nil {

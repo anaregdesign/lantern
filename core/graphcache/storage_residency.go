@@ -31,6 +31,9 @@ type storageResidency[S comparable, T any] struct {
 	vertexD4           atomic.Pointer[graphstore.VertexTombstoneWitness]
 	recoveryAt         time.Time
 	recoveryExpired    bool
+
+	// Borrows the exact private restoration cut until the row walk returns.
+	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
 	// Count the applied physical Vertex set independently of payload residency.
 	// The graph lock covers its mutation, rollback and whole-state replacement.
 	vertexCount int
