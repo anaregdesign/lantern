@@ -4695,9 +4695,8 @@ func TestGraphOnlyOrdinaryAddAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	if err != nil || result.GetEffectiveWeight() != 7 {
 		t.Fatalf("ordinary Add after exact repair = %v/%v", result, err)
 	}
-	if descriptors := rt.graph.SnapshotVertices(); len(descriptors) != 1 || descriptors[0].Key != physical(finite) ||
-		!descriptors[0].Expiration.Equal(deadline) {
-		t.Fatalf("ordinary Add lost the existing finite descriptor policy: %+v", descriptors)
+	if descriptors := rt.graph.SnapshotVertices(); len(descriptors) != 0 {
+		t.Fatalf("ordinary Add retained finite connected descriptors after acknowledgement: %+v", descriptors)
 	}
 	assertVertex(old)
 	assertVertex(afterRepair)
@@ -5779,7 +5778,7 @@ func TestGraphOnlyFiniteEndpointsSettleAfterAcknowledgement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer old.Close()
+				defer func() { _ = old.Close() }()
 				vertexCount := rt.graph.VertexCount()
 				if trial.elapsed {
 					time.Sleep(time.Minute)
@@ -5953,7 +5952,7 @@ func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer old.Close()
+				defer func() { _ = old.Close() }()
 				edge := graphstore.EdgeKey[string]{Tail: physicalEndpoint, Head: physicalHead}
 				origins := [2]hlc.NodeID{{3}, {4}}
 				ids := [2]graphcache.ContribID{{5}, {6}}
@@ -6065,7 +6064,7 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer old.Close()
+				defer func() { _ = old.Close() }()
 				checkPoint := func(key string, value string) {
 					t.Helper()
 					var found bool
@@ -6152,7 +6151,7 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer beforePut.Close()
+				defer func() { _ = beforePut.Close() }()
 				if _, found, err := rows.GetEdge(beforePut.Snapshot, beforePut.Generation, oldEdge); err != nil || found == resetFirst {
 					t.Fatalf("intermediate reset header = %t/%v", found, err)
 				}

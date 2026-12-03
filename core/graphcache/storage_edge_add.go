@@ -399,9 +399,9 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				}
 				prior := vertexPreimages[endpoint]
 				if prior.connected != nil || prior.physicalDegree != nil && prior.meta.Expiration.IsZero() {
-					// The mixed writer rechecks this permanent endpoint
-					// on the same lineage. Its new bucket can leave the
-					// descriptor omitted, including for first incidence.
+					// The mixed writer rechecks the omitted endpoint on
+					// the same lineage. It can also keep a permanent
+					// descriptor omitted through first incidence.
 					continue
 				}
 				kind := c.appliedVertexSlotLocked(endpoint).kind

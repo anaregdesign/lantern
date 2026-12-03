@@ -279,8 +279,19 @@ func (c *GraphCache[S, T]) readMixedTopologyVertexPreimageLocked(ctx context.Con
 	if applied == (graphstore.TopologyDegree{}) {
 		return entry, nil
 	}
-	if !c.storage.omitsPermanentConnectedVertices || !entry.meta.Expiration.IsZero() {
+	finite := !entry.meta.Expiration.IsZero()
+	if !c.storage.omitsPermanentConnectedVertices {
 		return storedVertexBefore{}, fmt.Errorf("%w: ineligible omitted connected Vertex descriptor", graphstore.ErrInvalidRow)
+	}
+	if finite {
+		if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, protected != 0, false); err != nil {
+			return storedVertexBefore{}, err
+		}
+		// The mixed writer borrows the same header, attachment and physical
+		// degree even when an untouched finite endpoint gains another Edge.
+		entry.connected = &storedConnectedVertexPreimage{degree: physical, payload: storedVertexPayloadIdentity{
+			digest: header.PayloadDigest, bytes: header.PayloadBytes,
+		}}
 	}
 	if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
 		return storedVertexBefore{}, err
