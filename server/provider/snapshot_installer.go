@@ -20,10 +20,10 @@ const (
 	receiptSnapshotInstallerMaxGraphFrames         = 1 << 20
 )
 
-// SnapshotInstallerSelection owns the one format policy and installer shared
-// by Pump and anti-entropy in both graph-only and durable modes.
+// SnapshotInstallerSelection owns the shared outbound receive slot and the
+// format policy used by both replication workers.
 type SnapshotInstallerSelection struct {
-	installer replication.SnapshotInstaller
+	receiver *replication.PeerSnapshotReceiver
 }
 
 func NewSnapshotInstallerSelection(
@@ -50,9 +50,8 @@ func NewSnapshotInstallerSelection(
 		if runtime.ReceiptsEnabled() {
 			return nil, errors.New("graph-only Snapshot installer selection received a durable runtime")
 		}
-		return &SnapshotInstallerSelection{
-			installer: replication.NewStoredGraphOnlySnapshotInstaller(primary, runtime.GraphCache(), primary, graphSpool),
-		}, nil
+		installer := replication.NewStoredGraphOnlySnapshotInstaller(primary, runtime.GraphCache(), primary, graphSpool)
+		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
 	case ReceiptModeFresh, ReceiptModeRestart:
 		if !runtime.ReceiptsEnabled() {
 			return nil, errors.New("receipt Snapshot installer selection received a graph-only runtime")
@@ -96,12 +95,12 @@ func NewSnapshotInstallerSelection(
 	if err != nil {
 		return nil, err
 	}
-	return &SnapshotInstallerSelection{installer: installer}, nil
+	return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
 }
 
 func (s *SnapshotInstallerSelection) selected() replication.SnapshotInstaller {
-	if s == nil {
+	if s == nil || s.receiver == nil {
 		return nil
 	}
-	return s.installer
+	return s.receiver
 }

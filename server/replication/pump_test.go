@@ -1148,6 +1148,7 @@ func TestSnapshotClientsEnforceTransportLimitsBeforeInstall(t *testing.T) {
 					required:  pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
 					transport: test.limits,
 				}
+				receiver := NewPeerSnapshotReceiver(installer)
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 
@@ -1156,12 +1157,12 @@ func TestSnapshotClientsEnforceTransportLimitsBeforeInstall(t *testing.T) {
 				case "pump":
 					pump := NewPump(Config{
 						HTTPClient: defaultH2CClient(),
-					}, nil, installer)
+					}, nil, receiver)
 					_, err = pump.snapshot(ctx, server.URL)
 				case "anti-entropy":
 					driver := NewAntiEntropy(AntiEntropyConfig{
 						HTTPClient: defaultH2CClient(),
-					}, nil, nil, installer)
+					}, nil, nil, receiver)
 					err = driver.snapshotFrom(ctx, server.URL)
 				}
 				if err == nil {
