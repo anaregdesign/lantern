@@ -77,7 +77,7 @@ func compareStoredAppendSources(a, b storedEdgeAppendSource) int {
 // sum with one float32 addition per item. For an inversion or an insert
 // before the committed tail, every request prefix gets its own exact fold.
 // Pending Sources stay in memory; committed Sources stream from the cut.
-func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission, view *graphstore.ReadView) (err error) {
+func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, admission *WriteAdmission, view *graphstore.ReadView, vertexPreimages map[S]storedVertexBefore) (err error) {
 	c := s.cache
 	if c.storage == nil {
 		return errors.New("graphcache: committed Edge Add requires bound storage")
@@ -298,7 +298,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, c.storage.omitsFiniteIsolatedVertices); err != nil {
+				if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {

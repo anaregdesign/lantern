@@ -153,7 +153,7 @@ func (c *GraphCache[S, T]) PrepareSparseSnapshotEdgeInsertion(
 		if err != nil || !found {
 			return nil, err
 		}
-		if err := c.checkStoredFirstBucketEndpointLocked(active, endpoint, slot.kind, storedEdgeEndpointBefore{meta: meta, present: found}, c.storage.omitsFiniteIsolatedVertices); err != nil {
+		if err := c.checkStoredFirstBucketEndpointLocked(active, endpoint, slot.kind, storedEdgeEndpointBefore{meta: meta, present: found}, storedVertexBefore{}); err != nil {
 			return nil, err
 		}
 		if !meta.Expiration.IsZero() {

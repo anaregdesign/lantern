@@ -426,6 +426,72 @@ func TestGraphMutationPreparationReentryAndBounds(t *testing.T) {
 	}
 }
 
+func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertex := graphstore.Vertex[string]{Value: "before", HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return errors.Join(rows.PutVertex(writer, gen, "tail", vertex), rows.MarkSourceOrder(writer, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return c.RestoreReceiptStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, present, _ := c.vertices.PeekResident("tail"); present {
+		t.Fatal("isolated endpoint has a descriptor")
+	}
+	pair := EdgeKey[string]{Tail: "tail", Head: "head"}
+	tx, err := c.BeginStoredGraphMutation(ctx,
+		[]VertexItem[string, string]{{Key: pair.Head, Value: "new"}},
+		[]EdgeItem[string]{{Tail: pair.Tail, Head: pair.Head, Weight: 2, ContribID: ContribID{1}}},
+		hlc.Timestamp{WallNs: 2, NodeID: node}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tx.Abort)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		// Preserve the same small metadata while invalidating the primary.
+		return rows.PutVertex(&corruptVertexRowWriter{Writer: writer, corruptAt: 1}, gen, pair.Tail, vertex)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := StorageKeys[string]{Vertices: []string{pair.Head}, Edges: []EdgeKey[string]{pair}, SkipImplicitVertices: true}
+	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, writer, gen, keys)
+	})
+	if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
+		t.Fatalf("changed primary accepted at publication: %v, storage fault %v", err, c.StorageError())
+	}
+	tx.Abort()
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		if _, found, err := rows.GetEdge(snap, gen, graphstore.EdgeKey[string](pair)); found || err != nil {
+			t.Fatalf("refused mutation left Edge: present=%t, error=%v", found, err)
+		}
+		if _, found, err := rows.GetVertexMetadata(snap, gen, pair.Head); found || err != nil {
+			t.Fatalf("refused mutation left Vertex: present=%t, error=%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	id := hlc.NodeID{1}

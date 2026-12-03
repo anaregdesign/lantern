@@ -184,7 +184,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			if plan == edgeAddStoredAppendOverPending {
 				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime)
 			} else {
-				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil)
+				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil)
 			}
 			if err != nil {
 				unlockAll()
