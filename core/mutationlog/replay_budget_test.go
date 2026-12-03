@@ -197,3 +197,139 @@ type replayBudgetTestReader struct{}
 
 func (replayBudgetTestReader) Read(entry Entry) (Entry, error) { return entry, nil }
 func (replayBudgetTestReader) Close() error                    { return nil }
+
+func TestNativeLiveQueueRefusesBeforeReplayPinAndKeepsTwoHistoryWindows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity, buffer = 2, 2
+		retained := &replayBudgetTestStore{}
+		log := New(Options{Capacity: capacity, SubscriberBuffer: buffer, Retained: retained})
+		defer func() { _ = log.Close() }()
+		for i := uint64(1); i <= 3; i++ {
+			if _, err := log.Append(i, ts(int64(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		queueBytes, err := LiveQueueBytes(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queues := NewLiveQueueBudget(2 * queueBytes)
+		history, err := NewReplayBudget(2*capacity*replayEntrySlotBytes, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open := func(pos uint64) *Subscription {
+			t.Helper()
+			stream, err := log.SubscribeStreamWithTickets(pos, nil, history, queues.Reserve)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stream.Close() })
+			return stream
+		}
+		first, second := open(4), open(4)
+		if _, err := log.SubscribeStreamWithTickets(4, nil, history, queues.Reserve); !errors.Is(err, ErrLiveQueueBudgetExceeded) {
+			t.Fatalf("empty live queue bypassed aggregate admission: %v", err)
+		}
+		if _, err := log.SubscribeStreamWithTickets(2, nil, history, queues.Reserve); !errors.Is(err, ErrLiveQueueBudgetExceeded) {
+			t.Fatalf("replay changed live queue refusal: %v", err)
+		}
+		if _, err := log.SubscribeStreamWithTickets(1, nil, history, queues.Reserve); !errors.Is(err, ErrGapped) {
+			t.Fatalf("known historical eviction changed under queue pressure: %v", err)
+		}
+		if retained.pins.Load() != 0 || history.remaining.Load() != 2*capacity*replayEntrySlotBytes {
+			t.Fatal("idle admitted queues or refused queues consumed history credits or a pin")
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := second.Close(); err != nil {
+			t.Fatal(err)
+		}
+		left, right := open(2), open(2)
+		if retained.pins.Load() != 2 || history.remaining.Load() != 0 || queues.remaining.Load() != 0 {
+			t.Fatal("two full retained windows must fit independently of their queue charges")
+		}
+		for _, stream := range []*Subscription{left, right} {
+			if err := stream.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if history.remaining.Load() != 2*capacity*replayEntrySlotBytes || queues.remaining.Load() != 2*queueBytes {
+			t.Fatal("Close did not clear the independent history and queue owners")
+		}
+	})
+}
+
+func TestNativeLiveQueueRefundsARefusedReplayPin(t *testing.T) {
+	queueBytes, err := LiveQueueBytes(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queues := NewLiveQueueBudget(queueBytes)
+	fault := errors.New("retained pin refused")
+	store := &replayBudgetTestStore{beforePin: func() error {
+		if queues.remaining.Load() != 0 {
+			t.Error("pin attempted before queue reservation")
+		}
+		return fault
+	}}
+	log := New(Options{SubscriberBuffer: 1, Retained: store})
+	defer func() { _ = log.Close() }()
+	if _, err := log.Append(1, ts(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.SubscribeStreamWithTickets(1, nil, nil, queues.Reserve); !errors.Is(err, fault) {
+		t.Fatalf("opening retained replay = %v", err)
+	}
+	if queues.remaining.Load() != queueBytes {
+		t.Fatal("failed pin retained queue bytes")
+	}
+}
+
+func TestNativeLiveQueueDropClearsSlotsBeforeRefund(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queueBytes, err := LiveQueueBytes(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queues := NewLiveQueueBudget(queueBytes)
+		log := New(Options{Capacity: 3, SubscriberBuffer: 1, Retained: &replayBudgetTestStore{}})
+		defer func() { _ = log.Close() }()
+		stream, err := log.SubscribeStreamWithTickets(1, nil, nil, queues.Reserve)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+		var registered *subscription
+		log.subsMu.Lock()
+		for sub := range log.subscribers {
+			registered = sub
+		}
+		log.subsMu.Unlock()
+		if registered == nil {
+			t.Fatal("fixture did not capture the live queue")
+		}
+		for i := uint64(1); i <= 3; i++ {
+			if _, err := log.Append(i, ts(int64(i))); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		<-stream.stopped
+		if !errors.Is(stream.Err(), ErrSubscriptionLost) || registered.ch != nil || queues.remaining.Load() != queueBytes {
+			t.Fatalf("drop retained its channel or changed outcome: %v, channel=%v, bytes=%d", stream.Err(), registered.ch, queues.remaining.Load())
+		}
+		resumed, err := log.SubscribeStreamWithTickets(1, nil, nil, queues.Reserve)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resumed.Close() }()
+		for pos := uint64(1); pos <= 3; pos++ {
+			entry, deliver, err := resumed.ResolveDelivery(t.Context(), <-resumed.Entries())
+			if err != nil || !deliver || entry.Seq != pos || entry.Op != pos {
+				t.Fatalf("queue overflow altered replay at %d: %+v %t %v", pos, entry, deliver, err)
+			}
+		}
+	})
+}

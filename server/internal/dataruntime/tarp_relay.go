@@ -35,6 +35,8 @@ const (
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
 	ordinaryReplay      *mutationlog.ReplayBudget
+	publicLiveQueues    *mutationlog.LiveQueueBudget
+	peerLiveQueues      *mutationlog.LiveQueueBudget
 	acknowledgedOrigins atomic.Pointer[tarpAcknowledgedOrigins]
 	recoveryOrigins     tarpOriginRecovery
 	snapshotOrigins     tarpSnapshotOriginCut

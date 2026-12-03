@@ -36,6 +36,14 @@ type ChangeService struct {
 	metrics   SubscribeMetrics
 }
 
+type changeQueueAdmissionKey struct{}
+
+// WithChangeQueueAdmission lends an admitted transport's queue budget to
+// WatchChanges. The subscription holds its reservation through queue teardown.
+func WithChangeQueueAdmission(ctx context.Context, admit mutationlog.LiveQueueAdmission) context.Context {
+	return context.WithValue(ctx, changeQueueAdmissionKey{}, admit)
+}
+
 func NewChangeService(svc *Executor, options ChangeServiceOptions) (*ChangeService, error) {
 	if svc == nil || svc.namespaceFormat != keyspace.Version || svc.log == nil || svc.clock == nil {
 		return nil, errors.New("CDC requires one namespaced publication runtime")
@@ -69,7 +77,7 @@ func changeSourceError(err error) error {
 		return rpcwire.ContextError(context.Canceled)
 	case errors.Is(err, context.DeadlineExceeded):
 		return rpcwire.ContextError(context.DeadlineExceeded)
-	case errors.Is(err, mutationlog.ErrReplayBudgetExceeded), connect.CodeOf(err) == connect.CodeResourceExhausted:
+	case errors.Is(err, mutationlog.ErrReplayBudgetExceeded), errors.Is(err, mutationlog.ErrLiveQueueBudgetExceeded), connect.CodeOf(err) == connect.CodeResourceExhausted:
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("change stream capacity exhausted"))
 	case errors.Is(err, mutationlog.ErrInvalidLiveTicket), connect.CodeOf(err) == connect.CodeDataLoss, connect.CodeOf(graphReadError(err)) == connect.CodeDataLoss:
 		return changeInvalidSource()
@@ -194,12 +202,16 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 		}
 		// No policy, projection or value lookup inside dispatcher's subsMu.
 		if runtime := h.svc.runtime; runtime != nil && runtime.tarp != nil {
-			budget := runtime.tarp.ordinaryReplay
-			if budget == nil {
-				openErr = errors.New("native replay budget unavailable")
+			relay := runtime.tarp
+			if relay.ordinaryReplay == nil || relay.publicLiveQueues == nil {
+				openErr = errors.New("native subscription budget unavailable")
 				return
 			}
-			subscription, openErr = h.svc.log.SubscribeStreamWithTickets(fromLocal, nil, budget)
+			admit, _ := ctx.Value(changeQueueAdmissionKey{}).(mutationlog.LiveQueueAdmission)
+			if admit == nil {
+				admit = relay.publicLiveQueues.Reserve
+			}
+			subscription, openErr = h.svc.log.SubscribeStreamWithTickets(fromLocal, nil, relay.ordinaryReplay, admit)
 			return
 		}
 		subscription, openErr = h.svc.log.SubscribeStream(fromLocal, nil)

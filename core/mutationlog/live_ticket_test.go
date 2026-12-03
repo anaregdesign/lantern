@@ -40,6 +40,15 @@ func (s *liveTicketTestStore) Close() error {
 	return nil
 }
 
+func liveTicketTestQueue(t *testing.T, log *Log) LiveQueueAdmission {
+	t.Helper()
+	bytes, err := LiveQueueBytes(log.subBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewLiveQueueBudget(bytes).Reserve
+}
+
 func TestLiveTicketsKeepReplayAndResolveOnlyDeliverablePositions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := &liveTicketTestStore{}
@@ -53,7 +62,7 @@ func TestLiveTicketsKeepReplayAndResolveOnlyDeliverablePositions(t *testing.T) {
 			}
 		}
 		appendOriginal(1)
-		sub, err := log.SubscribeStreamWithTickets(1, nil, nil)
+		sub, err := log.SubscribeStreamWithTickets(1, nil, nil, liveTicketTestQueue(t, log))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +120,7 @@ func TestReplayTicketsDoNotReadAheadAndFilterDecodedEntries(t *testing.T) {
 		}
 		sub, err := log.SubscribeStreamWithTickets(1, func(entry Entry) bool {
 			return entry.Op == "durable payload" && entry.Seq != 2
-		}, nil)
+		}, nil, liveTicketTestQueue(t, log))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -145,7 +154,7 @@ func TestReplayTicketBoundaryRevokesUnresolvedCut(t *testing.T) {
 		if _, err := log.Append("original", ts(1)); err != nil {
 			t.Fatal(err)
 		}
-		sub, err := log.SubscribeStreamWithTickets(1, nil, nil)
+		sub, err := log.SubscribeStreamWithTickets(1, nil, nil, liveTicketTestQueue(t, log))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,12 +184,18 @@ func TestReplayTicketCancellationKeepsPinUntilReadReturns(t *testing.T) {
 			<-release
 			return Entry{}, ctx.Err()
 		}}
-		log := New(Options{Capacity: 2, Retained: store})
+		const buffer = 2
+		queueBytes, err := LiveQueueBytes(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queues := NewLiveQueueBudget(queueBytes)
+		log := New(Options{Capacity: 2, SubscriberBuffer: buffer, Retained: store})
 		defer func() { _ = log.Close() }()
 		if _, err := log.Append("original", ts(1)); err != nil {
 			t.Fatal(err)
 		}
-		sub, err := log.SubscribeStreamWithTickets(1, nil, nil)
+		sub, err := log.SubscribeStreamWithTickets(1, nil, nil, queues.Reserve)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,15 +210,18 @@ func TestReplayTicketCancellationKeepsPinUntilReadReturns(t *testing.T) {
 		go func() { closed <- sub.Close() }()
 		<-canceled
 		synctest.Wait()
-		if store.closes.Load() != 0 || len(closed) != 0 {
-			t.Error("Close released the original read cut while a read still owned it")
+		if store.closes.Load() != 0 || len(closed) != 0 || queues.remaining.Load() != 0 {
+			t.Error("Close released the read cut or queue while the worker was joining the read")
+		}
+		if _, err := log.SubscribeStreamWithTickets(2, nil, nil, queues.Reserve); !errors.Is(err, ErrLiveQueueBudgetExceeded) {
+			t.Errorf("live opener reused a retiring queue: %v", err)
 		}
 		close(release)
 		if err := <-readErr; !errors.Is(err, context.Canceled) {
 			t.Errorf("canceled ticket = %v", err)
 		}
-		if err := <-closed; err != nil || store.closes.Load() != 1 {
-			t.Errorf("closed ticket = %v, released cuts=%d", err, store.closes.Load())
+		if err := <-closed; err != nil || store.closes.Load() != 1 || queues.remaining.Load() != queueBytes {
+			t.Errorf("closed ticket = %v, released cuts=%d, returned bytes=%d", err, store.closes.Load(), queues.remaining.Load())
 		}
 	})
 }

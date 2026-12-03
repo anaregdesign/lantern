@@ -22,6 +22,22 @@ func newNativeReplayBudget(capacity int) (*mutationlog.ReplayBudget, error) {
 	return mutationlog.NewReplayBudget(windows*uint64(capacity)*bytesPerEntry, referenceBytes)
 }
 
+func newNativeLiveQueueBudgets(buffer int) (public, peer *mutationlog.LiveQueueBudget, err error) {
+	// OIDC has eight concurrent public outputs. OFF can instead lend bytes
+	// from its shared transport pool. A signed member can concurrently run a
+	// steady Pump and an ordinary anti-entropy catch-up against this donor.
+	const publicQueues = 8
+	const peerQueues = 2 * (peerauth.MaxMembers - 1)
+	bytes, err := mutationlog.LiveQueueBytes(buffer)
+	if err != nil {
+		return nil, nil, err
+	}
+	if bytes > uint64(math.MaxInt)/(publicQueues+peerQueues) {
+		return nil, nil, errors.New("native relay queue capacity exceeds addressable bytes")
+	}
+	return mutationlog.NewLiveQueueBudget(publicQueues * bytes), mutationlog.NewLiveQueueBudget(peerQueues * bytes), nil
+}
+
 func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64, cursor map[string]uint64) (*mutationlog.Subscription, error) {
 	// The private peer HTTP handler already owns the signed request lifetime.
 	// Only a native request carrying that admission uses the shared pool.
@@ -32,11 +48,14 @@ func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64
 	if err := ctx.Err(); err != nil {
 		return nil, rpcwire.ContextError(err)
 	}
-	budget := s.runtime.tarp.ordinaryReplay
-	if budget == nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("native replay budget unavailable"))
+	relay := s.runtime.tarp
+	if relay.ordinaryReplay == nil || relay.peerLiveQueues == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("native subscription budget unavailable"))
 	}
-	subscription, err := s.log.SubscribeStreamWithTickets(fromLocalSeq, filter, budget)
+	subscription, err := s.log.SubscribeStreamWithTickets(fromLocalSeq, filter, relay.ordinaryReplay, relay.peerLiveQueues.Reserve)
+	if errors.Is(err, mutationlog.ErrLiveQueueBudgetExceeded) {
+		return nil, connect.NewError(connect.CodeResourceExhausted, err)
+	}
 	if pressure := replayBudgetRPCError(err); pressure != nil {
 		return nil, pressure
 	}

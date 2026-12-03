@@ -88,7 +88,12 @@ func TestSecurityChangesReserveTerminalTimeWithinOffWindow(t *testing.T) {
 
 func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	cache := NewGraphCache(CacheConfig{CacheSettings: CacheSettings{TTL: time.Hour}}, SearchConfig{})
-	data, err := service.OpenGraphDatabase(t.Context(), filepath.Join(t.TempDir(), "data"), hlc.NodeID{9}, cache, mutationlog.Options{Capacity: 16}, "namespaced-v1")
+	logOptions := mutationlog.Options{Capacity: 16}
+	queueBytes, err := mutationlog.LiveQueueBytes(logOptions.EffectiveSubscriberBuffer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := service.OpenGraphDatabase(t.Context(), filepath.Join(t.TempDir(), "data"), hlc.NodeID{9}, cache, logOptions, "namespaced-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +105,7 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	t.Cleanup(closeRuntime)
 	admission := newPublicDataAdmission(watchChangesReadBytes)
 	watchBase := 2*publicDataDecodeCharge(watchChangesReadBytes) + publicDataEncodingScratch
-	combined := watchBase + admission.decodeCharge + publicDataEncodingScratch
+	combined := watchBase + queueBytes + admission.decodeCharge + publicDataEncodingScratch
 	admission.maxBytes = combined
 	configs := service.ChangeServiceOptions{
 		CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{7}}}, CurrentKeyVersion: 1,
@@ -176,7 +181,7 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	}
 	waitReturn("data")
 	browser := graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL+"/browser", connect.WithGRPCWeb())
-	watch := func(name string, want connect.Code) {
+	watch := func(name string, want connect.Code) error {
 		t.Helper()
 		start := connect.NewRequest(&pb.WatchChangesRequest{Bootstrap: true, Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY})
 		start.Header().Set("Test-Request", name)
@@ -192,6 +197,7 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 		} else if !stream.Receive() || !stream.Msg().GetBootstrap() || len(stream.Msg().GetCursor()) == 0 {
 			t.Fatalf("%s did not reach the normal WatchChanges stream: %v", name, stream.Err())
 		}
+		return stream.Err()
 	}
 	watch("saturated", connect.CodeResourceExhausted)
 	waitReturn("saturated")
@@ -204,6 +210,16 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 		t.Errorf("partial request left %d bytes and %d requests", admission.bytes, admission.active)
 	}
 	admission.maxBytes = watchBase
+	admission.mu.Unlock()
+	if err := watch("queue", connect.CodeResourceExhausted); !strings.Contains(err.Error(), "change stream capacity exhausted") {
+		t.Fatalf("the OFF request did not use the shared queue reservation before encoding: %v", err)
+	}
+	waitReturn("queue")
+	for len(initialized) > 0 {
+		<-initialized
+	}
+	admission.mu.Lock()
+	admission.maxBytes = watchBase + queueBytes
 	admission.mu.Unlock()
 	watch("encode", connect.CodeResourceExhausted)
 	waitReturn("encode")
@@ -260,6 +276,40 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	}
 	_ = resumed.Close()
 	waitReturn("value resumed")
+
+	// Both OFF aliases can borrow the same transport pool for more than eight
+	// concurrent idle Watch calls, including their entire queue accounting.
+	api := graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL)
+	idle := make([]*connect.ServerStreamForClient[pb.WatchChangesResponse], 9)
+	for i := range idle {
+		for len(initialized) > 0 {
+			<-initialized
+		}
+		watchClient := api
+		if i%2 != 0 {
+			watchClient = browser
+		}
+		start := connect.NewRequest(&pb.WatchChangesRequest{Bootstrap: true, Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY})
+		start.Header().Set("Test-Request", fmt.Sprintf("idle-%d", i))
+		stream, err := watchClient.WatchChanges(ctx, start)
+		if err != nil || !stream.Receive() || !stream.Msg().GetBootstrap() {
+			if err == nil {
+				err = stream.Err()
+			}
+			t.Fatalf("OFF Watch stream %d refused below the shared physical byte cap: %v", i, err)
+		}
+		idle[i] = stream
+		t.Cleanup(func() { _ = stream.Close() })
+	}
+	admission.mu.Lock()
+	if admission.active != uint64(len(idle)) || admission.bytes < uint64(len(idle))*(watchBase+queueBytes) {
+		t.Errorf("idle Watch reservations left %d active and %d bytes", admission.active, admission.bytes)
+	}
+	admission.mu.Unlock()
+	for i, stream := range idle {
+		_ = stream.Close()
+		waitReturn(fmt.Sprintf("idle-%d", i))
+	}
 
 	admission.mu.Lock()
 	defer admission.mu.Unlock()

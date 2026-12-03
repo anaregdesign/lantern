@@ -51,12 +51,12 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := r.log.SubscribeStreamWithTickets(1, nil, budget)
+	st, err := r.log.SubscribeStreamWithTickets(1, nil, budget, r.tarp.peerLiveQueues.Reserve)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, err := r.log.SubscribeStreamWithTickets(2, nil, budget); !errors.Is(err, mutationlog.ErrReplayBudgetExceeded) {
+	if _, err := r.log.SubscribeStreamWithTickets(2, nil, budget, r.tarp.peerLiveQueues.Reserve); !errors.Is(err, mutationlog.ErrReplayBudgetExceeded) {
 		t.Fatalf("second replay under pressure = %v", err)
 	}
 	if views := r.GraphStore().StorageObservation().GraphReadViews; views != 1 {
@@ -98,7 +98,7 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	if st.Err() != mutationlog.ErrGapped {
 		t.Fatalf("wanted actual post-window gap, got %v", st.Err())
 	}
-	canceled, err := r.log.SubscribeStreamWithTickets(4, nil, budget)
+	canceled, err := r.log.SubscribeStreamWithTickets(4, nil, budget, r.tarp.peerLiveQueues.Reserve)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestNativeOrdinarySubscribeEvictedLiveTicketRequestsReconnect(t *testing.T)
 func TestNativeOrdinaryLiveTicketDetectsMissingRowInsideProvedRing(t *testing.T) {
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 2)
 	ctx := t.Context()
-	sub, err := runtime.log.SubscribeStreamWithTickets(1, nil, nil)
+	sub, err := runtime.log.SubscribeStreamWithTickets(1, nil, nil, runtime.tarp.peerLiveQueues.Reserve)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +397,7 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 	dir := t.TempDir()
 	runtime, executor := openTarpTestRuntime(t, dir, 3)
 	runtime.tarp.trackSearch = true
-	stream, err := runtime.log.SubscribeStreamWithTickets(1, nil, nil)
+	stream, err := runtime.log.SubscribeStreamWithTickets(1, nil, nil, runtime.tarp.peerLiveQueues.Reserve)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -669,15 +669,25 @@ append failed. A publication fault rejects new Subscribe/Snapshot attempts
 until repair, and closes every stream from the previous generation even if
 repair completes quickly.
 
-Authenticated private Subscribe shares a replay-reference budget equal to two
-full configured relay windows. The server reserves the actual retained suffix
+Ordinary signed Subscribe and native `WatchChanges` share a replay-reference
+budget equal to two full configured relay windows. The server reserves the
+actual retained suffix
 before copying its references or opening the Tarp read view, and releases the
 reservation after the last historical entry is decoded or the window is
 abandoned. If the budget is full, Subscribe returns `RESOURCE_EXHAUSTED` and
 the peer can retry its committed cursor. This pressure does not trigger a
-Snapshot. Live-only Subscribe, Snapshot export, and reserved Snapshot tails
-use their existing admission paths. The budget covers retained references.
-Frame limits and Tarp's retained DATA observations remain independent.
+Snapshot. This budget covers retained references. Frame limits and Tarp's
+retained DATA observations remain independent.
+
+Each ordinary native subscription also reserves its configured live queue
+depth plus one handoff position, including when its queue is empty. OFF
+`WatchChanges` borrows the bytes from the public API and browser's shared
+transport pool. OIDC can admit eight public queues. The donor reserves a
+separate set of up to 254 signed queues, allowing one Pump and one ordinary
+anti-entropy stream for each possible remote member. These queue reservations
+leave the two retained replay windows available. Queue admission pressure
+returns `RESOURCE_EXHAUSTED` so clients can retry using the last applied cursor.
+Snapshot export and reserved Snapshot tails have their own admission paths.
 
 **Snapshot tail handoff (#1840).** Native Pump and anti-entropy request
 `Lantern-Snapshot-Tail: reserve` on Snapshot. The responder opens an owned,
