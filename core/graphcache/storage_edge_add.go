@@ -807,6 +807,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 				row.owner.isolated.Store(true)
 			}
 		}
+		stage.retainedIncidence = true
 		stage.storedAppend = nil
 		return nil
 	}
@@ -835,6 +836,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 		}
 		bucket.mu.Unlock()
 	}
+	stage.retainedIncidence = scoped
 	stage.storedAppend = nil
 	return nil
 }

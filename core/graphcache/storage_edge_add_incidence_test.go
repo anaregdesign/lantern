@@ -1,0 +1,161 @@
+package graphcache
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestPendingProtectedEdgeIncidenceKeepsSharedAndDisjointOwners(t *testing.T) {
+	c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, nil)
+	ctx := t.Context()
+	if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !c.vertices.Detach("a") || !c.vertices.Detach("b") {
+		t.Fatal("fixture must omit permanent endpoints before the protected Add")
+	}
+
+	old := EdgeKey[string]{Tail: "a", Head: "b"}
+	shared := EdgeKey[string]{Tail: "b", Head: "a"}
+	loop := EdgeKey[string]{Tail: "a", Head: "a"}
+	write := func(writer StorageRowWriter[string, string], edge EdgeKey[string], injected error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+			if err := writer.StoreRows(ctx, rows, snap, batch, gen, StorageKeys[string]{Edges: []EdgeKey[string]{edge}, SkipImplicitVertices: true}); err != nil {
+				return err
+			}
+			return injected
+		})
+	}
+	start := func(edge EdgeKey[string], id byte, weight, effective float32, overPending bool) *EdgeAddTransaction[string, string] {
+		t.Helper()
+		items := []EdgeItem[string]{{Tail: edge.Tail, Head: edge.Head, ContribID: ContribID{id}, Weight: weight, NoEndpointCreation: true}}
+		stamp := hlc.Timestamp{WallNs: int64(id) + 1}
+		var stage *EdgeAddTransaction[string, string]
+		var err error
+		if overPending {
+			stage, err = c.TryStoredEdgeBatchAppendOverPending(ctx, items, stamp)
+		} else {
+			stage, err = c.TryStoredEdgeAppend(ctx, items, stamp, &WriteAdmission{RequireLiveEndpoints: true})
+		}
+		if err != nil || stage == nil {
+			t.Fatalf("Edge %v stage = %v/%v", edge, stage, err)
+		}
+		t.Cleanup(stage.Abort)
+		if got := stage.Result(); !slices.Equal(got, EdgeAddOutcomes{{Accepted: true, Effective: effective}}) {
+			t.Fatalf("Edge %v result = %+v, want effective %g", edge, got, effective)
+		}
+		return stage
+	}
+	retain := func(edge EdgeKey[string], id byte, weight, effective float32, overPending bool) *StoredEdgeAddOwner[string, string] {
+		t.Helper()
+		stage := start(edge, id, weight, effective, overPending)
+		failure := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected Add WAL")}
+		if err := write(stage, edge, failure); !errors.Is(err, failure) {
+			t.Fatalf("Edge %v definite refusal = %v", edge, err)
+		}
+		if err := stage.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		owner := stage.StoredEdgeAddOwner()
+		if owner == nil || !owner.PreservesEndpoints() || !owner.RequiresIsolatedStorage() {
+			t.Fatalf("Edge %v has no scoped protected repair owner", edge)
+		}
+		stage.Commit()
+		return owner
+	}
+	assert := func(edge EdgeKey[string], weight float32) {
+		t.Helper()
+		assertStoredEdgeReadDetails(t, c, edge, EdgeDetail{Weight: weight, Found: true})
+		if c.vertices.Count() != 0 {
+			t.Fatal("protected Add installed a Vertex descriptor")
+		}
+	}
+
+	// The fail-closed route never transfers unproven WAL effects into custody.
+	stage := start(shared, 1, 3, 3, false)
+	uncertain := &tarp.OpError{Operation: "apply", Outcome: tarp.Unknown, Err: tarp.ErrBusy}
+	if err := write(stage, shared, uncertain); !errors.Is(err, uncertain) {
+		t.Fatalf("uncertain write = %v", err)
+	}
+	stage.Abort()
+	assertStoredEdgeReadDetails(t, c, shared, EdgeDetail{})
+	if len(c.storage.pendingProtectedIncidence.byEndpoint) != 0 {
+		t.Fatal("unacknowledged abort retained an incidence owner")
+	}
+
+	original := retain(shared, 1, 3, 3, false)
+	peer := retain(shared, 2, 2, 5, true)
+	disjoint := retain(loop, 3, -7, -7, true)
+	assert(old, 1<<24)
+	assert(shared, 5)
+	assert(loop, -7)
+	// A different retained owner at the same endpoint cannot prove this
+	// header. The missing grant must leave that endpoint unqualified.
+	incidence := &c.storage.pendingProtectedIncidence
+	incidence.mu.Lock()
+	owners := incidence.byEndpoint[shared.Head][shared]
+	incidence.byEndpoint[shared.Head][shared] = map[*storedEdgeAddOwnership]struct{}{disjoint.token: {}}
+	incidence.mu.Unlock()
+	assertStoredEdgeReadDetails(t, c, shared, EdgeDetail{})
+	incidence.mu.Lock()
+	incidence.byEndpoint[shared.Head][shared] = owners
+	incidence.mu.Unlock()
+	assert(shared, 5)
+	c.mu.RLock()
+	bucket := c.edges.bucket(shared.Tail, shared.Head)
+	read := c.pinOmittedEdgeEndpointsLocked([]edgeReadBucket[string]{{key: shared, weight: bucket}})
+	if read.view == nil || !read.endpoints[shared.Tail].present || !read.endpoints[shared.Head].present {
+		t.Error("the shared pending header did not certify both endpoints")
+	}
+	written, acknowledged := make(chan error, 1), make(chan struct{})
+	go func() {
+		err := write(peer, shared, nil)
+		written <- err
+		if err == nil {
+			peer.StoragePublished()
+		}
+		close(acknowledged)
+	}()
+	if err := <-written; err != nil {
+		t.Error(err)
+	}
+	if read.view != nil && read.endpoints[shared.Tail].present && read.endpoints[shared.Head].present {
+		bucket.mu.Lock()
+		got := c.edgeDetailOnOmittedCutLocked(read.view, shared, bucket, time.Now())
+		bucket.mu.Unlock()
+		if got != (EdgeDetail{Weight: 5, Found: true}) {
+			t.Errorf("borrowed older cut lost an acknowledged Source: %+v", got)
+		}
+	}
+	if err := read.close(); err != nil {
+		t.Error(err)
+	}
+	c.mu.RUnlock()
+	<-acknowledged
+	assert(shared, 5)
+	assert(loop, -7)
+	for _, item := range []struct {
+		owner *StoredEdgeAddOwner[string, string]
+		edge  EdgeKey[string]
+	}{{disjoint, loop}, {original, shared}} {
+		if err := write(item.owner, item.edge, nil); err != nil {
+			t.Fatal(err)
+		}
+		item.owner.StoragePublished()
+		assert(old, 1<<24)
+		assert(shared, 5)
+		assert(loop, -7)
+	}
+	if len(c.storage.pendingProtectedIncidence.byEndpoint) != 0 {
+		t.Fatal("all repairs selected but incidence custody remained")
+	}
+}

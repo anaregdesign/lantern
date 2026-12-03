@@ -37,6 +37,7 @@ type storageResidency[S comparable, T any] struct {
 	pendingContributionDeletes  map[EdgeKey[S]]int                  // graph mu
 	pendingContributionWriters  map[*AppliedContributionDeletes[S, T]]struct{}
 	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
+	pendingProtectedIncidence   pendingProtectedEdgeIncidence[S]
 	recoveryAt                  time.Time
 	recoveryExpired             bool
 	startupEdgeFloors           *startupEdgeFloorRecovery
@@ -353,6 +354,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 		_ = c.storage.fence(ErrStoredVertexAbsencePending)
 		return
 	}
+	// This selected image replaces all previous pending Edge journals.
+	c.storage.pendingProtectedIncidence.mu.Lock()
+	c.storage.pendingProtectedIncidence.byEndpoint = nil
+	c.storage.pendingProtectedIncidence.mu.Unlock()
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.vertices.ReleaseValues()
 	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))

@@ -20,6 +20,7 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	applied             bool
 	storedAppend        *storedEdgeAppend[S]
 	storedOwner         *StoredEdgeAddOwner[S, T]
+	retainedIncidence   bool
 	overlapsStoredOwner bool
 	floorReads          AppliedEdgeRemovals[S]
 }

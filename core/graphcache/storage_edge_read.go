@@ -9,46 +9,64 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
 
+type omittedEdgeRead[S comparable] struct {
+	view      *graphstore.ReadView
+	endpoints omittedEdgeEndpoints[S]
+	incidence *pendingProtectedEdgeIncidence[S]
+}
+
+func (r omittedEdgeRead[S]) close() error {
+	if r.incidence != nil {
+		defer r.incidence.mu.RUnlock()
+	}
+	if r.view != nil {
+		return r.view.Close()
+	}
+	return nil
+}
+
 // pinOmittedEdgeEndpointsLocked checks only missing slots of applied
 // buckets. The graph lock holds their structure while the cut is borrowed.
 // Resolve incidences here before taking any weight locks.
-func (c *GraphCache[S, T]) pinOmittedEdgeEndpointsLocked(buckets []edgeReadBucket[S]) (*graphstore.ReadView, omittedEdgeEndpoints[S]) {
+func (c *GraphCache[S, T]) pinOmittedEdgeEndpointsLocked(buckets []edgeReadBucket[S]) omittedEdgeRead[S] {
 	store := c.storage
 	if !store.readsOmittedVertexSlots() || !store.topologyRequired || store.expectedGeneration != 0 ||
 		store.recoveryExpired || store.hasDetachedReset.Load() || c.StorageError() != nil {
-		return nil, nil
+		return omittedEdgeRead[S]{}
 	}
-	var cut *graphstore.ReadView
-	var omitted omittedEdgeEndpoints[S]
+	var read omittedEdgeRead[S]
 	for _, bucket := range buckets {
 		if bucket.weight == nil {
 			continue
 		}
 		for _, key := range [...]S{bucket.key.Tail, bucket.key.Head} {
-			if _, checked := omitted[key]; checked || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
+			if _, checked := read.endpoints[key]; checked || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
 				continue
 			}
-			if cut == nil {
+			if read.view == nil {
+				read.incidence = &store.pendingProtectedIncidence
+				read.incidence.mu.RLock()
 				var err error
-				cut, err = store.read()
+				read.view, err = store.read()
 				if err != nil {
 					_ = store.fence(err)
-					return nil, nil
+					return read
 				}
-				omitted = make(omittedEdgeEndpoints[S])
+				read.endpoints = make(omittedEdgeEndpoints[S])
 			}
-			row, present, err := c.readOmittedVertexOnCutLocked(context.Background(), cut, key, nil, true, true)
+			row, present, err := c.readOmittedVertexOnCutLocked(context.Background(), read.view, key, nil, true, true)
 			if err != nil && !errors.Is(err, ErrStoredVertexPutPreimage) {
 				_ = store.fence(err)
-				return cut, nil
+				read.endpoints = nil
+				return read
 			}
-			omitted[key] = storedEdgeEndpointBefore{
+			read.endpoints[key] = storedEdgeEndpointBefore{
 				meta:    graphstore.VertexMetadata{HLC: row.HLC, Expiration: row.Expiration},
 				present: err == nil && present,
 			}
 		}
 	}
-	return cut, omitted
+	return read
 }
 
 // The caller holds the weight lock and the checked endpoint pin. Resident

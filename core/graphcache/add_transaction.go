@@ -329,6 +329,7 @@ func (tx *EdgeAddTransaction[S, T]) Commit() {
 		panic("graphcache: staged Add committed in invalid state")
 	}
 	tx.stage.floorReads = AppliedEdgeRemovals[S]{}
+	tx.stage.commitProtectedIncidenceLocked()
 	tx.stagedMutationLifecycle.commit(tx.stage.vertex.release)
 }
 

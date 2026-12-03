@@ -858,9 +858,13 @@ func (o *StoredEdgeAddOwner[S, T]) StoragePublished() {
 	if o == nil || o.WALOnly() {
 		return
 	}
+	incidence := &o.storage.pendingProtectedIncidence
+	incidence.mu.Lock()
 	for _, ownedBucket := range o.buckets {
 		o.releaseBucket(ownedBucket.key)
+		incidence.release(EdgeKey[S](ownedBucket.key), o.token)
 	}
+	incidence.mu.Unlock()
 	for key := range o.endpoints {
 		o.cache.vertices.ReleaseValue(key)
 	}

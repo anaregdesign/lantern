@@ -188,10 +188,10 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		unique = append(unique, entry)
 	}
 
-	cut, omitted := c.pinOmittedEdgeEndpointsLocked(unique)
-	if cut != nil {
+	read := c.pinOmittedEdgeEndpointsLocked(unique)
+	if read.incidence != nil {
 		defer func() {
-			if err := cut.Close(); err != nil {
+			if err := read.close(); err != nil {
 				_ = c.storage.fence(err)
 			}
 		}()
@@ -217,13 +217,14 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 	// locked and the graph structure is stable. Apply it to both endpoint
 	// liveness and contribution expiration.
 	now := time.Now()
+	omitted := read.endpoints
 	for _, i := range order {
 		entry := &unique[i]
 		if !c.edgeEndpointLiveLocked(entry.key.Tail, omitted, now) || !c.edgeEndpointLiveLocked(entry.key.Head, omitted, now) {
 			continue
 		}
 		if omitted[entry.key.Tail].present || omitted[entry.key.Head].present {
-			entry.detail = c.edgeDetailOnOmittedCutLocked(cut, entry.key, entry.weight, now)
+			entry.detail = c.edgeDetailOnOmittedCutLocked(read.view, entry.key, entry.weight, now)
 			continue
 		}
 		w, exp, ok := entry.weight.snapshotLockedAt(now, c.edges.edgeReader(entry.key.Tail, entry.key.Head).load)

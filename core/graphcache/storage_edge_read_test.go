@@ -52,17 +52,17 @@ func TestStoredEdgeDetailsUseOneCertifiedOmittedEndpointCut(t *testing.T) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	bucket := c.edges.bucket(key.Tail, key.Head)
-	cut, omitted := c.pinOmittedEdgeEndpointsLocked([]edgeReadBucket[string]{{key: key, weight: bucket}})
-	if cut == nil {
-		t.Fatal("omitted endpoints did not borrow a certified cut")
-	}
+	read := c.pinOmittedEdgeEndpointsLocked([]edgeReadBucket[string]{{key: key, weight: bucket}})
 	defer func() {
-		if err := cut.Close(); err != nil {
+		if err := read.close(); err != nil {
 			t.Error(err)
 		}
 	}()
-	if !c.edgeEndpointLiveLocked(key.Tail, omitted, sourceDeadline) ||
-		c.edgeEndpointLiveLocked(key.Tail, omitted, endpointDeadline) {
+	if read.view == nil {
+		t.Fatal("omitted endpoints did not borrow a certified cut")
+	}
+	if !c.edgeEndpointLiveLocked(key.Tail, read.endpoints, sourceDeadline) ||
+		c.edgeEndpointLiveLocked(key.Tail, read.endpoints, endpointDeadline) {
 		t.Fatal("endpoint did not use the certified expiration at the observation boundary")
 	}
 	// A later physical source must not enter a fold for these endpoint proofs.
@@ -78,7 +78,7 @@ func TestStoredEdgeDetailsUseOneCertifiedOmittedEndpointCut(t *testing.T) {
 	if !bucket.cold {
 		t.Fatal("combined read hydrated the cold bucket")
 	}
-	if got := c.edgeDetailOnOmittedCutLocked(cut, key, bucket, sourceDeadline); got != (EdgeDetail{Weight: 8, Found: true}) {
+	if got := c.edgeDetailOnOmittedCutLocked(read.view, key, bucket, sourceDeadline); got != (EdgeDetail{Weight: 8, Found: true}) {
 		t.Fatalf("same-pin fold with an expired source = %+v, want weight 8", got)
 	}
 }
@@ -137,11 +137,9 @@ func TestStoredEdgeDetailsRespectPendingGraphFirstOwnership(t *testing.T) {
 				t.Fatal("fixture did not detach the shared connected endpoint")
 			}
 			if structural {
-				assertStoredEdgeReadDetails(t, c, old, EdgeDetail{})
-				assertStoredEdgeReadDetails(t, c, pending, EdgeDetail{})
-			} else {
-				assertStoredEdgeReadDetails(t, c, pending, resident)
+				assertStoredEdgeReadDetails(t, c, old, EdgeDetail{Weight: 1 << 24, Found: true})
 			}
+			assertStoredEdgeReadDetails(t, c, pending, resident)
 			if err := db.UpdateRows(t.Context(), func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 				return owner.StoreRows(t.Context(), rows, snap, w, gen, keys)
 			}); err != nil {
@@ -153,65 +151,5 @@ func TestStoredEdgeDetailsRespectPendingGraphFirstOwnership(t *testing.T) {
 				assertStoredEdgeReadDetails(t, c, old, EdgeDetail{Weight: 1 << 24, Found: true})
 			}
 		})
-	}
-}
-
-func newStoredEdgeReadTestGraph(t *testing.T, tailDeadline time.Time, extend func(*graphstore.Rows[string, string], uint64, graphstore.Writer, graphstore.EdgeKey[string]) error) (*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string]) {
-	t.Helper()
-	ctx := t.Context()
-	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
-	stamp := hlc.Timestamp{WallNs: 1}
-	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		if err := errors.Join(
-			rows.PutVertex(w, gen, "a", graphstore.Vertex[string]{Expiration: tailDeadline}),
-			rows.PutVertex(w, gen, "b", graphstore.Vertex[string]{}),
-			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1 << 24}),
-		); err != nil || extend == nil {
-			return err
-		}
-		return extend(rows, gen, w, key)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
-		t.Fatal(err)
-	}
-	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return c.RestoreGraphOnlyStorageForServing(ctx, rows, view)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.CompleteStorageRecovery(ctx); err != nil {
-		t.Fatal(err)
-	}
-	return c, db, rows
-}
-
-func assertStoredEdgeReadDetails(t *testing.T, c *GraphCache[string, string], key EdgeKey[string], want EdgeDetail) {
-	t.Helper()
-	w, exp, found := c.GetEdgeDetail(key.Tail, key.Head)
-	if got := (EdgeDetail{Weight: w, Expiration: exp, Found: found}); got != want {
-		t.Errorf("point Edge %v = %+v, want %+v", key, got, want)
-	}
-	missing := EdgeKey[string]{Tail: key.Tail, Head: "missing"}
-	if got := c.GetEdgeDetails([]EdgeKey[string]{key, missing, key}); got[0] != want || got[1] != (EdgeDetail{}) || got[2] != want {
-		t.Errorf("plural Edge %v = %+v, want %+v in both request positions", key, got, want)
-	}
-	if err := c.StorageError(); err != nil {
-		t.Fatalf("raw Edge read fenced healthy storage: %v", err)
 	}
 }
