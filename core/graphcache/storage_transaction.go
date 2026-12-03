@@ -291,7 +291,7 @@ func (c *GraphCache[S, T]) StorageImplicitAddEndpointsSettled(ctx context.Contex
 }
 
 // StorageImplicitPutEndpointsSettled releases eligible endpoints from the
-// original ordered Put in the certified GraphOnly projection.
+// original ordered Put in the certified finite connected projection.
 func (c *GraphCache[S, T]) StorageImplicitPutEndpointsSettled(ctx context.Context, keys StorageKeys[S]) error {
 	return c.storageImplicitEdgeEndpointsSettled(ctx, keys, true)
 }
@@ -303,7 +303,8 @@ func (c *GraphCache[S, T]) storageImplicitEdgeEndpointsSettled(ctx context.Conte
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.usesSettledUnprojectedEdgeHeadersLocked() ||
-		(requireFinitePolicy && (!c.releasesFiniteConnectedVerticesLocked() || c.storage.receiptVertexHeaders)) {
+		(keys.SkipImplicitVertices && c.storage.receiptVertexHeaders) ||
+		(requireFinitePolicy && !c.releasesFiniteConnectedVerticesLocked()) {
 		return nil
 	}
 	endpoints := make([]S, 0, 2*len(keys.Edges))

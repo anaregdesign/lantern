@@ -160,6 +160,119 @@ func TestReceiptStoredEdgePutOwnsOrderedFallback(t *testing.T) {
 	}
 }
 
+func TestReceiptOrderedEdgePutSettlesFiniteRevival(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		seed, _ := openCertifiedReceiptOrdinaryAddRuntime(t)
+		cfg := certifiedReceiptOrdinaryAddConfig(seed.GraphStore().Directory())
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, probe := keyspace.DataPrefix+"b", keyspace.DataPrefix+"y"
+		elapsed := time.Now().Add(time.Minute)
+		probeDeadline := elapsed.Add(time.Hour)
+		if err := seed.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			for _, key := range []string{target, probe} {
+				row, present, err := rows.GetVertex(snap, gen, key)
+				if err != nil || !present || row.HLC == (hlc.Timestamp{}) {
+					t.Fatalf("fixture Vertex %q = %+v/%t/%v", key, row, present, err)
+				}
+				row.Expiration = elapsed
+				if key == probe {
+					row.Expiration = probeDeadline
+				}
+				row.Value.Expiration = timestamppb.New(row.Expiration)
+				if err := rows.PutVertex(w, gen, key, row); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rt, svc := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+		resident := func(key string) bool {
+			return slices.ContainsFunc(rt.graph.SnapshotVertices(), func(slot graphcache.SnapshotVertex[string, *pb.Vertex]) bool {
+				return slot.Key == key
+			})
+		}
+		// The untouched connected descriptor identifies the startup policy.
+		wantResident := resident(probe)
+		if resident(target) != wantResident || !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+			t.Fatal("startup did not install a consistent certified Receipt profile")
+		}
+		old, err := rt.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = old.Close() })
+		prior, found, err := rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, target)
+		if err != nil || !found || !prior.Metadata.Expiration.Equal(elapsed) {
+			t.Fatalf("old endpoint header = %+v/%t/%v", prior, found, err)
+		}
+		time.Sleep(time.Until(elapsed))
+		if _, err := svc.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "b"}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("elapsed endpoint still live: %v", err)
+		}
+		vertexDeadline := elapsed.Add(20 * time.Minute)
+		edgeDeadline := vertexDeadline.Add(time.Minute)
+		request := &pb.PutEdgesRequest{Edges: []*pb.Edge{
+			{Tail: "a", Head: "b", Weight: 4, Expiration: timestamppb.New(vertexDeadline)},
+			{Tail: "a", Head: "b", Weight: 9, Expiration: timestamppb.New(edgeDeadline)},
+		}}
+		stage := rt.tarp.stage
+		t.Cleanup(func() { rt.tarp.stage = stage })
+		refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse ordered endpoint revival")}
+		calls := 0
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+			keys graphcache.StorageKeys[string], owner graphcache.StorageRowWriter[string, *pb.Vertex],
+		) error {
+			if owner != nil || keys.SkipImplicitVertices || !keys.EdgeRemovals.HasWriteScope() {
+				t.Fatal("ordered Edge Put lost its accepted unstaged writer scope")
+			}
+			if err := stage(ctx, gen, snap, w, keys, owner); err != nil {
+				return err
+			}
+			calls++
+			if calls == 1 {
+				return refusal
+			}
+			return nil
+		}
+		seq := svc.LocalSeq(rt.NodeID())
+		if _, err := svc.Public().PutEdges(ctx, request); !errors.Is(err, refusal) || calls != 1 || svc.LocalSeq(rt.NodeID()) != seq ||
+			!resident(target) || rt.GraphStore().CommittedRevision() != old.Revision || svc.pendingLocalMutation == nil {
+			t.Fatalf("refused implicit revival = %v, writer calls=%d, descriptor=%t", err, calls, resident(target))
+		}
+		gate := svc.lockPublicationGate("test_repair", false)
+		err = svc.prepareLocalMutationLocked()
+		gate.Unlock()
+		if err != nil || calls != 2 || svc.LocalSeq(rt.NodeID()) != seq+1 || resident(target) != wantResident || resident(probe) != wantResident {
+			t.Fatalf("original ordered revival = %v, writer calls=%d, descriptor=%t want=%t", err, calls, resident(target), wantResident)
+		}
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			vertex, present, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, target)
+			if err != nil || !present || vertex.Metadata.HLC != prior.Metadata.HLC || !vertex.Metadata.Expiration.Equal(vertexDeadline) {
+				t.Fatalf("revived endpoint header = %+v/%t/%v", vertex, present, err)
+			}
+			return view.Rows().VerifyGraphMetadata(ctx)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if previous, present, err := rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, target); err != nil || !present || previous != prior {
+			t.Fatalf("old pin acquired the revival: %+v/%t/%v", previous, present, err)
+		}
+		if edge, err := svc.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"}); err != nil || edge.GetEdge().GetWeight() != 9 ||
+			!edge.GetEdge().GetExpiration().AsTime().Equal(edgeDeadline) {
+			t.Fatalf("ordered selected Edge = %v/%v", edge, err)
+		}
+	})
+}
+
 func TestReceiptRuntimeOwnsExistingEdgeReset(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	cfg := durableRuntimeTestConfig(dir)
