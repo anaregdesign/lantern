@@ -29,16 +29,21 @@ var (
 	errSearchCursorStale   = errors.New("search cursor stale")
 )
 
+// Policy generations share one creation budget and page clone slot. The
+// same lock protects retained sessions, retirement, and outstanding copies.
+type searchSessionWorkspace struct {
+	mu            sync.Mutex
+	pageCloneMu   sync.Mutex
+	creatingBytes int64
+}
+
 // searchSessionStore owns endpoint-sticky, bounded result snapshots. A global
 // index generation cursor is intentionally not used: the production churn
 // scenario mutates the index hundreds of times per second, which would make a
 // strict cursor stale between virtually every pair of pages (#1065).
 type searchSessionStore struct {
-	mu          sync.Mutex
-	pageCloneMu sync.Mutex
-
-	sessions      *lru.Cache[string, *searchSessionEntry]
-	creatingBytes int64 // reserved before cloning, independent of retained sessions
+	workspace *searchSessionWorkspace
+	sessions  *lru.Cache[string, *searchSessionEntry] // nil after retirement
 
 	ttl      time.Duration
 	maxHits  int
@@ -68,13 +73,14 @@ type searchCursorPayload struct {
 	ExpiresUnixNano     int64  `json:"x"`
 }
 
-func newSearchSessionStore(limits Limits) *searchSessionStore {
+func newSearchSessionStore(limits Limits, workspace *searchSessionWorkspace) *searchSessionStore {
 	store := &searchSessionStore{
-		sessions: lru.New[string, *searchSessionEntry](limits.MaxSessions, uint64(max(limits.MaxSessionBytes, 0))),
-		ttl:      limits.CursorTTL,
-		maxHits:  limits.MaxSessionHits,
-		maxBytes: limits.MaxSessionBytes,
-		now:      time.Now,
+		workspace: workspace,
+		sessions:  lru.New[string, *searchSessionEntry](limits.MaxSessions, uint64(max(limits.MaxSessionBytes, 0))),
+		ttl:       limits.CursorTTL,
+		maxHits:   limits.MaxSessionHits,
+		maxBytes:  limits.MaxSessionBytes,
+		now:       time.Now,
 	}
 	if _, err := rand.Read(store.signingKey[:]); err != nil {
 		// Failure of the OS CSPRNG is unrecoverable for signed cursor issuance.
@@ -135,10 +141,12 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 		expiresAt:   now.Add(s.ttl),
 	}
 
-	s.mu.Lock()
-	s.purgeExpiredLocked(now)
-	admitted = s.sessions.Put(entry.id, entry, uint64(size))
-	s.mu.Unlock()
+	s.workspace.mu.Lock()
+	if s.sessions != nil {
+		s.purgeExpiredLocked(now)
+		admitted = s.sessions.Put(entry.id, entry, uint64(size))
+	}
+	s.workspace.mu.Unlock()
 	if !admitted {
 		return nil, false, nil
 	}
@@ -189,18 +197,22 @@ func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFin
 // Acquire the clone slot before retaining any hit pointers. Queued readers
 // keep no evicted sessions alive, and create/remove never wait for a clone.
 func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int) (hits []*pb.SearchHit, more, limited bool, err error) {
-	s.pageCloneMu.Lock()
-	defer s.pageCloneMu.Unlock()
+	s.workspace.pageCloneMu.Lock()
+	defer s.workspace.pageCloneMu.Unlock()
 
-	s.mu.Lock()
+	s.workspace.mu.Lock()
+	if s.sessions == nil {
+		s.workspace.mu.Unlock()
+		return nil, false, false, errSearchCursorStale
+	}
 	s.purgeExpiredLocked(now)
 	entry, ok := s.sessions.Peek(payload.SessionID)
 	if !ok {
-		s.mu.Unlock()
+		s.workspace.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session evicted or expired", errSearchCursorStale)
 	}
 	if entry.requestHash != requestHash || entry.expiresAt.UnixNano() != payload.ExpiresUnixNano || payload.Offset <= 0 || payload.Offset >= len(entry.hits) {
-		s.mu.Unlock()
+		s.workspace.mu.Unlock()
 		return nil, false, false, fmt.Errorf("%w: session position mismatch", errSearchCursorInvalid)
 	}
 	start := payload.Offset
@@ -211,7 +223,7 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 	more = end < len(entry.hits)
 	// Promote only cursors accepted against the exact stored session binding.
 	s.sessions.Get(entry.id)
-	s.mu.Unlock()
+	s.workspace.mu.Unlock()
 
 	for i, hit := range hits {
 		hits[i] = proto.Clone(hit).(*pb.SearchHit)
@@ -281,26 +293,34 @@ func (s *searchSessionStore) purgeExpiredLocked(now time.Time) {
 	})
 }
 
+func (s *searchSessionStore) retire() {
+	s.workspace.mu.Lock()
+	s.sessions = nil
+	s.workspace.mu.Unlock()
+}
+
 func (s *searchSessionStore) remove(id string) {
-	s.mu.Lock()
-	s.sessions.Delete(id)
-	s.mu.Unlock()
+	s.workspace.mu.Lock()
+	if s.sessions != nil {
+		s.sessions.Delete(id)
+	}
+	s.workspace.mu.Unlock()
 }
 
 func (s *searchSessionStore) reserveSessionCopy(size int64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if size > s.maxBytes-s.creatingBytes {
+	s.workspace.mu.Lock()
+	defer s.workspace.mu.Unlock()
+	if s.sessions == nil || size > s.maxBytes-s.workspace.creatingBytes {
 		return false
 	}
-	s.creatingBytes += size
+	s.workspace.creatingBytes += size
 	return true
 }
 
 func (s *searchSessionStore) releaseSessionCopy(size int64) {
-	s.mu.Lock()
-	s.creatingBytes -= size
-	s.mu.Unlock()
+	s.workspace.mu.Lock()
+	s.workspace.creatingBytes -= size
+	s.workspace.mu.Unlock()
 }
 
 func cloneSearchHits(hits []*pb.SearchHit, count int) []*pb.SearchHit {
