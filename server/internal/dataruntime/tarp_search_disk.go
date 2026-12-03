@@ -174,17 +174,6 @@ type pinnedTarpDiskSearch struct {
 	input  tarpDiskSearchInput
 }
 
-func (reader *tarpDiskSearchReader) tryCapture(ctx context.Context, db *graphstore.DB, spec query.Spec) (query.CaptureResult, error) {
-	pinned, err := reader.tryPin(ctx, db)
-	if err == errDiskSearchPublishing {
-		return query.CaptureResult{}, err
-	}
-	if err != nil {
-		return query.CaptureResult{BackendError: err}, nil
-	}
-	return pinned.finish(ctx, spec), nil
-}
-
 // Search leaves the Graph cut before waiting for a derived publisher.
 func (reader *tarpDiskSearchReader) tryPin(ctx context.Context, db *graphstore.DB) (pinned pinnedTarpDiskSearch, err error) {
 	if !reader.mu.TryRLock() {

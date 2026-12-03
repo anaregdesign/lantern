@@ -411,24 +411,36 @@ func TestTarpDiskSearchFencesClockRollbackAfterPhysicalVertexExpiry(t *testing.T
 
 func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		code connect.Code
+		name    string
+		code    connect.Code
+		receipt bool
 	}{
 		{name: "writes progress"},
 		{name: "repaired publication fault", code: connect.CodeFailedPrecondition},
 		{name: "storage fault", code: connect.CodeDataLoss},
+		{name: "receipt writes progress", receipt: true},
+		{name: "receipt commit fault", code: connect.CodeFailedPrecondition, receipt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+			var runtime *ServingRuntime
+			var executor *Executor
+			if tc.receipt {
+				runtime, executor = openTarpReceiptTestRuntime(t, t.TempDir(), durableRuntimeTestConfig(""), true)
+			} else {
+				runtime, executor = openTarpTestRuntime(t, t.TempDir(), 16)
+			}
 			executor.WithSearchLimits(SearchLimits{Enabled: true})
 			vertex := func(key, value string) *pb.Vertex {
 				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
 			}
-			put := func(value string) error {
-				_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("doc:hit", value)})
-				return err
+			request := func(value string, seed byte) *pb.PutVerticesRequest {
+				req := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex("doc:hit", value)}}
+				if tc.receipt {
+					req.ReceiptContext = publicReceiptContext(t, runtime, seed, 1)
+				}
+				return req
 			}
 			if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 				vertex("doc:hit", "original"), vertex("edge:tail", "tail"), vertex("edge:head", "head"),
@@ -459,9 +471,10 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := put("needle before"); err != nil {
+			if _, err := executor.PutVertices(ctx, request("needle before", 1)); err != nil {
 				t.Fatal(err)
 			}
+			putAfter := request("needle after", 2)
 			pause.Store(true)
 			type searchResult struct {
 				response *pb.SearchVerticesResponse
@@ -500,9 +513,13 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 				switch tc.code {
 				case connect.CodeFailedPrecondition:
 					executor.replicationCutMu.Lock()
-					pending := &pendingMutation{}
-					executor.markPublicationFault(pending)
-					executor.clearPublicationFault(pending)
+					if tc.receipt {
+						executor.markReceiptCommitFaultLocked()
+					} else {
+						pending := &pendingMutation{}
+						executor.markPublicationFault(pending)
+						executor.clearPublicationFault(pending)
+					}
 					executor.replicationCutMu.Unlock()
 				case connect.CodeDataLoss:
 					fault := tarp.ErrCorrupt
@@ -520,7 +537,8 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 						concurrent <- errors.New("unexpected AddEdges postimage")
 						return
 					}
-					concurrent <- put("needle after")
+					_, err = executor.PutVertices(ctx, putAfter)
+					concurrent <- err
 					return
 				}
 				concurrent <- nil

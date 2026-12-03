@@ -12,6 +12,8 @@ first page still returns with the existing limited-continuation result.
 The implementation uses Core search and generated `pb` query types, Server
 configuration and the shared RPC wire helpers. The data runtime supplies a
 publication-aware reader and owns authorization and namespace admission.
+Durable GraphOnly and Receipt runtimes rank against one certified Graph and
+Search cut. Subsequent writes can proceed while ranking uses the owned cut.
 Provider composition supplies the operational controls. The engine emits
 terminal outcomes through its observation callback. The data runtime binds
 metrics and tracing to the same event. [Core search](../../../core/search/README.md)

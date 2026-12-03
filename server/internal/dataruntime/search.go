@@ -84,8 +84,8 @@ type searchGraphBackend interface {
 func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.CaptureResult, error) {
 	s := r.service
 	rt := s.runtime
-	var captured query.CaptureResult
 	if rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil {
+		var captured query.CaptureResult
 		err := s.withPublicGraphReadRetry(ctx, func() error {
 			// Keep backend failures separate from Graph publication failures.
 			captured = captureRAMSearch(ctx, s.cache, spec)
@@ -98,16 +98,7 @@ func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.Captu
 	}
 	disk, db := rt.tarp.diskSearch, rt.tarp.db
 	for {
-		var err error
-		if rt.ReceiptsEnabled() {
-			err = s.withPublicGraphReadRetry(ctx, func() error {
-				var captureErr error
-				captured, captureErr = disk.tryCapture(ctx, db, spec)
-				return captureErr
-			})
-		} else {
-			captured, err = s.capturePinnedDiskSearch(ctx, disk, db, spec)
-		}
+		captured, err := s.capturePinnedDiskSearch(ctx, disk, db, spec)
 		switch err {
 		case nil:
 			return captured, nil
