@@ -189,6 +189,63 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[
 	}
 }
 
+// StorageVerticesSettled may retire a committed Put's permanent connected
+// descriptors after all of its floor witnesses have been acknowledged. The
+// stage still owns the Graph lock. A dirty incidence keeps the cold slot.
+func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) (err error) {
+	if tx == nil || tx.closed {
+		return errStorageStageClosed
+	}
+	s := tx.stage
+	c := s.cache
+	store := c.storage
+	if !s.applied || store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
+		!c.canProveCleanConnectedVertexLocked() {
+		return nil
+	}
+	var view *graphstore.ReadView
+	defer func() {
+		if view != nil {
+			if closeErr := view.Close(); closeErr != nil {
+				err = errors.Join(err, store.fence(closeErr))
+			}
+		}
+	}()
+	for _, key := range keys {
+		if _, touched := s.slots[key]; !touched || c.isolatedVertexLocked(key) || c.pendingVertexAbsenceLocked(key) != nil {
+			continue
+		}
+		_, expiry, present, cold := c.vertices.PeekResident(key)
+		if !present || !cold || !expiry.IsZero() {
+			continue
+		}
+		if view == nil {
+			view, err = store.read()
+			if err != nil {
+				return store.fence(err)
+			}
+			if err := store.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+				return c.onlineStorageError(ctx, err)
+			}
+		}
+		if err := c.checkConnectedVertexCutLocked(ctx, view, key); err != nil {
+			if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, errStoredEndpointIncidenceMismatch) {
+				continue
+			}
+			return c.onlineStorageError(ctx, err)
+		}
+		meta, found, err := store.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		if !found || !meta.Expiration.IsZero() {
+			return store.fence(graphstore.ErrInvalidRow)
+		}
+		c.vertices.Detach(key)
+	}
+	return nil
+}
+
 func (tx *VertexDeleteTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
 	if tx != nil && !tx.closed {
 		if tx.stage.absence != nil {
