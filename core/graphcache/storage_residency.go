@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -275,15 +276,27 @@ func (c *GraphCache[S, T]) StorageVertexRowsPublished(keys []S) {
 }
 
 func (c *GraphCache[S, T]) releasePublishedVerticesLocked(keys []S) {
+	c.releasePublishedVerticesOnCutLocked(keys, nil)
+}
+
+func (c *GraphCache[S, T]) releasePublishedVerticesOnCutLocked(keys []S, view *graphstore.ReadView) {
+	if view == nil && len(keys) != 0 && c.usesSettledUnprojectedEdgeHeadersLocked() {
+		// Acknowledgement runs after the row writer has unlocked. A failed
+		// optional pin retains the cold descriptor.
+		if selected, err := c.storage.read(); err == nil {
+			view = selected
+			defer func() { _ = selected.Close() }()
+		}
+	}
 	before := len(c.vertexHLC)
 	for _, key := range keys {
-		c.releasePublishedVertexLocked(key)
+		c.releasePublishedVertexLocked(key, view)
 	}
 	c.compactPublishedVertexClocksLocked(before)
 }
 
 // The exact durable row retains the clock and owns its counted identity.
-func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
+func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S, view *graphstore.ReadView) {
 	delete(c.vertexHLC, key)
 	if c.storage.omitsPermanentIsolatedVertices {
 		value, expiration, present, cold := c.vertices.PeekResident(key)
@@ -300,12 +313,67 @@ func (c *GraphCache[S, T]) releasePublishedVertexLocked(key S) {
 		allowFinite := c.storage.omitsFiniteIsolatedVertices && c.storage.readsOmittedVertexSlots() &&
 			c.storage.expectedGeneration == 0 && !c.storage.recoveryExpired && !c.storage.hasDetachedReset.Load() &&
 			c.pendingVertexAbsenceLocked(key) == nil
-		if present && c.canOmitVertexDescriptorLocked(key, expiration, allowFinite) {
-			c.vertices.Detach(key)
-			return
+		if present && (expiration.IsZero() || allowFinite) {
+			if c.storage.settledEdgeHeaderLineage == 0 {
+				if c.canOmitVertexDescriptorLocked(key, expiration, allowFinite) {
+					c.vertices.Detach(key)
+					return
+				}
+			} else if c.publishedVertexIsolatedOnCutLocked(view, key, expiration) {
+				c.vertices.Detach(key)
+				return
+			}
 		}
 	}
 	c.vertices.ReleaseValue(key)
+}
+
+func (c *GraphCache[S, T]) publishedVertexIsolatedOnCutLocked(view *graphstore.ReadView, key S, expiration time.Time) bool {
+	if c.pendingVertexAbsenceLocked(key) != nil {
+		return false
+	}
+	degree, err := c.selectedVertexReleaseDegreeLocked(context.Background(), view, key)
+	if err != nil || degree != (graphstore.TopologyDegree{}) {
+		return false
+	}
+	meta, found, err := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+	return err == nil && found && meta.Expiration.Equal(expiration)
+}
+
+// Descriptor release is optional while an incidence owner is pending.
+// Confirm the selected degree in both directions, including zero, before
+// classifying an endpoint with no resident Edge buckets.
+func (c *GraphCache[S, T]) selectedVertexReleaseDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S) (graphstore.TopologyDegree, error) {
+	store := c.storage
+	if view == nil || !c.usesSettledUnprojectedEdgeHeadersLocked() || len(store.pendingEdgeTopology.byEndpoint[key]) != 0 {
+		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+	}
+	incidence := &store.pendingProtectedIncidence
+	incidence.mu.RLock()
+	pending := len(incidence.byEndpoint[key]) != 0
+	incidence.mu.RUnlock()
+	if pending {
+		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+	}
+	degree, err := c.storedEndpointIncidenceWithPendingLocked(ctx, view, key, nil, false)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	rows := store.rows
+	ready, err := rows.HasIncomingEdgeIndex(view.Snapshot, view.Generation)
+	if err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	if !ready {
+		return graphstore.TopologyDegree{}, graphstore.ErrInvalidRow
+	}
+	if err := checkStoredIncidencePresence(rows.EdgeHeadsRange(ctx, view.Rows(), key, "", "", nil), degree.Out); err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	if err := checkStoredIncidencePresence(rows.IncomingEdges(ctx, view.Snapshot, view.Generation, key), degree.In); err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
+	return degree, nil
 }
 
 func (c *GraphCache[S, T]) compactPublishedVertexClocksLocked(before int) {

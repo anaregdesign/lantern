@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -278,14 +277,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 			return err
 		}
 	}
-	if len(stored.terminalUnprojected) != 0 {
-		release, err := s.base.cache.planCertifiedTerminalEndpointReleaseLocked(ctx, view.Snapshot, generation, s.base.topology, slices.Values(stored.terminalUnprojected))
-		if err != nil {
-			return err
-		}
-		stored.endpointRelease = release
-	}
-	return ctx.Err()
+	return s.base.planStoredEndpointReleaseLocked(ctx, view)
 }
 
 // ErrStoredContributionDeletePreimage means a point Delete needs its exact

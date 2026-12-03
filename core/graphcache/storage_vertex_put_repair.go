@@ -172,14 +172,16 @@ func (o *StoredVertexPutRepair[S, T]) StorageLiveReplacementPublished(key S) boo
 		_ = o.storage.fence(err)
 		return true
 	}
-	err = errors.Join(o.checkLiveReplacementSelected(view, key, post), view.Close())
-	if err != nil {
-		_ = o.storage.fence(err)
+	if err := o.checkLiveReplacementSelected(view, key, post); err != nil {
+		_ = o.storage.fence(errors.Join(err, view.Close()))
 		return true
 	}
 	c.releaseVertexBarrierEditLocked(key, hlc.Timestamp{})
 	c.releaseVertexTombstoneEditLocked(key, graphstore.Floor{})
-	c.releasePublishedVerticesLocked([]S{key})
+	c.releasePublishedVerticesOnCutLocked([]S{key}, view)
+	if err := view.Close(); err != nil {
+		_ = o.storage.fence(err)
+	}
 	return true
 }
 

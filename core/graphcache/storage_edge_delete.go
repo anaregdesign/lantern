@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -54,10 +53,13 @@ func (s *stagedEdgeDelete[S, T]) storageTerminalEdgesPublished() {
 	if !s.applied || s.undo.retiredEndpoints == nil {
 		return
 	}
-	if s.stored != nil {
+	if s.stored != nil && s.cache.storage.settledEdgeHeaderLineage != 0 {
 		for _, endpoint := range s.stored.endpointRelease {
-			s.retireStoredEndpointLocked(endpoint)
+			if expiry, eligible := s.cache.retirableStoredEndpointLocked(endpoint); eligible && s.cache.vertices.Detach(endpoint) {
+				s.undo.retiredEndpoints = append(s.undo.retiredEndpoints, retiredEdgeEndpoint[S]{key: endpoint, expiration: expiry})
+			}
 		}
+		return
 	}
 	for _, plan := range s.plans {
 		if plan.before == nil || !s.retiresStoredEdge(plan) {
@@ -206,16 +208,25 @@ func (s *stagedEdgeDelete[S, T]) checkUnprojectedHeaderLocked(
 // Repeated request slots share a plan and a retained Source keeps its bucket.
 func (s *stagedEdgeDelete[S, T]) planStoredDeleteTopology(ctx context.Context, view *graphstore.ReadView) (err error) {
 	s.storedProjection = true
-	s.topology, err = s.cache.readTerminalEdgeTopology(ctx, view.Snapshot, view.Generation, func(yield func(graphstore.EdgeKey[S]) bool) {
+	s.topology, err = s.cache.readTerminalEdgeTopology(ctx, view.Snapshot, view.Generation, s.terminalStoredEdges())
+	return err
+}
+
+func (s *stagedEdgeDelete[S, T]) terminalStoredEdges() iter.Seq[graphstore.EdgeKey[S]] {
+	return func(yield func(graphstore.EdgeKey[S]) bool) {
 		for _, plan := range s.plans {
-			if ctx.Err() != nil {
-				return
-			}
 			if s.retiresStoredEdge(plan) && !yield(graphstore.EdgeKey[S](plan.key)) {
 				return
 			}
 		}
-	})
+	}
+}
+
+func (s *stagedEdgeDelete[S, T]) planStoredEndpointReleaseLocked(ctx context.Context, view *graphstore.ReadView) (err error) {
+	if s.cache.storage.settledEdgeHeaderLineage == 0 || len(s.topology) == 0 {
+		return ctx.Err()
+	}
+	s.stored.endpointRelease, err = s.cache.planCertifiedTerminalEndpointReleaseLocked(ctx, view, s.topology, s.terminalStoredEdges())
 	return err
 }
 
@@ -379,13 +390,6 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 				return err
 			}
 		}
-		if len(s.stored.terminalUnprojected) != 0 {
-			release, err := s.cache.planCertifiedTerminalEndpointReleaseLocked(ctx, snap, gen, s.topology, slices.Values(s.stored.terminalUnprojected))
-			if err != nil {
-				return err
-			}
-			s.stored.endpointRelease = release
-		}
-		return ctx.Err()
+		return s.planStoredEndpointReleaseLocked(ctx, view)
 	})
 }

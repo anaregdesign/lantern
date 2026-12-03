@@ -68,7 +68,7 @@ func (c *GraphCache[S, T]) StorageEdgeEndpointRevivalsPublished(keys StorageKeys
 				defer func() { _ = view.Close() }()
 			}
 			if view != nil && c.matchesEndpointRevival(view, key, value, revival) {
-				c.releasePublishedVertexLocked(key)
+				c.releasePublishedVertexLocked(key, view)
 			}
 		}
 	}

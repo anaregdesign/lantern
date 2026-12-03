@@ -23,17 +23,23 @@ func (c *GraphCache[S, T]) planMaintenanceEndpointReleaseLocked(
 		!store.omitsFiniteIsolatedVertices || store.limitOmittedVertexPayload {
 		return nil, nil
 	}
-	return c.planCertifiedTerminalEndpointReleaseLocked(ctx, snap, gen, topology, appliedTerminal)
+	var release []S
+	err := store.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) (err error) {
+		release, err = c.planCertifiedTerminalEndpointReleaseLocked(ctx, view, topology, appliedTerminal)
+		return err
+	})
+	return release, err
 }
 
 func (c *GraphCache[S, T]) planCertifiedTerminalEndpointReleaseLocked(
-	ctx context.Context, snap *tarp.Snapshot, gen uint64, topology terminalEdgeTopology[S],
+	ctx context.Context, view *graphstore.ReadView, topology terminalEdgeTopology[S],
 	appliedTerminal iter.Seq[graphstore.EdgeKey[S]],
 ) ([]S, error) {
 	if topology == nil {
 		return nil, fmt.Errorf("%w: terminal endpoint release requires a writer topology proof", graphstore.ErrInvalidRow)
 	}
 	store := c.storage
+	snap, gen := view.Snapshot, view.Generation
 	// A core caller can retain an exact owner independently of publication.
 	// Preserve those descriptors until the owner is acknowledged.
 	release := make([]S, 0)
@@ -55,7 +61,7 @@ func (c *GraphCache[S, T]) planCertifiedTerminalEndpointReleaseLocked(
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if !topology.permitsRetiringEndpoint(endpoint) {
+			if !topology.permitsRetiringEndpoint(endpoint) || len(store.pendingEdgeTopology.byEndpoint[endpoint]) != 0 {
 				continue
 			}
 			if _, seen := checked[endpoint]; seen {
@@ -82,26 +88,23 @@ func (c *GraphCache[S, T]) planCertifiedTerminalEndpointReleaseLocked(
 	if len(release) == 0 {
 		return release, nil
 	}
-	err := store.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
-		ready, err := store.rows.HasIncomingEdgeIndex(snap, gen)
-		if err != nil {
-			return err
+	ready, err := store.rows.HasIncomingEdgeIndex(snap, gen)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		return nil, fmt.Errorf("%w: terminal endpoint has no certified incoming index", graphstore.ErrInvalidRow)
+	}
+	for _, endpoint := range release {
+		degree := topology[endpoint].removed
+		if err := checkMaintenanceIncidenceCount(store.rows.EdgeHeadsRange(ctx, view.Rows(), endpoint, "", "", nil), degree.Out); err != nil {
+			return nil, err
 		}
-		if !ready {
-			return fmt.Errorf("%w: terminal endpoint has no certified incoming index", graphstore.ErrInvalidRow)
+		if err := checkMaintenanceIncidenceCount(store.rows.IncomingEdges(ctx, snap, gen, endpoint), degree.In); err != nil {
+			return nil, err
 		}
-		for _, endpoint := range release {
-			degree := topology[endpoint].removed
-			if err := checkMaintenanceIncidenceCount(store.rows.EdgeHeadsRange(ctx, view.Rows(), endpoint, "", "", nil), degree.Out); err != nil {
-				return err
-			}
-			if err := checkMaintenanceIncidenceCount(store.rows.IncomingEdges(ctx, snap, gen, endpoint), degree.In); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return release, err
+	}
+	return release, nil
 }
 
 // A terminal endpoint scan visits only this chunk's retiring memberships and
@@ -129,6 +132,9 @@ func (c *GraphCache[S, T]) releaseMaintenanceEndpointsLocked(endpoints []S) {
 }
 
 func (c *GraphCache[S, T]) retireIsolatedStoredEndpointLocked(endpoint S) (time.Time, bool) {
+	if c.storage != nil && c.storage.settledEdgeHeaderLineage != 0 {
+		return time.Time{}, false
+	}
 	expiry, eligible := c.retirableStoredEndpointLocked(endpoint)
 	if !eligible || !c.isolatedVertexLocked(endpoint) {
 		return time.Time{}, false
