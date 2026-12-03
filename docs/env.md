@@ -26,10 +26,11 @@ use compatible peer read limits. Full-mutation Subscribe requires binary
 protobuf (not gRPC-Web text); identity-only ProtoJSON remains supported.
 Snapshot keeps its independent bounded transport contract.
 In OFF mode, public API and browser Data requests reserve decoding credit
-before the handler reads the body. They share up to eight requests and 2 GiB
-of capacity for input buffers, decoding, response encoding and compression.
+before reading the body. They share 2 GiB of capacity for input buffers,
+decoding, response encoding and compression. Uncompressed requests with
+a known length and chunked unary Connect bodies reserve for their own bytes.
 Public API and browser `WatchChanges` streams borrow bytes from the same pool
-for request decoding and frame encoding without taking a Data request slot.
+for request decoding and frame encoding.
 VALUE streams also reserve before fetching each stored Vertex attachment.
 Their existing 28-second limit also bounds stalled native reads and writes.
 Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before

@@ -42,6 +42,15 @@ func RequestDecodeCharge(read int) uint64 {
 	return 8*uint64(read) + uint64(decodeNodeBytes*decodeNodes(read)+decodeFixedBytes)
 }
 
+// RequestDecodeChargeForInput prices a verified smaller read bound without
+// changing the configured structural cap. Both preflights charge at most one
+// node per encoded byte plus the root. Nested protobuf messages and groups
+// also consume their length or end tag.
+func RequestDecodeChargeForInput(limit, input int) uint64 {
+	nodes := min(decodeNodes(limit), input+1)
+	return 8*uint64(input) + uint64(decodeNodeBytes*nodes+decodeFixedBytes)
+}
+
 // Built from linked generated descriptors, never from request data. Only the
 // certified generated representation may reach the allocating decoder. Schema
 // drift outside the envelope refuses; the all-public-method test requires an
@@ -103,10 +112,14 @@ func PrepareRequestDecoder() { _ = decodeSchemas() }
 // before the allocating decoder can mutate the destination. The transport
 // also applies the limit while reading compressed and uncompressed messages.
 func DecodeRequest(raw []byte, message proto.Message, binary bool, maxBytes int, validate func([]byte, proto.Message, bool) error) error {
+	return decodeRequest(raw, message, binary, maxBytes, decodeNodes(maxBytes), validate)
+}
+
+func decodeRequest(raw []byte, message proto.Message, binary bool, maxBytes, nodes int, validate func([]byte, proto.Message, bool) error) error {
 	if len(raw) > maxBytes {
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("encoded message exceeds current output limit"))
 	}
-	if err := checkDecode(raw, message, binary, decodeNodes(maxBytes)); err != nil {
+	if err := checkDecode(raw, message, binary, nodes); err != nil {
 		return err
 	}
 	if validate != nil {
@@ -120,12 +133,15 @@ func DecodeRequest(raw []byte, message proto.Message, binary bool, maxBytes int,
 	return (protojson.UnmarshalOptions{DiscardUnknown: false, RecursionLimit: decodeDepth}).Unmarshal(raw, message)
 }
 
-// BoundedRequestOptions installs the decode preflight, Connect's read limit
-// and the request owner's final check before response encoding.
-func BoundedRequestOptions(maxBytes int, beforeResponse func(proto.Message, bool) error) []connect.HandlerOption {
-	options := []connect.HandlerOption{connect.WithReadMaxBytes(maxBytes)}
+// BoundedRequestOptionsForInput enforces the request owner's smaller read
+// bound while keeping the normal configured structure limit.
+func BoundedRequestOptionsForInput(maxBytes, input int, beforeResponse func(proto.Message, bool) error) []connect.HandlerOption {
+	options := []connect.HandlerOption{connect.WithReadMaxBytes(input)}
+	nodes := min(decodeNodes(maxBytes), input+1)
 	for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
-		options = append(options, connect.WithCodec(boundedRequestCodec{name: name, read: maxBytes, beforeResponse: beforeResponse}))
+		options = append(options, connect.WithCodec(boundedRequestCodec{
+			name: name, read: input, nodes: nodes, beforeResponse: beforeResponse,
+		}))
 	}
 	return options
 }
@@ -133,6 +149,7 @@ func BoundedRequestOptions(maxBytes int, beforeResponse func(proto.Message, bool
 type boundedRequestCodec struct {
 	name           string
 	read           int
+	nodes          int
 	beforeResponse func(proto.Message, bool) error
 }
 
@@ -164,7 +181,7 @@ func (c boundedRequestCodec) Unmarshal(raw []byte, value any) error {
 	if !ok || m == nil {
 		return errors.New("request requires protobuf")
 	}
-	return DecodeRequest(raw, m, c.IsBinary(), c.read, nil)
+	return decodeRequest(raw, m, c.IsBinary(), c.read, c.nodes, nil)
 }
 
 // No message-sized allocation or destination mutation precedes this complete

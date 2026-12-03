@@ -98,7 +98,6 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	}
 	t.Cleanup(closeRuntime)
 	admission := newPublicDataAdmission(watchChangesReadBytes)
-	admission.maxActive = 1
 	watchBase := 2*publicDataDecodeCharge(watchChangesReadBytes) + publicDataEncodingScratch
 	combined := watchBase + admission.decodeCharge + publicDataEncodingScratch
 	admission.maxBytes = combined
@@ -172,7 +171,7 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	get := connect.NewRequest(&pb.GetVerticesRequest{})
 	get.Header().Set("Test-Request", "data")
 	if _, err := lantern.GetVertices(ctx, get); err != nil {
-		t.Fatal("Watch consumed the separate Data request slot", err)
+		t.Fatal("Watch consumed the remaining Data request credit", err)
 	}
 	waitReturn("data")
 	browser := graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL+"/browser", connect.WithGRPCWeb())
@@ -201,7 +200,7 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	waitReturn("partial")
 	admission.mu.Lock()
 	if admission.bytes != 0 || admission.active != 0 {
-		t.Errorf("partial request left %d bytes and %d Data slots", admission.bytes, admission.active)
+		t.Errorf("partial request left %d bytes and %d requests", admission.bytes, admission.active)
 	}
 	admission.maxBytes = watchBase
 	admission.mu.Unlock()
@@ -264,6 +263,6 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 	admission.mu.Lock()
 	defer admission.mu.Unlock()
 	if admission.active != 0 || admission.bytes != 0 {
-		t.Fatalf("Watch left %d bytes and %d Data slots", admission.bytes, admission.active)
+		t.Fatalf("Watch left %d bytes and %d requests", admission.bytes, admission.active)
 	}
 }

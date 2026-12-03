@@ -18,7 +18,6 @@ import (
 const (
 	publicDataMessageBytes = 64 << 20
 	publicDataPoolBytes    = uint64(2 << 30)
-	publicDataRequests     = 8
 	// Reserve the same per-message encoder and compression allowance as
 	// current output, using this request's raw encoding bound.
 	publicDataEncodingMultiplier = 10
@@ -31,7 +30,6 @@ type publicDataAdmission struct {
 	mu           sync.Mutex
 	active       uint64
 	bytes        uint64
-	maxActive    uint64
 	maxBytes     uint64
 	decodeCharge uint64
 	readBytes    int
@@ -45,7 +43,6 @@ func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
 	charge := publicDataDecodeCharge(read)
 	rpcwire.PrepareRequestDecoder()
 	return &publicDataAdmission{
-		maxActive:    min(publicDataRequests, publicDataPoolBytes/charge),
 		maxBytes:     publicDataPoolBytes,
 		decodeCharge: charge,
 		readBytes:    read,
@@ -60,16 +57,33 @@ func publicDataDecodeCharge(read int) uint64 {
 
 func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, options ...connect.HandlerOption) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		request := a.reserveRequest(req)
+		request, read := a.reserveRequest(req)
 		if request == nil {
+			refusePublicDataBody(w, req)
 			publicRPCError(w, req, connect.CodeResourceExhausted)
 			return
 		}
 		defer request.release()
+		if read == 0 {
+			bound, cancel, err := publicDataCaptureContext(req)
+			if cancel != nil {
+				defer cancel()
+			}
+			if err == nil {
+				req = req.WithContext(bound)
+				request.request = req
+				read, err = request.captureInput(w)
+			}
+			if err != nil {
+				refusePublicDataBody(w, req)
+				publicRPCError(w, req, connect.CodeOf(err))
+				return
+			}
+		}
 		owned := make([]connect.HandlerOption, 0, len(options)+5)
 		owned = append(owned, connect.WithInterceptors(publicDataResponseInterceptor{request: request, marshalGuard: true}))
 		owned = append(owned, options...)
-		owned = append(owned, rpcwire.BoundedRequestOptions(a.readBytes, request.beforeMarshal)...)
+		owned = append(owned, rpcwire.BoundedRequestOptionsForInput(a.readBytes, read, request.beforeMarshal)...)
 		// Connect's codecs and buffer pools belong to this HTTP request's
 		// handler, as does the reservation they borrow.
 		if usesStoredReadMaterialization(req.URL.Path) {
@@ -84,7 +98,6 @@ type publicDataRequest struct {
 	request   *http.Request
 	response  protoreflect.MessageDescriptor
 	input     uint64
-	dataSlot  bool
 
 	// The admission mutex protects both the aggregate and this owner's
 	// encoding high-water and one pending handoff to the codec.
@@ -95,38 +108,46 @@ type publicDataRequest struct {
 	released              bool
 }
 
-func (a *publicDataAdmission) reserveRequest(req *http.Request) *publicDataRequest {
-	request := a.reserve(req, a.decodeCharge, 0, true)
-	if request == nil {
-		return nil
-	}
+func (a *publicDataAdmission) reserveRequest(req *http.Request) (*publicDataRequest, int) {
 	name, _ := strings.CutPrefix(req.URL.Path, "/"+graphv1connect.LanternServiceName+"/")
-	if method := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods().ByName(protoreflect.Name(name)); method != nil {
+	method := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods().ByName(protoreflect.Name(name))
+	read := a.readBytes
+	initial := read
+	if uncompressedPublicDataInput(req) {
+		if req.ContentLength >= 0 {
+			read = max(1, int(min(int64(a.readBytes), req.ContentLength)))
+			initial = read
+		} else if method != nil && !method.IsStreamingClient() && !method.IsStreamingServer() &&
+			req.Body != nil && unaryConnectBody(req) {
+			read, initial = 0, 1
+		}
+	}
+	request := a.reserve(req, a.inputCharge(initial), 0)
+	if request == nil {
+		return nil, 0
+	}
+	if method != nil {
 		request.response = method.Output()
 	}
-	return request
+	return request, read
 }
 
-func (a *publicDataAdmission) reserve(req *http.Request, input, encoding uint64, dataSlot bool) *publicDataRequest {
+func (a *publicDataAdmission) reserve(req *http.Request, input, encoding uint64) *publicDataRequest {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if dataSlot && a.active >= a.maxActive || input+encoding > a.maxBytes-a.bytes {
+	if input+encoding > a.maxBytes-a.bytes {
 		return nil
 	}
-	if dataSlot {
-		a.active++
-	}
+	a.active++
 	a.bytes += input + encoding
-	return &publicDataRequest{admission: a, request: req, input: input, dataSlot: dataSlot, encodingCharge: encoding}
+	return &publicDataRequest{admission: a, request: req, input: input, encodingCharge: encoding}
 }
 
 func (r *publicDataRequest) release() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if r.dataSlot {
-		a.active--
-	}
+	a.active--
 	a.bytes -= r.input + r.encodingCharge + r.materializationCharge
 	r.approved = nil
 	r.released = true

@@ -1,11 +1,14 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,8 +41,8 @@ func (admittedPublicDataFixture) GetVertices(context.Context, *connect.Request[p
 }
 
 func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
-	if got := newPublicDataAdmission(0).maxActive; got != 2 {
-		t.Fatalf("unlimited setting reserved %d maximum-sized requests, want 2", got)
+	if got := newPublicDataAdmission(0).readBytes; got != publicDataMessageBytes {
+		t.Fatalf("unlimited setting must still bound the decode input: %d", got)
 	}
 	for _, http2 := range []bool{false, true} {
 		name := "HTTP1"
@@ -48,7 +51,7 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			admission := newPublicDataAdmission(16 << 10)
-			admission.maxActive = 1
+			admission.maxBytes = admission.decodeCharge + publicDataEncodingScratch - 1
 			initializers := make(chan struct{}, 8)
 			handler := admission.handler(admittedPublicDataFixture{}, connect.WithRequestInitializer(func(connect.Spec, any) error {
 				initializers <- struct{}{}
@@ -87,7 +90,7 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req.Header.Set("Content-Type", "application/proto")
+			req.Header.Set("Content-Type", "application/grpc")
 			req.Header.Set("Connect-Protocol-Version", "1")
 			req.Header.Set("Test-Request", "hold")
 			go func() {
@@ -146,6 +149,124 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 				t.Fatal("decoder refusal leaked transport credit", err)
 			}
 		})
+	}
+}
+
+func TestPublicDataAdmissionAllowsConcurrentSmallChunkedRequests(t *testing.T) {
+	const parallel = 32
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	admission := newPublicDataAdmission(16 << 20)
+	entered := make(chan struct{}, parallel)
+	release := make(chan struct{})
+	fixture := publicDataResponseFixture{onGet: func() {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}}
+	data := admission.handler(fixture)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.ContentLength != -1 || !slices.Contains(req.TransferEncoding, "chunked") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		data.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	defer cancel()
+	results := make(chan error, parallel)
+	for range parallel {
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+				server.URL+graphv1connect.LanternServiceGetVerticesProcedure, bytes.NewReader([]byte{0x0a, 0x01, 'x'}))
+			if err != nil {
+				results <- err
+				return
+			}
+			req.Header.Set("Content-Type", "application/proto")
+			req.Header.Set("Connect-Protocol-Version", "1")
+			req.ContentLength = -1
+			req.TransferEncoding = []string{"chunked"}
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				results <- err
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				results <- fmt.Errorf("small chunked request returned %s", resp.Status)
+				return
+			}
+			_, err = io.Copy(io.Discard, resp.Body)
+			results <- err
+		}()
+	}
+	for range parallel {
+		select {
+		case <-entered:
+		case err := <-results:
+			t.Fatalf("request finished before all small requests were admitted: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(release)
+	for range parallel {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("returned requests retained active=%d bytes=%d", admission.active, admission.bytes)
+	}
+}
+
+func TestPublicDataAdmissionBoundsStalledChunkedRequestByConnectTimeout(t *testing.T) {
+	admission := newPublicDataAdmission(16 << 20)
+	entered := make(chan struct{}, 1)
+	handler := admission.handler(admittedPublicDataFixture{}, connect.WithRequestInitializer(func(connect.Spec, any) error {
+		entered <- struct{}{}
+		return nil
+	}))
+	returned := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(returned)
+		handler.ServeHTTP(w, req)
+	}))
+	t.Cleanup(server.Close)
+	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/proto\r\nConnect-Protocol-Version: 1\r\nConnect-Timeout-Ms: 75\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n\x0a\x01x\r\n",
+		graphv1connect.LanternServiceGetVerticesProcedure, server.Listener.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusGatewayTimeout || !bytes.Contains(body, []byte("deadline_exceeded")) {
+		t.Fatalf("stalled request returned %s %s, %v", resp.Status, body, err)
+	}
+	<-returned
+	if len(entered) != 0 {
+		t.Fatal("expired chunked request reached Connect decoding")
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("expired request retained active=%d bytes=%d", admission.active, admission.bytes)
 	}
 }
 
@@ -245,7 +366,7 @@ func TestPublicDataResponseAdmissionNativeProtocols(t *testing.T) {
 		{name: "grpc-web-json", options: []connect.ClientOption{connect.WithGRPCWeb(), connect.WithProtoJSON()}, json: true},
 	} {
 		t.Run(protocol.name, func(t *testing.T) {
-			client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, protocol.options...)
+			client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, append([]connect.ClientOption{connect.WithSendGzip()}, protocol.options...)...)
 			unary := func(mode string) (*connect.Response[pb.GetVerticesResponse], error) {
 				return client.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{mode}}))
 			}
@@ -329,8 +450,8 @@ func TestPublicDataDecodeAndResponseShareOnePoolUntilHTTPReturn(t *testing.T) {
 			t.Fatalf("request %q did not return its reservation: %v", want, ctx.Err())
 		}
 	}
-	api := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithGRPCWeb())
-	browser := graphv1connect.NewLanternServiceClient(server.Client(), server.URL+"/browser", connect.WithProtoJSON())
+	api := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithGRPCWeb(), connect.WithSendGzip())
+	browser := graphv1connect.NewLanternServiceClient(server.Client(), server.URL+"/browser", connect.WithProtoJSON(), connect.WithSendGzip())
 	hold, stop := context.WithCancel(ctx)
 	defer stop()
 	req := connect.NewRequest(&pb.BackupSnapshotRequest{VertexPrefix: "hold"})
@@ -434,7 +555,7 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 			t.Fatalf("returned request retained %d bytes in %d reservations", admission.bytes, admission.active)
 		}
 	}
-	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON())
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON(), connect.WithSendGzip())
 	large, err := client.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "large"}))
 	if large != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
 		t.Fatalf("oversized singular attachment started encoding: %v", err)
@@ -565,7 +686,7 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 		handler.ServeHTTP(w, req)
 	}))
 	defer server.Close()
-	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON())
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON(), connect.WithSendGzip())
 	call := func(request *pb.SearchVerticesRequest) (*connect.Response[pb.SearchVerticesResponse], error) {
 		t.Helper()
 		response, err := client.SearchVertices(ctx, connect.NewRequest(request))
@@ -665,7 +786,7 @@ func TestPublicDataStoredIlluminateMaterializationSharesHTTPReservation(t *testi
 		handler.ServeHTTP(w, req)
 	}))
 	defer server.Close()
-	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON())
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON(), connect.WithSendGzip())
 	call := func(request *pb.IlluminateRequest) (*connect.Response[pb.IlluminateResponse], error) {
 		t.Helper()
 		response, err := client.Illuminate(ctx, connect.NewRequest(request))

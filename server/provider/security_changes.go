@@ -72,7 +72,7 @@ func (a *publicDataAdmission) watchChangesHandler(svc graphv1connect.LanternChan
 			unmatched.ServeHTTP(w, req)
 			return
 		}
-		request := a.reserve(req, input, publicDataEncodingScratch, false)
+		request := a.reserve(req, input, publicDataEncodingScratch)
 		if request == nil {
 			if req.ProtoMajor == 1 {
 				w.Header().Set("Connection", "close")

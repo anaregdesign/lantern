@@ -58,7 +58,7 @@ func TestRequestDecodeCompactAllocationRegression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			original := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "unchanged"}}}
 			message := proto.Clone(original).(*pb.PutVerticesRequest)
-			c := boundedRequestCodec{name: "proto", read: tc.limit}
+			c := boundedRequestCodec{name: "proto", read: tc.limit, nodes: decodeNodes(tc.limit)}
 			err := c.Unmarshal(tc.raw, message)
 			if connect.CodeOf(err) != connect.CodeResourceExhausted || !proto.Equal(message, original) {
 				t.Fatal("must refuse before destination allocation/reset", err)
@@ -87,7 +87,7 @@ func TestRequestDecodeStructuralBoundaries(t *testing.T) {
 					raw = []byte(`{"keys":[` + strings.TrimSuffix(strings.Repeat(`"",`, n), ",") + `]}`)
 				}
 				message := &pb.GetVerticesRequest{Keys: []string{"unchanged"}}
-				c := boundedRequestCodec{name: name, read: read}
+				c := boundedRequestCodec{name: name, read: read, nodes: decodeNodes(read)}
 				err := c.Unmarshal(raw, message)
 				if delta > 0 {
 					if connect.CodeOf(err) != connect.CodeResourceExhausted || !reflect.DeepEqual(message.Keys, []string{"unchanged"}) {
@@ -110,7 +110,7 @@ func TestRequestDecodeStructuralBoundaries(t *testing.T) {
 				message = &pb.AddEdgesResponse{}
 			}
 			raw := protowire.AppendBytes([]byte{0x12}, payload)
-			err := (boundedRequestCodec{name: "proto", read: read}).Unmarshal(raw, message)
+			err := (boundedRequestCodec{name: "proto", read: read, nodes: decodeNodes(read)}).Unmarshal(raw, message)
 			if (err != nil) != (delta > 0) {
 				t.Fatal("packed boundary", kind, delta, err)
 			}
@@ -119,7 +119,7 @@ func TestRequestDecodeStructuralBoundaries(t *testing.T) {
 }
 
 func TestRequestDecodeNestedUnknownAndUnsupported(t *testing.T) {
-	c := boundedRequestCodec{name: "proto", read: 128 << 10}
+	c := boundedRequestCodec{name: "proto", read: 128 << 10, nodes: decodeNodes(128 << 10)}
 	// A normal nested/oneof request remains supported in both encodings.
 	request := &pb.PrepareSecurityChangesRequest{CurrentReview: &pb.CurrentSecurityReview{Changes: []*pb.SecurityChange{{Operation: &pb.SecurityChange_PutRole{PutRole: &pb.SecurityRole{Name: "ordinary"}}}}}}
 	for _, name := range []string{"proto", "json"} {
@@ -168,7 +168,7 @@ func TestRequestDecodeNestedUnknownAndUnsupported(t *testing.T) {
 		}
 	}
 	// Existing JSON unknown-field semantics remain rejecting.
-	if err := (boundedRequestCodec{name: "json", read: 4096}).Unmarshal([]byte(`{"unknown":[{},{},{}]}`), &pb.GetVerticesRequest{}); err == nil {
+	if err := (boundedRequestCodec{name: "json", read: 4096, nodes: decodeNodes(4096)}).Unmarshal([]byte(`{"unknown":[{},{},{}]}`), &pb.GetVerticesRequest{}); err == nil {
 		t.Fatal("discarded unknown JSON")
 	}
 	for _, levels := range []int{98, 99, 100} {
@@ -204,7 +204,7 @@ func TestRequestDecodeByteBoundaryAndLargePayload(t *testing.T) {
 		}
 		for _, delta := range []int{-1, 0, 1} {
 			target := &pb.Vertex{Key: "unchanged"}
-			err = (boundedRequestCodec{name: name, read: len(raw) + delta}).Unmarshal(raw, target)
+			err = (boundedRequestCodec{name: name, read: len(raw) + delta, nodes: decodeNodes(len(raw) + delta)}).Unmarshal(raw, target)
 			if delta < 0 {
 				if err == nil || target.Key != "unchanged" {
 					t.Fatal("byte overflow changed target", err)
