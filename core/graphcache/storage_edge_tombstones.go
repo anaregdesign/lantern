@@ -61,7 +61,7 @@ func (c *GraphCache[S, T]) verifyEdgeCausalCensusLocked(ctx context.Context, vie
 			tombstone: tombstoneEntry{ts: record.Floors.Tombstone.HLC, expiration: record.Floors.Tombstone.Expiration},
 		}
 		applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
-		if !applied.agreesWithCommitted(want.header, want.present) || !applied.edgeCausalPreimage.equal(want) {
+		if !applied.agreesWithCommitted(want.header, want.present) || !applied.equal(want) {
 			return fmt.Errorf("%w: selected Edge differs from the recovered causal state", graphstore.ErrInvalidRow)
 		}
 		if want.present {
