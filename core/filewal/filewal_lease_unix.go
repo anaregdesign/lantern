@@ -1,6 +1,6 @@
 //go:build darwin || linux
 
-package mutationlog
+package filewal
 
 import (
 	"errors"

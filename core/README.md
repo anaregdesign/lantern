@@ -52,6 +52,7 @@ Source of a selected Edge. Startup expiry runs to completion before serving.
 | [HLC](hlc/) | Hybrid logical timestamps and restore floors. |
 | [LLM](llm/) | Model interface and structured-output adapters. |
 | [MutationLog](mutationlog/) | Committed mutation history, bounded subscriptions, and WAL publication. |
+| [FileWAL](filewal/) | Native WAL framing, path leases, durable tip witnesses, and recovery. |
 | [MutationReceipt](mutationreceipt/) | Bounded receipt and epoch tracking. |
 | [NLP](nlp/) | Term dictionary and bag-of-words collections. |
 | [PrivateFile](privatefile/) | Platform-specific private file handling. |

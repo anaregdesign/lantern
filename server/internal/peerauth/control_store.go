@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 // ControlFloor is an explicitly supplied membership minimum, not a promise,
@@ -64,7 +64,7 @@ func prepareControlStore(o ControlStoreOptions) (_ *ControlStore, err error) {
 		o.Now = time.Now
 	}
 	o.Profile.Voters = append([]ControlVoter(nil), o.Profile.Voters...)
-	lease, err := mutationlog.AcquireFileWALLease(o.Path)
+	lease, err := filewal.AcquireFileWALLease(o.Path)
 	if err != nil {
 		return nil, err
 	}

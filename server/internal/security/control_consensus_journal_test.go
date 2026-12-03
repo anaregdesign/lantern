@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
@@ -51,7 +52,7 @@ func TestS2CJournalDurableRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(j.records, wantRecords) {
 		t.Fatalf("caller modified retained history: %q", j.records)
 	}
-	if _, err := mutationlog.AcquireFileWALLease(path); !errors.Is(err, mutationlog.ErrFileWALLeaseBusy) {
+	if _, err := filewal.AcquireFileWALLease(path); !errors.Is(err, filewal.ErrFileWALLeaseBusy) {
 		t.Fatalf("live journal did not retain lease: %v", err)
 	}
 	wantUsed := j.used
@@ -240,7 +241,7 @@ func TestS2CJournalRollbackAndFullSuffixValidation(t *testing.T) {
 			if restored != nil || err == nil || damage != "semantic suffix" && visits != 0 {
 				t.Fatalf("invalid history accepted: owner=%v err=%v visits=%d", restored, err, visits)
 			}
-			lease, err := mutationlog.AcquireFileWALLease(path)
+			lease, err := filewal.AcquireFileWALLease(path)
 			if err != nil {
 				t.Fatalf("failed recovery leaked lease: %v", err)
 			}
@@ -331,7 +332,7 @@ func TestS2CJournalConstructionAndCloseOwnership(t *testing.T) {
 		if !panicked {
 			t.Fatal("replay checkpoint did not run")
 		}
-		lease, err := mutationlog.AcquireFileWALLease(path)
+		lease, err := filewal.AcquireFileWALLease(path)
 		if err != nil {
 			t.Fatalf("panic leaked lease: %v", err)
 		}
@@ -352,7 +353,7 @@ func TestS2CJournalConstructionAndCloseOwnership(t *testing.T) {
 		go func() { _, err := j.append([]byte("active"), 0, 0); appendDone <- err }()
 		<-entered
 		go func() { closeDone <- j.close() }()
-		if lease, err := mutationlog.AcquireFileWALLease(path); !errors.Is(err, mutationlog.ErrFileWALLeaseBusy) {
+		if lease, err := filewal.AcquireFileWALLease(path); !errors.Is(err, filewal.ErrFileWALLeaseBusy) {
 			if lease != nil {
 				_ = lease.Close()
 			}
@@ -373,7 +374,7 @@ func TestS2CJournalConstructionAndCloseOwnership(t *testing.T) {
 		if !errors.Is(j.guard(), errS2CJournalClosed) {
 			t.Fatal("closed journal remained readable")
 		}
-		lease, err := mutationlog.AcquireFileWALLease(path)
+		lease, err := filewal.AcquireFileWALLease(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +395,7 @@ func TestS2CJournalConstructionAndCloseOwnership(t *testing.T) {
 			if panicked != panics || !errors.Is(j.guard(), errS2CJournalUnknown) || !errors.Is(j.guard(), mutationlog.ErrWALIndeterminate) {
 				t.Fatalf("close hid uncertainty: panic=%v guard=%v", panicked, j.guard())
 			}
-			lease, err := mutationlog.AcquireFileWALLease(path)
+			lease, err := filewal.AcquireFileWALLease(path)
 			if err != nil {
 				t.Fatalf("close failure stranded lease: %v", err)
 			}

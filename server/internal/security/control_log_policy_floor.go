@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
@@ -89,7 +90,7 @@ func (o *s2cParticipant) restoreLogPolicyFloor() error {
 	if o.logPolicyFloor.Index == 0 || o.logPolicyFloor.Chain != [32]byte{} {
 		return nil
 	}
-	cut, err := mutationlog.InspectFileWALCut(o.config.PPath, o.logPolicyFloor.Index, s2cDecodeJournalPayload, func(e mutationlog.Entry) error {
+	cut, err := filewal.InspectFileWALCut(o.config.PPath, o.logPolicyFloor.Index, s2cDecodeJournalPayload, func(e mutationlog.Entry) error {
 		if _, ok := e.Op.(s2cJournalPayload); !ok {
 			return errS2CProtocol
 		}

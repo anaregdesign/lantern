@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
@@ -79,7 +79,7 @@ type Publisher struct {
 	state          journal
 	raw            []byte
 	path           string
-	leases         []*mutationlog.FileWALLease
+	leases         []*filewal.FileWALLease
 	signers        []signer
 	files          fileOps
 	capacity       time.Time
@@ -184,7 +184,7 @@ func openOwnedWithClock(configPath, statePath, mode string, now time.Time, addit
 		}
 	}
 	for _, path := range lockPaths {
-		lease, e := mutationlog.AcquireFileWALLease(path)
+		lease, e := filewal.AcquireFileWALLease(path)
 		if e != nil {
 			return nil, ErrState
 		}

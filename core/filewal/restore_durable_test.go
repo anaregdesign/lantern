@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"bytes"
@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
 // Both fixture variants leave a complete record whose last Sync acknowledgement
@@ -28,7 +29,7 @@ func durableTipResumeFixture(t *testing.T, ahead bool) (string, *FileWALLease, *
 			t.Fatal(err)
 		}
 		var err error
-		wal, err = ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(Entry) error { return nil })
+		wal, err = ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +102,7 @@ func (f *durableResumeFile) Close() error {
 }
 
 func traceDurableResume(trace *durableResumeTrace, resumed **FileWAL, file **durableResumeFile) resumeFileWALFunc {
-	return func(path string, encode func(MutationOp) ([]byte, error), decode func([]byte) (MutationOp, error), visit func(Entry) error) (*FileWAL, error) {
+	return func(path string, encode func(mutationlog.MutationOp) ([]byte, error), decode func([]byte) (mutationlog.MutationOp, error), visit func(mutationlog.Entry) error) (*FileWAL, error) {
 		wal, err := ResumeFileWAL(path, encode, decode, visit)
 		if err != nil {
 			return nil, err
@@ -126,9 +127,9 @@ func TestResumeLogFromFileWALWithDurableTipBarriers(t *testing.T) {
 			tip.file = tipFile
 			var wal *FileWAL
 			var walFile *durableResumeFile
-			var restored []Entry
-			var log *Log
-			var owner io.Closer
+			var restored []mutationlog.Entry
+			var log *mutationlog.Log
+			var owner TipLogOwner
 			checkNoBarrier := func() {
 				if len(trace.events) != 0 {
 					t.Fatalf("application callback after recovery barrier: %v", trace.events)
@@ -136,10 +137,10 @@ func TestResumeLogFromFileWALWithDurableTipBarriers(t *testing.T) {
 			}
 			err = lease.WithPath(func(canonical string) error {
 				var resumeErr error
-				log, owner, resumeErr = resumeLogFromFileWALWithDurableTip(canonical, Options{Capacity: 1}, fileWALStringEncode,
-					func(p []byte) (MutationOp, error) { checkNoBarrier(); return fileWALStringDecode(p) },
-					func(e Entry) error { checkNoBarrier(); return fileWALCutValidEntry(e) },
-					func(e Entry) error { checkNoBarrier(); restored = append(restored, e); return nil }, tip,
+				log, owner, resumeErr = resumeLogFromFileWALWithDurableTip(canonical, mutationlog.Options{Capacity: 1}, fileWALStringEncode,
+					func(p []byte) (mutationlog.MutationOp, error) { checkNoBarrier(); return fileWALStringDecode(p) },
+					func(e mutationlog.Entry) error { checkNoBarrier(); return fileWALCutValidEntry(e) },
+					func(e mutationlog.Entry) error { checkNoBarrier(); restored = append(restored, e); return nil }, tip,
 					traceDurableResume(trace, &wal, &walFile), func(dir string) error {
 						if dir != filepath.Dir(lease.Path()) || wal.tip != nil || tip.bound {
 							t.Fatalf("directory barrier path/binding = %q, %p, %v", dir, wal.tip, tip.bound)
@@ -162,7 +163,7 @@ func TestResumeLogFromFileWALWithDurableTipBarriers(t *testing.T) {
 			if !reflect.DeepEqual(trace.events, want) {
 				t.Fatalf("recovery order = %v, want %v", trace.events, want)
 			}
-			if log.wal != wal || wal.file != walFile || tip.file != tipFile || walFile.closed || tipFile.closed {
+			if err := log.ObserveWAL(wal, func(uint64) error { return nil }); err != nil || wal.file != walFile || tip.file != tipFile || walFile.closed || tipFile.closed {
 				t.Fatal("Log did not retain the exact recovered and synced file descriptors")
 			}
 			if len(restored) != 2 || log.Len() != 1 || log.RetainedEntries()[0].Seq != 2 {
@@ -183,16 +184,24 @@ func TestResumeLogFromFileWALWithDurableTipBarriers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			witness, err := wal.TipWitness(2)
-			if err != nil || witness.ChainSHA256 != cut.ObservedChainSHA256 {
-				t.Fatalf("recovered witness = %+v, %v", witness, err)
+			provenance, err := owner.TipProvenance(lease.Path())
+			if err != nil {
+				t.Fatal(err)
 			}
-			entry, err := log.CommitWithPublication("third", hlc.Timestamp{}, func(Entry) {})
+			witness, err := provenance.TipWitness(lease.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertFileWALTipWitnessMatchesCut(t, witness, cut)
+			entry, err := log.CommitWithPublication("third", hlc.Timestamp{}, func(mutationlog.Entry) {})
 			if err != nil || entry.Seq != 3 {
 				t.Fatalf("next append = %+v, %v", entry, err)
 			}
 			if wal.file != walFile || tip.file != tipFile || walFile.syncs != 2 {
 				t.Fatal("append replaced the descriptor qualified during recovery")
+			}
+			if witness, err := provenance.TipWitness(lease.Path()); err != nil || witness.Seq != 3 {
+				t.Fatalf("recovered owner observed an incorrect advanced tip: %+v, %v", witness, err)
 			}
 			if err := owner.Close(); err != nil || !walFile.closed || tipFile.closed {
 				t.Fatalf("owner close did not preserve borrowed tip ownership: %v", err)
@@ -217,15 +226,15 @@ func TestResumeLogFromFileWALWithDurableTipBarrierFailures(t *testing.T) {
 					tip.file = tipFile
 					var wal *FileWAL
 					var walFile *durableResumeFile
-					var log *Log
+					var log *mutationlog.Log
 					var owner io.Closer
 					var err error
 					var caught any
 					func() {
 						defer func() { caught = recover() }()
 						err = lease.WithPath(func(canonical string) error {
-							log, owner, err = resumeLogFromFileWALWithDurableTip(canonical, Options{}, fileWALStringEncode,
-								fileWALStringDecode, fileWALCutValidEntry, func(Entry) error { return nil }, tip,
+							log, owner, err = resumeLogFromFileWALWithDurableTip(canonical, mutationlog.Options{}, fileWALStringEncode,
+								fileWALStringDecode, fileWALCutValidEntry, func(mutationlog.Entry) error { return nil }, tip,
 								traceDurableResume(trace, &wal, &walFile), func(string) error { return trace.record("directory-sync") })
 							return err
 						})
@@ -289,31 +298,31 @@ func TestResumeLogFromFileWALWithDurableTipCallbacksBeforeBarriers(t *testing.T)
 					}
 					return failure
 				}
-				decode := func(p []byte) (MutationOp, error) {
+				decode := func(p []byte) (mutationlog.MutationOp, error) {
 					if phase == "decode" && string(p) == "second" {
 						return nil, fail()
 					}
 					return fileWALStringDecode(p)
 				}
-				validate := func(e Entry) error {
+				validate := func(e mutationlog.Entry) error {
 					if phase == "validate" && e.Seq == 2 {
 						return fail()
 					}
 					return nil
 				}
-				restore := func(e Entry) error {
+				restore := func(e mutationlog.Entry) error {
 					if phase == "restore" && e.Seq == 2 {
 						return fail()
 					}
 					return nil
 				}
-				var log *Log
+				var log *mutationlog.Log
 				var owner io.Closer
 				var caught any
 				func() {
 					defer func() { caught = recover() }()
 					err = lease.WithPath(func(canonical string) error {
-						log, owner, err = ResumeLogFromFileWALWithDurableTip(canonical, Options{}, fileWALStringEncode, decode, validate, restore, tip)
+						log, owner, err = ResumeLogFromFileWALWithDurableTip(canonical, mutationlog.Options{}, fileWALStringEncode, decode, validate, restore, tip)
 						return err
 					})
 				}()
@@ -340,7 +349,7 @@ func TestDurableTipRecoverySyncGuards(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wal, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(Entry) error { return nil })
+			wal, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error { return nil })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -389,27 +398,27 @@ func TestDurableTipRecoverySyncGuards(t *testing.T) {
 }
 
 func TestDurableTipRecoveryMixedFileWALFailures(t *testing.T) {
-	for _, sentinel := range []error{ErrClosed, ErrSeqExhausted, context.Canceled, &DefiniteWALAbort{Cause: errors.New("abort-shaped cause")}} {
+	for _, sentinel := range []error{mutationlog.ErrClosed, mutationlog.ErrSeqExhausted, context.Canceled, &mutationlog.DefiniteWALAbort{Cause: errors.New("abort-shaped cause")}} {
 		for _, reverse := range []bool{false, true} {
 			for _, phase := range []string{"wal-write", "wal-sync-1"} {
 				t.Run(fmt.Sprintf("%s/reverse=%v/%s", sentinel, reverse, phase), func(t *testing.T) {
 					_, lease, wal, tip, binding := fileWALTipFixture(t)
 					path := lease.Path()
-					mixed := fmt.Errorf("wrapped mixed failure: %w", errors.Join(ErrWALIndeterminate, sentinel))
+					mixed := fmt.Errorf("wrapped mixed failure: %w", errors.Join(mutationlog.ErrWALIndeterminate, sentinel))
 					if reverse {
-						mixed = errors.Join(sentinel, fmt.Errorf("wrapped uncertainty: %w", ErrWALIndeterminate))
+						mixed = errors.Join(sentinel, fmt.Errorf("wrapped uncertainty: %w", mutationlog.ErrWALIndeterminate))
 					}
 					trace := &durableResumeTrace{fault: phase, err: mixed}
 					file := &durableResumeFile{File: wal.file.(*os.File), name: "wal", trace: trace}
 					wal.file = file
-					log := New(Options{WAL: wal})
+					log := mutationlog.New(mutationlog.Options{WAL: wal})
 					published := false
-					_, err := log.CommitWithPublication("uncertain", fileWALEntry(1, "uncertain").HLC, func(Entry) { published = true })
-					if !errors.Is(err, ErrWALIndeterminate) || !errors.Is(err, sentinel) || published || !wal.unusable {
+					_, err := log.CommitWithPublication("uncertain", fileWALEntry(1, "uncertain").HLC, func(mutationlog.Entry) { published = true })
+					if !errors.Is(err, mutationlog.ErrWALIndeterminate) || !errors.Is(err, sentinel) || published || !wal.unusable {
 						t.Fatalf("mixed I/O failure = %v, publication=%v, unusable=%v", err, published, wal.unusable)
 					}
 					iocount := len(trace.events)
-					if _, err := log.CommitWithPublication("retry", hlc.Timestamp{}, nil); !errors.Is(err, ErrWALIndeterminate) {
+					if _, err := log.CommitWithPublication("retry", hlc.Timestamp{}, nil); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 						t.Fatalf("retry after uncertain frame = %v", err)
 					}
 					if len(trace.events) != iocount || log.Len() != 0 {
@@ -432,9 +441,9 @@ func TestDurableTipRecoveryMixedFileWALFailures(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer tip.Close()
-					var restored []Entry
-					resumed, owner, err := ResumeLogFromFileWALWithDurableTip(path, Options{}, fileWALStringEncode, fileWALStringDecode,
-						fileWALCutValidEntry, func(e Entry) error { restored = append(restored, e); return nil }, tip)
+					var restored []mutationlog.Entry
+					resumed, owner, err := ResumeLogFromFileWALWithDurableTip(path, mutationlog.Options{}, fileWALStringEncode, fileWALStringDecode,
+						fileWALCutValidEntry, func(e mutationlog.Entry) error { restored = append(restored, e); return nil }, tip)
 					if err != nil {
 						t.Fatal(err)
 					}

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 func TestControlStoreUsesWholeTimeInterval(t *testing.T) {
@@ -257,7 +257,7 @@ func TestS3AIndependentControlCheckpointPanicMustClose(t *testing.T) {
 							_ = resumed.Close()
 							t.Fatal("zero floor did not reject retained terminal binding fence", err)
 						}
-						lease, err := mutationlog.AcquireFileWALLease(opts.Path)
+						lease, err := filewal.AcquireFileWALLease(opts.Path)
 						if err != nil {
 							t.Fatal("failed recovery stranded M lease", err)
 						}
@@ -341,7 +341,7 @@ func TestS3AIndependentControlConstructionPanicMustReleaseLease(t *testing.T) {
 			if calls != tc.panicAt || recovered != fault {
 				t.Fatal("clock fault boundary did not preserve original panic", calls, recovered)
 			}
-			lease, err := mutationlog.AcquireFileWALLease(opts.Path)
+			lease, err := filewal.AcquireFileWALLease(opts.Path)
 			if err != nil {
 				t.Fatal("constructor panic stranded the unreturned M lease", err)
 			}
@@ -364,7 +364,7 @@ func TestS3AIndependentControlConstructionPanicMustReleaseLease(t *testing.T) {
 			if store.Check(t.Context()) != nil {
 				t.Fatal("valid retry did not publish membership")
 			}
-			if lease, err := mutationlog.AcquireFileWALLease(opts.Path); !errors.Is(err, mutationlog.ErrFileWALLeaseBusy) {
+			if lease, err := filewal.AcquireFileWALLease(opts.Path); !errors.Is(err, filewal.ErrFileWALLeaseBusy) {
 				if lease != nil {
 					_ = lease.Close()
 				}

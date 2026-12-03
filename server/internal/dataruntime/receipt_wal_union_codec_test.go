@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -421,7 +422,7 @@ func TestReceiptWALUnionCodecRejectsUnservableReplicatedPutSlots(t *testing.T) {
 				t.Fatalf("unservable replicated Put decoded: %v", err)
 			}
 			path := filepath.Join(t.TempDir(), "replicated-put.wal")
-			wal, err := mutationlog.CreateFileWAL(path, encodeReceiptWALUnion)
+			wal, err := filewal.CreateFileWAL(path, encodeReceiptWALUnion)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -431,7 +432,7 @@ func TestReceiptWALUnionCodecRejectsUnservableReplicatedPutSlots(t *testing.T) {
 			if err := wal.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := mutationlog.ReplayFileWAL(path, decodeReceiptWALUnion, func(mutationlog.Entry) error {
+			if err := filewal.ReplayFileWAL(path, decodeReceiptWALUnion, func(mutationlog.Entry) error {
 				t.Fatal("replay visited an unservable replicated Put")
 				return nil
 			}); err != nil {
@@ -474,7 +475,7 @@ func TestReceiptWALUnionCodecRejectsAliasedSyntheticAddIDs(t *testing.T) {
 
 func TestReceiptWALUnionCodecMixedFileWALRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mixed.wal")
-	wal, err := mutationlog.CreateFileWAL(path, encodeReceiptWALUnion)
+	wal, err := filewal.CreateFileWAL(path, encodeReceiptWALUnion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,11 +514,11 @@ func TestReceiptWALUnionCodecMixedFileWALRoundTrip(t *testing.T) {
 		}
 		return nil
 	}
-	if err := mutationlog.ReplayFileWAL(path, decodeReceiptWALUnion, check); err != nil || visits != 2 {
+	if err := filewal.ReplayFileWAL(path, decodeReceiptWALUnion, check); err != nil || visits != 2 {
 		t.Fatalf("mixed FileWAL replay = %v, visits=%d", err, visits)
 	}
 	visits = 0
-	resumed, err := mutationlog.ResumeFileWAL(path, encodeReceiptWALUnion, decodeReceiptWALUnion, check)
+	resumed, err := filewal.ResumeFileWAL(path, encodeReceiptWALUnion, decodeReceiptWALUnion, check)
 	if err != nil || visits != 2 {
 		t.Fatalf("mixed FileWAL resume = %v, visits=%d", err, visits)
 	}
@@ -798,7 +799,7 @@ func TestReceiptWALUnionCodecFrameHLCMismatch(t *testing.T) {
 	// FileWAL itself accepts the frame bytes; the replay visitor must fail
 	// closed before restoring graph, receipt or origin state.
 	path := filepath.Join(t.TempDir(), "bad-hlc.wal")
-	wal, err := mutationlog.CreateFileWAL(path, encodeReceiptWALUnion)
+	wal, err := filewal.CreateFileWAL(path, encodeReceiptWALUnion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,7 +810,7 @@ func TestReceiptWALUnionCodecFrameHLCMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	visits := 0
-	err = mutationlog.ReplayFileWAL(path, decodeReceiptWALUnion, func(entry mutationlog.Entry) error {
+	err = filewal.ReplayFileWAL(path, decodeReceiptWALUnion, func(entry mutationlog.Entry) error {
 		visits++
 		return validateReceiptWALUnionEntry(entry)
 	})

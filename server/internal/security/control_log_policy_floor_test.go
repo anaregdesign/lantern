@@ -3,6 +3,7 @@ package security
 import (
 	"bytes"
 	"errors"
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"path/filepath"
 	"testing"
@@ -97,7 +98,7 @@ func TestLogPolicyFloorCorruptPersistedMarkerRefusesRestore(t *testing.T) {
 	s2RestoreTestReplaceFinalPayload(t, config.PPath, bad)
 	// Supply even the physically updated tip. The unknown typed floor must
 	// still fail semantic replay rather than be ignored as an optional tail.
-	cut, err := mutationlog.InspectFileWALCut(config.PPath, pf.Index, s2cDecodeJournalPayload, func(mutationlog.Entry) error { return nil })
+	cut, err := filewal.InspectFileWALCut(config.PPath, pf.Index, s2cDecodeJournalPayload, func(mutationlog.Entry) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"context"
@@ -10,13 +10,15 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
 func TestFileWALTipJournalSurvivesProcessExit(t *testing.T) {
 	const childKey = "LANTERN_TEST_FILEWAL_TIP_CHILD"
 	if path := os.Getenv(childKey); path != "" {
 		binding := sha256.Sum256([]byte("fresh process epoch and policy"))
-		log, _, err := CreateLeasedLogWithFileWALTip(path, Options{}, fileWALStringEncode, binding)
+		log, _, err := CreateLeasedLogWithFileWALTip(path, mutationlog.Options{}, fileWALStringEncode, binding)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,8 +46,8 @@ func TestFileWALTipJournalSurvivesProcessExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tip.Close()
-	log, owner, err := ResumeLogFromFileWALWithTip(lease.Path(), Options{}, fileWALStringEncode,
-		fileWALStringDecode, fileWALCutValidEntry, func(Entry) error { return nil }, tip)
+	log, owner, err := ResumeLogFromFileWALWithTip(lease.Path(), mutationlog.Options{}, fileWALStringEncode,
+		fileWALStringDecode, fileWALCutValidEntry, func(mutationlog.Entry) error { return nil }, tip)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +59,7 @@ func TestFileWALTipJournalSurvivesProcessExit(t *testing.T) {
 
 func TestFileWALTipJournalRejectsValidPrefixTruncationAndReplacement(t *testing.T) {
 	path, lease, wal, journal, binding := fileWALTipFixture(t)
-	for _, entry := range []Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")} {
+	for _, entry := range []mutationlog.Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")} {
 		if err := wal.Write(entry); err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +124,7 @@ func TestFileWALTipJournalCatchesUpValidUnpublishedSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate a crash after WAL fsync and before the next tip sync.
-	bare, err := ResumeFileWAL(lease.Path(), fileWALStringEncode, fileWALStringDecode, func(Entry) error { return nil })
+	bare, err := ResumeFileWAL(lease.Path(), fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +149,7 @@ func TestFileWALTipJournalCatchesUpValidUnpublishedSuffix(t *testing.T) {
 	if seq, chain, ok := resumed.Frontier(); !ok || seq != 2 || chain != cut.ObservedChainSHA256 {
 		t.Fatalf("caught-up tip = (%d, %x, %v), want seq 2 chain %x", seq, chain, ok, cut.ObservedChainSHA256)
 	}
-	appendable, err := ResumeFileWAL(lease.Path(), fileWALStringEncode, fileWALStringDecode, func(Entry) error { return nil })
+	appendable, err := ResumeFileWAL(lease.Path(), fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +243,7 @@ func TestFileWALTipJournalRejectsDifferentWALBinding(t *testing.T) {
 
 func TestFileWALTipJournalFailurePreventsLogPublication(t *testing.T) {
 	_, _, wal, journal, _ := fileWALTipFixture(t)
-	log := New(Options{WAL: wal})
+	log := mutationlog.New(mutationlog.Options{WAL: wal})
 	defer log.Close()
 	journal.mu.Lock()
 	if err := journal.file.Close(); err != nil {
@@ -252,9 +254,9 @@ func TestFileWALTipJournalFailurePreventsLogPublication(t *testing.T) {
 	journal.file = failingTipWriter{err: journalingFailure}
 	journal.mu.Unlock()
 	published := false
-	if _, err := log.CommitWithPublication("first", fileWALEntry(1, "first").HLC, func(Entry) {
+	if _, err := log.CommitWithPublication("first", fileWALEntry(1, "first").HLC, func(mutationlog.Entry) {
 		published = true
-	}); !errors.Is(err, ErrWALIndeterminate) || !errors.Is(err, journalingFailure) {
+	}); !errors.Is(err, mutationlog.ErrWALIndeterminate) || !errors.Is(err, journalingFailure) {
 		t.Fatalf("commit with failed tip = %v", err)
 	}
 	if published {
@@ -263,7 +265,7 @@ func TestFileWALTipJournalFailurePreventsLogPublication(t *testing.T) {
 	if _, ok := log.LastSeq(); ok {
 		t.Fatal("Log published an unjournaled sequence")
 	}
-	if _, err := log.CommitWithPublication("retry", fileWALEntry(1, "retry").HLC, nil); !errors.Is(err, ErrWALIndeterminate) {
+	if _, err := log.CommitWithPublication("retry", fileWALEntry(1, "retry").HLC, nil); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 		t.Fatalf("commit after tip failure = %v", err)
 	}
 }

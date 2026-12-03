@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -279,7 +280,7 @@ func TestAppRunOnlyCompletedDrainUsesOrderlySecurityShutdown(t *testing.T) {
 				}
 			}
 			// Data remains an independent terminal owner, including on sys failure.
-			lease, err := mutationlog.AcquireFileWALLease(path)
+			lease, err := filewal.AcquireFileWALLease(path)
 			if err != nil {
 				t.Fatal("App did not close its data runtime", err)
 			}

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 type StoreOptions struct {
@@ -35,7 +35,7 @@ type StoreOptions struct {
 type Store struct {
 	mu          sync.Mutex
 	options     StoreOptions
-	lease       *mutationlog.FileWALLease
+	lease       *filewal.FileWALLease
 	current     *membershipSnapshot
 	lastWall    time.Time
 	faulted     bool
@@ -66,7 +66,7 @@ func prepareStore(options StoreOptions) (*Store, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
-	lease, err := mutationlog.AcquireFileWALLease(options.Path)
+	lease, err := filewal.AcquireFileWALLease(options.Path)
 	if err != nil {
 		return nil, err
 	}

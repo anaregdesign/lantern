@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"crypto/sha256"
@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
@@ -200,8 +201,8 @@ func fileWALTipChecksum(data []byte) uint32 { return crc32.Checksum(data, fileWA
 // frames into graph, Store, origins, Log, and clock before publication.
 func (j *FileWALTipJournal) VerifyAndCatchUp(
 	walPath string,
-	decode func([]byte) (MutationOp, error),
-	validate func(Entry) error,
+	decode func([]byte) (mutationlog.MutationOp, error),
+	validate func(mutationlog.Entry) error,
 ) error {
 	if j == nil {
 		return ErrFileWALTipUnverified

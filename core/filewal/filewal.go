@@ -1,4 +1,6 @@
-package mutationlog
+// Package filewal implements the native framed mutation WAL, durability
+// witnesses, and exclusive path custody.
+package filewal
 
 import (
 	"crypto/sha256"
@@ -14,7 +16,7 @@ import (
 	"sync"
 
 	"github.com/anaregdesign/lantern/core/hlc"
-
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
@@ -29,7 +31,7 @@ import (
 type FileWAL struct {
 	mu        sync.Mutex
 	file      fileWALWriter
-	encode    func(MutationOp) ([]byte, error)
+	encode    func(mutationlog.MutationOp) ([]byte, error)
 	tip       *FileWALTipJournal
 	path      string
 	rawPrefix hash.Hash
@@ -78,7 +80,7 @@ type FileWALTipWitness struct {
 // FileWALTipProvenance binds one Log to the exact FileWAL object and canonical
 // path installed at construction. It exposes no append surface.
 type FileWALTipProvenance struct {
-	log  *Log
+	log  *mutationlog.Log
 	wal  *FileWAL
 	path string
 }
@@ -88,7 +90,7 @@ type FileWALTipProvenance struct {
 // so subsequent successful Write calls can claim a recoverable file name.
 // On an error, an incomplete file may remain and must be inspected rather
 // than silently reused. encode must produce owned, immutable payload bytes.
-func CreateFileWAL(path string, encode func(MutationOp) ([]byte, error)) (*FileWAL, error) {
+func CreateFileWAL(path string, encode func(mutationlog.MutationOp) ([]byte, error)) (*FileWAL, error) {
 	if encode == nil {
 		return nil, errors.New("mutationlog: FileWAL encoder is nil")
 	}
@@ -144,7 +146,7 @@ func CreateFileWAL(path string, encode func(MutationOp) ([]byte, error)) (*FileW
 // A successful visit remains the caller's application-continuity claim; this
 // raw WAL API does not verify that claim or initialize an in-memory Log at the
 // recovered sequence. Production must not enable it without that integration.
-func ResumeFileWAL(path string, encode func(MutationOp) ([]byte, error), decode func([]byte) (MutationOp, error), visit func(Entry) error) (*FileWAL, error) {
+func ResumeFileWAL(path string, encode func(mutationlog.MutationOp) ([]byte, error), decode func([]byte) (mutationlog.MutationOp, error), visit func(mutationlog.Entry) error) (*FileWAL, error) {
 	if encode == nil || decode == nil || visit == nil {
 		return nil, errors.New("mutationlog: FileWAL encoder, decoder, and visitor are required")
 	}
@@ -246,24 +248,24 @@ func (w *FileWAL) TipWitness(expectedSeq uint64) (FileWALTipWitness, error) {
 	}, nil
 }
 
-// FileWALTipProvenance captures the exact FileWAL installed in this Log after
-// proving that the Log, WAL, canonical path, and durable tip all agree.
-func (l *Log) FileWALTipProvenance(walPath string) (*FileWALTipProvenance, error) {
-	if l == nil {
+// BindTipProvenance certifies a Log and the exact already-owned FileWAL
+// installed in it. The returned handle exposes only durable observations.
+func BindTipProvenance(log *mutationlog.Log, wal *FileWAL, walPath string) (*FileWALTipProvenance, error) {
+	if log == nil {
 		return nil, ErrFileWALProvenance
 	}
 	canonicalPath, err := canonicalFileWALPath(walPath)
 	if err != nil {
 		return nil, err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	wal, ok := l.wal.(*FileWAL)
-	if !ok || wal == nil || wal.path != canonicalPath {
+	if wal == nil || wal.path != canonicalPath {
 		return nil, errors.Join(ErrFileWALProvenance, ErrFileWALTipBinding)
 	}
-	provenance := &FileWALTipProvenance{log: l, wal: wal, path: canonicalPath}
-	if _, err := provenance.witnessLocked(canonicalPath); err != nil {
+	provenance := &FileWALTipProvenance{log: log, wal: wal, path: canonicalPath}
+	if _, err := provenance.witness(canonicalPath); err != nil {
+		if errors.Is(err, mutationlog.ErrWALObservationMismatch) {
+			return nil, errors.Join(ErrFileWALProvenance, ErrFileWALTipBinding)
+		}
 		return nil, err
 	}
 	return provenance, nil
@@ -280,30 +282,22 @@ func (p *FileWALTipProvenance) TipWitness(walPath string) (FileWALTipWitness, er
 	if err != nil {
 		return FileWALTipWitness{}, err
 	}
-	p.log.mu.RLock()
-	defer p.log.mu.RUnlock()
-	return p.witnessLocked(canonicalPath)
-}
-
-func (p *FileWALTipProvenance) witnessLocked(canonicalPath string) (FileWALTipWitness, error) {
-	if p.log.closed {
-		return FileWALTipWitness{}, ErrClosed
-	}
-	if p.log.unusableErr != nil {
-		return FileWALTipWitness{}, p.log.unusableErr
-	}
-	if p.log.legacyWALUncertain {
-		return FileWALTipWitness{}, ErrLegacyWALUncertain
-	}
-	wal, ok := p.log.wal.(*FileWAL)
-	if !ok || wal != p.wal || p.path != canonicalPath || p.wal.path != canonicalPath {
+	witness, err := p.witness(canonicalPath)
+	if errors.Is(err, mutationlog.ErrWALObservationMismatch) {
 		return FileWALTipWitness{}, ErrFileWALProvenance
 	}
-	expectedSeq := uint64(0)
-	if p.log.hasEntries {
-		expectedSeq = p.log.lastSeq
-	}
-	return p.wal.TipWitness(expectedSeq)
+	return witness, err
+}
+
+func (p *FileWALTipProvenance) witness(canonicalPath string) (witness FileWALTipWitness, err error) {
+	err = p.log.ObserveWAL(p.wal, func(seq uint64) error {
+		if p.path != canonicalPath || p.wal.path != canonicalPath {
+			return ErrFileWALProvenance
+		}
+		witness, err = p.wal.TipWitness(seq)
+		return err
+	})
+	return witness, err
 }
 
 // Write implements WAL. A nil return means the full frame and file have been
@@ -311,7 +305,7 @@ func (p *FileWALTipProvenance) witnessLocked(canonicalPath string) (FileWALTipWi
 // aborts. Once a frame write begins, a short write, I/O error, or Sync error
 // is indeterminate; this FileWAL rejects every later write. The enclosing Log
 // must also fail closed until full application recovery establishes a new cut.
-func (w *FileWAL) Write(entry Entry) error {
+func (w *FileWAL) Write(entry mutationlog.Entry) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -321,18 +315,18 @@ func (w *FileWAL) Write(entry Entry) error {
 		return ErrFileWALUnusable
 	}
 	if w.lastSeq == math.MaxUint64 || entry.Seq != w.lastSeq+1 {
-		return &DefiniteWALAbort{Cause: fmt.Errorf("%w: got %d after %d", ErrFileWALSequence, entry.Seq, w.lastSeq)}
+		return &mutationlog.DefiniteWALAbort{Cause: fmt.Errorf("%w: got %d after %d", ErrFileWALSequence, entry.Seq, w.lastSeq)}
 	}
 	payload, err := w.encode(entry.Op)
 	if err != nil {
-		return &DefiniteWALAbort{Cause: fmt.Errorf("mutationlog: encode FileWAL record: %w", err)}
+		return &mutationlog.DefiniteWALAbort{Cause: fmt.Errorf("mutationlog: encode FileWAL record: %w", err)}
 	}
 	if len(payload) > maxFileWALBody-fileWALBodyHeader {
-		return &DefiniteWALAbort{Cause: ErrFileWALTooLarge}
+		return &mutationlog.DefiniteWALAbort{Cause: ErrFileWALTooLarge}
 	}
 	frame := encodeFileWALFrame(entry, payload)
 	if w.offset < 0 || int64(len(frame)) > math.MaxInt64-w.offset {
-		return &DefiniteWALAbort{Cause: fmt.Errorf("%w: file offset overflow", ErrFileWALTooLarge)}
+		return &mutationlog.DefiniteWALAbort{Cause: fmt.Errorf("%w: file offset overflow", ErrFileWALTooLarge)}
 	}
 	// Keep the guard set even if a writer or Sync implementation panics after
 	// a partial or complete durable record. A fresh recovered Log is required.
@@ -361,7 +355,7 @@ func (w *FileWAL) Write(entry Entry) error {
 	return nil
 }
 
-func encodeFileWALFrame(entry Entry, payload []byte) []byte {
+func encodeFileWALFrame(entry mutationlog.Entry, payload []byte) []byte {
 	bodyLen := fileWALBodyHeader + len(payload)
 	frame := make([]byte, fileWALFrameHeader+bodyLen)
 	binary.BigEndian.PutUint32(frame[:4], uint32(bodyLen))
@@ -398,7 +392,7 @@ func (w *FileWAL) Close() error {
 // The caller must own the file exclusively for all passes and must discard
 // any partly restored application state if visit returns an error. Successful
 // byte replay alone does not establish graph/receipt/epoch continuity.
-func ReplayFileWAL(path string, decode func([]byte) (MutationOp, error), visit func(Entry) error) error {
+func ReplayFileWAL(path string, decode func([]byte) (mutationlog.MutationOp, error), visit func(mutationlog.Entry) error) error {
 	if decode == nil || visit == nil {
 		return errors.New("mutationlog: FileWAL decoder and visitor are required")
 	}
@@ -414,7 +408,7 @@ func ReplayFileWAL(path string, decode func([]byte) (MutationOp, error), visit f
 	return err
 }
 
-func replayOpenedFileWAL(f *os.File, decode func([]byte) (MutationOp, error), visit func(Entry) error) (uint64, int64, hash.Hash, [sha256.Size]byte, error) {
+func replayOpenedFileWAL(f *os.File, decode func([]byte) (mutationlog.MutationOp, error), visit func(mutationlog.Entry) error) (uint64, int64, hash.Hash, [sha256.Size]byte, error) {
 	if _, err := scanFileWAL(f, nil, nil); err != nil {
 		return 0, 0, nil, [sha256.Size]byte{}, err
 	}
@@ -434,7 +428,7 @@ func replayOpenedFileWAL(f *os.File, decode func([]byte) (MutationOp, error), vi
 	}
 	rawPrefix := newFileWALPrefixHash()
 	chain := fileWALChainSeed()
-	lastSeq, err := scanFileWALFrames(f, decode, visit, func(_ Entry, header, body []byte) error {
+	lastSeq, err := scanFileWALFrames(f, decode, visit, func(_ mutationlog.Entry, header, body []byte) error {
 		_, _ = rawPrefix.Write(header)
 		_, _ = rawPrefix.Write(body)
 		chain = fileWALChainNext(chain, header, body)
@@ -483,7 +477,7 @@ func fileWALChainNext(previous [sha256.Size]byte, header, body []byte) [sha256.S
 	return next
 }
 
-func scanFileWAL(f *os.File, decode func([]byte) (MutationOp, error), visit func(Entry) error) (uint64, error) {
+func scanFileWAL(f *os.File, decode func([]byte) (mutationlog.MutationOp, error), visit func(mutationlog.Entry) error) (uint64, error) {
 	return scanFileWALFrames(f, decode, visit, nil)
 }
 
@@ -491,7 +485,7 @@ func scanFileWAL(f *os.File, decode func([]byte) (MutationOp, error), visit func
 // with the read-only cut inspector. frame runs before decode so a decoder
 // cannot mutate the raw bytes being hashed. A later decode failure still
 // invalidates the entire scan and discards the calculated digest.
-func scanFileWALFrames(f *os.File, decode func([]byte) (MutationOp, error), visit func(Entry) error, frame func(Entry, []byte, []byte) error) (uint64, error) {
+func scanFileWALFrames(f *os.File, decode func([]byte) (mutationlog.MutationOp, error), visit func(mutationlog.Entry) error, frame func(mutationlog.Entry, []byte, []byte) error) (uint64, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
@@ -531,7 +525,7 @@ func scanFileWALFrames(f *os.File, decode func([]byte) (MutationOp, error), visi
 		}
 		var nodeID hlc.NodeID
 		copy(nodeID[:], body[20:36])
-		entry := Entry{
+		entry := mutationlog.Entry{
 			Seq: seq,
 			HLC: hlc.Timestamp{
 				WallNs:  int64(binary.BigEndian.Uint64(body[8:16])),

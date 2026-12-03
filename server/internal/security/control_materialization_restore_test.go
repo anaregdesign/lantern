@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 func s2OwnerTestScope(g *s2TrustedGenesis) s2LocalScope {
@@ -71,7 +71,7 @@ func s2RestoreTestReject(t *testing.T, path string, scope s2LocalScope, g *s2Tru
 	if after, err := os.ReadFile(path + ".tip"); (tipErr == nil) != (err == nil) || !bytes.Equal(tip, after) {
 		t.Fatal("failed recovery changed tip bytes", err)
 	}
-	lease, err := mutationlog.AcquireFileWALLease(path)
+	lease, err := filewal.AcquireFileWALLease(path)
 	if err != nil {
 		t.Fatal("failed recovery retained lease", err)
 	}

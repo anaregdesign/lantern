@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"encoding/binary"
@@ -13,9 +13,10 @@ import (
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
-func fileWALStringEncode(op MutationOp) ([]byte, error) {
+func fileWALStringEncode(op mutationlog.MutationOp) ([]byte, error) {
 	s, ok := op.(string)
 	if !ok {
 		return nil, errors.New("want string payload")
@@ -23,12 +24,12 @@ func fileWALStringEncode(op MutationOp) ([]byte, error) {
 	return []byte(s), nil
 }
 
-func fileWALStringDecode(b []byte) (MutationOp, error) { return string(b), nil }
+func fileWALStringDecode(b []byte) (mutationlog.MutationOp, error) { return string(b), nil }
 
-func fileWALEntry(seq uint64, op string) Entry {
+func fileWALEntry(seq uint64, op string) mutationlog.Entry {
 	var id hlc.NodeID
 	id[0] = 0xa5
-	return Entry{Seq: seq, HLC: hlc.Timestamp{WallNs: int64(seq) * 100, Logical: uint32(seq), NodeID: id}, Op: op}
+	return mutationlog.Entry{Seq: seq, HLC: hlc.Timestamp{WallNs: int64(seq) * 100, Logical: uint32(seq), NodeID: id}, Op: op}
 }
 
 func makeTwoRecordFileWAL(t *testing.T) (string, []byte) {
@@ -38,7 +39,7 @@ func makeTwoRecordFileWAL(t *testing.T) (string, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range []Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")} {
+	for _, entry := range []mutationlog.Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")} {
 		if err := w.Write(entry); err != nil {
 			t.Fatal(err)
 		}
@@ -58,14 +59,14 @@ func TestFileWALRoundTripAndCreateOnly(t *testing.T) {
 	if _, err := CreateFileWAL(path, fileWALStringEncode); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("recreate existing WAL: %v, want os.ErrExist", err)
 	}
-	var got []Entry
-	if err := ReplayFileWAL(path, fileWALStringDecode, func(e Entry) error {
+	var got []mutationlog.Entry
+	if err := ReplayFileWAL(path, fileWALStringDecode, func(e mutationlog.Entry) error {
 		got = append(got, e)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := []Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")}
+	want := []mutationlog.Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("replayed = %+v, want %+v", got, want)
 	}
@@ -73,21 +74,21 @@ func TestFileWALRoundTripAndCreateOnly(t *testing.T) {
 
 func TestFileWALResumeRestoresBeforeAppend(t *testing.T) {
 	path, original := makeTwoRecordFileWAL(t)
-	var restored []Entry
-	w, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(e Entry) error {
+	var restored []mutationlog.Entry
+	w, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(e mutationlog.Entry) error {
 		restored = append(restored, e)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")}; !reflect.DeepEqual(restored, want) {
+	if want := []mutationlog.Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")}; !reflect.DeepEqual(restored, want) {
 		t.Fatalf("restored = %+v, want %+v", restored, want)
 	}
 	if w.lastSeq != 2 || w.offset != int64(len(original)) {
 		t.Fatalf("resume frontier = (%d, %d), want (2, %d)", w.lastSeq, w.offset, len(original))
 	}
-	var aborted *DefiniteWALAbort
+	var aborted *mutationlog.DefiniteWALAbort
 	if err := w.Write(fileWALEntry(4, "gap")); !errors.As(err, &aborted) || !errors.Is(err, ErrFileWALSequence) {
 		t.Fatalf("Write gap after resume = %v, want definite sequence abort", err)
 	}
@@ -97,8 +98,8 @@ func TestFileWALResumeRestoresBeforeAppend(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var replayed []Entry
-	if err := ReplayFileWAL(path, fileWALStringDecode, func(e Entry) error {
+	var replayed []mutationlog.Entry
+	if err := ReplayFileWAL(path, fileWALStringDecode, func(e mutationlog.Entry) error {
 		replayed = append(replayed, e)
 		return nil
 	}); err != nil {
@@ -120,7 +121,7 @@ func TestFileWALResumeEmptyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	visits := 0
-	w, err = ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(Entry) error {
+	w, err = ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error {
 		visits++
 		return nil
 	})
@@ -146,7 +147,7 @@ func TestFileWALTipWitnessMatchesClosedInspectionAcrossResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	witnesses = append(witnesses, zero)
-	for _, entry := range []Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")} {
+	for _, entry := range []mutationlog.Entry{fileWALEntry(1, "first"), fileWALEntry(2, "second")} {
 		if err := wal.Write(entry); err != nil {
 			t.Fatal(err)
 		}
@@ -179,7 +180,7 @@ func TestFileWALTipWitnessMatchesClosedInspectionAcrossResume(t *testing.T) {
 		lease.Path(),
 		fileWALStringEncode,
 		fileWALStringDecode,
-		func(Entry) error { return nil },
+		func(mutationlog.Entry) error { return nil },
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -262,9 +263,9 @@ func TestFileWALTipWitnessRejectsUncertifiedState(t *testing.T) {
 
 func TestFileWALTipProvenancePinsLogWALAndPath(t *testing.T) {
 	path, lease, wal, _, _ := fileWALTipFixture(t)
-	log := New(Options{WAL: wal})
+	log := mutationlog.New(mutationlog.Options{WAL: wal})
 	defer log.Close()
-	provenance, err := log.FileWALTipProvenance(lease.Path())
+	provenance, err := BindTipProvenance(log, wal, lease.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,47 +282,24 @@ func TestFileWALTipProvenancePinsLogWALAndPath(t *testing.T) {
 		!errors.Is(err, ErrFileWALProvenance) {
 		t.Fatalf("wrong-path provenance = %+v, %v", witness, err)
 	}
-	log.mu.Lock()
-	log.unusableErr = ErrWALIndeterminate
-	log.mu.Unlock()
-	if witness, err := provenance.TipWitness(lease.Path()); witness != (FileWALTipWitness{}) ||
-		!errors.Is(err, ErrWALIndeterminate) {
-		t.Fatalf("unusable Log provenance = %+v, %v", witness, err)
+	foreign := mutationlog.New(mutationlog.Options{})
+	defer foreign.Close()
+	if got, err := BindTipProvenance(foreign, wal, lease.Path()); got != nil ||
+		!errors.Is(err, ErrFileWALProvenance) || !errors.Is(err, ErrFileWALTipBinding) {
+		t.Fatalf("wrong Log provenance = %v, %v", got, err)
 	}
-	log.mu.Lock()
-	log.unusableErr = nil
-	log.legacyWALUncertain = true
-	log.mu.Unlock()
-	if witness, err := provenance.TipWitness(lease.Path()); witness != (FileWALTipWitness{}) ||
-		!errors.Is(err, ErrLegacyWALUncertain) {
-		t.Fatalf("legacy-uncertain Log provenance = %+v, %v", witness, err)
+	if err := wal.Write(fileWALEntry(2, "outside Log")); err != nil {
+		t.Fatal(err)
 	}
-	log.mu.Lock()
-	log.legacyWALUncertain = false
-	log.lastSeq++
-	log.mu.Unlock()
 	if witness, err := provenance.TipWitness(lease.Path()); witness != (FileWALTipWitness{}) ||
 		!errors.Is(err, ErrFileWALSequence) {
 		t.Fatalf("mismatched Log/WAL frontier = %+v, %v", witness, err)
 	}
-	log.mu.Lock()
-	log.lastSeq--
-	log.mu.Unlock()
-	log.mu.Lock()
-	log.wal = NopWAL{}
-	log.mu.Unlock()
-	if witness, err := provenance.TipWitness(lease.Path()); witness != (FileWALTipWitness{}) ||
-		!errors.Is(err, ErrFileWALProvenance) {
-		t.Fatalf("replaced-WAL provenance = %+v, %v", witness, err)
-	}
-	log.mu.Lock()
-	log.wal = wal
-	log.mu.Unlock()
 	if err := log.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if witness, err := provenance.TipWitness(lease.Path()); witness != (FileWALTipWitness{}) ||
-		!errors.Is(err, ErrClosed) {
+		!errors.Is(err, mutationlog.ErrClosed) {
 		t.Fatalf("closed-Log provenance = %+v, %v", witness, err)
 	}
 }
@@ -340,7 +318,7 @@ func TestFileWALResumeRejectsDamageBeforeRestore(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func([]byte) []byte
-		decode func([]byte) (MutationOp, error)
+		decode func([]byte) (mutationlog.MutationOp, error)
 		want   error
 	}{
 		{name: "torn header", mutate: func(b []byte) []byte { return b[:second+3] }, want: ErrFileWALTornTail},
@@ -365,7 +343,7 @@ func TestFileWALResumeRejectsDamageBeforeRestore(t *testing.T) {
 			b[0] ^= 0xff
 			return b
 		}, want: ErrFileWALCorrupt},
-		{name: "decode failure", mutate: func(b []byte) []byte { return b }, decode: func(b []byte) (MutationOp, error) {
+		{name: "decode failure", mutate: func(b []byte) []byte { return b }, decode: func(b []byte) (mutationlog.MutationOp, error) {
 			if string(b) == "second" {
 				return nil, errors.New("unsupported payload")
 			}
@@ -384,7 +362,7 @@ func TestFileWALResumeRejectsDamageBeforeRestore(t *testing.T) {
 				decode = fileWALStringDecode
 			}
 			visits := 0
-			w, err := ResumeFileWAL(path, fileWALStringEncode, decode, func(Entry) error {
+			w, err := ResumeFileWAL(path, fileWALStringEncode, decode, func(mutationlog.Entry) error {
 				visits++
 				return nil
 			})
@@ -406,7 +384,7 @@ func TestFileWALResumeRestoreFailureNeverOpensWriter(t *testing.T) {
 	path, before := makeTwoRecordFileWAL(t)
 	restoreErr := errors.New("restore failed")
 	visits := 0
-	w, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(Entry) error {
+	w, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error {
 		visits++
 		return restoreErr
 	})
@@ -430,7 +408,7 @@ func TestFileWALWriteRejectsOffsetOverflowBeforeIO(t *testing.T) {
 	}
 	defer w.Close()
 	w.offset = math.MaxInt64
-	var aborted *DefiniteWALAbort
+	var aborted *mutationlog.DefiniteWALAbort
 	if err := w.Write(fileWALEntry(1, "first")); !errors.As(err, &aborted) || !errors.Is(err, ErrFileWALTooLarge) {
 		t.Fatalf("Write at max offset = %v, want definite overflow abort", err)
 	}
@@ -505,7 +483,7 @@ func TestFileWALReplayRejectsDamageBeforeVisit(t *testing.T) {
 				t.Fatal(err)
 			}
 			visits := 0
-			err := ReplayFileWAL(path, fileWALStringDecode, func(Entry) error {
+			err := ReplayFileWAL(path, fileWALStringDecode, func(mutationlog.Entry) error {
 				visits++
 				return nil
 			})
@@ -520,12 +498,12 @@ func TestFileWALReplayRejectsDecodeFailureBeforeVisit(t *testing.T) {
 	path, _ := makeTwoRecordFileWAL(t)
 	decodeErr := errors.New("unsupported envelope")
 	visits := 0
-	err := ReplayFileWAL(path, func(b []byte) (MutationOp, error) {
+	err := ReplayFileWAL(path, func(b []byte) (mutationlog.MutationOp, error) {
 		if string(b) == "second" {
 			return nil, decodeErr
 		}
 		return string(b), nil
-	}, func(Entry) error {
+	}, func(mutationlog.Entry) error {
 		visits++
 		return nil
 	})
@@ -536,7 +514,7 @@ func TestFileWALReplayRejectsDecodeFailureBeforeVisit(t *testing.T) {
 
 func TestFileWALPreIOAbortRetainsSequence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mutations.wal")
-	w, err := CreateFileWAL(path, func(op MutationOp) ([]byte, error) {
+	w, err := CreateFileWAL(path, func(op mutationlog.MutationOp) ([]byte, error) {
 		if op == "bad" {
 			return nil, errors.New("encode rejected")
 		}
@@ -546,12 +524,12 @@ func TestFileWALPreIOAbortRetainsSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	for _, entry := range []Entry{
+	for _, entry := range []mutationlog.Entry{
 		fileWALEntry(2, "wrong seq"),
 		fileWALEntry(1, "bad"),
 		fileWALEntry(1, strings.Repeat("x", maxFileWALBody-fileWALBodyHeader+1)),
 	} {
-		var abort *DefiniteWALAbort
+		var abort *mutationlog.DefiniteWALAbort
 		if err := w.Write(entry); !errors.As(err, &abort) {
 			t.Fatalf("Write(%q) = %v, want definite abort", entry.Op.(string)[:min(len(entry.Op.(string)), 16)], err)
 		}
@@ -562,8 +540,8 @@ func TestFileWALPreIOAbortRetainsSequence(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var got []Entry
-	if err := ReplayFileWAL(path, fileWALStringDecode, func(e Entry) error {
+	var got []mutationlog.Entry
+	if err := ReplayFileWAL(path, fileWALStringDecode, func(e mutationlog.Entry) error {
 		got = append(got, e)
 		return nil
 	}); err != nil {
@@ -590,10 +568,10 @@ func TestFileWALSyncErrorIsIndeterminate(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.file = &lostSyncAckFile{File: w.file.(*os.File)}
-	l := New(Options{Capacity: 4, WAL: w})
+	l := mutationlog.New(mutationlog.Options{Capacity: 4, WAL: w})
 	defer l.Close()
 	published := false
-	if _, err := l.CommitWithPublication("first", fileWALEntry(1, "first").HLC, func(Entry) { published = true }); !errors.Is(err, ErrWALIndeterminate) {
+	if _, err := l.CommitWithPublication("first", fileWALEntry(1, "first").HLC, func(mutationlog.Entry) { published = true }); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 		t.Fatalf("Commit = %v, want indeterminate", err)
 	}
 	if published {
@@ -606,14 +584,14 @@ func TestFileWALSyncErrorIsIndeterminate(t *testing.T) {
 		!errors.Is(err, ErrFileWALUnusable) {
 		t.Fatalf("indeterminate WAL exposed witness = %+v, %v", witness, err)
 	}
-	if _, err := l.Append("retry", fileWALEntry(1, "retry").HLC); !errors.Is(err, ErrWALIndeterminate) {
+	if _, err := l.Append("retry", fileWALEntry(1, "retry").HLC); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 		t.Fatalf("Log retry = %v, want indeterminate", err)
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var got []Entry
-	if err := ReplayFileWAL(path, fileWALStringDecode, func(e Entry) error {
+	var got []mutationlog.Entry
+	if err := ReplayFileWAL(path, fileWALStringDecode, func(e mutationlog.Entry) error {
 		got = append(got, e)
 		return nil
 	}); err != nil {
@@ -644,7 +622,7 @@ func TestFileWALShortWritePoisonsAndLeavesTornTail(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := ReplayFileWAL(path, fileWALStringDecode, func(Entry) error { return nil }); !errors.Is(err, ErrFileWALTornTail) {
+	if err := ReplayFileWAL(path, fileWALStringDecode, func(mutationlog.Entry) error { return nil }); !errors.Is(err, ErrFileWALTornTail) {
 		t.Fatalf("Replay = %v, want torn tail", err)
 	}
 }
