@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -205,8 +206,15 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
+	// Keep the binary stack deep enough for one flush per staged input.
+	// Above that size the top level folds additional carries. The writer
+	// gate allows one growing sorter at a time. Its prior sealed run, the
+	// other sorter's sealed run, a fresh flush and the merge output can
+	// coexist with the level inputs.
+	rowRunLevels := bits.Len(uint(tarp.MaxStagedApplyEntries))
 	db := &DB{
 		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head,
+		rowRunFiles:            rowrun.NewWorkspace(rowRunLevels, uint64(rowRunLevels)+4),
 		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
 		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),
 	}

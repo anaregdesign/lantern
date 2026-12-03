@@ -1,12 +1,28 @@
 package rowrun
 
-import "sync"
+import (
+	"errors"
+	"sync"
+)
+
+var errWorkspaceOpenFiles = errors.New("rowrun: open file budget exhausted")
 
 // Workspace tracks the open sort-run descriptors and encoded bytes owned
 // by the sorters sharing it. Bytes are logical file lengths.
 type Workspace struct {
-	mu       sync.Mutex
-	snapshot WorkspaceObservation
+	maxLevels    int
+	maxOpenFiles uint64
+	mu           sync.Mutex
+	opening      uint64
+	snapshot     WorkspaceObservation
+}
+
+// NewWorkspace shares the supplied descriptor bound across ordinary sorters.
+// Each sorter folds additional carries into its highest level. The caller
+// budgets the overlapping sealed runs and transient output descriptors. Zero
+// leaves the corresponding limit unset.
+func NewWorkspace(maxLevels int, maxOpenFiles uint64) Workspace {
+	return Workspace{maxLevels: maxLevels, maxOpenFiles: maxOpenFiles}
 }
 
 // WorkspaceObservation reports current ownership and high waters.
@@ -24,9 +40,23 @@ func (w *Workspace) Observe() WorkspaceObservation {
 	return w.snapshot
 }
 
-func (w *Workspace) open() {
+func (w *Workspace) reserveOpen() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.maxOpenFiles != 0 && w.snapshot.OpenFiles+w.opening >= w.maxOpenFiles {
+		return errWorkspaceOpenFiles
+	}
+	w.opening++
+	return nil
+}
+
+func (w *Workspace) finishOpen(opened bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.opening--
+	if !opened {
+		return
+	}
 	w.snapshot.OpenFiles++
 	w.snapshot.PeakOpenFiles = max(w.snapshot.PeakOpenFiles, w.snapshot.OpenFiles)
 }

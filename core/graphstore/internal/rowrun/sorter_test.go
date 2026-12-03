@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -160,7 +162,7 @@ func TestRowRunWorkspaceCountsOverlappingMergeAndSorter(t *testing.T) {
 }
 
 func TestRowRunWorkspaceReleasesPartialOutputOnFailure(t *testing.T) {
-	var workspace Workspace
+	workspace := NewWorkspace(1, 1)
 	sort := New(t.Context(), t.TempDir(), 1<<20, &workspace)
 	failure := errors.New("abort input after the first encoded record")
 	row := Edit{Key: "a", Value: make([]byte, 8192)}
@@ -183,7 +185,7 @@ func TestRowRunWorkspaceReleasesPartialOutputOnFailure(t *testing.T) {
 }
 
 func TestRowRunWorkspaceReleasesMergeInputsOnCorruption(t *testing.T) {
-	var workspace Workspace
+	workspace := NewWorkspace(1, 3)
 	sort := New(t.Context(), t.TempDir(), 1<<20, &workspace)
 	one := func(key string) *rowRun {
 		t.Helper()
@@ -205,5 +207,124 @@ func TestRowRunWorkspaceReleasesMergeInputsOnCorruption(t *testing.T) {
 	want := WorkspaceObservation{PeakOpenFiles: 3, PeakEncodedBytes: 28}
 	if got := workspace.Observe(); got != want {
 		t.Fatalf("failed merge workspace = %+v, want %+v", got, want)
+	}
+}
+
+func TestRowSortCapsCarryWithSealedPeerAndKeepsLatestEdits(t *testing.T) {
+	const levels, files = 2, 6
+	dir := t.TempDir()
+	workspace := NewWorkspace(levels, files)
+	primary, auxiliary := New(t.Context(), dir, 64, &workspace), New(t.Context(), dir, 64, &workspace)
+	defer func() {
+		if err := errors.Join(primary.Close(), auxiliary.Close()); err != nil {
+			t.Error(err)
+		}
+		if got := workspace.Observe(); got.OpenFiles != 0 || got.EncodedBytes != 0 || workspace.opening != 0 {
+			t.Errorf("unreleased carry workspace %+v", got)
+		}
+	}()
+	set := func(sort *Sorter, key, value string, deleted bool) {
+		t.Helper()
+		if err := sort.Set([]byte(key), []byte(value), deleted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flush := func(sort *Sorter) {
+		t.Helper()
+		if err := sort.flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(primary, "delete", "old", false)
+	set(primary, "overwrite", "older", false)
+	flush(primary)
+	set(auxiliary, "floor", "other sealed sorter", false)
+	flush(auxiliary)
+	if err := errors.Join(primary.Seal(), auxiliary.Seal()); err != nil {
+		t.Fatal(err)
+	}
+	const updates = 16
+	for i := range updates {
+		value := fmt.Sprintf("%02d", i)
+		set(primary, value, value, false)
+		set(primary, "overwrite", value, false)
+		if i == 0 || i == updates-1 {
+			set(primary, "delete", "", true)
+		}
+		flush(primary)
+		if len(primary.levels) > levels || workspace.Observe().OpenFiles > files {
+			t.Fatalf("carry exceeded shared descriptor bound at update %d: %+v", i, workspace.Observe())
+		}
+	}
+	if err := primary.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		var count int
+		for edit, err := range primary.Rows() {
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := Edit{Key: fmt.Sprintf("%02d", count), Value: []byte(fmt.Sprintf("%02d", count))}
+			switch count {
+			case updates:
+				want = Edit{Key: "delete", Deleted: true}
+			case updates + 1:
+				want = Edit{Key: "overwrite", Value: []byte("15")}
+			}
+			if edit.Key != want.Key || !bytes.Equal(edit.Value, want.Value) || edit.Deleted != want.Deleted {
+				t.Fatalf("edit %d = %+v, want %+v", count, edit, want)
+			}
+			count++
+		}
+		if count != updates+2 {
+			t.Fatalf("only %d edits after capped carries", count)
+		}
+	}
+	for edit, err := range auxiliary.Rows() {
+		if err != nil || edit.Key != "floor" || string(edit.Value) != "other sealed sorter" {
+			t.Fatalf("auxiliary changed during primary carries: %+v/%v", edit, err)
+		}
+	}
+	if got := workspace.Observe(); got.OpenFiles != 2 || got.PeakOpenFiles != files {
+		t.Fatalf("test did not exercise the overlapping descriptor ceiling: %+v", got)
+	}
+}
+
+func TestRowRunWorkspaceRefusesBeforeOpenAndReleasesFailedReservation(t *testing.T) {
+	dir := t.TempDir()
+	workspace := NewWorkspace(1, 1)
+	missing := New(t.Context(), filepath.Join(dir, "missing", "db"), 128, &workspace)
+	write := func(yield func(Edit, error) bool) { yield(Edit{Key: "a", Value: []byte("new")}, nil) }
+	if _, err := missing.writeRun(write); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed open = %v", err)
+	}
+	if got := workspace.Observe(); got != (WorkspaceObservation{}) || workspace.opening != 0 {
+		t.Fatalf("file-open failure retained a slot: %+v", got)
+	}
+	// A reserved slot must stop the second sorter before it reaches even an
+	// invalid directory. Open-file metrics still count only opened files.
+	if err := workspace.reserveOpen(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := missing.writeRun(write); !errors.Is(err, errWorkspaceOpenFiles) {
+		t.Fatalf("second sorter bypassed an in-flight reservation: %v", err)
+	}
+	workspace.finishOpen(false)
+	sort := New(t.Context(), dir, 128, &workspace)
+	for range 2 {
+		run, err := sort.writeRun(write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := missing.writeRun(write); !errors.Is(err, errWorkspaceOpenFiles) {
+			t.Fatalf("second sorter bypassed an open descriptor: %v", err)
+		}
+		if err := run.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := workspace.Observe(); got.OpenFiles != 0 || got.PeakOpenFiles != 1 || got.EncodedBytes != 0 || workspace.opening != 0 {
+		t.Fatalf("released descriptor workspace = %+v", got)
 	}
 }

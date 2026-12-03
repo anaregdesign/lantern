@@ -52,7 +52,7 @@ type Sorter struct {
 }
 
 // New uses directory for temporary runs and bounds each scratch record.
-// A supplied workspace observes the sorter's open files and encoded bytes.
+// A supplied workspace owns the sorter's open files and observes its encoded bytes.
 func New(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
 	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace}
 }
@@ -127,7 +127,13 @@ func (s *Sorter) flush() error {
 			return err
 		}
 	}
-	s.levels = append(s.levels, run)
+	if s.workspace != nil && s.workspace.maxLevels != 0 && len(s.levels) == s.workspace.maxLevels {
+		// The carry has consumed every level. Keep the merged oldest run
+		// at the top so later flushes stay newer and the stack never grows.
+		s.levels[len(s.levels)-1] = run
+	} else {
+		s.levels = append(s.levels, run)
+	}
 	return nil
 }
 
@@ -221,14 +227,19 @@ func (r *rowRun) close() error {
 }
 
 func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
+	if s.workspace != nil {
+		if err := s.workspace.reserveOpen(); err != nil {
+			return nil, err
+		}
+	}
 	file, err := openRowRunFile(s.dir, s.exactDirectory)
+	if s.workspace != nil {
+		s.workspace.finishOpen(err == nil)
+	}
 	if err != nil {
 		return nil, err
 	}
 	run := &rowRun{file: file, workspace: s.workspace}
-	if run.workspace != nil {
-		run.workspace.open()
-	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, run.close())
