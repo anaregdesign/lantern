@@ -396,6 +396,9 @@ func mustRetiredCatalogSnapshot(
 }
 
 func captureTestActiveReceipts(runtime *ServingRuntime) (mutationreceipt.Snapshot, error) {
+	if runtime.tarp == nil {
+		return runtime.receipt.store.Snapshot()
+	}
 	active, _, _, err := runtime.tarp.captureReceiptState(context.Background(), runtime.receipt)
 	return active, err
 }

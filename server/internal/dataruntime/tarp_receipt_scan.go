@@ -204,7 +204,9 @@ func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapsho
 // captureRetired certifies the whole pinned ledger and hands each live active
 // row to the caller in ID order. Only the retired section is detached here.
 func (t *tarpReceiptTable) captureRetired(ctx context.Context, active func(mutationreceipt.Receipt)) (mutationreceipt.RetiredCatalogSnapshot, error) {
-	retired := mutationreceipt.RetiredCatalogSnapshot{Version: 1, ClockHighWaterMillis: t.cut.highWater}
+	retired := mutationreceipt.RetiredCatalogSnapshot{
+		Version: 1, ClockHighWaterMillis: t.cut.highWater, Epochs: []mutationreceipt.RetiredEpochSnapshot{},
+	}
 	members := make(map[mutationreceipt.Epoch]*mutationreceipt.RetiredEpochSnapshot)
 	for _, epoch := range t.retired {
 		cfg := t.policies[epoch]
