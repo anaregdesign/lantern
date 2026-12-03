@@ -235,21 +235,14 @@ func readTarpRetiredReceiptRetention(view *graphstore.ReadView, epoch mutationre
 	if err != nil {
 		return 0, err
 	}
-	var wire pb.ReceiptPolicy
-	if err := proto.Unmarshal(raw, &wire); err != nil {
-		return 0, err
-	}
-	if err := protoschema.RejectUnknownFields(wire.ProtoReflect()); err != nil {
-		return 0, err
-	}
-	cfg, _, err := receiptSnapshotStoreState(&wire, uint64(highWater))
+	policy, err := decodeTarpReceiptPolicy(raw, highWater)
 	if err != nil {
 		return 0, err
 	}
-	if cfg.Epoch != epoch {
+	if policy.Epoch != epoch {
 		return 0, errors.New("stored retired receipt policy identity mismatch")
 	}
-	return cfg.Retention.Milliseconds(), nil
+	return policy.Retention.Milliseconds(), nil
 }
 
 func (c *tarpReceiptCut) addActiveReceipt(policy mutationreceipt.Config, row mutationreceipt.Receipt, digest [sha256.Size]byte) error {
@@ -427,7 +420,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 	if err != nil {
 		return tarpReceiptCut{}, err
 	}
-	policies := uint64(len(t.retired))
+	policies := t.retiredPolicyCount
 	if t.cut.retiredCount < policies {
 		return tarpReceiptCut{}, errors.New("receipt ledger differs from committed witness")
 	}

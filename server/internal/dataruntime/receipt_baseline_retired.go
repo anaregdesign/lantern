@@ -218,17 +218,19 @@ func (t *tarpReceiptTable) retiredBaselineRows(ctx context.Context) iter.Seq2[re
 				continue
 			}
 			if current := receiptSnapshotReceiptEpoch(row.ID); epoch != current {
-				config, ok := t.policies[current]
-				if !ok || current == t.cut.epoch {
+				if current == t.cut.epoch {
 					yield(retiredBaselineRecord{}, mutationreceipt.ErrInvalidRetiredCatalogSnapshot)
 					return
 				}
-				checked, err := mutationreceipt.New(config)
+				stored, err := t.retiredPolicy(ctx, current)
+				if errors.Is(err, tarp.ErrNotFound) {
+					err = mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+				}
 				if err != nil {
 					yield(retiredBaselineRecord{}, err)
 					return
 				}
-				epoch, policy, fingerprint = current, tarpRetiredEpochPolicy(config), checked.PolicyFingerprint()
+				epoch, policy, fingerprint = current, tarpRetiredEpochPolicy(stored.Config), stored.fingerprint
 			}
 			if !yield(retiredBaselineRecord{row, policy, fingerprint}, nil) {
 				return

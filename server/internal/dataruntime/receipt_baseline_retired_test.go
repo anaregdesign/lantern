@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestRetiredBaselineSpoolMatchesCanonicalUnion(t *testing.T) {
@@ -170,14 +171,18 @@ func retiredBaselineSelectedTable(t *testing.T, state mutationreceipt.RetiredCat
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	table := &tarpReceiptTable{gen: 1, cut: tarpReceiptCut{highWater: state.ClockHighWaterMillis},
-		policies: make(map[mutationreceipt.Epoch]mutationreceipt.Config)}
+	table := &tarpReceiptTable{gen: 1, cut: tarpReceiptCut{highWater: state.ClockHighWaterMillis}}
 	var batch tarp.WriteBatch
 	for _, member := range state.Epochs {
 		p := member.Policy
-		table.policies[p.Epoch] = mutationreceipt.Config{
+		config := mutationreceipt.Config{
 			Epoch: p.Epoch, Retention: p.Retention, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes,
 		}
+		policy, err := proto.Marshal(receiptSnapshotPolicy(config, member.State.PolicyFingerprint))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch.Put(append(tarpServiceKey(table.gen, tarpRetiredPolicy), p.Epoch[:]...), policy)
 		for _, row := range member.State.Receipts {
 			raw, err := encodeTarpReceipt(row)
 			if err != nil {

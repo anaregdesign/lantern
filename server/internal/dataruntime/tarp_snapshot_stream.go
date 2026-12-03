@@ -216,7 +216,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		return err
 	}
 	if ledger != nil {
-		emitted, err := ledger.scanAt(ctx, activeReceiptWitness.highWater, nil, func(_ mutationreceipt.Epoch, rec mutationreceipt.Receipt) error {
+		emitted, err := ledger.scanAt(ctx, activeReceiptWitness.highWater, nil, func(_ tarpReceiptPolicy, rec mutationreceipt.Receipt) error {
 			f, err := ledger.frame(rec)
 			if err != nil {
 				return err
@@ -226,7 +226,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err != nil {
 			return err
 		}
-		if emitted.active != activeReceiptWitness {
+		if emitted != activeReceiptWitness {
 			return errors.New("tarp Snapshot active receipts differ from preflight")
 		}
 	}

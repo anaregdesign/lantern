@@ -288,8 +288,8 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	dominance := receiptBaselineDominance{highWater: incomingReceipts.ClockHighWaterMillis, next: next}
 	// Validate and compare against the same pin selected under the publication
 	// cut. Replaying the sealed file does not require that lock.
-	if err := table.scanCertified(ctx, func(epoch mutationreceipt.Epoch, row mutationreceipt.Receipt) error {
-		if epoch != receiptRuntime.epoch {
+	if err := table.scanCertified(ctx, func(policy tarpReceiptPolicy, row mutationreceipt.Receipt) error {
+		if policy.Epoch != receiptRuntime.epoch {
 			observed.hasRetired = true
 			return nil
 		}
