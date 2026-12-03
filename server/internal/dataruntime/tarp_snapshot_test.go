@@ -133,7 +133,7 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer before.Close()
+	defer func() { _ = before.Close() }()
 	old := executor.publishedOriginsOn(before)
 	finish, err := executor.BeginSnapshotInstallChecked(ctx, func() error { return nil })
 	if err != nil {
