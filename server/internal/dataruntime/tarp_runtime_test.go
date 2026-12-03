@@ -83,11 +83,15 @@ func TestTarpRuntimeStartupCancellationLeavesFreshStoreUninitialized(t *testing.
 	if view.Revision != 0 {
 		t.Fatalf("cancelled startup initialized revision %d", view.Revision)
 	}
+	if _, certified, err := view.Rows().OldestVertexTombstoneDeadline(t.Context()); err != nil || certified {
+		t.Fatalf("cancelled startup certified a revision-zero projection: %t/%v", certified, err)
+	}
 }
 
 func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "graph")
 	rt, s := openTarpTestRuntime(t, dir, 3)
+	requireCertifiedVertexDeadlines(t, rt.GraphStore())
 	for _, key := range []string{"a", "b", "c"} {
 		if _, err := s.PutVertices(t.Context(), &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: key, Value: &pb.Vertex_String_{String_: key}}}}); err != nil {
 			t.Fatal(err)
@@ -162,6 +166,7 @@ func TestTarpGraphSnapshotPreservesCutAcrossReopen(t *testing.T) {
 	if err = finish(true); err != nil {
 		t.Fatal(err)
 	}
+	requireCertifiedVertexDeadlines(t, rt.GraphStore())
 	if rt.log.Len() != 0 {
 		t.Fatal("prior ring survived snapshot")
 	}

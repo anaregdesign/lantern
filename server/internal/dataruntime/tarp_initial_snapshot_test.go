@@ -1056,14 +1056,14 @@ func TestTarpInitialGraphSnapshotPublishesColdCutAndReopens(t *testing.T) {
 		t.Fatalf("nonempty Snapshot = direct %t, err %v", probe.installed, err)
 	}
 	check()
-	if err := target.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-		endpoint, found, err := rows.GetVertex(snap, gen, head)
+	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		endpoint, found, err := rows.GetVertex(view.Snapshot, view.Generation, head)
 		if err != nil || !found || endpoint.Value != nil || endpoint.HLC != (hlc.Timestamp{}) || !endpoint.Expiration.Equal(resetDeadline) {
 			t.Fatalf("implicit endpoint = %+v/%t/%v, want pointerless and deadline %v", endpoint, found, err, resetDeadline)
 		}
-		floor, found, err := rows.GetFloor(snap, gen, d4)
-		if err != nil || !found || floor != wantD4 {
-			t.Fatalf("ordinary reset changed endpoint D4 = %+v/%t/%v, want %+v", floor, found, err, wantD4)
+		floor, certified, err := rows.CertifiedVertexTombstone(ctx, view.Rows(), d4.Key)
+		if err != nil || !certified || floor != wantD4 {
+			t.Fatalf("selected endpoint D4 = %+v/certified=%t/%v, want %+v", floor, certified, err, wantD4)
 		}
 		return nil
 	}); err != nil {

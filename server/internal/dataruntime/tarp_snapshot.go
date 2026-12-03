@@ -279,6 +279,9 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
+	if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+		return nil, err
+	}
 	var compareGraph, rebuildProjection bool
 	var coveredAddReuse *graphcache.CoveredSnapshotAddReuse
 	var insertions *graphstore.GraphSourceInsertions
@@ -794,6 +797,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
+		if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
 		verifiedNative := item.capture.GraphSource != nil
 		plannedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, verifiedNative)
 		if err != nil {
@@ -819,6 +825,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	} else {
 		graph, err = s.runtime.graph.PrepareReceiptStorageSnapshotCandidate(ctx, graph, rows, target, time.Time{})
 		if err != nil {
+			return nil, receiptBaselineGraphStageError(ctx, err)
+		}
+		if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
 	}

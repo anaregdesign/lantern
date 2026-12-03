@@ -41,6 +41,13 @@ func restoreGraphStorage(
 	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		return nil, err
 	}
+	// Revision zero must remain empty until native application initialization.
+	// An existing cut can certify its derived rows before private recovery.
+	if db.CommittedRevision() != 0 {
+		if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+			return nil, err
+		}
+	}
 	view, err := db.Read()
 	if err != nil {
 		return nil, err

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -519,4 +520,16 @@ type snapshotFrameSink struct{ frames []*pb.SnapshotResponse }
 func (s *snapshotFrameSink) Send(frame *pb.SnapshotResponse) error {
 	s.frames = append(s.frames, frame)
 	return nil
+}
+
+func requireCertifiedVertexDeadlines(t *testing.T, db *graphstore.DB) {
+	t.Helper()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if _, certified, err := view.Rows().OldestVertexTombstoneDeadline(t.Context()); err != nil || !certified {
+			t.Fatalf("generation %d deadline certification = %t/%v", view.Generation, certified, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

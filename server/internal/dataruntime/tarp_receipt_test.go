@@ -124,9 +124,11 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	config.BaselineCodec = image.codec
 	rt, s := openTarpReceiptTestRuntime(t, dir, config, true)
 	genesis := rt.receipt.generation
+	requireCertifiedVertexDeadlines(t, rt.GraphStore())
 	if err := s.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 		t.Fatal(err)
 	}
+	requireCertifiedVertexDeadlines(t, rt.GraphStore())
 	if rt.receipt.generation == genesis {
 		t.Fatal("snapshot did not rotate receipt endpoint")
 	}
@@ -136,6 +138,7 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt, s = openTarpReceiptTestRuntime(t, dir, config, false)
+	requireCertifiedVertexDeadlines(t, rt.GraphStore())
 	if rt.receipt.generation != newGen || rt.receipt.committedBaseline != ref || s.LocalSeq(image.origin) != 1 {
 		t.Fatal("snapshot marker/endpoint/origin mismatch")
 	}
