@@ -26,6 +26,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/service"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type admittedPublicDataFixture struct {
@@ -612,5 +613,108 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	final, err := call(request)
 	if err != nil || len(final.Msg.GetHits()) != 1 || final.Msg.GetHits()[0].GetKey() != "held:charlie" || len(final.Msg.GetNextCursor()) != 0 {
 		t.Fatalf("terminal cursor changed: %t/%v", final != nil, err)
+	}
+}
+
+func TestPublicDataStoredIlluminateMaterializationSharesHTTPReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	api := runtime.Executor().Public()
+	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{7}, 400<<10)}},
+		{Key: "root", Value: &pb.Vertex_String_{String_: "root"}},
+		{Key: "route:a", Value: &pb.Vertex_String_{String_: "first"}},
+		{Key: "route:b", Value: &pb.Vertex_String_{String_: "second"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	expires := timestamppb.New(time.Now().Add(time.Hour).UTC())
+	if _, err := api.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "root", Head: "route:a", Weight: 1, Expiration: expires},
+		{Tail: "root", Head: "route:b", Weight: 4, Expiration: expires},
+		{Tail: "route:a", Head: "route:b", Weight: 1, Expiration: expires},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	headroom := func(bytes uint64) {
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		admission.maxBytes = admission.decodeCharge + bytes
+	}
+	headroom(3 << 20)
+	handler := admission.handler(service.NewLanternServiceConnectHandler(runtime.Executor()))
+	finished := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON())
+	call := func(request *pb.IlluminateRequest) (*connect.Response[pb.IlluminateResponse], error) {
+		t.Helper()
+		response, err := client.Illuminate(ctx, connect.NewRequest(request))
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("Illuminate did not return its reservation", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.active != 0 || admission.bytes != 0 {
+			t.Fatalf("Illuminate returned with %d active requests and %d bytes", admission.active, admission.bytes)
+		}
+		return response, err
+	}
+	for _, request := range []*pb.IlluminateRequest{
+		{Seed: "large", Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}}},
+		{Seed: "large", Params: &pb.IlluminateRequest_Ppr{Ppr: &pb.PprParams{TopN: 1}}},
+		{Seed: "large", Params: &pb.IlluminateRequest_Community{Community: &pb.LocalCommunityParams{MaxSize: 2}}},
+	} {
+		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+			t.Fatalf("%T bypassed stored seed admission: %t/%v", request.GetParams(), response != nil, err)
+		}
+	}
+	reduced := &pb.IlluminateRequest{Seed: "root", VertexPrefix: "route:", Params: &pb.IlluminateRequest_Bfs{
+		Bfs: &pb.BfsParams{Step: 2, FanOut: 2, Objective: pb.Objective_OBJECTIVE_MINIMIZE, Reduction: pb.Reduction_REDUCTION_SHORTEST_PATH_TREE},
+	}}
+	headroom(8 << 10)
+	if response, err := call(reduced); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("detached Graph assembly bypassed the request reservation: %t/%v", response != nil, err)
+	}
+	headroom(3 << 20)
+	response, err := call(reduced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertices, edges := response.Msg.GetGraph().GetVertices(), response.Msg.GetGraph().GetEdges()
+	values := make(map[string]string, len(vertices))
+	for _, vertex := range vertices {
+		values[vertex.GetKey()] = vertex.GetString_()
+	}
+	if len(values) != 3 || values["root"] != "root" || values["route:a"] != "first" || values["route:b"] != "second" || len(edges) != 2 {
+		t.Fatalf("reduced Graph changed after reservation: %v", response.Msg)
+	}
+	heads := map[string]string{"root": "route:a", "route:a": "route:b"}
+	for _, edge := range edges {
+		if heads[edge.GetTail()] != edge.GetHead() || edge.GetWeight() != 1 || !edge.GetExpiration().AsTime().Equal(expires.AsTime()) {
+			t.Fatalf("weighted shortest-path Edge or TTL changed: %v", edge)
+		}
+		delete(heads, edge.GetTail())
 	}
 }

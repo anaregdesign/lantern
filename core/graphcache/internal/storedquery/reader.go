@@ -68,6 +68,9 @@ type Traversal[V any] struct {
 	topology       graphstore.TopologyStats
 	avgLen         float64
 	statsReady     bool
+
+	reserveVertexRead func(uint64) error
+	retainVertexRead  func(uint64)
 }
 
 // NewTraversal binds traversal to the caller-owned cut and admitted scope.
@@ -131,8 +134,32 @@ func (r *Traversal[V]) loadTopology() error {
 	return nil
 }
 
+// WithVertexMaterialization lends the caller's reservation to this one
+// traversal attempt. Reserve receives cumulative encoded bytes after each
+// admitted storage charge for a Vertex. Its attachment charge uses the
+// pinned header before fetching the body.
+// Retain receives the final amount only when a live, owned value is returned.
+// Reads still use the same row budget, attachment verification and liveness.
+func (r *Traversal[V]) WithVertexMaterialization(reserve func(uint64) error, retain func(uint64)) {
+	r.reserveVertexRead, r.retainVertexRead = reserve, retain
+}
+
 func (r *Traversal[V]) vertex(key string) (V, bool, error) {
-	return r.rows.VertexAtWithReadCharge(r.cut.Rows(), key, r.now, r.chargeStorageRow)
+	if r.reserveVertexRead == nil {
+		return r.rows.VertexAtWithReadCharge(r.cut.Rows(), key, r.now, r.chargeStorageRow)
+	}
+	var encodedBytes uint64
+	value, found, err := r.rows.VertexAtWithReadCharge(r.cut.Rows(), key, r.now, func(cost int) error {
+		if err := r.chargeStorageRow(cost); err != nil {
+			return err
+		}
+		encodedBytes += uint64(cost)
+		return r.reserveVertexRead(encodedBytes)
+	})
+	if err == nil && found && r.retainVertexRead != nil {
+		r.retainVertexRead(encodedBytes)
+	}
+	return value, found, err
 }
 
 // Traversal starts at a live seed and reaches each neighbor through a checked

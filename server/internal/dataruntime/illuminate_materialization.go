@@ -1,0 +1,38 @@
+package dataruntime
+
+import (
+	"github.com/anaregdesign/lantern/core/graph"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+)
+
+const (
+	illuminateDecodedVertexShellBytes = 512
+	illuminateWireItemShellBytes      = 1 << 10
+)
+
+// Illuminate keeps the live decoded Vertex values on the traversal result.
+// The reduction and namespace boundary share their scalar payload bytes.
+type illuminateMaterialization struct {
+	reserve     rpcwire.ResponseMaterialization
+	vertexBytes uint64
+}
+
+func (m *illuminateMaterialization) reserveVertex(encodedBytes uint64) error {
+	const factor = vertexRetainedFactor + vertexFetchFactor
+	return m.reserve(m.vertexBytes + illuminateDecodedVertexShellBytes + factor*encodedBytes)
+}
+
+func (m *illuminateMaterialization) retainVertex(encodedBytes uint64) {
+	m.vertexBytes += illuminateDecodedVertexShellBytes + vertexRetainedFactor*encodedBytes
+}
+
+func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb.Vertex]) error {
+	items := uint64(len(result.Vertices))
+	for _, heads := range result.Edges {
+		items += uint64(len(heads))
+	}
+	// This is the reduced shape's protobuf and namespace shell/slice
+	// allowance. Owned Vertex bodies are already counted once above.
+	return m.reserve(m.vertexBytes + vertexPositionBytes + illuminateWireItemShellBytes*items)
+}

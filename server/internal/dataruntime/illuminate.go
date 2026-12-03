@@ -42,7 +42,11 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	}
 	phase = "traversal"
 	started := time.Now()
-	borrow := s.borrowTraversalRead(weightingToCore(request.GetWeighting()), policy.Traversal.WorkBudget)
+	var materialization *illuminateMaterialization
+	if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
+		materialization = &illuminateMaterialization{reserve: reserve}
+	}
+	borrow := s.borrowTraversalRead(weightingToCore(request.GetWeighting()), policy.Traversal.WorkBudget, materialization)
 	result, err := graphread.Traverse(ctx, borrow, plan.walk)
 	traversalDuration := time.Since(started)
 	if err != nil {
@@ -64,6 +68,11 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 		return nil, rpcwire.ContextError(err)
 	}
 
+	if materialization != nil {
+		if err := materialization.reserveGraph(result.Graph); err != nil {
+			return nil, err
+		}
+	}
 	vertices := make([]*pb.Vertex, 0, len(result.Graph.Vertices))
 	for key, vertex := range result.Graph.Vertices {
 		vertices = append(vertices, vertexReadResult(key, vertex))

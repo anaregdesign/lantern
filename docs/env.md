@@ -32,6 +32,8 @@ Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool
 fetching Vertex attachments. Point reads also reserve before making
 duplicate result copies. On stored full-Vertex Search, the request reserves
 before loading ranked attachments and cloning a retained cursor page.
+Stored Illuminate reserves during Vertex loads and before constructing its
+reduced Graph response.
 Each response reserves credit based on its uncompressed encoding size before
 encoding starts. The request retains its largest reservations through HTTP
 handler return. If Connect compresses a message, the configured send limit

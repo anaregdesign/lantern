@@ -68,7 +68,7 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		owned = append(owned, rpcwire.BoundedRequestOptions(a.readBytes, request.beforeMarshal)...)
 		// Connect's codecs and buffer pools belong to this HTTP request's
 		// handler, as does the reservation they borrow.
-		if usesStoredVertexResponseMaterialization(req.URL.Path) {
+		if usesStoredReadMaterialization(req.URL.Path) {
 			req = req.WithContext(rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization))
 		}
 		newDataRPCHandler(req.URL.Path, svc, owned...).ServeHTTP(w, req)

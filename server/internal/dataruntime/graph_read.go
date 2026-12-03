@@ -61,6 +61,10 @@ func storedTraversalError(err error, redactWork bool) error {
 	if errors.Is(err, graphcache.ErrPPRWorkBudgetExceeded) {
 		return traversalToConnect(err, redactWork)
 	}
+	var admission *connect.Error
+	if errors.As(err, &admission) {
+		return admission
+	}
 	return graphReadError(err)
 }
 

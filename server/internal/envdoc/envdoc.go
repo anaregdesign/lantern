@@ -84,6 +84,8 @@ func Render(specs []envconfig.Spec) (string, error) {
 	b.WriteString("fetching Vertex attachments. Point reads also reserve before making\n")
 	b.WriteString("duplicate result copies. On stored full-Vertex Search, the request reserves\n")
 	b.WriteString("before loading ranked attachments and cloning a retained cursor page.\n")
+	b.WriteString("Stored Illuminate reserves during Vertex loads and before constructing its\n")
+	b.WriteString("reduced Graph response.\n")
 	b.WriteString("Each response reserves credit based on its uncompressed encoding size before\n")
 	b.WriteString("encoding starts. The request retains its largest reservations through HTTP\n")
 	b.WriteString("handler return. If Connect compresses a message, the configured send limit\n")

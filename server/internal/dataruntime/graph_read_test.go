@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -252,6 +253,11 @@ func TestStoredIlluminateUsesPriorCutDuringLocalEdgeAdd(t *testing.T) {
 		t.Fatal(err)
 	}
 	scoped := graphcache.WithQueryView(ctx, view)
+	var reservations []uint64
+	scoped = rpcwire.WithResponseMaterialization(scoped, func(bytes uint64) error {
+		reservations = append(reservations, bytes)
+		return nil
+	})
 	request := &pb.IlluminateRequest{
 		Seed: seed, VertexPrefix: "route:", Weighting: pb.Weighting_WEIGHTING_BM25,
 		Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
@@ -307,6 +313,9 @@ func TestStoredIlluminateUsesPriorCutDuringLocalEdgeAdd(t *testing.T) {
 	select {
 	case got := <-walked:
 		check(got.response, got.err, second, 4)
+		if len(reservations) != 3 {
+			t.Fatalf("inherited cut did not reserve seed, neighbor and Graph assembly: %v", reservations)
+		}
 	case <-ctx.Done():
 		t.Fatal("stored Illuminate waited for the stopped Edge writer", ctx.Err())
 	}
