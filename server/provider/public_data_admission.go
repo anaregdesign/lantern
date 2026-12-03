@@ -1,28 +1,40 @@
 package provider
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 
 	"connectrpc.com/connect"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const (
 	publicDataMessageBytes = 64 << 20
-	publicDataDecodeBytes  = uint64(2 << 30)
+	publicDataPoolBytes    = uint64(2 << 30)
 	publicDataRequests     = 8
+	// Reserve the same per-message encoder and compression allowance as
+	// current output, using this request's raw encoding bound.
+	publicDataEncodingMultiplier = 10
+	publicDataEncodingScratch    = 1 << 20
 )
 
-// publicDataAdmission owns OFF data request decoding through handler return.
-// Browser and API requests share the same budget. Response objects, socket
-// buffers and private replication have their own lifetimes.
+// publicDataAdmission owns OFF data decode and response encoder reservations
+// through handler return. Browser and API requests share the same pool.
 type publicDataAdmission struct {
-	mu        sync.Mutex
-	active    uint64
-	maxActive uint64
-	options   []connect.HandlerOption
+	mu           sync.Mutex
+	active       uint64
+	bytes        uint64
+	maxActive    uint64
+	maxBytes     uint64
+	decodeCharge uint64
+	readBytes    int
 }
 
 func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
@@ -35,29 +47,193 @@ func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
 	charge := 4*uint64(read) + rpcwire.RequestDecodeCharge(read)
 	rpcwire.PrepareRequestDecoder()
 	return &publicDataAdmission{
-		maxActive: min(publicDataRequests, publicDataDecodeBytes/charge),
-		options:   rpcwire.BoundedRequestOptions(read),
+		maxActive:    min(publicDataRequests, publicDataPoolBytes/charge),
+		maxBytes:     publicDataPoolBytes,
+		decodeCharge: charge,
+		readBytes:    read,
 	}
 }
 
 func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, options ...connect.HandlerOption) http.Handler {
-	options = append(options, a.options...)
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		a.mu.Lock()
-		if a.active == a.maxActive {
-			a.mu.Unlock()
+		request := a.reserveRequest(req)
+		if request == nil {
 			publicRPCError(w, req, connect.CodeResourceExhausted)
 			return
 		}
-		a.active++
-		a.mu.Unlock()
-		defer func() {
-			a.mu.Lock()
-			a.active--
-			a.mu.Unlock()
-		}()
-		// Connect's buffer pool belongs to the selected handler. A request
-		// gets a fresh pool so the listener cannot keep its large buffers.
-		newDataRPCHandler(req.URL.Path, svc, options...).ServeHTTP(w, req)
+		defer request.release()
+		owned := make([]connect.HandlerOption, 0, len(options)+5)
+		owned = append(owned, connect.WithInterceptors(publicDataResponseInterceptor{request}))
+		owned = append(owned, options...)
+		owned = append(owned, rpcwire.BoundedRequestOptions(a.readBytes, request.beforeMarshal)...)
+		// Connect's codecs and buffer pools belong to this HTTP request's
+		// handler, as does the reservation they borrow.
+		newDataRPCHandler(req.URL.Path, svc, owned...).ServeHTTP(w, req)
 	})
+}
+
+type publicDataRequest struct {
+	admission *publicDataAdmission
+	request   *http.Request
+	response  protoreflect.MessageDescriptor
+
+	// The admission mutex protects both the aggregate and this owner's
+	// encoding high-water and one pending handoff to the codec.
+	encodingCharge uint64
+	approved       proto.Message
+	approvedBinary bool
+	released       bool
+}
+
+func (a *publicDataAdmission) reserveRequest(req *http.Request) *publicDataRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active >= a.maxActive || a.decodeCharge > a.maxBytes-a.bytes {
+		return nil
+	}
+	a.active++
+	a.bytes += a.decodeCharge
+	request := &publicDataRequest{admission: a, request: req}
+	name, _ := strings.CutPrefix(req.URL.Path, "/"+graphv1connect.LanternServiceName+"/")
+	if method := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods().ByName(protoreflect.Name(name)); method != nil {
+		request.response = method.Output()
+	}
+	return request
+}
+
+func (r *publicDataRequest) release() {
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.active--
+	a.bytes -= a.decodeCharge + r.encodingCharge
+	r.approved = nil
+	r.released = true
+}
+
+func (r *publicDataRequest) reserveEncoding(ctx context.Context, m proto.Message, binary, handoff bool) error {
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	a := r.admission
+	a.mu.Lock()
+	available := a.maxBytes - a.bytes + r.encodingCharge
+	released := r.released
+	a.mu.Unlock()
+	if released || available < publicDataEncodingScratch {
+		return publicDataEncodingRefusal()
+	}
+	maxRaw := int((available - publicDataEncodingScratch) / publicDataEncodingMultiplier)
+	var raw int
+	if binary {
+		raw = proto.Size(m)
+		if raw > maxRaw {
+			return publicDataEncodingRefusal()
+		}
+	} else {
+		var ok bool
+		raw, ok = rpcwire.ProtoJSONSizeBound(m.ProtoReflect(), maxRaw)
+		if !ok {
+			return publicDataEncodingRefusal()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	charge := publicDataEncodingScratch + publicDataEncodingMultiplier*uint64(raw)
+	growth := max(charge, r.encodingCharge) - r.encodingCharge
+	if r.released || growth > a.maxBytes-a.bytes {
+		return publicDataEncodingRefusal()
+	}
+	a.bytes += growth
+	r.encodingCharge += growth
+	if handoff {
+		r.approved, r.approvedBinary = m, binary
+	}
+	return nil
+}
+
+func (r *publicDataRequest) beforeMarshal(m proto.Message, binary bool) error {
+	// Connect also calls the registered binary codec for gRPC error
+	// details. Only the selected Data procedure's output carries a
+	// response encoding reservation.
+	if m.ProtoReflect().Descriptor() != r.response {
+		return nil
+	}
+	a := r.admission
+	a.mu.Lock()
+	// Generated Data response messages are pointers. Connect passes that
+	// same message synchronously from the interceptor to the chosen codec.
+	approved := r.approved == m && r.approvedBinary == binary && !r.released
+	r.approved = nil
+	a.mu.Unlock()
+	if approved {
+		return rpcwire.ContextError(r.request.Context().Err())
+	}
+	return r.reserveEncoding(r.request.Context(), m, binary, false)
+}
+
+func publicDataEncodingRefusal() error {
+	return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data response encoding capacity is saturated"))
+}
+
+// Connect has validated and canonicalized the request Content-Type by the
+// time an interceptor runs. GET uses the already validated encoding query.
+func (r *publicDataRequest) binaryResponse(header http.Header) bool {
+	if r.request.Method == http.MethodGet {
+		name := r.request.URL.Query().Get("encoding")
+		return name != "json" && name != "json; charset=utf-8"
+	}
+	base, _, _ := strings.Cut(header.Get("Content-Type"), ";")
+	switch base {
+	case "application/json", "application/connect+json", "application/grpc+json", "application/grpc-web+json":
+		return false
+	default:
+		return true
+	}
+}
+
+type publicDataResponseInterceptor struct{ request *publicDataRequest }
+
+func (i publicDataResponseInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		response, err := next(ctx, req)
+		if err != nil || response == nil {
+			return response, err
+		}
+		if message, ok := response.Any().(proto.Message); ok {
+			if err := i.request.reserveEncoding(ctx, message, i.request.binaryResponse(req.Header()), true); err != nil {
+				return nil, err
+			}
+		}
+		return response, nil
+	}
+}
+
+func (i publicDataResponseInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (i publicDataResponseInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		return next(ctx, publicDataResponseStream{StreamingHandlerConn: conn, request: i.request, ctx: ctx, binary: i.request.binaryResponse(conn.RequestHeader())})
+	}
+}
+
+type publicDataResponseStream struct {
+	connect.StreamingHandlerConn
+	request *publicDataRequest
+	ctx     context.Context
+	binary  bool
+}
+
+func (s publicDataResponseStream) Send(value any) error {
+	if message, ok := value.(proto.Message); ok {
+		if err := s.request.reserveEncoding(s.ctx, message, s.binary, true); err != nil {
+			return err
+		}
+	}
+	return s.StreamingHandlerConn.Send(value)
 }

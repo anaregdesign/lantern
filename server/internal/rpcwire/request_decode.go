@@ -120,19 +120,20 @@ func DecodeRequest(raw []byte, message proto.Message, binary bool, maxBytes int,
 	return (protojson.UnmarshalOptions{DiscardUnknown: false, RecursionLimit: decodeDepth}).Unmarshal(raw, message)
 }
 
-// BoundedRequestOptions installs the preflight and the Connect byte limit.
-// The caller must own the message buffer credit before invoking these codecs.
-func BoundedRequestOptions(maxBytes int) []connect.HandlerOption {
+// BoundedRequestOptions installs the decode preflight, Connect's read limit
+// and the request owner's final check before response encoding.
+func BoundedRequestOptions(maxBytes int, beforeResponse func(proto.Message, bool) error) []connect.HandlerOption {
 	options := []connect.HandlerOption{connect.WithReadMaxBytes(maxBytes)}
 	for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
-		options = append(options, connect.WithCodec(boundedRequestCodec{name: name, read: maxBytes}))
+		options = append(options, connect.WithCodec(boundedRequestCodec{name: name, read: maxBytes, beforeResponse: beforeResponse}))
 	}
 	return options
 }
 
 type boundedRequestCodec struct {
-	name string
-	read int
+	name           string
+	read           int
+	beforeResponse func(proto.Message, bool) error
 }
 
 func (c boundedRequestCodec) Name() string   { return c.name }
@@ -146,6 +147,11 @@ func (c boundedRequestCodec) MarshalAppend(dst []byte, value any) ([]byte, error
 	m, ok := value.(proto.Message)
 	if !ok || m == nil {
 		return nil, errors.New("response requires protobuf")
+	}
+	if c.beforeResponse != nil {
+		if err := c.beforeResponse(m, c.IsBinary()); err != nil {
+			return nil, err
+		}
 	}
 	if c.IsBinary() {
 		return proto.MarshalOptions{}.MarshalAppend(dst, m)

@@ -2,6 +2,7 @@ package rpcwire
 
 import (
 	"bytes"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -211,6 +212,26 @@ func TestRequestDecodeByteBoundaryAndLargePayload(t *testing.T) {
 			} else if err != nil || !proto.Equal(message, target) {
 				t.Fatal("payload boundary", name, delta, err)
 			}
+		}
+	}
+}
+
+func TestBoundedCodecChecksResponseBeforeEncoding(t *testing.T) {
+	refused := errors.New("response reservation refused")
+	message := &pb.Vertex{Key: "key", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{255}, 32<<10)}}
+	for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
+		called := false
+		codec := boundedRequestCodec{name: name, beforeResponse: func(m proto.Message, binary bool) error {
+			called = true
+			if m != message || binary != (name == "proto") {
+				t.Fatalf("codec reserved a different message or encoding: %q", name)
+			}
+			return refused
+		}}
+		buf := bytes.Repeat([]byte{17}, 64)
+		if output, err := codec.MarshalAppend(buf[:3], message); output != nil || !errors.Is(err, refused) ||
+			!called || !bytes.Equal(buf, bytes.Repeat([]byte{17}, 64)) {
+			t.Fatalf("unreserved %q response reached the encoder: %v", name, err)
 		}
 	}
 }

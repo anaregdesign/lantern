@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -61,9 +62,9 @@ func TestCurrentPublicOutputCodecBoundsBeforeMarshal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		budget := currentJSONBudget{remaining: 1 << 20}
-		if !budget.message(message.ProtoReflect(), 0) || (1<<20)-budget.remaining < len(actual) {
-			t.Fatalf("JSON bound underestimated %T: %d > %d", message, len(actual), (1<<20)-budget.remaining)
+		bound, ok := rpcwire.ProtoJSONSizeBound(message.ProtoReflect(), 1<<20)
+		if !ok || bound < len(actual) {
+			t.Fatalf("JSON bound underestimated %T: %d > %d", message, len(actual), bound)
 		}
 		for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
 			codec := currentOutputCodec{name: name, read: 1 << 20, send: 1 << 20}

@@ -3,7 +3,9 @@ package provider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -132,5 +134,236 @@ func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
 				t.Fatal("decoder refusal leaked transport credit", err)
 			}
 		})
+	}
+}
+
+type publicDataResponseFixture struct {
+	graphv1connect.UnimplementedLanternServiceHandler
+	small, large, wire []byte
+	onGet              func()
+}
+
+func (f publicDataResponseFixture) vertex(mode string) *pb.Vertex {
+	payload := f.small
+	if mode == "large" {
+		payload = f.large
+	} else if mode == "expanded" {
+		payload = f.large[:100<<10]
+	} else if mode == "wire" {
+		payload = f.wire
+	}
+	return &pb.Vertex{Key: "vertex", Value: &pb.Vertex_Bytes{Bytes: payload}}
+}
+
+func (f publicDataResponseFixture) GetVertices(_ context.Context, req *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
+	if f.onGet != nil {
+		f.onGet()
+	}
+	if req.Msg.GetKeys()[0] == "semantic-error" {
+		failure := connect.NewError(connect.CodeFailedPrecondition, errors.New("test refusal with detail"))
+		detail, err := connect.NewErrorDetail(&pb.GetVerticesResponse{Missing: []string{"vertex"}})
+		if err != nil {
+			return nil, err
+		}
+		failure.AddDetail(detail)
+		return nil, failure
+	}
+	return connect.NewResponse(&pb.GetVerticesResponse{Vertices: []*pb.Vertex{f.vertex(req.Msg.GetKeys()[0])}}), nil
+}
+
+func (f publicDataResponseFixture) BackupSnapshot(ctx context.Context, req *connect.Request[pb.BackupSnapshotRequest], stream *connect.ServerStream[pb.BackupSnapshotResponse]) error {
+	mode := req.Msg.GetVertexPrefix()
+	message := &pb.BackupSnapshotResponse{Record: &pb.BackupSnapshotResponse_Vertex{Vertex: f.vertex(mode)}}
+	if err := stream.Send(message); err != nil {
+		return err
+	}
+	if mode == "hold" {
+		// Repeated frames reuse the same encoding high-water.
+		if err := stream.Send(message); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestPublicDataResponseAdmissionNativeProtocols(t *testing.T) {
+	fixture := publicDataResponseFixture{
+		small: bytes.Repeat([]byte("a"), 64<<10), large: bytes.Repeat([]byte("b"), 256<<10), wire: make([]byte, 64<<10),
+	}
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(fixture.wire)
+	admission := newPublicDataAdmission(16 << 10)
+	admission.maxBytes = admission.decodeCharge + publicDataEncodingScratch + publicDataEncodingMultiplier*(128<<10)
+	handler := admission.handler(fixture, connect.WithSendMaxBytes(1024), connect.WithCompressMinBytes(1))
+	finished := make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitReleased := func(t *testing.T) {
+		t.Helper()
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("request did not return its encoder reservation", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.active != 0 || admission.bytes != 0 {
+			t.Fatalf("returned request retained active=%d bytes=%d", admission.active, admission.bytes)
+		}
+	}
+	for _, protocol := range []struct {
+		name    string
+		options []connect.ClientOption
+		json    bool
+	}{
+		{name: "connect"},
+		{name: "connect-json", options: []connect.ClientOption{connect.WithProtoJSON()}, json: true},
+		{name: "grpc", options: []connect.ClientOption{connect.WithGRPC()}},
+		{name: "grpc-json", options: []connect.ClientOption{connect.WithGRPC(), connect.WithProtoJSON()}, json: true},
+		{name: "grpc-web", options: []connect.ClientOption{connect.WithGRPCWeb()}},
+		{name: "grpc-web-json", options: []connect.ClientOption{connect.WithGRPCWeb(), connect.WithProtoJSON()}, json: true},
+	} {
+		t.Run(protocol.name, func(t *testing.T) {
+			client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, protocol.options...)
+			unary := func(mode string) (*connect.Response[pb.GetVerticesResponse], error) {
+				return client.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{mode}}))
+			}
+			if result, err := unary("large"); result != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+				!strings.Contains(err.Error(), "encoding capacity") {
+				t.Fatalf("unary encoder refusal: %v, %v", result, err)
+			}
+			waitReleased(t)
+			expanded, err := unary("expanded")
+			if protocol.json {
+				if expanded != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "encoding capacity") {
+					t.Fatalf("base64 expansion did not take JSON credit: %v", err)
+				}
+			} else if err != nil || !bytes.Equal(expanded.Msg.GetVertices()[0].GetBytes(), fixture.large[:100<<10]) {
+				t.Fatalf("protobuf response was charged for JSON expansion: %v", err)
+			}
+			waitReleased(t)
+			if result, err := unary("wire"); result != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+				!strings.Contains(err.Error(), "exceeds sendMaxBytes") {
+				t.Fatalf("negotiated wire limit was not enforced after encoding: %v, %v", result, err)
+			}
+			waitReleased(t)
+			// The raw encoding is well above the 1 KiB send limit. The
+			// existing gzip wire limit still admits this compressed response.
+			result, err := unary("small")
+			if err != nil || len(result.Msg.GetVertices()) != 1 || !bytes.Equal(result.Msg.GetVertices()[0].GetBytes(), fixture.small) {
+				t.Fatalf("compressed unary response after refusal: %v", err)
+			}
+			waitReleased(t)
+			large, err := client.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{VertexPrefix: "large"}))
+			if err == nil {
+				if large.Receive() {
+					t.Fatal("refused stream emitted a response")
+				}
+				err = large.Err()
+			}
+			if connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "encoding capacity") {
+				t.Fatalf("stream encoder refusal: %v", err)
+			}
+			waitReleased(t)
+			small, err := client.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{VertexPrefix: "small"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !small.Receive() || !bytes.Equal(small.Msg().GetVertex().GetBytes(), fixture.small) || small.Receive() || small.Err() != nil {
+				t.Fatalf("compressed stream response after refusal: %v", small.Err())
+			}
+			waitReleased(t)
+		})
+	}
+}
+
+func TestPublicDataDecodeAndResponseShareOnePoolUntilHTTPReturn(t *testing.T) {
+	entered := make(chan struct{}, 4)
+	fixture := publicDataResponseFixture{small: bytes.Repeat([]byte("a"), 64<<10), onGet: func() { entered <- struct{}{} }}
+	admission := newPublicDataAdmission(16 << 10)
+	admission.maxBytes = 2*admission.decodeCharge + publicDataEncodingScratch + publicDataEncodingMultiplier*(128<<10)
+	handler := admission.handler(fixture)
+	mux := http.NewServeMux()
+	const root = "/" + graphv1connect.LanternServiceName + "/"
+	mux.Handle(root, handler)
+	mux.Handle("/browser"+root, http.StripPrefix("/browser", handler))
+	finished := make(chan string, 4)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- req.Header.Get("Test-Request") }()
+		mux.ServeHTTP(w, req)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	wait := func(want string) {
+		t.Helper()
+		select {
+		case got := <-finished:
+			if got != want {
+				t.Fatalf("request %q returned before %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("request %q did not return its reservation: %v", want, ctx.Err())
+		}
+	}
+	api := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithGRPCWeb())
+	browser := graphv1connect.NewLanternServiceClient(server.Client(), server.URL+"/browser", connect.WithProtoJSON())
+	hold, stop := context.WithCancel(ctx)
+	defer stop()
+	req := connect.NewRequest(&pb.BackupSnapshotRequest{VertexPrefix: "hold"})
+	req.Header().Set("Test-Request", "held")
+	stream, err := api.BackupSnapshot(hold, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	for range 2 {
+		if !stream.Receive() || !bytes.Equal(stream.Msg().GetVertex().GetBytes(), fixture.small) {
+			t.Fatalf("held stream did not reuse its high-water: %v", stream.Err())
+		}
+	}
+	get := func() error {
+		_, err := browser.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"small"}}))
+		return err
+	}
+	if err := get(); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "encoding capacity") {
+		t.Fatalf("held encoder did not consume shared response headroom: %v", err)
+	}
+	wait("")
+	if len(entered) != 1 {
+		t.Fatal("competing request was denied before decode")
+	}
+	grpc := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithGRPC())
+	_, err = grpc.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"semantic-error"}}))
+	var detailFailure *connect.Error
+	if !errors.As(err, &detailFailure) || detailFailure.Code() != connect.CodeFailedPrecondition || len(detailFailure.Details()) != 1 {
+		t.Fatalf("response pool changed existing gRPC error details: %v", err)
+	}
+	detail, err := detailFailure.Details()[0].Value()
+	decoded, ok := detail.(*pb.GetVerticesResponse)
+	if err != nil || !ok || len(decoded.GetMissing()) != 1 || decoded.GetMissing()[0] != "vertex" {
+		t.Fatalf("response pool changed the gRPC error detail payload: %v, %v", detail, err)
+	}
+	wait("")
+	stop()
+	wait("held")
+	if err := get(); err != nil {
+		t.Fatal("canceled stream did not refund its HTTP request reservation", err)
+	}
+	wait("")
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("pool after cancel and reuse: active=%d bytes=%d", admission.active, admission.bytes)
 	}
 }

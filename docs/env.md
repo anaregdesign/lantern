@@ -27,9 +27,12 @@ protobuf (not gRPC-Web text); identity-only ProtoJSON remains supported.
 Snapshot keeps its independent bounded transport contract.
 In OFF mode, public API and browser Data requests reserve decoding credit
 before the handler reads the body. They share up to eight requests and 2 GiB
-of reserved input-buffer and decoder capacity. Compression, payload bytes and
-decoded structure each have limits. A full reservation pool returns
-`ResourceExhausted`. Health and control routes do not use this Data pool.
+of capacity for input buffers, decoding, response encoding and compression.
+Each response reserves credit based on its uncompressed encoding size before
+encoding starts. The request retains its largest reservation through HTTP
+handler return. If Connect compresses a message, the configured send limit
+applies to the compressed bytes. A full reservation pool returns
+`ResourceExhausted`.
 
 Authentication and peer trust settings are validated strictly even when general strict mode is off.
 An explicitly empty authentication setting is configured, not absent. Retired bearer options fail startup.
