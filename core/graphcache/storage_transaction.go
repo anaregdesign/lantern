@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -14,6 +15,9 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+		return err
+	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{ownsVertexRemoval: tx.stage.ownsVertexRemoval})
 }
 
@@ -21,10 +25,62 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+		return err
+	}
 	if tx.stage.absence != nil {
 		return tx.stage.absence.storeRowsLocked(ctx, rows, snapshot, batch, generation, keys)
 	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{ownsVertexRemoval: tx.stage.ownsVertexRemoval})
+}
+
+// ErrStoredVertexWriterPreimage means the fresh stage has not written
+// anything because its connected predecessor could not be verified.
+var ErrStoredVertexWriterPreimage = errors.New("graphcache: connected Vertex writer preimage refused")
+
+// A fresh local stage checks the same physical predecessor before the writer
+// changes its rows. The original WAL repair uses its own exact scoped owner.
+func (s *stagedVertexMutation[S, T]) bindConnectedStoragePreimages(before map[S]storedVertexBefore, lineage uint64) {
+	for _, key := range s.keys {
+		row := before[key]
+		if row.connectedPayload == nil {
+			continue
+		}
+		if s.connectedBefore == nil {
+			s.connectedBefore = make(map[S]storedVertexPhysicalRow)
+			s.connectedLineage = lineage
+		}
+		s.connectedBefore[key] = storedVertexPhysicalRow{preimage: row.physicalOnly(), payload: *row.connectedPayload}
+	}
+}
+
+func (s *stagedVertexMutation[S, T]) checkConnectedStoragePreimages(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
+	if len(s.connectedBefore) == 0 {
+		return nil
+	}
+	store := s.cache.storage
+	err := store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+		if view.Lineage() != s.connectedLineage {
+			return graphstore.ErrGenerationChanged
+		}
+		for key, expected := range s.connectedBefore {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			physical, err := store.physicalVertexRow(view, key)
+			if err != nil {
+				return err
+			}
+			if physical != expected {
+				return graphstore.ErrInvalidRow
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.Join(ErrStoredVertexWriterPreimage, err)
+	}
+	return nil
 }
 
 func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S]) error {

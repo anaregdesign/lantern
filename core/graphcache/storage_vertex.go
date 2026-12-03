@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"time"
 
@@ -70,9 +71,10 @@ func (c *GraphCache[S, T]) vertexPreimageReader(ctx context.Context, keys []S) v
 }
 
 type storedVertexBefore struct {
-	meta    graphstore.VertexMetadata
-	present bool
-	omitted bool // A checked primary is present with no resident descriptor.
+	meta             graphstore.VertexMetadata
+	present          bool
+	omitted          bool               // A checked primary is present with no resident descriptor.
+	connectedPayload *[sha256.Size]byte // A clean GraphOnly admission binds this physical predecessor.
 
 	// A pinned preimage may refer to a counted cold clock without requiring
 	// a resident watermark entry.
@@ -84,6 +86,7 @@ type storedVertexBefore struct {
 
 func (b storedVertexBefore) physicalOnly() storedVertexBefore {
 	b.omitted = false
+	b.connectedPayload = nil
 	return b
 }
 
@@ -139,10 +142,10 @@ func vertexCutOf(view *graphstore.ReadView) storedVertexCut {
 // durable graph changes. Search preparation may release the graph lock and
 // then retry against a new cut.
 func (c *GraphCache[S, T]) storedVertexPreimagesLocked(ctx context.Context, keys []S) (map[S]storedVertexBefore, error) {
-	return c.storedVertexPreimagesWithCutLocked(ctx, keys, nil, false, false)
+	return c.storedVertexPreimagesWithCutLocked(ctx, keys, nil, false, vertexOmissionIsolated)
 }
 
-func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Context, keys []S, cut *storedVertexCut, checkOmitted, allowConnected bool) (map[S]storedVertexBefore, error) {
+func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Context, keys []S, cut *storedVertexCut, checkOmitted bool, scope vertexOmissionScope) (map[S]storedVertexBefore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -159,12 +162,12 @@ func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Contex
 		}
 		var err error
 		if checkOmitted {
-			before, err = c.exactVertexPreimagesWithOmissionLocked(ctx, view, keys, allowConnected, nil)
+			before, err = c.exactVertexPreimagesWithOmissionLocked(ctx, view, keys, scope, nil)
 			if before == nil && err == nil {
 				err = ErrStoredVertexPutPreimage
 			}
 		} else {
-			before, err = c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, false, false, nil)
+			before, err = c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, false, vertexOmissionIsolated, nil)
 		}
 		return err
 	})
@@ -177,7 +180,7 @@ func (c *GraphCache[S, T]) storedVertexPreimagesWithCutLocked(ctx context.Contex
 	return before, ctx.Err()
 }
 
-func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, checkOmitted, allowConnected bool, charge func(uint64) error) (map[S]storedVertexBefore, error) {
+func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, checkOmitted bool, scope vertexOmissionScope, charge func(uint64) error) (map[S]storedVertexBefore, error) {
 	before := make(map[S]storedVertexBefore, len(keys))
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
@@ -191,11 +194,20 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			return nil, err
 		}
 		if checkOmitted && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
+			permanentConnected := entry.present && c.isGraphOnlyPermanentConnectedVertexLocked(key, entry.meta.Expiration)
+			if permanentConnected && (scope != vertexOmissionPermanentConnected || !c.canProveCleanConnectedVertexLocked()) {
+				return nil, ErrStoredVertexPutPreimage
+			}
+			allowConnected := permanentConnected || scope == vertexOmissionConnected && c.storage.topologyRequired
 			raw, omitted, err := c.readOmittedVertexLocked(ctx, view, key, &entry, allowConnected)
 			if err != nil {
 				return nil, err
 			}
 			entry.omitted = omitted
+			if permanentConnected && omitted {
+				digest := sha256.Sum256(raw.Value)
+				entry.connectedPayload = &digest
+			}
 			if charge != nil {
 				if err := charge(uint64(len(raw.Value))); err != nil {
 					return nil, err
@@ -211,18 +223,12 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 	return before, nil
 }
 
-// A settled scoped preimage can be cold, physically absent, or a checked
-// omitted primary. The publisher excludes pending WALs that could edit it.
-func (c *GraphCache[S, T]) exactPeerVertexPreimagesLocked(ctx context.Context, view *graphstore.ReadView, keys []S) (map[S]storedVertexBefore, error) {
-	return c.exactVertexPreimagesOnCutLocked(ctx, view, keys, nil)
-}
-
 func (c *GraphCache[S, T]) exactVertexPreimagesOnCutLocked(ctx context.Context, view *graphstore.ReadView, keys []S, charge func(uint64) error) (map[S]storedVertexBefore, error) {
-	return c.exactVertexPreimagesWithOmissionLocked(ctx, view, keys, false, charge)
+	return c.exactVertexPreimagesWithOmissionLocked(ctx, view, keys, vertexOmissionIsolated, charge)
 }
 
-func (c *GraphCache[S, T]) exactVertexPreimagesWithOmissionLocked(ctx context.Context, view *graphstore.ReadView, keys []S, allowConnected bool, charge func(uint64) error) (map[S]storedVertexBefore, error) {
-	before, err := c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, c.storage.omitsPermanentIsolatedVertices, allowConnected, charge)
+func (c *GraphCache[S, T]) exactVertexPreimagesWithOmissionLocked(ctx context.Context, view *graphstore.ReadView, keys []S, scope vertexOmissionScope, charge func(uint64) error) (map[S]storedVertexBefore, error) {
+	before, err := c.readStoredVertexPreimagesOnCutLocked(ctx, view, keys, c.storage.omitsPermanentIsolatedVertices, scope, charge)
 	if err != nil {
 		return nil, err
 	}
@@ -288,17 +294,38 @@ func (c *GraphCache[S, T]) vertexStateAtCut(key S, before map[S]storedVertexBefo
 	return c.vertexCausalStateLocked(key)
 }
 
+type vertexOmissionScope uint8
+
+const (
+	vertexOmissionIsolated vertexOmissionScope = iota
+	vertexOmissionPermanentConnected
+	vertexOmissionConnected
+)
+
+func (c *GraphCache[S, T]) isGraphOnlyPermanentConnectedVertexLocked(key S, expiration time.Time) bool {
+	return c.storage.topologyRequired && !c.storage.limitOmittedVertexPayload &&
+		expiration.IsZero() && !c.isolatedVertexLocked(key)
+}
+
+// Deferred C2 retirement can still hold durable incidence after its graph
+// effect is applied. Detached Reset likewise cannot witness settled degree.
+func (c *GraphCache[S, T]) canProveCleanConnectedVertexLocked() bool {
+	return c.storage.topologyRequired && !c.storage.hasDetachedReset.Load() &&
+		len(c.storage.contributionEdgeRetirements) == 0
+}
+
 type stagedVertexPreimageView uint8
 
 const (
 	vertexPreimageCommitted stagedVertexPreimageView = iota
 	vertexPreimageExactCommitted
 	vertexPreimageExactConnected
+	vertexPreimageExactPermanentConnected
 	vertexPreimageApplied
 )
 
 func (v stagedVertexPreimageView) exactCommitted() bool {
-	return v == vertexPreimageExactCommitted || v == vertexPreimageExactConnected
+	return v == vertexPreimageExactCommitted || v == vertexPreimageExactConnected || v == vertexPreimageExactPermanentConnected
 }
 
 // vertexStagePreimagesLocked checks omitted descriptors only for a publisher
@@ -318,8 +345,14 @@ func (c *GraphCache[S, T]) vertexStagePreimagesLocked(ctx context.Context, keys 
 	if view == vertexPreimageApplied {
 		return c.appliedVertexPreimagesLocked(ctx, keys)
 	}
-	allowConnected := sparse && view == vertexPreimageExactConnected && c.storage.topologyRequired
-	return c.storedVertexPreimagesWithCutLocked(ctx, keys, cut, sparse, allowConnected)
+	scope := vertexOmissionIsolated
+	switch view {
+	case vertexPreimageExactConnected:
+		scope = vertexOmissionConnected
+	case vertexPreimageExactPermanentConnected:
+		scope = vertexOmissionPermanentConnected
+	}
+	return c.storedVertexPreimagesWithCutLocked(ctx, keys, cut, sparse, scope)
 }
 
 func (s *storageResidency[S, T]) readColdVertexMetadata(cut *graphstore.ReadView, key S, expiration time.Time) (graphstore.VertexMetadata, error) {

@@ -208,7 +208,11 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 			pending := s.publicationFaultCount != 0
 			if !s.runtime.ReceiptsEnabled() && graph.StorageBoundTo(s.runtime.GraphStore()) &&
 				(!pending || s.prefixDeleteHasExactPendingVertices(ctx, in.GetPrefix())) {
-				keys, owner, handled, err = graph.TryOwnedPrefixDelete(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
+				deletePrefix := graph.TryOwnedPrefixDelete
+				if !pending {
+					deletePrefix = graph.TryGraphOnlyPrefixDelete
+				}
+				keys, owner, handled, err = deletePrefix(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 			}
 			if !handled && err == nil {
 				if graph.OmitsPermanentIsolatedVertices() {
@@ -528,7 +532,7 @@ func edgePrefixDeleteOp(keys []graphcache.EdgeKey[string]) *pb.MutationOp {
 }
 
 func prefixDeleteError(err error) error {
-	if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
+	if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredVertexPutPreimage) {
 		return connect.NewError(connect.CodeUnavailable, err)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

@@ -23,6 +23,20 @@ type peerVertexPutPlan[S comparable, T any] struct {
 func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexPuts(
 	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool,
 ) ([]PutOutcome, []int, *StoredVertexPutRepair[S, T], error) {
+	return c.tryApplyOwnedPeerVertexPuts(ctx, items, stamp, equal, vertexOmissionIsolated)
+}
+
+// TryApplyGraphOnlyPeerVertexPuts can acquire a permanent connected
+// preimage. The caller excludes all pending graph WALs on the initial cut.
+func (c *GraphCache[S, T]) TryApplyGraphOnlyPeerVertexPuts(
+	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool,
+) ([]PutOutcome, []int, *StoredVertexPutRepair[S, T], error) {
+	return c.tryApplyOwnedPeerVertexPuts(ctx, items, stamp, equal, vertexOmissionPermanentConnected)
+}
+
+func (c *GraphCache[S, T]) tryApplyOwnedPeerVertexPuts(
+	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool, scope vertexOmissionScope,
+) ([]PutOutcome, []int, *StoredVertexPutRepair[S, T], error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || equal == nil {
 		return nil, nil, nil, nil
 	}
@@ -45,12 +59,12 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexPuts(
 	if err != nil {
 		return nil, nil, nil, c.onlineStorageError(ctx, err)
 	}
-	plan, err := c.planOwnedPeerVertexPutsLocked(ctx, view, items, stamp, equal)
+	plan, err := c.planOwnedPeerVertexPutsLocked(ctx, view, items, stamp, equal, scope)
 	if closeErr := view.Close(); closeErr != nil {
 		return nil, nil, nil, c.storage.fence(errors.Join(err, closeErr))
 	}
 	if err != nil {
-		if errors.Is(err, ErrStoredVertexAbsencePending) {
+		if errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, ErrStoredVertexPutPreimage) {
 			return nil, nil, nil, err
 		}
 		return nil, nil, nil, c.onlineStorageError(ctx, err)
@@ -79,9 +93,9 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexPuts(
 }
 
 func (c *GraphCache[S, T]) planOwnedPeerVertexPutsLocked(
-	ctx context.Context, view *graphstore.ReadView, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool,
+	ctx context.Context, view *graphstore.ReadView, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool, scope vertexOmissionScope,
 ) (plan peerVertexPutPlan[S, T], err error) {
-	before, err := c.exactPeerVertexPreimagesLocked(ctx, view, vertexItemKeys(items))
+	before, err := c.exactVertexPreimagesWithOmissionLocked(ctx, view, vertexItemKeys(items), scope, nil)
 	if err != nil || before == nil {
 		return plan, err
 	}
@@ -124,7 +138,7 @@ func (c *GraphCache[S, T]) capturePeerVertexPutRepairLocked(
 		item := items[i]
 		before := plan.before[item.Key]
 		terminal := plan.outcomes[i] == PutOutcomeExpired
-		if !terminal && !before.hasFloors() && (!before.present || before.meta.HLC.Less(stamp)) {
+		if !terminal && before.connectedPayload == nil && !before.hasFloors() && (!before.present || before.meta.HLC.Less(stamp)) {
 			continue // Ordinary live replacement uses its stamp-ordered writer.
 		}
 		physical, err := c.storage.physicalVertexRowFromMetadata(view, item.Key, before)

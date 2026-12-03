@@ -824,3 +824,110 @@ func TestStoredVertexPutUsesCertifiedConnectedOmission(t *testing.T) {
 		t.Fatalf("staged Put used unproved connected incidence: %v, %v", tx, err)
 	}
 }
+
+func TestGraphOnlyStagedVertexPutRetainsOriginalConnectedPreimage(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	stamp := hlc.Timestamp{WallNs: 2}
+	item := VertexItem[string, string]{Key: f.key, Value: "replacement"}
+	equal := func(a, b string) bool { return a == b }
+	if tx, err := f.graph.BeginVertexPutContext(ctx, []VertexItem[string, string]{item}, stamp, false, nil); tx != nil ||
+		!errors.Is(err, ErrStoredVertexPutPreimage) || f.graph.StorageError() != nil {
+		tx.Abort()
+		t.Fatalf("unqualified Put = %v/%v", tx, err)
+	}
+	skip, err := f.graph.BeginGraphOnlyVertexPut(ctx, []VertexItem[string, string]{item}, stamp, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipped := skip.Result().Outcomes
+	skip.Abort()
+	if !slices.Equal(skipped, []PutOutcome{PutOutcomeConditionNotMet}) {
+		t.Fatalf("if absent missed live predecessor: %v", skipped)
+	}
+	tx, err := f.graph.BeginGraphOnlyVertexPut(ctx, []VertexItem[string, string]{
+		{Key: f.key, Expiration: time.Now().Add(-time.Hour)}, item,
+	}, stamp, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	if got := tx.Result().Outcomes; !slices.Equal(got, []PutOutcome{PutOutcomeExpired, PutOutcomeAppliedAndLive}) ||
+		f.graph.vertexCountLocked() != 2 {
+		t.Fatalf("repeated Put = %v, count=%d", got, f.graph.vertexCountLocked())
+	}
+	keys := StorageKeys[string]{Vertices: []string{f.key, f.key}}
+	refused := errors.New("definite WAL refusal after row staging")
+	if err := f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, f.rows, snap, w, gen, keys); err != nil {
+			return err
+		}
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("initial WAL = %v", err)
+	}
+	owner, err := tx.OwnRejectedPutEffects(ctx, []VertexItem[string, string]{item}, stamp, equal)
+	if err != nil || owner == nil || !owner.HoldsLivePreimage(f.key) {
+		t.Fatalf("original Put retry owner = %v/%v", owner, err)
+	}
+	tx.Commit()
+	if err := f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return f.graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+			handled, err := owner.StoreLiveReplacement(ctx, view, f.rows, w, f.key)
+			if !handled {
+				t.Fatal("original Put did not own the exact writer row")
+			}
+			return err
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !owner.StorageLiveReplacementPublished(f.key) {
+		t.Fatal("original Put did not acknowledge selection")
+	}
+	f.checkSelected(t, item.Value, true, graphstore.Floor{})
+}
+
+func TestGraphOnlyStagedVertexDeleteOwnsConnectedPreimage(t *testing.T) {
+	for _, name := range []string{"floor_free", "causal"} {
+		t.Run(name, func(t *testing.T) {
+			f := newGraphOnlyVertexFixture(t)
+			ctx := t.Context()
+			floor := graphstore.Floor{}
+			if name == "causal" {
+				floor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2}, Expiration: time.Now().Add(time.Hour)}
+			}
+			tx, err := f.graph.BeginGraphOnlyVertexDelete(ctx, []string{f.key, f.key}, floor.HLC, floor.Expiration)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort()
+			if !slices.Equal(tx.Result().Existed(), []bool{true, false}) || f.graph.vertexCountLocked() != 1 {
+				t.Fatalf("repeated Delete = %v, count=%d", tx.Result(), f.graph.vertexCountLocked())
+			}
+			keys := StorageKeys[string]{Vertices: []string{f.key, f.key}}
+			refused := errors.New("definite WAL refusal after row staging")
+			if err := f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				if err := tx.StoreRows(ctx, f.rows, snap, w, gen, keys); err != nil {
+					return err
+				}
+				return refused
+			}); !errors.Is(err, refused) {
+				t.Fatalf("initial WAL = %v", err)
+			}
+			owner := tx.StoredAbsence()
+			if name == "causal" {
+				owner, err = tx.OwnRejectedTombstones(ctx, []string{f.key}, floor)
+			}
+			if err != nil || owner == nil {
+				t.Fatalf("original Delete retry owner = %v/%v", owner, err)
+			}
+			tx.Commit()
+			if err := f.writeAbsence(t, owner, floor, nil); err != nil {
+				t.Fatal(err)
+			}
+			owner.StorageVerticesPublished(keys)
+			f.checkSelected(t, "", false, floor)
+		})
+	}
+}

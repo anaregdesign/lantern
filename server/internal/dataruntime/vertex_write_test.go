@@ -1815,6 +1815,16 @@ func (e rejectedLocalGraphWrite) graphWriteRejection() error {
 }
 
 func TestStagedGraphFirstVertexAdmissionRejectionAbortsGraph(t *testing.T) {
+	t.Run("search", func(t *testing.T) {
+		testStagedGraphFirstVertexAdmissionRejection(t, rejectedLocalGraphWrite{}, connect.CodeResourceExhausted)
+	})
+	t.Run("connected_writer_preimage", func(t *testing.T) {
+		testStagedGraphFirstVertexAdmissionRejection(t, graphcache.ErrStoredVertexWriterPreimage, connect.CodeUnavailable)
+	})
+}
+
+func testStagedGraphFirstVertexAdmissionRejection(t *testing.T, refusal error, want connect.Code) {
+	t.Helper()
 	ctx := t.Context()
 	rt, s := newStagedGraphFirstVertexRuntime(t, t.TempDir())
 	stage := rt.tarp.stage
@@ -1831,16 +1841,19 @@ func TestStagedGraphFirstVertexAdmissionRejectionAbortsGraph(t *testing.T) {
 			admitted.previous != (originRow{}) || admitted.prior.acknowledged.localSeq != 0 {
 			t.Fatal("prepared WAL did not own the exact prior Origin cut")
 		}
+		if errors.Is(refusal, graphcache.ErrStoredVertexWriterPreimage) {
+			return &mutationlog.DefiniteWALAbort{Cause: refusal}
+		}
 		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
 			return err
 		}
 		local.approval.diskRequired = true
-		return &mutationlog.DefiniteWALAbort{Cause: rejectedLocalGraphWrite{}}
+		return &mutationlog.DefiniteWALAbort{Cause: refusal}
 	}
 	request := &pb.PutVertexRequest{IfAbsent: true, Vertex: &pb.Vertex{
 		Key: "blocked", Value: &pb.Vertex_String_{String_: "value"},
 	}}
-	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if _, err := s.PutVertex(ctx, request); connect.CodeOf(err) != want {
 		t.Fatalf("admission rejection = %v", err)
 	}
 	if s.pendingLocalMutation != nil || s.publicationFaultCount != 0 || s.LocalSeq(rt.clock.NodeID()) != 0 {
