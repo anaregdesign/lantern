@@ -20,6 +20,14 @@ import (
 
 const fileRowBytes = RowBytes + sha256.Size
 
+// StorageBytes returns the exact fixed-record scratch file size for count rows.
+func StorageBytes(count uint64) (uint64, bool) {
+	if count > math.MaxInt64/fileRowBytes {
+		return 0, false
+	}
+	return count * fileRowBytes, true
+}
+
 // Spool owns one checked, ordered frontier beside the receiving database.
 // Authenticated row records support point lookups without loading the section.
 // Append and Seal belong to the collector. Read methods borrow the sealed file.
@@ -34,7 +42,7 @@ type Spool struct {
 }
 
 func NewSpool(dir string, count uint64, digest []byte, cutoff hlc.Timestamp) (*Spool, error) {
-	if len(digest) != sha256.Size || count > math.MaxInt64/fileRowBytes {
+	if _, ok := StorageBytes(count); !ok || len(digest) != sha256.Size {
 		return nil, ErrInvalid
 	}
 	s := &Spool{expected: count, digest: [sha256.Size]byte(digest), proof: NewProof(cutoff)}

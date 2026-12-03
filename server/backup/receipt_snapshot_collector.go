@@ -22,6 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 )
 
 var errReceiptSnapshotCollect = errors.New("backup: invalid receipt Snapshot stream")
@@ -47,9 +48,11 @@ type ReceiptSnapshotWireStream interface {
 // ReceiptSnapshotCollectorLimits bounds every network-controlled dimension.
 // MaxTransportBytes is the cumulative decompressed protobuf payload budget
 // enforced by production Snapshot clients before unmarshal. MaxCanonicalSpoolBytes
-// bounds the deterministic length-prefixed frames retained by this collector.
-// The logical-key membership index additionally holds at most that many key
-// bytes and 16 bytes per admitted Graph frame on disk.
+// bounds the deterministic length-prefixed frames and the native authenticated
+// Origin scratch file together. MaxFrames bounds header, receipt, graph and
+// footer frames. Each nonempty Origin chunk additionally consumes at least one
+// row from MaxOrigins. The logical-key membership index separately holds at
+// most MaxCanonicalSpoolBytes of keys and 16 bytes per admitted Graph frame.
 // Callers must choose all limits explicitly; zero never means unlimited.
 type ReceiptSnapshotCollectorLimits struct {
 	MaxFrameBytes          uint64
@@ -85,7 +88,7 @@ type ReceiptSnapshotCollector struct {
 
 // ReceiptSnapshotCandidateMetadata is safe to inspect before a later atomic
 // installer. Header is cloned on return and includes the complete wire receipt
-// metadata and origin vector.
+// metadata and its inline Origin vector or counted Origin descriptor.
 type ReceiptSnapshotCandidateMetadata struct {
 	Header      *pb.SnapshotHeader
 	Policy      mutationreceipt.Config
@@ -95,7 +98,7 @@ type ReceiptSnapshotCandidateMetadata struct {
 
 // ReceiptSnapshotCandidate owns a verified spool and its detached receipt cut.
 // Only the graph header and footer stay resident between collection and install.
-// Close releases the cut and removes the spool.
+// Close releases the cut and removes both temporary spools.
 type ReceiptSnapshotCandidate struct {
 	mu       sync.Mutex
 	spool    *os.File
@@ -103,6 +106,7 @@ type ReceiptSnapshotCandidate struct {
 	metadata ReceiptSnapshotCandidateMetadata
 	capture  dataruntime.ReceiptWholeStateCapture // Graph contains only its checked header and footer.
 	sealed   *sealedReceiptGraph
+	origins  *snapshotorigin.Spool
 	closed   bool
 }
 
@@ -218,8 +222,12 @@ func (c *ReceiptSnapshotCollector) collect(
 	spoolPath := spool.Name()
 	keepSpool := false
 	var vertexIndex *receiptVertexIndex
+	var state receiptSnapshotCollectState
 	defer func() {
 		if !keepSpool {
+			if state.originSpool != nil {
+				_ = state.originSpool.Close()
+			}
 			_ = vertexIndex.close()
 			_ = spool.Close()
 			_ = os.Remove(spoolPath)
@@ -233,7 +241,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	var (
 		frameCount         uint64
 		canonicalSpoolSize uint64
-		state              receiptSnapshotCollectState
+		transportSize      uint64
 		envelope           [2]*pb.SnapshotResponse
 	)
 	for stream.Receive() {
@@ -258,14 +266,18 @@ func (c *ReceiptSnapshotCollector) collect(
 		if len(raw) == 0 || uint64(len(raw)) > c.config.Limits.MaxFrameBytes {
 			return nil, receiptSnapshotCollectError("frame exceeds byte limit")
 		}
-		if frameCount == c.config.Limits.MaxFrames {
+		if frame.GetOriginChunk() == nil && frameCount-state.originFrames == c.config.Limits.MaxFrames {
 			return nil, receiptSnapshotCollectError("frame count exceeds limit")
 		}
+		if uint64(len(raw)) > c.config.Limits.MaxTransportBytes-transportSize {
+			return nil, receiptSnapshotCollectError("stream exceeds transport byte limit")
+		}
 		recordBytes := uint64(4 + len(raw))
-		if recordBytes > c.config.Limits.MaxCanonicalSpoolBytes-canonicalSpoolSize {
+		available := c.config.Limits.MaxCanonicalSpoolBytes - canonicalSpoolSize - state.originScratch
+		if recordBytes > available {
 			return nil, receiptSnapshotCollectError("stream exceeds canonical spool byte limit")
 		}
-		if err := c.acceptReceiptSnapshotFrame(frame, frameCount, &state); err != nil {
+		if err := c.acceptReceiptSnapshotFrame(ctx, frame, frameCount, nativeInstall, available-recordBytes, &state); err != nil {
 			return nil, err
 		}
 		if nativeInstall && (frame.GetHeader() != nil || frame.GetFooter() != nil) {
@@ -313,6 +325,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		}
 		frameCount++
 		canonicalSpoolSize += recordBytes
+		transportSize += uint64(len(raw))
 	}
 	if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("backup: receive receipt Snapshot: %w", err)
@@ -331,9 +344,13 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 	var digest [sha256.Size]byte
 	received.Sum(digest[:0])
-	bodyStart := 1 + state.activeReceipts + state.retiredReceipts
+	bodyStart := 1 + state.originFrames + state.activeReceipts + state.retiredReceipts
+	// Replays verify this exact admitted frame count, including the separately
+	// metered Origin frames. Raw offsets still refer to the whole wire spool.
+	spoolLimits := c.config.Limits
+	spoolLimits.MaxFrames = frameCount
 	sealed := &sealedReceiptGraph{
-		spool: spool, bodyStart: bodyStart, limits: c.config.Limits,
+		spool: spool, bodyStart: bodyStart, limits: spoolLimits,
 		full:            receiptSpoolSection{size: canonicalSpoolSize, frames: frameCount, digest: digest},
 		receipts:        receiptWriter.seal(),
 		floors:          make(map[graphstore.FloorKind]receiptSpoolSection, len(floorWriters)),
@@ -350,9 +367,9 @@ func (c *ReceiptSnapshotCollector) collect(
 	var capture dataruntime.ReceiptWholeStateCapture
 	if nativeInstall {
 		wireHeader = envelope[0].GetHeader()
-		capture, err = dataruntime.DecodeSealedReceiptSnapshot(
+		capture, err = dataruntime.DecodeSealedReceiptSnapshotWithOrigins(
 			ctx, envelope, sealed.receiptRows, sealed, c.config.ExpectedPolicy, retiredConfig,
-			c.config.TempDir, sealed.receipts.frames,
+			c.config.TempDir, sealed.receipts.frames, state.originSpool,
 		)
 	} else {
 		frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
@@ -425,6 +442,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		},
 		capture: capture,
 		sealed:  sealed,
+		origins: state.originSpool,
 	}
 	keepSpool = true
 	return candidate, nil
@@ -490,15 +508,21 @@ type receiptSnapshotCollectState struct {
 	retiredEpochs   map[mutationreceipt.Epoch]struct{}
 	activeReceipts  uint64
 	retiredReceipts uint64
-	origins         uint64
+	originSpool     *snapshotorigin.Spool
+	originScratch   uint64
+	originFrames    uint64
+	originRowsLeft  uint64
 	graphFrames     uint64
 	previousReceipt mutationreceipt.ID
 	havePreviousRow bool
 }
 
 func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
+	ctx context.Context,
 	frame *pb.SnapshotResponse,
 	frameIndex uint64,
+	nativeInstall bool,
+	spoolRemaining uint64,
 	state *receiptSnapshotCollectState,
 ) error {
 	if state.sawFooter {
@@ -515,8 +539,11 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 		if metadata == nil || metadata.GetActivePolicy() == nil {
 			return receiptSnapshotCollectError("receipt metadata is missing")
 		}
-		state.origins = uint64(len(metadata.GetOriginCutoffs()))
-		if state.origins > c.config.Limits.MaxOrigins {
+		if section := metadata.GetOriginSection(); section != nil {
+			if err := c.openReceiptSnapshotOrigins(ctx, header, section, nativeInstall, spoolRemaining, state); err != nil {
+				return err
+			}
+		} else if uint64(len(metadata.GetOriginCutoffs())) > c.config.Limits.MaxOrigins {
 			return receiptSnapshotCollectError("origin count exceeds limit")
 		}
 		if uint64(len(metadata.GetRetiredPolicies())) > c.config.Limits.MaxRetiredEpochs {
@@ -542,6 +569,23 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 	}
 	if !state.sawHeader {
 		return receiptSnapshotCollectError("body or footer before header")
+	}
+	if chunk := frame.GetOriginChunk(); chunk != nil {
+		if state.originSpool == nil || state.originRowsLeft == 0 {
+			return receiptSnapshotCollectError("Origin chunk outside counted header section")
+		}
+		if err := state.originSpool.Append(ctx, chunk.GetStart(), chunk.GetRows()); err != nil {
+			return fmt.Errorf("%w: append Origin chunk: %w", errReceiptSnapshotCollect, err)
+		}
+		state.originFrames++
+		state.originRowsLeft -= uint64(len(chunk.GetRows()) / snapshotorigin.RowBytes)
+		if state.originRowsLeft == 0 {
+			return sealReceiptSnapshotOrigins(ctx, state.originSpool)
+		}
+		return nil
+	}
+	if state.originRowsLeft != 0 {
+		return receiptSnapshotCollectError("body or footer before complete Origin section")
 	}
 	if frame.GetFooter() != nil {
 		state.sawFooter = true
@@ -582,6 +626,52 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 		return receiptSnapshotCollectError("graph frame count exceeds limit")
 	}
 	state.graphFrames++
+	return nil
+}
+
+func (c *ReceiptSnapshotCollector) openReceiptSnapshotOrigins(
+	ctx context.Context,
+	header *pb.SnapshotHeader,
+	section *pb.SnapshotOriginSection,
+	nativeInstall bool,
+	spoolRemaining uint64,
+	state *receiptSnapshotCollectState,
+) error {
+	if !nativeInstall || header.GetNamespaceFormat() == "" {
+		return receiptSnapshotCollectError("counted Origin section requires a native namespaced install")
+	}
+	if len(header.GetCutoffSeqPerOrigin()) != 0 || len(header.GetReceiptMetadata().GetOriginCutoffs()) != 0 {
+		return receiptSnapshotCollectError("counted Origin section contains inline cutoffs")
+	}
+	count := section.GetCount()
+	if count > c.config.Limits.MaxOrigins {
+		return receiptSnapshotCollectError("origin count exceeds limit")
+	}
+	scratch, ok := snapshotorigin.StorageBytes(count)
+	if !ok || scratch > spoolRemaining {
+		return receiptSnapshotCollectError("Origin scratch exceeds canonical spool byte limit")
+	}
+	cutoff, ok := archiveHLC(header.GetCutoffHlc())
+	if !ok {
+		return receiptSnapshotCollectError("invalid counted Origin cutoff HLC")
+	}
+	spool, err := snapshotorigin.NewSpool(c.config.TempDir, count, section.GetSha256(), cutoff)
+	if err != nil {
+		return fmt.Errorf("%w: create Origin spool: %w", errReceiptSnapshotCollect, err)
+	}
+	state.originSpool = spool
+	state.originScratch = scratch
+	state.originRowsLeft = count
+	if count == 0 {
+		return sealReceiptSnapshotOrigins(ctx, spool)
+	}
+	return nil
+}
+
+func sealReceiptSnapshotOrigins(ctx context.Context, spool *snapshotorigin.Spool) error {
+	if err := spool.Seal(ctx); err != nil {
+		return fmt.Errorf("%w: seal Origin section: %w", errReceiptSnapshotCollect, err)
+	}
 	return nil
 }
 
@@ -812,7 +902,7 @@ func (c *ReceiptSnapshotCandidate) WriteSpool(w io.Writer) error {
 	return nil
 }
 
-// Close discards the detached candidate and removes its temporary spool.
+// Close discards the detached candidate and removes its temporary spools.
 func (c *ReceiptSnapshotCandidate) Close() error {
 	if c == nil {
 		return nil
@@ -827,6 +917,10 @@ func (c *ReceiptSnapshotCandidate) Close() error {
 	if c.sealed != nil {
 		err = c.sealed.vertices.close()
 		c.sealed = nil
+	}
+	if c.origins != nil {
+		err = errors.Join(err, c.origins.Close())
+		c.origins = nil
 	}
 	if c.spool != nil {
 		err = errors.Join(err, c.spool.Close())
