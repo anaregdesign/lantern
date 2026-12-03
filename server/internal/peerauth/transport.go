@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,15 +27,29 @@ func NewHTTPClient(store *Store, certificate tls.Certificate, roots *x509.CertPo
 // fresh TLS and the same certificate, origin, membership and response admission
 // checks; a raw net.Conn cannot supply or replace an Admission.
 func NewHTTPClientWithDialContext(store *Store, certificate tls.Certificate, roots *x509.CertPool, dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
-	return &http.Client{Transport: &workloadTransport{store: store, certificate: certificate, roots: roots, dialContext: dial},
+	return newWorkloadClient(workloadTransport{store: store, certificate: certificate, roots: roots, dialContext: dial})
+}
+
+// NewHTTP2ClientForProcedure carries one duplex native data RPC. TLS must
+// negotiate HTTP/2 before any request bytes are sent to the peer.
+func NewHTTP2ClientForProcedure(store *Store, certificate tls.Certificate, roots *x509.CertPool, procedure string) (*http.Client, error) {
+	if store == nil || store.controlBinding != nil || !strings.HasPrefix(procedure, "/") || (&url.URL{Path: procedure}).EscapedPath() != procedure {
+		return nil, ErrMembership
+	}
+	return newWorkloadClient(workloadTransport{store: store, certificate: certificate, roots: roots, http2Procedure: procedure}), nil
+}
+
+func newWorkloadClient(transport workloadTransport) *http.Client {
+	return &http.Client{Transport: &transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return ErrMembership }}
 }
 
 type workloadTransport struct {
-	store       *Store
-	certificate tls.Certificate
-	roots       *x509.CertPool
-	dialContext func(context.Context, string, string) (net.Conn, error)
+	store          *Store
+	certificate    tls.Certificate
+	roots          *x509.CertPool
+	dialContext    func(context.Context, string, string) (net.Conn, error)
+	http2Procedure string
 }
 
 func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -42,6 +58,10 @@ func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, er
 		request.URL.RawQuery != "" || request.URL.ForceQuery || request.URL.Fragment != "" ||
 		request.Host != "" && request.Host != request.URL.Host || t.roots == nil ||
 		len(request.Header.Values("Authorization")) != 0 || len(request.Header.Values("Cookie")) != 0 || len(request.Header.Values("Proxy-Authorization")) != 0 {
+		return nil, ErrMembership
+	}
+	requireHTTP2 := t.http2Procedure != ""
+	if requireHTTP2 && (request.Method != http.MethodPost || request.URL.Path != t.http2Procedure || request.URL.RawPath != "") {
 		return nil, ErrMembership
 	}
 	origin := request.URL.Scheme + "://" + request.URL.Host
@@ -62,6 +82,7 @@ func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, er
 	var once sync.Once
 	var admissionMu sync.Mutex
 	var interruptionTimer *time.Timer
+	var transport *http.Transport
 	activeAdmission := original
 	interruptionDeadline := deadline
 	closing := false
@@ -76,6 +97,7 @@ func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, er
 			}
 			admissionMu.Unlock()
 			<-stopped
+			transport.CloseIdleConnections()
 		})
 	}
 	check := func() error {
@@ -132,11 +154,14 @@ func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, er
 			}
 		}
 	}()
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: t.dialContext,
+	transport = &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: t.dialContext,
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 10 * time.Second,
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: t.roots.Clone(),
 			Certificates: []tls.Certificate{t.certificate}, NextProtos: []string{"http/1.1"},
 			VerifyConnection: func(state tls.ConnectionState) error {
+				if requireHTTP2 && state.NegotiatedProtocol != "h2" {
+					return ErrMembership
+				}
 				admission, err := t.store.Admit(&state, origin)
 				if err != nil || admission.member != member {
 					return ErrMembership
@@ -146,6 +171,11 @@ func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, er
 				}
 				return activate(admission)
 			}}}
+	if requireHTTP2 {
+		transport.Protocols = new(http.Protocols)
+		transport.Protocols.SetHTTP2(true)
+		transport.TLSClientConfig.NextProtos = []string{"h2"}
+	}
 	if t.store.controlBinding != nil {
 		transport.MaxResponseHeaderBytes = 64 << 10
 	}
