@@ -1577,10 +1577,29 @@ func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
 }
 
 func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
+	t.Run("resident", func(t *testing.T) { testTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t, false) })
+	t.Run("durable topology", func(t *testing.T) { testTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t, true) })
+}
+
+func testTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T, durable bool) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	runtime, receiver := newStagedGraphFirstVertexRuntime(t, dir)
-	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	namespace, prefix := "", ""
+	if durable {
+		namespace, prefix = keyspace.Version, keyspace.DataPrefix
+	}
+	open := func() (*ServingRuntime, *Executor) {
+		if !durable {
+			return newStagedGraphFirstVertexRuntime(t, dir)
+		}
+		rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+		if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.ResidentEdgeCount() != 0 {
+			t.Fatal("GraphOnly receiver lacks its certified durable Edge projection")
+		}
+		return rt, rt.Executor()
+	}
+	runtime, receiver := open()
+	key := graphstore.EdgeKey[string]{Tail: prefix + "tail", Head: prefix + "head"}
 	committedID := graphcache.ContribID{0xb1}
 	if _, err := receiver.AddEdge(ctx, &pb.AddEdgeRequest{
 		Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}, ContribId: committedID[:],
@@ -1590,7 +1609,7 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	owner, unrelated, source := hlc.NodeID{0xa1}, hlc.NodeID{0xa2}, hlc.NodeID{0xa3}
 	stamp := runtime.clock.Now().WallNs
 	add := func(origin hlc.NodeID, id graphcache.ContribID, weight float32) *pb.Mutation {
-		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(stamp+1, origin), Op: &pb.MutationOp{
+		return &pb.Mutation{NamespaceFormat: namespace, Origin: origin[:], Seq: 1, Hlc: newHLC(stamp+1, origin), Op: &pb.MutationOp{
 			NoEndpointCreation: true,
 			Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
 				Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight}, ContribId: id[:],
@@ -1598,8 +1617,8 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 		}}
 	}
 	put := func(origin hlc.NodeID, seq uint64, vertex string) *pb.Mutation {
-		return &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: newHLC(stamp+int64(seq)+2, origin), Op: &pb.MutationOp{
-			Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: vertex}}},
+		return &pb.Mutation{NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: newHLC(stamp+int64(seq)+2, origin), Op: &pb.MutationOp{
+			Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: prefix + vertex}}},
 		}}
 	}
 	unrelatedFuture := put(unrelated, 2, "unrelated-tail")
@@ -1650,13 +1669,13 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	}()
 	last, _ := runtime.log.LastSeq()
 	snapshotStamp := hlc.Timestamp{WallNs: stamp + 10, NodeID: source}
-	const imported = "from-peer"
+	imported := prefix + "from-peer"
 	vertex := graphcache.SnapshotVertex[string, *pb.Vertex]{Key: imported, Value: &pb.Vertex{Key: imported}, HLC: snapshotStamp}
 	rawSnapshot := func(origin hlc.NodeID, seq uint64, cutoff hlc.Timestamp) *snapshotFrameSink {
 		t.Helper()
 		sink := new(snapshotFrameSink)
 		cut := snapshotgraph.DetachedCut{
-			CutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): seq}, CutoffHLC: cutoff, CutoffLocalSeq: 1,
+			NamespaceFormat: namespace, CutoffPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): seq}, CutoffHLC: cutoff, CutoffLocalSeq: 1,
 			Graph: graphcache.GraphSnapshot[string, *pb.Vertex]{Vertices: []graphcache.SnapshotVertex[string, *pb.Vertex]{vertex}},
 		}
 		if err := snapshotgraph.SendDetached(ctx, cut, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, sink.Send); err != nil {
@@ -1724,11 +1743,12 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if err := receiver.ApplySnapshotWatermarks(initial.header.GetCutoffSeqPerOrigin(), snapshotStamp); err != nil {
 		t.Fatal(err)
 	}
-	if err := finish(true); !errors.Is(err, revoked) {
-		t.Fatalf("first selection = %v, want authority rejection", err)
-	}
+	err = finish(true)
 	if initial.graph != nil {
-		t.Fatal("covered WAL-only Add built a detached Graph before the marker")
+		t.Fatalf("covered WAL-only Add built a detached Graph before the marker: %d resident Edges, selection %v", initial.graph.ResidentEdgeCount(), err)
+	}
+	if !errors.Is(err, revoked) {
+		t.Fatalf("first selection = %v, want authority rejection", err)
 	}
 	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		if view.Generation != old.Generation || view.Revision != old.Revision {
@@ -1738,17 +1758,19 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := runtime.log.LastSeq(); got != last || receiver.LocalSeq(owner) != 0 ||
+	if got, _ := runtime.log.LastSeq(); got != last || requireCommittedOriginSequence(t, receiver, owner) != 0 ||
 		receiver.pendingMutations[owner][1] != originalPending || receiver.publicationFaultCount != 2 {
-		t.Fatalf("failed selection changed owner, relay, or fault: tip=%d owner=%d faults=%d", got, receiver.LocalSeq(owner), receiver.publicationFaultCount)
+		t.Fatalf("failed selection changed owner, relay, or fault: tip=%d owner=%d faults=%d", got, requireCommittedOriginSequence(t, receiver, owner), receiver.publicationFaultCount)
 	}
 	checkTail()
 
 	var events bytes.Buffer
 	receiver.WithLogger(slog.New(slog.NewTextHandler(&events, nil)))
-	receiver.origins.mu.Lock()
-	receiver.origins.m[owner] = originRow{seq: ^uint64(0), hlc: snapshotStamp}
-	receiver.origins.mu.Unlock()
+	if !durable {
+		receiver.origins.mu.Lock()
+		receiver.origins.m[owner] = originRow{seq: ^uint64(0), hlc: snapshotStamp}
+		receiver.origins.mu.Unlock()
+	}
 	if result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil ||
 		!probe.installed || result.Graph.Vertices != 1 {
 		t.Fatalf("same-runtime sealed retry = %+v/direct=%t/%v", result, probe.installed, err)
@@ -1757,15 +1779,21 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 		t.Fatalf("covered WAL-only retry did not rebuild the selected projection: %s", &events)
 	}
 	if got, _ := runtime.log.LastSeq(); got != last+1 || runtime.log.Len() != 0 ||
-		receiver.LocalSeq(owner) != 1 || receiver.LocalSeq(unrelated) != 0 ||
+		requireCommittedOriginSequence(t, receiver, owner) != 1 || requireCommittedOriginSequence(t, receiver, unrelated) != 0 ||
 		receiver.pendingMutations[owner][1] != nil || receiver.pendingGraphOwners[owner] != nil || receiver.pendingCount != 2 ||
 		receiver.pendingBytes != unrelatedPending.size+coveredOriginPending.size || receiver.publicationFaultCount != 0 {
 		t.Fatalf("Snapshot boundary did not dismiss exactly the covered owner: tip=%d owner=%d pending=%d faults=%d",
-			got, receiver.LocalSeq(owner), receiver.pendingCount, receiver.publicationFaultCount)
+			got, requireCommittedOriginSequence(t, receiver, owner), receiver.pendingCount, receiver.publicationFaultCount)
+	}
+	if durable && (!runtime.graph.UsesSettledUnprojectedEdgeHeaders() || runtime.graph.EdgeCount() != 1 || runtime.graph.ResidentEdgeCount() != 0) {
+		t.Fatal("covered WAL-only retry lost its certified durable topology")
 	}
 	checkTail()
 	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, imported); err != nil || found {
 		t.Fatalf("pinned old cut saw imported Vertex: %t/%v", found, err)
+	}
+	if source, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{ContribID: committedID}); err != nil || !found || source.Weight != 3 {
+		t.Fatalf("pinned old cut lost the original Source: %+v/%t/%v", source, found, err)
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
@@ -1784,11 +1812,11 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runtime, receiver = newStagedGraphFirstVertexRuntime(t, dir)
-	if receiver.LocalSeq(owner) != 3 || receiver.LocalSeq(unrelated) != 2 || receiver.pendingCount != 0 || receiver.SnapshotRepairRequired() {
-		t.Fatalf("reopen did not recover both exact tails: %d/%d", receiver.LocalSeq(owner), receiver.LocalSeq(unrelated))
+	runtime, receiver = open()
+	if requireCommittedOriginSequence(t, receiver, owner) != 3 || requireCommittedOriginSequence(t, receiver, unrelated) != 2 || receiver.pendingCount != 0 || receiver.SnapshotRepairRequired() {
+		t.Fatalf("reopen did not recover both exact tails: %d/%d", requireCommittedOriginSequence(t, receiver, owner), requireCommittedOriginSequence(t, receiver, unrelated))
 	}
-	for _, key := range []string{imported, "covered-origin-tail", "unrelated-tail"} {
+	for _, key := range []string{imported, prefix + "covered-origin-tail", prefix + "unrelated-tail"} {
 		if vertex, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || vertex.GetVertex().GetKey() != key {
 			t.Fatalf("reopened Vertex %q = %v/%v", key, vertex, err)
 		}
@@ -1807,8 +1835,8 @@ func TestTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T) {
 	probe = &initialSnapshotTargetProbe{Executor: receiver}
 	installer = replication.NewStoredGraphOnlySnapshotInstaller(receiver, runtime.graph, probe, spool)
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: rawSnapshot(rowOwner, 1, snapshotStamp).frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
-		probe.installed || receiver.LocalSeq(rowOwner) != 0 {
-		t.Fatalf("row-bearing Add lost its publication fence: direct=%t err=%v origin=%d", probe.installed, err, receiver.LocalSeq(rowOwner))
+		probe.installed || requireCommittedOriginSequence(t, receiver, rowOwner) != 0 {
+		t.Fatalf("row-bearing Add lost its publication fence: direct=%t err=%v origin=%d", probe.installed, err, requireCommittedOriginSequence(t, receiver, rowOwner))
 	}
 }
 
