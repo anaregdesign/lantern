@@ -284,3 +284,84 @@ func TestTarpSnapshotBoundsNativeCutsBeforeSending(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeReceiptSnapshotStreamsCertifiedOriginHeader(t *testing.T) {
+	cfg := durableRuntimeTestConfig(t.TempDir() + "/receiver")
+	receiver, executor, replication := newActivatedReceiptServiceWithConfig(t, cfg)
+	peerCfg := cfg
+	peerCfg.NodeID = hlc.NodeID{0x21}
+	peerCfg.Path = t.TempDir() + "/sender"
+	peer, peerExecutor, _ := newActivatedReceiptServiceWithConfig(t, peerCfg)
+	ctx := t.Context()
+
+	put := func(runtime *ServingRuntime, owner *Executor, key string, seed byte) *pb.Mutation {
+		t.Helper()
+		input := &pb.PutVerticesRequest{
+			Vertices:       []*pb.Vertex{{Key: key}},
+			ReceiptContext: publicReceiptContext(t, runtime, seed, 1),
+		}
+		if _, err := owner.PutVertices(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+		logged := mustRetainedPayloads(t, runtime.log)
+		wire, ok := graphMutationFromLog(logged[len(logged)-1].Op)
+		if !ok {
+			t.Fatal("missing committed mutation")
+		}
+		return wire
+	}
+	local := put(receiver, executor, "local", 0x41)
+	first := put(peer, peerExecutor, "peer-before", 0x42)
+	if err := executor.ApplyMutation(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	next := put(peer, peerExecutor, "peer-after", 0x43)
+
+	request := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}
+	recorder := &replicationSnapshotRecorder{onSend: func(frame *pb.SnapshotResponse) error {
+		if frame.GetHeader() != nil {
+			return executor.ApplyMutation(ctx, next)
+		}
+		return nil
+	}}
+	if err := replication.Snapshot(ctx, request, recorder); err != nil {
+		t.Fatal(err)
+	}
+	frames := recorder.frames
+	header, footer := frames[0].GetHeader(), frames[len(frames)-1].GetFooter()
+	metadata := header.GetReceiptMetadata()
+	origins := metadata.GetOriginCutoffs()
+	if header.GetCutoffLocalSeq() != 2 || len(origins) != 2 || footer.GetOriginCount() != 2 ||
+		footer.GetActiveReceiptCount() != 2 || footer.GetVertexCount() != 2 {
+		t.Fatalf("wrong Snapshot cut: header=%v footer=%v", header, footer)
+	}
+	for i, mutation := range []*pb.Mutation{first, local} {
+		want := &pb.OriginState{Origin: mutation.GetOrigin(), LastSeq: mutation.GetSeq(), LastHlc: mutation.GetHlc()}
+		if !proto.Equal(origins[i], want) ||
+			header.GetCutoffSeqPerOrigin()[hex.EncodeToString(want.Origin)] != want.LastSeq {
+			t.Fatalf("origin at %d: got %v, want %v", i, origins[i], want)
+		}
+	}
+	retired, _, err := retiredCatalogConfig(receiver.receipt.policy, int64(metadata.GetClockHighWaterUnixMs()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeReceiptSnapshotFrames(frames, receiver.receipt.policy, retired); err != nil {
+		t.Fatalf("receiver refused streamed Origin evidence: %v", err)
+	}
+
+	// A same-count, same-sequence edit cannot impersonate the acknowledged
+	// timestamp. The streaming builder must refuse before exposing its header.
+	if err := receiver.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		stamp := hlcFromProto(next.GetHlc())
+		stamp.Logical++
+		batch.Put(tarpOriginKey(gen, peerCfg.NodeID), encodeTarpOrigin(next.GetSeq(), stamp))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused := &replicationSnapshotRecorder{}
+	if err := replication.Snapshot(ctx, request, refused); connect.CodeOf(err) != connect.CodeDataLoss || len(refused.frames) != 0 {
+		t.Fatalf("uncertified Origin changed the streamed header: frames=%d err=%v", len(refused.frames), err)
+	}
+}
