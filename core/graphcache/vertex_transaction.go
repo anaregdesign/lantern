@@ -462,6 +462,15 @@ func (c *GraphCache[S, T]) BeginStoredVertexDeleteWithoutTombstones(
 	return c.beginVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{}, false, true, vertexPreimageExactCommitted)
 }
 
+// BeginStoredReceiptVertexDeleteWithoutTombstones stages an unconditional
+// Receipt-profile Delete from its exact selected topology. The caller owns
+// the clean serving cut through WAL publication.
+func (c *GraphCache[S, T]) BeginStoredReceiptVertexDeleteWithoutTombstones(
+	ctx context.Context, keys []S,
+) (*VertexDeleteTransaction[S, T], error) {
+	return c.beginVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{}, false, true, vertexPreimageExactReceipt)
+}
+
 // BeginGraphOnlyVertexDelete stages an exact local Delete with checked
 // permanent connected preimages. The publisher excludes pending Vertex writes
 // and incident Edge effects.
