@@ -10,7 +10,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // A graph-first mutation can still own an applied postimage missing from the
@@ -57,7 +56,7 @@ func (p *stagedPublication) commitLocalStoredDelete(ctx context.Context, stage s
 	if err != nil {
 		return err
 	}
-	if err := p.commitStoredDelete(ctx, stage, effect, ts); err != nil {
+	if err := p.publishStagedGraph(ctx, effect, ts, stage, stage.Apply, stage.Commit); err != nil {
 		return err
 	}
 	if p.service.onAppend != nil {
@@ -123,11 +122,11 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 		return "", err
 	}
 	defer stage.Abort()
-	effect, err := newGraphDeleteEffectEnvelope(m, stage.Result().AcceptedIndexes())
+	effect, err := newOwnedGraphDeleteEffectEnvelope(m, stage.Result().AcceptedIndexes())
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 	}
-	if err := publication.commitStoredDelete(ctx, stage, effect, ts); err != nil {
+	if err := publication.publishStagedGraph(ctx, effect, ts, stage, stage.Apply, stage.Commit); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -190,24 +189,4 @@ func prepareStoredDelete(ctx context.Context, graph *graphcache.GraphCache[strin
 		return nil, writeError(err)
 	}
 	return stage, nil
-}
-
-func (p *stagedPublication) commitStoredDelete(
-	ctx context.Context, stage storedDeleteStage,
-	effect *graphDeleteEffectEnvelope, ts hlc.Timestamp,
-) error {
-	m := effect.GraphMutation()
-	originTx, err := p.service.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
-	if err != nil {
-		return err
-	}
-	defer originTx.Abort()
-	if err := ctx.Err(); err != nil {
-		return rpcwire.ContextError(err)
-	}
-	stage.Apply()
-	if err := p.commit(effect, ts, nil, stage.Commit, originTx, stage); err != nil {
-		return err
-	}
-	return nil
 }
