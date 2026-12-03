@@ -22,9 +22,10 @@ type resumeFrontierCapture interface {
 }
 
 type nativeResumeTransport struct {
-	client   *http.Client
-	maxBytes uint64
-	captures chan struct{}
+	client        *http.Client
+	maxBytes      uint64
+	responseBytes int
+	captures      chan struct{}
 }
 
 type capturedResume struct {
@@ -127,7 +128,8 @@ func (s nativeMutationStream) close() error {
 }
 
 func (t *nativeResumeTransport) open(ctx context.Context, baseURL, namespace string, acceptReceipts bool, exclude hlc.NodeID, resume *capturedResume) (mutationReceiveStream, error) {
-	client := graphv1connect.NewLanternNativeResumeServiceClient(t.client, baseURL)
+	client := graphv1connect.NewLanternNativeResumeServiceClient(t.client, baseURL,
+		connect.WithReadMaxBytes(t.responseBytes), connect.WithSendMaxBytes(resume.frameBytes))
 	stream := nativeMutationStream{client.SubscribeWithResume(ctx)}
 	err := sendNativeResume(ctx, stream.Send, resume, namespace, acceptReceipts, exclude)
 	if err == nil {

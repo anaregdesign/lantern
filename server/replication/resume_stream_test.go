@@ -100,7 +100,7 @@ func TestNativeResumeReleasesCaptureBeforeReceivingLiveResponse(t *testing.T) {
 	}
 	owner := resumeCaptureFixture{directory, total}
 	maxBytes, _ := snapshotorigin.GraphStorageBytes(total)
-	transport := &nativeResumeTransport{client: server.Client(), maxBytes: maxBytes, captures: make(chan struct{}, 1)}
+	transport := &nativeResumeTransport{client: server.Client(), maxBytes: maxBytes, responseBytes: 128, captures: make(chan struct{}, 1)}
 	caps := &pb.NativeResumeLimits{MaxFrameBytes: frameBytes, MaxOrigins: total + 1}
 	resume, err := transport.capture(ctx, owner, caps)
 	if err != nil {
@@ -139,7 +139,7 @@ func TestNativeResumePreservesEarlyRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := &nativeResumeTransport{client: server.Client(), maxBytes: 4096, captures: make(chan struct{}, 1)}
+	transport := &nativeResumeTransport{client: server.Client(), maxBytes: 4096, responseBytes: 128, captures: make(chan struct{}, 1)}
 	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +151,39 @@ func TestNativeResumePreservesEarlyRefusal(t *testing.T) {
 	}
 	if connect.CodeOf(err) != connect.CodeResourceExhausted || len(transport.captures) != 0 || resume.frontier != nil {
 		t.Fatal("peer refusal was lost or capture was not released", err)
+	}
+}
+
+func TestNativeResumeBoundsResponseFrame(t *testing.T) {
+	server := startResumeStreamFixture(t, resumeStreamFixture(func(_ context.Context, stream *connect.BidiStream[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]) error {
+		for {
+			if _, err := stream.Receive(); err != nil {
+				if !errors.Is(err, io.EOF) {
+					return err
+				}
+				break
+			}
+		}
+		return stream.Send(&pb.SubscribeWithResumeResponse{Mutation: &pb.Mutation{Origin: make([]byte, 512)}})
+	}), 128)
+	directory, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	transport := &nativeResumeTransport{client: server.Client(), maxBytes: 4096, responseBytes: 128, captures: make(chan struct{}, 1)}
+	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := transport.open(ctx, server.URL, "test-v1", false, hlc.NodeID{}, resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.close() }()
+	if mutation, err := stream.receiveMutation(); mutation != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatal("oversized live frame reached the mutation consumer", err)
 	}
 }
 
@@ -206,7 +239,7 @@ func TestNativeResumeWorkersUseAdvertisedCountedRoute(t *testing.T) {
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	transport, err := NewVerifiedPeerTransportWithResume(server.Client(), server.Client(), func(origin string) bool { return origin == server.URL }, 4096)
+	transport, err := NewVerifiedPeerTransportWithResume(server.Client(), server.Client(), func(origin string) bool { return origin == server.URL }, 4096, 128)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -20,17 +20,17 @@ type PeerTransport struct {
 
 // NewVerifiedPeerTransportWithResume adds a procedure-scoped duplex client and
 // the per-capture scratch limit. Signed capability status selects its use.
-func NewVerifiedPeerTransportWithResume(client, resume *http.Client, approvedOrigin func(string) bool, maxResumeBytes uint64) (*PeerTransport, error) {
+func NewVerifiedPeerTransportWithResume(client, resume *http.Client, approvedOrigin func(string) bool, maxResumeBytes uint64, maxResponseBytes int) (*PeerTransport, error) {
 	transport, err := NewVerifiedPeerTransport(client, approvedOrigin)
 	if err != nil {
 		return nil, err
 	}
-	if resume == nil || resume.Transport == nil || maxResumeBytes == 0 {
-		return nil, errors.New("native Resume requires owned HTTP/2 transport and finite capture capacity")
+	if resume == nil || resume.Transport == nil || maxResumeBytes == 0 || maxResponseBytes <= 0 {
+		return nil, errors.New("native Resume requires owned HTTP/2 transport and finite capture and response capacity")
 	}
 	// Pump and AntiEntropy share bounded capture space until the request
 	// half-closes. Live responses do not retain a sender-side spool.
-	transport.resume = &nativeResumeTransport{client: resume, maxBytes: maxResumeBytes, captures: make(chan struct{}, 2)}
+	transport.resume = &nativeResumeTransport{client: resume, maxBytes: maxResumeBytes, responseBytes: maxResponseBytes, captures: make(chan struct{}, 2)}
 	return transport, nil
 }
 

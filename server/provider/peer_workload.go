@@ -51,14 +51,16 @@ func NewWorkloadPeerTransport(peer *PeerIdentityRuntime, limits NetConfig) (*rep
 	}
 	client := peer.HTTPClient()
 	_, maxResumeBytes, enabled := peerResumeUploadBounds(limits.MaxRecvMsgBytes, peer.store.Domain().NamespaceFormat, false)
-	if !enabled {
+	if !enabled || limits.MaxSendMsgBytes <= 0 {
 		return replication.NewVerifiedPeerTransport(client, approved)
 	}
 	resume, err := peerauth.NewHTTP2ClientForProcedure(peer.store, peer.certificate, peer.roots, graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure)
 	if err != nil {
 		return nil, err
 	}
-	return replication.NewVerifiedPeerTransportWithResume(client, resume, approved, maxResumeBytes)
+	// Apply already checks that a received mutation is safe to relay with
+	// this node's certified frame limit. Enforce it before response decode.
+	return replication.NewVerifiedPeerTransportWithResume(client, resume, approved, maxResumeBytes, limits.MaxSendMsgBytes)
 }
 
 // bindWorkload joins the exact independently authenticated data-plane profile
