@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 
 	"connectrpc.com/connect"
@@ -55,12 +56,13 @@ type SearchPolicyStatus struct {
 }
 
 // SearchPolicyOwner replaces complete query engines while retaining the same
-// graph/index Reader. Old requests pin their immutable engine; no in-place
-// settings, semaphore or cursor-store mutation occurs.
+// graph/index Reader and endpoint admission budgets. Old requests pin their
+// immutable settings; replacing a policy retires its former cursor sessions.
 type SearchPolicyOwner struct {
 	baseline  query.Limits
 	authority SearchPolicyAuthority
 	state     atomic.Pointer[searchPolicyState]
+	restartMu sync.Mutex // serializes engine installation and retirement
 }
 
 // ResolveSearchPolicy is read-only candidate preflight against the exact local
@@ -159,6 +161,9 @@ func (o *SearchPolicyOwner) StageDesired(next SearchPolicySnapshot) error {
 // already effective version preserves its cursor store. It never rebuilds or
 // discards graph/index data and does not claim peer worker activation.
 func (o *SearchPolicyOwner) Restart(expected SearchPolicySnapshot) error {
+	o.restartMu.Lock()
+	defer o.restartMu.Unlock()
+
 	previous := o.state.Load()
 	if previous.desired != expected {
 		return errors.New("search restart desired generation conflict")
@@ -166,21 +171,18 @@ func (o *SearchPolicyOwner) Restart(expected SearchPolicySnapshot) error {
 	if previous.effective.snapshot == expected {
 		return nil
 	}
-	resolved, fingerprint, err := expected.Policy.Resolve(o.baseline)
+	engine, err := previous.effective.engine.WithRequestPolicy(expected.Policy)
 	if err != nil {
 		return err
 	}
-	if fingerprint != expected.Version.Fingerprint {
+	if engine.ConfigFingerprint() != expected.Version.Fingerprint {
 		return errors.New("search policy local compatibility fingerprint mismatch")
 	}
-	next := &searchPolicyState{expected, &searchPolicyEngine{expected, query.New(resolved)}}
+	next := &searchPolicyState{expected, &searchPolicyEngine{expected, engine}}
 	if !o.state.CompareAndSwap(previous, next) {
-		current := o.state.Load()
-		if current.desired == expected && current.effective.snapshot == expected {
-			return nil
-		}
 		return errors.New("search restart desired generation conflict")
 	}
+	previous.effective.engine.RetireCursorSessions()
 	return nil
 }
 
