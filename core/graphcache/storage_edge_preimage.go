@@ -2,11 +2,14 @@ package graphcache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 type appliedEdgeKind uint8
@@ -57,6 +60,124 @@ type edgeCausalOverlay struct {
 	before, after edgeCausalPreimage
 }
 
+type appliedEdgeCausalEdit struct {
+	edgeCausalOverlay
+	applied bool
+}
+
+// prepareAppliedEdgeCausalEditsLocked captures the exact storage predecessor
+// before a graph-first operation can mutate the resident bucket and floors.
+func (c *GraphCache[S, T]) prepareAppliedEdgeCausalEditsLocked(
+	ctx context.Context, keys []EdgeKey[S], owner *AppliedEdgeRemovals[S], now time.Time,
+) (err error) {
+	if owner == nil || c.storage == nil || len(keys) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return c.storage.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = c.storage.fence(errors.Join(err, closeErr))
+		} else if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+			err = c.storage.fence(err)
+		}
+	}()
+	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return err
+	}
+	owner.lineage = view.Lineage()
+	owner.causal = make(map[EdgeKey[S]]appliedEdgeCausalEdit, len(keys))
+	certified := c.appliedEdgeTombstoneWitness().Certified() && !c.storage.recoveryExpired
+	for _, key := range keys {
+		if _, captured := owner.causal[key]; captured {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		before, err := readStoredEdgeCausalPreimage(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key))
+		if err != nil {
+			return err
+		}
+		if certified {
+			applied := c.appliedEdgePreimageLocked(key, c.edges.bucket(key.Tail, key.Head))
+			if applied.kind == appliedEdgeOwnedAbsence || applied.kind == appliedEdgeDirty {
+				return errStoredEdgeAddNeedsOwner
+			}
+			if !applied.agreesWithCommitted(before.header, before.present) || !applied.matchesNormalized(before, now) {
+				return fmt.Errorf("%w: graph-first Edge differs from its applied causal preimage", graphstore.ErrInvalidRow)
+			}
+		}
+		owner.causal[key] = appliedEdgeCausalEdit{edgeCausalOverlay: edgeCausalOverlay{before: before}}
+	}
+	return ctx.Err()
+}
+
+// Record the final accepted image of this key. Repeated slots share the
+// original predecessor and replace the postimage in request order.
+func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], owner *AppliedEdgeRemovals[S]) {
+	if owner == nil || owner.causal == nil {
+		return
+	}
+	edit := owner.causal[key]
+	header, present := c.appliedEdgeBucketHeaderLocked(key)
+	edit.after = c.appliedEdgeCausalPreimageLocked(key, header, present)
+	edit.applied = true
+	owner.causal[key] = edit
+}
+
+func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
+	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer,
+	generation uint64, keys map[EdgeKey[S]]struct{}, owner AppliedEdgeRemovals[S],
+) error {
+	if c.storage == nil {
+		return graphstore.ErrGenerationChanged
+	}
+	return c.storage.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+		if view.Lineage() != owner.lineage {
+			return graphstore.ErrGenerationChanged
+		}
+		for key := range keys {
+			edit, found := owner.causal[key]
+			if !found || !edit.applied {
+				return fmt.Errorf("%w: graph-first Edge has no accepted causal effect", graphstore.ErrInvalidRow)
+			}
+			header, present := c.appliedEdgeBucketHeaderLocked(key)
+			if header != edit.after.header || present != edit.after.present {
+				return fmt.Errorf("%w: graph-first Edge header differs from the accepted effect", graphstore.ErrInvalidRow)
+			}
+			physical := graphstore.EdgeKey[S](key)
+			before, err := readStoredEdgeCausalPreimage(ctx, rows, view, physical)
+			if err != nil {
+				return err
+			}
+			if !before.equal(edit.before) {
+				return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
+			}
+			if err := stageEdgeCausalFloors(rows, batch, generation, physical, edit.edgeCausalOverlay); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+}
+
+func (c *GraphCache[S, T]) appliedEdgeBucketHeaderLocked(key EdgeKey[S]) (graphstore.Edge, bool) {
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	if bucket == nil {
+		return graphstore.Edge{}, false
+	}
+	return edgeBucketHeader(bucket), true
+}
+
 func (p edgeCausalPreimage) retireBucket() edgeCausalOverlay {
 	after := p
 	after.barrier = graphstore.EdgeRetirementBarrier(p.barrier, p.header.HLC)
@@ -64,9 +185,29 @@ func (p edgeCausalPreimage) retireBucket() edgeCausalOverlay {
 	return edgeCausalOverlay{before: p, after: after}
 }
 
+func (p edgeCausalPreimage) afterDelete(bucket *weight, stamp hlc.Timestamp, deadline time.Time) edgeCausalPreimage {
+	p.present, p.header = bucket != nil, graphstore.Edge{}
+	if bucket != nil {
+		p.header = edgeBucketHeader(bucket)
+	}
+	if !stamp.Less(p.barrier) {
+		p.barrier = hlc.Timestamp{}
+	}
+	if retained, accepted := p.tombstone.replace(stamp, deadline); accepted {
+		p.tombstone = retained
+	}
+	return p
+}
+
 // applyEdgeCausalOverlayLocked installs the accepted floors and accounts for
 // the union with the bucket HLC after the caller edits the bucket.
 func (c *GraphCache[S, T]) applyEdgeCausalOverlayLocked(key EdgeKey[S], overlay edgeCausalOverlay) {
+	c.applyEdgeCausalOverlayWithUndoLocked(key, overlay, nil)
+}
+
+func (c *GraphCache[S, T]) applyEdgeCausalOverlayWithUndoLocked(
+	key EdgeKey[S], overlay edgeCausalOverlay, undo *stagedIndexedDeadlineUndo[EdgeKey[S], hlc.Timestamp],
+) {
 	before, after := overlay.before, overlay.after
 	if before.barrier != after.barrier {
 		if after.barrier == (hlc.Timestamp{}) {
@@ -82,10 +223,17 @@ func (c *GraphCache[S, T]) applyEdgeCausalOverlayLocked(key EdgeKey[S], overlay 
 		}
 	}
 	if !before.tombstone.matchesFloor(after.tombstone.floor()) {
+		heap := &c.edgeTombstoneDeadlines
 		if after.tombstone.ts == (hlc.Timestamp{}) {
-			c.edgeTombstoneDeadlines.remove(key)
+			if undo == nil {
+				heap.remove(key)
+			} else {
+				undo.remove(heap, key)
+			}
+		} else if undo == nil {
+			heap.upsert(key, after.tombstone.expiration, after.tombstone.ts)
 		} else {
-			c.edgeTombstoneDeadlines.upsert(key, after.tombstone.expiration, after.tombstone.ts)
+			undo.upsert(heap, key, after.tombstone.expiration, after.tombstone.ts)
 		}
 		c.accountEdgeTombstoneDeadlineLocked(key, before.tombstone.expiration, after.tombstone.expiration)
 	}

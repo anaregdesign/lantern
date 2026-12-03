@@ -13,9 +13,13 @@ import (
 )
 
 type storedEdgeDeletes[S comparable] struct {
-	generation     uint64
-	edits          map[EdgeKey[S]]graphstore.SourceRemoval[S]
-	retainedBefore map[EdgeKey[S]]bool
+	generation uint64
+	edits      map[EdgeKey[S]]storedEdgeDeleteEdit[S]
+}
+
+type storedEdgeDeleteEdit[S comparable] struct {
+	causal  edgeCausalOverlay
+	removal graphstore.SourceRemoval[S]
 }
 
 // StorageEdgesPublished acknowledges a successful durable commit while the
@@ -62,9 +66,8 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		return err
 	}
 	s.stored = &storedEdgeDeletes[S]{
-		generation:     view.Generation,
-		edits:          make(map[EdgeKey[S]]graphstore.SourceRemoval[S]),
-		retainedBefore: make(map[EdgeKey[S]]bool),
+		generation: view.Generation,
+		edits:      make(map[EdgeKey[S]]storedEdgeDeleteEdit[S]),
 	}
 	// Only accepted keys need a projected bucket. Later occurrences see that
 	// postimage, including a zero-sum bucket with surviving original IDs.
@@ -100,20 +103,22 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 				if !preimage.matchesNormalized(decision.edgeCausalPreimage, now) {
 					return fmt.Errorf("%w: committed Edge floors differ from the applied union", graphstore.ErrInvalidRow)
 				}
-				s.stored.retainedBefore[key] = preimage.state().hasEdgeCausalIdentity()
 			}
+			var edit storedEdgeDeleteEdit[S]
 			if decision.present {
 				keep := func(id graphstore.SourceID, source graphstore.Source) bool {
 					return id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
 				}
 				after := graphstore.Edge{LastOrdinal: decision.header.LastOrdinal}
-				edit, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, decision.header, after, now, keep)
+				removal, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, decision.header, after, now, keep)
 				if err != nil {
 					return err
 				}
-				s.stored.edits[key] = edit
-				plan.after = projectStoredBucket(edit.Header(), edit.Remaining())
+				edit.removal = removal
+				plan.after = projectStoredBucket(removal.Header(), removal.Remaining())
 			}
+			edit.causal = edgeCausalOverlay{before: decision.edgeCausalPreimage, after: preimage.afterDelete(plan.after, s.ts, s.expireAt)}
+			s.stored.edits[key] = edit
 			s.plans = append(s.plans, plan)
 			s.outcomes[i].Existed = decision.present
 			accepted[key] = plan.after != nil
@@ -143,11 +148,7 @@ func (s *stagedEdgeDelete[S, T]) checkCausalCapacityLocked() error {
 	if s.stored != nil && s.cache.appliedEdgeTombstoneWitness().Certified() {
 		requested := 0
 		for _, plan := range s.plans {
-			retained, proven := s.stored.retainedBefore[plan.key]
-			if !proven {
-				return fmt.Errorf("%w: missing committed Edge causal membership", graphstore.ErrInvalidRow)
-			}
-			if !retained {
+			if !plan.causalBefore.state().hasEdgeCausalIdentity() {
 				requested++
 			}
 		}
@@ -167,25 +168,29 @@ func (s *stagedEdgeDelete[S, T]) storeDeleteRows(ctx context.Context, rows *grap
 	if err := s.cache.StorageError(); err != nil {
 		return err
 	}
-	for _, plan := range s.plans {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		key := plan.key
-		if removal, ok := s.stored.edits[key]; ok {
-			if err := rows.StageSourceRemoval(ctx, snap, b, gen, removal); err != nil {
+	return s.cache.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+		for _, plan := range s.plans {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			key := graphstore.EdgeKey[S](plan.key)
+			edit := s.stored.edits[plan.key]
+			current, err := readStoredEdgeCausalPreimage(ctx, rows, view, key)
+			if err != nil {
+				return err
+			}
+			if !current.equal(edit.causal.before) {
+				return fmt.Errorf("%w: Edge Delete causal preimage changed before publication", graphstore.ErrInvalidRow)
+			}
+			if edit.causal.before.present {
+				if err := rows.StageSourceRemoval(ctx, snap, b, gen, edit.removal); err != nil {
+					return err
+				}
+			}
+			if err := stageEdgeCausalFloors(rows, b, gen, key, edit.causal); err != nil {
 				return err
 			}
 		}
-		fk := graphstore.FloorKey[S]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
-		if err := storeFloor(rows, b, gen, fk, tombstoneEntry{ts: s.cache.edgeCausalBarriers[key]}); err != nil {
-			return err
-		}
-		fk.Kind = graphstore.EdgeTombstone
-		floor, _ := s.cache.edgeTombstoneLocked(key)
-		if err := storeFloor(rows, b, gen, fk, floor); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
+		return ctx.Err()
+	})
 }

@@ -1837,7 +1837,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		outcomes, effects, err := s.applyGraphFirstEdgePuts(items, ts, admission, true)
+		outcomes, effects, err := s.applyGraphFirstEdgePuts(ctx, items, ts, admission, true)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1930,7 +1930,7 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 				return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
 			}
 		}
-		rows, removals, err := s.applyGraphFirstEdgeDeletes(keys, ts, tombExp, true)
+		rows, removals, err := s.applyGraphFirstEdgeDeletes(ctx, keys, ts, tombExp, true)
 		if err != nil {
 			return nil, writeError(err)
 		}

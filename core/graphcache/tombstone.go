@@ -268,45 +268,45 @@ func (c *GraphCache[S, T]) DeleteEdgeHLC(tail, head S, ts hlc.Timestamp, expirat
 
 // DeleteEdgesHLC is the batch sibling of DeleteEdgeHLC.
 func (c *GraphCache[S, T]) DeleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) int {
-	n, _, _ := c.deleteEdgesHLC(keys, ts, expiration, false, false, nil)
+	n, _, _ := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, false, false, nil)
 	return n
 }
 
 // DeleteEdgesHLCChecked is the locally-originated sibling of DeleteEdgesHLC.
 // It reserves every newly-retained edge identity before deleting any edge.
 func (c *GraphCache[S, T]) DeleteEdgesHLCChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (int, error) {
-	n, _, err := c.deleteEdgesHLC(keys, ts, expiration, true, false, nil)
+	n, _, err := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, true, false, nil)
 	return n, err
 }
 
 // DeleteEdgesHLCDecisions is the replication-safe, non-strict sibling of
 // DeleteEdgesHLCDecisionsChecked.
 func (c *GraphCache[S, T]) DeleteEdgesHLCDecisions(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) DeleteOutcomes {
-	_, outcomes, _ := c.deleteEdgesHLC(keys, ts, expiration, false, true, nil)
+	_, outcomes, _ := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, false, true, nil)
 	return outcomes
 }
 
 // DeleteEdgesHLCDecisionsChecked is the edge sibling of
 // DeleteVerticesHLCDecisionsChecked. Each input retains its acceptance and Existed bits.
 func (c *GraphCache[S, T]) DeleteEdgesHLCDecisionsChecked(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time) (DeleteOutcomes, error) {
-	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, true, true, nil)
+	_, outcomes, err := c.deleteEdgesHLC(context.Background(), keys, ts, expiration, true, true, nil)
 	return outcomes, err
 }
 
 // DeleteEdgesCapturingRemovals records the exact terminal buckets removed
 // by this graph-first Delete. A zero deadline selects the existing floor-free
 // Delete semantics, which do not compare HLC or install a D4 floor.
-func (c *GraphCache[S, T]) DeleteEdgesCapturingRemovals(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool) (DeleteOutcomes, AppliedEdgeRemovals[S], error) {
+func (c *GraphCache[S, T]) DeleteEdgesCapturingRemovals(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict bool) (DeleteOutcomes, AppliedEdgeRemovals[S], error) {
 	removals := EdgeWritesWithoutRemovals[S]()
 	if expiration.IsZero() {
-		_, outcomes := c.deleteEdges(keys, true, &removals)
-		return outcomes, removals, nil
+		_, outcomes, err := c.deleteEdges(ctx, keys, true, &removals)
+		return outcomes, removals, err
 	}
-	_, outcomes, err := c.deleteEdgesHLC(keys, ts, expiration, strict, true, &removals)
+	_, outcomes, err := c.deleteEdgesHLC(ctx, keys, ts, expiration, strict, true, &removals)
 	return outcomes, removals, err
 }
 
-func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
+func (c *GraphCache[S, T]) deleteEdgesHLC(ctx context.Context, keys []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, strict, withOutcomes bool, removals *AppliedEdgeRemovals[S]) (int, DeleteOutcomes, error) {
 	if len(keys) == 0 {
 		if withOutcomes {
 			return 0, DeleteOutcomes{}, nil
@@ -334,6 +334,9 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 			return 0, nil, err
 		}
 	}
+	if err := c.prepareAppliedEdgeCausalEditsLocked(ctx, accepted, removals, now); err != nil {
+		return 0, nil, err
+	}
 	n := 0
 	var outcomes DeleteOutcomes
 	if withOutcomes {
@@ -344,6 +347,7 @@ func (c *GraphCache[S, T]) deleteEdgesHLC(keys []EdgeKey[S], ts hlc.Timestamp, e
 		if removed && removals != nil {
 			removals.record(k)
 		}
+		c.recordAppliedEdgeCausalEditLocked(k, removals)
 		if existed {
 			n++
 		}

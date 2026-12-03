@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -408,6 +409,7 @@ func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S]) (*stagedEdgeD
 	c := s.cache
 	plan := &stagedEdgeDeletePlan[S]{key: pair, before: c.edges.bucket(pair.Tail, pair.Head)}
 	if plan.before == nil {
+		plan.causalBefore = c.appliedEdgeCausalPreimageLocked(pair, graphstore.Edge{}, false)
 		return plan, nil
 	}
 	plan.causalBefore = c.appliedEdgeCausalPreimageLocked(pair, edgeBucketHeader(plan.before), true)

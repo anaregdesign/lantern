@@ -446,14 +446,13 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 		}
 	}()
 	c := s.cache
-	ts, expiration := s.ts, s.expireAt
 	for _, plan := range s.plans {
-		key := plan.key
-		before := c.edgeHasFloorsLocked(key) || plan.before.lastPutTimestamp() != (hlc.Timestamp{})
-		previous, _ := c.edgeTombstoneLocked(key)
-		if retained, accepted := previous.replace(ts, expiration); accepted {
-			s.undo.deadlines.upsert(&c.edgeTombstoneDeadlines, key, retained.expiration, retained.ts)
-			c.accountEdgeTombstoneDeadlineLocked(key, previous.expiration, retained.expiration)
+		before := plan.causalBefore
+		var after edgeCausalPreimage
+		if s.stored == nil {
+			after = before.afterDelete(plan.after, s.ts, s.expireAt)
+		} else {
+			after = s.stored.edits[plan.key].causal.after
 		}
 		if plan.before != nil {
 			if plan.after == nil {
@@ -480,14 +479,7 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 				}()
 			}
 		}
-		if barrier, ok := c.edgeCausalBarriers[key]; ok && !ts.Less(barrier) {
-			delete(c.edgeCausalBarriers, key)
-			if len(c.edgeCausalBarriers) == 0 {
-				c.edgeCausalBarriers = nil
-			}
-		}
-		after := c.edgeHasFloorsLocked(key) || plan.after.lastPutTimestamp() != (hlc.Timestamp{})
-		c.updateEdgeCausalIdentityLocked(key, before, after)
+		c.applyEdgeCausalOverlayWithUndoLocked(plan.key, edgeCausalOverlay{before: before, after: after}, &s.undo.deadlines)
 	}
 	complete = true
 }
