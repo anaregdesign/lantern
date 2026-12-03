@@ -3150,10 +3150,12 @@ class SnapshotRequest extends $pb.GeneratedMessage {
   factory SnapshotRequest({
     SnapshotFormat? requiredFormat,
     $core.String? namespaceFormat,
+    $core.int? maxFrameBytes,
   }) {
     final result = create();
     if (requiredFormat != null) result.requiredFormat = requiredFormat;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
+    if (maxFrameBytes != null) result.maxFrameBytes = maxFrameBytes;
     return result;
   }
 
@@ -3173,6 +3175,8 @@ class SnapshotRequest extends $pb.GeneratedMessage {
     ..aE<SnapshotFormat>(1, _omitFieldNames ? '' : 'requiredFormat',
         enumValues: SnapshotFormat.values)
     ..aOS(2, _omitFieldNames ? '' : 'namespaceFormat')
+    ..aI(3, _omitFieldNames ? '' : 'maxFrameBytes',
+        fieldType: $pb.PbFieldType.OU3)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -3211,6 +3215,17 @@ class SnapshotRequest extends $pb.GeneratedMessage {
   $core.bool hasNamespaceFormat() => $_has(1);
   @$pb.TagNumber(2)
   void clearNamespaceFormat() => $_clearField(2);
+
+  /// Optional receiving limit for the encoded bytes of a SnapshotResponse.
+  /// The donor uses the smaller of this limit and its serving limit.
+  @$pb.TagNumber(3)
+  $core.int get maxFrameBytes => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set maxFrameBytes($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasMaxFrameBytes() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearMaxFrameBytes() => $_clearField(3);
 }
 
 /// Receipt metadata for one RECEIPT publication cut. This message is
@@ -3585,6 +3600,7 @@ class SnapshotFooter extends $pb.GeneratedMessage {
   @$pb.TagNumber(1)
   void clearVertexCount() => $_clearField(1);
 
+  /// Count logical Edges. Each consecutive Source sequence contributes one.
   @$pb.TagNumber(2)
   $fixnum.Int64 get edgeCount => $_getI64(1);
   @$pb.TagNumber(2)
@@ -4364,6 +4380,8 @@ class SnapshotEdge extends $pb.GeneratedMessage {
     $core.Iterable<SnapshotEdgeContribution>? contributions,
     SnapshotEdgeDerivedAggregate? derivedAggregate,
     $core.bool? noEndpointCreation,
+    $core.int? sourcePart,
+    $core.bool? lastSourcePart,
   }) {
     final result = create();
     if (tail != null) result.tail = tail;
@@ -4373,6 +4391,8 @@ class SnapshotEdge extends $pb.GeneratedMessage {
     if (derivedAggregate != null) result.derivedAggregate = derivedAggregate;
     if (noEndpointCreation != null)
       result.noEndpointCreation = noEndpointCreation;
+    if (sourcePart != null) result.sourcePart = sourcePart;
+    if (lastSourcePart != null) result.lastSourcePart = lastSourcePart;
     return result;
   }
 
@@ -4399,6 +4419,8 @@ class SnapshotEdge extends $pb.GeneratedMessage {
         5, _omitFieldNames ? '' : 'derivedAggregate',
         subBuilder: SnapshotEdgeDerivedAggregate.create)
     ..aOB(6, _omitFieldNames ? '' : 'noEndpointCreation')
+    ..aI(7, _omitFieldNames ? '' : 'sourcePart', fieldType: $pb.PbFieldType.OU3)
+    ..aOB(8, _omitFieldNames ? '' : 'lastSourcePart')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -4478,6 +4500,29 @@ class SnapshotEdge extends $pb.GeneratedMessage {
   $core.bool hasNoEndpointCreation() => $_has(5);
   @$pb.TagNumber(6)
   void clearNoEndpointCreation() => $_clearField(6);
+
+  /// Zero represents a complete Edge. A split Edge starts at one, and
+  /// subsequent frames increment this number and repeat the same Edge
+  /// identity, Put floor and endpoint mode. No other frame may intervene.
+  @$pb.TagNumber(7)
+  $core.int get sourcePart => $_getIZ(6);
+  @$pb.TagNumber(7)
+  set sourcePart($core.int value) => $_setUnsignedInt32(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasSourcePart() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearSourcePart() => $_clearField(7);
+
+  /// Set only on the final part of a split Edge. The initial part may carry
+  /// the reset or derived aggregate. All later parts carry identified Adds.
+  @$pb.TagNumber(8)
+  $core.bool get lastSourcePart => $_getBF(7);
+  @$pb.TagNumber(8)
+  set lastSourcePart($core.bool value) => $_setBool(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasLastSourcePart() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearLastSourcePart() => $_clearField(8);
 }
 
 /// SnapshotEdgeCausalBarrier is the edge sibling of
