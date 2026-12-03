@@ -664,6 +664,43 @@ function bindStreamCancellation(caller?: AbortSignal) {
   };
 }
 
+function ownedRpcStream<T>(
+  caller: AbortSignal | undefined,
+  read: (signal: AbortSignal) => AsyncGenerator<T, void, void>,
+): AsyncIterable<T> {
+  let cancellation: ReturnType<typeof bindStreamCancellation> | undefined;
+  async function* iterate() {
+    const owned = bindStreamCancellation(caller);
+    cancellation = owned;
+    try {
+      yield* read(owned.signal);
+    } finally {
+      owned.close();
+      cancellation = undefined;
+    }
+  }
+  const iterator = iterate();
+  const finish = iterator.return.bind(iterator);
+  // A generator queues return() behind a pending next(). Abort its RPC
+  // before waiting for generator unwind so a stalled read can finish.
+  iterator.return = (value) => {
+    cancellation?.close();
+    return finish(value);
+  };
+  return iterator;
+}
+
+function advancePageCursor(
+  current: Uint8Array,
+  next: Uint8Array,
+): Uint8Array<ArrayBuffer> | undefined {
+  if (next.length === 0) return undefined;
+  if (next.length === current.length && next.every((value, index) => value === current[index])) {
+    throw new LanternError("query page repeated its continuation cursor");
+  }
+  return new Uint8Array(next);
+}
+
 /**
  * Promise-based Lantern client built on Connect v2.
  *
@@ -1125,9 +1162,10 @@ export class Lantern {
         { limit: batchSize ?? 0, cursor, order },
         signal,
       );
+      const next = advancePageCursor(cursor, page.nextCursor);
       yield page.vertices;
-      if (page.nextCursor.length === 0) return;
-      cursor = page.nextCursor;
+      if (next === undefined) return;
+      cursor = next;
     }
   }
 
@@ -1180,9 +1218,10 @@ export class Lantern {
         { limit: batchSize ?? 0, cursor, order },
         signal,
       );
+      const next = advancePageCursor(cursor, page.nextCursor);
       yield page.keys;
-      if (page.nextCursor.length === 0) return;
-      cursor = page.nextCursor;
+      if (next === undefined) return;
+      cursor = next;
     }
   }
 
@@ -1270,15 +1309,19 @@ export class Lantern {
     opts: SearchOptions = {},
     signal?: AbortSignal,
   ): AsyncGenerator<SearchHit, void, void> {
-    let cursor = opts.cursor ?? new Uint8Array();
+    const queryOptions = { ...opts };
+    let cursor = new Uint8Array(opts.cursor ?? []);
+    let continuationLimited = false;
     while (true) {
-      const page = await this.searchVerticesPage(query, { ...opts, cursor }, signal);
+      const page = await this.searchVerticesPage(query, { ...queryOptions, cursor }, signal);
+      const next = advancePageCursor(cursor, page.nextCursor);
+      continuationLimited ||= page.continuationLimited;
       for (const hit of page.hits) yield hit;
-      if (page.nextCursor.length === 0) {
-        if (page.continuationLimited) throw new SearchContinuationLimitedError();
+      if (next === undefined) {
+        if (continuationLimited) throw new SearchContinuationLimitedError();
         return;
       }
-      cursor = page.nextCursor;
+      cursor = next;
     }
   }
 
@@ -1413,9 +1456,21 @@ export class Lantern {
 
   async addEdges(inputs: readonly EdgeInput[], signal?: AbortSignal): Promise<number[]> {
     if (inputs.length === 0) return [];
+    const sampledAtMs = Date.now();
+    const prepared = inputs.map((edge) => ({
+      tail: edge.tail,
+      head: edge.head,
+      weight: edge.weight,
+      ttlSeconds: edge.ttlSeconds,
+      expiration:
+        edge.expiration instanceof Date ? new Date(edge.expiration.getTime()) : edge.expiration,
+      contribId: edge.contribId === undefined ? undefined : new Uint8Array(edge.contribId),
+    }));
     const effective: number[] = [];
-    await this.runBatchWrite(inputs, async (chunk) => {
-      const edges = chunk.map((e) => fromJson(EdgeSchema, toEdgeJson(e) as JsonValue));
+    await this.runBatchWrite(prepared, async (chunk) => {
+      const edges = chunk.map((edge) =>
+        fromJson(EdgeSchema, edgeInputToJsonAt(edge, sampledAtMs) as JsonValue),
+      );
       const contribIds = this.chunkContribIds(chunk);
       const resp = await this.client.addEdges(
         contribIds ? { edges, contribIds } : { edges },
@@ -1872,16 +1927,15 @@ export class Lantern {
     batchSize?: number,
     signal?: AbortSignal,
   ): AsyncIterable<Edge[]> {
-    let cursor: Uint8Array = opts.cursor ?? new Uint8Array();
+    const scanOptions = { ...opts, limit: batchSize ?? opts.limit ?? 0 };
+    let cursor = new Uint8Array(opts.cursor ?? []);
     while (true) {
       if (signal?.aborted) throw new LanternError("scanEdgesAll aborted");
-      const page = await this.scanEdges(
-        { ...opts, limit: batchSize ?? opts.limit ?? 0, cursor },
-        signal,
-      );
+      const page = await this.scanEdges({ ...scanOptions, cursor }, signal);
+      const next = advancePageCursor(cursor, page.nextCursor);
       yield page.edges;
-      if (page.nextCursor.length === 0) return;
-      cursor = page.nextCursor;
+      if (next === undefined) return;
+      cursor = next;
     }
   }
 
@@ -2090,10 +2144,17 @@ export class Lantern {
    * The client's default unary timeout is ignored for this long-lived stream.
    * Pass `timeoutMs` for an explicit stream deadline or `signal` to abort it.
    */
-  async *subscribeIdentity(
+  subscribeIdentity(
     opts: IdentitySubscribeOptions = {},
     signal?: AbortSignal,
   ): AsyncIterable<IdentityFrame> {
+    return ownedRpcStream(signal, (owned) => this.readIdentityFrames(opts, owned));
+  }
+
+  private async *readIdentityFrames(
+    opts: IdentitySubscribeOptions,
+    signal: AbortSignal,
+  ): AsyncGenerator<IdentityFrame, void, void> {
     const cursor = opts.cursor && new IdentityNextCursor(opts.cursor.nextSequences);
     if (opts.bootstrap && cursor && Object.keys(cursor.nextSequences).length !== 0) {
       throw new InvalidArgumentError("identity bootstrap requires an empty cursor");
@@ -2110,9 +2171,8 @@ export class Lantern {
       projection: SubscribeProjection.IDENTITY_ONLY,
       bootstrap: opts.bootstrap ?? false,
     };
-    const cancellation = bindStreamCancellation(signal);
     const callOpts = {
-      signal: cancellation.signal,
+      signal,
       ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
     };
     let checkpointSeen = false;
@@ -2129,7 +2189,7 @@ export class Lantern {
         }
         yield frame;
       }
-      if (signal?.aborted) return;
+      if (signal.aborted) return;
       if (opts.bootstrap && !checkpointSeen) {
         throw new LanternError("identity bootstrap ended without checkpoint");
       }
@@ -2138,8 +2198,6 @@ export class Lantern {
       );
     } catch (err) {
       throw wrapConnectError(err);
-    } finally {
-      cancellation.close();
     }
   }
 
@@ -2147,10 +2205,14 @@ export class Lantern {
    * bootstrap tail open while rebuilding resident keys with ordinary reads.
    * Values, when requested and authorized, are the current local image rather
    * than the original mutation payload. Hidden-only commits add no frame. */
-  async *watchChanges(
-    opts: WatchChangesOptions = {},
-    signal?: AbortSignal,
-  ): AsyncIterable<ChangeFrame> {
+  watchChanges(opts: WatchChangesOptions = {}, signal?: AbortSignal): AsyncIterable<ChangeFrame> {
+    return ownedRpcStream(signal, (owned) => this.readChangeFrames(opts, owned));
+  }
+
+  private async *readChangeFrames(
+    opts: WatchChangesOptions,
+    signal: AbortSignal,
+  ): AsyncGenerator<ChangeFrame, void, void> {
     const projection = opts.projection ?? "identity";
     if (
       (projection !== "identity" && projection !== "value") ||
@@ -2166,11 +2228,10 @@ export class Lantern {
       bootstrap: opts.bootstrap ?? false,
       cursor: opts.cursor?.toBytes() ?? new Uint8Array(),
     };
-    const cancellation = bindStreamCancellation(signal);
     let bootstrapped = false;
     try {
       for await (const raw of this.changeClient.watchChanges(request, {
-        signal: cancellation.signal,
+        signal,
         ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
       })) {
         const frame = decodeChangeFrame(raw, projection);
@@ -2182,14 +2243,12 @@ export class Lantern {
           throw new LanternError("change invalidation preceded bootstrap");
         yield frame;
       }
-      if (!signal?.aborted)
+      if (!signal.aborted)
         throw new FailedPreconditionError(
           "change stream ended; resume with the last applied opaque cursor or rebuild after a gap",
         );
     } catch (error) {
-      if (!signal?.aborted) throw wrapConnectError(error);
-    } finally {
-      cancellation.close();
+      if (!signal.aborted) throw wrapConnectError(error);
     }
   }
 
@@ -2214,30 +2273,32 @@ export class Lantern {
    *   process.stdout.write(backupRecordToNdjson(rec) + "\n");
    * }
    */
-  async *backup(opts: { prefix?: string } = {}, signal?: AbortSignal): AsyncIterable<BackupRecord> {
-    const cancellation = bindStreamCancellation(signal);
+  backup(opts: { prefix?: string } = {}, signal?: AbortSignal): AsyncIterable<BackupRecord> {
+    return ownedRpcStream(signal, (owned) => this.readBackupRecords(opts, owned));
+  }
+
+  private async *readBackupRecords(
+    opts: { prefix?: string },
+    signal: AbortSignal,
+  ): AsyncGenerator<BackupRecord, void, void> {
+    // Custom transports can throw synchronously while opening. Keep that
+    // error intact; the outer iterator still releases the signal.
+    const stream = this.client.backupSnapshot(
+      { vertexPrefix: opts.prefix ?? "" },
+      this.callOpts(signal),
+    );
     try {
-      // Custom transports can throw synchronously while opening. Keep that
-      // error intact and still release the signal.
-      const stream = this.client.backupSnapshot(
-        { vertexPrefix: opts.prefix ?? "" },
-        this.callOpts(cancellation.signal),
-      );
-      try {
-        for await (const frame of stream) {
-          if (frame.record.case === "vertex") {
-            const flat = toJson(VertexSchema, frame.record.value) as Record<string, unknown>;
-            yield { kind: "vertex", vertex: fromVertexJson(flat) };
-          } else if (frame.record.case === "edge") {
-            const flat = toJson(EdgeSchema, frame.record.value) as Record<string, unknown>;
-            yield { kind: "edge", edge: fromEdgeJson(flat) };
-          }
+      for await (const frame of stream) {
+        if (frame.record.case === "vertex") {
+          const flat = toJson(VertexSchema, frame.record.value) as Record<string, unknown>;
+          yield { kind: "vertex", vertex: fromVertexJson(flat) };
+        } else if (frame.record.case === "edge") {
+          const flat = toJson(EdgeSchema, frame.record.value) as Record<string, unknown>;
+          yield { kind: "edge", edge: fromEdgeJson(flat) };
         }
-      } catch (err) {
-        throw wrapConnectError(err);
       }
-    } finally {
-      cancellation.close();
+    } catch (err) {
+      throw wrapConnectError(err);
     }
   }
 
@@ -2525,7 +2586,7 @@ export class Lantern {
    */
   private singleContribId(input: EdgeInput): Uint8Array | undefined {
     if (input.contribId !== undefined) {
-      return validateContribId(input.contribId);
+      return new Uint8Array(validateContribId(input.contribId));
     }
     if (this.autoContrib) {
       return contribIdFrom(this.getNonce(), this.nextSeq(), 0);

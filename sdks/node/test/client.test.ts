@@ -1201,6 +1201,57 @@ describe("AddEdge contrib IDs (#895)", () => {
     }
   });
 
+  test("addEdges freezes relative TTL and mutable inputs before the first chunk", async () => {
+    const realDateNow = Date.now;
+    const initialTime = Date.parse("2026-07-12T00:00:00Z");
+    let now = initialTime;
+    Date.now = () => now;
+    const id = new Uint8Array(24).fill(9);
+    const absolute = new Date(initialTime + 60_000);
+    const relative = { tail: "tail", head: "second", weight: 2, ttlSeconds: 60, contribId: id };
+    const inputs = [
+      { tail: "tail", head: "first", weight: 1, ttlSeconds: 60 },
+      relative,
+      { tail: "tail", head: "third", weight: 3, expiration: absolute },
+    ];
+    const observed: unknown[] = [];
+    const transport = createRouterTransport(({ service }) =>
+      service(LanternService, {
+        addEdges(request) {
+          const edge = request.edges[0]!;
+          observed.push({
+            head: edge.head,
+            weight: edge.weight,
+            expires: edge.expiration?.seconds,
+            id: request.contribIds[0]?.[0],
+          });
+          if (observed.length === 1) {
+            now += 30_000;
+            relative.head = "changed";
+            relative.weight = 12;
+            relative.ttlSeconds = 90;
+            id.fill(17);
+            absolute.setTime(now);
+            inputs.push({ tail: "tail", head: "too late", weight: 4, ttlSeconds: 60 });
+          }
+          return { written: 1, effectiveWeights: [edge.weight] };
+        },
+      }),
+    );
+    try {
+      const client = Lantern.withTransport(transport, { batchChunkSize: 1 });
+      await expect(client.addEdges(inputs)).resolves.toEqual([1, 2, 3]);
+      const expires = BigInt((initialTime + 60_000) / 1000);
+      expect(observed).toEqual([
+        { head: "first", weight: 1, expires, id: undefined },
+        { head: "second", weight: 2, expires, id: 9 },
+        { head: "third", weight: 3, expires, id: undefined },
+      ]);
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+
   test("batchChunkSize above 65536 is clamped — no contrib-id collision inside one chunk", async () => {
     // A chunk larger than the uint16 index space would wrap index 65536 back
     // to 0 and collide two ids under one seq (#919). Clamp splits at 65536 so
@@ -1373,6 +1424,44 @@ describe("backup / restore (#685)", () => {
       }
     });
   }
+
+  test("backup iterator return aborts a next already waiting on a frame", async () => {
+    const firstRead = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    let opens = 0;
+    const transport = createRouterTransport(({ service }) =>
+      service(LanternService, {
+        backupSnapshot: async function* (_request, context) {
+          opens++;
+          const aborted = new Promise<void>((resolve) => {
+            context.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          firstRead.resolve(context.signal);
+          await Promise.race([aborted, release.promise]);
+          if (context.signal.aborted) throw new ConnectError("read aborted", Code.Canceled);
+          yield { record: { case: "vertex", value: { key: "late" } } };
+        },
+      }),
+    );
+    const client = Lantern.withTransport(transport);
+    const unused = client.backup()[Symbol.asyncIterator]();
+    await unused.return?.();
+    expect(opens).toBe(0);
+
+    const records = client.backup()[Symbol.asyncIterator]();
+    const pending = records.next().catch((error: unknown) => error);
+    const signal = await firstRead.promise;
+    const returned = records.return?.();
+    try {
+      expect(signal.aborted).toBe(true);
+      expect(await pending).toMatchObject({ cause: { code: Code.Canceled } });
+      await expect(returned).resolves.toMatchObject({ done: true });
+      expect(opens).toBe(1);
+    } finally {
+      release.resolve();
+      await returned;
+    }
+  });
 
   test("backup releases the signal when an injected transport cannot open", async () => {
     const failure = new Error("injected open failure");
@@ -2075,15 +2164,64 @@ describe("searchVertices request building (#639)", () => {
     }
   });
 
+  test("page iterators reject a repeated cursor before exposing a duplicate page", async () => {
+    const nextCursor = new Uint8Array([9]);
+    let calls = 0;
+    const transport = createRouterTransport(({ service }) =>
+      service(LanternService, {
+        scanVertices() {
+          calls++;
+          return { vertices: [{ key: "p:1" }], nextCursor };
+        },
+        scanVertexKeys() {
+          calls++;
+          return { keys: ["p:1"], nextCursor };
+        },
+        scanEdges() {
+          calls++;
+          return { edges: [{ tail: "p:1", head: "p:2" }], nextCursor };
+        },
+        searchVertices() {
+          calls++;
+          return { hits: [{ key: "p:1", score: 1 }], nextCursor, effectiveLimit: 1 };
+        },
+      }),
+    );
+    const client = Lantern.withTransport(transport);
+    for (const pages of [
+      client.scanVerticesAll("p:"),
+      client.scanVertexKeysAll("p:"),
+      client.scanEdgesAll({ tailPrefix: "p:" }),
+      client.searchVerticesIter("p:"),
+    ]) {
+      const before = calls;
+      const iterator = pages[Symbol.asyncIterator]();
+      try {
+        expect((await iterator.next()).done).toBe(false);
+        await expect(iterator.next()).rejects.toThrow(
+          "query page repeated its continuation cursor",
+        );
+        expect(calls - before).toBe(2);
+      } finally {
+        await iterator.return?.();
+      }
+    }
+  });
+
   test("iterator surfaces a typed bounded-tail error after yielding retained hits", async () => {
     const c = newClient();
     state.searchPages = [
       {
         hits: [{ key: "doc/1", score: 1 }],
-        nextCursor: new Uint8Array(),
+        nextCursor: new Uint8Array([9]),
         effectiveLimit: 1,
         truncated: true,
         continuationLimited: true,
+      },
+      {
+        hits: [{ key: "doc/2", score: 0.5 }],
+        nextCursor: new Uint8Array(),
+        effectiveLimit: 1,
       },
     ];
     const keys: string[] = [];
@@ -2093,7 +2231,7 @@ describe("searchVertices request building (#639)", () => {
       }
       expect.unreachable("bounded continuation should fail after the retained tail");
     } catch (error) {
-      expect(keys).toEqual(["doc/1"]);
+      expect(keys).toEqual(["doc/1", "doc/2"]);
       expect(error).toBeInstanceOf(SearchContinuationLimitedError);
     } finally {
       state.searchPages = undefined;
