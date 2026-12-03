@@ -25,14 +25,13 @@ type storedEdgeAddOwnership struct {
 // whose graph-first Add can be repaired independently of other relay owners.
 // It belongs to the original immutable WAL operation and is never encoded.
 type StoredEdgeAddOwner[S comparable, T any] struct {
-	cache             *GraphCache[S, T]
-	storage           *storageResidency[S, T]
-	lineage           uint64
-	appliedAt         time.Time
-	token             *storedEdgeAddOwnership
-	buckets           []ownedStoredEdgeAppend[S]
-	endpoints         map[S]time.Time
-	promotedEndpoints []S
+	cache     *GraphCache[S, T]
+	storage   *storageResidency[S, T]
+	lineage   uint64
+	appliedAt time.Time
+	token     *storedEdgeAddOwnership
+	buckets   []ownedStoredEdgeAppend[S]
+	endpoints map[S]time.Time
 }
 
 type ownedStoredEdgeAppend[S comparable] struct {
@@ -251,9 +250,6 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 		len(endpoints) != 0 || len(s.storedAppend.unprojected) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
 	s.storedOwner.endpoints = endpoints
-	if s.cache.releasesFiniteConnectedVerticesLocked() {
-		s.storedOwner.promotedEndpoints = slices.Clone(s.promotedEndpoints)
-	}
 }
 
 func (s *stagedEdgeAdd[S, T]) newStoredEdgeAddOwner(token *storedEdgeAddOwnership) *StoredEdgeAddOwner[S, T] {
@@ -963,10 +959,10 @@ func (o *StoredEdgeAddOwner[S, T]) StorageRepairPublished() error {
 	return o.publishRows(true)
 }
 
-// StorageFiniteEndpointsSettled releases this retained original's exact
-// endpoint candidates after the publisher acknowledges all floor witnesses.
+// StorageFiniteEndpointsSettled rechecks the endpoints of this original's
+// accepted buckets after the publisher acknowledges all floor witnesses.
 func (o *StoredEdgeAddOwner[S, T]) StorageFiniteEndpointsSettled(ctx context.Context) error {
-	if o == nil || o.WALOnly() || len(o.endpoints)+len(o.promotedEndpoints) == 0 {
+	if o == nil || o.WALOnly() || len(o.buckets) == 0 {
 		return nil
 	}
 	c := o.cache
@@ -975,14 +971,19 @@ func (o *StoredEdgeAddOwner[S, T]) StorageFiniteEndpointsSettled(ctx context.Con
 	if c.storage != o.storage || !c.releasesFiniteConnectedVerticesLocked() {
 		return nil
 	}
-	keys := make([]S, 0, len(o.endpoints)+len(o.promotedEndpoints))
-	for key, expiry := range o.endpoints {
-		if !expiry.IsZero() {
-			keys = append(keys, key)
+	// A different original may have promoted the endpoint while both
+	// owners were pending. The last acknowledgement can settle it using
+	// the bucket it already owns.
+	var keys []S
+	for _, bucket := range o.buckets {
+		for _, key := range [...]S{bucket.key.Tail, bucket.key.Head} {
+			_, expiry, present, cold := c.vertices.PeekResident(key)
+			if present && cold && !expiry.IsZero() {
+				keys = append(keys, key)
+			}
 		}
 	}
-	keys = append(keys, o.promotedEndpoints...)
-	return c.storageVerticesSettledLocked(ctx, keys, nil)
+	return c.storageVerticesSettledLocked(ctx, uniqueVertexKeys(keys), nil)
 }
 
 // StorageScopedAppendPublished releases a successfully published overlapping

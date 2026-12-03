@@ -5911,3 +5911,128 @@ func TestGraphOnlyFiniteEndpointsSettleAfterAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
+	for _, order := range []struct {
+		name   string
+		owners [2]int
+	}{
+		{name: "promoting owner acknowledges first", owners: [2]int{0, 1}},
+		{name: "promoting owner acknowledges last", owners: [2]int{1, 0}},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+				service := rt.Executor()
+				const endpoint = "finite"
+				const physicalEndpoint = keyspace.DataPrefix + endpoint
+				const physicalHead = keyspace.DataPrefix + "head"
+				deadline := time.Now().Add(24 * time.Hour)
+				if _, err := service.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+					{Key: endpoint, Value: &pb.Vertex_String_{String_: "first"}, Expiration: timestamppb.New(deadline)},
+					{Key: "head"},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				checkResident := func(want bool) {
+					t.Helper()
+					got := slices.ContainsFunc(rt.graph.SnapshotVertices(), func(slot graphcache.SnapshotVertex[string, *pb.Vertex]) bool {
+						return slot.Key == physicalEndpoint
+					})
+					if got != want || rt.graph.StorageError() != nil {
+						t.Fatalf("finite descriptor resident=%t want=%t, storage=%v", got, want, rt.graph.StorageError())
+					}
+				}
+				checkResident(false)
+				rows, err := diskRows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				old, err := rt.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer old.Close()
+				edge := graphstore.EdgeKey[string]{Tail: physicalEndpoint, Head: physicalHead}
+				origins := [2]hlc.NodeID{{3}, {4}}
+				ids := [2]graphcache.ContribID{{5}, {6}}
+				var mutations [2]*pb.Mutation
+				at := rt.clock.Now().WallNs + 1
+				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse both original protected Adds")}
+				for i, origin := range origins {
+					mutations[i] = &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+						Hlc: newHLC(at+int64(i), origin), Op: &pb.MutationOp{NoEndpointCreation: true,
+							Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+								Edge: &pb.Edge{Tail: edge.Tail, Head: edge.Head, Weight: float32(i + 3)}, ContribId: ids[i][:],
+							}}},
+					}
+					restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: []float32{3, 7}[i]}}, refusal)
+					err := service.ApplyMutation(ctx, mutations[i])
+					restore()
+					if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, origin) != 0 {
+						t.Fatalf("original %d rejection = %v", i, err)
+					}
+					pending := service.pendingMutations[origin][1]
+					if pending == nil || !pending.applied || !pending.walOp.(*graphAddEffectEnvelope).ownedRows.RequiresIsolatedStorage() {
+						t.Fatalf("original %d did not retain its independent row owner", i)
+					}
+					checkResident(true)
+				}
+				if rt.GraphStore().CommittedRevision() != old.Revision {
+					t.Fatal("definite refusals changed the selected revision")
+				}
+				for step, i := range order.owners {
+					origin := origins[i]
+					if err := service.ApplyMutation(ctx, mutations[i]); err != nil || requireCommittedOriginSequence(t, service, origin) != 1 {
+						t.Fatalf("repair %d = %v", i, err)
+					}
+					if step == 0 && requireCommittedOriginSequence(t, service, origins[1-i]) != 0 {
+						t.Fatal("first repair crossed the other origin")
+					}
+					checkResident(step == 0)
+				}
+				if service.publicationFaultCount != 0 || len(service.pendingMutations) != 0 {
+					t.Fatal("both exact repairs must finish")
+				}
+				if _, err := service.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "unrelated"}}); err != nil {
+					t.Fatal(err)
+				}
+				checkResident(false)
+				if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, edge); err != nil || found {
+					t.Fatalf("old pin changed: present=%t err=%v", found, err)
+				}
+				previous, found, err := rows.GetVertex(old.Snapshot, old.Generation, physicalEndpoint)
+				if err != nil || !found || !previous.Expiration.Equal(deadline) || previous.Value.GetString_() != "first" {
+					t.Fatalf("old finite Vertex = %+v present=%t err=%v", previous, found, err)
+				}
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					for i, id := range ids {
+						row, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, graphstore.SourceID{ContribID: id})
+						want := graphstore.Source{Weight: float32(i + 3), HLC: hlcFromProto(mutations[i].GetHlc())}
+						if err != nil || !found || !row.Equal(want) {
+							t.Fatalf("source %d = %+v present=%t err=%v", i, row, found, err)
+						}
+					}
+					var sourceCount int
+					for _, err := range rows.Sources(ctx, view.Snapshot, view.Generation, edge) {
+						if err != nil {
+							return err
+						}
+						sourceCount++
+					}
+					if sourceCount != len(ids) {
+						t.Fatalf("selected Source count = %d, want %d", sourceCount, len(ids))
+					}
+					vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, physicalEndpoint)
+					if err != nil || !found || !vertex.Expiration.Equal(deadline) || vertex.Value.GetString_() != "first" || vertex.HLC != previous.HLC {
+						t.Fatalf("selected Vertex = %+v present=%t err=%v", vertex, found, err)
+					}
+					return view.Rows().VerifyGraphMetadata(ctx)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
