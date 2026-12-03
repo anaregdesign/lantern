@@ -1,0 +1,259 @@
+package graphcache
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestCertifiedEdgeBarrierPoint(t *testing.T) {
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	now := time.Unix(2000, 0).UTC()
+	deadline := now.Add(time.Hour)
+	key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
+	stable, raised, cleared, missing := key("stable"), key("raised"), key("cleared"), key("missing")
+	retiring := graphstore.EdgeKey[string](key("retiring"))
+	retiringID := ContribID{3}
+	setup := func(t *testing.T) (*GraphCache[string, string], *graphstore.DB, *graphstore.Rows[string, string]) {
+		t.Helper()
+		ctx := t.Context()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			for edge, barrier := range map[EdgeKey[string]]hlc.Timestamp{stable: stamp(10), raised: stamp(5), cleared: stamp(4)} {
+				k := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: edge.Tail, Head: edge.Head}
+				if err := rows.PutFloor(w, gen, k, graphstore.Floor{HLC: barrier}); err != nil {
+					return err
+				}
+			}
+			k := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: stable.Tail, Head: stable.Head}
+			return errors.Join(
+				rows.MarkSourceOrder(w, gen), rows.PutFloor(w, gen, k, graphstore.Floor{HLC: stamp(2), Expiration: deadline}),
+				rows.PutVertex(w, gen, retiring.Tail, graphstore.Vertex[string]{}),
+				rows.PutVertex(w, gen, retiring.Head, graphstore.Vertex[string]{}),
+				rows.PutEdge(w, gen, retiring, graphstore.Edge{HLC: stamp(5)}),
+				rows.ReplaceSource(w, gen, retiring, graphstore.SourceID{ContribID: retiringID}, nil, &graphstore.Source{Weight: 1, HLC: stamp(6)}),
+			)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+			t.Fatal(err)
+		}
+		graph := NewGraphCacheWithStaging[string, string](time.Hour)
+		graph.applicationClock = func() time.Time { return now }
+		if err := db.WithReadView(func(view *graphstore.ReadView) error { return graph.RestoreStorage(ctx, rows, view) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return graph, db, rows
+	}
+	state := func(graph *GraphCache[string, string], key EdgeKey[string]) causalState {
+		graph.mu.Lock()
+		defer graph.mu.Unlock()
+		return graph.edgeCausalStateLocked(key.Tail, key.Head)
+	}
+	elect := func(graph *GraphCache[string, string]) {
+		graph.mu.Lock()
+		defer graph.mu.Unlock()
+		graph.storage.readsSettledEdgeBarrierPoints = true
+	}
+
+	t.Run("acknowledged cut and independently owned edits", func(t *testing.T) {
+		ctx := t.Context()
+		graph, db, rows := setup(t)
+		old, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = old.Close() })
+		checkPoint := func(view *graphstore.ReadView, edge EdgeKey[string], want hlc.Timestamp, wantErr error) {
+			t.Helper()
+			graph.mu.Lock()
+			defer graph.mu.Unlock()
+			got, err := graph.appliedEdgeBarrierFromCutLocked(ctx, view, edge)
+			if got != want || !errors.Is(err, wantErr) {
+				t.Fatalf("%v D3 = %v/%v, want %v/%v", edge, got, err, want, wantErr)
+			}
+		}
+		checkCurrent := func(edge EdgeKey[string], want hlc.Timestamp, wantErr error) {
+			t.Helper()
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				checkPoint(view, edge, want, wantErr)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// An unelected bound cache still uses the compatibility projection.
+		delete(graph.edgeCausalBarriers, stable)
+		if got := state(graph, stable); got.unavailable || got.barrier != (hlc.Timestamp{}) {
+			t.Fatalf("default state consulted durable D3: %+v", got)
+		}
+		elect(graph)
+		if got := state(graph, stable); got.unavailable || got.barrier != stamp(10) ||
+			!got.tombstone.matchesFloor(graphstore.Floor{HLC: stamp(2), Expiration: deadline}) {
+			t.Fatalf("exact state changed the D4 floor or missed D3: %+v", got)
+		}
+		checkPoint(old, missing, hlc.Timestamp{}, nil)
+		if graph.AddEdgeWithExpirationContribHLC(stable.Tail, stable.Head, 1, time.Time{}, ContribID{1}, stamp(9)) {
+			t.Fatal("raw Add passed the retained D3 with an absent compatibility entry")
+		}
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			w.Put(append(graphstore.ServicePrefix(gen), 0xab), []byte("unrelated service row"))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		checkCurrent(stable, stamp(10), nil)
+		checkPoint(old, stable, stamp(10), nil)
+
+		putOutcomes, put, err := graph.PutEdgesCapturingStorageEffects(ctx, []EdgeItem[string]{
+			{Tail: raised.Tail, Head: raised.Head, CausalBarrier: true},
+		}, stamp(11), nil, true)
+		if err != nil || len(putOutcomes) != 1 || putOutcomes[0] != PutOutcomeExpired {
+			t.Fatalf("stage D3 replacement: %v/%v", putOutcomes, err)
+		}
+		deleteOutcomes, removed, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{cleared}, stamp(12), deadline, true)
+		if err != nil || len(deleteOutcomes) != 1 || !deleteOutcomes[0].Accepted {
+			t.Fatalf("stage D3 removal: %v/%v", deleteOutcomes, err)
+		}
+		delete(graph.edgeCausalBarriers, raised)
+		graph.edgeCausalBarriers[cleared] = stamp(4)
+		checkPoint(old, raised, stamp(11), nil)
+		checkPoint(old, cleared, hlc.Timestamp{}, nil)
+		checkPoint(old, stable, stamp(10), nil)
+
+		putKeys := StorageKeys[string]{Edges: []EdgeKey[string]{raised}, EdgeRemovals: put.Removals, SkipImplicitVertices: true}
+		deleteKeys := StorageKeys[string]{Edges: []EdgeKey[string]{cleared}, EdgeRemovals: removed, SkipImplicitVertices: true}
+		write := func(keys StorageKeys[string], reject error) (graphstore.TombstoneWitnesses, graphstore.TombstoneWitnesses, error) {
+			expected := graph.AppliedTombstoneWitnesses()
+			published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				if err := graph.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+					return err
+				}
+				return reject
+			}, nil, expected)
+			return expected, published, err
+		}
+		refused := errors.New("definite WAL refusal")
+		if _, _, err := write(putKeys, refused); !errors.Is(err, refused) {
+			t.Fatalf("refused D3 publication: %v", err)
+		}
+		checkCurrent(raised, stamp(11), nil)
+		checkCurrent(cleared, hlc.Timestamp{}, nil)
+
+		expected, published, err := write(putKeys, nil)
+		if err != nil || expected.Edge == published.Edge {
+			t.Fatalf("same-count D3 replacement publication: %v", err)
+		}
+		checkPoint(old, raised, stamp(11), nil)
+		checkCurrent(raised, hlc.Timestamp{}, graphstore.ErrGenerationChanged)
+		if got := state(graph, raised); !got.unavailable || graph.StorageError() != nil {
+			t.Fatalf("unacknowledged cut was served or fenced: %+v/%v", got, graph.StorageError())
+		}
+		if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, putKeys); err != nil {
+			t.Fatal(err)
+		}
+		if graph.storage.hasPendingEdgeFloor(raised) || !graph.storage.hasPendingEdgeFloor(cleared) {
+			t.Fatal("D3 acknowledgement released an unrelated original owner")
+		}
+		checkPoint(old, raised, hlc.Timestamp{}, graphstore.ErrGenerationChanged)
+		checkCurrent(raised, stamp(11), nil)
+		checkCurrent(cleared, hlc.Timestamp{}, nil)
+
+		expected, published, err = write(deleteKeys, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, deleteKeys); err != nil {
+			t.Fatal(err)
+		}
+		if graph.storage.pendingEdgeFloors != nil {
+			t.Fatal("published D3 owner remained pending")
+		}
+		checkCurrent(cleared, hlc.Timestamp{}, nil)
+
+		_, contribution, err := graph.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{
+			{Tail: cleared.Tail, Head: cleared.Head, ContribID: ContribID{2}},
+		}, stamp(13), deadline, true)
+		if err != nil || contribution == nil || !graph.storage.hasContributionEdgeDependencyLocked(cleared) {
+			t.Fatalf("stage overlapping Contribution owner: %v", err)
+		}
+		checkCurrent(cleared, hlc.Timestamp{}, errStoredEdgeAddNeedsOwner)
+		checkCurrent(stable, stamp(10), nil)
+		if got := state(graph, cleared); !got.unavailable || graph.StorageError() != nil {
+			t.Fatalf("overlapping Contribution owner was served or fenced: %+v/%v", got, graph.StorageError())
+		}
+	})
+
+	t.Run("unowned compatibility write", func(t *testing.T) {
+		graph, _, _ := setup(t)
+		elect(graph)
+		if !graph.ApplyEdgeCausalBarrierHLC(stable.Tail, stable.Head, stamp(20)) {
+			t.Fatal("the established raw compatibility writer was refused")
+		}
+		if got := state(graph, stable); got.unavailable || got.barrier != stamp(20) || graph.storage.readsSettledEdgeBarrierPoints {
+			t.Fatalf("the raw reader missed an unowned newer compatibility floor: %+v", got)
+		}
+	})
+
+	t.Run("unowned compatibility removal", func(t *testing.T) {
+		graph, _, _ := setup(t)
+		elect(graph)
+		outcomes := graph.DeleteEdgesHLCDecisions([]EdgeKey[string]{stable}, stamp(20), deadline)
+		if len(outcomes) != 1 || !outcomes[0].Accepted {
+			t.Fatalf("the established raw compatibility Delete was refused: %v", outcomes)
+		}
+		if got := state(graph, stable); got.unavailable || got.barrier != (hlc.Timestamp{}) || graph.storage.readsSettledEdgeBarrierPoints {
+			t.Fatalf("the raw reader missed an unowned D3 removal: %+v", got)
+		}
+	})
+
+	t.Run("unowned Contribution retirement", func(t *testing.T) {
+		graph, _, _ := setup(t)
+		elect(graph)
+		outcomes, err := graph.DeleteEdgeContributionsHLCDecisions([]EdgeContributionKey[string]{
+			{Tail: retiring.Tail, Head: retiring.Head, ContribID: retiringID},
+		}, stamp(20), deadline)
+		if err != nil || len(outcomes) != 1 || !outcomes[0].Existed {
+			t.Fatalf("the established raw compatibility Contribution Delete was refused: %v/%v", outcomes, err)
+		}
+		if got := state(graph, EdgeKey[string](retiring)); got.unavailable || got.barrier != stamp(5) || graph.storage.readsSettledEdgeBarrierPoints {
+			t.Fatalf("the raw reader missed an unowned D3 retirement: %+v", got)
+		}
+	})
+
+	t.Run("misidentified predecessor", func(t *testing.T) {
+		graph, _, _ := setup(t)
+		elect(graph)
+		_, _, err := graph.PutEdgesCapturingStorageEffects(t.Context(), []EdgeItem[string]{
+			{Tail: raised.Tail, Head: raised.Head, CausalBarrier: true},
+		}, stamp(11), nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edit, found := graph.storage.pendingEdgeFloors[raised]
+		if !found {
+			t.Fatal("missing original pending D3 owner")
+		}
+		edit.before.barrier = stamp(6)
+		graph.storage.pendingEdgeFloors[raised] = edit
+		if got := state(graph, raised); !got.unavailable || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+			t.Fatalf("mismatched original D3 preimage survived: %+v/%v", got, graph.StorageError())
+		}
+	})
+}

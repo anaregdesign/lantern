@@ -47,6 +47,10 @@ type storageResidency[S comparable, T any] struct {
 	requestsSettledEdgeTombstoneDeadlineOmission bool
 	omitsSettledEdgeTombstoneDeadlines           bool
 
+	// Graph lock. Private election for D3 point reads; the compatibility
+	// projection still owns replay and whole-graph consumers.
+	readsSettledEdgeBarrierPoints bool
+
 	// Borrows the exact private restoration cut until the row walk returns.
 	recoveryVertexTombstones *graphstore.RecoveryRows[S, T]
 	vertexFloorReplay        *graphstore.VertexFloorReplayOverlay[S, T] // Retained across rejected Snapshot selectors.

@@ -118,6 +118,9 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 			c.storage.installContributionEdgeRetirementLocked(edge, physical, retirement.after, now)
 		default:
 			retirement = c.appliedEdgeCausalPreimageLocked(edge, edgeBucketHeader(bucket), true).retireBucket()
+			if c.storage != nil && retirement.before.barrier != retirement.after.barrier {
+				c.storage.readsSettledEdgeBarrierPoints = false
+			}
 		}
 		c.edges.deleteLocked(tailID, headID)
 	}

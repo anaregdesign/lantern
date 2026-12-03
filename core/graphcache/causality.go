@@ -389,9 +389,12 @@ func (c *GraphCache[S, T]) edgeCausalStateLocked(tail, head S) causalState {
 		return before.state()
 	}
 	stamp, present := c.edges.lastPutHLC(tail, head)
-	floors := c.residentEdgeFloorsLocked(key)
-	return causalState{watermark: stamp, hasWatermark: present, barrier: floors.Barrier,
-		tombstone: tombstoneEntry{ts: floors.Tombstone.HLC, expiration: floors.Tombstone.Expiration}}
+	barrier, available := c.edgeBarrierForCausalStateLocked(key)
+	if !available {
+		return causalState{unavailable: true}
+	}
+	tombstone, _ := c.edgeTombstoneLocked(key)
+	return causalState{watermark: stamp, hasWatermark: present, barrier: barrier, tombstone: tombstone}
 }
 
 func (c *GraphCache[S, T]) edgeAddEffectLocked(tail, head S, id ContribID, ts hlc.Timestamp, now time.Time) causalEffect {
@@ -445,6 +448,11 @@ func (c *GraphCache[S, T]) setEdgeCausalBarrierLocked(key EdgeKey[S], ts hlc.Tim
 	if c.edgeCausalBarriers == nil {
 		c.edgeCausalBarriers = make(map[EdgeKey[S]]hlc.Timestamp)
 	}
+	if ts != existing && c.storage != nil {
+		// This compatibility writer has no original WAL owner. Keep its
+		// unacknowledged effects in the same projection as its readers.
+		c.storage.readsSettledEdgeBarrierPoints = false
+	}
 	c.edgeCausalBarriers[key] = ts
 	return !found
 }
@@ -461,6 +469,9 @@ func (c *GraphCache[S, T]) clearEdgeCausalBarrierLocked(tail, head S) {
 		if !c.storeReplayedEdgeFloorsLocked(key, before, after) {
 			return
 		}
+	}
+	if c.storage != nil {
+		c.storage.readsSettledEdgeBarrierPoints = false
 	}
 	delete(c.edgeCausalBarriers, key)
 	if len(c.edgeCausalBarriers) == 0 {
