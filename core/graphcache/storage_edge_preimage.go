@@ -286,7 +286,10 @@ func (p edgeCausalPreimage) retireBucket() edgeCausalOverlay {
 }
 
 func (p edgeCausalPreimage) afterDelete(bucket *weight, stamp hlc.Timestamp, deadline time.Time) edgeCausalPreimage {
-	p = p.withBucket(bucket)
+	return p.withBucket(bucket).afterDeleteFloors(stamp, deadline)
+}
+
+func (p edgeCausalPreimage) afterDeleteFloors(stamp hlc.Timestamp, deadline time.Time) edgeCausalPreimage {
 	if !stamp.Less(p.barrier) {
 		p.barrier = hlc.Timestamp{}
 	}
@@ -303,9 +306,16 @@ func (p edgeCausalPreimage) afterFloorFreeDelete() edgeCausalPreimage {
 }
 
 func (p edgeCausalPreimage) withBucket(bucket *weight) edgeCausalPreimage {
-	p.present, p.header = bucket != nil, graphstore.Edge{}
-	if bucket != nil {
-		p.header = edgeBucketHeader(bucket)
+	if bucket == nil {
+		return p.withHeader(graphstore.Edge{}, false)
+	}
+	return p.withHeader(edgeBucketHeader(bucket), true)
+}
+
+func (p edgeCausalPreimage) withHeader(header graphstore.Edge, present bool) edgeCausalPreimage {
+	p.present, p.header = present, graphstore.Edge{}
+	if present {
+		p.header = header
 	}
 	return p
 }
