@@ -231,21 +231,41 @@ func TestOriginReceiptProjectionAndDominance(t *testing.T) {
 	}
 }
 
-func TestOriginGraphProjectionReusesCertifiedUndo(t *testing.T) {
+func TestOriginGraphProjectionReservesWithoutReplacingPriorRows(t *testing.T) {
 	tracker := newOriginStateTracker()
-	first, second := hlc.NodeID{1}, hlc.NodeID{2}
+	first, second, added, dominated := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
 	stamp := hlc.Timestamp{WallNs: 1, NodeID: first}
 	old := originRow{seq: 1, hlc: stamp}
 	stale := originRow{seq: 7, hlc: stamp}
-	tracker.m[first], tracker.m[second] = old, stale
-	advances := []snapshotOriginAdvance{{origin: first, previous: old, seq: 2}, {origin: second, seq: 3}}
-	stage := tracker.stageGraphOriginProjection(advances, stamp)
-	if len(stage.previous) != 1 || stage.previous[0] != (originProjectionUndo{origin: second, previous: stale}) {
-		t.Fatalf("undo allocated rows beyond the differing projection: %+v", stage.previous)
+	tracker.m[first], tracker.m[second], tracker.m[dominated] = old, stale, stale
+	union := tarpGraphOriginUnion{cutoffs: []snapshotOriginCutoff{
+		{origin: first, seq: 2}, {origin: second, seq: 3}, {origin: added, seq: 4}, {origin: dominated, seq: 5},
+	}}
+	for index := range 3 {
+		union.advances.mark(index, len(union.cutoffs))
+	}
+	stage := tracker.stageGraphOriginProjection(union, stamp)
+	defer stage.Abort()
+	if value, exists := tracker.m[added]; !exists || value != (originRow{}) || len(stage.reserved) != 1 || !stage.reserved.has(2) {
+		t.Fatalf("stage did not reserve the new map cell: %+v/%t, bits %v", value, exists, stage.reserved)
+	}
+	if tracker.m[first] != old || tracker.m[second] != stale || tracker.m[dominated] != stale {
+		t.Fatal("pre-WAL stage replaced an existing recovery row")
 	}
 	stage.Abort()
-	if tracker.m[first] != old || tracker.m[second] != stale {
+	if _, exists := tracker.m[added]; exists || tracker.m[first] != old || tracker.m[second] != stale || tracker.m[dominated] != stale {
 		t.Fatal("refusal changed the original recovery projection")
+	}
+	stage = tracker.stageGraphOriginProjection(union, stamp)
+	defer stage.Abort()
+	stage.Commit()
+	for i, id := range []hlc.NodeID{first, second, added} {
+		if got := tracker.m[id]; got != (originRow{seq: uint64(i + 2), hlc: stamp}) {
+			t.Fatalf("published advance for %x = %+v", id, got)
+		}
+	}
+	if tracker.m[dominated] != stale {
+		t.Fatal("publication replaced a dominated origin")
 	}
 }
 

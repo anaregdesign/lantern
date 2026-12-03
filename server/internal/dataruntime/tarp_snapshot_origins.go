@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"iter"
+	"math/bits"
 	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -16,25 +18,62 @@ const tarpOriginChunkRows = 256
 
 type tarpGraphOriginUnion struct {
 	count    uint64
-	advances []snapshotOriginAdvance
+	cutoffs  []snapshotOriginCutoff
+	advances snapshotOriginSelection
+	base     tarpGraphOriginBase
 	proof    tarpOriginProofRef
 	seal     tarpSealedOrigins
 }
 
-type snapshotOriginAdvance struct {
-	origin   hlc.NodeID
-	previous originRow
-	seq      uint64
+type tarpGraphOriginBase struct {
+	db                            *graphstore.DB
+	generation, revision, lineage uint64
+	witness                       tarpOriginWitness
 }
 
-func (u tarpGraphOriginUnion) advance(id hlc.NodeID) (snapshotOriginAdvance, bool) {
-	index, found := slices.BinarySearchFunc(u.advances, id, func(row snapshotOriginAdvance, id hlc.NodeID) int {
+func (b *tarpGraphOriginBase) matches(cut tarpPublishedOriginCut) bool {
+	view := cut.view
+	return view != nil && view.Database() == b.db && view.Generation == b.generation &&
+		view.Revision == b.revision && view.Lineage() == b.lineage && cut.relayTip == b.witness.tip &&
+		cut.acknowledged != nil && cut.acknowledged.tarpOriginWitness == b.witness
+}
+
+func (u tarpGraphOriginUnion) advance(id hlc.NodeID) (uint64, bool) {
+	index, found := slices.BinarySearchFunc(u.cutoffs, id, func(row snapshotOriginCutoff, id hlc.NodeID) int {
 		return bytes.Compare(row.origin[:], id[:])
 	})
-	if !found {
-		return snapshotOriginAdvance{}, false
+	if !found || !u.advances.has(index) {
+		return 0, false
 	}
-	return u.advances[index], true
+	return u.cutoffs[index].seq, true
+}
+
+// One bit per normalized incoming cutoff. An empty selection allocates no
+// words, and iteration visits only the selected entries.
+type snapshotOriginSelection []uint64
+
+func (s *snapshotOriginSelection) mark(index, count int) {
+	if *s == nil {
+		*s = make(snapshotOriginSelection, (count-1)/64+1)
+	}
+	(*s)[index/64] |= uint64(1) << (index % 64)
+}
+
+func (s snapshotOriginSelection) has(index int) bool {
+	return index/64 < len(s) && s[index/64]&(uint64(1)<<(index%64)) != 0
+}
+
+func (s snapshotOriginSelection) indices() iter.Seq[int] {
+	return func(visit func(int) bool) {
+		for word, mask := range s {
+			for mask != 0 {
+				if !visit(word*64 + bits.TrailingZeros64(mask)) {
+					return
+				}
+				mask &= mask - 1
+			}
+		}
+	}
 }
 
 // Normalize the owned wire vector once. Distinct hex spellings of an origin
@@ -50,9 +89,9 @@ func newGraphSnapshotWatermarks(cutoffs []snapshotOriginCutoff, stamp hlc.Timest
 	return &graphSnapshotWatermarks{cutoffs: cutoffs, stamp: stamp}
 }
 
-// stageGraphOriginUnion inherits the reserved physical cut. Only incoming
-// advances, one fixed-size read page, and a bounded proof path and write
-// batch are added to the wire vector.
+// stageGraphOriginUnion inherits the reserved physical cut. It borrows the
+// attempt's normalized input and adds only its advance bits, a fixed-size
+// read page, and bounded proof and write workspace.
 func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstore.Generation, watermarks *graphSnapshotWatermarks) (tarpGraphOriginUnion, error) {
 	var union tarpGraphOriginUnion
 	view, err := target.PinBase(ctx)
@@ -67,12 +106,16 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if !r.acknowledgesOrigins(cut) {
 		return union, errInvalidTarpOriginProof
 	}
+	union.base = tarpGraphOriginBase{
+		db: view.Database(), generation: view.Generation, revision: view.Revision, lineage: view.Lineage(),
+		witness: cut.originWitness(),
+	}
 	var stamp hlc.Timestamp
-	var incoming []snapshotOriginCutoff
 	if watermarks != nil {
 		stamp = watermarks.stamp
-		incoming = watermarks.cutoffs
+		union.cutoffs = watermarks.cutoffs
 	}
+	var incoming int
 
 	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
 	prefixLen := len(lower)
@@ -84,14 +127,12 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		return staged.add(row)
 	}
 	apply := func(row OriginState) error {
-		cutoff := incoming[0]
-		incoming = incoming[1:]
+		cutoff := union.cutoffs[incoming]
 		if cutoff.seq > row.LastSeq {
-			union.advances = append(union.advances, snapshotOriginAdvance{
-				origin: row.Origin, previous: originRow{seq: row.LastSeq, hlc: row.LastHLC}, seq: cutoff.seq,
-			})
+			union.advances.mark(incoming, len(union.cutoffs))
 			row.LastSeq, row.LastHLC = cutoff.seq, stamp
 		}
+		incoming++
 		if row.LastSeq == 0 {
 			return nil
 		}
@@ -121,13 +162,13 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		}
 		activeCount += uint64(len(page))
 		for _, row := range page {
-			for len(incoming) > 0 && bytes.Compare(incoming[0].origin[:], row.Origin[:]) < 0 {
-				if err := apply(OriginState{Origin: incoming[0].origin}); err != nil {
+			for incoming < len(union.cutoffs) && bytes.Compare(union.cutoffs[incoming].origin[:], row.Origin[:]) < 0 {
+				if err := apply(OriginState{Origin: union.cutoffs[incoming].origin}); err != nil {
 					return union, err
 				}
 			}
 			var err error
-			if len(incoming) > 0 && incoming[0].origin == row.Origin {
+			if incoming < len(union.cutoffs) && union.cutoffs[incoming].origin == row.Origin {
 				err = apply(row)
 			} else {
 				err = write(row)
@@ -150,8 +191,8 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if root != cut.originProof {
 		return union, errInvalidTarpOriginProof
 	}
-	for len(incoming) > 0 {
-		if err := apply(OriginState{Origin: incoming[0].origin}); err != nil {
+	for incoming < len(union.cutoffs) {
+		if err := apply(OriginState{Origin: union.cutoffs[incoming].origin}); err != nil {
 			return union, err
 		}
 	}

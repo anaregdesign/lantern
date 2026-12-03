@@ -116,6 +116,12 @@ func hasElapsedSnapshotAdd(owners snapshotAddOwners, at time.Time) bool {
 // Future unapplied queue entries keep their existing Snapshot watermark and
 // catch-up semantics. The caller holds the serving publication gate.
 func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool) (snapshotAddOwners, bool) {
+	return s.coveredSnapshotAddRepairsOn(ctx, nil, covers)
+}
+
+func (s *Executor) coveredSnapshotAddRepairsOn(ctx context.Context, base *tarpGraphOriginBase,
+	covers func(hlc.NodeID, uint64, hlc.Timestamp, originRow) bool,
+) (snapshotAddOwners, bool) {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() ||
 		s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.storageFault() != nil {
 		return nil, false
@@ -125,6 +131,9 @@ func (s *Executor) coveredSnapshotAddRepairs(ctx context.Context, covers func(hl
 		return nil, false
 	}
 	defer cut.close()
+	if base != nil && !base.matches(cut) {
+		return nil, false
+	}
 	owners := 0
 	var sourceOwners snapshotAddOwners
 	for origin, queue := range s.pendingMutations {
@@ -614,7 +623,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			graphStage.abort()
 		}
 	}()
-	originStage := s.origins.stageGraphOriginProjection(prepared.origins.advances, remote)
+	originStage := s.origins.stageGraphOriginProjection(prepared.origins, remote)
 	defer originStage.Abort()
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()

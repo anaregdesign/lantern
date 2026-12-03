@@ -22,20 +22,33 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
 		t.Fatal(err)
 	}
+	peer, added := hlc.NodeID{0x22}, hlc.NodeID{0x23}
+	priorStamp := hlc.Timestamp{WallNs: 100, NodeID: peer}
+	if err := s.ApplyMutation(ctx, &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: newHLC(priorStamp.WallNs, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "peer-prior"}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	before, err := rt.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = before.Close() }()
+	pinned := s.publishedOriginsOn(before)
 	beforeSeq, _ := rt.log.LastSeq()
+	s.origins.mu.Lock()
+	s.origins.m[peer] = originRow{seq: 7, hlc: priorStamp}
+	s.origins.mu.Unlock()
 	finish, err := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = finish(false) }()
-	peer := hlc.NodeID{0x22}
 	stamp := hlc.Timestamp{WallNs: 1000, NodeID: peer}
-	if err := s.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): 3}, stamp); err != nil {
+	if err := s.ApplySnapshotWatermarks(map[string]uint64{
+		hex.EncodeToString(peer[:]): 3, hex.EncodeToString(added[:]): 2,
+	}, stamp); err != nil {
 		t.Fatal(err)
 	}
 	prepared, err := s.prepareTarpGraphSnapshot(ctx)
@@ -58,8 +71,19 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	if !errors.As(err, &denied) {
 		t.Fatalf("selected a Snapshot without its positive Origin certification: %v", err)
 	}
-	if after, _ := rt.log.LastSeq(); after != beforeSeq || s.LocalSeq(peer) != 0 {
+	if after, _ := rt.log.LastSeq(); after != beforeSeq || s.LocalSeq(peer) != 7 || s.LocalSeq(added) != 0 {
 		t.Fatal("uncertified Snapshot changed the selected cut or recovery projection")
+	}
+	for _, row := range s.OriginStates() {
+		if row.Origin == added {
+			t.Fatal("refused Snapshot retained a reserved Origin cell")
+		}
+	}
+	if seq, err := s.CommittedOriginSequence(ctx, peer); err != nil || seq != 1 {
+		t.Fatalf("refused Snapshot changed its authenticated prior Origin sequence: %d/%v", seq, err)
+	}
+	if row, err := pinned.origin(ctx, peer); err != nil || row != (originRow{seq: 1, hlc: priorStamp}) {
+		t.Fatalf("refused Snapshot changed the old Origin pin: %+v/%v", row, err)
 	}
 	if err := rt.GraphStore().WithReadView(func(after *graphstore.ReadView) error {
 		if after.Generation != before.Generation || after.Revision != before.Revision {
