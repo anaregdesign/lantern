@@ -219,7 +219,8 @@ func (c *GraphCache[S, T]) readStoredVertexPreimagesOnCutLocked(ctx context.Cont
 			switch {
 			case scope == vertexOmissionReceiptTopology:
 				entry, err = c.readReceiptTopologyVertexPreimageLocked(ctx, view, key, entry, missing)
-			case missing && scope == vertexOmissionPermanentConnected && c.readsCommittedEndpointIncidenceLocked():
+			case missing && scope == vertexOmissionPermanentConnected &&
+				(c.readsCommittedEndpointIncidenceLocked() || entry.present && !entry.meta.Expiration.IsZero() && c.usesSettledUnprojectedEdgeHeadersLocked()):
 				entry, err = c.readNativeOmittedVertexPreimageLocked(ctx, view, key, entry)
 			case missing:
 				entry, err = c.readOmittedVertexPreimageLocked(ctx, view, key, entry, scope, charge)

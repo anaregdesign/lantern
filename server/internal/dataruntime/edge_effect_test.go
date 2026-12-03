@@ -4687,3 +4687,110 @@ func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing
 		t.Fatalf("deleted Edge still visible after repair: %v", err)
 	}
 }
+
+func TestGraphOnlyPeerVertexPutAfterProtectedFiniteEndpointRepair(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture did not elect settled topology")
+	}
+	const physicalKey = "data:finite"
+	deadline := timestamppb.New(time.Now().Add(time.Hour))
+	original := ownedBarrierTestVertex("finite", "original")
+	original.Expiration = deadline
+	if _, err := executor.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{original}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "head", Head: "head", Weight: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	anchor := graphstore.EdgeKey[string]{Tail: "data:head", Head: "data:head"}
+	edge := graphstore.EdgeKey[string]{Tail: physicalKey, Head: "data:head"}
+	at := runtime.clock.Now().WallNs
+	protectedAdd := func(key graphstore.EdgeKey[string], id graphcache.ContribID, origin hlc.NodeID, stamp int64) *pb.Mutation {
+		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(stamp, origin), NamespaceFormat: keyspace.Version,
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}, ContribId: id[:],
+			}}},
+		}
+	}
+	id := graphcache.ContribID{4}
+	first := protectedAdd(anchor, graphcache.ContribID{3}, hlc.NodeID{0xa1}, at)
+	second := protectedAdd(edge, id, hlc.NodeID{0xa2}, at+1)
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected Add WAL")}
+	for i, op := range []*pb.Mutation{first, second} {
+		want := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: float32(4 - i)}}
+		restore := rejectStoredAddStage(t, runtime, want, refusal)
+		err := executor.ApplyMutation(ctx, op)
+		restore()
+		origin := hlcFromProto(op.GetHlc()).NodeID
+		pending := executor.pendingMutations[origin][1]
+		if !errors.Is(err, refusal) || pending == nil || !pending.applied || requireCommittedOriginSequence(t, executor, origin) != 0 {
+			t.Fatalf("protected original %d did not remain accepted and unpublished: %v", i, err)
+		}
+	}
+	for _, op := range []*pb.Mutation{first, second} {
+		if err := executor.ApplyMutation(ctx, op); err != nil {
+			t.Fatalf("repair protected Add: %v", err)
+		}
+	}
+	for _, vertex := range runtime.graph.SnapshotVertices() {
+		if vertex.Key == physicalKey {
+			t.Fatal("repair promoted the finite endpoint descriptor")
+		}
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	before, found, err := rows.GetVertex(old.Snapshot, old.Generation, physicalKey)
+	if err != nil || !found || before.Value.GetString_() != "original" || !before.Expiration.Equal(deadline.AsTime()) {
+		t.Fatalf("old admitted finite endpoint = %+v/%t/%v", before, found, err)
+	}
+	checkSelected := func(want string, stamp hlc.Timestamp) {
+		t.Helper()
+		if value, found, err := runtime.graph.ReadVertex(physicalKey); err != nil || !found || value.GetString_() != want {
+			t.Fatalf("selected Core endpoint = %v/%t/%v", value, found, err)
+		}
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, physicalKey)
+			if err != nil || !found || vertex.Value.GetString_() != want || vertex.HLC != stamp || !vertex.Expiration.Equal(deadline.AsTime()) {
+				t.Fatalf("selected finite endpoint = %+v/%t/%v", vertex, found, err)
+			}
+			source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, graphstore.SourceID{ContribID: id})
+			if err != nil || !found || !source.Equal(graphstore.Source{Weight: 3, HLC: hlcFromProto(second.GetHlc())}) {
+				t.Fatalf("selected original protected Source = %+v/%t/%v", source, found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, trial := range []struct {
+		value, want string
+		wall        int64
+		origin      hlc.NodeID
+	}{{"late", "original", before.HLC.WallNs - 1, hlc.NodeID{0xa3}}, {"new", "new", at + 2, hlc.NodeID{0xa4}}} {
+		put := ownedBarrierTestVertex(physicalKey, trial.value)
+		put.Expiration = deadline
+		op := &pb.Mutation{Origin: trial.origin[:], Seq: 1, Hlc: newHLC(trial.wall, trial.origin), NamespaceFormat: keyspace.Version,
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{put}}}},
+		}
+		if err := executor.ApplyMutation(ctx, op); err != nil || requireCommittedOriginSequence(t, executor, trial.origin) != 1 {
+			t.Fatalf("peer Put %q = %v", trial.value, err)
+		}
+		stamp := before.HLC
+		if trial.value == trial.want {
+			stamp = hlcFromProto(op.GetHlc())
+		}
+		checkSelected(trial.want, stamp)
+	}
+	if pinned, found, err := rows.GetVertex(old.Snapshot, old.Generation, physicalKey); err != nil || !found || pinned.HLC != before.HLC || !proto.Equal(pinned.Value, before.Value) {
+		t.Fatalf("old pinned endpoint = %+v/%t/%v", pinned, found, err)
+	}
+}
