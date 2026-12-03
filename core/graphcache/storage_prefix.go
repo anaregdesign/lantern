@@ -250,8 +250,11 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 				plan.checkedOmissions[key] = checked
 			case settledGraphOnly && !before.meta.Expiration.IsZero():
 				// The active topology has no dictionary witness for isolation.
-				// The absence owner already checked the primary on this pin.
-				degree, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key, false)
+				// The absence owner checked the primary on this pin. Only
+				// the certified GraphOnly prefix may borrow the per-victim
+				// proof that a detached Reset touches a different endpoint.
+				allowDisjointDetached := omission == vertexOmissionPermanentConnected
+				degree, err := c.settledFiniteVertexWriterDegreeLocked(ctx, view, key, allowDisjointDetached)
 				if err != nil {
 					return err
 				}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -2953,6 +2954,146 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 			if v, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "p:a", Head: "head"}); v != nil || connect.CodeOf(err) != connect.CodeNotFound {
 				t.Fatalf("prefix Delete exposed a dangling protected Source: %v/%v", v, err)
 			}
+		})
+	}
+}
+
+func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
+	for _, trial := range []struct {
+		name       string
+		resetFirst bool
+	}{{name: "prefix repairs first"}, {name: "Reset repairs first", resetFirst: true}} {
+		t.Run(trial.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+				service := rt.Executor()
+				public := service.Public()
+				deadline := timestamppb.New(time.Now().Add(time.Hour))
+				for _, key := range []string{"reset-tail", "prefix-victim"} {
+					vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}, Expiration: deadline}
+					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				resetKey := graphstore.EdgeKey[string]{Tail: "data:reset-tail", Head: "data:reset-head"}
+				if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "reset-tail", Head: "reset-head", Weight: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				victimEdge := graphstore.EdgeKey[string]{Tail: "data:prefix-victim", Head: "data:kept-head"}
+				id := graphcache.ContribID{9}
+				if _, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: "prefix-victim", Head: "kept-head", Weight: 3, Expiration: deadline}, ContribId: id[:],
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for _, slot := range rt.graph.SnapshotVertices() {
+					if slot.Key == victimEdge.Tail || slot.Key == resetKey.Tail {
+						t.Fatalf("fixture requires omitted finite endpoints: %+v", slot)
+					}
+				}
+				rows, err := diskRows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				old, err := rt.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = old.Close() }()
+				origin := hlc.NodeID{3}
+				reset := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs+1, origin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{
+						Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{
+							CausalBarrier: &pb.EdgeCausalBarrier{Tail: resetKey.Tail, Head: resetKey.Head},
+						}}},
+					}}},
+				}
+				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("hold original WAL")}
+				refuse := func(operation func() error) error {
+					t.Helper()
+					stage := rt.tarp.stage
+					defer func() { rt.tarp.stage = stage }()
+					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+						if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+							return err
+						}
+						return refusal
+					}
+					return operation()
+				}
+				if err := refuse(func() error { return service.ApplyMutation(ctx, reset) }); !errors.Is(err, refusal) {
+					t.Fatalf("protected Reset refusal = %v", err)
+				}
+				pending := service.provedPeerGraphOwner(origin)
+				if pending == nil || len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || requireCommittedOriginSequence(t, service, origin) != 0 {
+					t.Fatal("Reset did not retain its detached original owner")
+				}
+				local := service.LocalSeq(rt.NodeID())
+				if _, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "reset-tail", Limit: 1}); connect.CodeOf(err) != connect.CodeUnavailable || service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local {
+					t.Fatalf("overlapping finite prefix escaped its Reset owner: %v", err)
+				}
+				if err := refuse(func() error {
+					_, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "prefix-", Limit: 1})
+					return err
+				}); !errors.Is(err, refusal) || rt.GraphStore().CommittedRevision() != old.Revision ||
+					service.LocalSeq(rt.NodeID()) != local || requireCommittedOriginSequence(t, service, origin) != 0 {
+					t.Fatalf("disjoint prefix refusal = %v", err)
+				}
+				original := service.pendingLocalMutation
+				if original == nil || !original.applied || original.walOp.(*graphDeleteEffectEnvelope).vertexAbsence == nil {
+					t.Fatal("the admitted prefix did not retain its exact absence owner")
+				}
+				repairReset := func() {
+					t.Helper()
+					if err := service.ApplyMutation(ctx, reset); err != nil || requireCommittedOriginSequence(t, service, origin) != 1 {
+						t.Fatalf("repair original Reset = %v", err)
+					}
+				}
+				repairDelete := func() {
+					t.Helper()
+					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); err != nil ||
+						service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local+2 {
+						t.Fatalf("repair original prefix Delete = %v", err)
+					}
+				}
+				if trial.resetFirst {
+					repairReset()
+					if service.pendingLocalMutation != original || service.LocalSeq(rt.NodeID()) != local {
+						t.Fatal("repairing Reset changed the prefix owner")
+					}
+					repairDelete()
+				} else {
+					repairDelete()
+					if service.provedPeerGraphOwner(origin) != pending || requireCommittedOriginSequence(t, service, origin) != 0 {
+						t.Fatal("prefix repair acknowledged the unrelated Reset")
+					}
+					repairReset()
+				}
+				oldVertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, victimEdge.Tail)
+				if err != nil || !found || oldVertex.Value.GetString_() != "prefix-victim" || !oldVertex.Expiration.Equal(deadline.AsTime()) {
+					t.Fatalf("old pinned victim = %+v/%t/%v", oldVertex, found, err)
+				}
+				oldSource, found, err := rows.GetSource(old.Snapshot, old.Generation, victimEdge, graphstore.SourceID{ContribID: id})
+				if err != nil || !found || oldSource.Weight != 3 {
+					t.Fatalf("old pinned Source = %+v/%t/%v", oldSource, found, err)
+				}
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, victimEdge.Tail); err != nil || found {
+						t.Fatalf("prefix victim selected after Delete = %t/%v", found, err)
+					}
+					if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, resetKey); err != nil || found {
+						t.Fatalf("terminal Reset header selected = %t/%v", found, err)
+					}
+					got, found, err := rows.GetSource(view.Snapshot, view.Generation, victimEdge, graphstore.SourceID{ContribID: id})
+					if err != nil || !found || !got.Equal(oldSource) {
+						t.Fatalf("unchanged dangling Source = %+v/%t/%v", got, found, err)
+					}
+					return view.Rows().VerifyGraphMetadata(ctx)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
 		})
 	}
 }
