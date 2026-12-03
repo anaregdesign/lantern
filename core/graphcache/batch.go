@@ -1294,8 +1294,8 @@ func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffects(ctx context.Context, 
 	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, false)
 }
 
-// AddEdgesCapturingStorageEffectsOnDisjointCut permits checked projections of
-// settled existing headers for the ordinary WAL owner. The serving caller
+// AddEdgesCapturingStorageEffectsOnDisjointCut checks existing and newly
+// created Edge headers for the ordinary WAL owner. The serving caller
 // excludes other publications and proves that pending Graph WAL owners do
 // not touch any endpoint in the request.
 func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffectsOnDisjointCut(

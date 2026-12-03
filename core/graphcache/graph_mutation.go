@@ -145,8 +145,18 @@ func (m *stagedGraphMutation[S, T]) readStoredPreimagesLocked(c *GraphCache[S, T
 		return nil, nil, err
 	}
 	keys := m.unionKeys(vertices)
+	// The request's item cap also bounds the header proofs and the writer
+	// recheck to these unique keys. Receipt preparation never copies their
+	// retained payloads into the detached mutation workspace.
 	if err := m.reserveScratch(uint64(len(keys)) * 128); err != nil {
 		return nil, nil, err
+	}
+	if c.usesSettledUnprojectedEdgeHeadersLocked() {
+		// Keep protected header ownership stable while acquiring the pin
+		// and capturing the exact pending incidence for affected endpoints.
+		incidence := &c.storage.pendingProtectedIncidence
+		incidence.mu.RLock()
+		defer incidence.mu.RUnlock()
 	}
 	cut, err := c.storage.read()
 	if err != nil {
@@ -202,28 +212,9 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 			return err
 		}
 	}
-	// Count retained rows, including expired ones, before the shared planner
-	// clones any bucket. A rejected contribution can also clone a bucket.
-	seen := make(map[EdgeKey[S]]bool, len(m.edges))
-	rows := 0
-	for _, edge := range m.edges {
-		key := EdgeKey[S]{Tail: edge.Tail, Head: edge.Head}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		if bucket := c.edges.bucket(edge.Tail, edge.Head); bucket != nil {
-			bucket.mu.Lock()
-			if bucket.cold {
-				rows += bucket.fold.Count
-			} else {
-				rows += len(bucket.values)
-			}
-			bucket.mu.Unlock()
-		}
-		if rows > GraphMutationMaxBucketRows {
-			return ErrGraphMutationBudget
-		}
+	rows, err := m.countRetainedSourcesLocked(c, cut)
+	if err != nil {
+		return err
 	}
 	// Accepted and rejected contributions can each clone the same bucket;
 	// accepted append growth may retain an additional backing array. Include
@@ -268,11 +259,61 @@ func (m *stagedGraphMutation[S, T]) prepareLocked(c *GraphCache[S, T], vertices 
 	if m.stored {
 		// Slot membership and incidence belonged to the same pin before
 		// either family applied. Hold its bounded proof until the writer.
-		vertex.bindConnectedStoragePreimages(keys, before, cut.Lineage())
+		vertex.bindCheckedVertexPreimages(keys, before, cut.Lineage())
 	}
 	vertex.dict.capture(c.dict, keys, len(keys))
 	m.edgeStage = edges
 	return m.checkBudget()
+}
+
+// Count retained Sources before the planner can fold or clone a bucket.
+// Stored calls own the exact physical cut even when a bucket has no descriptor.
+func (m *stagedGraphMutation[S, T]) countRetainedSourcesLocked(c *GraphCache[S, T], cut *graphstore.ReadView) (int, error) {
+	if len(m.edges) == 0 {
+		return 0, nil
+	}
+	ctx := m.ctx
+	if m.stored {
+		var cancel context.CancelFunc
+		deadline := m.deadline
+		if locked := m.lockedAt.Add(graphMutationLockBudget); !m.lockedAt.IsZero() && locked.Before(deadline) {
+			deadline = locked
+		}
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	seen := make(map[EdgeKey[S]]struct{}, len(m.edges))
+	rows := 0
+	for _, edge := range m.edges {
+		key := EdgeKey[S]{Tail: edge.Tail, Head: edge.Head}
+		if _, counted := seen[key]; counted {
+			continue
+		}
+		seen[key] = struct{}{}
+		if m.stored {
+			limit := GraphMutationMaxBucketRows - rows + 1
+			count, err := c.storage.rows.CountEdgeSourcesUpTo(ctx, cut.Rows(), graphstore.EdgeKey[S](key), limit)
+			if budgetErr := m.checkBudget(); budgetErr != nil {
+				return 0, budgetErr
+			}
+			if err != nil {
+				return 0, c.onlineStorageError(ctx, err)
+			}
+			rows += count
+		} else if bucket := c.edges.bucket(key.Tail, key.Head); bucket != nil {
+			bucket.mu.Lock()
+			if bucket.cold {
+				rows += bucket.fold.Count
+			} else {
+				rows += len(bucket.values)
+			}
+			bucket.mu.Unlock()
+		}
+		if rows > GraphMutationMaxBucketRows {
+			return 0, ErrGraphMutationBudget
+		}
+	}
+	return rows, nil
 }
 
 // Mixed Add admits endpoints from the final applied Vertex view. Borrow one

@@ -14,6 +14,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // WithDataNamespace installs the public logical/physical boundary. Internal
@@ -258,11 +259,13 @@ func (s *Executor) mapDataResponse(response proto.Message, binding []byte) (prot
 
 func invokePublic[Req, Resp any](ctx context.Context, req *Req, svc *Executor, fn func(context.Context, *Req) (*Resp, error)) (*Resp, error) {
 	ctx = svc.captureRequestPolicy(ctx)
-	admission, err := svc.authorizeData(ctx, any(req).(proto.Message))
+	message := any(req).(proto.Message)
+	admission, err := svc.authorizeData(ctx, message)
 	if err != nil {
 		return nil, err
 	}
-	if _, search := any(req).(*pb.SearchVerticesRequest); search {
+	searchRequest, search := message.(*pb.SearchVerticesRequest)
+	if search {
 		ctx, err = svc.captureSearchPolicy(ctx)
 		if err != nil {
 			return nil, err
@@ -271,12 +274,41 @@ func invokePublic[Req, Resp any](ctx context.Context, req *Req, svc *Executor, f
 	// Replication status intentionally remains available during graph faults.
 	// Other unary calls may await the one active install before their original
 	// final authority/state checks; neither failed repair nor expiry is bypassed.
-	if _, diagnostic := any(req).(*pb.GetReplicationStatusRequest); !diagnostic {
+	if search && len(searchRequest.GetCursor()) == 0 {
+		completion := svc.activeSnapshotInstall.Load()
+		if completion != nil {
+			var release func()
+			ctx, release, err = svc.searchEngineForRequest(ctx).ReserveFreshSearchWait(ctx, searchRequest)
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, rpcwire.ContextError(ctxErr)
+				}
+				if _, accessErr := svc.dataQueryContext(ctx, message, admission); accessErr != nil {
+					return nil, accessErr
+				}
+				if admission != nil {
+					if authErr := admission.Check(ctx, svc.securityNow()); authErr != nil {
+						return nil, connect.NewError(connect.CodeUnavailable, authErr)
+					}
+				}
+				if policyErr := checkSearchPolicyOutput(ctx); policyErr != nil {
+					return nil, policyErr
+				}
+				return nil, err
+			}
+			if release != nil {
+				defer release()
+			}
+		}
+		if err := waitForSnapshotInstall(ctx, completion, searchPolicyInvalidated(ctx)); err != nil {
+			return nil, err
+		}
+	} else if _, diagnostic := message.(*pb.GetReplicationStatusRequest); !diagnostic {
 		if err := svc.waitForActiveSnapshotInstall(ctx); err != nil {
 			return nil, err
 		}
 	}
-	ctx, err = svc.dataQueryContext(ctx, any(req).(proto.Message), admission)
+	ctx, err = svc.dataQueryContext(ctx, message, admission)
 	if err != nil {
 		return nil, err
 	}

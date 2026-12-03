@@ -49,36 +49,28 @@ func scanOptions(reverse bool) []tarp.ScanOption {
 func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint64, prefix string, after *K, reverse bool) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
 		var zero VertexEntry[K, V]
-		p, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexFamily)
-		if err != nil {
-			yield(zero, err)
-			return
+		bounds := func(family byte, p []byte) (scanBounds, error) {
+			bounds := prefixBounds(append(bytes.Clone(p), tarp.EncodeOrderedStringPrefix(prefix)...))
+			if after != nil {
+				cursor, err := r.vertexKey(gen, family, *after)
+				if err != nil {
+					return scanBounds{}, err
+				}
+				bounds = bounds.after(cursor, reverse)
+			}
+			return bounds, nil
 		}
-		bounds := prefixBounds(append(p, tarp.EncodeOrderedStringPrefix(prefix)...))
-		if after != nil {
-			cursor, err := r.vertexKey(gen, rowcodec.VertexFamily, *after)
+		for row, err := range r.vertexRecordsInBounds(ctx, snap, gen, reverse, nil, bounds, nil) {
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			bounds = bounds.after(cursor, reverse)
-		}
-		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper, scanOptions(reverse)...) {
+			value, err := r.DecodeVertexBytes(row.entry.Key, row.entry.Vertex)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			key, err := r.decodeVertexKey(row.Key)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			value, err := r.decodeVertex(key, row.Value)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			if !yield(VertexEntry[K, V]{key, value}, nil) {
+			if !yield(VertexEntry[K, V]{row.entry.Key, value}, nil) {
 				return
 			}
 		}

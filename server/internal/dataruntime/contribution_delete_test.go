@@ -11,11 +11,86 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
+	ctx := t.Context()
+	cfg := durableRuntimeTestConfig(t.TempDir())
+	cfg.NamespaceFormat, cfg.DefaultTTL = keyspace.Version, 0
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	seed, setup := openTarpReceiptTestRuntime(t, cfg.Path, cfg, true)
+	firstID, secondID := graphcache.ContribID{0x41}, graphcache.ContribID{0x42}
+	for _, req := range []*pb.AddEdgeRequest{
+		{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 2}, ContribId: firstID[:]},
+		{Edge: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: 3}, ContribId: secondID[:]},
+	} {
+		if _, err := setup.Public().AddEdge(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, service := openCertifiedReceiptGraph(t, cfg)
+	tail, head := keyspace.DataPrefix+"tail", keyspace.DataPrefix+"head"
+	putPeer, deletePeer := hlc.NodeID{0x43}, hlc.NodeID{0x44}
+	stamp := time.Now()
+	put := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putPeer[:], Seq: 1, Hlc: newHLC(stamp.UnixNano(), putPeer),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{Edges: []*pb.Edge{
+			{Tail: tail, Head: head, Weight: 5}, {Tail: tail, Head: head, Weight: 7},
+		}}}}}
+	stage := rt.tarp.stage
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse peer Edge Put")}
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, writer graphstore.Writer,
+		keys graphcache.StorageKeys[string], scope graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, writer, keys, scope); err != nil {
+			return err
+		}
+		return refusal
+	}
+	err := service.ApplyMutation(ctx, put)
+	rt.tarp.stage = stage
+	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, putPeer) != 0 || service.publicationFaultCount != 1 {
+		t.Fatalf("pending ordered Put = %v, faults %d", err, service.publicationFaultCount)
+	}
+	remoteDelete := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deletePeer[:], Seq: 1,
+		Hlc: newHLC(stamp.UnixNano()+1, deletePeer), TombstoneExpiration: timestamppb.New(stamp.Add(time.Hour).Add(time.Nanosecond)),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{{Tail: tail, Head: head}}}}}}
+	if err := service.ApplyMutation(ctx, remoteDelete); connect.CodeOf(err) != connect.CodeUnavailable || requireCommittedOriginSequence(t, service, deletePeer) != 0 {
+		t.Fatalf("overlapping peer Delete = %v", err)
+	}
+	if _, err := service.Public().DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: "tail", Head: "head"}); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("overlapping local Delete = %v", err)
+	}
+	before := service.LocalSeq(cfg.NodeID)
+	out, err := service.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
+		Tail: "other-tail", Head: "other-head", ContribId: secondID[:],
+	})
+	if err != nil || !out.GetExisted() || service.LocalSeq(cfg.NodeID) != before+1 || service.publicationFaultCount != 1 || service.receiptCommitFaulted {
+		t.Fatalf("disjoint Contribution Delete = %v, %v, faults %d", out, err, service.publicationFaultCount)
+	}
+	if err := service.ApplyMutation(ctx, put); err != nil || requireCommittedOriginSequence(t, service, putPeer) != 1 {
+		t.Fatalf("original peer Put repair = %v", err)
+	}
+	if err := service.ApplyMutation(ctx, remoteDelete); err != nil || requireCommittedOriginSequence(t, service, deletePeer) != 1 {
+		t.Fatalf("original overlapping peer Delete retry = %v", err)
+	}
+	for _, key := range []*pb.GetEdgeRequest{{Tail: "tail", Head: "head"}, {Tail: "other-tail", Head: "other-head"}} {
+		if _, err := service.Public().GetEdge(ctx, key); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("accepted Delete did not retire Edge %v: %v", key, err)
+		}
+	}
+}
 
 func TestStoredContributionDeleteWALFailureAndRetry(t *testing.T) {
 	for _, test := range []struct {
@@ -357,8 +432,8 @@ func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
 				rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 					return refused
 				}
-				if err := executor.ApplyMutation(ctx, pending); !errors.Is(err, refused) || executor.LocalSeq(unrelated) != 0 {
-					t.Fatalf("unrelated peer WAL = %v, frontier %d", err, executor.LocalSeq(unrelated))
+				if err := executor.ApplyMutation(ctx, pending); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+					t.Fatalf("unrelated peer WAL = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, unrelated))
 				}
 			}
 			origin := rt.NodeID()
@@ -385,7 +460,7 @@ func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
 				}
 				apply = func() error { return executor.ApplyMutation(ctx, mutation) }
 			}
-			seq := executor.LocalSeq(origin)
+			seq := requireCommittedOriginSequence(t, executor, origin)
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 				if _, ok := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !ok {
 					t.Fatalf("floor-free Edge Delete used writer %T", writer)
@@ -395,23 +470,23 @@ func TestFloorFreeExactEdgeDeleteFromDurableTopology(t *testing.T) {
 				}
 				return refused
 			}
-			if err := apply(); !errors.Is(err, refused) || executor.LocalSeq(origin) != seq {
-				t.Fatalf("rejected Edge Delete = %v, frontier %d/%d", err, executor.LocalSeq(origin), seq)
+			if err := apply(); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, origin) != seq {
+				t.Fatalf("rejected Edge Delete = %v, frontier %d/%d", err, requireCommittedOriginSequence(t, executor, origin), seq)
 			}
 			rt.tarp.stage = original
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, true); return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if err := apply(); err != nil || executor.LocalSeq(origin) != seq+1 || executor.LocalSeq(unrelated) != 0 {
-				t.Fatalf("retried Edge Delete = %v, frontiers %d/%d", err, executor.LocalSeq(origin), executor.LocalSeq(unrelated))
+			if err := apply(); err != nil || requireCommittedOriginSequence(t, executor, origin) != seq+1 || requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+				t.Fatalf("retried Edge Delete = %v, frontiers %d/%d", err, requireCommittedOriginSequence(t, executor, origin), requireCommittedOriginSequence(t, executor, unrelated))
 			}
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, false); return nil }); err != nil {
 				t.Fatal(err)
 			}
 			check(old, true)
 			if tc.dirty {
-				if err := executor.ApplyMutation(ctx, pending); err != nil || executor.LocalSeq(unrelated) != 1 {
-					t.Fatalf("original unrelated WAL retry = %v, frontier %d", err, executor.LocalSeq(unrelated))
+				if err := executor.ApplyMutation(ctx, pending); err != nil || requireCommittedOriginSequence(t, executor, unrelated) != 1 {
+					t.Fatalf("original unrelated WAL retry = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, unrelated))
 				}
 			}
 		})
@@ -576,12 +651,16 @@ func TestDisjointContributionDeleteStageKeepsUnrelatedGraphOwner(t *testing.T) {
 }
 
 func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
-	for _, kept := range []bool{false, true} {
-		name := "physical header retired"
-		if kept {
-			name = "physical header kept"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		kept     bool
+		terminal bool
+	}{
+		{name: "physical header retired"},
+		{name: "physical header kept", kept: true},
+		{name: "terminal C2 retains the original accepted WAL", terminal: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
 			const tail, head = "tail", "head"
@@ -595,7 +674,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 			}
 			initial(target, 2)
-			if kept {
+			if test.kept {
 				initial(other, 5)
 			}
 			if err := runtime.Close(); err != nil {
@@ -604,7 +683,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
 			executor.WithTombstoneTTL(time.Hour)
 			peer, otherPeer := hlc.NodeID{14}, hlc.NodeID{15}
-			added := graphcache.ContribID{3}
+			added, masked := graphcache.ContribID{3}, graphcache.ContribID{4}
 			stamp := runtime.clock.Now()
 			// An unrelated ordinary pending write makes implicit endpoint
 			// custody use the ordinary Add planner on this reopened graph.
@@ -616,8 +695,12 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			}
 			add := &pb.Mutation{
 				Origin: peer[:], Seq: 1, Hlc: newHLC(stamp.WallNs+2, peer), NamespaceFormat: keyspace.Version,
-				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-					Edge: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 7}, ContribId: added[:],
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+					Edges: []*pb.Edge{
+						{Tail: "data:tail", Head: "data:head", Weight: 7},
+						{Tail: "data:tail", Head: "data:head", Weight: 11},
+					},
+					ContribIds: [][]byte{added[:], masked[:]},
 				}}},
 			}
 			old, err := runtime.GraphStore().Read()
@@ -633,12 +716,12 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 				return refused
 			}
-			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || executor.LocalSeq(otherPeer) != 0 {
+			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, otherPeer) != 0 {
 				t.Fatalf("unrelated write did not retain a pending WAL: %v", err)
 			}
 			err = executor.ApplyMutation(ctx, add)
 			runtime.tarp.stage = original
-			if !errors.Is(err, refused) || executor.LocalSeq(peer) != 0 {
+			if !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, peer) != 0 {
 				t.Fatalf("ordinary peer Add was not retained after WAL rejection: %v", err)
 			}
 			pending := executor.pendingMutations[peer][1]
@@ -650,11 +733,27 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if !ok || owner.ownedRows != nil || !owner.addStorage.Floors.HasWriteScope() || owner.addStorage.Floors.ChangesEdgeMembership(graphcache.EdgeKey[string](key)) {
 				t.Fatal("test requires the ordinary Add owner of an existing Edge")
 			}
-			if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.LocalSeq(otherPeer) != 1 {
-				t.Fatalf("unrelated original WAL repair: %v", err)
+			var wantWAL []byte
+			otherOwner := executor.pendingMutations[otherPeer][1]
+			if test.terminal {
+				wantWAL, err = encodeReceiptWALUnion(owner)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || requireCommittedOriginSequence(t, executor, otherPeer) != 1 {
+					t.Fatalf("unrelated original WAL repair: %v", err)
+				}
 			}
-			resp, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{Tail: tail, Head: head, ContribId: target[:]})
-			if err != nil || !resp.GetExisted() || executor.LocalSeq(peer) != 0 {
+			contributions := []*pb.EdgeContributionKey{
+				{Tail: tail, Head: head, ContribId: target[:]},
+				{Tail: tail, Head: head, ContribId: masked[:]},
+			}
+			if test.terminal {
+				contributions = append(contributions, &pb.EdgeContributionKey{Tail: tail, Head: head, ContribId: added[:]})
+			}
+			resp, err := executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{Contributions: contributions})
+			if err != nil || resp.GetDeleted() != int32(len(contributions)) || requireCommittedOriginSequence(t, executor, peer) != 0 {
 				t.Fatalf("independently selected contribution Delete = %v/%v", resp, err)
 			}
 			rows, err := diskRows()
@@ -662,8 +761,8 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-				if _, exists, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || exists != kept {
-					t.Fatalf("selected header after C2 = %t/%v, want %t", exists, err, kept)
+				if _, exists, err := rows.GetEdge(view.Snapshot, view.Generation, key); err != nil || exists != test.kept {
+					t.Fatalf("selected header after C2 = %t/%v, want %t", exists, err, test.kept)
 				}
 				if _, exists, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: added}); err != nil || exists {
 					t.Fatalf("C2 published the pending Source: %t/%v", exists, err)
@@ -672,16 +771,55 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := executor.ApplyMutation(ctx, add); err != nil || executor.LocalSeq(peer) != 1 {
-				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, executor.LocalSeq(peer))
+			if err := executor.ApplyMutation(ctx, add); err != nil || requireCommittedOriginSequence(t, executor, peer) != 1 {
+				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, peer))
 			}
-			got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
-			var want float32 = 7
-			if kept {
-				want += 5
+			if test.terminal {
+				if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var matched bool
+				if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
+					mutation, ok := graphMutationFromLog(entry.Op)
+					if !ok || !slices.Equal(mutation.GetOrigin(), peer[:]) || mutation.GetSeq() != 1 {
+						return nil
+					}
+					raw, err := encodeReceiptWALUnion(entry.Op)
+					matched = err == nil && slices.Equal(raw, wantWAL)
+					return err
+				}); err != nil || !matched {
+					t.Fatalf("neutral graph repair did not publish the original accepted WAL: %t/%v", matched, err)
+				}
+				if requireCommittedOriginSequence(t, executor, otherPeer) != 0 || executor.pendingMutations[otherPeer][1] != otherOwner {
+					t.Fatal("terminal original repair released another WAL owner")
+				}
+				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || requireCommittedOriginSequence(t, executor, otherPeer) != 1 {
+					t.Fatalf("unrelated original WAL repair: %v", err)
+				}
+				if got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); connect.CodeOf(err) != connect.CodeNotFound ||
+					runtime.graph.StorageError() != nil {
+					t.Fatalf("terminal original repair retained an Edge: %v/%v", got, err)
+				}
+			} else {
+				got, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
+				var want float32 = 7
+				if test.kept {
+					want += 5
+				}
+				if err != nil || got.GetEdge().GetWeight() != want {
+					t.Fatalf("repaired Edge = %v/%v, want weight %g", got, err, want)
+				}
 			}
-			if err != nil || got.GetEdge().GetWeight() != want {
-				t.Fatalf("repaired Edge = %v/%v, want weight %g", got, err, want)
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				_, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: masked})
+				if err != nil || found {
+					t.Fatalf("original WAL resurrected the masked pending Source: %t/%v", found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			if row, exists, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{ContribID: target}); err != nil || !exists || row.Weight != 2 {
 				t.Fatalf("old pin lost original contribution: %+v/%t/%v", row, exists, err)

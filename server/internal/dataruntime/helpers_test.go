@@ -23,6 +23,40 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
+func openCertifiedReceiptGraph(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.OpenExisting(ctx, cfg.Path, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	svc, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if err := rt.CertifyInstallation(svc, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(svc, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(svc, replication); err != nil {
+		t.Fatal(err)
+	}
+	return rt, svc
+}
+
 type publicationReleaseObserver struct {
 	testPublicationObserver
 	category string
@@ -36,6 +70,17 @@ func (o *publicationReleaseObserver) OnPublicationGate(category string, _, _, _ 
 		default:
 		}
 	}
+}
+
+type searchAdmissionObservedContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *searchAdmissionObservedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
 }
 
 func holdTestSearchPublication(t *testing.T, ctx context.Context, reader *tarpDiskSearchReader) func() {
@@ -578,4 +623,15 @@ func requireCertifiedVertexDeadlines(t *testing.T, runtime *ServingRuntime) grap
 		t.Fatalf("applied D4 witness disagrees with active generation: %+v, want %+v", got, witness)
 	}
 	return witness
+}
+
+// Read the authenticated point on namespaced serving fixtures and keep
+// corruption or an unreadable cut distinct from a certified absent Origin.
+func requireCommittedOriginSequence(t *testing.T, executor *Executor, origin hlc.NodeID) uint64 {
+	t.Helper()
+	seq, err := executor.CommittedOriginSequence(t.Context(), origin)
+	if err != nil {
+		t.Fatalf("committed Origin sequence for %x: %v", origin, err)
+	}
+	return seq
 }

@@ -1,0 +1,355 @@
+package dataruntime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestVertexMaterializationRetryRetainsOnlyWinningCopySizes(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key, missing = "data:vertex", "data:missing"
+	expiry := time.Now().Add(time.Hour).UTC()
+	install := func(size int, fill byte) (*graphstore.ReadView, uint64) {
+		t.Helper()
+		vertex := &pb.Vertex{Key: key, Expiration: timestamppb.New(expiry), Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{fill}, size)}}
+		vertex.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 1})
+		vertex.Expiration.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 2})
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: vertex, Expiration: expiry})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		header, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("Vertex header = %+v/%t/%v", header, found, err)
+		}
+		return view, header.PayloadBytes
+	}
+	old, oldSize := install(4<<10, 1)
+	winning, winningSize := install(8<<10, 2)
+	input := []string{key, missing, key}
+	base := uint64(len(input) * vertexPositionBytes)
+	limit := base + vertexRetainedFactor*winningSize + vertexFetchFactor*(winningSize+uint64(len(key)))
+	refused := errors.New("allowance exhausted")
+	var reservations []uint64
+	budget := vertexMaterialization{base: base, reserve: func(bytes uint64) error {
+		reservations = append(reservations, bytes)
+		if bytes > limit {
+			return refused
+		}
+		return nil
+	}}
+	borrow := budget.borrow(func(_ context.Context, visit func(graphRead) error) error {
+		for _, cut := range []*graphstore.ReadView{old, winning} {
+			if err := visit(graphRead{cut: cut, rows: rows, now: time.Now()}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	found, misses, err := graphread.GetVertices(ctx, borrow, input, vertexReadResult, budget.copyValue)
+	if err != nil || !slices.Equal(misses, []string{missing}) || len(found) != 2 ||
+		!bytes.Equal(found[0].GetBytes(), bytes.Repeat([]byte{2}, 8<<10)) ||
+		!proto.Equal(found[0], found[1]) {
+		t.Fatalf("replayed batch = %d values, %v missing, err %v", len(found), misses, err)
+	}
+	// Each attempt checks two distinct keys and fetches exactly one
+	// attachment. The duplicate's mutable bytes are copied only once.
+	wantRetained := base + vertexRetainedFactor*winningSize + vertexRetainedFactor*((8<<10)+6)
+	want := []uint64{
+		base + vertexFetchFactor*uint64(len(key)),
+		base + vertexRetainedFactor*oldSize + vertexFetchFactor*(oldSize+uint64(len(key))),
+		base + vertexRetainedFactor*oldSize + vertexFetchFactor*uint64(len(missing)),
+		base + vertexFetchFactor*uint64(len(key)),
+		limit,
+		base + vertexRetainedFactor*winningSize + vertexFetchFactor*uint64(len(missing)),
+		wantRetained,
+	}
+	if !slices.Equal(reservations, want) {
+		t.Fatalf("one physical fetch per attempt and one duplicate copy = %v, want %v", reservations, want)
+	}
+	found[0].GetBytes()[0] ^= 1
+	found[0].ProtoReflect().GetUnknown()[2] ^= 1
+	found[0].GetExpiration().ProtoReflect().GetUnknown()[2] ^= 1
+	if found[1].GetBytes()[0] != 2 || found[1].ProtoReflect().GetUnknown()[2] != 1 ||
+		found[1].GetExpiration().ProtoReflect().GetUnknown()[2] != 2 {
+		t.Fatal("admitted duplicate shared mutable payload bytes")
+	}
+}
+
+func TestVertexMaterializationReservesBeforeAttachmentAndKeepsReadFailure(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "data:vertex"
+	value := &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{7}, 8192)}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: value})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("no Vertex working bytes"))
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		read := graphRead{cut: view, rows: rows, now: time.Now()}
+		calls := 0
+		budget := vertexMaterialization{reserve: func(uint64) error {
+			calls++
+			if calls == 2 {
+				return refused
+			}
+			return nil
+		}}
+		if result, found, err := budget.fetch(ctx, read, key); result != nil || found || err != refused {
+			t.Fatalf("refused attachment became a partial value or different status: %t/%v", found, err)
+		}
+		calls = 0
+		budget.reserve = func(uint64) error {
+			calls++
+			if calls == 2 {
+				// Header evidence is already in hand. The application
+				// still must read the attachment from this exact pin.
+				return view.Close()
+			}
+			return nil
+		}
+		if result, found, err := budget.fetch(ctx, read, key); result != nil || found || connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("admitted attachment bypassed its original pin: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVertexMaterializationRejectsCorruptElapsedAttachment(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "data:elapsed"
+	now := time.Now()
+	expiry := now.Add(-time.Second).UTC()
+	payload := bytes.Repeat([]byte{7}, 8192)
+	value := &pb.Vertex{Key: key, Expiration: timestamppb.New(expiry), Value: &pb.Vertex_Bytes{Bytes: payload}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		writer := &corruptVertexAttachmentWriter{Writer: w, payload: payload}
+		if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[*pb.Vertex]{Value: value, Expiration: expiry}); err != nil {
+			return err
+		}
+		if !writer.corrupted {
+			t.Fatal("the fixture never wrote a corrupt Vertex attachment")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		budget := vertexMaterialization{reserve: func(uint64) error { return nil }}
+		read := graphRead{cut: view, rows: rows, now: now}
+		if result, found, err := budget.fetch(ctx, read, key); result != nil || found || connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Fatalf("admitted expired Vertex bypassed attachment validation: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type corruptVertexAttachmentWriter struct {
+	graphstore.Writer
+	payload   []byte
+	corrupted bool
+}
+
+func (w *corruptVertexAttachmentWriter) Put(key, value []byte) {
+	if i := bytes.Index(value, w.payload); i >= 0 {
+		// Keep the exact key and byte length without updating its header.
+		value = bytes.Clone(value)
+		value[i] ^= 1
+		w.corrupted = true
+	}
+	w.Writer.Put(key, value)
+}
+
+func TestVertexPageMaterializationCountsOnlyRetainedRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"data:a", "data:b", "data:c", "data:d"}
+	expired := time.Unix(1, 0).UTC()
+	sizes := make([]uint64, len(keys))
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i, key := range keys {
+			value := &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{byte(i)}, 64<<10)}}
+			vertex := graphstore.Vertex[*pb.Vertex]{Value: value}
+			if i == 1 {
+				vertex.Expiration = expired
+				value.Expiration = timestamppb.New(expired)
+			}
+			sizes[i] = uint64(1 + proto.Size(value))
+			if err := rows.PutVertex(w, gen, key, vertex); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const base = uint64(vertexPositionBytes)
+	var want = []uint64{base}
+	retained := base
+	for i, key := range keys {
+		shell := base + uint64(len(key))
+		scratch := vertexFetchFactor * (uint64(len(key)) + sizes[i])
+		if i == 0 || i == 2 {
+			retained += shell + vertexRetainedFactor*sizes[i]
+		} else {
+			scratch += shell
+		}
+		want = append(want, retained+scratch)
+	}
+	want = append(want, retained+64*uint64(len(keys[2])+32)) // final cursor
+	var requests []uint64
+	ctx = rpcwire.WithResponseMaterialization(ctx, func(request uint64) error {
+		requests = append(requests, request)
+		return nil
+	})
+	executor := NewExecutor(nil)
+	executor.runtime = &ServingRuntime{tarp: &tarpRelay{db: db}}
+	response, err := executor.ScanVertices(ctx, &pb.ScanVerticesRequest{Prefix: "data:", Limit: 2})
+	actual := response.GetVertices()
+	if err != nil || len(actual) != 2 || actual[0].GetKey() != keys[0] || actual[1].GetKey() != keys[2] {
+		t.Fatalf("Scan = %v, %v", response, err)
+	}
+	cursor, err := decodeCursor(response.GetNextCursor())
+	if err != nil || cursor.LastKey != keys[2] {
+		t.Fatalf("cursor = %v, %v", cursor, err)
+	}
+	if !slices.Equal(requests, want) {
+		t.Fatalf("retained and scratch charges = %v, want %v", requests, want)
+	}
+}
+
+func TestVertexPageMaterializationValidatesDiscardedAttachments(t *testing.T) {
+	for _, fixture := range []struct {
+		name      string
+		expires   time.Time
+		malformed bool
+	}{
+		{name: "ElapsedBeforeCompletion", expires: time.Unix(1, 0).UTC()},
+		{name: "LiveLookAhead"},
+		{name: "LiveLookAheadMalformedValue", malformed: true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			const first, bad = "data:a", "data:b"
+			payload := bytes.Repeat([]byte{7}, 8192)
+			value := &pb.Vertex{Key: bad, Value: &pb.Vertex_Bytes{Bytes: payload}}
+			if !fixture.expires.IsZero() {
+				value.Expiration = timestamppb.New(fixture.expires)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				if err := rows.PutVertex(w, gen, first, graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: first}}); err != nil {
+					return err
+				}
+				if fixture.malformed {
+					raw, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+					if err != nil {
+						return err
+					}
+					// Valid LGS4 pair with a malformed Lantern protobuf.
+					return raw.PutVertex(w, gen, bad, graphstore.Vertex[[]byte]{Value: []byte{1, 0xff}})
+				}
+				corrupt := &corruptVertexAttachmentWriter{Writer: w, payload: payload}
+				if err := rows.PutVertex(corrupt, gen, bad, graphstore.Vertex[*pb.Vertex]{Value: value, Expiration: fixture.expires}); err != nil {
+					return err
+				}
+				if !corrupt.corrupted {
+					t.Fatal("the fixture never wrote a corrupt Vertex attachment")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			executor := NewExecutor(nil)
+			executor.runtime = &ServingRuntime{tarp: &tarpRelay{db: db}}
+			ctx = rpcwire.WithResponseMaterialization(ctx, func(uint64) error { return nil })
+			request := &pb.ScanVerticesRequest{Prefix: "data:", Limit: 1}
+			if response, err := executor.ScanVertices(ctx, request); response != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("corrupt attachment produced a partial page or wrong status: %t/%v", response != nil, err)
+			}
+			calls := 0
+			refused := connect.NewError(connect.CodeResourceExhausted, errors.New("no room for the second attachment"))
+			limited := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+				calls++
+				if calls == 3 { // response shell, first row, then the second header
+					return refused
+				}
+				return nil
+			})
+			if response, err := executor.ScanVertices(limited, request); response != nil || err != refused {
+				t.Fatalf("refusal competed with attachment validation: %t/%v", response != nil, err)
+			}
+			if response, err := executor.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "data:", Limit: 1}); err != nil || !slices.Equal(response.GetKeys(), []string{first}) {
+				t.Fatalf("keys-only scan read the attachment: %v/%v", response, err)
+			}
+		})
+	}
+}

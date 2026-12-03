@@ -1,6 +1,6 @@
 //go:build !darwin && !linux && !windows
 
-package mutationlog
+package filewal
 
 import (
 	"errors"

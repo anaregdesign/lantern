@@ -1563,14 +1563,14 @@ func TestReceiptStorageSnapshotKeepsSparseProjection(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
-			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, sizedReceiptVertexCodec{})
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			// A second wall-clock sample would reject the finite archived row.
 			at := time.Unix(200_000_000, 0).UTC()
 			deadline := at.Add(time.Hour)
-			large := strings.Repeat("r", maxOmittedReceiptVertexPayload+1)
+			large := strings.Repeat("r", 16<<10)
 			stamp := hlc.Timestamp{WallNs: at.UnixNano(), NodeID: node}
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				return errors.Join(rows.MarkSourceOrder(w, gen), rows.PutVertex(w, gen, "old", graphstore.Vertex[string]{Value: large, HLC: stamp}))
@@ -1674,8 +1674,8 @@ func TestReceiptStorageSnapshotKeepsSparseProjection(t *testing.T) {
 			denied := errors.New("test: Receipt selector refused")
 			err = target.Publish(ctx, func(_, _ uint64, _ *tarp.Snapshot) error { return denied })
 			abort()
-			if _, found := live.storage.largeVertexDescriptors["old"]; !errors.Is(err, denied) || !found || len(live.storage.largeVertexDescriptors) != 1 {
-				t.Fatalf("rejected selector changed old oversized slot: %v / %v", err, live.storage.largeVertexDescriptors)
+			if !errors.Is(err, denied) || live.VertexCount() != 1 || live.vertices.Count() != 0 {
+				t.Fatalf("rejected selector changed old Receipt projection: %v, count=%d, resident=%d", err, live.VertexCount(), live.vertices.Count())
 			}
 			abort, commit := begin()
 			defer abort()
@@ -1687,10 +1687,8 @@ func TestReceiptStorageSnapshotKeepsSparseProjection(t *testing.T) {
 			}
 			check := func(graph *GraphCache[string, string]) {
 				t.Helper()
-				_, retained := graph.storage.largeVertexDescriptors["large"]
-				if graph.VertexCount() != 2 || graph.vertices.Count() != 1 || graph.EdgeCount() != 0 ||
-					!retained || len(graph.storage.largeVertexDescriptors) != 1 || graph.VertexHLCCount() != 0 {
-					t.Fatalf("Receipt projection counts: applied=%d resident=%d edges=%d retained=%v clocks=%d", graph.VertexCount(), graph.vertices.Count(), graph.EdgeCount(), graph.storage.largeVertexDescriptors, graph.VertexHLCCount())
+				if graph.VertexCount() != 2 || graph.vertices.Count() != 0 || graph.EdgeCount() != 0 || graph.VertexHLCCount() != 0 {
+					t.Fatalf("Receipt projection counts: applied=%d resident=%d edges=%d clocks=%d", graph.VertexCount(), graph.vertices.Count(), graph.EdgeCount(), graph.VertexHLCCount())
 				}
 				values := make(map[string]string)
 				graph.mu.RLock()

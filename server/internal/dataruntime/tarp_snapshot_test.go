@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -57,13 +59,17 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	}
 	target := prepared.projection.target
 	defer target.Abort()
+	defer prepared.origins.seal.closeRecovery()
+	owner := &rt.tarp.recoveryOrigins
+	priorWitness := rt.tarp.acknowledgedOrigins.Load()
 	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
 		w.Put(tarpOriginKey(gen, peer), encodeTarpOrigin(4, stamp))
 		return nil
 	}); !errors.Is(err, graphstore.ErrGenerationServiceSealed) {
 		t.Fatalf("changed the prepared Snapshot's Origin row: %v", err)
 	}
-	prepared.origins.seal = tarpSealedOrigins{}
+	originalSeal := prepared.origins.seal.rows
+	prepared.origins.seal.rows = graphstore.GenerationServiceSeal{}
 	var denied *mutationlog.DefiniteWALAbort
 	s.replicationCutMu.Lock()
 	_, err = s.publishTarpGraphSnapshot(ctx, prepared, func() error { return nil })
@@ -92,6 +98,79 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if owned, seq, err := owner.point(ctx, priorWitness, peer); !owned || seq != 1 || err != nil {
+		t.Fatalf("refused selector changed its acknowledged recovery image: %t/%d/%v", owned, seq, err)
+	}
+	prepared.origins.seal.rows = originalSeal
+	s.replicationCutMu.Lock()
+	_, err = s.publishTarpGraphSnapshot(ctx, prepared, func() error { return nil })
+	s.replicationCutMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := rt.tarp.acknowledgedOrigins.Load()
+	if owned, seq, err := owner.point(ctx, selected, peer); !owned || seq != 3 || err != nil {
+		t.Fatalf("selected GraphOnly recovery image = %t/%d/%v", owned, seq, err)
+	}
+	if owned, _, _ := owner.point(ctx, priorWitness, peer); owned {
+		t.Fatal("selected GraphOnly recovery owner can still advertise the old relay witness")
+	}
+	if row, err := pinned.origin(ctx, peer); err != nil || row != (originRow{seq: 1, hlc: priorStamp}) {
+		t.Fatalf("selected recovery image changed the retained old pin: %+v/%v", row, err)
+	}
+}
+
+func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
+	ctx := t.Context()
+	rt := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1, keyspace.Version)
+	executor := rt.Executor()
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{0x42}
+	before, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = before.Close() }()
+	old := executor.publishedOriginsOn(before)
+	finish, err := executor.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = finish(false) }()
+	if err := executor.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): 2}, rt.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := executor.prepareTarpGraphSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.projection.target.Abort()
+	defer prepared.origins.seal.closeRecovery()
+	publish := func() error {
+		executor.replicationCutMu.Lock()
+		defer executor.replicationCutMu.Unlock()
+		_, err := executor.publishTarpGraphSnapshot(ctx, prepared, func() error { return nil })
+		return err
+	}
+	image := prepared.origins.seal.recovery
+	prepared.origins.seal.recovery = nil
+	refused := publish()
+	prepared.origins.seal.recovery = image
+	if connect.CodeOf(refused) != connect.CodeUnavailable || rt.GraphStore().CommittedRevision() != before.Revision ||
+		requireCommittedOriginSequence(t, executor, peer) != 0 {
+		t.Fatalf("selector advanced without the prepared recovery image: %v", refused)
+	}
+	if err := publish(); err != nil {
+		t.Fatal(err)
+	}
+	if executor.origins.m != nil || requireCommittedOriginSequence(t, executor, peer) != 2 {
+		t.Fatal("selected Origin was not served from the certified cut")
+	}
+	if prior, err := old.origin(ctx, peer); err != nil || prior.seq != 0 {
+		t.Fatalf("selector changed the old pinned Origin: %+v/%v", prior, err)
 	}
 }
 

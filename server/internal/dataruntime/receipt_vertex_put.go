@@ -387,7 +387,7 @@ func (c *receiptCoordinator) commitVertexPut(
 	}
 	graphTx, err := begin(ctx, items, ts, call.IfAbsent, s.vertexWriteAdmission(ctx, items, s.namespaceFormat != ""))
 	if err != nil {
-		return nil, searchIndexWriteError(err)
+		return nil, localVertexStageWriteError(err)
 	}
 	pub.graph = graphTx
 	result := graphTx.Result()
@@ -474,7 +474,7 @@ func (c *receiptCoordinator) commitReplicatedVertexPut(
 	}
 	graphTx, err := begin(ctx, items, ts)
 	if err != nil {
-		return searchIndexWriteError(err)
+		return localVertexStageWriteError(err)
 	}
 	pub.graph = graphTx
 	accepted, err := normalizedVertexPutAccepted(items, graphTx.Result().Outcomes, indexes)

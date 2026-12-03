@@ -188,7 +188,13 @@ func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView
 		return nil, err
 	}
 	// A true incoming graph replacement omitted the local Search source.
-	// Initialize a new epoch from the currently committed Graph relay.
+	// Initialize a new epoch from the currently committed Graph relay. Borrow
+	// the same admission as base selection because this advances Graph revision.
+	release, err := w.relay.diskSearch.holdAdmission(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if err := w.relay.ensureTarpSearchSource(ctx); err != nil {
 		return nil, err
 	}
@@ -214,7 +220,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			w.advanceRetry = nil
 			slog.Info("Tarp Search resumed committed advance", "base_id", retry.after.ID,
 				"previous_sequence", retry.before.Source.Sequence, "selected_sequence", retry.after.Source.Sequence)
-			return reclaimTarpSearchChanges(ctx, w.relay.db, retry.after)
+			return w.relay.diskSearch.reclaimChanges(ctx, w.relay.db, retry.after)
 		}
 		if ctx.Err() != nil || errors.Is(err, tarp.ErrUnhealthy) ||
 			(!errors.Is(err, errTarpSearchCut) && !errors.Is(err, search.ErrBudgetExceeded)) {
@@ -258,16 +264,19 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if certified && reader.badBase.Load() == selected {
 		reader.base.CompareAndSwap(selected, nil)
 		reader.badBase.CompareAndSwap(selected, nil)
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	if !certified {
 		reader.base.Store(nil)
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
+	// The incremental publisher will admit its own cut. Do not retain
+	// this view while waiting for mutation admission or the Graph writer.
+	_ = view.Close()
 	if input.changeCut.first <= ref.Source.Sequence {
 		// Reclamation may have stopped at the previous attempt deadline.
 		// Retry it even if no new graph change or deadline will advance B.
-		if err := reclaimTarpSearchChanges(ctx, w.relay.db, ref); err != nil {
+		if err := reader.reclaimChanges(ctx, w.relay.db, ref); err != nil {
 			return err
 		}
 	}
@@ -278,7 +287,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	}
 	if err == nil {
 		if published.ID != 0 {
-			if err := reclaimTarpSearchChanges(ctx, w.relay.db, published); err != nil {
+			if err := reader.reclaimChanges(ctx, w.relay.db, published); err != nil {
 				return err
 			}
 		}
@@ -290,13 +299,41 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	// The same immutable base cannot advance through a suffix exceeding
 	// these work limits. Rebuild from the bounded Graph stream instead.
 	if errors.Is(err, search.ErrBudgetExceeded) || errors.Is(err, errTarpSearchCut) {
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		return w.rebuildSelected(rebuildCtx, ref)
 	}
 	if _, openErr := search.OpenDiskIndex(ctx, derived, ref.ID, ref.Source, w.config.analyzer, w.config.scorer, w.config.options...); isDerivedSearchFault(openErr) {
-		reader.base.Store(nil)
-		return w.rebuild(rebuildCtx, input, ref.ID)
+		reader.base.CompareAndSwap(selected, nil)
+		return w.rebuildSelected(rebuildCtx, ref)
 	}
 	return err
+}
+
+// An advance can fail after a new Graph revision is selected. Rebuild from
+// a fresh immutable cut only if it still names the base whose advance failed.
+func (w *tarpSearchRefresh) rebuildSelected(ctx context.Context, expected tarpSearchBaseRef) error {
+	view, err := w.relay.db.Read()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = view.Close() }()
+	ref, err := readTarpSearchBaseRef(ctx, view)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return errTarpSearchCut
+	}
+	if err != nil {
+		return err
+	}
+	if ref.ID != expected.ID || !sameTarpDiskSource(ref.Source, expected.Source) {
+		return errTarpSearchCut
+	}
+	input, err := captureTarpDiskSearchInput(ctx, view, w.config.corpus, w.config.fingerprint, time.Now(), w.config.project)
+	if err != nil {
+		return err
+	}
+	if input.source.Epoch != ref.Source.Epoch {
+		return errTarpSearchCut
+	}
+	return w.rebuild(ctx, view, input, ref.ID)
 }
 
 func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearchAdvanceSelection) error {
@@ -381,7 +418,7 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 	return nil
 }
 
-func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInput, selectedID uint64) error {
+func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadView, input tarpDiskSearchInput, selectedID uint64) error {
 	if w.pending != 0 {
 		// Preserve a finite amount of staging after ambiguous selection or
 		// retirement. Do not allocate another generation until it is resolved.
@@ -393,7 +430,11 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInp
 		return err
 	}
 	w.pending = id
-	if err := input.build(ctx, derived, id, w.config.analyzer, w.config.options...); err != nil {
+	err = input.build(ctx, derived, id, w.config.analyzer, w.config.options...)
+	// The build has consumed its source. Selector admission can wait, and
+	// selection verifies the sealed base against the current Graph writer cut.
+	_ = view.Close()
+	if err != nil {
 		return err
 	}
 	reader := w.relay.diskSearch
@@ -413,5 +454,5 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInp
 	}); err != nil {
 		return err
 	}
-	return reclaimTarpSearchChanges(ctx, w.relay.db, ref)
+	return reader.reclaimChanges(ctx, w.relay.db, ref)
 }

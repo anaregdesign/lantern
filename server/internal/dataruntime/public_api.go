@@ -167,6 +167,9 @@ func (p *PublicAPI) BackupSnapshot(ctx context.Context, request *pb.BackupSnapsh
 	if s.namespaceFormat == "" {
 		return s.BackupSnapshot(ctx, request, stream)
 	}
+	if db := s.runtime.GraphStore(); db != nil {
+		return s.backupStoredGraph(ctx, db, storedBackupPrefix{text: request.GetVertexPrefix(), logical: true}, dataBackupSender{ctx: ctx, service: s, next: stream})
+	}
 	mapped, _, err := s.mapDataRequest(request)
 	if err != nil {
 		return err

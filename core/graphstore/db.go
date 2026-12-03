@@ -25,7 +25,7 @@ var (
 )
 
 const manifestKey = "H"
-const manifestFormat = "LGS3"
+const manifestFormat = "LGS4"
 
 const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
 
@@ -218,15 +218,28 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
 	db.pinMu.Lock()
 	observation.GraphPinnedGenerations = uint64(len(db.pins))
-	var oldest time.Time
-	for _, pin := range db.pins {
+	var oldest, oldestRetired time.Time
+	for generation, pin := range db.pins {
 		observation.GraphReadViews += uint64(pin.count)
 		if oldest.IsZero() || pin.since.Before(oldest) {
 			oldest = pin.since
 		}
+		// The acknowledged lineage advances only on successful publication.
+		// Reads may already see the candidate during a selector commit.
+		if generation < db.lineage {
+			observation.GraphRetiredReadViews += uint64(pin.count)
+			observation.GraphRetiredPinnedGenerations++
+			if oldestRetired.IsZero() || pin.since.Before(oldestRetired) {
+				oldestRetired = pin.since
+			}
+		}
 	}
+	now := time.Now()
 	if !oldest.IsZero() {
-		observation.GraphOldestPinnedGenerationAge = time.Since(oldest)
+		observation.GraphOldestPinnedGenerationAge = now.Sub(oldest)
+	}
+	if !oldestRetired.IsZero() {
+		observation.GraphOldestRetiredPinAge = now.Sub(oldestRetired)
 	}
 	db.pinMu.Unlock()
 	return observation

@@ -212,6 +212,8 @@ health metrics to track readiness.
 | `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
 | `lantern_tarp_graph_read_views` / `lantern_tarp_graph_pinned_generations` | gauge | Open GraphStore read views and their distinct physical generations, including older selected cuts. Only the graph store exports these gauges. |
 | `lantern_tarp_graph_oldest_pinned_generation_age_seconds` | gauge | Seconds since the oldest continuously pinned physical graph generation acquired its first view. Closing some of that generation's views leaves its age running. Zero when no graph views are open. |
+| `lantern_tarp_graph_retired_read_views` / `lantern_tarp_graph_retired_pinned_generations` | gauge | Open GraphStore read views and distinct pinned physical generations older than the last acknowledged selection. Counts update on selection and view release, even before reclamation runs. |
+| `lantern_tarp_graph_oldest_retired_pin_age_seconds` | gauge | Seconds since the oldest continuously pinned retired graph generation acquired its first view. Zero when no retired generation is pinned. |
 | `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
 
 Each scrape reads one engine snapshot and the latest cleaner observation per

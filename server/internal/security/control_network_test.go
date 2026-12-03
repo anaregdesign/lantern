@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 func TestS3AOwnerExplicitResumeFamiliesAndFloors(t *testing.T) {
@@ -390,7 +390,7 @@ func TestS3AIndependentOwnerClosePanicMustReleaseMAndSigner(t *testing.T) {
 		t.Error("SAFETY: terminal outer Close retained the TLS private signer")
 	}
 	for _, path := range []string{n.configs[1].Membership.Path, n.configs[1].Participant.PPath, n.configs[1].Participant.BPath} {
-		lease, err := mutationlog.AcquireFileWALLease(path)
+		lease, err := filewal.AcquireFileWALLease(path)
 		if err != nil {
 			t.Errorf("SAFETY: terminal Close stranded ownership at %s: %v", path, err)
 			continue
@@ -481,7 +481,7 @@ func TestS3AOwnerCloseRetainsCombinedErrors(t *testing.T) {
 		t.Fatal("failed close retained a signing key")
 	}
 	for _, path := range []string{n.configs[1].Membership.Path, n.configs[1].Participant.PPath, n.configs[1].Participant.BPath} {
-		lease, err := mutationlog.AcquireFileWALLease(path)
+		lease, err := filewal.AcquireFileWALLease(path)
 		if err != nil {
 			t.Fatal("failed close retained native ownership", path, err)
 		}

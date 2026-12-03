@@ -168,9 +168,13 @@ func (c *receiptCoordinator) commitVertexDelete(
 		return nil, rpcwire.ContextError(err)
 	}
 	pub.releaseSearch = releaseSearch
-	graphTx, err := c.cache.BeginVertexDeleteContext(ctx, keys, ts, expiration)
+	begin := c.cache.BeginVertexDeleteContext
+	if s.cleanStoredGraphLocked() == c.cache && c.cache.UsesSettledUnprojectedEdgeHeaders() {
+		begin = c.cache.BeginStoredVertexDeleteContext
+	}
+	graphTx, err := begin(ctx, keys, ts, expiration)
 	if err != nil {
-		return nil, searchIndexWriteError(err)
+		return nil, localVertexStageWriteError(err)
 	}
 	pub.graph = graphTx
 	result := graphTx.Result()
@@ -263,7 +267,7 @@ func (c *receiptCoordinator) commitReplicatedVertexDelete(
 	}
 	graphTx, err := begin(ctx, e.OriginalKeys, ts, e.TombstoneExpiration)
 	if err != nil {
-		return searchIndexWriteError(err)
+		return localVertexStageWriteError(err)
 	}
 	pub.graph = graphTx
 	result := graphTx.Result()

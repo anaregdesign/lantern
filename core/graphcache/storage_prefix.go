@@ -57,7 +57,11 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 		causal = &stamp
 	}
 	now := c.applicationTime()
-	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight, false)
+	omission := vertexOmissionIsolated
+	if c.storage.receiptVertexHeaders && c.usesSettledUnprojectedEdgeHeadersLocked() {
+		omission = vertexOmissionReceiptTopology
+	}
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight, omission)
 	if err != nil || len(plan.keys) == 0 {
 		return nil, nil, err
 	}
@@ -69,6 +73,10 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 	}
 	before := make(map[S]storedVertexBefore, len(plan.keys))
 	for _, key := range plan.keys {
+		if checked, ok := plan.checkedOmissions[key]; ok {
+			before[key] = checked
+			continue
+		}
 		row := owner.before[key].preimage
 		_, _, resident, _ := c.vertices.PeekResident(key)
 		row.omitted = !resident
@@ -78,6 +86,7 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 	if err != nil {
 		return nil, nil, err
 	}
+	stage.bindCheckedVertexPreimages(stage.keys, before, owner.lineage)
 	outcomes, indexes := c.planExactVertexDeleteLocked(plan.keys, stamp, before, causal == nil, now)
 	if len(indexes) != len(plan.keys) {
 		return nil, nil, graphstore.ErrInvalidRow
@@ -102,7 +111,7 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *StoredVertexAbsence[S, T], bool, error) {
-	return c.tryOwnedPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, false)
+	return c.tryOwnedPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, vertexOmissionIsolated)
 }
 
 // TryGraphOnlyPrefixDelete can acquire permanent connected preimages under
@@ -111,11 +120,11 @@ func (c *GraphCache[S, T]) TryOwnedPrefixDelete(
 func (c *GraphCache[S, T]) TryGraphOnlyPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *StoredVertexAbsence[S, T], bool, error) {
-	return c.tryOwnedPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, true)
+	return c.tryOwnedPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, vertexOmissionPermanentConnected)
 }
 
 func (c *GraphCache[S, T]) tryOwnedPrefixDelete(
-	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error, cleanConnected bool,
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error, omission vertexOmissionScope,
 ) ([]S, *StoredVertexAbsence[S, T], bool, error) {
 	if preflight == nil || limit == 0 {
 		return nil, nil, false, errors.New("graphcache: stored prefix delete requires preflight and a positive limit")
@@ -139,7 +148,7 @@ func (c *GraphCache[S, T]) tryOwnedPrefixDelete(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, true, err
 	}
-	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, time.Now(), causal, preflight, cleanConnected)
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, time.Now(), causal, preflight, omission)
 	if err != nil {
 		return nil, nil, true, err
 	}
@@ -167,7 +176,12 @@ func (c *GraphCache[S, T]) tryOwnedPrefixDelete(
 	return plan.keys, owner, true, nil
 }
 
-func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, causal *hlc.Timestamp, preflight func([]S) error, cleanConnected bool) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
+func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, causal *hlc.Timestamp, preflight func([]S) error, omission vertexOmissionScope) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
+	if omission == vertexOmissionReceiptTopology {
+		incidence := &c.storage.pendingProtectedIncidence
+		incidence.mu.RLock()
+		defer incidence.mu.RUnlock()
+	}
 	view, err := c.storage.read()
 	if err != nil {
 		return storedPrefixDeletePlan[S]{}, nil, c.storage.fence(err)
@@ -214,6 +228,9 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 	if err := checkVertexPrefixDelete(ctx, plan.keys, preflight); err != nil || len(plan.keys) == 0 {
 		return plan, nil, err
 	}
+	if omission == vertexOmissionReceiptTopology && len(omitted) != 0 {
+		plan.checkedOmissions = make(map[S]storedVertexBefore, len(omitted))
+	}
 	matches := func(key S, before storedVertexBefore) error {
 		if !before.present || !cache.IsLiveAt(before.meta.Expiration, now) || before.barrier.HLC != plan.barriers[key] ||
 			causal != nil && !equalStoredVertexFloor(before.tombstone, plan.tombstones[key]) ||
@@ -221,11 +238,19 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 			return graphstore.ErrInvalidRow
 		}
 		if i, absent := omitted[key]; absent {
-			if !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
+			if omission == vertexOmissionReceiptTopology {
+				// Durable-only Edges can have no dictionary entry. Prove the
+				// actual incidence and keep the header/degree for the writer.
+				checked, err := c.readReceiptTopologyVertexPreimageLocked(ctx, view, key, before, true)
+				if err != nil {
+					return err
+				}
+				plan.checkedOmissions[key] = checked
+			} else if !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, c.storage.omitsFiniteIsolatedVertices) {
 				if !c.isGraphOnlyPermanentConnectedVertexLocked(key, before.meta.Expiration) {
 					return graphstore.ErrInvalidRow
 				}
-				if !cleanConnected || !c.canProveCleanConnectedVertexLocked() {
+				if omission != vertexOmissionPermanentConnected || !c.canProveCleanConnectedVertexLocked() {
 					return ErrStoredVertexPutPreimage
 				}
 				// The exact absence owner already checked the full primary
@@ -296,13 +321,14 @@ func (c *GraphCache[S, T]) storedPrefixDeleteEnabledLocked(requested bool) bool 
 }
 
 type storedPrefixDeletePlan[S comparable] struct {
-	keys          []S
-	coldClocked   []bool // Aligned with keys, in the disjoint range scan order.
-	barriers      map[S]hlc.Timestamp
-	tombstones    map[S]graphstore.Floor
-	newIdentities int
-	omittedCount  int
-	hadCandidates bool
+	keys             []S
+	coldClocked      []bool // Aligned with keys, in the disjoint range scan order.
+	barriers         map[S]hlc.Timestamp
+	tombstones       map[S]graphstore.Floor
+	checkedOmissions map[S]storedVertexBefore
+	newIdentities    int
+	omittedCount     int
+	hadCandidates    bool
 }
 
 // Scan only admitted metadata ranges, with one wall sample for TTL and

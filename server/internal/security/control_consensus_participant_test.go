@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 func (o *s2cParticipant) ReadLocalCut() (*S1ApplyState, s2LocalReceipt, error) {
@@ -228,7 +228,7 @@ func TestS2CParticipantClosePanicStillReleasesBothFamilies(t *testing.T) {
 		t.Fatal("panic did not poison composite", e)
 	}
 	for _, path := range []string{c.PPath, c.BPath} {
-		lease, e := mutationlog.AcquireFileWALLease(path)
+		lease, e := filewal.AcquireFileWALLease(path)
 		if e != nil {
 			t.Fatal("panic stranded family lease", e)
 		}

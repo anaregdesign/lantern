@@ -273,9 +273,9 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
-			rt, s := openTarpTestRuntime(t, dir, 1)
+			rt, s := openNamespacedStoredPrefixRuntime(t, dir)
 			for _, key := range []string{"trimmed", "retained"} {
-				if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+				if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -756,5 +756,54 @@ func TestTarpRemoteGapAndDuplicateAcrossRestart(t *testing.T) {
 		if _, err := s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: k}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestNamespacedTarpReopensCertifiedOriginsWithoutResidentProjection(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	first, other := hlc.NodeID{0x31}, hlc.NodeID{0x32}
+	put := func(id hlc.NodeID, seq uint64) {
+		t.Helper()
+		stamp := runtime.clock.Now().WallNs
+		m := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: id[:], Seq: seq, Hlc: newHLC(stamp, id), Op: &pb.MutationOp{
+			Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: keyspace.DataPrefix + hex.EncodeToString(id[:])}}},
+		}}
+		if err := executor.ApplyMutation(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(first, 1)
+	put(other, 1)
+	put(first, 2)
+	want, err := executor.CommittedOriginStates(ctx)
+	if err != nil || len(want) != 2 || executor.origins.m != nil {
+		t.Fatalf("namespaced Origin custody = %v/%v, resident=%v", want, err, executor.origins.m)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	got, err := executor.CommittedOriginStates(ctx)
+	if err != nil || !slices.Equal(got, want) || executor.origins.m != nil {
+		t.Fatalf("reopened namespaced frontier = %v/%v, resident=%v", got, err, executor.origins.m)
+	}
+	seq, err := executor.CommittedOriginSequence(ctx, first)
+	if err != nil || seq != 2 {
+		t.Fatalf("checked point after reopen = %d/%v", seq, err)
+	}
+	image := &runtime.tarp.recoveryOrigins
+	image.mu.Lock()
+	truncateErr := image.base.file.Truncate(0)
+	image.mu.Unlock()
+	if truncateErr != nil {
+		t.Fatal(truncateErr)
+	}
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "must-stay-absent"}}); err == nil {
+		t.Fatal("source write succeeded without ready Origin recovery evidence")
+	}
+	if _, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "must-stay-absent"}); err == nil || executor.LocalSeq(runtime.NodeID()) != 0 {
+		t.Fatalf("refused recovery admission exposed a graph or origin effect: %v", err)
 	}
 }

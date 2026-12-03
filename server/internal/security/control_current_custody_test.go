@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 // These are filesystem/lifecycle tests, not native time qualification. Their
@@ -104,7 +104,7 @@ func TestCurrentCustodyOrderlyCyclesAndLease(t *testing.T) {
 		// Each family has completed close before either final checkpoint write;
 		// the outer custody lease still excludes a competing startup.
 		for _, path := range []string{p.config.Membership.Path, p.config.Participant.PPath, p.config.Participant.BPath} {
-			lease, err := mutationlog.AcquireFileWALLease(path)
+			lease, err := filewal.AcquireFileWALLease(path)
 			if err != nil {
 				return nil, err
 			}
@@ -112,7 +112,7 @@ func TestCurrentCustodyOrderlyCyclesAndLease(t *testing.T) {
 				return nil, err
 			}
 		}
-		if lease, err := mutationlog.AcquireFileWALLease(p.floors + ".state"); err == nil {
+		if lease, err := filewal.AcquireFileWALLease(p.floors + ".state"); err == nil {
 			_ = lease.Close()
 			return nil, errors.New("custody lease released before final publication")
 		}
@@ -511,7 +511,7 @@ func TestCurrentCustodyAbortAndNativeCloseFailuresNeverPublishClean(t *testing.T
 				t.Fatal("failed cleanup published floors", err)
 			}
 			for _, path := range []string{p.floors + ".state", p.config.Membership.Path, p.config.Participant.PPath, p.config.Participant.BPath} {
-				lease, err := mutationlog.AcquireFileWALLease(path)
+				lease, err := filewal.AcquireFileWALLease(path)
 				if err != nil {
 					t.Fatal("failure stranded native ownership", path, err)
 				}

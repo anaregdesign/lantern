@@ -205,7 +205,7 @@ func Descriptions() map[string]string { return maps.Clone(descriptions) }
 var descriptions = map[string]string{
 	AuthMode.Key():                  "Authentication mode: off (default) or oidc. OFF has anonymous data and unavailable security management; complete OIDC configuration enables Role-only RBAC. Empty/unknown modes, partial trust settings and retired authentication options fail startup.",
 	Port.Key():                      "TCP port of the primary Connect listener (h2c without TLS, HTTPS when TLS is configured).",
-	MaxRecvMsgBytes.Key():           "Maximum accepted request size per Protobuf message, enforced by every generated Connect handler (0 = unlimited); independent of replication response expansion.",
+	MaxRecvMsgBytes.Key():           "Maximum accepted request size per Protobuf message. OFF public Data routes use up to 64 MiB, including when set to 0. OIDC requires a finite positive setting. This setting is independent of replication response expansion.",
 	MaxSendMsgBytes.Key():           "Maximum produced response size per Protobuf message (0 = unlimited); certified before publication against both actual binary SubscribeResponse frames and maximal receiver-local receipt relays.",
 	MaxConcurrentStreams.Key():      "HTTP/2 max concurrent streams per connection (0 = unlimited).",
 	BackupSnapshotMaxLifetime.Key(): "Maximum lifetime of a stored public logical BackupSnapshot, including blocked writes (0s = no server-imposed lifetime).",
@@ -272,7 +272,7 @@ var descriptions = map[string]string{
 	SearchMaxPostingVisits.Key():     "Maximum posting entries inspected by one search.",
 	SearchMaxPositionVisits.Key():    "Maximum positional entries inspected by one search.",
 	SearchMaxExpirationVisits.Key():  "Maximum expired documents purged by one search attempt.",
-	SearchMaxInFlight.Key():          "Maximum concurrently executing searches; excess attempts fail immediately.",
+	SearchMaxInFlight.Key():          "Maximum concurrent fresh Search requests, including requests waiting for an active Snapshot or derived-index publication. Excess requests fail immediately. Cursor pages use retained session limits.",
 	SearchCursorTTLSeconds.Key():     "Lifetime of an endpoint-sticky bounded search session and its signed cursors.",
 	SearchMaxSessions.Key():          "Maximum live search pagination sessions retained by one endpoint; least-recently-used sessions are evicted.",
 	SearchMaxSessionHits.Key():       "Maximum ranked hits retained by one search session; must exceed LANTERN_SEARCH_MAX_LIMIT.",

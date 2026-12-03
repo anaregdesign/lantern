@@ -805,6 +805,8 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 			}
 			primary := runtime.Executor()
 			oldEndpoint := runtime.receipt.generation
+			priorWitness := runtime.tarp.acknowledgedOrigins.Load()
+			recovery := &runtime.tarp.recoveryOrigins
 			runtime.receipt.installFault = func(got receiptBaselineInstallFaultPoint) error {
 				if got == point {
 					return fmt.Errorf("injected %s crash", point)
@@ -820,6 +822,9 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				_ = primary.InstallReceiptBaseline(context.Background(), image.capture)
 			}()
 			if point == receiptBaselineAfterMarkerBeforePublish {
+				if owned, seq, err := recovery.point(t.Context(), priorWitness, image.origin); !owned || seq != 0 || err != nil {
+					t.Fatalf("interrupted marker changed the prior recovery image: %t/%d/%v", owned, seq, err)
+				}
 				if !primary.receiptCommitFaulted {
 					t.Fatal("interrupted marker publication did not fail-stop service")
 				}
@@ -839,6 +844,13 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 					t.Fatalf("interrupted Receipt baseline Origin sequence = %d, %v", seq, err)
 				}
 			} else {
+				selected := runtime.tarp.acknowledgedOrigins.Load()
+				if owned, seq, err := recovery.point(t.Context(), selected, image.origin); !owned || seq != 1 || err != nil {
+					t.Fatalf("published marker recovery image = %t/%d/%v", owned, seq, err)
+				}
+				if owned, _, _ := recovery.point(t.Context(), priorWitness, image.origin); owned {
+					t.Fatal("selected Receipt recovery owner still advertises the prior witness")
+				}
 				if _, ok := runtime.graph.GetVertex("baseline-searchable"); !ok {
 					t.Fatal("post-publication crash lost installed graph")
 				}
@@ -994,6 +1006,31 @@ func TestInstallReceiptBaselinePublishesCertifiedLocalOrigin(t *testing.T) {
 	}
 	config.BaselineCodec = image.codec
 	rt, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+	db := rt.GraphStore()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	oldKey := tarpServiceKey(old.Generation, tarpRelayManifest)
+	original, err := old.Snapshot.Get(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+		switch point {
+		case receiptBaselineAfterMarkerBeforePublish:
+			// The marker's prior Origin pin must still protect interruption.
+			if views := db.StorageObservation().GraphRetiredReadViews; views != 2 {
+				t.Errorf("retired views after marker = %d, want prior Origin and caller views", views)
+			}
+		case receiptBaselineAfterPublish:
+			if views := db.StorageObservation().GraphRetiredReadViews; views != 1 {
+				t.Errorf("retired views after publication = %d, want caller view only", views)
+			}
+		}
+		return nil
+	}
 	phantom := hlc.NodeID{0x86}
 	primary.origins.mu.Lock()
 	primary.origins.m[config.NodeID] = originRow{seq: ^uint64(0), hlc: local.LastHLC}
@@ -1001,6 +1038,21 @@ func TestInstallReceiptBaselinePublishesCertifiedLocalOrigin(t *testing.T) {
 	primary.origins.mu.Unlock()
 	if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := old.Snapshot.Get(oldKey); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("baseline selection changed the caller's pinned relay = %x, %v", got, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		_, err := view.Snapshot.Get(oldKey)
+		return err
+	}); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("retired relay still present in the selected store: %v", err)
 	}
 	if got := primary.LocalSeq(config.NodeID); got != 5 {
 		t.Fatalf("selected Receipt local sequence = %d, want 5", got)
@@ -1217,6 +1269,9 @@ func TestInstallReceiptBaselineCancellationBeforeMarkerRollsBackStages(t *testin
 	}
 	if runtime.receipt.generation != generation {
 		t.Fatal("canceled baseline install rotated generation")
+	}
+	if got := runtime.GraphStore().StorageObservation().GraphReadViews; got != 0 {
+		t.Fatalf("canceled baseline install retained %d read views", got)
 	}
 	if _, ok := runtime.graph.GetVertex("baseline-searchable"); ok {
 		t.Fatal("canceled baseline install published graph")

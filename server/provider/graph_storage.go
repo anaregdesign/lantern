@@ -83,7 +83,11 @@ func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptC
 		}
 		return dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, logOptions, stage, cacheConfig.namespaceFormat)
 	}
-	stage, err := dataruntime.RestoreReceiptStorage(ctx, graph, db)
+	restore := dataruntime.RestoreReceiptStorage
+	if cacheConfig.namespaceFormat != "" {
+		restore = dataruntime.RestoreNamespacedReceiptStorage
+	}
+	stage, err := restore(ctx, graph, db)
 	if err != nil {
 		return nil, err
 	}

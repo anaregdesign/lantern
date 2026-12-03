@@ -27,6 +27,7 @@ package mutationlog
 
 import (
 	"errors"
+	"iter"
 	"sync"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -292,8 +293,7 @@ func (l *Log) Evicted() uint64 {
 // RetainedEntries returns the ring's current entries in replica-local seq
 // order. With RetainedStore, Op is its compact immutable reference. Use
 // VisitRetained or SubscribeStream for original payloads. The returned slice
-// belongs to the caller. Subscribe admission uses this bounded view to determine
-// whether a portable per-origin cursor needs an already-evicted mutation.
+// belongs to the caller.
 func (l *Log) RetainedEntries() []Entry {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -302,6 +302,23 @@ func (l *Log) RetainedEntries() []Entry {
 		out[i] = l.ring[(l.head+i)%l.capacity]
 	}
 	return out
+}
+
+// RetainedReferences yields the retained ring in replica-local sequence order.
+// The iterator holds the Log read lock. It yields compact immutable references
+// with a RetainedStore and yields the original entries otherwise. The caller
+// must inspect the references synchronously without blocking or re-entering the
+// Log. Use RetainedEntries to project arbitrary payloads outside the lock.
+func (l *Log) RetainedReferences() iter.Seq[Entry] {
+	return func(yield func(Entry) bool) {
+		l.mu.RLock()
+		defer l.mu.RUnlock()
+		for i := range l.size {
+			if !yield(l.ring[(l.head+i)%l.capacity]) {
+				return
+			}
+		}
+	}
 }
 
 // Append assigns the next sequence number to op, persists the entry through

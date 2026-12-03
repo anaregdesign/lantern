@@ -34,16 +34,23 @@ type storedEdgeAppend[S comparable] struct {
 	protectedEndpoints   map[S]storedLogicalEndpoint
 	unprojected          map[EdgeKey[S]]edgeCausalPreimage
 	unprojectedEndpoints map[S]storedEdgeEndpointBefore
+
+	writeDormantEndpoints bool
 	// Only the first scoped implicit write checks the omitted endpoints.
 	// After acceptance its original Source-only owner needs no Vertex edit.
 	pendingEndpointPreimages map[S]storedLogicalEndpoint
 }
+
+// ErrStoredEdgeAddNeedsStagedEndpoints means a Source-only append plan
+// cannot revive an endpoint on an existing unprojected Edge.
+var ErrStoredEdgeAddNeedsStagedEndpoints = errors.New("graphcache: stored Edge Add requires a staged endpoint writer")
 
 type storedEdgeEndpointBefore struct {
 	meta            graphstore.VertexMetadata
 	present         bool
 	retainOmission  bool // The permanent connected endpoint needs no promotion.
 	promotionDegree *graphstore.TopologyDegree
+	receiptHeader   *graphstore.VertexHeader
 }
 
 func (b storedEdgeEndpointBefore) matches(meta graphstore.VertexMetadata, found bool) bool {
@@ -170,11 +177,20 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		}
 		prior, checked := vertexPreimages[key]
 		metadata, found := prior.meta, prior.present
+		receiptHeader := prior.receiptHeader
 		if !checked {
-			var err error
-			metadata, found, err = rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
-			if err != nil {
-				return false, err
+			if c.storage.receiptVertexHeaders && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
+				header, present, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+				if err != nil {
+					return false, err
+				}
+				metadata, found, receiptHeader = header.Metadata, present, &header
+			} else {
+				var err error
+				metadata, found, err = rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+				if err != nil {
+					return false, err
+				}
 			}
 		}
 		live := found && cache.IsLiveAt(metadata.Expiration, now)
@@ -186,7 +202,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			if endpointPreimages == nil {
 				endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 			}
-			endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found}
+			endpointPreimages[key] = storedEdgeEndpointBefore{meta: metadata, present: found, receiptHeader: receiptHeader}
 		}
 		return live, nil
 	}
@@ -318,14 +334,15 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	writeBuckets := buckets[:0]
 	var endpointPromotions map[S]storedEdgeEndpointBefore
 	var unprojectedEndpoints map[S]storedEdgeEndpointBefore
+	writeDormantEndpoints := false
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
 			continue
 		}
 		if key := bucket.plan.key; bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
-			// This path owns Sources only. An implicit Vertex change must
-			// have its own writer before it can share unprojected incidence.
+			// An implicit Vertex change on an unprojected Edge needs the
+			// staged endpoint writer. A Source-only plan cannot own it.
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
 				if _, checked := unprojectedEndpoints[endpoint]; checked {
 					continue
@@ -334,13 +351,29 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if err != nil {
 					return err
 				}
+				before := storedEdgeEndpointBefore{meta: meta, present: present}
 				if !present || !cache.IsLiveAt(meta.Expiration, now) {
-					return errStoredEdgeAddNeedsOwner
+					if !s.canWriteDormantEndpoints {
+						return errors.Join(errStoredEdgeAddNeedsOwner, ErrStoredEdgeAddNeedsStagedEndpoints)
+					}
+					if c.pendingVertexAbsenceLocked(endpoint) != nil {
+						return ErrStoredVertexAbsencePending
+					}
+					header, err := readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, endpoint, before)
+					if err != nil {
+						return err
+					}
+					before.receiptHeader = &header
+					if endpointPreimages == nil {
+						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
+					}
+					endpointPreimages[endpoint] = before
+					writeDormantEndpoints = true
 				}
 				if unprojectedEndpoints == nil {
 					unprojectedEndpoints = make(map[S]storedEdgeEndpointBefore)
 				}
-				unprojectedEndpoints[endpoint] = storedEdgeEndpointBefore{meta: meta, present: true}
+				unprojectedEndpoints[endpoint] = before
 			}
 		}
 		if bucket.create {
@@ -364,10 +397,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					}
 					continue
 				}
-				if vertexPreimages[endpoint].connected != nil {
-					// The mixed stage already proved the connected slot
-					// on this cut and will recheck it before writing. A
-					// new bucket does not need to materialize its endpoint.
+				prior := vertexPreimages[endpoint]
+				if prior.connected != nil || prior.physicalDegree != nil && prior.meta.Expiration.IsZero() {
+					// The mixed writer rechecks this permanent endpoint
+					// on the same lineage. Its new bucket can leave the
+					// descriptor omitted, including for first incidence.
 					continue
 				}
 				kind := c.appliedVertexSlotLocked(endpoint).kind
@@ -383,14 +417,15 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				// An omitted permanent endpoint can already be connected
-				// exclusively by durable headers. Its writer proof uses
-				// the original selected degree, independent of residency.
-				if c.storage.topologyRequired && c.retainDanglingEdgeHistory && kind == appliedVertexMissing &&
+				// Certified durable headers can own a permanent endpoint's
+				// incidence independently of the dangling-history policy.
+				// The writer must still prove the original selected degree.
+				settledTopology := c.usesSettledUnprojectedEdgeHeadersLocked()
+				if c.storage.topologyRequired && kind == appliedVertexMissing &&
 					before.present && before.meta.Expiration.IsZero() &&
-					(c.usesSettledUnprojectedEdgeHeadersLocked() || !c.isolatedVertexLocked(endpoint)) {
+					(settledTopology || c.retainDanglingEdgeHistory && !c.isolatedVertexLocked(endpoint)) {
 					prior := storedVertexBefore{meta: before.meta, present: true}
-					if _, _, err := c.readOmittedVertexLocked(ctx, view, endpoint, &prior, true); err != nil {
+					if _, err := c.readOmittedEndpointPreimageLocked(ctx, view, endpoint, &prior, true, nil, false); err != nil {
 						return err
 					}
 					degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, endpoint)
@@ -398,8 +433,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 						return err
 					}
 					before.promotionDegree = &degree
-					before.retainOmission = c.usesSettledUnprojectedEdgeHeadersLocked()
-				} else if err := c.checkStoredFirstBucketEndpointLocked(view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
+					before.retainOmission = settledTopology
+				} else if err := c.checkStoredFirstBucketEndpointLocked(ctx, view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {
@@ -435,7 +470,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	s.storedAppend = &storedEdgeAppend[S]{
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
 		appliedAt: now, buckets: writeBuckets, endpoints: endpoints, endpointPreimages: endpointPreimages, endpointPromotions: endpointPromotions,
-		protectedEndpoints: protectedEndpoints, unprojected: unprojected, unprojectedEndpoints: unprojectedEndpoints,
+		writeDormantEndpoints: writeDormantEndpoints,
+		protectedEndpoints:    protectedEndpoints, unprojected: unprojected, unprojectedEndpoints: unprojectedEndpoints,
 	}
 	s.results = results
 	return nil
@@ -683,6 +719,12 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
 			return err
 		}
 		before := s.storedAppend.endpointPreimages[key]
+		if before.receiptHeader != nil {
+			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
+				return s.cache.storage.fence(err)
+			}
+			continue
+		}
 		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
 		if err != nil {
 			return s.cache.storage.fence(err)
@@ -794,6 +836,12 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if before.receiptHeader != nil {
+			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
+				return store.fence(err)
+			}
+			continue
+		}
 		meta, found, err := rows.GetVertexMetadata(snap, gen, key)
 		if err != nil {
 			return store.fence(err)
@@ -823,7 +871,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 		if !before.matches(meta, found) {
 			return store.fence(fmt.Errorf("%w: promoted Edge endpoint changed before publication", graphstore.ErrInvalidRow))
 		}
-		if err := checkStoredPromotedEndpoint(rows, snap, gen, key, before, store.limitOmittedVertexPayload); err != nil {
+		if err := checkStoredPromotedEndpoint(ctx, rows, snap, gen, key, before); err != nil {
 			return store.fence(err)
 		}
 	}
@@ -854,12 +902,12 @@ func (s *stagedEdgeAdd[S, T]) checkStoredLogicalAppendEndpoints(ctx context.Cont
 		if proof.degree == nil {
 			continue
 		}
-		vertex, err := readVertexPrimaryMatching(rows, snap, gen, key, meta, present)
-		if err != nil {
+		if proof.before.receiptHeader != nil {
+			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, proof.before); err != nil {
+				return store.fence(err)
+			}
+		} else if _, err := readVertexPrimaryMatching(rows, snap, gen, key, meta, present); err != nil {
 			return store.fence(err)
-		}
-		if store.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
-			return store.fence(fmt.Errorf("%w: protected Edge Add endpoint exceeds omitted payload limit", graphstore.ErrInvalidRow))
 		}
 		ready, err := rows.HasTopologyStats(snap, gen)
 		if err != nil {
@@ -884,16 +932,28 @@ func (s *stagedEdgeAdd[S, T]) checkStoredLogicalAppendEndpoints(ctx context.Cont
 // owners when the caller can route exact WAL retries to those owners. The
 // caller must still own the stage and the service publication gate.
 func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
+	_, err := tx.retainStoredEdgeAppend(scoped, false)
+	return err
+}
+
+// TryRetainScopedStoredEdgeAppend transfers a definitely rejected stage
+// only when its original rows can be repaired independently. A false result
+// leaves the stage open for Abort.
+func (tx *EdgeAddTransaction[S, T]) TryRetainScopedStoredEdgeAppend() (bool, error) {
+	return tx.retainStoredEdgeAppend(true, true)
+}
+
+func (tx *EdgeAddTransaction[S, T]) retainStoredEdgeAppend(scoped, requireOwner bool) (bool, error) {
 	if tx == nil || tx.closed || tx.stage.storedAppend == nil {
-		return errStorageStageClosed
+		return false, errStorageStageClosed
 	}
 	stage := tx.stage
 	if count := len(stage.storedAppend.unprojected); count != 0 && count > stage.cache.storage.unprojectedEdgeCount {
-		return stage.cache.storage.fence(fmt.Errorf("%w: retained Edge Adds exceed unprojected occupancy", graphstore.ErrInvalidRow))
+		return false, stage.cache.storage.fence(fmt.Errorf("%w: retained Edge Adds exceed unprojected occupancy", graphstore.ErrInvalidRow))
 	}
 	if stage.overlapsStoredOwner {
 		if !scoped {
-			return errStoredEdgeAddNeedsOwner
+			return false, errStoredEdgeAddNeedsOwner
 		}
 		// Every affected row group remains applied. All owners sharing a
 		// group, including owners of other groups, must repair independently.
@@ -905,10 +965,16 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 		}
 		stage.retainedIncidence = true
 		stage.storedAppend = nil
-		return nil
+		return true, nil
 	}
 	if scoped {
 		stage.captureStoredEdgeAddOwner()
+	}
+	if requireOwner {
+		if stage.storedOwner == nil {
+			return false, stage.cache.StorageError()
+		}
+		stage.storedOwner.token.isolated.Store(true)
 	}
 	for _, retained := range stage.storedAppend.buckets {
 		plan := retained.plan
@@ -941,7 +1007,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainStoredEdgeAppend(scoped bool) error {
 	}
 	stage.retainedIncidence = scoped
 	stage.storedAppend = nil
-	return nil
+	return true, nil
 }
 
 // StorageNewEdgesSettled transfers newly published headers to the selected
@@ -951,6 +1017,25 @@ func (tx *EdgeAddTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) 
 		return errStorageStageClosed
 	}
 	stage := tx.stage
+	if err := stage.storageNewEdgesSettled(ctx); err != nil {
+		return err
+	}
+	if stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
+		return stage.vertex.storageVerticesSettled(ctx, stage.vertex.keys)
+	}
+	return nil
+}
+
+// StorageNewEdgesSettled settles the accepted Add part of an acknowledged
+// mixed mutation while the composite stage still holds the graph locks.
+func (tx *GraphMutationTransaction[S, T]) StorageNewEdgesSettled(ctx context.Context) error {
+	if tx == nil || tx.closed || tx.vertex.closed {
+		return errStorageStageClosed
+	}
+	return tx.edge.storageNewEdgesSettled(ctx)
+}
+
+func (stage *stagedEdgeAdd[S, T]) storageNewEdgesSettled(ctx context.Context) error {
 	c := stage.cache
 	created := func(plan *stagedEdgeAddPlan[S]) bool { return plan.created }
 	if stage.storedAppend == nil || stage.overlapsStoredOwner || !c.usesSettledUnprojectedEdgeHeadersLocked() ||

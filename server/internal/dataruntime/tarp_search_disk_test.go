@@ -44,6 +44,7 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 		{name: "publication fault", code: connect.CodeFailedPrecondition},
 		{name: "canceled", code: connect.CodeCanceled},
 		{name: "deadline", code: connect.CodeDeadlineExceeded},
+		{name: "staged policy invalidates its wait", code: connect.CodeUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -54,6 +55,14 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 				limits.Timeout = time.Second
 			}
 			executor.WithSearchLimits(limits)
+			var owner *SearchPolicyOwner
+			var nextPolicy SearchPolicySnapshot
+			if test.code == connect.CodeUnavailable {
+				var initial SearchPolicySnapshot
+				owner, initial = newSearchPolicyFixture(t, nil)
+				nextPolicy = nextSearchPolicy(t, owner, initial)
+				executor.WithSearchPolicyOwner(owner)
+			}
 			put := func(value string) {
 				t.Helper()
 				_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
@@ -126,6 +135,10 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 				releaseRefresh()
 			case connect.CodeCanceled:
 				cancelSearch()
+			case connect.CodeUnavailable:
+				if err := owner.StageDesired(nextPolicy); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var got result
 			select {
@@ -319,7 +332,7 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	if err != nil || retry != nil {
 		t.Fatalf("advance retry=%+v err=%v", retry, err)
 	}
-	if err := reclaimTarpSearchChanges(ctx, runtime.GraphStore(), published); err != nil {
+	if err := runtime.tarp.diskSearch.reclaimChanges(ctx, runtime.GraphStore(), published); err != nil {
 		t.Fatal(err)
 	}
 	advanced, err := runtime.GraphStore().Read()

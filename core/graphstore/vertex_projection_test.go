@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"testing"
@@ -10,6 +11,93 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestVertexHeaderBindsAttachmentOnOneCut(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "a\x00"
+	old := Vertex[string]{Value: "before", HLC: hlc.Timestamp{WallNs: 17, NodeID: db.NodeID()}, Expiration: time.Unix(500, 0).UTC()}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error { return rows.PutVertex(writer, gen, key, old) }); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	want := VertexHeader{Metadata: VertexMetadata{Expiration: old.Expiration, HLC: old.HLC}, PayloadBytes: uint64(len(old.Value)), PayloadDigest: sha256.Sum256([]byte(old.Value))}
+	if header, found, err := rows.GetVertexHeader(ctx, pin.Snapshot, pin.Generation, key); err != nil || !found || header != want {
+		t.Fatalf("original header = %+v/%t/%v", header, found, err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		attachment, err := rows.vertexKey(gen, rowcodec.VertexFamily, key)
+		if err != nil {
+			return err
+		}
+		forged := old
+		forged.Value = "forged"
+		data, err := rows.encodeVertex(key, forged)
+		if err != nil {
+			return err
+		}
+		writer.Put(attachment, data)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		// Presence checks are cheap. A same-sized forged payload still
+		// requires full attachment verification to detect the mismatch.
+		if header, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key); err != nil || !found || header != want {
+			t.Fatalf("checked header = %+v/%t/%v", header, found, err)
+		}
+		if _, _, err := rows.GetVertex(view.Snapshot, view.Generation, key); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("full read accepted mismatched attachment: %v", err)
+		}
+		if _, err := StateDigest(ctx, view.Generation, view.Snapshot); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("backup digest accepted mismatched attachment: %v", err)
+		}
+		for _, err := range rows.LiveVertexRange(ctx, view.Rows(), "a", "b", nil, true, false, time.Unix(1, 0)) {
+			if !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("full scan accepted mismatched attachment: %v", err)
+			}
+			return nil
+		}
+		t.Fatal("full scan missed the mismatched attachment")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if vertex, found, err := rows.GetVertex(pin.Snapshot, pin.Generation, key); err != nil || !found || vertex != old {
+		t.Fatalf("old pin Vertex = %+v/%t/%v", vertex, found, err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		attachment, err := rows.vertexKey(gen, rowcodec.VertexFamily, key)
+		if err != nil {
+			return err
+		}
+		writer.Delete(attachment)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if _, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key); found || !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("accepted a header without its attachment: found=%t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestVertexProjectionTracksExpiryAndValidatesReopen(t *testing.T) {
 	db, err := tarp.Open(t.TempDir(), tarp.Options{})

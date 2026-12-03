@@ -262,6 +262,14 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 	if c.storage == nil {
 		return graphstore.ErrGenerationChanged
 	}
+	for key := range keys {
+		pending := c.storage.pendingExistingEdgeAppends[key]
+		if pending.terminal != nil && (!pending.terminal.acknowledged || c.storage.pendingContributionDeletes[key] != 0) {
+			// The foreign writer can already have selected a new Edge witness
+			// without having acknowledged this exact terminal handoff.
+			return errStoredEdgeAddNeedsOwner
+		}
+	}
 	return c.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		if view.Lineage() != owner.lineage {
 			return graphstore.ErrGenerationChanged
@@ -275,6 +283,16 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 			edit, found := owner.causal[key]
 			if !found || !edit.applied {
 				return fmt.Errorf("%w: graph-first Edge has no accepted causal effect", graphstore.ErrInvalidRow)
+			}
+			pending := c.storage.pendingExistingEdgeAppends[key]
+			if pending.terminal != nil {
+				if !owner.tracksExistingAppend(edit) || !pending.original.matchesTopology(owner.pendingTopologyEdit(edit)) {
+					return errStoredEdgeAddNeedsOwner
+				}
+				if err := c.verifyTerminalAppendCutLocked(ctx, view, key, pending); err != nil {
+					return err
+				}
+				continue
 			}
 			if owner.floorOwner != nil && edit.settled && !edit.before.sameFloors(edit.after) {
 				pending := c.storage.pendingEdgeFloors[key]
@@ -301,9 +319,8 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 				return err
 			}
 			if !before.equal(edit.before) {
-				append := c.storage.pendingExistingEdgeAppends[key]
-				if !owner.tracksExistingAppend(edit) || append.retired == nil ||
-					!append.original.matchesTopology(owner.pendingTopologyEdit(edit)) || !before.equal(*append.retired) {
+				if !owner.tracksExistingAppend(edit) || pending.retired == nil ||
+					!pending.original.matchesTopology(owner.pendingTopologyEdit(edit)) || !before.equal(*pending.retired) {
 					return fmt.Errorf("%w: graph-first Edge causal preimage changed before publication", graphstore.ErrInvalidRow)
 				}
 				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {

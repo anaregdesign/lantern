@@ -200,7 +200,7 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if err != nil {
 		return union, err
 	}
-	union.seal, err = sealStagedTarpOrigins(ctx, target, tarpRelayCut{origins: union.count, originProof: union.proof})
+	union.seal, err = sealStagedTarpOrigins(ctx, target, tarpRelayCut{origins: union.count, originProof: union.proof}, r.requiresOriginRecovery())
 	return union, err
 }
 

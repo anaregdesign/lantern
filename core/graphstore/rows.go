@@ -135,26 +135,62 @@ type FloorEntry[K comparable] struct {
 }
 
 func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V], bool, error) {
-	key, err := r.vertexKey(gen, rowcodec.VertexFamily, k)
-	if err != nil {
-		return Vertex[V]{}, false, err
+	vertex, found, err := r.GetVertexBytes(snap, gen, k)
+	if err != nil || !found {
+		return Vertex[V]{}, found, err
 	}
-	return rowcodec.Read(snap, key, func(data []byte) (Vertex[V], error) { return r.decodeVertex(k, data) })
+	value, err := r.DecodeVertexBytes(k, vertex)
+	return value, err == nil, err
 }
 
-// GetVertexBytes reads a physical Vertex and its original application bytes.
+// GetVertexBytes verifies the attached record against its authoritative
+// header and returns the original application bytes from the same snapshot.
 func (r *Rows[K, V]) GetVertexBytes(snap *tarp.Snapshot, gen uint64, k K) (Vertex[[]byte], bool, error) {
+	return r.readVertexBytes(snap, gen, k, nil)
+}
+
+func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[[]byte], bool, error) {
+	header, retained, err := r.readVertexHeader(snap, gen, k, nil)
+	if err != nil {
+		return Vertex[[]byte]{}, false, err
+	}
 	key, err := r.vertexKey(gen, rowcodec.VertexFamily, k)
 	if err != nil {
 		return Vertex[[]byte]{}, false, err
 	}
-	return rowcodec.Read(snap, key, func(data []byte) (Vertex[[]byte], error) {
-		expiration, stamp, err := rowcodec.ParseMetadata(data)
-		if err != nil {
-			return Vertex[[]byte]{}, err
+	if charge != nil {
+		cost := len(key)
+		if retained {
+			cost += rowcodec.MetadataSize
+			if header.PayloadBytes > uint64(math.MaxInt-cost) {
+				return Vertex[[]byte]{}, false, fmt.Errorf("%w: Vertex attachment size exceeds the read charge range", ErrInvalidRow)
+			}
+			cost += int(header.PayloadBytes)
 		}
-		return Vertex[[]byte]{Value: data[rowcodec.MetadataSize:], Expiration: expiration, HLC: stamp}, nil
+		chargeErr := charge(cost)
+		if chargeErr != nil || !retained {
+			// The remaining allowance can refuse the payload, but a missing
+			// half of the pair still fails closed. Probe the index only.
+			attached, err := rowExists(context.Background(), snap, string(key))
+			if err != nil {
+				return Vertex[[]byte]{}, false, err
+			}
+			if attached != retained {
+				return Vertex[[]byte]{}, false, fmt.Errorf("%w: unpaired Vertex header and attachment", ErrInvalidRow)
+			}
+			return Vertex[[]byte]{}, false, chargeErr
+		}
+	}
+	vertex, attached, err := rowcodec.Read(snap, key, func(data []byte) (Vertex[[]byte], error) {
+		if !retained {
+			return Vertex[[]byte]{}, fmt.Errorf("%w: Vertex attachment has no header", ErrInvalidRow)
+		}
+		return matchVertexAttachment(header, data)
 	})
+	if err == nil && retained && !attached {
+		err = fmt.Errorf("%w: Vertex header has no attachment", ErrInvalidRow)
+	}
+	return vertex, attached, err
 }
 
 func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
@@ -166,18 +202,20 @@ func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {
 	if err != nil {
 		return err
 	}
-	// The small projection shares the entire commit (including generation
-	// switches), and can answer TTL without ever loading a Vertex payload.
 	projection, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, k)
 	if err != nil {
 		return err
 	}
-	b, err = r.vertexWriter(b, k, key, data)
+	header, err := encodeVertexHeader(data)
+	if err != nil {
+		return err
+	}
+	b, err = r.vertexWriter(b, k, gen, data, header)
 	if err != nil {
 		return err
 	}
 	b.Put(key, data)
-	b.Put(projection, data[:rowcodec.MetadataSize])
+	b.Put(projection, header)
 	return nil
 }
 
@@ -190,7 +228,7 @@ func (r *Rows[K, V]) DeleteVertex(b Writer, gen uint64, k K) error {
 	if err != nil {
 		return err
 	}
-	b, err = r.vertexWriter(b, k, key, nil)
+	b, err = r.vertexWriter(b, k, gen, nil, nil)
 	if err != nil {
 		return err
 	}

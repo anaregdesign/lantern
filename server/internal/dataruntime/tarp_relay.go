@@ -35,6 +35,7 @@ const (
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
 	acknowledgedOrigins atomic.Pointer[tarpAcknowledgedOrigins]
+	recoveryOrigins     tarpOriginRecovery
 	snapshotOrigins     tarpSnapshotOriginCut
 	uncertainOrigins    tarpUncertainOriginCut
 	graph               *graphcache.GraphCache[string, *pb.Vertex]
@@ -76,6 +77,11 @@ type tarpAcknowledgedOrigins struct {
 func (cut tarpRelayCut) originWitness() tarpOriginWitness {
 	return tarpOriginWitness{tip: cut.last, count: cut.origins, root: cut.originProof}
 }
+
+// Namespaced native serving uses GraphStore and its acknowledged recovery
+// image as the Origin owners. The unqualified in-process profile keeps its
+// legacy projection.
+func (r *tarpRelay) requiresOriginRecovery() bool { return r.namespace != "" }
 
 func (r *tarpRelay) acknowledgesOrigins(cut tarpRelayCut) bool {
 	witness := r.acknowledgedOrigins.Load()
@@ -276,9 +282,12 @@ func (r *tarpRelay) writeWithApplyWindow(
 	var endpointRevivals graphcache.EdgeEndpointRevivals[string]
 	if addOwner.WALOnly() {
 		keys = graphcache.StorageKeys[string]{}
-	} else if r.receiptPolicy == nil && staged == nil {
+	} else if staged == nil {
 		switch effect := entry.Op.(type) {
 		case *graphAddEffectEnvelope:
+			if r.receiptPolicy != nil && !effect.addStorage.Floors.HasWriteScope() {
+				break
+			}
 			keys = graphOnlyAddStorageKeys(keys, effect)
 			keys.EdgeRemovals = effect.addStorage.Floors
 			if !keys.EdgeRemovals.HasWriteScope() {
@@ -286,6 +295,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 			}
 			endpointRevivals = effect.addStorage.EndpointRevivals
 		case *graphPutEffectEnvelope:
+			if r.receiptPolicy != nil && !effect.edgeRemovals.HasWriteScope() {
+				break
+			}
 			keys.EdgeRemovals = effect.edgeRemovals
 			endpointRevivals = effect.endpointRevivals
 			keys, err = graphOnlyPutStorageKeys(keys, effect)
@@ -293,8 +305,10 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, abort(err)
 			}
 		case *graphDeleteEffectEnvelope:
-			keys = graphOnlyDeleteStorageKeys(keys, effect)
-			keys.EdgeRemovals = effect.edgeRemovals
+			if r.receiptPolicy == nil {
+				keys = graphOnlyDeleteStorageKeys(keys, effect)
+				keys.EdgeRemovals = effect.edgeRemovals
+			}
 		}
 	}
 	var vertexWrite *storedVertexWALWrite
@@ -454,7 +468,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
 	}
 	if err == nil {
-		var vertexPut *graphcache.VertexPutTransaction[string, *pb.Vertex]
+		var vertexSettlement interface {
+			StorageVerticesSettled(context.Context, []string) error
+		}
 		var vertexKeys []string
 		// A scoped writer publishes only its own rows. Leave other pending
 		// effects in the affected Edge journals intact.
@@ -497,7 +513,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 				StorageVerticesPublished(graphcache.StorageKeys[string])
 			}); ok {
 				vertexStage.StorageVerticesPublished(keys)
-				vertexPut, _ = acker.(*graphcache.VertexPutTransaction[string, *pb.Vertex])
+				vertexSettlement, _ = acker.(interface {
+					StorageVerticesSettled(context.Context, []string) error
+				})
 				vertexKeys = keys.Vertices
 				keys.Vertices = nil
 				keys.SkipImplicitVertices = true
@@ -537,14 +555,19 @@ func (r *tarpRelay) writeWithApplyWindow(
 		if err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Contribution tombstone publication", Outcome: tarp.Committed, Err: err}
 		}
-		if vertexPut != nil {
-			if err := vertexPut.StorageVerticesSettled(context.Background(), vertexKeys); err != nil {
+		if vertexSettlement != nil {
+			if err := vertexSettlement.StorageVerticesSettled(context.Background(), vertexKeys); err != nil {
 				return nil, &tarp.OpError{Operation: "settle Vertex descriptors", Outcome: tarp.Committed, Err: err}
 			}
 		}
-		if add, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
+		if add, ok := staged.(interface{ StorageNewEdgesSettled(context.Context) error }); ok {
 			if err := add.StorageNewEdgesSettled(context.Background()); err != nil {
 				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
+			}
+		}
+		if add, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && add.addStorage.Floors.HasWriteScope() {
+			if err := r.graph.StorageImplicitAddEndpointsSettled(context.Background(), keys); err != nil {
+				return nil, &tarp.OpError{Operation: "settle implicit Add endpoints", Outcome: tarp.Committed, Err: err}
 			}
 		}
 		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {

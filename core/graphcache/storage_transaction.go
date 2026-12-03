@@ -15,7 +15,7 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+	if err := tx.stage.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}
 	return tx.stage.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, keys, storageRemovals[S]{ownsVertexRemoval: tx.stage.ownsVertexRemoval})
@@ -25,7 +25,7 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	if err := tx.stage.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+	if err := tx.stage.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}
 	if tx.stage.absence != nil {
@@ -35,54 +35,76 @@ func (tx *VertexDeleteTransaction[S, T]) StoreRows(ctx context.Context, rows *gr
 }
 
 // ErrStoredVertexWriterPreimage means the fresh stage has not written
-// anything because its connected predecessor could not be verified.
-var ErrStoredVertexWriterPreimage = errors.New("graphcache: connected Vertex writer preimage refused")
+// anything because its checked predecessor could not be verified.
+var ErrStoredVertexWriterPreimage = errors.New("graphcache: stored Vertex writer preimage refused")
 
-type storedConnectedVertexRow struct {
-	row    storedVertexPhysicalRow
-	degree graphstore.TopologyDegree
+type storedVertexWriterPreimage struct {
+	row           storedVertexPhysicalRow
+	degree        graphstore.TopologyDegree
+	checkDegree   bool
+	receiptHeader *graphstore.VertexHeader
 }
 
 // Fresh stages check the same physical predecessor before writing rows.
 // An original GraphOnly WAL repair uses its own scoped owner.
-func (s *stagedVertexMutation[S, T]) bindConnectedStoragePreimages(keys []S, before map[S]storedVertexBefore, lineage uint64) {
+func (s *stagedVertexMutation[S, T]) bindCheckedVertexPreimages(keys []S, before map[S]storedVertexBefore, lineage uint64) {
 	for _, key := range keys {
 		row := before[key]
-		if row.connected == nil {
+		if row.connected == nil && row.receiptHeader == nil {
 			continue
 		}
-		if s.connectedBefore == nil {
-			s.connectedBefore = make(map[S]storedConnectedVertexRow)
-			s.connectedLineage = lineage
+		if s.checkedVertexBefore == nil {
+			s.checkedVertexBefore = make(map[S]storedVertexWriterPreimage)
+			s.checkedVertexLineage = lineage
 		}
-		s.connectedBefore[key] = storedConnectedVertexRow{
-			row:    storedVertexPhysicalRow{preimage: row.physicalOnly(), payload: row.connected.payload},
-			degree: row.connected.degree,
+		checked := storedVertexWriterPreimage{row: storedVertexPhysicalRow{preimage: row.physicalOnly()}, receiptHeader: row.receiptHeader}
+		if row.connected != nil {
+			checked.degree, checked.row.payload = row.connected.degree, row.connected.payload
+			checked.checkDegree = checked.degree != (graphstore.TopologyDegree{})
 		}
+		if row.physicalDegree != nil {
+			checked.degree, checked.checkDegree = *row.physicalDegree, true
+		}
+		s.checkedVertexBefore[key] = checked
 	}
 }
 
-func (s *stagedVertexMutation[S, T]) checkConnectedStoragePreimages(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
-	if len(s.connectedBefore) == 0 {
+func (s *stagedVertexMutation[S, T]) checkStoredVertexPreimages(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
+	if len(s.checkedVertexBefore) == 0 {
 		return nil
 	}
 	store := s.cache.storage
 	err := store.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
-		if view.Lineage() != s.connectedLineage {
+		if view.Lineage() != s.checkedVertexLineage {
 			return graphstore.ErrGenerationChanged
 		}
-		for key, expected := range s.connectedBefore {
+		for key, expected := range s.checkedVertexBefore {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			physical, _, err := store.physicalVertexRow(view, key)
-			if err != nil {
-				return err
+			if expected.receiptHeader != nil {
+				prior := expected.row.preimage
+				if _, err := readVertexHeaderMatching(ctx, store.rows, view.Snapshot, view.Generation, key,
+					storedEdgeEndpointBefore{meta: prior.meta, present: prior.present, receiptHeader: expected.receiptHeader}); err != nil {
+					return err
+				}
+				before, err := store.readVertexFloors(view.Snapshot, view.Generation, key, prior)
+				if err != nil {
+					return err
+				}
+				if before != prior {
+					return graphstore.ErrInvalidRow
+				}
+			} else {
+				physical, _, err := store.physicalVertexRow(view, key)
+				if err != nil {
+					return err
+				}
+				if physical != expected.row {
+					return graphstore.ErrInvalidRow
+				}
 			}
-			if physical != expected.row {
-				return graphstore.ErrInvalidRow
-			}
-			if expected.degree != (graphstore.TopologyDegree{}) {
+			if expected.checkDegree {
 				if err := checkStoredEndpointDegree(store.rows, view.Snapshot, view.Generation, key, expected.degree); err != nil {
 					return err
 				}
@@ -111,6 +133,21 @@ func (tx *EdgeAddTransaction[S, T]) StoreRows(ctx context.Context, rows *graphst
 		}
 		if tx.stage.overlapsStoredOwner {
 			return nil
+		}
+		if tx.stage.storedAppend.writeDormantEndpoints {
+			// The Source plan can filter out existing unprojected Edges.
+			// Write the endpoint postimages from the same staged owner.
+			for _, key := range tx.stage.vertex.keys {
+				slot := tx.stage.cache.appliedVertexSlotLocked(key)
+				if slot.kind != appliedVertexWarm {
+					return ErrStoredVertexWriterPreimage
+				}
+				row := graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: tx.stage.cache.vertexHLC[key]}
+				if err := rows.PutVertex(batch, generation, key, row); err != nil {
+					return err
+				}
+			}
+			keys.SkipImplicitVertices = true
 		}
 	}
 	keys, floorReads := tx.stage.storageFloorReads(keys)
@@ -152,7 +189,7 @@ func (tx *GraphMutationTransaction[S, T]) StoreRows(ctx context.Context, rows *g
 		return errStorageStageClosed
 	}
 	vertex := tx.vertex.stage
-	if err := vertex.checkConnectedStoragePreimages(ctx, snapshot, generation); err != nil {
+	if err := vertex.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}
 	if tx.edge.storedAppend != nil {
@@ -203,14 +240,56 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[
 // StorageVerticesSettled may retire a committed Put's permanent connected
 // descriptors after all of its floor witnesses have been acknowledged. The
 // stage still owns the Graph lock. A dirty incidence keeps the cold slot.
-func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) (err error) {
+func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) error {
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
-	s := tx.stage
-	c := s.cache
+	return tx.stage.storageVerticesSettled(ctx, keys)
+}
+
+// StorageVerticesSettled settles the accepted Put part of an acknowledged
+// mixed mutation before the composite stage releases its graph locks.
+func (tx *GraphMutationTransaction[S, T]) StorageVerticesSettled(ctx context.Context, keys []S) error {
+	if tx == nil || tx.closed || tx.vertex.closed {
+		return errStorageStageClosed
+	}
+	if !tx.vertex.stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
+		return nil
+	}
+	return tx.vertex.stage.storageVerticesSettled(ctx, keys)
+}
+
+func (s *stagedVertexMutation[S, T]) storageVerticesSettled(ctx context.Context, keys []S) error {
+	if !s.applied {
+		return nil
+	}
+	return s.cache.storageVerticesSettledLocked(ctx, keys, func(key S) bool {
+		_, owned := s.slots[key]
+		return owned
+	})
+}
+
+// StorageImplicitAddEndpointsSettled releases eligible endpoint descriptors
+// from an acknowledged graph-first Add with an exact accepted Edge scope.
+func (c *GraphCache[S, T]) StorageImplicitAddEndpointsSettled(ctx context.Context, keys StorageKeys[S]) error {
+	if keys.SkipImplicitVertices || len(keys.Edges) == 0 || !keys.EdgeRemovals.HasWriteScope() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return nil
+	}
+	endpoints := make([]S, 0, 2*len(keys.Edges))
+	for _, edge := range keys.Edges {
+		endpoints = append(endpoints, edge.Tail, edge.Head)
+	}
+	return c.storageVerticesSettledLocked(ctx, endpoints, nil)
+}
+
+func (c *GraphCache[S, T]) storageVerticesSettledLocked(ctx context.Context, keys []S, owns func(S) bool) (err error) {
 	store := c.storage
-	if !s.applied || store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
+	if store == nil || !store.omitsPermanentConnectedVertices || !store.readsOmittedVertexSlots() ||
 		!c.canProveCleanConnectedVertexLocked() {
 		return nil
 	}
@@ -224,7 +303,7 @@ func (tx *VertexPutTransaction[S, T]) StorageVerticesSettled(ctx context.Context
 	}()
 	useSelectedIncidence := store.settledEdgeHeaderLineage != 0
 	for _, key := range keys {
-		if _, touched := s.slots[key]; !touched || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
+		if owns != nil && !owns(key) || (!useSelectedIncidence && c.isolatedVertexLocked(key)) || c.pendingVertexAbsenceLocked(key) != nil {
 			continue
 		}
 		_, expiry, present, cold := c.vertices.PeekResident(key)

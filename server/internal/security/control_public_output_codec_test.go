@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -24,11 +26,18 @@ func TestCurrentRequestValidationPreservesBoundsAndDecoder(t *testing.T) {
 		}
 		return rejected
 	}}
-	if codec.Unmarshal(bytes.Repeat([]byte{1}, 1025), &pb.BeginNativeLoginRequest{}) == nil || calls != 0 {
-		t.Fatal("service validator bypassed byte bound")
-	}
-	if codec.Unmarshal([]byte{0xff}, &pb.BeginNativeLoginRequest{}) == nil || calls != 0 {
-		t.Fatal("service validator bypassed structural preflight")
+	for _, rejection := range []struct {
+		input []byte
+		code  connect.Code
+	}{
+		{bytes.Repeat([]byte{1}, 1025), connect.CodeResourceExhausted},
+		{bytes.Repeat([]byte{0x0a, 0}, 300), connect.CodeResourceExhausted},
+		{[]byte{0xff}, connect.CodeInvalidArgument},
+	} {
+		var message pb.BeginNativeLoginRequest
+		if err := codec.Unmarshal(rejection.input, &message); connect.CodeOf(err) != rejection.code || calls != 0 {
+			t.Fatalf("service validator bypassed preflight or changed its rejection: %v", err)
+		}
 	}
 	raw, _ := proto.Marshal(&pb.BeginNativeLoginRequest{Issuer: "provider"})
 	var message pb.BeginNativeLoginRequest
@@ -61,9 +70,9 @@ func TestCurrentPublicOutputCodecBoundsBeforeMarshal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		budget := currentJSONBudget{remaining: 1 << 20}
-		if !budget.message(message.ProtoReflect(), 0) || (1<<20)-budget.remaining < len(actual) {
-			t.Fatalf("JSON bound underestimated %T: %d > %d", message, len(actual), (1<<20)-budget.remaining)
+		bound, ok := protoschema.ProtoJSONSizeBound(message.ProtoReflect(), 1<<20)
+		if !ok || bound < len(actual) {
+			t.Fatalf("JSON bound underestimated %T: %d > %d", message, len(actual), bound)
 		}
 		for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
 			codec := currentOutputCodec{name: name, read: 1 << 20, send: 1 << 20}

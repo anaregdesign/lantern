@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
+	"iter"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
@@ -66,9 +69,17 @@ func RestoreWithBudgets(ctx context.Context, source, destination string, budgets
 }
 
 // StateDigest binds graph rows, persisted projections, causal metadata and
-// private service rows in the selected generation. Length framing and ordered keys
-// make the streaming digest independent of storage layout and compaction.
+// private service rows in the selected generation. It verifies Vertex
+// attachments on the same cut. Length framing and ordered keys make the
+// streaming digest independent of Tarp layout and compaction.
 func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([32]byte, error) {
+	vertexHeaders, err := rowcodec.FamilyPrefix(generation, rowcodec.VertexMetadataFamily)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	lower, upper := tarp.PrefixRange(vertexHeaders)
+	nextHeader, stop := iter.Pull2(snap.ScanRange(ctx, lower, upper))
+	defer stop()
 	h := sha256.New()
 	h.Write([]byte("Lantern graph state v1"))
 	var lengths [16]byte
@@ -82,12 +93,29 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 			if len(row.Key) < 10 {
 				return [32]byte{}, ErrInvalidManifest
 			}
+			if domain == rowcodec.GraphDomain && row.Key[9] == rowcodec.VertexFamily {
+				header, err, found := nextHeader()
+				if err != nil {
+					return [32]byte{}, err
+				}
+				if !found {
+					return [32]byte{}, fmt.Errorf("%w: Vertex attachment has no backup header", ErrInvalidRow)
+				}
+				if _, err := matchVertexPair(row, header, len(vertexHeaders)); err != nil {
+					return [32]byte{}, err
+				}
+			}
 			binary.BigEndian.PutUint64(lengths[:], uint64(len(row.Key)))
 			binary.BigEndian.PutUint64(lengths[8:], uint64(len(row.Value)))
 			h.Write(lengths[:])
 			h.Write(row.Key)
 			h.Write(row.Value)
 		}
+	}
+	if _, err, more := nextHeader(); err != nil {
+		return [32]byte{}, err
+	} else if more {
+		return [32]byte{}, fmt.Errorf("%w: backup Vertex header has no attachment", ErrInvalidRow)
 	}
 	return [32]byte(h.Sum(nil)), ctx.Err()
 }

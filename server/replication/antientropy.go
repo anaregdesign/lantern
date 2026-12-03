@@ -36,6 +36,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 
 	"connectrpc.com/connect"
 )
@@ -302,7 +304,10 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		a.cfg.HTTPClient, baseURL,
 	)
 
-	resp, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: a.cfg.NamespaceFormat}))
+	resp, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{
+		NamespaceFormat: a.cfg.NamespaceFormat,
+		OriginScope:     &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true},
+	}))
 	if err != nil {
 		log.Warn("anti-entropy: PeerStatus failed", slog.Any("err", err))
 		a.cfg.Metrics.OnAntiEntropyError(addr, "peerstatus_failed")
@@ -446,42 +451,19 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 //
 // Returns the number of mutations applied during this call.
 func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64) (uint64, error) {
-	return a.catchUpWithTail(ctx, addr, cli, peerNID, fromSeq, target, nil, "", nil)
-}
-
-func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64, tailCursor *snapshotResumeCursor, tailToken string, tailTargets map[hlc.NodeID]uint64) (uint64, error) {
 	tctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
-	caughtUp := func() (bool, error) {
-		if tailToken == "" {
-			seq, _, err := localOriginSequence(ctx, a.local, peerNID)
-			return seq >= target, err
-		}
-		for origin, targetSeq := range tailTargets {
-			seq, _, err := localOriginSequence(ctx, a.local, origin)
-			if err != nil || seq < targetSeq {
-				return false, err
-			}
-		}
-		return true, nil
-	}
-
 	cursor := map[string]uint64{hex.EncodeToString(peerNID[:]): fromSeq}
 	fromLocal := a.snapshotResumeLocal(addr)
-	if tailCursor != nil {
-		fromLocal = tailCursor.local
-		for origin, next := range tailCursor.origins {
-			if next > cursor[origin] {
-				cursor[origin] = next
-			}
-		}
+	committed, found, err := committedResumeCursor(tctx, a.local)
+	if err != nil {
+		return 0, err
 	}
-	if local, ok := a.local.(subscribeResumeCursorProvider); ok {
-		committed, err := local.SubscribeResumeCursor()
-		if err != nil {
-			return 0, err
-		}
+	if found {
 		for origin, next := range committed {
+			if err := tctx.Err(); err != nil {
+				return 0, err
+			}
 			if next > cursor[origin] {
 				cursor[origin] = next
 			}
@@ -498,12 +480,12 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 		AcceptGraphMutations:   true,
 		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
 	})
-	if tailToken != "" {
-		request.Header().Set(snapshotTailHeader, tailToken)
+	if err := tctx.Err(); err != nil {
+		return 0, err
 	}
 	stream, err := cli.Subscribe(tctx, request)
 	if err != nil {
-		if tailToken == "" && connect.CodeOf(err) == connect.CodeFailedPrecondition {
+		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
 			transient, classifyErr := replicationstatus.IsTransientGap(err)
 			if classifyErr != nil {
 				return 0, classifyErr
@@ -516,14 +498,6 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 		return 0, err
 	}
 	defer func() { _ = stream.Close() }()
-	// Opening the native stream claims the reservation even when the latest
-	// target vector is already covered. Close promptly rather than retaining an
-	// unused token until a later anti-entropy tick.
-	if tailToken != "" {
-		if reached, checkErr := caughtUp(); checkErr != nil || reached {
-			return 0, checkErr
-		}
-	}
 	var applied uint64
 	for stream.Receive() {
 		resp := stream.Msg()
@@ -538,30 +512,15 @@ func (a *AntiEntropy) catchUpWithTail(ctx context.Context, addr string, cli grap
 			return applied, err
 		}
 		applied++
-		// Ordinary catch-up targets the compared peer origin. A reserved
-		// Snapshot tail also covers every relayed origin advertised after
-		// install, so a covered own-origin row cannot discard other deltas.
-		if reached, checkErr := caughtUp(); checkErr != nil || reached {
-			return applied, checkErr
+		if seq, _, err := localOriginSequence(tctx, a.local, peerNID); err != nil || seq >= target {
+			return applied, err
 		}
 	}
 	recvErr := stream.Err()
-	if tailToken != "" {
-		reached, checkErr := caughtUp()
-		if checkErr != nil {
-			return applied, checkErr
-		}
-		if !reached {
-			if recvErr == nil || errors.Is(recvErr, io.EOF) {
-				return applied, connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail ended before its target vector"))
-			}
-			return applied, recvErr
-		}
-	}
 	if recvErr == nil || errors.Is(recvErr, io.EOF) {
 		return applied, nil
 	}
-	if tailToken == "" && connect.CodeOf(recvErr) == connect.CodeFailedPrecondition {
+	if connect.CodeOf(recvErr) == connect.CodeFailedPrecondition {
 		transient, classifyErr := replicationstatus.IsTransientGap(recvErr)
 		if classifyErr != nil {
 			return applied, classifyErr
@@ -591,18 +550,25 @@ func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason 
 // Triggered by FailedPrecondition on Subscribe. After this returns, the next
 // anti-entropy tick will re-probe PeerStatus and resume normal catch-up.
 func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
-	return receivePeerSnapshot(ctx, addr, a.cfg.HTTPClient, a.cfg.PeerTransport, a.cfg.NamespaceFormat, a.installer, a.cfg.PeerTransport != nil,
+	var reservation string
+	if a.cfg.PeerTransport != nil {
+		reservation = rpcwire.SnapshotTailReserveFinite
+	}
+	return receivePeerSnapshot(ctx, addr, a.cfg.HTTPClient, a.cfg.PeerTransport, a.cfg.NamespaceFormat, a.installer, reservation,
 		func(ctx context.Context, snapshot installedPeerSnapshot) error {
 			if snapshot.searchIndexErr != nil {
 				a.cfg.Logger.Warn("anti-entropy: snapshot rebuilt graph but search index remains incomplete",
 					slog.Any("err", snapshot.searchIndexErr))
 			}
-			resume := resumeAfterSnapshot(snapshot.Header)
+			from := snapshot.Header.GetCutoffLocalSeq() + 1
+			if from == 0 {
+				return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted"))
+			}
 			a.resumeMu.Lock()
-			a.resumeLocal[addr] = resume.local
+			a.resumeLocal[addr] = from
 			a.resumeMu.Unlock()
 			if snapshot.tail != "" {
-				return a.catchUpSnapshotTail(ctx, addr, snapshot.baseURL, resume, snapshot.tail)
+				return a.catchUpSnapshotTail(ctx, snapshot.baseURL, from, snapshot.tail)
 			}
 			return nil
 		})
@@ -614,46 +580,71 @@ func (a *AntiEntropy) snapshotResumeLocal(addr string) uint64 {
 	return a.resumeLocal[addr]
 }
 
-// catchUpSnapshotTail consumes a native Snapshot reservation in the same tick.
-// The original reservation deadline may be shorter than the tick interval.
-// Capture a fresh finite vector after install, including relayed origins, then
-// consume the exact reserved stream until every advertised target is covered.
-func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, addr, baseURL string, resume snapshotResumeCursor, token string) error {
-	cli := graphv1connect.NewLanternReplicationServiceClient(a.cfg.HTTPClient, baseURL)
-	status, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: a.cfg.NamespaceFormat}))
+// A finite reserved tail certifies a contiguous range on the Snapshot's
+// responder. All Origins are covered by the local positions in that range.
+func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, from uint64, token string) error {
+	if from == 0 {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail local cursor"))
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
+	defer cancel()
+	client := graphv1connect.NewLanternReplicationServiceClient(a.cfg.HTTPClient, baseURL)
+	request := connect.NewRequest(&pb.SubscribeRequest{
+		NamespaceFormat:        a.cfg.NamespaceFormat,
+		FromLocalSeq:           from,
+		AcceptGraphMutations:   true,
+		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
+	})
+	request.Header().Set(snapshotTailHeader, rpcwire.SnapshotTailFinitePrefix+token)
+	stream, err := client.Subscribe(ctx, request)
 	if err != nil {
 		return err
 	}
-	if err := compatibleDataNamespace(a.cfg.NamespaceFormat, status.Msg.GetNamespaceFormat()); err != nil {
+	defer func() { _ = stream.Close() }()
+	hasFrame := stream.Receive()
+	if !hasFrame && stream.Err() != nil {
+		return stream.Err()
+	}
+	through, valid := snapshotTailSequence(stream.ResponseHeader().Values(rpcwire.SnapshotTailThroughHeader))
+	if !valid || through < from-1 || through-(from-1) > rpcwire.SnapshotTailMaxFiniteSpan {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail range"))
+	}
+	remaining := through - (from - 1)
+	for ; hasFrame; hasFrame = stream.Receive() {
+		mutation := stream.Msg().GetMutation()
+		if remaining == 0 || len(mutation.GetOrigin()) != len(hlc.NodeID{}) ||
+			hlc.NodeID(mutation.GetOrigin()) == (hlc.NodeID{}) || mutation.GetSeq() == 0 {
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail frame"))
+		}
+		if err := validateDataMutation(mutation, a.cfg.NamespaceFormat); err != nil {
+			return err
+		}
+		if err := a.apply.ApplyMutation(ctx, mutation); err != nil {
+			return err
+		}
+		seq, _, err := localOriginSequence(ctx, a.local, hlc.NodeID(mutation.GetOrigin()))
+		if err != nil {
+			return err
+		}
+		if seq < mutation.GetSeq() {
+			return connect.NewError(connect.CodeUnavailable, errors.New("Snapshot tail Origin did not commit"))
+		}
+		remaining--
+	}
+	if err := stream.Err(); err != nil {
 		return err
 	}
-	if !snapshotInstallerCompatible(a.installer, status.Msg.GetRequiredSnapshotFormat()) {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail peer format changed"))
+	completed, valid := snapshotTailSequence(stream.ResponseTrailer().Values(rpcwire.SnapshotTailCompleteTrailer))
+	if remaining != 0 || !valid || completed != through {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail lacks exact completion"))
 	}
-	var peer hlc.NodeID
-	if len(status.Msg.GetSelfOrigin()) != len(peer) {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail peer origin is invalid"))
+	return nil
+}
+
+func snapshotTailSequence(values []string) (uint64, bool) {
+	if len(values) != 1 {
+		return 0, false
 	}
-	copy(peer[:], status.Msg.GetSelfOrigin())
-	if peer == (hlc.NodeID{}) || peer == a.cfg.NodeID {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail peer origin is invalid"))
-	}
-	targets := make(map[hlc.NodeID]uint64, len(status.Msg.GetOrigins()))
-	for _, row := range status.Msg.GetOrigins() {
-		var origin hlc.NodeID
-		if len(row.GetOrigin()) != len(origin) || row.GetLastSeq() == 0 {
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail target vector is invalid"))
-		}
-		copy(origin[:], row.GetOrigin())
-		if _, duplicate := targets[origin]; origin == (hlc.NodeID{}) || duplicate {
-			return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail target vector is invalid"))
-		}
-		targets[origin] = row.GetLastSeq()
-	}
-	from := resume.origins[hex.EncodeToString(peer[:])]
-	if from == 0 {
-		from = 1
-	}
-	_, err = a.catchUpWithTail(ctx, addr, cli, peer, from, targets[peer], &resume, token, targets)
-	return err
+	seq, err := strconv.ParseUint(values[0], 10, 64)
+	return seq, err == nil && strconv.FormatUint(seq, 10) == values[0]
 }

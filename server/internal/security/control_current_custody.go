@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
@@ -30,7 +30,7 @@ type currentCustodyState struct {
 
 type currentCustody struct {
 	provisioning *CurrentProvisioning
-	lease        *mutationlog.FileWALLease
+	lease        *filewal.FileWALLease
 	state        currentCustodyState
 	io           currentCustodyIO
 	attempted    bool
@@ -130,7 +130,7 @@ func openCurrentCustody(p *CurrentProvisioning, mode string) (_ *CurrentProvisio
 	if err = currentCustodyPaths(p); err != nil {
 		return nil, nil, floors, err
 	}
-	lease, err := mutationlog.AcquireFileWALLease(p.floors + ".state")
+	lease, err := filewal.AcquireFileWALLease(p.floors + ".state")
 	if err != nil {
 		return nil, nil, floors, errors.Join(errCurrentCustody, err)
 	}

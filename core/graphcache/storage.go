@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -133,6 +134,11 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if removals.edge.causal != nil && c.storage.pendingExistingEdgeAppends[key].terminal != nil {
+			// The checked writer cut already proved this original append is
+			// consumed by another WAL. Preserve its accepted indexes only.
+			continue
+		}
 		if !keys.SkipImplicitVertices {
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
 				if !vertices[endpoint] {
@@ -240,9 +246,16 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 		}
 		if bucket.changes != nil && !retainedReset {
 			defer bucket.mu.Unlock()
-			if cold && pending != nil && removals.edge.preservesFloors && removals.edge.causal[key].promoted {
-				if err := pending.checkOrdinaryAppendSources(ctx, snapshot, generation); err != nil {
-					return err
+			if pending != nil && removals.edge.preservesFloors && removals.edge.causal[key].promoted {
+				// The original Add cannot settle its header while the point
+				// writer still owns it. Refuse before selecting any rows.
+				if c.storage.pendingContributionDeletes[key] != 0 {
+					return errStoredEdgeAddNeedsOwner
+				}
+				if cold {
+					if err := pending.checkOrdinaryAppendSources(ctx, snapshot, generation); err != nil {
+						return err
+					}
 				}
 			}
 			if pending != nil && generation != pending.generation {
@@ -250,18 +263,27 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 					return err
 				}
 			}
-			if pending != nil && pending.pruneExpired {
-				if err := retireStoredEdgeSources(ctx, rows, snapshot, batch, generation, key, pending.appliedAt, func(id graphstore.SourceID) bool {
-					_, replacing := bucket.changes[id]
-					return replacing
-				}); err != nil {
-					return err
+			if pending != nil {
+				var cutoff time.Time
+				if pending.pruneExpired {
+					cutoff = pending.appliedAt
+				}
+				if pending.ordinaryEdit != nil && cutoff.Before(pending.ordinaryEdit.cutoff) {
+					cutoff = pending.ordinaryEdit.cutoff
+				}
+				if !cutoff.IsZero() {
+					if err := retireStoredEdgeSources(ctx, rows, snapshot, batch, generation, key, cutoff, func(id graphstore.SourceID) bool {
+						_, replacing := bucket.changes[id]
+						return replacing
+					}); err != nil {
+						return err
+					}
 				}
 			}
 			present := true
 			// A scoped foreign delete can remove the final committed Source
 			// while this resident journal still has a pending local Source.
-			if !cold || pending != nil && pending.created {
+			if !cold || pending != nil && pending.allowsAbsentBase() {
 				_, found, err := rows.GetEdge(snapshot, generation, graphstore.EdgeKey[S](key))
 				if err != nil {
 					return err

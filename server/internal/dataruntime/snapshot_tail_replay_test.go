@@ -84,7 +84,7 @@ func snapshotTailReplayClaim(t *testing.T, fixture snapshotTailServiceFixture, c
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fixture.replica.claimSnapshotTail(ctx, token, request, cursor, fault)
+	return fixture.replica.claimSnapshotTail(ctx, token, request, cursor, fault, nil)
 }
 
 func TestSnapshotTailReplayFinishesAndClaimsFromOriginalCut(t *testing.T) {
@@ -302,7 +302,7 @@ func TestSnapshotTailReplayPreservesPeerCursorAndGenerationGuards(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				claimed, err := fixture.replica.claimSnapshotTail(current, token, request, cursor, fault)
+				claimed, err := fixture.replica.claimSnapshotTail(current, token, request, cursor, fault, nil)
 				if claimed != nil || err == nil {
 					t.Fatalf("invalid standby claim acquired ownership: claimed=%t err=%v", claimed != nil, err)
 				}

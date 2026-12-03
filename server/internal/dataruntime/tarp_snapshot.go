@@ -296,6 +296,7 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 	if graph.SupportsMutationStaging() {
 		next.projection.replayVertices, err = graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, at)
 		if err != nil {
+			next.origins.seal.closeRecovery()
 			return nil, err
 		}
 	}
@@ -411,6 +412,12 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err != nil {
 		return nil, err
 	}
+	keepRecovery := false
+	defer func() {
+		if !keepRecovery {
+			origins.seal.closeRecovery()
+		}
+	}()
 	base, err := s.runtime.tarp.inspectSnapshotGraph(ctx, target, compareGraph, insertions, compareChangedGraph)
 	if err != nil {
 		return nil, err
@@ -425,6 +432,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		}
 	}
 	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof}
+	keepRecovery = true
 	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, watermarks: watermarks, tombstoneAdmission: tombstoneAdmission}, nil
 }
 
@@ -575,6 +583,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 	ctx context.Context, prepared *preparedTarpGraphSnapshot, check func() error,
 ) (rebuild *selectedGraphSnapshotRebuild, _ error) {
 	r := s.runtime.tarp
+	if r.requiresOriginRecovery() {
+		if err := prepared.origins.seal.checkRecovery(); err != nil {
+			return nil, &mutationlog.DefiniteWALAbort{Cause: originRecoveryReadError(err)}
+		}
+	}
 	next := prepared.relay
 	var remote hlc.Timestamp
 	if prepared.watermarks != nil {
@@ -625,8 +638,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 			graphStage.abort()
 		}
 	}()
-	originStage := s.origins.stageGraphOriginProjection(prepared.origins, remote)
-	defer originStage.Abort()
+	var originStage *graphOriginProjectionStage
+	if !r.requiresOriginRecovery() {
+		originStage = s.origins.stageGraphOriginProjection(prepared.origins, remote)
+		defer originStage.Abort()
+	}
 	clockStage := s.clock.BeginSnapshotCut(remote)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
@@ -637,6 +653,12 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return nil, err
 	}
 	originWitness := tarpAcknowledgedOrigins{tarpOriginWitness: next.originWitness(), localSeq: prepared.origins.seal.localSeq}
+	var retiredRecoveryImage *originRecoveryImage
+	defer func() {
+		if retiredRecoveryImage != nil {
+			_ = retiredRecoveryImage.close()
+		}
+	}()
 	_, err = s.log.CommitPreparedBoundary(next.digest, next.floor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
@@ -681,7 +703,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 		return err
 	}, func(mutationlog.Entry) {
 		graphStage.commit()
-		originStage.Commit()
+		if originStage != nil {
+			originStage.Commit()
+		}
 		if prepared.watermarks != nil {
 			for _, cutoff := range prepared.watermarks.cutoffs {
 				for seq := range s.pendingMutations[cutoff.origin] {
@@ -692,6 +716,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 		}
 		clockStage.Commit()
+		retiredRecoveryImage = prepared.origins.seal.publishRecovery(&r.recoveryOrigins, originWitness)
 		r.acknowledgedOrigins.Store(&originWitness)
 		r.snapshotOrigins.publish()
 	})
@@ -963,7 +988,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	origins, err := sealStagedTarpOrigins(ctx, target, tarpRelayCut{
 		receipts: true, origins: uint64(len(item.capture.Origins)), originProof: originProof,
-	})
+	}, s.runtime.tarp.requiresOriginRecovery())
 	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
@@ -981,14 +1006,14 @@ func (s *Executor) prepareSelectedReceiptGraph(
 	var planned *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, _ graphstore.GenerationRows) error {
 		empty, err := active.Rows().EmptyGraph(ctx)
-		if err != nil || empty {
+		if err != nil || empty && !s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
 			return err
 		}
 		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
 		if err != nil {
 			return s.snapshotShapeProbeError(ctx, err)
 		}
-		if certified.CanReuseDescriptors(active) {
+		if certified.CanRebuildSelectedProjection(active) {
 			planned = &snapshotProjectionSelection{
 				method: snapshotProjectionReceiptSelectedRebuild, coldBase: certified, rebuildAt: at,
 			}
@@ -1010,6 +1035,11 @@ func (s *Executor) prepareSelectedReceiptGraph(
 func (s *Executor) reusableReceiptGraph(
 	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time, verifiedNative bool,
 ) (*snapshotProjectionSelection, error) {
+	if verifiedNative && s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+		// An existing partition requires a selected rebuild. Skip the
+		// raw row comparison used to qualify descriptor reuse.
+		return nil, nil
+	}
 	var reused *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int
@@ -1183,6 +1213,11 @@ func (s *Executor) publishTarpReceiptBaseline(
 	rebuild *selectedGraphSnapshotRebuild, release func(mutationlog.Entry),
 ) error {
 	r := s.runtime.tarp
+	if r.requiresOriginRecovery() {
+		if err := stage.origins.checkRecovery(); err != nil {
+			return &mutationlog.DefiniteWALAbort{Cause: err}
+		}
+	}
 	projection := stage.projection
 	base, err := r.inspectSnapshotGraph(ctx, projection.target, false, nil, nil)
 	if err != nil {
@@ -1215,6 +1250,12 @@ func (s *Executor) publishTarpReceiptBaseline(
 	}
 	defer func() { attempt.finish(err) }()
 	attempt.prepared = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: stage.origins.localSeq}
+	var retiredRecoveryImage *originRecoveryImage
+	defer func() {
+		if retiredRecoveryImage != nil {
+			_ = retiredRecoveryImage.close()
+		}
+	}()
 	_, err = s.log.CommitPreparedBoundary(marker, marker.RestoreFloor, func(w mutationlog.WAL, entry mutationlog.Entry) error {
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
@@ -1264,7 +1305,10 @@ func (s *Executor) publishTarpReceiptBaseline(
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 		return err
-	}, attempt.release(release))
+	}, attempt.release(func(entry mutationlog.Entry) {
+		release(entry)
+		retiredRecoveryImage = stage.origins.publishRecovery(&r.recoveryOrigins, attempt.prepared)
+	}))
 	if err == nil && rebuild == nil {
 		err = d4.acknowledge()
 	}

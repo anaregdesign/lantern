@@ -25,6 +25,30 @@ full-mutation Subscribe consumer must accept its sender's admitted maximum;
 use compatible peer read limits. Full-mutation Subscribe requires binary
 protobuf (not gRPC-Web text); identity-only ProtoJSON remains supported.
 Snapshot keeps its independent bounded transport contract.
+In OFF mode, public API and browser Data requests reserve decoding credit
+before reading the body. They share 2 GiB of capacity for input buffers,
+decoding, response encoding and compression. Uncompressed requests with
+a known length and unary Connect or native gRPC bodies reserve for their own bytes.
+Public API and browser `WatchChanges` streams borrow bytes from the same pool
+for request decoding and frame encoding.
+VALUE streams also reserve before fetching each stored Vertex attachment.
+Their existing 28-second limit also bounds stalled native reads and writes.
+Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before
+fetching Vertex attachments. Point reads also reserve before making
+duplicate result copies. On stored full-Vertex Search, the request reserves
+before loading ranked attachments and cloning a retained cursor page.
+Stored Illuminate reserves during Vertex loads and before constructing its
+reduced Graph response.
+Each response reserves credit based on its uncompressed encoding size before
+encoding starts. The request retains its largest reservations through HTTP
+handler return. If Connect compresses a message, the configured send limit
+applies to the compressed bytes. A full reservation pool returns
+`ResourceExhausted`. Compression, payload bytes and decoded structures have
+independent limits. Health and control routes do not use this Data pool.
+In OIDC mode, the same stored Vertex reads reserve attachment and result
+materialization from the protected listener's existing request and connection
+pool. It reserves the configured encoding allowance at request entry and
+checks authority at final output.
 
 Authentication and peer trust settings are validated strictly even when general strict mode is off.
 An explicitly empty authentication setting is configured, not absent. Retired bearer options fail startup.
@@ -82,7 +106,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_MAX_EDGES` | int | `0` | Soft local-admission cap on the conservative edge footprint: live edges plus retained Put barriers (0 = unlimited). A live additive edge coexisting with a barrier counts twice, and charging born-expired Put barriers prevents a cap bypass. This intentionally overlaps the separate causal-identity budget; replication apply and backup restore bypass it. |
 | `LANTERN_MAX_EDGE_CAUSAL_ENTRIES` | int | `0` | Hard atomic local-origin admission budget over the exact retained edge causal-identity union (live HLC floor, Put barrier, or Delete tombstone); 0 = unlimited. Replication apply bypasses the limit for convergence and can report over-limit. |
 | `LANTERN_MAX_KEY_LEN` | int | `1024` | Maximum accepted vertex-key length in bytes. |
-| `LANTERN_MAX_RECV_MSG_BYTES` | int | `16777216` | Maximum accepted request size per Protobuf message, enforced by every generated Connect handler (0 = unlimited); independent of replication response expansion. |
+| `LANTERN_MAX_RECV_MSG_BYTES` | int | `16777216` | Maximum accepted request size per Protobuf message. OFF public Data routes use up to 64 MiB, including when set to 0. OIDC requires a finite positive setting. This setting is independent of replication response expansion. |
 | `LANTERN_MAX_REPLICATION_LAG` | int | `10000` | Readiness gate: maximum tolerated replication lag (entries) before /readyz reports not ready. |
 | `LANTERN_MAX_SEND_MSG_BYTES` | int | `16777216` | Maximum produced response size per Protobuf message (0 = unlimited); certified before publication against both actual binary SubscribeResponse frames and maximal receiver-local receipt relays. |
 | `LANTERN_MAX_VERTEX_CAUSAL_ENTRIES` | int | `0` | Hard atomic local-origin admission budget over the exact retained vertex causal-identity union (live HLC floor, Put barrier, or Delete tombstone); 0 = unlimited. Replication apply bypasses the limit for convergence and can report over-limit. |
@@ -136,7 +160,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_SEARCH_MAX_DOCUMENT_TERMS` | int | `100000` | Maximum distinct analyzed terms in one search document. |
 | `LANTERN_SEARCH_MAX_DOCUMENT_TOKENS` | int | `250000` | Maximum analyzed tokens produced by one search document. |
 | `LANTERN_SEARCH_MAX_EXPIRATION_VISITS` | int | `100000` | Maximum expired documents purged by one search attempt. |
-| `LANTERN_SEARCH_MAX_IN_FLIGHT` | int | `32` | Maximum concurrently executing searches; excess attempts fail immediately. |
+| `LANTERN_SEARCH_MAX_IN_FLIGHT` | int | `32` | Maximum concurrent fresh Search requests, including requests waiting for an active Snapshot or derived-index publication. Excess requests fail immediately. Cursor pages use retained session limits. |
 | `LANTERN_SEARCH_MAX_LIMIT` | uint32 | `1000` | Ceiling SearchVertices' limit is clamped to. |
 | `LANTERN_SEARCH_MAX_LIVE_POSTINGS` | int | `50000000` | Maximum live term-document posting entries. |
 | `LANTERN_SEARCH_MAX_LIVE_TERMS` | int | `5000000` | Maximum distinct terms retained across the live search index. |

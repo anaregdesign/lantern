@@ -71,7 +71,7 @@ func TestGetVerticesUsesOnlyTheAdmittedAttempt(t *testing.T) {
 		return nil
 	}
 	keys := []string{"key", "gone", "key", "nil", "third", "nil", "gone"}
-	found, missing, err := GetVertices(t.Context(), borrow, keys, presentString, func(value *string) *string {
+	found, missing, err := GetVertices(t.Context(), borrow, keys, presentString, func(value *string) (*string, error) {
 		copies++
 		return copyString(value)
 	})
@@ -89,12 +89,12 @@ func TestGetVerticesUsesOnlyTheAdmittedAttempt(t *testing.T) {
 	}
 }
 
-func copyString(value *string) *string {
+func copyString(value *string) (*string, error) {
 	if value == nil {
-		return nil
+		return nil, nil
 	}
 	copied := *value
-	return &copied
+	return &copied, nil
 }
 
 func TestScanVertexKeysUsesOnlyTheAdmittedAttempt(t *testing.T) {

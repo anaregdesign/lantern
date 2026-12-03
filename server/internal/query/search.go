@@ -72,32 +72,9 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		observation.Outcome, observation.Reason = searchContextOutcome(err)
 		return nil, contextError(err)
 	}
-	if err := validateSearchOptions(in.GetOptions()); err != nil {
-		observation.Outcome, observation.Reason = "invalid_argument", "invalid_options"
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	}
-	projection, err := normalizeSearchProjection(in.GetProjection())
+	projection, opts, phrase, err := s.validateSearch(in, &observation)
 	if err != nil {
-		observation.Outcome, observation.Reason = "invalid_argument", "invalid_projection"
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	}
-	if !s.limits.Enabled {
-		observation.Outcome, observation.Reason = "failed_precondition", "disabled"
-		return nil, PreconditionError(pb.SearchErrorReason_SEARCH_DISABLED, errSearchDisabled)
-	}
-	if s.limits.MaxQueryBytes > 0 && len(in.GetQuery()) > s.limits.MaxQueryBytes {
-		observation.Stats.QueryBytes = int64(len(in.GetQuery()))
-		observation.Outcome, observation.Reason = "resource_exhausted", "query_bytes"
-		return nil, ResourceError(
-			pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED,
-			"query_bytes",
-			fmt.Errorf("search query exceeds %d bytes", s.limits.MaxQueryBytes),
-		)
-	}
-	opts, phrase := s.resolveSearchOptions(in.GetOptions())
-	if phrase && !s.limits.PositionsEnabled {
-		observation.Outcome, observation.Reason = "failed_precondition", "positions_disabled"
-		return nil, PreconditionError(pb.SearchErrorReason_SEARCH_POSITIONS_DISABLED, errSearchPositionsDisabled)
+		return nil, err
 	}
 	limit := clampLimit(in.GetLimit(), s.limits.DefaultLimit, s.limits.MaxLimit)
 	configFingerprint := s.ConfigFingerprint()
@@ -111,14 +88,21 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		var next []byte
 		var truncated, limited bool
 		var pageErr error
+		var reserve rpcwire.ResponseMaterialization
+		if projection == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX {
+			reserve = rpcwire.ResponseMaterializationFrom(ctx)
+		}
 		if viewErr := reader.ReadPage(func() error {
-			hits, next, truncated, limited, pageErr = s.sessions.page(in.GetCursor(), requestHash, configFingerprint, int(limit))
+			hits, next, truncated, limited, pageErr = s.sessions.page(in.GetCursor(), requestHash, configFingerprint, int(limit), reserve)
 			return nil
 		}); viewErr != nil {
 			observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
 			return nil, viewErr
 		}
 		if pageErr != nil {
+			if failure := searchResponseAdmissionError(pageErr, &observation); failure != nil {
+				return nil, failure
+			}
 			switch {
 			case errors.Is(pageErr, errSearchCursorStale):
 				observation.Outcome, observation.Reason = "aborted", "cursor_stale"
@@ -143,17 +127,12 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		ctx, cancel = context.WithTimeout(ctx, s.limits.Timeout)
 		defer cancel()
 	}
-	if s.gate != nil {
-		if s.gate.TryAcquire(1) {
-			defer s.gate.Release(1)
-		} else {
+	if s.gate != nil && !s.claimFreshSearchWait(ctx) {
+		if !s.gate.TryAcquire(1) {
 			observation.Outcome, observation.Reason = "resource_exhausted", "admission"
-			return nil, ResourceError(
-				pb.SearchErrorReason_SEARCH_ADMISSION_SATURATED,
-				"",
-				errors.New("search admission capacity is saturated"),
-			)
+			return nil, searchAdmissionSaturated()
 		}
+		defer s.gate.Release(1)
 	}
 	retainedLimit := s.sessions.maxRetainedHits()
 	if retainedLimit < int(limit) {
@@ -196,6 +175,9 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 				string(exhausted.Kind),
 				err,
 			)
+		}
+		if failure := searchResponseAdmissionError(err, &observation); failure != nil {
+			return nil, failure
 		}
 		observation.Outcome, observation.Reason = "internal", "internal"
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -244,6 +226,24 @@ func (s *Engine) SearchVertices(ctx context.Context, in *pb.SearchVerticesReques
 		Truncated:           truncated,
 		ContinuationLimited: continuationLimited,
 	}, nil
+}
+
+// Preserve the transport budget's typed status rather than treating it as
+// cursor corruption or a backend Search failure.
+func searchResponseAdmissionError(err error, observation *Observation) error {
+	var status *connect.Error
+	if !errors.As(err, &status) {
+		return nil
+	}
+	switch status.Code() {
+	case connect.CodeResourceExhausted, connect.CodeUnavailable:
+		observation.Outcome, observation.Reason = status.Code().String(), "admission"
+	case connect.CodeCanceled, connect.CodeDeadlineExceeded:
+		observation.Outcome, observation.Reason = searchContextOutcome(err)
+	default:
+		return nil
+	}
+	return status
 }
 
 func normalizeSearchProjection(projection pb.SearchProjection) (pb.SearchProjection, error) {
@@ -395,6 +395,37 @@ func StaleCursorError(reason pb.SearchErrorReason, cause error) error {
 	}
 	err.AddDetail(detail)
 	return err
+}
+
+func (s *Engine) validateSearch(in *pb.SearchVerticesRequest, observation *Observation) (pb.SearchProjection, search.MatchOptions, bool, error) {
+	if err := validateSearchOptions(in.GetOptions()); err != nil {
+		observation.Outcome, observation.Reason = "invalid_argument", "invalid_options"
+		return 0, search.MatchOptions{}, false, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	projection, err := normalizeSearchProjection(in.GetProjection())
+	if err != nil {
+		observation.Outcome, observation.Reason = "invalid_argument", "invalid_projection"
+		return 0, search.MatchOptions{}, false, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if !s.limits.Enabled {
+		observation.Outcome, observation.Reason = "failed_precondition", "disabled"
+		return 0, search.MatchOptions{}, false, PreconditionError(pb.SearchErrorReason_SEARCH_DISABLED, errSearchDisabled)
+	}
+	if s.limits.MaxQueryBytes > 0 && len(in.GetQuery()) > s.limits.MaxQueryBytes {
+		observation.Stats.QueryBytes = int64(len(in.GetQuery()))
+		observation.Outcome, observation.Reason = "resource_exhausted", "query_bytes"
+		return 0, search.MatchOptions{}, false, ResourceError(
+			pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED,
+			"query_bytes",
+			fmt.Errorf("search query exceeds %d bytes", s.limits.MaxQueryBytes),
+		)
+	}
+	opts, phrase := s.resolveSearchOptions(in.GetOptions())
+	if phrase && !s.limits.PositionsEnabled {
+		observation.Outcome, observation.Reason = "failed_precondition", "positions_disabled"
+		return 0, search.MatchOptions{}, false, PreconditionError(pb.SearchErrorReason_SEARCH_POSITIONS_DISABLED, errSearchPositionsDisabled)
+	}
+	return projection, opts, phrase, nil
 }
 
 // resolveSearchOptions maps the request's SearchOptions to the core query

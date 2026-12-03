@@ -51,6 +51,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotedge"
 
 	"connectrpc.com/connect"
@@ -66,11 +67,35 @@ type MutationApplier interface {
 	ApplyMutation(ctx context.Context, m *pb.Mutation) error
 }
 
-// subscribeResumeCursorProvider supplies a complete committed origin vector
-// when a pump reconnects. Narrow test appliers without it retain the legacy
-// empty-cursor path.
+// A native owner borrows the caller's lifetime for its complete certified
+// cursor. In-process standalone helpers can still supply the older method.
+type contextualResumeCursorProvider interface {
+	SubscribeResumeCursorContext(context.Context) (map[string]uint64, error)
+}
+
 type subscribeResumeCursorProvider interface {
 	SubscribeResumeCursor() (map[string]uint64, error)
+}
+
+func committedResumeCursor(ctx context.Context, source any) (cursor map[string]uint64, found bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	switch owner := source.(type) {
+	case contextualResumeCursorProvider:
+		cursor, err = owner.SubscribeResumeCursorContext(ctx)
+	case subscribeResumeCursorProvider:
+		cursor, err = owner.SubscribeResumeCursor()
+	default:
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	return cursor, true, nil
 }
 
 type selfEchoSkipProvider interface {
@@ -1371,7 +1396,11 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	cli := graphv1connect.NewLanternReplicationServiceClient(
 		p.cfg.HTTPClient, baseURL,
 	)
-	status, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: p.cfg.NamespaceFormat}))
+	statusRequest := &pb.PeerStatusRequest{NamespaceFormat: p.cfg.NamespaceFormat}
+	if p.cfg.NodeID != (hlc.NodeID{}) {
+		statusRequest.OriginScope = &pb.PeerStatusRequest_Origin{Origin: p.cfg.NodeID[:]}
+	}
+	status, err := cli.PeerStatus(ctx, connect.NewRequest(statusRequest))
 	if err != nil {
 		return fmt.Errorf("peer capability status: %w", err)
 	}
@@ -1401,12 +1430,9 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	log.Info("replication pump: peer transition",
 		slog.String("transition", "connect"))
 
-	var cursor map[string]uint64
-	if local, ok := p.apply.(subscribeResumeCursorProvider); ok {
-		cursor, err = local.SubscribeResumeCursor()
-		if err != nil {
-			return fmt.Errorf("local Subscribe resume cursor: %w", err)
-		}
+	cursor, _, err := committedResumeCursor(ctx, p.apply)
+	if err != nil {
+		return fmt.Errorf("local Subscribe resume cursor: %w", err)
 	}
 	own, err := p.selfEchoResume(status.Msg, cursor)
 	if err != nil {
@@ -1478,19 +1504,25 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		log.Info("replication pump: peer transition",
 			slog.String("transition", "snapshot_finish"),
 			slog.String("reason", "applied"))
+		if err := ctx.Err(); err != nil {
+			return disconnect(err)
+		}
 		resume := resumeAfterSnapshot(header)
 		skipSelf := false
-		if local, ok := p.apply.(subscribeResumeCursorProvider); ok {
-			fresh, cursorErr := local.SubscribeResumeCursor()
-			if cursorErr != nil {
-				return disconnect(fmt.Errorf("local Subscribe cursor after Snapshot: %w", cursorErr))
-			}
+		fresh, found, cursorErr := committedResumeCursor(ctx, p.apply)
+		if cursorErr != nil {
+			return disconnect(fmt.Errorf("local Subscribe cursor after Snapshot: %w", cursorErr))
+		}
+		if found {
 			// Another peer may already have committed an origin beyond this
 			// Snapshot's cutoff; do not request its evicted prefix again.
 			if resume.origins == nil {
 				resume.origins = make(map[string]uint64, len(fresh))
 			}
 			for origin, next := range fresh {
+				if err := ctx.Err(); err != nil {
+					return disconnect(err)
+				}
 				if next > resume.origins[origin] {
 					resume.origins[origin] = next
 				}
@@ -1617,6 +1649,9 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 	if tailToken != "" {
 		request.Header().Set(snapshotTailHeader, tailToken)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stream, err := cli.Subscribe(ctx, request)
 	if err != nil {
 		return &peerSubscribeError{err}
@@ -1678,8 +1713,11 @@ func (p *Pump) snapshotWithTail(ctx context.Context, addr string) (*pb.SnapshotH
 
 func (p *Pump) snapshotCapture(ctx context.Context, addr string, reserveTail bool) (*pb.SnapshotHeader, string, error) {
 	var header *pb.SnapshotHeader
-	var token string
-	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reserveTail,
+	var token, reservation string
+	if reserveTail {
+		reservation = rpcwire.SnapshotTailReserveLive
+	}
+	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reservation,
 		func(_ context.Context, snapshot installedPeerSnapshot) error {
 			if snapshot.searchIndexErr != nil {
 				p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",

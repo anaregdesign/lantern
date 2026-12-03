@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/server/internal/operationalpolicy"
 )
@@ -125,7 +126,7 @@ func TestOperationalPolicyFloorCorruptCompleteMarkerRefusesRestore(t *testing.T)
 				t.Fatal(err)
 			}
 			s2RestoreTestReplaceFinalPayload(t, config.PPath, encoded)
-			cut, err := mutationlog.InspectFileWALCut(config.PPath, pf.Index, s2cDecodeJournalPayload, func(mutationlog.Entry) error { return nil })
+			cut, err := filewal.InspectFileWALCut(config.PPath, pf.Index, s2cDecodeJournalPayload, func(mutationlog.Entry) error { return nil })
 			if err != nil {
 				t.Fatal(err)
 			}

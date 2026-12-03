@@ -3,6 +3,7 @@ package mutationlog
 import (
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,6 +49,39 @@ func TestAppendAssignsMonotonicSeq(t *testing.T) {
 	if fresh := l.RetainedEntries()[0]; fresh.Seq != 2 {
 		t.Fatalf("mutating retained copy changed log entry: %+v", fresh)
 	}
+}
+
+type testRingReferenceStore struct{ RetainedStore }
+
+func (testRingReferenceStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
+	return entry.Seq, wal.Write(entry)
+}
+
+func (testRingReferenceStore) CheckReference(Entry, MutationOp) {}
+
+func TestRetainedReferencesBorrowWrappedRingWithoutPin(t *testing.T) {
+	// Pin is unavailable. Admission only needs the published ring references.
+	l := New(Options{Capacity: 3, Retained: testRingReferenceStore{}})
+	t.Cleanup(func() { _ = l.Close() })
+	for i := 1; i <= 5; i++ {
+		if _, err := l.Append("original payload", ts(int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []Entry{{Seq: 3, HLC: ts(3), Op: uint64(3)}, {Seq: 4, HLC: ts(4), Op: uint64(4)}, {Seq: 5, HLC: ts(5), Op: uint64(5)}}
+	if got := slices.Collect(l.RetainedReferences()); !slices.Equal(got, want) {
+		t.Fatalf("retained references = %+v, want %+v", got, want)
+	}
+	for entry := range l.RetainedReferences() {
+		if entry != want[0] {
+			t.Fatalf("first borrowed reference = %+v, want %+v", entry, want[0])
+		}
+		break
+	}
+	if !l.mu.TryLock() {
+		t.Fatal("leaving the iterator early still blocks a writer")
+	}
+	l.mu.Unlock()
 }
 
 func TestAppendEvictionReplacesPayloadReferences(t *testing.T) {

@@ -293,7 +293,7 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 				if i != 0 && endpoint == endpoints[0] {
 					continue
 				}
-				if err := checkStoredProtectedEdgeEndpointPreimage(rows, view, endpoint, o.protectedEndpoints[i], true); err != nil {
+				if err := checkStoredProtectedEdgeEndpointPreimage(ctx, rows, view, endpoint, o.protectedEndpoints[i], true); err != nil {
 					return err
 				}
 			}
@@ -312,6 +312,16 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 // StoredEdgeResetBatch retains the independently verified reset effects of
 // one WAL operation. It writes all members within the caller's one batch.
 type StoredEdgeResetBatch[S comparable, T any] []*StoredEdgeResetOwner[S, T]
+
+// TouchesEdges reports whether an accepted reset owns a matching Edge key.
+func (owners StoredEdgeResetBatch[S, T]) TouchesEdges(match func(EdgeKey[S]) bool) bool {
+	for _, owner := range owners {
+		if owner != nil && match(EdgeKey[S](owner.key)) {
+			return true
+		}
+	}
+	return false
+}
 
 // TouchesProtectedEndpoints reports whether a retained reset still requires
 // a committed Vertex preimage for any matching endpoint.
@@ -368,7 +378,7 @@ func (c *GraphCache[S, T]) StorageEdgeResetsPublished(previous, published graphs
 			topology[key] = pendingEdgeTopologyEdit{pendingEdgeFloorEdit: pending, lineage: owner.lineage}
 		}
 	}
-	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology)
+	return c.acknowledgePendingEdgeEditsLocked(previous, published, changed, topology, nil)
 }
 
 func (o *StoredEdgeResetOwner[S, T]) floorEdit() edgeCausalOverlay {
@@ -551,7 +561,7 @@ func (c *GraphCache[S, T]) storedResetEndpointsLive(
 		before, known := preimages[endpoint]
 		if !known {
 			var err error
-			before, err = c.readStoredResetEndpoint(view, endpoint, checkPrimary)
+			before, err = c.readStoredResetEndpoint(ctx, view, endpoint, checkPrimary)
 			if err != nil {
 				return false, c.onlineStorageError(ctx, err)
 			}
@@ -565,9 +575,13 @@ func (c *GraphCache[S, T]) storedResetEndpointsLive(
 }
 
 func (c *GraphCache[S, T]) readStoredResetEndpoint(
-	view *graphstore.ReadView, key S, checkPrimary bool,
+	ctx context.Context, view *graphstore.ReadView, key S, checkPrimary bool,
 ) (storedEdgeEndpointBefore, error) {
 	rows := c.storage.rows
+	if checkPrimary && c.storage.receiptVertexHeaders {
+		header, present, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+		return storedEdgeEndpointBefore{meta: header.Metadata, present: present, receiptHeader: &header}, err
+	}
 	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 	if err != nil {
 		return storedEdgeEndpointBefore{}, err

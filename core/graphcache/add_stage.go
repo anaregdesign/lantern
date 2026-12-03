@@ -24,6 +24,8 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	overlapsStoredOwner bool
 	promotedUnprojected int
 	floorReads          AppliedEdgeRemovals[S]
+
+	canWriteDormantEndpoints bool
 }
 
 type stagedEdgeAddPlan[S comparable] struct {

@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 func TestS2CRestoreRefusesIncompleteCreate(t *testing.T) {
@@ -28,7 +28,7 @@ func TestS2CRestoreRefusesIncompleteCreate(t *testing.T) {
 	}
 	// Construction cleanup must release every partially acquired native lease.
 	for _, p := range []string{c.PPath, c.BPath} {
-		lease, e := mutationlog.AcquireFileWALLease(p)
+		lease, e := filewal.AcquireFileWALLease(p)
 		if e != nil {
 			t.Fatal("construction leaked lease", e)
 		}

@@ -203,10 +203,13 @@ type snapshotInstallCompletion struct {
 // lock. Completion is not proof of repair: the original admission and fault
 // guards still run afterward. A later install may race and must still refuse.
 func (s *Executor) waitForActiveSnapshotInstall(ctx context.Context) error {
+	return waitForSnapshotInstall(ctx, s.activeSnapshotInstall.Load(), nil)
+}
+
+func waitForSnapshotInstall(ctx context.Context, completion *snapshotInstallCompletion, policyInvalidated <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	completion := s.activeSnapshotInstall.Load()
 	if completion == nil {
 		return nil
 	}
@@ -214,11 +217,18 @@ func (s *Executor) waitForActiveSnapshotInstall(ctx context.Context) error {
 	case <-ctx.Done():
 		return rpcwire.ContextError(ctx.Err())
 	case <-completion.done:
+	case <-policyInvalidated:
+		return checkSearchPolicyOutput(ctx)
 	}
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	return nil
+	select {
+	case <-policyInvalidated:
+		return checkSearchPolicyOutput(ctx)
+	default:
+		return nil
+	}
 }
 
 // BeginSnapshotInstall invalidates the current CDC generation before a peer
@@ -445,6 +455,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					return err
 				}
 				defer prepared.projection.target.Abort()
+				defer prepared.origins.seal.closeRecovery()
 			}
 			s.snapshotReadCutMu.Lock()
 			gate, err := s.lockPublicationGateChecked("snapshot", false, validate)
@@ -1446,6 +1457,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
 			return err
 		}
+		if err := s.checkReceiptEdgePutCut(m); err != nil {
+			return err
+		}
 		if s.ledger != nil {
 			ts := hlcFromProto(m.GetHlc())
 			if _, err := s.checkDurableGraphMutationPreflight(m); err != nil {
@@ -1502,6 +1516,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 func (s *Executor) applyQueuedGraphMutation(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
 	result, err := s.applyOwnedMutationGraph(ctx, pending.mutation)
 	if err != nil {
+		if isAnyGraphAdd(pending.mutation) && errors.Is(err, errReceiptEdgeAddPreimage) {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
 		if s.ledger != nil {
 			s.receiptOriginCutMu.Lock()
 			s.markReceiptCommitFaultLocked()

@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"crypto/sha256"
@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
@@ -46,7 +47,7 @@ type fileWALCutPass struct {
 // deterministic and side-effect-free; decode rejects malformed payloads and
 // validate checks application-specific relationships between the decoded
 // payload and frame metadata. The function never repairs or writes a WAL.
-func InspectFileWALCut(path string, seq uint64, decode func([]byte) (MutationOp, error), validate func(Entry) error) (FileWALCut, error) {
+func InspectFileWALCut(path string, seq uint64, decode func([]byte) (mutationlog.MutationOp, error), validate func(mutationlog.Entry) error) (FileWALCut, error) {
 	cuts, err := InspectFileWALCuts(path, []uint64{seq}, decode, validate)
 	if err != nil {
 		return FileWALCut{}, err
@@ -58,7 +59,7 @@ func InspectFileWALCut(path string, seq uint64, decode func([]byte) (MutationOp,
 // Every requested prefix and the complete observed tip are derived from the
 // same two stable passes over one file identity. Duplicate and zero sequences
 // are allowed; at least one cut is required.
-func InspectFileWALCuts(path string, seqs []uint64, decode func([]byte) (MutationOp, error), validate func(Entry) error) ([]FileWALCut, error) {
+func InspectFileWALCuts(path string, seqs []uint64, decode func([]byte) (mutationlog.MutationOp, error), validate func(mutationlog.Entry) error) ([]FileWALCut, error) {
 	if decode == nil || validate == nil {
 		return nil, errors.New("mutationlog: FileWAL cut decoder and entry validator are required")
 	}
@@ -108,7 +109,7 @@ func InspectFileWALCuts(path string, seqs []uint64, decode func([]byte) (Mutatio
 	return first.cuts, nil
 }
 
-func inspectFileWALCutsPass(f *os.File, seqs []uint64, decode func([]byte) (MutationOp, error), validate func(Entry) error) (fileWALCutPass, error) {
+func inspectFileWALCutsPass(f *os.File, seqs []uint64, decode func([]byte) (mutationlog.MutationOp, error), validate func(mutationlog.Entry) error) (fileWALCutPass, error) {
 	result := fileWALCutPass{cuts: make([]FileWALCut, len(seqs))}
 	indexes := make(map[uint64][]int, len(seqs))
 	for i, seq := range seqs {
@@ -126,7 +127,7 @@ func inspectFileWALCutsPass(f *os.File, seqs []uint64, decode func([]byte) (Muta
 		result.cuts[i].ChainSHA256 = chain
 	}
 	offset := int64(len(fileWALMagic))
-	last, err := scanFileWALFrames(f, decode, validate, func(entry Entry, header, body []byte) error {
+	last, err := scanFileWALFrames(f, decode, validate, func(entry mutationlog.Entry, header, body []byte) error {
 		_, _ = h.Write(header)
 		_, _ = h.Write(body)
 		chain = fileWALChainNext(chain, header, body)

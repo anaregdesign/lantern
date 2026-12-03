@@ -568,7 +568,7 @@ receipt deadline without a WAL row. After wall-clock rollback, replay can
 retain that committed row again, but its bytes alone do not prove that
 `CONFIRMED` is still valid. Serving status needs a durable clock bound or
 must fail closed after epoch rollover.
-`mutationlog.AcquireFileWALLease` provides an advisory process lock for the
+`filewal.AcquireFileWALLease` provides an advisory process lock for the
 WAL path across separate audit, replay, and append calls. A production owner
 must hold it throughout those calls and shutdown, use its canonical path,
 and never unlink the stable `.lease` sidecar. The former data FileWAL

@@ -37,19 +37,34 @@ func (c *GraphCache[S, T]) tryApplyStoredSettledEdgePuts(
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.usesSettledUnprojectedEdgeHeadersLocked() || c.storage.expectedGeneration != 0 || c.storage.graphSnapshotReplay {
+	store := c.storage
+	if store == nil || store.expectedGeneration != 0 || store.graphSnapshotReplay {
+		return nil, nil, nil
+	}
+	durableHeaders := c.usesSettledUnprojectedEdgeHeadersLocked()
+	receipt := store.receiptVertexHeaders && store.topologyRequired && store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
+	if !durableHeaders && !receipt {
 		return nil, nil, nil
 	}
 	c.publicationGate.Lock()
 	defer c.publicationGate.Unlock()
-	if !slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return c.edges.bucket(item.Tail, item.Head) == nil }) {
+	hasMissingBucket := slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return c.edges.bucket(item.Tail, item.Head) == nil })
+	if durableHeaders && !hasMissingBucket || !durableHeaders && hasMissingBucket {
 		return nil, nil, nil
 	}
 	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
 		return nil, nil, err
 	}
-	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, c.applicationTime(), local, admission)
+	now := c.applicationTime()
+	// Receipt serving first adopts the existing-bucket live Reset. Terminal
+	// effects still use its established membership and publication owners.
+	if receipt && !durableHeaders && slices.ContainsFunc(items, func(item EdgeItem[S]) bool {
+		return putWriteAt(item.Expiration, item.CausalBarrier, now) != resetWrite
+	}) {
+		return nil, nil, view.Close()
+	}
+	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission)
 	if err := errors.Join(err, ctx.Err(), view.Close()); err != nil || outcomes == nil {
 		return nil, nil, err
 	}
@@ -256,7 +271,7 @@ func (c *GraphCache[S, T]) readStoredPutEndpoints(
 			endpoints[i] = endpoints[0]
 			break
 		}
-		proof, err := c.readStoredResetEndpoint(view, endpoint, true)
+		proof, err := c.readStoredResetEndpoint(ctx, view, endpoint, true)
 		if err != nil {
 			return nil, c.onlineStorageError(ctx, err)
 		}
@@ -339,7 +354,7 @@ func (c *GraphCache[S, T]) checkStoredProtectedEdgePutEndpoints(
 			if !found {
 				return fmt.Errorf("%w: protected Edge Put has no endpoint preimage", graphstore.ErrInvalidRow)
 			}
-			if err := checkStoredProtectedEdgeEndpointPreimage(rows, view, key, proof.before, proof.degree != nil); err != nil {
+			if err := checkStoredProtectedEdgeEndpointPreimage(ctx, rows, view, key, proof.before, proof.degree != nil); err != nil {
 				return err
 			}
 			// Incidence certified the slot miss at admission. A disjoint
@@ -352,7 +367,7 @@ func (c *GraphCache[S, T]) checkStoredProtectedEdgePutEndpoints(
 }
 
 func checkStoredProtectedEdgeEndpointPreimage[S comparable, T any](
-	rows *graphstore.Rows[S, T], view *graphstore.ReadView, key S, before storedEdgeEndpointBefore, checkPrimary bool,
+	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key S, before storedEdgeEndpointBefore, checkPrimary bool,
 ) error {
 	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 	if err != nil {
@@ -362,7 +377,9 @@ func checkStoredProtectedEdgeEndpointPreimage[S comparable, T any](
 		return &tarp.OpError{Operation: "stage protected Edge Put", Phase: "prepare", Outcome: tarp.NotApplied,
 			Err: fmt.Errorf("%w: protected Edge Put endpoint changed", graphstore.ErrGenerationChanged)}
 	}
-	if checkPrimary {
+	if before.receiptHeader != nil {
+		_, err = readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, key, before)
+	} else if checkPrimary {
 		_, err = readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
 	}
 	return err

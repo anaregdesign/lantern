@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -396,7 +397,7 @@ func TestGraphDeleteEffectWALPrefixExactVictimsStayBounded(t *testing.T) {
 
 func TestGraphDeleteEffectWALFileRoundTripBeforeRecoveryGate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "delete-effect.wal")
-	wal, err := mutationlog.CreateFileWAL(path, encodeReceiptWALUnion)
+	wal, err := filewal.CreateFileWAL(path, encodeReceiptWALUnion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +416,7 @@ func TestGraphDeleteEffectWALFileRoundTripBeforeRecoveryGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	visits := 0
-	if err := mutationlog.ReplayFileWAL(path, decodeReceiptWALUnion, func(entry mutationlog.Entry) error {
+	if err := filewal.ReplayFileWAL(path, decodeReceiptWALUnion, func(entry mutationlog.Entry) error {
 		visits++
 		if err := validateReceiptWALUnionEntry(entry); err != nil {
 			return err

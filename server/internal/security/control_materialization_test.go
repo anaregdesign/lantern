@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
@@ -392,7 +393,7 @@ func TestS2LocalOwnerCloseClosesAdmissionBeforeDraining(t *testing.T) {
 		}
 		aliasPath = filepath.Join(alias, "close.wal")
 	}
-	if lease, err := mutationlog.AcquireFileWALLease(aliasPath); !errors.Is(err, mutationlog.ErrFileWALLeaseBusy) {
+	if lease, err := filewal.AcquireFileWALLease(aliasPath); !errors.Is(err, filewal.ErrFileWALLeaseBusy) {
 		if lease != nil {
 			_ = lease.Close()
 		}
@@ -416,7 +417,7 @@ func TestS2LocalOwnerCloseClosesAdmissionBeforeDraining(t *testing.T) {
 	if err = o.Close(); err != nil {
 		t.Fatal("non-idempotent close", err)
 	}
-	lease, err := mutationlog.AcquireFileWALLease(path)
+	lease, err := filewal.AcquireFileWALLease(path)
 	if err != nil {
 		t.Fatal("lease retained after drain", err)
 	}
@@ -603,7 +604,7 @@ func TestS2LocalCrossProcessAliasLease(t *testing.T) {
 		_ = contender.Close()
 		t.Fatal("alias escaped live process lease")
 	}
-	if !errors.Is(err, mutationlog.ErrFileWALLeaseBusy) {
+	if !errors.Is(err, filewal.ErrFileWALLeaseBusy) {
 		t.Fatal("alias contender was not lease-blocked", err)
 	}
 	if err := cmd.Process.Kill(); err != nil {

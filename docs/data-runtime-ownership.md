@@ -91,10 +91,15 @@ previously released frontier. A definite ordinary Graph WAL refusal can
 use the current durable Origin cut in GraphOnly and Receipt-enabled mode
 when every pending fault has its original proof. Independent Origin commits
 remain visible to the recovery cursor. Recovery paths that must return the
-exact frontier while storage refuses reads still own the last published
-Origin projection. Startup checks the retained relay against the ordered
-durable Origins and turns its private verification map into that recovery
-projection. Charge the retained state separately.
+exact frontier while storage refuses reads use an independently readable
+Origin image. Namespaced serving binds that image and its bounded delta to
+the last acknowledged relay tip, Origin count and proof root. Startup
+verifies the retained relay terminals against ordered durable Origins with
+bounded scratch. A write reserves delta space before applying Graph effects.
+The existing acknowledgement releases its exact Origin change, or selects a
+prepared image when installing a new generation. Image rotation streams the
+acknowledged rows into owner-local scratch. Embedded memory runtimes own
+their own Origin tracker.
 
 Public reads hold the shared Snapshot-read latch and compare fresh pointer
 certificates around detached captures, with three bounded attempts then the
@@ -163,10 +168,20 @@ Dense durable Receipt archive capture borrows one certified pin for Graph,
 Receipt and Origin rows. Its Graph frames include retained Edge floors and
 the barriers derived from expired Put rows.
 
+The namespaced Receipt provider certifies the same selected durable Edge
+topology while qualifying its Vertex attachment headers. Graph certification
+precedes the initial Receipt clock write and the relay trim. Ordinary and
+Receipt-backed writes retain only the affected ownership evidence, and a native
+selection can carry the topology witness into the replacement generation while
+admitted readers finish on their old cuts.
+
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
-use the same credit pool. The HTTP owner interrupts a blocked request body
-at its admitted deadline or when its admitted authority ends.
+use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as
+well. Its HTTP owner retains the credit through the final writer and read-pin
+release. The HTTP owner interrupts a blocked Snapshot request body at its
+admitted deadline or when its admitted authority ends. GraphStore observes
+open read pins across generation selection, including count and oldest age.
 
 Edge D3 export streams the ordered rows from the acknowledged cut. A bound
 generation export overlays only the original pending edits, each checked
@@ -183,9 +198,12 @@ receiver's original publication evidence through retry. Ordinary Graph
 publication preflight borrows one candidate for both the WAL and peer frame
 checks. The actual accepted effects come from the Graph application.
 
-Fresh disk Search certifies its Graph and derived index pins under
-the shared publication gate, then ranks once and detaches full Vertices while
-holding the Snapshot-read latch. It releases the disk reader before rechecking
+Fresh public Search that waits on an active Snapshot borrows the same Query
+engine slot it uses for execution. The wait releases its slot on cancellation,
+refusal, or invalidation by the Search policy. Disk Search certifies its Graph
+and derived index pins under the shared publication gate. It ranks once and
+detaches full Vertices while holding the Snapshot-read latch. It releases the
+disk reader before rechecking
 storage and publication faults. A fault that was repaired during ranking still
 refuses the result. A refresh wait releases both Graph latches before selecting
 a new pair.

@@ -161,6 +161,7 @@ func (s *Executor) installReceiptBaseline(
 				return err
 			}
 			defer stage.projection.target.Abort()
+			defer stage.origins.closeRecovery()
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}
@@ -496,6 +497,12 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if _, err := s.verifyReceiptBaselineOrigins(ctx, s.publishedOriginsOn(view), &observed.origins, prepared.capture.Origins); err != nil {
 			return err
 		}
+		// The final proof consumed this view. The exclusive publication cut
+		// stays held, and the marker owns its own prior Origin pin.
+		if err := view.Close(); err != nil {
+			return fmt.Errorf("service: close final receipt baseline proof: %w", err)
+		}
+		view = nil
 		rotatedGeneration, err := nextReceiptRuntimeGeneration(receiptRuntime.generation)
 		if err != nil {
 			return err
@@ -532,8 +539,11 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		} else {
 			defer graphStage.abort()
 		}
-		originStage := s.origins.stageReceiptOriginProjection(prepared.capture.Origins)
-		defer originStage.Abort()
+		var originStage *originProjectionStage
+		if !s.runtime.tarp.requiresOriginRecovery() {
+			originStage = s.origins.stageReceiptOriginProjection(prepared.capture.Origins)
+			defer originStage.Abort()
+		}
 		floor, err := receiptBaselineRestoreFloor(
 			prepared.candidate.CutoffHLC,
 			candidateClock,
@@ -579,7 +589,9 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			receiptRuntime.generation = rotatedGeneration
 			receiptRuntime.committedBaseline = digest
 			clockStage.Commit()
-			originStage.Commit()
+			if originStage != nil {
+				originStage.Commit()
+			}
 			graphStage.commit()
 			storeStage.Commit()
 		}

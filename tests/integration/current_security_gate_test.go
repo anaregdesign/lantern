@@ -1073,6 +1073,31 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			t.Fatal("whole batch authority", e)
 		}
 		if !configuredSourceIntegration {
+			t.Run("stored Vertex materialization", func(t *testing.T) {
+				const prefix = "orders:stored-vertex:"
+				expires := timestamppb.New(time.Now().UTC().Add(time.Hour))
+				expected := []*pb.Vertex{
+					{Key: prefix + "a", Value: &pb.Vertex_String_{String_: "visible"}, Expiration: expires},
+					{Key: prefix + "b", Value: &pb.Vertex_String_{String_: "second"}, Expiration: expires},
+					{Key: prefix + "c", Value: &pb.Vertex_String_{String_: "last"}, Expiration: expires},
+				}
+				if _, err := c.PutVertices(ctx, securityWireRequest(token, &pb.PutVerticesRequest{Vertices: expected})); err != nil {
+					t.Fatal("seed isolated stored query", err)
+				}
+				single, err := c.GetVertex(ctx, securityWireRequest(token, &pb.GetVertexRequest{Key: expected[0].GetKey()}))
+				if err != nil || !proto.Equal(single.Msg.GetVertex(), expected[0]) {
+					t.Fatal("qualified stored point read", single, err)
+				}
+				page, err := c.ScanVertices(ctx, securityWireRequest(token, &pb.ScanVerticesRequest{Prefix: prefix, Limit: 2}))
+				if err != nil || len(page.Msg.GetVertices()) != 2 || !proto.Equal(page.Msg.GetVertices()[0], expected[0]) ||
+					!proto.Equal(page.Msg.GetVertices()[1], expected[1]) || len(page.Msg.GetNextCursor()) == 0 {
+					t.Fatal("qualified first stored page", page, err)
+				}
+				page, err = c.ScanVertices(ctx, securityWireRequest(token, &pb.ScanVerticesRequest{Prefix: prefix, Limit: 2, Cursor: page.Msg.GetNextCursor()}))
+				if err != nil || len(page.Msg.GetVertices()) != 1 || !proto.Equal(page.Msg.GetVertices()[0], expected[2]) || len(page.Msg.GetNextCursor()) != 0 {
+					t.Fatal("qualified final stored page", page, err)
+				}
+			})
 			for _, mode := range []struct {
 				name    string
 				options []connect.ClientOption

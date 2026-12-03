@@ -132,6 +132,7 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := EdgeKey[string]{Tail: "dangling\x00tail", Head: "head"}
+	neighbor := EdgeKey[string]{Tail: key.Tail, Head: key.Head + "\x00"}
 	now := time.Unix(100, 0).UTC()
 	soon, later := now.Add(time.Minute), now.Add(time.Hour)
 	edge := Edge{LastOrdinal: 1}
@@ -149,7 +150,10 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 				return err
 			}
 		}
-		return nil
+		if err := rows.PutEdge(b, gen, neighbor, Edge{}); err != nil {
+			return err
+		}
+		return rows.ReplaceSource(b, gen, neighbor, removed.ID, nil, &removed.Source)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +167,11 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		return view
 	}
 	legacy := read()
+	for _, limit := range []int{0, 2, 7} {
+		if got, err := rows.CountEdgeSourcesUpTo(ctx, legacy.Rows(), key, limit); err != nil || got != min(5, limit) {
+			t.Fatalf("retained Source count at limit %d = %d/%v", limit, got, err)
+		}
+	}
 	if _, err := rows.SourceFollowsBucket(ctx, legacy, key, removed.ID, removed.Source.HLC); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("unverified append ordering: %v", err)
 	}
@@ -239,6 +248,12 @@ func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := read()
+	if got, err := rows.CountEdgeSourcesUpTo(ctx, current.Rows(), key, 7); err != nil || got != 4 {
+		t.Fatalf("selected cut retained Source count = %d/%v", got, err)
+	}
+	if got, err := rows.CountEdgeSourcesUpTo(ctx, pinned.Rows(), key, 7); err != nil || got != 5 {
+		t.Fatalf("old pin retained Source count = %d/%v", got, err)
+	}
 	if got, err := rows.SummarizeEdgeSources(ctx, current.Snapshot, current.Generation, key, edge, now, nil); err != nil || got != planned {
 		t.Fatalf("committed summary: %+v, %v, want %+v", got, err, planned)
 	}

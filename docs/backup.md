@@ -22,18 +22,23 @@ These settings bound logical cache charges and B+tree workspace. Size process
 and container limits separately for in-flight work, runtime overhead and the
 filesystem page cache.
 
-A Vertex row's key identifies the Vertex. Its header carries the absolute
-expiration and causal HLC. The small TTL projection copies this header in
-the same commit so endpoint checks can skip the payload. An explicit Vertex
-retains its protobuf, including unknown fields. Graph writes, full reads and
-startup recovery check that its key and expiration match the row. For an
-implicit endpoint the payload is absent. Public backup and private Snapshot
-construct its wire Vertex from the row key and expiration.
+The Vertex header owns the absolute expiration, causal HLC, application
+payload length and SHA-256 digest. GraphStore writes that header and its
+attachment in the same commit. A checked header read also proves that its
+exact attachment key is indexed at that cut. Full value reads, startup and
+sealed Snapshot selection verify the attachment bytes against the header.
+Explicit Vertices keep their original protobuf bytes, including unknown
+fields. The codec verifies that the Vertex key and expiration agree with
+the header. An implicit endpoint has an empty application payload. Public
+backup and private Snapshot construct its wire Vertex from the header.
 
-Lantern graph format `LGS3` stores each Edge weight and its expiration in a
+Lantern graph format `LGS4` stores each Edge weight and its expiration in a
 Source row. The Edge header retains the causal reset HLC and local Add ordinal.
-Directories and private recovery points in `LGS2` require their original
-Lantern version. Before switching versions, retain a verified private recovery
+Directories and native recovery points in `LGS3` or earlier require their
+matching Lantern version. The GraphStore opener rejects their manifests
+before applying any graph writes. Physical restore verifies the copied image
+in staging and installs the destination only after validating the application
+cut. Before switching versions, retain a verified private recovery
 point and that binary. For graph-only transfers, export the public graph with
 the old binary and import it into a fresh directory. Receipt epochs, source identities and causal history
 require a private recovery point and a compatible binary.

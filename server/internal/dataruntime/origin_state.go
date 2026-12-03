@@ -2,6 +2,8 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
+	"encoding/hex"
 	"errors"
 	"math"
 	"sort"
@@ -340,6 +342,37 @@ func (t *originStateTracker) States() []OriginState {
 	return rows
 }
 
+// appendResumeCursor visits the recovery projection under its read lock.
+// Only the final cursor is retained, and the first exhausted Origin is
+// selected in the same byte order as the standalone state export.
+func (t *originStateTracker) appendResumeCursor(ctx context.Context, cursor map[string]uint64) error {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var first hlc.NodeID
+	var exhausted bool
+	for id, row := range t.m {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if row.seq == math.MaxUint64 {
+			if !exhausted || bytes.Compare(id[:], first[:]) < 0 {
+				first, exhausted = id, true
+			}
+			continue
+		}
+		if !exhausted {
+			cursor[hex.EncodeToString(id[:])] = row.seq + 1
+		}
+	}
+	if exhausted {
+		return exhaustedOriginResumeCursor(first)
+	}
+	return nil
+}
+
 func copyOriginStates(rows map[hlc.NodeID]originRow) []OriginState {
 	out := make([]OriginState, 0, len(rows))
 	for id, row := range rows {
@@ -402,7 +435,9 @@ func (s *Executor) OriginStatesCount() int {
 // release the accepted Origin just after the ring and other callbacks.
 func (s *Executor) releaseGraphFirstOrigin(origin hlc.NodeID, seq uint64, ts hlc.Timestamp, prepared *tarpOriginWALAttempt) bool {
 	if prepared != nil {
-		s.origins.recordProven(origin, seq, ts)
+		if !prepared.prior.relay.requiresOriginRecovery() {
+			s.origins.recordProven(origin, seq, ts)
+		}
 		prepared.publish()
 		return true
 	}

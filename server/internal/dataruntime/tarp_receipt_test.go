@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -110,6 +111,138 @@ func TestTarpReceiptsSurviveRelayEvictionAndRestart(t *testing.T) {
 	vertex, err := s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "original"})
 	if err != nil || vertex.GetVertex().GetString_() != "overwritten" || s.LocalSeq(config.NodeID) != 2 {
 		t.Fatalf("receipt replay reapplied graph or relay: %v %v", vertex, err)
+	}
+}
+
+func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	cfg := durableRuntimeTestConfig(dir)
+	cfg.NamespaceFormat, cfg.DefaultTTL = keyspace.Version, 0
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	seed, s := openTarpReceiptTestRuntime(t, dir, cfg, true)
+	request := &pb.PutVerticesRequest{ReceiptContext: publicReceiptContext(t, seed, 0x52, 2), Vertices: []*pb.Vertex{
+		{Key: "tail", Value: &pb.Vertex_String_{String_: "original"}},
+		{Key: "head"},
+	}}
+	result, err := s.Public().PutVertices(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := graphcache.ContribID{1}
+	if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 7}, ContribId: id[:]}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "third"}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const elapsed = keyspace.DataPrefix + "elapsed"
+	if err := seed.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		// Model a finite primary that elapsed while nobody was serving.
+		expiration := time.Unix(1, 0)
+		return rows.PutVertex(w, gen, elapsed, graphstore.Vertex[*pb.Vertex]{
+			Value:      &pb.Vertex{Key: elapsed, Expiration: timestamppb.New(expiration)},
+			Expiration: expiration, HLC: hlc.Timestamp{WallNs: 1, NodeID: cfg.NodeID},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	origins, err := s.CommittedOriginStates(ctx)
+	if err != nil || len(origins) != 1 || origins[0].LastSeq != 3 {
+		t.Fatalf("seeded Origin = %v/%v", origins, err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Log.Capacity = 2
+	db, err := graphstore.OpenExisting(ctx, dir, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	before, err := seed.tarp.readCut(old.Snapshot, old.Generation)
+	if err != nil || before.first != 1 || before.last != 3 {
+		t.Fatalf("seeded relay = %+v/%v", before, err)
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("private recovery already exposed its topology")
+	}
+	rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.EdgeCount() != 1 || len(graph.SnapshotVertices()) != 0 {
+		t.Fatal("lower capacity lost normalized durable topology")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		after, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+		if err != nil || after.first != 2 || after.last != before.last || after.digest != before.digest ||
+			after.originWitness() != before.originWitness() || !rt.tarp.acknowledgesOrigins(after) {
+			t.Fatalf("trimmed relay = %+v/%v", after, err)
+		}
+		if _, err := view.Snapshot.Get(tarpEntryKey(view.Generation, 1)); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("evicted relay record is still selected: %v", err)
+		}
+		for seq := after.first; seq <= after.last; seq++ {
+			prior, err := old.Snapshot.Get(tarpEntryKey(old.Generation, seq))
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := view.Snapshot.Get(tarpEntryKey(view.Generation, seq))
+			if err != nil || !bytes.Equal(current, prior) {
+				t.Fatalf("retained relay record %d changed: %v", seq, err)
+			}
+		}
+		if _, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, elapsed); err != nil || found {
+			t.Fatalf("selected expired primary after readiness: %t/%v", found, err)
+		}
+		if _, found, err := rows.GetVertexMetadata(old.Snapshot, old.Generation, elapsed); err != nil || !found {
+			t.Fatalf("old pin lost its expired primary: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if err := rt.CertifyInstallation(s, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(s, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(s, replication); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.CommittedOriginStates(ctx); err != nil || !slices.Equal(got, origins) {
+		t.Fatalf("admitted Origin changed across trim: %v/%v", got, err)
+	}
+	if replay, err := s.Public().PutVertices(ctx, request); err != nil || !proto.Equal(replay, result) || s.LocalSeq(cfg.NodeID) != 3 {
+		t.Fatalf("original Receipt after lower-capacity reopen = %v/%v", replay, err)
+	}
+	if edge, err := s.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"}); err != nil || edge.GetEdge().GetWeight() != 7 {
+		t.Fatalf("admitted settled Edge after recovery = %v/%v", edge, err)
 	}
 }
 
@@ -759,5 +892,268 @@ func TestTarpReceiptPeerExactVertexPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestTarpReceiptVertexPublicationUsesCertifiedConnectedTopology(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	cfg := durableRuntimeTestConfig(dir)
+	cfg.NamespaceFormat, cfg.DefaultTTL = keyspace.Version, 0
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	const updated, peerDeleted, localDeleted, anchor, independent = "updated", "peer-deleted", "local-deleted", "anchor", "independent"
+	value := func(key, payload string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: payload}}
+	}
+	seed, seedExecutor := openTarpReceiptTestRuntime(t, dir, cfg, true)
+	large := &pb.Vertex{Key: updated, Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0x56}, graphcache.GraphMutationMaxScratchBytes+1)}}
+	for _, vertex := range []*pb.Vertex{large, value(peerDeleted, "old peer"), value(localDeleted, "old local"),
+		value(anchor, "anchor"), value(independent, "untouched")} {
+		if _, err := seedExecutor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edges := []*pb.Edge{
+		{Tail: updated, Head: anchor, Weight: 3},
+		{Tail: anchor, Head: peerDeleted, Weight: 5},
+		{Tail: localDeleted, Head: anchor, Weight: 7},
+		{Tail: anchor, Head: independent, Weight: 11},
+	}
+	for i, edge := range edges {
+		id := graphcache.ContribID{byte(i + 1)}
+		if _, err := seedExecutor.Public().AddEdge(ctx, &pb.AddEdgeRequest{Edge: edge, ContribId: id[:]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedEntries := seed.log.RetainedEntries()
+	baseStamp := seedEntries[len(seedEntries)-1].HLC
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExisting(ctx, dir, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	target, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if err := rt.CertifyInstallation(target, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(target, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(target, replication); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || len(graph.SnapshotVertices()) != 0 || graph.EdgeCount() != len(edges) {
+		t.Fatal("target did not reopen with omitted connected descriptors")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	originCfg := cfg
+	originCfg.NodeID = hlc.NodeID{0x32}
+	origin, source := openTarpReceiptTestRuntime(t, t.TempDir(), originCfg, true)
+	if err := origin.clock.RestoreFloor(baseStamp); err != nil {
+		t.Fatal(err)
+	}
+	type wireReceipt interface {
+		ReplicationMutation() (*pb.Mutation, error)
+	}
+	readLast := func(runtime *ServingRuntime) wireReceipt {
+		t.Helper()
+		entries := runtime.log.RetainedEntries()
+		view, err := runtime.tarp.Pin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, err := view.Read(entries[len(entries)-1])
+		if err := errors.Join(err, view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return entry.Op.(wireReceipt)
+	}
+	reject := func(call func() error) {
+		t.Helper()
+		before := rt.log.Len()
+		write := rt.tarp.stage
+		refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse connected Vertex Receipt WAL")}
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string],
+			writer graphcache.StorageRowWriter[string, *pb.Vertex],
+		) error {
+			if err := write(ctx, gen, snap, w, keys, writer); err != nil {
+				return err
+			}
+			return refusal
+		}
+		err := call()
+		rt.tarp.stage = write
+		if !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || rt.log.Len() != before ||
+			rt.graph.StorageError() != nil || target.receiptCommitFaulted || len(graph.SnapshotVertices()) != 0 {
+			t.Fatalf("definite connected Vertex refusal altered the published cut: %v", err)
+		}
+	}
+	apply := func(operation wireReceipt) {
+		t.Helper()
+		wire, err := operation.ReplicationMutation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reject(func() error { return target.ApplyMutation(ctx, wire) })
+		seq := wire.GetSeq()
+		if before, err := target.CommittedOriginSequence(ctx, originCfg.NodeID); err != nil || before != seq-1 {
+			t.Fatalf("refused peer WAL Origin = %d/%v", before, err)
+		}
+		pending := target.pendingMutations[originCfg.NodeID][seq]
+		if pending == nil || pending.localReceipt == nil || pending.applied {
+			t.Fatal("peer rejection lost its original unpublished receipt")
+		}
+		want, err := encodeRelayRecord(pending.localReceipt, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := target.ApplyMutation(ctx, wire); err != nil {
+			t.Fatal(err)
+		}
+		got, err := encodeRelayRecord(readLast(rt), 0)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("peer retry changed its persisted evidence: %v", err)
+		}
+		if after, err := target.CommittedOriginSequence(ctx, originCfg.NodeID); err != nil || after != seq {
+			t.Fatalf("peer retry Origin = %d/%v, want %d", after, err, seq)
+		}
+		var receipts []mutationreceipt.Receipt
+		switch operation := operation.(type) {
+		case *vertexPutReceiptEnvelope:
+			receipts = operation.Receipts
+		case *vertexDeleteReceiptEnvelope:
+			receipts = operation.Receipts
+		}
+		for _, original := range receipts {
+			status, stored, err := lookupTestActiveReceipt(rt, original.ID, time.Now())
+			if err != nil || status != mutationreceipt.Confirmed || stored.Intent != original.Intent || !sameReceiptWALDecision(stored, original) {
+				t.Fatalf("original peer receipt changed: %+v/%v/%v", stored, status, err)
+			}
+		}
+	}
+	if _, err := source.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: value(updated, "replacement"),
+		ReceiptContext: publicReceiptContext(t, origin, 0x61, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	apply(readLast(origin))
+	if _, err := source.Public().DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{peerDeleted, peerDeleted},
+		ReceiptContext: publicReceiptContext(t, origin, 0x62, 2)}); err != nil {
+		t.Fatal(err)
+	}
+	apply(readLast(origin))
+	request := &pb.DeleteVerticesRequest{Keys: []string{localDeleted, localDeleted}, ReceiptContext: publicReceiptContext(t, rt, 0x63, 2)}
+	localSeq := target.LocalSeq(cfg.NodeID)
+	reject(func() error {
+		_, err := target.Public().DeleteVertices(ctx, request)
+		return err
+	})
+	result, err := target.Public().DeleteVertices(ctx, request)
+	if err != nil || !slices.Equal(result.GetExisted(), []bool{true, false}) || target.LocalSeq(cfg.NodeID) != localSeq+1 {
+		t.Fatalf("local connected Delete = %v/%v", result, err)
+	}
+	duplicate, err := target.Public().DeleteVertices(ctx, request)
+	if err != nil || !proto.Equal(result, duplicate) || target.LocalSeq(cfg.NodeID) != localSeq+1 {
+		t.Fatalf("local connected Delete receipt replay = %v/%v", duplicate, err)
+	}
+	for key, want := range map[string]string{updated: "replacement", anchor: "anchor", independent: "untouched"} {
+		reply, err := target.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || reply.GetVertex().GetString_() != want {
+			t.Fatalf("selected Vertex %q = %v/%v", key, reply, err)
+		}
+	}
+	for _, key := range []string{peerDeleted, localDeleted} {
+		if _, err := target.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("selected Vertex %q is still visible: %v", key, err)
+		}
+	}
+	if reply, err := target.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: anchor, Head: independent}); err != nil || reply.GetEdge().GetWeight() != 11 {
+		t.Fatalf("independent retained Edge = %v/%v", reply, err)
+	}
+	if graph.EdgeCount() != len(edges) || graph.VertexCount() != 3 || len(graph.SnapshotVertices()) != 0 {
+		t.Fatal("accepted Receipt effects drifted topology or left eligible descriptors")
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prior, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+updated); err != nil || !found ||
+		!bytes.Equal(prior.Value.GetBytes(), large.GetBytes()) {
+		t.Fatalf("old pin lost the large connected Vertex: %t/%v", found, err)
+	}
+	for _, key := range []string{peerDeleted, localDeleted} {
+		if _, found, err := rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, keyspace.DataPrefix+key); err != nil || !found {
+			t.Fatalf("old pin lost a deleted Vertex %q: %t/%v", key, found, err)
+		}
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for i, edge := range edges {
+			key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + edge.Tail, Head: keyspace.DataPrefix + edge.Head}
+			row, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: graphcache.ContribID{byte(i + 1)}})
+			if err != nil || !found || row.Weight != edge.Weight {
+				t.Fatalf("selected Source %v changed: %+v/%t/%v", key, row, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep a protected header under its original unpublished Add owner.
+	// The clean Receipt planner must decline its incident endpoint even
+	// when the Core owner has yet to trigger a Server publication fault.
+	dirtyKey := graphcache.EdgeKey[string]{Tail: keyspace.DataPrefix + independent, Head: keyspace.DataPrefix + anchor}
+	pending, err := graph.TryStoredEdgeAppend(ctx, []graphcache.EdgeItem[string]{{
+		Tail: dirtyKey.Tail, Head: dirtyKey.Head, Weight: 13, NoEndpointCreation: true, ContribID: graphcache.ContribID{10},
+	}}, rt.clock.Now(), &graphcache.WriteAdmission{RequireLiveEndpoints: true})
+	if err != nil || pending == nil {
+		t.Fatalf("protected Add stage = %v/%v", pending, err)
+	}
+	t.Cleanup(pending.Abort)
+	refused := errors.New("retain protected Add's original WAL")
+	if err := db.UpdateRows(ctx, func(gen uint64, snapshot *tarp.Snapshot, w graphstore.Writer) error {
+		keys := graphcache.StorageKeys[string]{Edges: []graphcache.EdgeKey[string]{dirtyKey}, SkipImplicitVertices: true}
+		if err := pending.StoreRows(ctx, rows, snapshot, w, gen, keys); err != nil {
+			return err
+		}
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("protected Add refusal = %v", err)
+	}
+	if err := pending.RetainStoredEdgeAppend(true); err != nil {
+		t.Fatal(err)
+	}
+	owner := pending.StoredEdgeAddOwner()
+	if owner == nil || !owner.RequiresIsolatedStorage() {
+		t.Fatal("test did not retain an exact protected header owner")
+	}
+	pending.Commit()
+	seq, retained := target.LocalSeq(cfg.NodeID), rt.log.Len()
+	if _, err := target.Public().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: independent, ReceiptContext: publicReceiptContext(t, rt, 0x64, 1)}); connect.CodeOf(err) != connect.CodeUnavailable ||
+		!errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || graph.StorageError() != nil || target.LocalSeq(cfg.NodeID) != seq || rt.log.Len() != retained {
+		t.Fatalf("incident Receipt Delete did not defer before WAL: %v", err)
 	}
 }

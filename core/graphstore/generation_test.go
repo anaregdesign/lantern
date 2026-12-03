@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -109,6 +110,135 @@ func TestGenerationPublishAndReclaim(t *testing.T) {
 	got, err := view.Snapshot.Get(key(view.Generation))
 	if err != nil || string(got) != "new" || view.Revision != 2 || view.Generation != g.ID() {
 		t.Fatalf("reopened %+v %q %v", view, got, err)
+	}
+}
+
+func TestGenerationReclaimPagesKeepSelectedAndPinnedRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	serviceRow := func(id uint64) []byte { return append(ServicePrefix(id), 1) }
+	if err := db.Update(func(id uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(serviceRow(id), []byte("old"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	stage := func(value string) *Generation {
+		t.Helper()
+		g, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value != "" {
+			if err := g.Apply(func(id uint64, w Writer) error {
+				w.Put(serviceRow(id), []byte(value))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return g
+	}
+	active := stage("active")
+	if err := active.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	abandoned := make([]uint64, 0, reclaimMarkerPageSize+1)
+	for i := 0; i < cap(abandoned); i++ {
+		value := ""
+		if i == 0 || i == cap(abandoned)-1 {
+			value = "abandoned"
+		}
+		g := stage(value)
+		abandoned = append(abandoned, g.ID())
+		g.Abort()
+	}
+	upper, err := db.reclaimMarkerEnd(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := stage("later pass")
+	late.Abort()
+	staging := stage("still staged")
+	defer staging.Abort()
+
+	checkRow := func(id uint64, want string) {
+		t.Helper()
+		got, err := db.raw.Get(serviceRow(id))
+		if want == "" {
+			if !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("generation %d still owns row %q/%v", id, got, err)
+			}
+		} else if err != nil || string(got) != want {
+			t.Fatalf("generation %d row = %q/%v, want %q", id, got, err, want)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := db.Reclaim(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled reclaim = %v", err)
+	}
+	checkRow(abandoned[0], "abandoned")
+	if err := db.reclaimMarkedGenerations(ctx, upper); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range abandoned {
+		if _, err := db.raw.Get(generationMarker(id)); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("abandoned marker %d was skipped: %v", id, err)
+		}
+		checkRow(id, "")
+	}
+	checkRow(late.ID(), "later pass")
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkRow(late.ID(), "")
+	checkRow(old.Generation, "old")
+	checkRow(active.ID(), "active")
+	checkRow(staging.ID(), "still staged")
+	if got, err := old.Snapshot.Get(serviceRow(old.Generation)); err != nil || string(got) != "old" {
+		t.Fatalf("original old pin row = %q/%v", got, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkRow(old.Generation, "")
+}
+
+func TestGenerationReclaimRejectsInvalidMarkers(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	g, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Abort()
+	for _, key := range [][]byte{append(generationMarker(1), 0), generationMarker(g.ID() + 1)} {
+		if err := db.raw.Put(key, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Reclaim(ctx); !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("malformed marker %x: %v", key, err)
+		}
+		if err := db.raw.Delete(key); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

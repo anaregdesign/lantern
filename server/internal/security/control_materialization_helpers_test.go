@@ -7,6 +7,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
@@ -102,7 +103,7 @@ func s2RestoreTestReplaceFinalPayload(t *testing.T, path string, payload []byte,
 	frame = append(frame, body...)
 	s2RestoreTestWriteFile(t, path, append(wal[:last:last], frame...))
 	seq := binary.BigEndian.Uint64(body)
-	cut, err := mutationlog.InspectFileWALCut(path, seq, func(b []byte) (mutationlog.MutationOp, error) { return append([]byte(nil), b...), nil }, func(mutationlog.Entry) error { return nil })
+	cut, err := filewal.InspectFileWALCut(path, seq, func(b []byte) (mutationlog.MutationOp, error) { return append([]byte(nil), b...), nil }, func(mutationlog.Entry) error { return nil })
 	if err != nil {
 		t.Fatal("forged bytes are not a valid physical WAL", err)
 	}

@@ -17,6 +17,18 @@ func TestSubscriptionSignalsOverflowWithoutDrainingDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer stream.Close()
+		var queue <-chan Entry
+		log.subsMu.Lock()
+		for live := range log.subscribers {
+			if live.stream == stream {
+				queue = live.ch
+				break
+			}
+		}
+		log.subsMu.Unlock()
+		if queue == nil {
+			t.Fatal("fixture did not register the exact live queue")
+		}
 		if _, err := log.Append(1, ts(1)); err != nil {
 			t.Fatal(err)
 		}
@@ -44,6 +56,14 @@ func TestSubscriptionSignalsOverflowWithoutDrainingDelivery(t *testing.T) {
 		}
 		if !errors.Is(stream.Err(), ErrSubscriptionLost) {
 			t.Fatalf("terminal error = %v, want subscription loss", stream.Err())
+		}
+		select {
+		case <-stream.stopped:
+		default:
+			t.Fatal("terminal forwarder waited for its receiver to close")
+		}
+		if retained := len(queue); retained != 0 {
+			t.Fatalf("ended forwarder retained %d queued entries before receiver Close", retained)
 		}
 		if first, ok := log.FirstSeq(); !ok || first != 1 {
 			t.Fatalf("history not retained at drop: first=%d exists=%t", first, ok)

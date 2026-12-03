@@ -1,6 +1,6 @@
 //go:build !windows
 
-package mutationlog
+package filewal
 
 import (
 	"errors"

@@ -161,6 +161,8 @@ func (reader *tarpDiskSearchReader) waitForPublication(ctx context.Context) erro
 	select {
 	case <-done:
 	case <-ctx.Done():
+	case <-searchPolicyInvalidated(ctx):
+		return checkSearchPolicyOutput(ctx)
 	}
 	return ctx.Err()
 }
@@ -229,26 +231,7 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	if err != nil {
 		return result
 	}
-	projection := newSearchProjectionCapture(spec, len(ranked), &result)
-	for _, rank := range ranked[:projection.limit] {
-		hit := &pb.SearchHit{Key: rank.ID, Score: rank.Score, ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE}
-		if spec.FullVertex {
-			vertex, found, err := input.rows.VertexAt(pinned.view.Rows(), rank.ID, now)
-			if err != nil {
-				result.BackendError = err
-				return result
-			}
-			if found && vertex != nil {
-				hit.Vertex = vertex // VertexAt decoded an owned value from the pinned row.
-				hit.ProjectionStatus = pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_SNAPSHOT
-			} else {
-				hit.ProjectionStatus = pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_MISSING
-			}
-		}
-		if !projection.add(hit) {
-			break
-		}
-	}
+	result.BackendError = pinned.projectRanks(ctx, spec, ranked, &result)
 	return result
 }
 
@@ -389,13 +372,20 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 			return errTarpSearchCut
 		}
 		ref := tarpSearchBaseRef{ID: id, Source: input.source}
-		current, err := index.AdvanceDiskBase(ctx, input.source, input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys), budget)
+		lineage := view.Lineage()
+		changes := input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys)
+		current, err := index.AdvanceDiskBase(ctx, input.source, func(emit func(search.DiskDocument, error) bool) {
+			// Derived preparation and the Graph selector consume the
+			// materialized changes and the source witness, not this view.
+			defer func() { _ = view.Close() }()
+			changes(emit)
+		}, budget)
 		if err != nil {
 			return err
 		}
 		selectionCtx := ctx
 		if current != index {
-			retry = &tarpSearchAdvanceSelection{before: before, after: ref, lineage: view.Lineage(), index: current}
+			retry = &tarpSearchAdvanceSelection{before: before, after: ref, lineage: lineage, index: current}
 			if deadline, ok := ctx.Deadline(); ok {
 				// The committed footer has superseded the selected one. The
 				// owned refresh can finish within its original deadline

@@ -61,7 +61,7 @@ func TestCurrentDataRPCHandlerDescriptorParity(t *testing.T) {
 				return nil
 			}))
 			var selected []connect.Spec
-			newCurrentDataRPCHandler(procedure, svc, connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
+			newDataRPCHandler(procedure, svc, connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
 				selected = append(selected, spec)
 				return nil
 			}))
@@ -96,7 +96,7 @@ func TestCurrentDataRPCHandlerTypedMessages(t *testing.T) {
 		procedure := "/" + graphv1connect.LanternServiceName + "/" + string(method.Name())
 		t.Run(string(method.Name()), func(t *testing.T) {
 			initialized := 0
-			handler := newCurrentDataRPCHandler(procedure, graphv1connect.UnimplementedLanternServiceHandler{}, connect.WithRequestInitializer(func(spec connect.Spec, message any) error {
+			handler := newDataRPCHandler(procedure, graphv1connect.UnimplementedLanternServiceHandler{}, connect.WithRequestInitializer(func(spec connect.Spec, message any) error {
 				initialized++
 				typed, ok := message.(proto.Message)
 				if !ok || typed.ProtoReflect().Descriptor() != method.Input() || spec.Procedure != procedure {
@@ -137,7 +137,7 @@ func TestCurrentDataRPCHandlerOptionParity(t *testing.T) {
 				}
 				return nil
 			}))...)
-			one := newCurrentDataRPCHandler(procedure, svc, append(options, connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
+			one := newDataRPCHandler(procedure, svc, append(options, connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
 				selected = spec
 				return nil
 			}))...)
@@ -173,7 +173,7 @@ func TestCurrentDataRPCHandlerOptionParity(t *testing.T) {
 			return nil
 		})}
 		_, full := graphv1connect.NewLanternServiceHandler(svc, options...)
-		one := newCurrentDataRPCHandler(procedure, svc, options...)
+		one := newDataRPCHandler(procedure, svc, options...)
 		for _, body := range []string{strings.Repeat(" ", 32) + "{}", `{"unknown":true}`} {
 			want := currentDataRPCResponse(full, http.MethodPost, procedure, "application/json", []byte(body))
 			got := currentDataRPCResponse(one, http.MethodPost, procedure, "application/json", []byte(body))
@@ -192,14 +192,14 @@ func TestCurrentDataRPCHandlerFreshAndUnknown(t *testing.T) {
 		calls++
 		return nil
 	})
-	first := newCurrentDataRPCHandler(graphv1connect.LanternServicePutVertexProcedure, svc, observe)
-	second := newCurrentDataRPCHandler(graphv1connect.LanternServicePutVertexProcedure, svc, observe)
+	first := newDataRPCHandler(graphv1connect.LanternServicePutVertexProcedure, svc, observe)
+	second := newDataRPCHandler(graphv1connect.LanternServicePutVertexProcedure, svc, observe)
 	if first == second || calls != 2 {
 		t.Fatal("selected requests shared a handler or constructed unused handlers", calls)
 	}
 	_, full := graphv1connect.NewLanternServiceHandler(svc)
 	for _, path := range []string{"", "/", "/graph.v1.LanternService/Unknown", graphv1connect.LanternServicePutVertexProcedure + "/", "/graph.v1.LanternService/putVertex", "/browser" + graphv1connect.LanternServicePutVertexProcedure, graphv1connect.LanternSecurityServiceGetCurrentPrincipalProcedure} {
-		handler := newCurrentDataRPCHandler(path, svc, observe)
+		handler := newDataRPCHandler(path, svc, observe)
 		if calls != 2 {
 			t.Fatal("unknown procedure constructed a Connect handler", path, calls)
 		}
@@ -255,7 +255,7 @@ func BenchmarkCurrentDataRPCHandlerConstruction(b *testing.B) {
 		b.Run(strings.TrimPrefix(procedure, "/"+graphv1connect.LanternServiceName+"/"), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				currentDataRPCBenchmarkHandler = newCurrentDataRPCHandler(procedure, svc, options...)
+				currentDataRPCBenchmarkHandler = newDataRPCHandler(procedure, svc, options...)
 			}
 		})
 	}

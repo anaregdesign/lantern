@@ -16,6 +16,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache/lru"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -174,7 +175,7 @@ func (s *searchSessionStore) create(requestHash [32]byte, configFingerprint stri
 
 // page validates a continuation before touching the result snapshot, then
 // returns owned hit clones so direct in-process callers cannot mutate the LRU.
-func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFingerprint string, limit int) (hits []*pb.SearchHit, next []byte, truncated, limited bool, err error) {
+func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFingerprint string, limit int, reserve rpcwire.ResponseMaterialization) (hits []*pb.SearchHit, next []byte, truncated, limited bool, err error) {
 	if s == nil || limit <= 0 {
 		return nil, nil, false, false, errSearchCursorInvalid
 	}
@@ -192,7 +193,7 @@ func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFin
 		return nil, nil, false, false, fmt.Errorf("%w: cursor expired", errSearchCursorStale)
 	}
 
-	hits, more, limited, err := s.clonePage(payload, requestHash, now, limit)
+	hits, more, limited, err := s.clonePage(payload, requestHash, now, limit, reserve)
 	if err != nil {
 		return nil, nil, false, false, err
 	}
@@ -208,7 +209,7 @@ func (s *searchSessionStore) page(cursor []byte, requestHash [32]byte, configFin
 
 // Acquire the clone slot before retaining any hit pointers. Queued readers
 // keep no evicted sessions alive, and create/remove never wait for a clone.
-func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int) (hits []*pb.SearchHit, more, limited bool, err error) {
+func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int, reserve rpcwire.ResponseMaterialization) (hits []*pb.SearchHit, more, limited bool, err error) {
 	s.workspace.pageCloneMu.Lock()
 	defer s.workspace.pageCloneMu.Unlock()
 
@@ -231,8 +232,23 @@ func (s *searchSessionStore) clonePage(payload searchCursorPayload, requestHash 
 	}
 	start := payload.Offset - entry.firstOffset
 	end := min(start+limit, len(entry.hits))
+	page := entry.hits[start:end]
+	if reserve != nil {
+		// Reserve the exact page's detached copies before retaining any
+		// pointers or changing the session's eviction position. Payloads
+		// are immutable and sizing does not read Graph or clone values.
+		const shellBytes = uint64(2 << 10)
+		bytes := shellBytes
+		for _, hit := range page {
+			bytes += 2*uint64(SearchSessionHitBytes(hit)) + shellBytes
+		}
+		if err := reserve(bytes); err != nil {
+			s.workspace.mu.Unlock()
+			return nil, false, false, err
+		}
+	}
 	// Pin just this page. Eviction can release all its other hits during cloning.
-	hits = slices.Clone(entry.hits[start:end])
+	hits = slices.Clone(page)
 	limited = entry.limited
 	more = end < len(entry.hits)
 	// Promote only cursors accepted against the exact stored session binding.

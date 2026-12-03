@@ -31,7 +31,7 @@ func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeCon
 	if graph := s.storedEdgeGraphLocked(); graph != nil {
 		return graph
 	}
-	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	graph := s.dirtyStoredDeleteGraphLocked()
 	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() ||
 		!s.canStageDisjointContributionDeleteLocked(keys) {
 		return nil
@@ -46,7 +46,7 @@ func (s *Executor) storedExactEdgeDeleteGraphLocked(keys []graphcache.EdgeKey[st
 		}
 		return nil
 	}
-	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	graph := s.dirtyStoredDeleteGraphLocked()
 	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
 		return nil
 	}
@@ -60,7 +60,17 @@ func (s *Executor) storedExactEdgeDeleteGraphLocked(keys []graphcache.EdgeKey[st
 	return graph
 }
 
+func (s *Executor) dirtyStoredDeleteGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+	if s.receiptUsesDurableEdgeTopology() {
+		return s.dirtyStoredEdgeGraphLocked()
+	}
+	return s.dirtyGraphOnlyStoredEdgeGraphLocked()
+}
+
 func (s *Executor) needsSettledEdgeDeletePreimage() bool {
+	if s.receiptUsesDurableEdgeTopology() {
+		return true
+	}
 	graph := s.graphFirstEdgeStorage()
 	return graph != nil && graph.UsesSettledUnprojectedEdgeHeaders()
 }
@@ -230,6 +240,9 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 		graph = s.storedExactEdgeDeleteGraphLocked(exactEdgeDeleteMutationKeys(m.GetOp()))
 	}
 	if graph == nil {
+		if s.receiptUsesDurableEdgeTopology() {
+			return "", connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+		}
 		return "", nil
 	}
 	expiration, err := s.validateIncomingTombstoneExpiration(m)

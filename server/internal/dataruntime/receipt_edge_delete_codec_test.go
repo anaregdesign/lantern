@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -128,7 +129,7 @@ func TestReceiptEdgeDeleteWALCodecReceiptOnly(t *testing.T) {
 
 func TestReceiptEdgeDeleteWALCodecFileFrameIntegrity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "receipt.wal")
-	wal, err := mutationlog.CreateFileWAL(path, encodeReceiptEdgeDeleteWAL)
+	wal, err := filewal.CreateFileWAL(path, encodeReceiptEdgeDeleteWAL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +138,7 @@ func TestReceiptEdgeDeleteWALCodecFileFrameIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	visits := 0
-	err = mutationlog.ReplayFileWAL(path, decodeReceiptEdgeDeleteWAL, func(got mutationlog.Entry) error {
+	err = filewal.ReplayFileWAL(path, decodeReceiptEdgeDeleteWAL, func(got mutationlog.Entry) error {
 		visits++
 		if err := validateReceiptEdgeDeleteWALEntry(got); err != nil {
 			return err
@@ -161,11 +162,11 @@ func TestReceiptEdgeDeleteWALCodecFileFrameIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	visits = 0
-	err = mutationlog.ReplayFileWAL(path, decodeReceiptEdgeDeleteWAL, func(mutationlog.Entry) error {
+	err = filewal.ReplayFileWAL(path, decodeReceiptEdgeDeleteWAL, func(mutationlog.Entry) error {
 		visits++
 		return nil
 	})
-	if !errors.Is(err, mutationlog.ErrFileWALCorrupt) || visits != 0 {
+	if !errors.Is(err, filewal.ErrFileWALCorrupt) || visits != 0 {
 		t.Fatalf("corrupt FileWAL frame = %v, visits=%d", err, visits)
 	}
 }

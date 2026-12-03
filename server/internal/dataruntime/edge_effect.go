@@ -19,6 +19,7 @@ var (
 	errPendingEdgeAddRepair        = errors.New("mutation overlaps an unrepaired Edge Add")
 	errPendingGraphFirstEdgeRepair = errors.New("mutation overlaps an unrepaired graph-first Edge write")
 	errPendingVertexEndpointRepair = errors.New("Edge endpoint overlaps an unrepaired Vertex write")
+	errReceiptEdgeAddPreimage      = errors.New("receipt runtime requires a proved Edge Add publication cut")
 )
 
 // No endpoint capacity is consumed by an immutable Edge-only effect.
@@ -74,12 +75,15 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 		return nil, err
 	}
 	var effects graphcache.EdgeAddStorageEffects[string]
-	if graph := s.graphFirstEdgeStorage(); graph != nil {
+	if graph := s.graphFirstAddStorage(); graph != nil {
 		results, effects, err = s.applyOrdinaryStoredEdgeAdd(ctx, graph, items, ts, admission)
 	} else {
 		results, err = s.mutations.AddEdgesWithAdmission(items, ts, admission)
 	}
 	if err != nil {
+		if errors.Is(err, errReceiptEdgeAddPreimage) {
+			return nil, connect.NewError(connect.CodeUnavailable, err)
+		}
 		return nil, writeError(err)
 	}
 	return results, s.publishLocalGraphAddLocked(m, results, effects)
@@ -110,6 +114,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 			return nil, nil, nil
 		}
 	}
+	receiptTopology := s.runtime.ReceiptsEnabled() && graph.UsesSettledUnprojectedEdgeHeaders()
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
@@ -166,10 +171,21 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if errors.As(err, &refused) && errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) {
 		return nil, nil, err
 	}
-	scoped := !s.runtime.ReceiptsEnabled()
-	if retainErr := stage.RetainStoredEdgeAppend(scoped); retainErr != nil {
+	scoped := receiptTopology || !s.runtime.ReceiptsEnabled()
+	var retained bool
+	var retainErr error
+	if receiptTopology {
+		retained, retainErr = stage.TryRetainScopedStoredEdgeAppend()
+	} else {
+		retainErr = stage.RetainStoredEdgeAppend(scoped)
+		retained = retainErr == nil
+	}
+	if retainErr != nil {
 		s.markReceiptCommitFaultLocked()
 		return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(err, retainErr))
+	}
+	if !retained {
+		return nil, nil, err
 	}
 	if scoped {
 		effect.ownedRows = stage.StoredEdgeAddOwner()
@@ -211,8 +227,15 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 }
 
 func (s *Executor) dirtyGraphOnlyStoredEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+	if s.runtime != nil && s.runtime.ReceiptsEnabled() {
+		return nil
+	}
+	return s.dirtyStoredEdgeGraphLocked()
+}
+
+func (s *Executor) dirtyStoredEdgeGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
 	if s.publicationFaultCount == 0 || s.receiptCommitFaulted || s.snapshotInstallFaulted || s.log == nil ||
-		s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		s.runtime == nil || s.runtime.tarp == nil {
 		return nil
 	}
 	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
@@ -233,15 +256,48 @@ func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Ve
 	return graph
 }
 
+func (s *Executor) receiptUsesDurableEdgeTopology() bool {
+	return s.runtime != nil && s.runtime.ReceiptsEnabled() &&
+		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
+}
+
+// Do not persist a peer clock for an operation whose ordered fallback still
+// needs the pending owners to settle. The queued operation can be retried.
+func (s *Executor) checkReceiptEdgePutCut(m *pb.Mutation) error {
+	switch m.GetOp().GetOp().(type) {
+	case *pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges:
+		if s.receiptUsesDurableEdgeTopology() && s.storedEdgeGraphLocked() == nil {
+			return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+		}
+	}
+	return nil
+}
+
+func (s *Executor) receiptGraphFirstAddStorage() *graphcache.GraphCache[string, *pb.Vertex] {
+	if !s.receiptUsesDurableEdgeTopology() || s.runtime.tarp == nil {
+		return nil
+	}
+	graph, _ := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex])
+	if graph == nil || graph != s.runtime.graph || !graph.StorageBoundTo(s.runtime.GraphStore()) {
+		return nil
+	}
+	return graph
+}
+
+func (s *Executor) graphFirstAddStorage() *graphcache.GraphCache[string, *pb.Vertex] {
+	if graph := s.graphFirstEdgeStorage(); graph != nil {
+		return graph
+	}
+	return s.receiptGraphFirstAddStorage()
+}
+
 func (s *Executor) applyLocalGraphEdgePutsLocked(
 	ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
 ) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], graphcache.StoredEdgeResetBatch[string, *pb.Vertex], error) {
-	if s.runtime != nil && !s.runtime.ReceiptsEnabled() {
-		if graph := s.storedEdgeGraphLocked(); graph != nil {
-			resets, outcomes, err := graph.TryApplyStoredLocalEdgePuts(ctx, items, ts, admission)
-			if err != nil || outcomes != nil {
-				return outcomes, graphcache.EdgePutStorageEffects[string]{}, resets, err
-			}
+	if graph := s.storedEdgeGraphLocked(); graph != nil {
+		resets, outcomes, err := graph.TryApplyStoredLocalEdgePuts(ctx, items, ts, admission)
+		if err != nil || outcomes != nil {
+			return outcomes, graphcache.EdgePutStorageEffects[string]{}, resets, err
 		}
 	}
 	outcomes, effects, err := s.applyGraphFirstEdgePuts(ctx, items, ts, admission, true)
@@ -249,6 +305,15 @@ func (s *Executor) applyLocalGraphEdgePutsLocked(
 }
 
 func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
+	if s.receiptUsesDurableEdgeTopology() {
+		graph := s.storedEdgeGraphLocked()
+		if graph == nil {
+			return nil, graphcache.EdgePutStorageEffects[string]{}, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+		}
+		// Only this checked reducer may project touched durable buckets for
+		// ordered duplicate Puts, creation and born-expired terminal effects.
+		return graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, ts, admission, strict)
+	}
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
 		if !s.snapshotInstallFaulted && !s.receiptCommitFaulted && s.cleanStoredGraphLocked() == graph {
 			return graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, ts, admission, strict)
@@ -297,25 +362,23 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 		if err != nil {
 			return graphApplyResult{}, writeError(err)
 		}
-	} else if s.runtime != nil && !s.runtime.ReceiptsEnabled() {
-		if graph := s.storedEdgeGraphLocked(); graph != nil {
-			var err error
-			if len(items) == 1 {
-				var reset *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
-				var outcome graphcache.PutOutcome
-				reset, outcome, err = graph.TryApplyStoredPeerEdgePut(ctx, items[0], ts)
-				if reset != nil {
-					owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
-				}
-				if outcome != 0 {
-					outcomes = []graphcache.PutOutcome{outcome}
-				}
-			} else {
-				owner, outcomes, err = graph.TryApplyStoredPeerEdgePuts(ctx, items, ts)
+	} else if graph := s.storedEdgeGraphLocked(); graph != nil {
+		var err error
+		if len(items) == 1 && !s.runtime.ReceiptsEnabled() {
+			var reset *graphcache.StoredEdgeResetOwner[string, *pb.Vertex]
+			var outcome graphcache.PutOutcome
+			reset, outcome, err = graph.TryApplyStoredPeerEdgePut(ctx, items[0], ts)
+			if reset != nil {
+				owner = graphcache.StoredEdgeResetBatch[string, *pb.Vertex]{reset}
 			}
-			if err != nil {
-				return graphApplyResult{}, writeError(err)
+			if outcome != 0 {
+				outcomes = []graphcache.PutOutcome{outcome}
 			}
+		} else {
+			owner, outcomes, err = graph.TryApplyStoredPeerEdgePuts(ctx, items, ts)
+		}
+		if err != nil {
+			return graphApplyResult{}, writeError(err)
 		}
 	}
 	if outcomes == nil {
@@ -462,7 +525,7 @@ func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcach
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, graphcache.EdgeAddStorageEffects[string]{}, err
 	}
-	if graph := s.graphFirstEdgeStorage(); graph != nil {
+	if graph := s.graphFirstAddStorage(); graph != nil {
 		return s.applyOrdinaryStoredEdgeAdd(ctx, graph, items, ts, nil)
 	}
 	return s.mutations.AddEdgesWithExpirationContribHLC(items, ts), graphcache.EdgeAddStorageEffects[string]{}, nil
@@ -472,16 +535,30 @@ func (s *Executor) applyOrdinaryStoredEdgeAdd(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex],
 	items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
 ) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
-	if s.publicationFaultCount != 0 && graph.UsesSettledUnprojectedEdgeHeaders() && graph.StorageBoundTo(s.runtime.GraphStore()) {
-		endpoints := make(map[string]struct{}, 2*len(items))
-		for _, item := range items {
-			endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+	if graph.UsesSettledUnprojectedEdgeHeaders() && graph.StorageBoundTo(s.runtime.GraphStore()) {
+		if s.cleanStoredGraphLocked() == graph || s.provesDisjointEdgeAddCutLocked(items) {
+			outcomes, effects, err := graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission)
+			if s.runtime.ReceiptsEnabled() && errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints) {
+				err = errors.Join(errReceiptEdgeAddPreimage, err)
+			}
+			return outcomes, effects, err
 		}
-		if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
-			return graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, items, ts, admission)
+		if s.runtime.ReceiptsEnabled() {
+			return nil, graphcache.EdgeAddStorageEffects[string]{}, errReceiptEdgeAddPreimage
 		}
 	}
 	return graph.AddEdgesCapturingStorageEffects(ctx, items, ts, admission)
+}
+
+func (s *Executor) provesDisjointEdgeAddCutLocked(items []graphcache.EdgeItem[string]) bool {
+	if s.publicationFaultCount == 0 {
+		return false
+	}
+	endpoints := make(map[string]struct{}, 2*len(items))
+	for _, item := range items {
+		endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+	}
+	return s.canStageDisjointEdgeEndpointsLocked(endpoints)
 }
 
 // The fallback graph-first Add writes a whole touched bucket and can refresh
@@ -662,12 +739,21 @@ func (s *Executor) overlapsPendingVertexEndpoints(endpoints map[string]struct{})
 }
 
 func (s *Executor) checkPendingGraphFirstEdgeOverlap(m *pb.Mutation) error {
-	if s.publicationFaultCount == 0 || s.graphFirstEdgeStorage() == nil {
+	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil {
+		return nil
+	}
+	receipts := s.runtime.ReceiptsEnabled()
+	if !receipts && s.graphFirstEdgeStorage() == nil {
 		return nil
 	}
 	keys, err := tarpMutationKeys(m)
 	if err != nil {
 		return nil // The caller checks the incoming operation shape.
+	}
+	if receipts {
+		if err := s.checkPendingReceiptResetOverlap(keys); err != nil || !s.receiptUsesDurableEdgeTopology() {
+			return err
+		}
 	}
 	return s.checkPendingGraphFirstEdgeKeys(keys)
 }
@@ -770,6 +856,38 @@ func pendingGraphFirstEdgeKeys(op mutationlog.MutationOp, incomingPointDelete bo
 	return graphcache.StorageKeys[string]{}, false
 }
 
+// Ordinary effects can share a Receipt-enabled runtime with a retained live
+// Reset. Preserve its exact accepted buckets and the original Vertex proof.
+func (s *Executor) checkPendingReceiptResetOverlap(keys graphcache.StorageKeys[string]) error {
+	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(keys.Edges))
+	vertices := make(map[string]struct{}, len(keys.Vertices))
+	for _, key := range keys.Vertices {
+		vertices[key] = struct{}{}
+	}
+	for _, key := range keys.Edges {
+		edges[key] = struct{}{}
+		if !keys.SkipImplicitVertices {
+			vertices[key.Tail], vertices[key.Head] = struct{}{}, struct{}{}
+		}
+	}
+	if s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		put, ok := op.(*graphPutEffectEnvelope)
+		if !ok || put == nil || put.ownedReset == nil {
+			return false
+		}
+		return put.ownedReset.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
+			_, found := edges[key]
+			return found
+		}) || put.ownedReset.TouchesProtectedEndpoints(func(key string) bool {
+			_, found := vertices[key]
+			return found
+		})
+	}) {
+		return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+	}
+	return nil
+}
+
 // Whole-bucket and endpoint edits can write applied state from another
 // operation. Protected contribution Deletes keep their existing point writer.
 // Prefix callers supply the exact preflight victims.
@@ -781,12 +899,17 @@ func (s *Executor) checkUnscopedOwnedEdgeOverlap(m *pb.Mutation) error {
 // The caller may allow exact Vertex writes across protected Add owners
 // when dangling history is retained and the writes use their own row plans.
 func (s *Executor) checkOwnedEdgeOverlap(m *pb.Mutation, allowProtectedAdd bool) (bool, error) {
-	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+	if s.publicationFaultCount == 0 || s.runtime == nil || s.runtime.tarp == nil {
 		return false, nil
 	}
 	keys, err := tarpMutationKeys(m)
 	if err != nil {
 		return false, nil // The caller validates the operation shape.
+	}
+	if s.runtime.ReceiptsEnabled() {
+		if err := s.checkPendingReceiptResetOverlap(keys); err != nil || !s.receiptUsesDurableEdgeTopology() {
+			return false, err
+		}
 	}
 	if err := s.checkPendingGraphFirstEdgeKeys(keys); err != nil {
 		return false, err

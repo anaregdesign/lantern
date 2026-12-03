@@ -60,9 +60,9 @@ func (s *Executor) ScanVertices(ctx context.Context, in *pb.ScanVerticesRequest)
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("scan vertices: cursor order does not match request order"))
 	}
-	vertices, after, err := graphread.ScanVertices(ctx, borrowVertexRead(s.withGraphRows), graphread.KeyPage{
+	vertices, after, err := s.readVertexPage(ctx, graphread.KeyPage{
 		Prefix: in.GetPrefix(), After: cursor.LastKey, Limit: int(limit), Reverse: order == scanOrderDesc,
-	}, vertexReadResult)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -471,7 +471,7 @@ func (s *Executor) storedEdgePrefixDeleteGraphLocked(ctx context.Context, in *pb
 		return nil, edgePrefixPendingOrder{}
 	}
 	floorFree := s.tombstoneTTL <= 0
-	if (floorFree && s.runtime.ReceiptsEnabled()) ||
+	if (floorFree && s.runtime.ReceiptsEnabled() && !graph.UsesSettledUnprojectedEdgeHeaders()) ||
 		((floorFree || pending.maskAbsences || pending.hasAdd) && !graph.AppliedTombstoneWitnesses().Edge.Certified()) {
 		return nil, edgePrefixPendingOrder{}
 	}

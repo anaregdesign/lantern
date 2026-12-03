@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"errors"

@@ -733,9 +733,6 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 	}
 	for _, v := range effects.Vertices {
 		c.deleteVertexLocked(v.Key)
-		if c.storage.limitOmittedVertexPayload {
-			c.storage.retainLargeVertexDescriptor(v.Key, false)
-		}
 		// A nonzero watermark in the exact reclaimed preimage already
 		// owns a causal identity. Moving it to a permanent floor leaves
 		// the scalar unchanged even without a resident watermark entry.
@@ -814,8 +811,8 @@ func (c *GraphCache[S, T]) checkConnectedVertexExpiryPreimagesLocked(ctx context
 			// Vertex expiry precedes Source and Edge expiry in the sweep.
 			// Acknowledge exactly proved, already-applied C2 incidence here
 			// so this chunk cannot obstruct its later physical retirement.
-			_, found, err := c.readOmittedVertexOnCutLocked(ctx, view, effect.Key, &before, true, nil, true)
-			if errors.Is(err, ErrStoredVertexPutPreimage) || err == nil && !found {
+			proof, err := c.readOmittedEndpointPreimageLocked(ctx, view, effect.Key, &before, true, nil, true)
+			if errors.Is(err, ErrStoredVertexPutPreimage) || err == nil && !proof.present {
 				return fmt.Errorf("%w: expired connected Vertex has no certified applied preimage", graphstore.ErrInvalidRow)
 			}
 			if err != nil {

@@ -111,6 +111,114 @@ func TestStoredGraphMutationStagesAddAlongsideItsVertexPut(t *testing.T) {
 	}
 }
 
+func TestStoredGraphMutationCountsRetainedSources(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		adds        int
+		unprojected bool
+	}{
+		{name: "Receipt serving", adds: 4},
+		{name: "durable-only Edge", adds: GraphMutationMaxBucketRows - 1, unprojected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now().UTC()
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			rows, initial := coldEdgePutRows(t, key, test.adds, now.Add(time.Minute))
+			db := initial.Database()
+			deadline := now.Add(time.Hour)
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				v := graphstore.Vertex[string]{Value: "old", Expiration: deadline}
+				return errors.Join(rows.PutVertex(w, gen, key.Tail, v), rows.PutVertex(w, gen, key.Head, v))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			c := NewGraphCacheWithStaging[string, string](time.Hour)
+			c.applicationClock = func() time.Time { return now }
+			c.RetainDanglingEdgeHistory()
+			if err := c.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			restore := c.RestoreReceiptStorageForServing
+			if test.unprojected {
+				restore = c.RestoreGraphOnlyStorageWithConnectedOmission
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error { return restore(ctx, rows, view) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(c.CertifyStorageVertexTombstones(ctx), c.CertifyStorageContributionTombstones(ctx), c.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			if c.UsesSettledUnprojectedEdgeHeaders() != test.unprojected {
+				t.Fatal("unexpected Edge projection")
+			}
+			now = now.Add(time.Minute)
+			vertices := []VertexItem[string, string]{{Key: key.Head, Value: "new", Expiration: deadline}}
+			edges := []EdgeItem[string]{
+				{Tail: key.Tail, Head: key.Head, Weight: 2, ContribID: ContribID{1}},
+				{Tail: key.Tail, Head: key.Head, Weight: 3, ContribID: ContribID{2}},
+			}
+			// Keep the row threshold assertion independent of host scheduling.
+			// The actual mixed entry below owns the ordinary wall-time gates.
+			counter := stagedGraphMutation[string, string]{ctx: ctx, deadline: time.Now().Add(time.Second), stored: true, edges: edges}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				count, err := counter.countRetainedSourcesLocked(c, view)
+				if test.unprojected {
+					if !errors.Is(err, ErrGraphMutationBudget) {
+						t.Fatalf("expiry hid a physical Source above the cap: %d/%v", count, err)
+					}
+				} else if err != nil || count != test.adds+2 {
+					t.Fatalf("duplicate Edge slots or elapsed Sources changed the count: %d/%v", count, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			revision := db.CommittedRevision()
+			tx, err := c.BeginStoredGraphMutation(ctx, vertices, edges, hlc.Timestamp{WallNs: 4}, 0, nil)
+			if test.unprojected {
+				if tx != nil {
+					tx.Abort()
+					t.Fatal("over-budget mutation reached hidden application")
+				}
+				if !errors.Is(err, ErrGraphMutationBudget) || c.StorageError() != nil || db.CommittedRevision() != revision {
+					t.Fatalf("budget refusal changed publication: %v/%v, revision %d", err, c.StorageError(), db.CommittedRevision())
+				}
+				if value, found, err := c.ReadVertex(key.Head); err != nil || !found || value != "old" || c.EdgeCount() != 1 {
+					t.Fatalf("budget refusal changed the graph: Vertex %q/%t/%v, Edges %d", value, found, err, c.EdgeCount())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort()
+			want := []EdgeAddOutcome{{Effective: 23, Accepted: true}, {Effective: 26, Accepted: true}}
+			if got := tx.Result().Edges; !slices.Equal(got, want) {
+				t.Fatalf("mixed duplicate-bucket result = %+v, want %+v", got, want)
+			}
+			keys := StorageKeys[string]{Vertices: []string{key.Head}, Edges: []EdgeKey[string]{EdgeKey[string](key)}, SkipImplicitVertices: true}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			c.StoragePublished(keys)
+			tx.Commit()
+			if got, exists := c.GetWeight(key.Tail, key.Head); !exists || got != 26 || db.CommittedRevision() != revision+1 {
+				t.Fatalf("bounded mixed publication = %v/%t, revision %d", got, exists, db.CommittedRevision())
+			}
+		})
+	}
+}
+
 func TestStoredGraphMutationUntouchedEndpointUsesAppliedCut(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -466,8 +574,8 @@ func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
 	}
 	t.Cleanup(tx.Abort)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
-		// Preserve the same small metadata while invalidating the primary.
-		return rows.PutVertex(&corruptVertexRowWriter{Writer: writer, corruptAt: 1}, gen, pair.Tail, vertex)
+		// Keep the admitted canonical header while removing its attachment key.
+		return rows.PutVertex(&dropMixedVertexAttachment{Writer: writer}, gen, pair.Tail, vertex)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -475,8 +583,8 @@ func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
 	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
 		return tx.StoreRows(ctx, rows, snap, writer, gen, keys)
 	})
-	if !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(c.StorageError(), graphstore.ErrInvalidRow) {
-		t.Fatalf("changed primary accepted at publication: %v, storage fault %v", err, c.StorageError())
+	if !errors.Is(err, ErrStoredVertexWriterPreimage) || !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("missing attachment accepted at publication: %v", err)
 	}
 	tx.Abort()
 	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
@@ -490,6 +598,20 @@ func TestStoredGraphMutationRechecksOmittedEndpointAtPublication(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type dropMixedVertexAttachment struct {
+	graphstore.Writer
+	writes int
+}
+
+func (w *dropMixedVertexAttachment) Put(key, value []byte) {
+	w.writes++
+	if w.writes == 1 { // The typed writer emits the attachment before its header.
+		w.Delete(key)
+		return
+	}
+	w.Writer.Put(key, value)
 }
 
 func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
@@ -626,12 +748,17 @@ func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
 }
 
 func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
-	for _, replicated := range []bool{false, true} {
-		name := "local"
-		if replicated {
-			name = "peer"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		replicated bool
+		durable    bool
+	}{
+		{name: "local"},
+		{name: "peer", replicated: true},
+		{name: "local durable topology", durable: true},
+		{name: "peer durable topology", replicated: true, durable: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
 			node, dir := hlc.NodeID{1}, t.TempDir()
 			db, err := graphstore.Open(ctx, dir, node)
@@ -673,31 +800,47 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 				t.Fatal(err)
 			}
+			if test.durable {
+				if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			restore := func() *GraphCache[string, string] {
 				t.Helper()
 				graph := NewGraphCacheWithStaging[string, string](0)
 				graph.RetainDanglingEdgeHistory()
+				restore := graph.RestoreReceiptStorageForServing
+				if test.durable {
+					if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+						t.Fatal(err)
+					}
+					restore = graph.RestoreGraphOnlyStorageWithConnectedOmission
+				}
 				if err := db.WithReadView(func(view *graphstore.ReadView) error {
-					return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+					return restore(ctx, rows, view)
 				}); err != nil {
 					t.Fatal(err)
 				}
 				if err := graph.CompleteStorageRecovery(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+				if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx),
+					graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
 					t.Fatal(err)
+				}
+				if graph.UsesSettledUnprojectedEdgeHeaders() != test.durable {
+					t.Fatal("unexpected settled topology profile")
 				}
 				return graph
 			}
 			graph := restore()
 			for _, key := range []string{putKey, endpoint} {
-				if !graph.vertices.Detach(key) {
-					t.Fatalf("startup must still retain connected descriptor %q", key)
+				if removed := graph.vertices.Detach(key); removed == test.durable {
+					t.Fatalf("unexpected connected descriptor %q at startup", key)
 				}
 			}
-			if _, _, _, cold := graph.vertices.PeekResident(large); !cold {
-				t.Fatal("oversized predecessor must retain its cold descriptor")
+			if _, _, _, cold := graph.vertices.PeekResident(large); cold == test.durable {
+				t.Fatal("unexpected connected predecessor descriptor")
 			}
 			old, err := db.Read()
 			if err != nil {
@@ -718,7 +861,7 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 				const owned = GraphMutationMaxScratchBytes - 64<<10
 				var tx *GraphMutationTransaction[string, string]
 				var err error
-				if replicated {
+				if test.replicated {
 					tx, err = graph.BeginStoredReplicatedGraphMutation(ctx, vertices, edges, stamp, owned)
 				} else {
 					tx, err = graph.BeginStoredGraphMutation(ctx, vertices, edges, stamp, owned, nil)
@@ -732,8 +875,12 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 					!slices.Equal(got.Edges, []EdgeAddOutcome{{Effective: 2, Accepted: true}, {Effective: 5, Accepted: true}, {Effective: 5, Accepted: true}}) {
 					t.Fatalf("mixed result = %+v", got)
 				}
-				proof := tx.vertex.stage.connectedBefore
-				if len(proof) != 2 || proof[putKey].degree.Out != 1 || proof[endpoint].degree.Out != 1 ||
+				proof := tx.vertex.stage.checkedVertexBefore
+				wantProofs := 2
+				if test.durable {
+					wantProofs++
+				}
+				if len(proof) != wantProofs || proof[putKey].degree.Out != 1 || proof[endpoint].degree.Out != 1 ||
 					len(tx.edge.promotedEndpoints) != 0 || graph.vertexCountLocked() != 4 {
 					t.Fatalf("mixed custody: proofs=%v, promotions=%v, count=%d", proof, tx.edge.promotedEndpoints, graph.vertexCountLocked())
 				}
@@ -788,13 +935,34 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 			writeEndpoint(prior.Value)
 
 			tx = begin()
-			if err := publish(tx, nil); err != nil {
+			expected := graph.AppliedTombstoneWitnesses()
+			committed, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}, nil, expected)
+			if err != nil {
 				t.Fatal(err)
 			}
 			tx.StorageVerticesPublished(keys)
+			graph.StoragePublished(keys)
+			if err := errors.Join(graph.StorageVertexTombstonesPublished(expected.Vertex, committed.Vertex),
+				graph.StorageEdgeWritePublished(expected.Edge, committed.Edge, keys),
+				graph.StorageContributionTombstonesPublished(expected.Contribution, committed.Contribution, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(tx.StorageVerticesSettled(ctx, keys.Vertices), tx.StorageNewEdgesSettled(ctx)); err != nil {
+				t.Fatal(err)
+			}
 			tx.Commit()
 			if _, _, present, _ := graph.vertices.PeekResident(endpoint); present {
 				t.Fatal("untouched connected endpoint acquired a descriptor")
+			}
+			if test.durable {
+				if graph.edges.count() != 0 || graph.EdgeCount() != 4 {
+					t.Fatal("acknowledged mixed Add left a resident Edge or lost occupancy")
+				}
+				if _, _, present, _ := graph.vertices.PeekResident(putKey); present {
+					t.Fatal("acknowledged permanent Put left a connected descriptor")
+				}
 			}
 			original, found, err := rows.GetVertex(old.Snapshot, old.Generation, putKey)
 			if err != nil || !found || original != prior {

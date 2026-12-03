@@ -1,10 +1,13 @@
 package dataruntime
 
 import (
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
@@ -302,4 +305,21 @@ func BenchmarkOriginStateStageExistingRow(b *testing.B) {
 			stage.Abort()
 		}
 	})
+}
+
+func TestOriginResumeCursorChoosesFirstExhaustedOrigin(t *testing.T) {
+	svc := NewExecutor(newFakeBackend())
+	advance := func(id hlc.NodeID, seq uint64) {
+		t.Helper()
+		if !svc.origins.AdvanceSnapshot(id, seq, hlc.Timestamp{WallNs: 1, NodeID: id}) {
+			t.Fatal("could not install test Origin")
+		}
+	}
+	advance(hlc.NodeID{0x30}, math.MaxUint64)
+	advance(hlc.NodeID{0x10}, 8)
+	advance(hlc.NodeID{0x20}, math.MaxUint64)
+	if cursor, err := svc.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		!strings.Contains(err.Error(), "subscribe cursor exhausted for origin 20000000000000000000000000000000") {
+		t.Fatalf("exhausted cursor = %v, %v", cursor, err)
+	}
 }

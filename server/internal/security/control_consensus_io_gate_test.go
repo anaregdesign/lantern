@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
@@ -136,11 +137,11 @@ func TestS2CIOGateEveryDurableTransitionClosesComposite(t *testing.T) {
 				}
 				s2cIOGateAssertClosed(t, o, id, raw, incoming)
 				for _, path := range []string{o.config.PPath, o.config.BPath} {
-					lease, err := mutationlog.AcquireFileWALLease(path)
+					lease, err := filewal.AcquireFileWALLease(path)
 					if lease != nil {
 						_ = lease.Close()
 					}
-					if !errors.Is(err, mutationlog.ErrFileWALLeaseBusy) {
+					if !errors.Is(err, filewal.ErrFileWALLeaseBusy) {
 						t.Fatalf("uncertainty released ownership: %s: %v", path, err)
 					}
 				}

@@ -1991,13 +1991,26 @@ const PeerStatusRequest$json = {
   '1': 'PeerStatusRequest',
   '2': [
     {'1': 'namespace_format', '3': 1, '4': 1, '5': 9, '10': 'namespaceFormat'},
+    {
+      '1': 'responder_origin_only',
+      '3': 2,
+      '4': 1,
+      '5': 8,
+      '9': 0,
+      '10': 'responderOriginOnly'
+    },
+    {'1': 'origin', '3': 3, '4': 1, '5': 12, '9': 0, '10': 'origin'},
+  ],
+  '8': [
+    {'1': 'origin_scope'},
   ],
 };
 
 /// Descriptor for `PeerStatusRequest`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List peerStatusRequestDescriptor = $convert.base64Decode(
     'ChFQZWVyU3RhdHVzUmVxdWVzdBIpChBuYW1lc3BhY2VfZm9ybWF0GAEgASgJUg9uYW1lc3BhY2'
-    'VGb3JtYXQ=');
+    'VGb3JtYXQSNAoVcmVzcG9uZGVyX29yaWdpbl9vbmx5GAIgASgISABSE3Jlc3BvbmRlck9yaWdp'
+    'bk9ubHkSGAoGb3JpZ2luGAMgASgMSABSBm9yaWdpbkIOCgxvcmlnaW5fc2NvcGU=');
 
 @$core.Deprecated('Use originStateDescriptor instead')
 const OriginState$json = {

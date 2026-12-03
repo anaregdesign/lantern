@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,6 +32,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 func snapshotScratchTestConfig(t *testing.T, maxBytes uint64) GraphSnapshotSpoolConfig {
@@ -186,17 +189,23 @@ type installerTestPeer struct {
 	resumeFloor           map[string]uint64
 	subscribeMutation     *pb.Mutation
 	subscribeMutations    []*pb.Mutation
+	peerStatusRequests    []*pb.PeerStatusRequest
 	subscribeRequests     []*pb.SubscribeRequest
 	snapshotRequests      []*pb.SnapshotRequest
 	snapshotTailValues    []string
 	subscribeTailMetadata [][]string
 	snapshotTailMetadata  [][]string
+	finiteTailThrough     []string
+	finiteTailCompletion  []string
 }
 
 func (p *installerTestPeer) PeerStatus(
-	context.Context,
-	*connect.Request[pb.PeerStatusRequest],
+	_ context.Context,
+	req *connect.Request[pb.PeerStatusRequest],
 ) (*connect.Response[pb.PeerStatusResponse], error) {
+	p.mu.Lock()
+	p.peerStatusRequests = append(p.peerStatusRequests, proto.CloneOf(req.Msg))
+	p.mu.Unlock()
 	response := &pb.PeerStatusResponse{
 		RequiredSnapshotFormat: p.requiredFormat,
 	}
@@ -213,6 +222,12 @@ func (p *installerTestPeer) PeerStatus(
 		response.Origins = append(response.Origins, proto.Clone(origin).(*pb.OriginState))
 	}
 	return connect.NewResponse(response), nil
+}
+
+func (p *installerTestPeer) statusRequests() []*pb.PeerStatusRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*pb.PeerStatusRequest(nil), p.peerStatusRequests...)
 }
 
 func (p *installerTestPeer) Subscribe(
@@ -232,7 +247,24 @@ func (p *installerTestPeer) Subscribe(
 	if gap {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))
 	}
-	if call > 1 {
+	finite := strings.HasPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix)
+	if finite {
+		count := len(p.subscribeMutations)
+		if p.subscribeMutation != nil {
+			count++
+		}
+		sequence := strconv.FormatUint(req.Msg.GetFromLocalSeq()-1+uint64(count), 10)
+		through, completion := p.finiteTailThrough, p.finiteTailCompletion
+		if through == nil {
+			through = []string{sequence}
+		}
+		if completion == nil {
+			completion = []string{sequence}
+		}
+		stream.ResponseHeader()[rpcwire.SnapshotTailThroughHeader] = through
+		defer func() { stream.ResponseTrailer()[rpcwire.SnapshotTailCompleteTrailer] = completion }()
+	}
+	if call > 1 && !finite {
 		for origin, next := range p.resumeFloor {
 			if req.Msg.GetFromSeqPerOrigin()[origin] < next {
 				return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: committed origin cursor was not used after Snapshot"))
@@ -350,6 +382,15 @@ func (s *cursorTestState) SubscribeResumeCursor() (map[string]uint64, error) {
 }
 
 func (*cursorTestState) ApplyMutation(context.Context, *pb.Mutation) error { return nil }
+
+type contextualCursorTestState struct {
+	cursorTestState
+	capture func(context.Context) (map[string]uint64, error)
+}
+
+func (s *contextualCursorTestState) SubscribeResumeCursorContext(ctx context.Context) (map[string]uint64, error) {
+	return s.capture(ctx)
+}
 
 // This fixture exercises outbound tail metadata with test-owned signed OFF
 // membership and verified workload TLS. Its synthetic handler does not perform

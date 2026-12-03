@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -32,11 +33,12 @@ type graphReadBackend interface {
 }
 
 type graphRead struct {
-	backend graphReadBackend
-	cut     *graphstore.ReadView
-	rows    *graphstore.Rows[string, *pb.Vertex]
-	now     time.Time
-	scope   *graphcache.QueryView
+	backend               graphReadBackend
+	cut                   *graphstore.ReadView
+	rows                  *graphstore.Rows[string, *pb.Vertex]
+	now                   time.Time
+	scope                 *graphcache.QueryView
+	vertexMaterialization *vertexMaterialization
 }
 
 func graphReadError(err error) error {
@@ -58,6 +60,10 @@ func storedTraversalError(err error, redactWork bool) error {
 	}
 	if errors.Is(err, graphcache.ErrPPRWorkBudgetExceeded) {
 		return traversalToConnect(err, redactWork)
+	}
+	var admission *connect.Error
+	if errors.As(err, &admission) {
+		return admission
 	}
 	return graphReadError(err)
 }
@@ -163,6 +169,9 @@ func vertexReadResult(key string, value *pb.Vertex) *pb.Vertex {
 // VisitVertices transfers a separate Vertex for each visited position.
 func (r graphRead) VisitVertices(ctx context.Context, keys []string, visit func(string, *pb.Vertex, bool)) error {
 	if r.cut == nil {
+		if r.vertexMaterialization != nil {
+			return graphReadError(graphstore.ErrGenerationChanged)
+		}
 		return graphReadError(r.backend.VisitVertices(ctx, keys, func(key string, v *pb.Vertex, found bool) {
 			if found {
 				v = detachedGraphVertex(v)
@@ -173,6 +182,14 @@ func (r graphRead) VisitVertices(ctx context.Context, keys []string, visit func(
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return rpcwire.ContextError(err)
+		}
+		if r.vertexMaterialization != nil {
+			v, found, err := r.vertexMaterialization.fetch(ctx, r, key)
+			if err != nil {
+				return err
+			}
+			visit(key, v, found)
+			continue
 		}
 		v, found, err := r.rows.VertexAt(r.cut.Rows(), key, r.now)
 		if err != nil {
@@ -262,6 +279,9 @@ func (r graphRead) visitEdgePositions(ctx context.Context, keys []graphcache.Edg
 // vertexPage gives emit ownership of each decoded or copied Vertex.
 func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit int, reverse, keysOnly bool, emit func(string, *pb.Vertex)) (bool, error) {
 	if r.cut == nil {
+		if !keysOnly && r.vertexMaterialization != nil {
+			return false, graphReadError(graphstore.ErrGenerationChanged)
+		}
 		result, err := r.backend.ScanByPrefixPage(ctx, prefix, after, limit, reverse, func(_ string, key string, v *pb.Vertex) bool {
 			if keysOnly {
 				emit(key, nil)
@@ -284,8 +304,24 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 	}
 	n := 0
 	for interval := range r.scope.RangesFrom(prefix, graphcache.RangeCursor{Key: after}, false, reverse) {
-		for row, err := range r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now) {
+		rows := r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now)
+		var refused error
+		if !keysOnly && r.vertexMaterialization != nil {
+			rows = r.rows.LiveVertexRangeWithReadCharge(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, r.now,
+				func(key string, header graphstore.VertexHeader) error {
+					keep := n < limit && cache.IsLiveAt(header.Metadata.Expiration, r.now)
+					// An implicit Vertex uses this ordered key directly in
+					// the response because its attachment has no identity.
+					shell := vertexPositionBytes + uint64(len(key))
+					refused = r.vertexMaterialization.reserveAttachment(key, header, keep, shell)
+					return refused
+				})
+		}
+		for row, err := range rows {
 			if err != nil {
+				if refused != nil {
+					return false, refused
+				}
 				return false, graphReadError(err)
 			}
 			if n == limit {

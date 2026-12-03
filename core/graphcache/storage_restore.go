@@ -65,11 +65,22 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx cont
 }
 
 func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, durableTopology bool) error {
-	mode := restoreStorageSparseStartup | restoreStorageOmitFinite |
-		restoreStorageOmitConnectedStartup | restoreStorageOmitEdgeBarriersStartup
+	var mode storageRestoreMode
 	if durableTopology {
 		mode |= restoreStorageOmitStartupEdgeHeaders
 	}
+	return c.restoreConnectedStorage(ctx, rows, view, mode)
+}
+
+// RestoreReceiptStorageWithConnectedOmission qualifies durable Edge topology
+// and canonical Vertex header proof independently on one private startup cut.
+// An existing cut must already have the supporting durable projections.
+func (c *GraphCache[S, T]) RestoreReceiptStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
+	return c.restoreConnectedStorage(ctx, rows, view, restoreStorageReceiptVertexHeaders|restoreStorageOmitStartupEdgeHeaders)
+}
+
+func (c *GraphCache[S, T]) restoreConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, mode storageRestoreMode) error {
+	mode |= restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup | restoreStorageOmitEdgeBarriersStartup
 	if view != nil && view.Revision != 0 {
 		ordered, err := rows.Recovery(view.Rows()).HasSourceOrder()
 		if err != nil {
@@ -78,7 +89,7 @@ func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context,
 		omitDeadlines := ordered
 		// An explicit topology trial may still use ordinary restore
 		// when this cut needs its first deadline certification.
-		if omitDeadlines && durableTopology {
+		if omitDeadlines && mode&restoreStorageOmitStartupEdgeHeaders != 0 {
 			witness, err := view.EdgeTombstoneWitness(ctx)
 			if err != nil {
 				return err
@@ -104,11 +115,11 @@ func (c *GraphCache[S, T]) restoreGraphOnlyStorageForServing(
 	return c.restoreActiveStorage(ctx, rows, view, mode)
 }
 
-// RestoreReceiptStorageForServing uses sparse descriptors without charging
-// pre-existing large payloads to the bounded mixed mutation's primary proof.
+// RestoreReceiptStorageForServing uses sparse descriptors and checks Vertex
+// mutation preimages using canonical headers on the bound Tarp cut.
 // CompleteStorageRecovery must succeed before the private cache can serve.
 func (c *GraphCache[S, T]) RestoreReceiptStorageForServing(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageLimitOmittedPayload)
+	return c.restoreActiveStorage(ctx, rows, view, restoreStorageSparseStartup|restoreStorageOmitFinite|restoreStorageReceiptVertexHeaders)
 }
 
 type storageRestoreMode uint16
@@ -118,7 +129,7 @@ const (
 	restoreStorageGraphOnlySnapshot
 	restoreStorageOmitPermanent
 	restoreStorageOmitFinite
-	restoreStorageLimitOmittedPayload
+	restoreStorageReceiptVertexHeaders
 	// Private startup certification. Serving readers still require migration.
 	restoreStorageOmitEdgeDeadlinesStartup
 	restoreStorageOmitConnectedStartup
@@ -153,8 +164,8 @@ func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
 		if s.omitsFiniteIsolatedVertices {
 			mode |= restoreStorageOmitFinite
 		}
-		if s.limitOmittedVertexPayload {
-			mode |= restoreStorageLimitOmittedPayload
+		if s.receiptVertexHeaders {
+			mode |= restoreStorageReceiptVertexHeaders
 		}
 	}
 	return mode
@@ -205,6 +216,10 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	}
 	now := c.applicationTime()
 	if mode&restoreStorageOmitStartupEdgeHeaders != 0 {
+		receiptTopology := mode&restoreStorageReceiptVertexHeaders != 0
+		if receiptTopology && (!c.dict.edgeOnly || !c.restoreDurableContributionTombstones) {
+			return fmt.Errorf("%w: Receipt topology requires durable incidence and Contribution recovery", graphstore.ErrGenerationChanged)
+		}
 		topology, err := c.qualifyStartupEdgeTopologyLocked(ctx, view)
 		if err != nil {
 			return err
@@ -212,6 +227,8 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 		if topology != nil {
 			c.storage.startupEdgeFloors.topology = topology
 			mode |= restoreStorageOmitSelectedEdgeHeaders
+		} else if receiptTopology && view.Revision != 0 {
+			return fmt.Errorf("%w: Receipt topology requires certified durable projections", graphstore.ErrGenerationChanged)
 		}
 	}
 	var err error
@@ -416,7 +433,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		return graphstore.ErrGenerationChanged
 	}
 	c.storage.recoveryAt = now
-	c.storage.limitOmittedVertexPayload = mode&restoreStorageLimitOmittedPayload != 0
+	c.storage.receiptVertexHeaders = mode&restoreStorageReceiptVertexHeaders != 0
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
 		c.vertexDeadlinesOwnMembership = true
@@ -504,7 +521,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 			connectedCut = nil
 		}
 	}
-	err := recovery.VisitSizedVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], payloadSize int, hasBarrier bool) error {
+	err := recovery.VisitVerticesWithBarriers(ctx, func(entry graphstore.VertexEntry[S, T], hasBarrier bool) error {
 		v := entry.Vertex
 		if !cache.IsLiveAt(v.Expiration, now) {
 			c.storage.recoveryExpired = true
@@ -522,10 +539,6 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 			return nil
 		}
 		key := entry.Key
-		if c.storage.limitOmittedVertexPayload && payloadSize > maxOmittedReceiptVertexPayload {
-			key = c.dict.canonicalKey(key)
-			c.storage.retainLargeVertexDescriptor(key, true)
-		}
 		var omit bool
 		if omitEdgeHeaders {
 			omit = v.Expiration.IsZero()

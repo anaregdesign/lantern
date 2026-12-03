@@ -311,6 +311,7 @@ type tarpSealedOrigins struct {
 	count, localSeq uint64
 	root            tarpOriginProofRef
 	receipts        bool
+	recovery        *originRecoveryImage
 }
 
 func (s tarpSealedOrigins) matches(target *graphstore.Generation, generation uint64, cut tarpRelayCut) bool {
@@ -318,17 +319,64 @@ func (s tarpSealedOrigins) matches(target *graphstore.Generation, generation uin
 		s.rows.Matches(target, generation, tarpRelayOrigin, tarpOriginProofFork)
 }
 
-func sealStagedTarpOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut) (tarpSealedOrigins, error) {
+func (s *tarpSealedOrigins) closeRecovery() {
+	if s.recovery != nil {
+		_ = s.recovery.close()
+		s.recovery = nil
+	}
+}
+
+func (s *tarpSealedOrigins) checkRecovery() error {
+	if s.recovery == nil {
+		return errOriginRecoveryUnavailable
+	}
+	witness := s.recovery.witness
+	if witness.count != s.count || witness.root != s.root {
+		return errInvalidTarpOriginProof
+	}
+	return s.recovery.check(witness)
+}
+
+func (s *tarpSealedOrigins) publishRecovery(owner *tarpOriginRecovery, next tarpAcknowledgedOrigins) *originRecoveryImage {
+	if s.recovery == nil {
+		return nil
+	}
+	old, accepted := owner.replace(s.recovery, next)
+	if accepted {
+		s.recovery = nil
+	}
+	return old
+}
+
+func sealStagedTarpOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut, requireRecovery bool) (tarpSealedOrigins, error) {
 	verified := tarpSealedOrigins{count: cut.origins, root: cut.originProof, receipts: cut.receipts}
 	seal, err := target.SealServiceRows(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		local := active.Database().NodeID()
-		return verifyTarpOriginCut(ctx, active.Snapshot, staged.ID(), cut, func(state OriginState) {
+		builder, scratchErr := newOriginRecoveryImageBuilder(active.Database().Directory(), cut.originWitness())
+		if builder != nil {
+			defer builder.close()
+		}
+		err := verifyTarpOriginCut(ctx, active.Snapshot, staged.ID(), cut, func(state OriginState) {
 			if state.Origin == local {
 				verified.localSeq = state.LastSeq
 			}
+			if scratchErr == nil {
+				scratchErr = builder.add(ctx, state)
+			}
 		})
+		if err != nil {
+			return err
+		}
+		if scratchErr == nil {
+			verified.recovery, scratchErr = builder.finish(ctx)
+		}
+		if scratchErr != nil && requireRecovery {
+			return fmt.Errorf("prepare selected Origin recovery image: %w", scratchErr)
+		}
+		return nil
 	}, tarpRelayOrigin, tarpOriginProofFork)
 	if err != nil {
+		verified.closeRecovery()
 		return tarpSealedOrigins{}, err
 	}
 	verified.rows = seal

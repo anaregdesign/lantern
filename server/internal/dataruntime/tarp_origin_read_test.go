@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/privatefile"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -52,6 +55,88 @@ func TestTarpPublishedOriginsKeepTheirPinnedFrontier(t *testing.T) {
 	}
 }
 
+type resumeScanTestContext struct {
+	context.Context
+	check func()
+}
+
+func (c resumeScanTestContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestSubscribeResumeCursorCancellationReleasesBorrowedOriginCut(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	want := make(map[string]uint64)
+	for i := byte(0x21); i < 0x29; i++ {
+		origin := hlc.NodeID{i}
+		key := hex.EncodeToString(origin[:])
+		mutation := &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+			Hlc: newHLC(runtime.clock.Now().WallNs, origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: keyspace.DataPrefix + key},
+			}}},
+		}
+		if err := executor.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+		want[key] = 2
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+
+	check := func(t *testing.T) {
+		t.Helper()
+		var checks int
+		probe := resumeScanTestContext{Context: t.Context(), check: func() { checks++ }}
+		if got, err := executor.SubscribeResumeCursorContext(probe); err != nil || !maps.Equal(got, want) {
+			t.Fatalf("complete Origin vector = %v/%v", got, err)
+		}
+		// Cancel the same scan between its first and last context checks.
+		remaining := checks / 2
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		probe = resumeScanTestContext{Context: cancelCtx, check: func() {
+			remaining--
+			if remaining == 0 {
+				cancel()
+			}
+		}}
+		got, err := executor.SubscribeResumeCursorContext(probe)
+		if got != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Origin scan exported a cursor: %v/%v", got, err)
+		}
+		if got, err := executor.SubscribeResumeCursorContext(t.Context()); err != nil || !maps.Equal(got, want) {
+			t.Fatalf("subsequent complete Origin vector = %v/%v", got, err)
+		}
+	}
+
+	t.Run("published Tarp cut", func(t *testing.T) {
+		old, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+		check(t)
+		if got := runtime.GraphStore().StorageObservation().GraphReadViews; got != 1 {
+			t.Fatalf("only the independent read view should remain pinned, got %d", got)
+		}
+	})
+	t.Run("independent recovery image", func(t *testing.T) {
+		executor.replicationCutMu.Lock()
+		executor.publicationFaultCount++
+		executor.replicationCutMu.Unlock()
+		if err := runtime.GraphStore().Close(); err != nil {
+			t.Fatal(err)
+		}
+		check(t)
+	})
+}
+
 func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 	for _, scenario := range []string{"missing origin", "corrupt origin", "different relay"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -81,6 +166,10 @@ func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 			}
 			if status, err := rt.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{}); status != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved PeerStatus = %v, %v", status, err)
+			}
+			point := &pb.PeerStatusRequest{OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}}
+			if status, err := rt.Replication().PeerStatus(ctx, point); status != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+				t.Fatalf("unproved point PeerStatus = %v, %v", status, err)
 			}
 			if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved resume cursor = %v, %v", cursor, err)
@@ -613,13 +702,23 @@ func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
 func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testing.T) {
 	ctx := t.Context()
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph"))
+	config.NamespaceFormat = keyspace.Version
 	runtime, replica, _ := newActivatedReceiptServiceWithConfig(t, config)
+	image := &runtime.tarp.recoveryOrigins
+	image.mu.Lock()
+	if image.base == nil || len(image.delta) != 0 {
+		image.mu.Unlock()
+		t.Fatal("startup did not bind an independently readable Origin base")
+	}
+	initialBase := image.base
+	image.delta = make([]OriginState, 0, 1)
+	image.mu.Unlock()
 	owner, disjoint := hlc.NodeID{0xc1}, hlc.NodeID{0xc2}
 	wall := runtime.clock.Now().WallNs
 	put := func(origin hlc.NodeID, seq uint64, tail, head string) *pb.Mutation {
-		return &pb.Mutation{Origin: origin[:], Seq: seq, Hlc: newHLC(wall+int64(seq), origin), Op: &pb.MutationOp{
+		return &pb.Mutation{Origin: origin[:], Seq: seq, NamespaceFormat: keyspace.Version, Hlc: newHLC(wall+int64(seq), origin), Op: &pb.MutationOp{
 			Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{
-				Tail: tail, Head: head, Weight: float32(seq),
+				Tail: keyspace.DataPrefix + tail, Head: keyspace.DataPrefix + head, Weight: float32(seq),
 			}}},
 		}}
 	}
@@ -659,6 +758,12 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	if err := replica.ApplyMutation(ctx, put(disjoint, 1, "other-tail", "other-head")); err != nil {
 		t.Fatalf("disjoint peer advance: %v", err)
 	}
+	image.mu.RLock()
+	rotated := image.base != initialBase && len(image.delta) == 1 && image.delta[0].Origin == disjoint
+	image.mu.RUnlock()
+	if !rotated {
+		t.Fatal("the bounded delta did not rotate before the disjoint publication")
+	}
 	want := map[string]uint64{
 		hex.EncodeToString(owner[:]):    2,
 		hex.EncodeToString(disjoint[:]): 2,
@@ -672,22 +777,10 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 			t.Fatalf("disjoint committed Origin sequence = %d, %v", seq, err)
 		}
 	}
-	func() {
-		replica.replicationCutMu.Lock()
-		replica.origins.mu.Lock()
-		prior := replica.origins.m[disjoint]
-		delete(replica.origins.m, disjoint)
-		replica.origins.mu.Unlock()
-		replica.replicationCutMu.Unlock()
-		defer func() {
-			replica.replicationCutMu.Lock()
-			replica.origins.mu.Lock()
-			replica.origins.m[disjoint] = prior
-			replica.origins.mu.Unlock()
-			replica.replicationCutMu.Unlock()
-		}()
-		check()
-	}()
+	if replica.origins.m != nil {
+		t.Fatal("namespaced Receipt runtime retained an Origin projection")
+	}
+	check()
 	if err := replica.ApplyMutation(ctx, second); err != nil || replica.publicationFaultCount != 0 {
 		t.Fatalf("original Graph WAL repair = %v, pending faults = %d", err, replica.publicationFaultCount)
 	}
@@ -699,6 +792,8 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	if err := runtime.GraphStore().Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Both the Resume stream and disjoint point must use the independently
+	// acknowledged cut after GraphStore no longer serves reads.
 	check()
 }
 
@@ -768,5 +863,120 @@ func TestReceiptBaselineOriginCutSeparatesDriftFromCorruption(t *testing.T) {
 	}
 	if err := confirm(observed, latest); connect.CodeOf(err) != connect.CodeDataLoss {
 		t.Fatalf("valid-encoded but unacknowledged Origin row = %v, want data loss", err)
+	}
+}
+
+func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	low, mid, high := hlc.NodeID{0x11}, hlc.NodeID{0x22}, hlc.NodeID{0x33}
+	put := func(id hlc.NodeID, seq uint64) OriginState {
+		t.Helper()
+		stamp := hlc.Timestamp{WallNs: runtime.clock.Now().WallNs, NodeID: id}
+		m := &pb.Mutation{Origin: id[:], Seq: seq, Hlc: newHLC(stamp.WallNs, id), Op: &pb.MutationOp{
+			Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: hex.EncodeToString(id[:])}}},
+		}}
+		if err := executor.ApplyMutation(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		return OriginState{Origin: id, LastSeq: seq, LastHLC: hlcFromProto(m.Hlc)}
+	}
+	oldLow, unchangedHigh := put(low, 1), put(high, 1)
+	executor.replicationCutMu.RLock()
+	cut, err := executor.pinPublishedOrigins(ctx)
+	executor.replicationCutMu.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cut.close()
+	before := cut.acknowledged.tarpOriginWitness
+	imageDir := t.TempDir()
+	base, err := buildOriginRecoveryImage(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = base.close() }()
+	cut.close()
+
+	updatedLow, addedMid := put(low, 2), put(mid, 1)
+	after := runtime.tarp.acknowledgedOrigins.Load().tarpOriginWitness
+	if err := runtime.GraphStore().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.GraphStore().Read(); err == nil {
+		t.Fatal("test still has a readable GraphStore")
+	}
+	if got, err := base.point(ctx, before, low); err != nil || got != oldLow {
+		t.Fatalf("old independent point = %+v, %v", got, err)
+	}
+	if got, err := base.point(ctx, before, mid); err != nil || got != (OriginState{}) {
+		t.Fatalf("old independent absence = %+v, %v", got, err)
+	}
+	if _, err := base.point(ctx, after, mid); !errors.Is(err, errInvalidTarpOriginProof) {
+		t.Fatalf("old image admitted a newer acknowledgment: %v", err)
+	}
+	forged := updatedLow
+	forged.LastHLC.Logical++
+	if bad, err := base.rotate(ctx, imageDir, before, after, []OriginState{forged, addedMid}); bad != nil || !errors.Is(err, errInvalidTarpOriginProof) {
+		t.Fatalf("rotation admitted an incorrect update: %v", err)
+	}
+	next, err := base.rotate(ctx, imageDir, before, after, []OriginState{updatedLow, addedMid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = next.close() }()
+	want := []OriginState{updatedLow, addedMid, unchangedHigh}
+	index := 0
+	if err := next.visit(ctx, after, func(row OriginState) error {
+		if index >= len(want) || row != want[index] {
+			t.Fatalf("rotated row %d = %+v", index, row)
+		}
+		index++
+		return nil
+	}); err != nil || index != len(want) {
+		t.Fatalf("rotated stream returned %d rows: %v", index, err)
+	}
+	if got, err := base.point(ctx, before, low); err != nil || got != oldLow {
+		t.Fatalf("rotation changed the old image: %+v, %v", got, err)
+	}
+	var first [originRecoveryRecordBytes]byte
+	if _, err := next.file.ReadAt(first[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := next.file.WriteAt(first[:], int64(originRecoveryRecordBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := next.point(ctx, after, mid); got != (OriginState{}) || !errors.Is(err, errInvalidTarpOriginProof) {
+		t.Fatalf("same-size row replacement passed its point proof: %+v, %v", got, err)
+	}
+}
+
+func TestOriginRecoveryStartupReclaimsOnlyOwnedScratchNames(t *testing.T) {
+	dir := t.TempDir()
+	owner, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(dir, originRecoveryScratchPrefix+"keep")
+	if err := os.WriteFile(unrelated, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	matchedDir := filepath.Join(dir, originRecoveryScratchPrefix+hex.EncodeToString(make([]byte, 16)))
+	if err := os.Mkdir(matchedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := reclaimOriginRecoveryScratch(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(owner.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted scratch was not removed: %v", err)
+	}
+	for _, path := range []string{unrelated, matchedDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("unrelated path changed: %s, %v", path, err)
+		}
 	}
 }

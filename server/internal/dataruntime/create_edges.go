@@ -109,6 +109,13 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 	if prior != nil {
 		return edgeCreateReceiptResponse(prior)
 	}
+	// A certified Create owns the exact Graph revision through WAL acknowledgement.
+	// Search maintenance can advance that revision without changing an Edge.
+	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
+	if err != nil {
+		return nil, rpcwire.ContextError(err)
+	}
+	pub.releaseSearch = releaseSearch
 	var ts hlc.Timestamp
 	if s.clock != nil && s.log != nil {
 		ts = s.clock.Now()

@@ -27,7 +27,7 @@ func (l *Log) storeCommittedLocked(entry Entry, reference MutationOp) {
 }
 
 // RetainedReader resolves immutable references from a single durable cut.
-// Closing the reader releases its storage pin, including on cancellation.
+// Returned entries remain usable after Close releases the storage pin.
 type RetainedReader interface {
 	Read(Entry) (Entry, error)
 	Close() error

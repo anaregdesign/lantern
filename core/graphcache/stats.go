@@ -30,6 +30,14 @@ func (c *GraphCache[S, T]) EdgeCount() int {
 	return c.edgeCountLocked()
 }
 
+// ResidentEdgeCount returns the number of Edge buckets currently held in
+// memory, including temporary buckets with an unpublished accepted effect.
+func (c *GraphCache[S, T]) ResidentEdgeCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.edges.count()
+}
+
 func (c *GraphCache[S, T]) edgeCountLocked() int {
 	count := c.edges.count()
 	if c.usesSettledUnprojectedEdgeHeadersLocked() {

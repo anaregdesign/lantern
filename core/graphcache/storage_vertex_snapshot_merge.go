@@ -72,11 +72,6 @@ func (c *GraphCache[S, T]) checkOmittedConnectedSnapshotVertexLocked(
 		len(s.pendingEdgeFloors) != 0 || len(s.pendingContributionDeletes) != 0 || len(s.contributionEdgeRetirements) != 0 {
 		return graphstore.ErrGenerationChanged
 	}
-	if s.limitOmittedVertexPayload {
-		if _, retained := s.largeVertexDescriptors[key]; retained || len(vertex.Value) > maxOmittedReceiptVertexPayload {
-			return graphstore.ErrGenerationChanged
-		}
-	}
 	if err := c.checkConnectedVertexCutLocked(ctx, view, key); errors.Is(err, ErrStoredVertexPutPreimage) {
 		return graphstore.ErrGenerationChanged
 	} else if err != nil {

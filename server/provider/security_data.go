@@ -29,38 +29,56 @@ func (r *SecurityRuntime) protectDataService(svc *dataruntime.Executor) error {
 // These constructors retain caller-owned limits/observability while making
 // admission and the logical-key Role boundary mandatory on protected data.
 func (r *SecurityRuntime) PublicDataHTTPHandler(svc *dataruntime.Executor, options ...connect.HandlerOption) (string, http.Handler, error) {
-	if err := r.protectDataService(svc); err != nil {
-		return "", nil, err
-	}
-	options = append(options, rpcwire.StrictJSONHandlerOption(), connect.WithInterceptors(r.PublicAuthenticationInterceptor()))
-	path, handler := r.publicRPCHandler("/"+graphv1connect.LanternServiceName+"/", func(procedure string, options ...connect.HandlerOption) (string, http.Handler) {
-		typed := service.NewLanternServiceConnectHandler(svc)
-		if procedure == "" && r.current == nil {
-			return graphv1connect.NewLanternServiceHandler(typed, options...)
-		}
-		return "/" + graphv1connect.LanternServiceName + "/", newCurrentDataRPCHandler(procedure, typed, options...)
-	}, options...)
-	return path, handler, nil
+	return r.dataHTTPHandler(svc, nil, false, options...)
 }
+
 func (r *SecurityRuntime) BrowserDataHTTPHandler(svc *dataruntime.Executor, options ...connect.HandlerOption) (string, http.Handler, error) {
+	return r.dataHTTPHandler(svc, nil, true, options...)
+}
+
+func (r *SecurityRuntime) dataHTTPHandler(svc *dataruntime.Executor, ingress *publicDataAdmission, browser bool, options ...connect.HandlerOption) (string, http.Handler, error) {
 	if err := r.protectDataService(svc); err != nil {
 		return "", nil, err
 	}
 	options = append(options, rpcwire.StrictJSONHandlerOption())
-	path, handler := r.publicRPCHandler("/"+graphv1connect.LanternServiceName+"/", func(procedure string, options ...connect.HandlerOption) (string, http.Handler) {
-		typed := service.NewLanternServiceConnectHandler(svc)
+	if !browser {
+		options = append(options, connect.WithInterceptors(r.PublicAuthenticationInterceptor()))
+	}
+	const servicePath = "/" + graphv1connect.LanternServiceName + "/"
+	typed := service.NewLanternServiceConnectHandler(svc)
+	path, handler := r.publicRPCHandler(servicePath, func(procedure string, options ...connect.HandlerOption) (string, http.Handler) {
 		if procedure == "" && r.current == nil {
+			if ingress != nil {
+				return servicePath, ingress.handler(typed, options...)
+			}
 			return graphv1connect.NewLanternServiceHandler(typed, options...)
 		}
-		return "/" + graphv1connect.LanternServiceName + "/", newCurrentDataRPCHandler(procedure, typed, options...)
+		if r.output != nil && usesStoredReadMaterialization(procedure) {
+			options = append(options, rpcwire.ResponseMaterializationOption(r.output.ResponseMaterialization))
+		}
+		return servicePath, newDataRPCHandler(procedure, typed, options...)
 	}, options...)
-	return "/browser" + path, r.BrowserRPCHandler(path, handler), nil
+	if browser {
+		return "/browser" + path, r.BrowserRPCHandler(path, handler), nil
+	}
+	return path, handler, nil
 }
 
-// newCurrentDataRPCHandler constructs only the selected procedure's fresh
+func usesStoredReadMaterialization(procedure string) bool {
+	switch procedure {
+	case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure,
+		graphv1connect.LanternServiceScanVerticesProcedure, graphv1connect.LanternServiceSearchVerticesProcedure,
+		graphv1connect.LanternServiceIlluminateProcedure:
+		return true
+	default:
+		return false
+	}
+}
+
+// newDataRPCHandler constructs only the selected procedure's fresh
 // codecs and pools. Keep schema and caller-option order identical to the
 // generated service constructor; the descriptor coverage test catches drift.
-func newCurrentDataRPCHandler(procedure string, svc graphv1connect.LanternServiceHandler, options ...connect.HandlerOption) http.Handler {
+func newDataRPCHandler(procedure string, svc graphv1connect.LanternServiceHandler, options ...connect.HandlerOption) http.Handler {
 	methods := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods()
 	switch procedure {
 	case graphv1connect.LanternServiceIlluminateProcedure:

@@ -14,6 +14,7 @@ import (
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // Actual TLS/HTTP/Connect codecs and compression, with qualified time and
@@ -316,8 +317,15 @@ func TestCurrentPublicOutputHTTP2RequestsCannotShareFinalEvent(t *testing.T) {
 			if err != nil || a.BindCurrentSelfOutput(ctx) != nil {
 				return nil, connect.NewError(connect.CodeUnavailable, errors.New("current admission unavailable"))
 			}
+			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			if reserve == nil {
+				return nil, connect.NewError(connect.CodeInternal, errors.New("missing request reservation"))
+			}
+			if err := reserve(2048); err != nil {
+				return nil, err
+			}
 			return connect.NewResponse(&pb.GetCurrentPrincipalResponse{Identity: &pb.SecurityIdentity{Subject: req.Header().Get("X-Test-Request")}}), nil
-		}, p.Options()...)
+		}, p.Options(rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
 	server.StartTLS()
 	client := connect.NewClient[pb.GetCurrentPrincipalRequest, pb.GetCurrentPrincipalResponse](server.Client(), server.URL+path)
@@ -454,4 +462,137 @@ func TestCurrentPublicOutputDecodeRefusalTLSProtocols(t *testing.T) {
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("decoder rejection mutated authority", err)
 	}
+}
+
+func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T) {
+	o, p, server, _ := currentPublicOutputFixture(t)
+	const path = "/graph.v1.LanternService/GetVertices"
+	const operation = "X-Materialization-Operation"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holdCtx, stopHold := context.WithCancel(ctx)
+	defer stopHold()
+	entered := make(chan struct{})
+	finished := make(chan string, 8)
+	// Leave room for both existing request reservations and only 1 KiB of
+	// further materialization on their shared HTTP/2 connection.
+	heldBytes := currentOutputPoolBytes - p.connectionCharge - 2*p.requestCharge - 1024
+	authenticate := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			ctx, admission, err := o.WithRequestCredential(ctx, authorityFakeCredentialProducer{})
+			if err != nil {
+				return nil, err
+			}
+			if err := admission.BindCurrentSelfOutput(ctx); err != nil {
+				return nil, err
+			}
+			return next(ctx, req)
+		}
+	})
+	handler := p.Wrap(p.Handler(func() http.Handler {
+		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
+			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			if reserve == nil {
+				return nil, connect.NewError(connect.CodeInternal, errors.New("missing request reservation"))
+			}
+			if req.Header().Get(operation) == "hold" {
+				if err := reserve(heldBytes); err != nil {
+					return nil, err
+				}
+				if err := reserve(1); err != nil {
+					return nil, err
+				}
+				close(entered)
+				<-ctx.Done()
+				return nil, rpcwire.ContextError(ctx.Err())
+			}
+			if err := reserve(2048); err != nil {
+				return nil, err
+			}
+			if req.Header().Get(operation) == "detail" {
+				detail, err := connect.NewErrorDetail(&pb.GetVerticesResponse{Missing: []string{"authenticated"}})
+				if err != nil {
+					return nil, err
+				}
+				status := connect.NewError(connect.CodeFailedPrecondition, errors.New("exact detail"))
+				status.AddDetail(detail)
+				return nil, status
+			}
+			return connect.NewResponse(&pb.GetVerticesResponse{Vertices: []*pb.Vertex{{Key: "authenticated"}}}), nil
+		}, p.Options(connect.WithInterceptors(authenticate), rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
+	}))
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { finished <- r.Header.Get(operation) }()
+		handler.ServeHTTP(w, r)
+	})
+	server.StartTLS()
+	client := connect.NewClient[pb.GetVerticesRequest, pb.GetVerticesResponse](server.Client(), server.URL+path, connect.WithGRPC())
+	call := func(ctx context.Context, mode string) (*connect.Response[pb.GetVerticesResponse], error) {
+		req := connect.NewRequest(&pb.GetVerticesRequest{Keys: []string{"authenticated"}})
+		req.Header().Set(operation, mode)
+		return client.CallUnary(ctx, req)
+	}
+	waitReleased := func(mode string, wantActive int, wantBytes uint64) {
+		t.Helper()
+		select {
+		case completed := <-finished:
+			if completed != mode {
+				t.Fatalf("completed %q, want %q", completed, mode)
+			}
+		case <-ctx.Done():
+			t.Fatal("the request did not release its credit", ctx.Err())
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if len(p.connections) != 1 || p.active != wantActive || p.bytes != p.connectionCharge+wantBytes {
+			t.Fatalf("after %s: %d connections, %d active requests, %d bytes", mode, len(p.connections), p.active, p.bytes)
+		}
+	}
+	checkSuccess := func() {
+		t.Helper()
+		response, err := call(ctx, "ok")
+		if err != nil || len(response.Msg.GetVertices()) != 1 || response.Msg.GetVertices()[0].GetKey() != "authenticated" {
+			t.Fatalf("current response did not use its reservation: %v/%v", response, err)
+		}
+		waitReleased("ok", 0, 0)
+	}
+	checkSuccess()
+	holdErr := make(chan error, 1)
+	go func() {
+		_, err := call(holdCtx, "hold")
+		holdErr <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-holdErr:
+		t.Fatal("holding request did not acquire its credit", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if response, err := call(ctx, "refused"); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		t.Fatalf("second request bypassed the existing pool: %t/%v", response != nil, err)
+	}
+	waitReleased("refused", 1, p.requestCharge+heldBytes)
+	stopHold()
+	waitReleased("hold", 0, 0)
+	select {
+	case err := <-holdErr:
+		if connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatal("holder cancellation returned", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkSuccess()
+	_, err := call(ctx, "detail")
+	var status *connect.Error
+	if !errors.As(err, &status) || status.Code() != connect.CodeFailedPrecondition || status.Message() != "exact detail" || len(status.Details()) != 1 {
+		t.Fatal("current authenticated error details changed", err)
+	}
+	detail, err := status.Details()[0].Value()
+	response, known := detail.(*pb.GetVerticesResponse)
+	if err != nil || !known || len(response.GetMissing()) != 1 || response.GetMissing()[0] != "authenticated" {
+		t.Fatal("current authenticated error detail payload changed", detail, err)
+	}
+	waitReleased("detail", 0, 0)
 }

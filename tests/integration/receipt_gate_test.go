@@ -811,7 +811,7 @@ func TestDurableReceiptBackupSchedule_RealConnectWire(t *testing.T) {
 	}
 	defer closeRestore()
 	if graph := restoredRuntime.GraphCache(); !graph.OmitsPermanentIsolatedVertices() ||
-		graph.VertexCount() != 1 || len(graph.SnapshotReplication().Graph.Vertices) != 0 {
+		graph.VertexCount() != 1 || len(graph.SnapshotVertices()) != 0 {
 		t.Fatal("restart from the witnessed physical backup retained an isolated Vertex descriptor")
 	}
 	restoredService := restoredRuntime.Executor()
@@ -875,7 +875,7 @@ func TestReceiptProviderGraphMutationPreservesSearchRollbackAndRestart_RealConne
 		t.Fatal(err)
 	}
 	if graph := runtime.GraphCache(); !graph.OmitsPermanentIsolatedVertices() ||
-		graph.VertexCount() != 2 || len(graph.SnapshotReplication().Graph.Vertices) != 0 {
+		graph.VertexCount() != 2 || len(graph.SnapshotVertices()) != 0 {
 		t.Fatal("production Receipt provider did not omit the live finite isolated descriptors")
 	}
 	checkSearch := func(query string, want *pb.Vertex) {
@@ -1107,11 +1107,11 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 		defer ticker.Stop()
 		waitFrontier := func(want uint64) {
 			t.Helper()
-			for target.server.svc.LocalSeq(source.config.NodeID) != want {
+			for requireOriginSequence(t, target.server.svc, source.config.NodeID) != want {
 				select {
 				case <-ticker.C:
 				case <-ctx.Done():
-					t.Fatalf("signed Snapshot frontier=%d, want=%d: %+v", target.server.svc.LocalSeq(source.config.NodeID), want, pump.Snapshot())
+					t.Fatalf("signed Snapshot frontier=%d, want=%d: %+v", requireOriginSequence(t, target.server.svc, source.config.NodeID), want, pump.Snapshot())
 				}
 			}
 		}
@@ -1144,9 +1144,13 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != vertexCount {
 			t.Fatalf("signed sparse cut has %d physical Vertices, want %d", graph.VertexCount(), vertexCount)
 		}
-		projection := graph.SnapshotReplication().Graph.Vertices
+		projection := graph.SnapshotVertices()
 		if len(projection) != 2 {
 			t.Fatalf("signed cut retained %d descriptors, want two Edge endpoints", len(projection))
+		}
+		physical := graphcache.EdgeKey[string]{Tail: "data:" + left, Head: "data:" + right}
+		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{physical}) {
+			t.Fatal("signed cut retained an Edge descriptor")
 		}
 		got, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: island}))
 		if err != nil || got.Msg.GetVertex().GetString_() != value || !proto.Equal(got.Msg.GetVertex().GetExpiration(), expires) {
@@ -2608,7 +2612,7 @@ func TestReceiptMutationFrameLimitRejectsBeforePublication_RealConnectWire(t *te
 	if length, _, _ := rejected.wire.runtime.MutationLogStats(); uint64(length) != beforeCut.LocalSeq {
 		t.Fatalf("rejected receipt mutation retained %d log entries", length)
 	}
-	if seq := rejected.wire.server.svc.LocalSeq(nodeID); seq != beforeCut.LocalSeq {
+	if seq := requireOriginSequence(t, rejected.wire.server.svc, nodeID); seq != beforeCut.LocalSeq {
 		t.Fatalf("rejected receipt mutation advanced origin seq to %d", seq)
 	}
 	if after := mutationCut(t, rejected.wire.runtime); after != beforeCut {
@@ -2779,7 +2783,7 @@ func TestPublicReceiptEdgeDeleteRelayMaximalFrame_RealConnectWire(t *testing.T) 
 	if length, _, _ := rejected.wire.runtime.MutationLogStats(); uint64(length) != beforeCut.LocalSeq {
 		t.Fatalf("rejected receipt Delete retained %d log entries", length)
 	}
-	if seq := rejected.wire.server.svc.LocalSeq(origin); seq != beforeCut.LocalSeq {
+	if seq := requireOriginSequence(t, rejected.wire.server.svc, origin); seq != beforeCut.LocalSeq {
 		t.Fatalf("rejected receipt Delete advanced origin seq to %d", seq)
 	}
 	if after := mutationCut(t, rejected.wire.runtime); after != beforeCut {
@@ -2807,7 +2811,7 @@ func TestPublicReceiptEdgeDeleteRelayMaximalFrame_RealConnectWire(t *testing.T) 
 		follower.server, newVerifiedReplicationPeer(t, exact.wire.server), follower.server.svc, nil,
 	)
 	defer stopAB()
-	cut := map[string]uint64{hex.EncodeToString(origin[:]): exact.wire.server.svc.LocalSeq(origin)}
+	cut := map[string]uint64{hex.EncodeToString(origin[:]): requireOriginSequence(t, exact.wire.server.svc, origin)}
 	waitForDurableReceiptCut(t, ctx, "dense follower", follower.server, follower.runtime, cut, 5*time.Second)
 	dense := readFrame(follower)
 	if !proto.Equal(dense, exactMaximal) || proto.Size(dense) != sendLimit {
@@ -2825,7 +2829,7 @@ func TestPublicReceiptEdgeDeleteRelayMaximalFrame_RealConnectWire(t *testing.T) 
 	})); err != nil {
 		t.Fatalf("post-boundary mutation: %v", err)
 	}
-	cut[hex.EncodeToString(origin[:])] = exact.wire.server.svc.LocalSeq(origin)
+	cut[hex.EncodeToString(origin[:])] = requireOriginSequence(t, exact.wire.server.svc, origin)
 	waitForDurableReceiptCut(t, ctx, "downstream after exact cap", downstream.server, downstream.runtime, cut, 5*time.Second)
 	if _, err := downstream.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "receipt-relay/after"})); err != nil {
 		t.Fatalf("Pump pinned at accepted receipt frame: %v", err)
@@ -3757,9 +3761,9 @@ func TestPublicReceiptEdgeAddRelayMaximalFrame_RealConnectWire(t *testing.T) {
 		t.Fatalf("rejected receipt Add changed Store: %+v", stats)
 	}
 	if length, _, _ := rejected.wire.runtime.MutationLogStats(); length != 0 ||
-		rejected.wire.server.svc.LocalSeq(origin) != 0 {
+		requireOriginSequence(t, rejected.wire.server.svc, origin) != 0 {
 		t.Fatalf("rejected receipt Add changed log or origin: len=%d seq=%d",
-			length, rejected.wire.server.svc.LocalSeq(origin))
+			length, requireOriginSequence(t, rejected.wire.server.svc, origin))
 	}
 	if after := mutationCut(t, rejected.wire.runtime); after != beforeCut {
 		t.Fatalf("rejected operation changed the durable mutation cut: before=%+v after=%+v", beforeCut, after)
@@ -5650,9 +5654,9 @@ func TestPublicVertexReceiptFrameAdmission_RealConnectWire(t *testing.T) {
 			t.Fatalf("rejected Vertex receipt changed Store: %+v", stats)
 		}
 		if length, _, _ := wire.runtime.MutationLogStats(); length != 0 ||
-			wire.server.svc.LocalSeq(origin) != 0 {
+			requireOriginSequence(t, wire.server.svc, origin) != 0 {
 			t.Fatalf("rejected Vertex receipt changed log or origin: len=%d seq=%d",
-				length, wire.server.svc.LocalSeq(origin))
+				length, requireOriginSequence(t, wire.server.svc, origin))
 		}
 		if after := mutationCut(t, wire.runtime); after != beforeCut {
 			t.Fatalf("rejected operation changed the durable mutation cut: before=%+v after=%+v", beforeCut, after)
@@ -7043,7 +7047,7 @@ func TestGraphMutationRetainedSourceBoundary_RealConnectWire(t *testing.T) {
 	}
 	after := readCut(wire)
 	if after.LocalSeq != before.LocalSeq+1 || after.ReceiptCount != before.ReceiptCount+2 ||
-		after.Digest == before.Digest || after.ReceiptDigest == before.ReceiptDigest || wire.server.svc.LocalSeq(node) != after.LocalSeq {
+		after.Digest == before.Digest || after.ReceiptDigest == before.ReceiptDigest || requireOriginSequence(t, wire.server.svc, node) != after.LocalSeq {
 		t.Fatalf("mixed call did not publish one complete cut: before=%+v after=%+v", before, after)
 	}
 
@@ -7092,7 +7096,7 @@ func TestGraphMutationRetainedSourceBoundary_RealConnectWire(t *testing.T) {
 			t.Fatalf("committed edge: %v, error=%v", e, err)
 		}
 		requireSources(target, maxRows+1)
-		if current := readCut(target); current != after || target.server.svc.LocalSeq(node) != after.LocalSeq {
+		if current := readCut(target); current != after || requireOriginSequence(t, target.server.svc, node) != after.LocalSeq {
 			t.Fatalf("refusal or replay changed the committed cut: got %+v, want %+v", current, after)
 		}
 	}
@@ -7329,7 +7333,7 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	sourceOrigin, receiptOrigin := configs[0].NodeID, hlc.NodeID{0x73}
 	sourceHex, receiptHex := hex.EncodeToString(sourceOrigin[:]), hex.EncodeToString(receiptOrigin[:])
 	var lastSeedHLC hlc.Timestamp
-	for _, origin := range fixture.primary[0].OriginStates() {
+	for _, origin := range requireOriginStates(t, fixture.primary[0]) {
 		if origin.Origin == sourceOrigin {
 			lastSeedHLC = origin.LastHLC
 		}
@@ -7403,7 +7407,7 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	case <-ctx.Done():
 		t.Fatal("native receipt candidate was not completely verified", ctx.Err())
 	}
-	if fixture.primary[1].LocalSeq(sourceOrigin) != 0 || durable[1].ReceiptStats().Entries != 0 {
+	if requireOriginSequence(t, fixture.primary[1], sourceOrigin) != 0 || durable[1].ReceiptStats().Entries != 0 {
 		t.Fatal("held verified candidate changed serving graph/Store before durable install")
 	}
 	for index, mutation := range mutations {
@@ -7478,11 +7482,11 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	defer deadline.Stop()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
-	for fixture.primary[1].LocalSeq(receiptOrigin) != uint64(tailWrites) {
+	for requireOriginSequence(t, fixture.primary[1], receiptOrigin) != uint64(tailWrites) {
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
-			t.Fatalf("native receipt tail did not converge: origin=%d snapshots=%d claims=%d", fixture.primary[1].LocalSeq(receiptOrigin), source.snapshots.Load(), source.claims.Load())
+			t.Fatalf("native receipt tail did not converge: origin=%d snapshots=%d claims=%d", requireOriginSequence(t, fixture.primary[1], receiptOrigin), source.snapshots.Load(), source.claims.Load())
 		}
 	}
 	stop()
@@ -7600,7 +7604,7 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 			t.Fatalf("%s mismatch bypassed restarted duplicate guard: %v", name, err)
 		}
 	}
-	if restartedPrimary.LocalSeq(receiptOrigin) != uint64(tailWrites) || restarted.ReceiptStats().Entries != tailWrites {
+	if requireOriginSequence(t, restartedPrimary, receiptOrigin) != uint64(tailWrites) || restarted.ReceiptStats().Entries != tailWrites {
 		t.Fatal("rejected duplicate changed restarted frontier or Store")
 	}
 	t.Logf("native mTLS RECEIPT Snapshot cut%d + receipt tail%d..%d converged with one install/claim; queue_full=%t; FileWAL restart preserved graph/origins/results; no external time-source calls", seedWrites, seedWrites+1, seedWrites+tailWrites, queueFull)
@@ -7780,6 +7784,33 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	_ = receiptProtocolCapability(t, source)
 
 	finishBackup := pinNativeSnapshotBackup(t, ctx, target.server.svc.Public().BackupSnapshot)
+	backupCtx, cancelBackup := context.WithCancel(ctx)
+	defer cancelBackup()
+	backupEntered, backupCanceled := make(chan struct{}), make(chan error, 1)
+	go func() {
+		backupCanceled <- target.server.svc.Public().BackupSnapshot(backupCtx, &pb.BackupSnapshotRequest{}, peerBackupSender(func(*pb.BackupSnapshotResponse) error {
+			close(backupEntered)
+			<-backupCtx.Done()
+			return backupCtx.Err()
+		}))
+	}()
+	select {
+	case <-backupEntered:
+	case err := <-backupCanceled:
+		t.Fatalf("second Backup did not pin the old cut: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkRetiredPins := func(views, generations uint64) {
+		t.Helper()
+		observation := target.runtime.GraphStore().StorageObservation()
+		if observation.GraphRetiredReadViews != views || observation.GraphRetiredPinnedGenerations != generations ||
+			(generations == 0) != (observation.GraphOldestRetiredPinAge == 0) {
+			t.Fatalf("retired Backup pin debt = %d views, %d generations, age %v, want %d views and %d generations",
+				observation.GraphRetiredReadViews, observation.GraphRetiredPinnedGenerations, observation.GraphOldestRetiredPinAge, views, generations)
+		}
+	}
+	checkRetiredPins(0, 0)
 	old, err := target.runtime.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -7807,11 +7838,12 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	case <-ctx.Done():
 		t.Fatal("signed receipt Snapshot never reached real hidden Search projection", ctx.Err())
 	}
+	checkRetiredPins(0, 0)
 	if err := put(target.raw, foreground, foregroundReceipt); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
 		!strings.Contains(err.Error(), "Snapshot installation is in progress") {
 		t.Fatalf("receipt write during exclusive native stage = %v, want typed receipt recovery refusal", err)
 	}
-	if seq := f.primary[1].LocalSeq(configs[1].NodeID); seq != 0 {
+	if seq := requireOriginSequence(t, f.primary[1], configs[1].NodeID); seq != 0 {
 		t.Fatalf("refused receipt moved receiver origin to %d", seq)
 	}
 	if err := put(source.raw, tail, nil); err != nil {
@@ -7822,6 +7854,17 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 		t.Fatal("signed receipt Snapshot failed to select and apply its foreground tail")
 	}
 	stopPump()
+	checkRetiredPins(2, 1)
+	cancelBackup()
+	select {
+	case err := <-backupCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Backup on the retired cut = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	checkRetiredPins(1, 1)
 	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -7839,6 +7882,7 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 		t.Fatal(err)
 	}
 	oldBackup := finishBackup()
+	checkRetiredPins(0, 0)
 	if len(oldBackup) != 1 || oldBackup[0].GetVertex().GetKey() != resident ||
 		oldBackup[0].GetVertex().GetString_() != resident || !proto.Equal(oldBackup[0].GetVertex().GetExpiration(), expiration) {
 		t.Fatalf("old receipt Graph Backup crossed selection: %v", oldBackup)
@@ -7882,7 +7926,7 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	if err := put(target.raw, foreground, foregroundReceipt); err != nil {
 		t.Fatalf("duplicate of accepted foreground receipt changed the exact result: %v", err)
 	}
-	if seq := f.primary[1].LocalSeq(configs[1].NodeID); seq != 1 {
+	if seq := requireOriginSequence(t, f.primary[1], configs[1].NodeID); seq != 1 {
 		t.Fatalf("post-selection write did not advance local origin exactly once: %d", seq)
 	}
 	if err := target.runtime.Close(); err != nil {
@@ -7907,7 +7951,7 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	if first, foregroundStatus := status(reopened.raw, firstReceipt), status(reopened.raw, foregroundReceipt); !proto.Equal(first, expectedFirst) || !proto.Equal(foregroundStatus, expectedForeground) {
 		t.Fatalf("restart changed exact receipt results: original=%v foreground=%v", first, foregroundStatus)
 	}
-	if incoming, local := reopened.server.svc.LocalSeq(configs[0].NodeID), reopened.server.svc.LocalSeq(config.NodeID); incoming != f.primary[0].LocalSeq(configs[0].NodeID) || local != 1 {
+	if incoming, local := requireOriginSequence(t, reopened.server.svc, configs[0].NodeID), requireOriginSequence(t, reopened.server.svc, config.NodeID); incoming != requireOriginSequence(t, f.primary[0], configs[0].NodeID) || local != 1 {
 		t.Fatalf("restart origin frontier = source %d, local %d", incoming, local)
 	}
 }
@@ -8330,7 +8374,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		reclaimReceiptSnapshotSeedVertex(t, ctx, reclaimedDeadline, source.runtime, target.runtime)
 	}
 	before, ok := f.lastSeq(1)
-	if !ok || target.server.svc.LocalSeq(configs[0].NodeID) != 1 {
+	if !ok || requireOriginSequence(t, target.server.svc, configs[0].NodeID) != 1 {
 		t.Fatal("receiver did not commit the initial relay and origin")
 	}
 	var oldSearch search.IndexMemoryStats
@@ -8640,11 +8684,11 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	defer doneWaiting()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	for target.server.svc.LocalSeq(sourceOrigin) != cutoff {
+	for requireOriginSequence(t, target.server.svc, sourceOrigin) != cutoff {
 		select {
 		case <-ticker.C:
 		case <-wait.Done():
-			t.Fatalf("signed receipt receiver frontier = %d, want %d: %v", target.server.svc.LocalSeq(sourceOrigin), cutoff, wait.Err())
+			t.Fatalf("signed receipt receiver frontier = %d, want %d: %v", requireOriginSequence(t, target.server.svc, sourceOrigin), cutoff, wait.Err())
 		}
 	}
 	stopInstall()
@@ -8825,7 +8869,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 				t.Fatalf("selected receipt %d = %v, want %v", i, got, original[i])
 			}
 		}
-		if got := wire.server.svc.LocalSeq(sourceOrigin); got != cutoff {
+		if got := requireOriginSequence(t, wire.server.svc, sourceOrigin); got != cutoff {
 			t.Fatalf("installed source frontier = %d, want %d", got, cutoff)
 		}
 		if change.reclaimVertex {
@@ -8901,7 +8945,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 		}
 		if change.addEdge {
-			if got := wire.server.svc.LocalSeq(edgeOrigin); got != newEdgeSources {
+			if got := requireOriginSequence(t, wire.server.svc, edgeOrigin); got != newEdgeSources {
 				t.Fatalf("inserted Edge origin frontier = %d, want %d", got, newEdgeSources)
 			}
 			edge, err := wire.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: resident, Head: edgeEndpoint}))
@@ -8935,7 +8979,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 				!stats.OldestEdgeRetentionDeadline.Equal(deletedEdgeFloor.Expiration) {
 				t.Fatalf("removed Edge projection = %d/%d/%+v", graph.EdgeCount(), graph.VertexCount(), stats)
 			}
-			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 2 {
+			if got := requireOriginSequence(t, wire.server.svc, edgeOrigin); got != 2 {
 				t.Fatalf("removed Edge prior Source frontier = %d, want 2", got)
 			}
 			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
@@ -8952,7 +8996,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 		}
 		if change.appendSources {
-			if got := wire.server.svc.LocalSeq(edgeOrigin); got != 3 {
+			if got := requireOriginSequence(t, wire.server.svc, edgeOrigin); got != 3 {
 				t.Fatalf("installed edge frontier = %d, want 3", got)
 			}
 			if got, live := wire.runtime.GraphCache().GetWeight(appendKey.Tail, appendKey.Head); !live || got != 21 {
@@ -8987,7 +9031,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			if mixedResetAppend {
 				wantEdges++
 			}
-			if graph.EdgeCount() != wantEdges || graph.CausalMetadataStats().EdgeEntries != len(resetKeys) || wire.server.svc.LocalSeq(resetOrigin) != uint64(2*len(resetKeys)) {
+			if graph.EdgeCount() != wantEdges || graph.CausalMetadataStats().EdgeEntries != len(resetKeys) || requireOriginSequence(t, wire.server.svc, resetOrigin) != uint64(2*len(resetKeys)) {
 				t.Fatal("installed Reset changed topology or causal membership, or lost its origin")
 			}
 			if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {

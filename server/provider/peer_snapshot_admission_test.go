@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"testing"
 	"time"
@@ -123,6 +124,26 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 				t.Fatalf("saturated request reached the decoder: %s", code)
 			}
 			second()
+			// One private credit and two public exports fill the shared workspace.
+			// Both Backup calls have returned, but their outer handlers still own
+			// terminal writes. The peer must refuse before reading its bad body.
+			backupRequest := func(after func()) {
+				t.Helper()
+				h := ownPublicBackupRequest(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+					if err := runtime.Executor().BackupSnapshot(req.Context(), &pb.BackupSnapshotRequest{}, discardPrivateTestBackup{}); err != nil {
+						t.Fatal(err)
+					}
+					after()
+				}), runtime, 0)
+				h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodPost, graphv1connect.LanternServiceBackupSnapshotProcedure, nil))
+			}
+			backupRequest(func() {
+				backupRequest(func() {
+					if code := privateSnapshotWireError(t, client, malformed(true), major); code != connect.CodeResourceExhausted.String() {
+						t.Fatalf("shared capacity did not stop private decode: %s", code)
+					}
+				})
+			})
 			if code := privateSnapshotWireError(t, client, malformed(true), major); code != connect.CodeInvalidArgument.String() {
 				t.Fatalf("admitted malformed request did not reach the decoder: %s", code)
 			}
@@ -303,3 +324,7 @@ func (s *privateSnapshotTestSender) Send(*pb.SnapshotResponse) error {
 	s.frames++
 	return nil
 }
+
+type discardPrivateTestBackup struct{}
+
+func (discardPrivateTestBackup) Send(*pb.BackupSnapshotResponse) error { return nil }

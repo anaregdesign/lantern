@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
+	"slices"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
@@ -39,8 +42,8 @@ func parseOriginCursor(raw map[string]uint64) (map[string]uint64, error) {
 // A verified Snapshot may jump an origin cutoff without inserting the missing
 // entries. Track only origins with retained entries, then check the frontier
 // one row at a time. Callers hold the publication cut and supply the live tail.
-func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry, liveStart uint64, visitFrontier func(func(string, uint64) error) error) (uint64, error) {
-	start, check, err := prepareRetainedResume(cursor, retained, liveStart)
+func retainedResumeStart(ctx context.Context, cursor map[string]uint64, retained iter.Seq[mutationlog.Entry], liveStart uint64, visitFrontier func(func(OriginState) error) error) (uint64, error) {
+	start, check, err := prepareRetainedResume(ctx, cursor, retained, liveStart)
 	if err != nil {
 		return 0, err
 	}
@@ -53,27 +56,29 @@ func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry,
 // prepareRetainedResume builds the retained prefixes independently of the
 // Origin scan so a caller can finish certifying the frontier before acting
 // on any replay rejection.
-func prepareRetainedResume(cursor map[string]uint64, retained []mutationlog.Entry, liveStart uint64) (uint64, func(string, uint64) error, error) {
+func prepareRetainedResume(ctx context.Context, cursor map[string]uint64, retained iter.Seq[mutationlog.Entry], liveStart uint64) (uint64, func(OriginState) error, error) {
 	type retainedPrefix struct {
 		next uint64
 		gap  uint64
 	}
 	start := liveStart
-	prefixes := make(map[string]retainedPrefix)
-	for _, entry := range retained {
+	prefixes := make(map[hlc.NodeID]retainedPrefix)
+	for entry := range retained {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, rpcwire.ContextError(err)
+		}
 		id, seq, ok := retainedOrigin(entry)
 		if !ok || seq == 0 {
 			return 0, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
 		}
-		origin := hex.EncodeToString(id[:])
-		want := cursorNext(cursor, origin)
+		want := retainedCursorNext(cursor, id)
 		if seq < want {
 			continue
 		}
 		if start == liveStart {
 			start = entry.Seq
 		}
-		prefix, ok := prefixes[origin]
+		prefix, ok := prefixes[id]
 		if !ok {
 			prefix.next = want
 		}
@@ -83,14 +88,15 @@ func prepareRetainedResume(cursor map[string]uint64, retained []mutationlog.Entr
 			} else {
 				prefix.gap = seq
 			}
-			prefixes[origin] = prefix
+			prefixes[id] = prefix
 		}
 	}
-	check := func(origin string, last uint64) error {
+	check := func(state OriginState) error {
+		origin, last := state.Origin, state.LastSeq
 		if last == math.MaxUint64 {
-			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %s", origin))
+			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %x", origin[:]))
 		}
-		want := cursorNext(cursor, origin)
+		want := retainedCursorNext(cursor, origin)
 		if want > last {
 			return nil
 		}
@@ -99,10 +105,10 @@ func prepareRetainedResume(cursor map[string]uint64, retained []mutationlog.Entr
 			prefix.next = want
 		}
 		if prefix.gap != 0 {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d, retained seq %d", origin, prefix.next, prefix.gap))
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], prefix.next, prefix.gap))
 		}
 		if prefix.next != last+1 {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d through %d", origin, prefix.next, last))
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], prefix.next, last))
 		}
 		return nil
 	}
@@ -110,11 +116,24 @@ func prepareRetainedResume(cursor map[string]uint64, retained []mutationlog.Entr
 }
 
 func (s *Replication) retainedResumeStartAtCut(ctx context.Context, cursor map[string]uint64, liveStart uint64) (uint64, error) {
-	return retainedResumeStart(cursor, s.log.RetainedEntries(), liveStart, func(visit func(string, uint64) error) error {
-		return visitOriginsAtCut(ctx, s.origins, func(state OriginState) error {
-			return visit(hex.EncodeToString(state.Origin[:]), state.LastSeq)
-		})
+	return retainedResumeStart(ctx, cursor, retainedResumeEntries(s.log, s.runtime), liveStart, func(visit func(OriginState) error) error {
+		return visitOriginsAtCut(ctx, s.origins, visit)
 	})
+}
+
+func retainedResumeEntries(log *mutationlog.Log, runtime *ServingRuntime) iter.Seq[mutationlog.Entry] {
+	if runtime != nil && runtime.tarp != nil {
+		// The Tarp relay publishes compact references whose origin needs no
+		// application callback or storage read while the Log lock is held.
+		return log.RetainedReferences()
+	}
+	return slices.Values(log.RetainedEntries())
+}
+
+func retainedCursorNext(cursor map[string]uint64, origin hlc.NodeID) uint64 {
+	var encoded [2 * len(origin)]byte
+	hex.Encode(encoded[:], origin[:])
+	return cursorNext(cursor, string(encoded[:]))
 }
 
 func cursorNext(cursor map[string]uint64, origin string) uint64 {

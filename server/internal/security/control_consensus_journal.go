@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
@@ -66,9 +67,9 @@ type s2cJournal struct {
 	records         []string
 	log             *mutationlog.Log
 	walOwner        io.Closer
-	tip             *mutationlog.FileWALTipJournal
-	lease           *mutationlog.FileWALLease
-	provenance      *mutationlog.FileWALTipProvenance
+	tip             *filewal.FileWALTipJournal
+	lease           *filewal.FileWALLease
+	provenance      *filewal.FileWALTipProvenance
 	hooks           *s2cJournalHooks
 }
 
@@ -113,7 +114,7 @@ func createS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, ge
 	if err = j.checkAppend(genesis, 0, 0); err != nil {
 		return nil, err
 	}
-	j.lease, err = mutationlog.AcquireFileWALLease(path)
+	j.lease, err = filewal.AcquireFileWALLease(path)
 	if err != nil {
 		return nil, err
 	}
@@ -130,12 +131,12 @@ func createS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, ge
 		if e := requireFreshAuthorityStorage(canonical); e != nil {
 			return e
 		}
-		wal, e := mutationlog.CreateFileWAL(canonical, s2cEncodeJournalPayload)
+		wal, e := filewal.CreateFileWAL(canonical, s2cEncodeJournalPayload)
 		if e != nil {
 			return e
 		}
 		j.walOwner = wal
-		j.tip, e = mutationlog.CreateFileWALTipJournal(canonical, binding)
+		j.tip, e = filewal.CreateFileWALTipJournal(canonical, binding)
 		if e != nil {
 			return e
 		}
@@ -148,7 +149,7 @@ func createS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, ge
 			return e
 		}
 		j.log = mutationlog.New(mutationlog.Options{Capacity: 1, SubscriberBuffer: 1, WAL: wal})
-		j.provenance, e = j.log.FileWALTipProvenance(canonical)
+		j.provenance, e = filewal.BindTipProvenance(j.log, wal, canonical)
 		if e != nil {
 			return e
 		}
@@ -180,7 +181,7 @@ func resumeS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, re
 		(required.Scope != binding || required.Index == 0 || required.Index > policy.Records || required.Chain == ([32]byte{})) {
 		return nil, errS2CJournalRestore
 	}
-	j.lease, err = mutationlog.AcquireFileWALLease(path)
+	j.lease, err = filewal.AcquireFileWALLease(path)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +202,7 @@ func resumeS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, re
 		if count == 0 || required.Index > count {
 			return errS2CJournalRestore
 		}
-		j.tip, e = mutationlog.ResumeFileWALTipJournal(canonical, binding)
+		j.tip, e = filewal.ResumeFileWALTipJournal(canonical, binding)
 		if e != nil {
 			return e
 		}
@@ -219,7 +220,7 @@ func resumeS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, re
 			}
 			return nil
 		}
-		cut, e := mutationlog.InspectFileWALCut(canonical, required.Index, s2cDecodeJournalPayload, physical)
+		cut, e := filewal.InspectFileWALCut(canonical, required.Index, s2cDecodeJournalPayload, physical)
 		if e != nil {
 			return e
 		}
@@ -241,13 +242,14 @@ func resumeS2CJournal(path string, binding [32]byte, policy s2cJournalPolicy, re
 			j.records = append(j.records, raw)
 			return nil
 		}
-		j.log, j.walOwner, e = mutationlog.ResumeLogFromFileWALWithDurableTip(canonical,
+		log, owner, e := filewal.ResumeLogFromFileWALWithDurableTip(canonical,
 			mutationlog.Options{Capacity: 1, SubscriberBuffer: 1}, s2cEncodeJournalPayload,
 			s2cDecodeJournalPayload, physical, restore, j.tip)
 		if e != nil {
 			return e
 		}
-		j.provenance, e = j.log.FileWALTipProvenance(canonical)
+		j.log, j.walOwner = log, owner
+		j.provenance, e = owner.TipProvenance(canonical)
 		if e != nil {
 			return e
 		}

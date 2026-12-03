@@ -270,17 +270,6 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 
 }
 
-type searchAdmissionObservedContext struct {
-	context.Context
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (c *searchAdmissionObservedContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
-}
-
 func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T) {
 	ctx := t.Context()
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)

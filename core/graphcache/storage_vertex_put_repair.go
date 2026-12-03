@@ -64,7 +64,7 @@ func (tx *VertexPutTransaction[S, T]) OwnRejectedPutEffects(ctx context.Context,
 		}) {
 			return nil, nil
 		}
-		if before := tx.terminal.before[i]; before.hasFloors() || before.connected != nil {
+		if before := tx.terminal.before[i]; before.hasFloors() || before.connected != nil || before.receiptHeader != nil {
 			if !stage.cache.matchesAppliedVertexFloorsLocked(effect.Key, before, storedVertexFloors{}) {
 				return nil, nil
 			}
@@ -131,7 +131,7 @@ func (o *StoredVertexPutRepair[S, T]) StoreLiveReplacement(
 	if !o.matchesLiveReplacementLocked(key, post) {
 		return true, ErrStoredVertexPutPreimage
 	}
-	physical, _, err := o.storage.physicalVertexRow(view, key)
+	physical, err := o.storage.checkedVertexRow(ctx, view, key)
 	if err != nil {
 		return true, err
 	}

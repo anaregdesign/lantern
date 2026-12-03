@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -124,22 +125,22 @@ func TestChangeProjectionUsesCommittedTarpRows(t *testing.T) {
 	p := newChangeProjection(executor, &pb.WatchChangesRequest{
 		Prefix: "public:", Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
 	}, nil)
-	item, err := p.vertex(ctx, tail)
+	item, err := p.vertex(ctx, tail, nil)
 	want := proto.Clone(tailValue).(*pb.Vertex)
 	want.Key = "public:tail"
 	if err != nil || item.GetVertexKey() != want.Key || !proto.Equal(item.GetVertex(), want) {
 		t.Fatalf("current Tarp Vertex = %v/%v, want %v", item, err, want)
 	}
 	item.GetVertex().Key = "caller mutated"
-	item, err = p.vertex(ctx, tail)
+	item, err = p.vertex(ctx, tail, nil)
 	if err != nil || !proto.Equal(item.GetVertex(), want) {
 		t.Fatalf("caller changed the next current image: %v/%v", item, err)
 	}
-	item, err = p.vertex(ctx, head)
+	item, err = p.vertex(ctx, head, nil)
 	if err != nil || item.GetVertex().GetKey() != "public:head" || !item.GetVertex().GetNil() {
 		t.Fatalf("implicit Tarp Vertex = %v/%v", item, err)
 	}
-	item, err = p.vertex(ctx, expired)
+	item, err = p.vertex(ctx, expired, nil)
 	if err != nil || item.GetVertexKey() != "public:expired" || item.GetCurrentImage() != nil {
 		t.Fatalf("expired Tarp Vertex = %v/%v", item, err)
 	}
@@ -171,8 +172,48 @@ func TestChangeProjectionUsesCommittedTarpRows(t *testing.T) {
 	}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("faulted current image = %v, want a redacted CDC gap", err)
 	}
-	if item, err := p.vertex(ctx, "data:private:other"); err != nil || item != nil {
+	if item, err := p.vertex(ctx, "data:private:other", nil); err != nil || item != nil {
 		t.Fatalf("hidden identity reached the publication cut: %v/%v", item, err)
+	}
+}
+
+func TestChangeProjectionChargesStoredAttachmentsAcrossPendingFrames(t *testing.T) {
+	ctx := t.Context()
+	_, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	payload := bytes.Repeat([]byte{42}, 410<<10)
+	vertices := make([]*pb.Vertex, 0, 4)
+	for _, key := range []string{"data:watch:a", "data:watch:b", "data:watch:c", "data:watch:d"} {
+		vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: payload}})
+	}
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+		t.Fatal(err)
+	}
+	p := newChangeProjection(executor, &pb.WatchChangesRequest{Prefix: "watch:", Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE}, nil)
+	mutation := testIdentityMutation(1, &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}})
+	var admitted []uint64
+	charged := rpcwire.WithResponseMaterialization(ctx, func(n uint64) error { admitted = append(admitted, n); return nil })
+	var frames []*pb.WatchChangesResponse
+	if err := p.project(charged, mutation, func(bool) ([]byte, error) { return []byte("final"), nil }, func(frame *pb.WatchChangesResponse) error {
+		frames = append(frames, frame)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(admitted) != 4 || admitted[0] < uint64(vertexFetchFactor*len(payload)) || admitted[1] <= admitted[0] || admitted[2] <= admitted[1] || admitted[3] != admitted[1] {
+		t.Fatalf("attachment and pending-frame reservations = %v", admitted)
+	}
+	if len(frames) != 2 || len(frames[0].GetCursor()) != 0 || string(frames[1].GetCursor()) != "final" {
+		t.Fatalf("materialization changed frame or cursor boundaries: %d frames", len(frames))
+	}
+	for _, frame := range frames {
+		if len(frame.GetInvalidations()) != 2 || proto.Size(frame) > maxChangeFrameBytes {
+			t.Fatal("materialization changed existing output limit")
+		}
+		for _, item := range frame.GetInvalidations() {
+			if !bytes.Equal(item.GetVertex().GetBytes(), payload) || item.GetVertex().GetKey() != item.GetVertexKey() {
+				t.Fatal("stored image changed during budgeted projection")
+			}
+		}
 	}
 }
 

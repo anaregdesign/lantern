@@ -135,7 +135,7 @@ func logPolicyRuntimeCommittedFixture(t *testing.T, level LogLevel) (*s3aTestNet
 		t.Fatal(err)
 	}
 	result, err := authority.Apply(ctx, review, producer, [32]byte{})
-	result, err = operationalPolicyCompleteFixture(ctx, review, result, err, authority.Lookup,
+	result, err = operationalPolicyCompleteFixture(ctx, review, S1Applied, result, err, authority.Lookup,
 		operationalPolicyRetainedFixture(authority, review), func(ctx context.Context) bool {
 			return s3aPause(ctx, authority.origin.network.limits.Backoff)
 		})

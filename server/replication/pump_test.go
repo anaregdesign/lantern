@@ -239,6 +239,54 @@ func TestPumpReconnectUsesCommittedOriginVector(t *testing.T) {
 	}
 }
 
+func TestPumpCancelsOriginCursorBeforeSubscribe(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cancelCall int
+	}{
+		{name: "initial", cancelCall: 1},
+		{name: "after Snapshot", cancelCall: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			afterSnapshot := tc.cancelCall == 2
+			format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+			peer := &installerTestPeer{
+				requiredFormat: format, gapFirstSubscribe: afterSnapshot,
+				header: &pb.SnapshotHeader{
+					Format: format, CutoffSeqPerOrigin: map[string]uint64{"origin-a": 7}, CutoffLocalSeq: 20,
+				},
+			}
+			server := startInstallerTestPeer(t, peer)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			state := &contextualCursorTestState{
+				cursorTestState: cursorTestState{err: errors.New("native Pump used context-free capture")},
+				capture: func(got context.Context) (map[string]uint64, error) {
+					if got != ctx {
+						t.Fatal("Pump changed the context admitted for the cursor")
+					}
+					calls++
+					if calls == tc.cancelCall {
+						cancel()
+					}
+					// A returned vector must be discarded even if the provider
+					// finishes its last read concurrently with cancellation.
+					return map[string]uint64{"origin-a": 3}, nil
+				},
+			}
+			pump := NewPump(Config{HTTPClient: defaultH2CClient()}, state, &scriptedSnapshotInstaller{required: format})
+			if err := pump.session(ctx, server.URL); !errors.Is(err, context.Canceled) || calls != tc.cancelCall {
+				t.Fatalf("Pump session = %v with %d cursor captures", err, calls)
+			}
+			subscribes, snapshots := peer.requests()
+			if len(subscribes) != tc.cancelCall-1 || len(snapshots) != tc.cancelCall-1 {
+				t.Fatalf("canceled capture emitted Subscribe or Snapshot: %d/%d", len(subscribes), len(snapshots))
+			}
+		})
+	}
+}
+
 type selfEchoCursorState struct {
 	*cursorTestState
 	safe bool
@@ -293,6 +341,9 @@ func TestPumpFiltersProvenGraphOnlySelfEchoAtSource(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			err := pump.session(ctx, srv.URL)
+			if status := peer.statusRequests(); len(status) != 1 || !bytes.Equal(status[0].GetOrigin(), own[:]) {
+				t.Fatalf("ordinary Pump must request its local Origin point: %v", status)
+			}
 			subscribes, snapshots := peer.requests()
 			if tc.want == 0 {
 				if connect.CodeOf(err) != connect.CodeFailedPrecondition ||

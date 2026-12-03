@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -98,9 +99,9 @@ type s2LocalOwner struct {
 	metadata        *graphcache.SystemMetadata
 	log             *mutationlog.Log
 	walOwner        io.Closer
-	tip             *mutationlog.FileWALTipJournal
-	lease           *mutationlog.FileWALLease
-	provenance      *mutationlog.FileWALTipProvenance
+	tip             *filewal.FileWALTipJournal
+	lease           *filewal.FileWALLease
+	provenance      *filewal.FileWALTipProvenance
 	hooks           *s2LocalHooks
 }
 
@@ -161,7 +162,7 @@ func createS2Local(path string, scope s2LocalScope, genesis *s2TrustedGenesis) (
 		return nil, err
 	}
 	defer stage.Abort()
-	o.lease, err = mutationlog.AcquireFileWALLease(path)
+	o.lease, err = filewal.AcquireFileWALLease(path)
 	if err != nil {
 		return nil, err
 	}
@@ -180,12 +181,12 @@ func createS2Local(path string, scope s2LocalScope, genesis *s2TrustedGenesis) (
 		if e := requireFreshAuthorityStorage(canonical); e != nil {
 			return e
 		}
-		wal, e := mutationlog.CreateFileWAL(canonical, s2EncodeLocalPayload)
+		wal, e := filewal.CreateFileWAL(canonical, s2EncodeLocalPayload)
 		if e != nil {
 			return e
 		}
 		o.walOwner = wal // register before acquiring the next resource
-		o.tip, e = mutationlog.CreateFileWALTipJournal(canonical, scope.tipBinding())
+		o.tip, e = filewal.CreateFileWALTipJournal(canonical, scope.tipBinding())
 		if e != nil {
 			return e
 		}
@@ -196,7 +197,7 @@ func createS2Local(path string, scope s2LocalScope, genesis *s2TrustedGenesis) (
 			return e
 		}
 		o.log = mutationlog.New(mutationlog.Options{Capacity: 1, WAL: wal})
-		o.provenance, e = o.log.FileWALTipProvenance(canonical)
+		o.provenance, e = filewal.BindTipProvenance(o.log, wal, canonical)
 		if e != nil {
 			return e
 		}
@@ -220,7 +221,7 @@ func createS2Local(path string, scope s2LocalScope, genesis *s2TrustedGenesis) (
 	return o, nil
 }
 
-func s2Receipt(scopeDigest [32]byte, state *S1ApplyState, capsule [32]byte, w mutationlog.FileWALTipWitness) s2LocalReceipt {
+func s2Receipt(scopeDigest [32]byte, state *S1ApplyState, capsule [32]byte, w filewal.FileWALTipWitness) s2LocalReceipt {
 	return s2LocalReceipt{scopeDigest, w.Seq, w.ChainSHA256, capsule, state.slot, state.prefix}
 }
 

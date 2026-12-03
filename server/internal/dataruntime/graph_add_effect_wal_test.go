@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -145,7 +146,7 @@ func TestGraphAddEffectWALCapturesFinalGraphCacheOutcomes(t *testing.T) {
 		t.Fatalf("accepted wire indexes = %v, want [1 5]", e.AcceptedIndexes)
 	}
 	path := filepath.Join(t.TempDir(), "add.wal")
-	wal, err := mutationlog.CreateFileWAL(path, encodeReceiptWALUnion)
+	wal, err := filewal.CreateFileWAL(path, encodeReceiptWALUnion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +157,7 @@ func TestGraphAddEffectWALCapturesFinalGraphCacheOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rows int
-	if err := mutationlog.ReplayFileWAL(path, decodeReceiptWALUnion, func(entry mutationlog.Entry) error {
+	if err := filewal.ReplayFileWAL(path, decodeReceiptWALUnion, func(entry mutationlog.Entry) error {
 		rows++
 		if err := validateReceiptWALUnionEntry(entry); err != nil {
 			return err

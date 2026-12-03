@@ -1,4 +1,4 @@
-package mutationlog
+package filewal
 
 import (
 	"bytes"
@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
-func fileWALCutValidEntry(entry Entry) error {
+func fileWALCutValidEntry(entry mutationlog.Entry) error {
 	if entry.HLC.WallNs != int64(entry.Seq)*100 {
 		return errors.New("frame HLC differs from expected payload")
 	}
@@ -52,7 +54,7 @@ func TestInspectFileWALCutHashesExactPrefixAndValidSuffix(t *testing.T) {
 	if cuts[1] != cuts[3] {
 		t.Fatalf("duplicate cuts differ: %+v != %+v", cuts[1], cuts[3])
 	}
-	w, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(Entry) error { return nil })
+	w, err := ResumeFileWAL(path, fileWALStringEncode, fileWALStringDecode, func(mutationlog.Entry) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +130,7 @@ func TestInspectFileWALCutRejectsUnavailableAndInvalidSuffix(t *testing.T) {
 		})
 	}
 	decodeErr := errors.New("invalid payload")
-	cut, err := InspectFileWALCut(path, 1, func(raw []byte) (MutationOp, error) {
+	cut, err := InspectFileWALCut(path, 1, func(raw []byte) (mutationlog.MutationOp, error) {
 		if string(raw) == "second" {
 			return nil, decodeErr
 		}
@@ -173,7 +175,7 @@ func TestInspectFileWALCutDetectsPathReplacementAndSameSizeWrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path, _ := makeTwoRecordFileWAL(t)
 			calls := 0
-			cuts, err := InspectFileWALCuts(path, []uint64{0, 1}, func(raw []byte) (MutationOp, error) {
+			cuts, err := InspectFileWALCuts(path, []uint64{0, 1}, func(raw []byte) (mutationlog.MutationOp, error) {
 				calls++
 				if calls == 1 {
 					tc.edit(t, path)
@@ -190,7 +192,7 @@ func TestInspectFileWALCutDetectsPathReplacementAndSameSizeWrite(t *testing.T) {
 func TestInspectFileWALCutHashesBeforeDecoderMutation(t *testing.T) {
 	path, raw := makeTwoRecordFileWAL(t)
 	firstEnd := len(fileWALMagic) + fileWALFrameHeader + fileWALBodyHeader + len("first")
-	cut, err := InspectFileWALCut(path, 1, func(payload []byte) (MutationOp, error) {
+	cut, err := InspectFileWALCut(path, 1, func(payload []byte) (mutationlog.MutationOp, error) {
 		payload[0] ^= 0xff
 		return string(payload), nil
 	}, fileWALCutValidEntry)

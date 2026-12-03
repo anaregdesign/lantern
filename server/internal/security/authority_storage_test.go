@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/filewal"
 )
 
 func TestFreshAuthorityStorageRefusesRetainedFamilies(t *testing.T) {
@@ -108,7 +108,7 @@ func TestAuthorityStorageCreatorsRefuseRotatedState(t *testing.T) {
 					t.Fatal("refusal created a new state family", path, err)
 				}
 			}
-			lease, err := mutationlog.AcquireFileWALLease(anchor)
+			lease, err := filewal.AcquireFileWALLease(anchor)
 			if err != nil {
 				t.Fatal("refusal retained ownership", err)
 			}

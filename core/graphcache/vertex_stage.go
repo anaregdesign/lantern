@@ -24,8 +24,8 @@ type stagedVertexMutation[S comparable, T any] struct {
 	applied         bool
 	absence         *StoredVertexAbsence[S, T]
 
-	connectedBefore  map[S]storedConnectedVertexRow
-	connectedLineage uint64
+	checkedVertexBefore  map[S]storedVertexWriterPreimage
+	checkedVertexLineage uint64
 }
 
 type stagedVertexDictionaryUndo[S comparable] struct {

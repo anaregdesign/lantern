@@ -441,15 +441,20 @@ func TestSealedDetachedGraphOnlyPreservesDurableTopology(t *testing.T) {
 	}
 }
 
-func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
+func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		normalize bool
-		wireOrder bool
+		name                string
+		normalize           bool
+		wireOrder           bool
+		receipt             bool
+		missingContribution bool
 	}{
 		{name: "sealed"},
 		{name: "materialized_normalization", normalize: true},
 		{name: "wire_order_payload", wireOrder: true},
+		{name: "receipt_sealed_retained_sources", receipt: true, wireOrder: true},
+		{name: "receipt_materialized_normalization", receipt: true, normalize: true},
+		{name: "receipt_refuses_incomplete_predecessor_witness", receipt: true, missingContribution: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -497,6 +502,11 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			}
 			graph := NewGraphCacheWithStaging[string, string](0)
 			graph.applicationClock = func() time.Time { return at }
+			if test.receipt && !test.missingContribution {
+				if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
@@ -508,14 +518,29 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+			if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if test.receipt && !test.missingContribution {
+				if err := graph.CertifyStorageContributionTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
 			omitted := []EdgeKey[string]{first}
-			if test.wireOrder {
+			if test.receipt && !test.missingContribution {
 				omitted = append(omitted, second)
+				if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.edges.count() != 0 {
+					t.Fatal("startup did not verify the existing durable-only topology")
+				}
+			} else {
+				if test.wireOrder {
+					omitted = append(omitted, second)
+				}
+				prepareTestUnprojectedEdges(t, graph, old, omitted...)
 			}
-			prepareTestUnprojectedEdges(t, graph, old, omitted...)
 			certify := func() *ColdVertexSnapshotBase {
 				t.Helper()
 				certificate, err := graph.CertifyColdVertexSnapshotBase(ctx, rows, old)
@@ -623,8 +648,24 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if err := rows.SealStagedGraph(ctx, target, at); err != nil {
 				t.Fatal(err)
 			}
+			beginSelected := func() (*SelectedStorageRebuild[string, string], error) {
+				if test.receipt {
+					return graph.BeginSelectedReceiptStorageRebuild(NewGraphCacheWithStaging[string, string](0), certificate, target, at)
+				}
+				return graph.BeginSelectedGraphOnlyStorageRebuild(certificate, target, at)
+			}
+			if test.missingContribution {
+				stage, err := beginSelected()
+				if stage != nil {
+					stage.Abort()
+				}
+				if stage != nil || !errors.Is(err, graphstore.ErrGenerationChanged) || db.CommittedRevision() != old.Revision {
+					t.Fatalf("incomplete Receipt predecessor left unpublished custody: %v/%v", stage, err)
+				}
+				return
+			}
 			graph.storage.unprojectedEdgeCount++
-			unqualified, err := graph.BeginSelectedGraphOnlyStorageRebuild(certificate, target, at)
+			unqualified, err := beginSelected()
 			if unqualified != nil {
 				unqualified.Abort()
 			}
@@ -635,7 +676,7 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 			previous := graph.AppliedTombstoneWitnesses()
 			begin := func() *SelectedStorageRebuild[string, string] {
 				t.Helper()
-				stage, err := graph.BeginSelectedGraphOnlyStorageRebuild(certificate, target, at)
+				stage, err := beginSelected()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -669,6 +710,9 @@ func TestSelectedGraphOnlyRebuildCertifiesPartitionedTopology(t *testing.T) {
 				graph.storage.settledEdgeHeaderLineage != lineage || graph.EdgeCount() != 2 {
 				t.Fatalf("selected partition = resident %d, durable-only %d, lineage %d, logical %d", graph.edges.count(),
 					graph.storage.unprojectedEdgeCount, graph.storage.settledEdgeHeaderLineage, graph.EdgeCount())
+			}
+			if test.receipt && !test.normalize && (!graph.durableContributionTombstones.active || graph.edgeContributionTombstones.Len() != 0) {
+				t.Fatal("selected Receipt cut materialized its certified Contribution floors")
 			}
 			if _, _, found, _ := graph.vertices.PeekResident("finite"); !found {
 				t.Fatal("selected topology lost the finite connected endpoint slot")

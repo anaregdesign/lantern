@@ -231,6 +231,7 @@ type pendingStoredEdgeReader[S comparable, T any] struct {
 	created         bool
 	sharedHeader    bool
 	reelideAfterAck bool // The durable header originally had no resident bucket.
+	ordinaryEdit    *ordinaryStoredAppendEdit
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *graphstore.ReadView, header graphstore.Edge, present bool, visit func(graphstore.SourceID, graphstore.Source) error) error {
@@ -240,10 +241,16 @@ func (r *pendingStoredEdgeReader[S, T]) visitPinned(ctx context.Context, view *g
 	if err := r.validateBase(ctx, view, header, present); err != nil {
 		return err
 	}
-	if !present {
-		if !r.created {
-			return graphstore.ErrInvalidRow
+	if edit := r.ordinaryEdit; edit != nil {
+		next := visit
+		visit = func(id graphstore.SourceID, source graphstore.Source) error {
+			if edit.changes[id].deleted || !edit.cutoff.IsZero() && !cache.IsLiveAt(source.Expiration, edit.cutoff) {
+				return nil
+			}
+			return next(id, source)
 		}
+	}
+	if !present {
 		for _, row := range r.sources {
 			if err := visit(row.ID, row.Source); err != nil {
 				return err
@@ -263,8 +270,18 @@ func (r *pendingStoredEdgeReader[S, T]) validateBase(ctx context.Context, view *
 	if view.Database() != r.base.store.db || view.Lineage() != r.lineage {
 		return graphstore.ErrGenerationChanged
 	}
+	if !present && r.ordinaryEdit != nil && r.ordinaryEdit.retiredBase != nil {
+		before, err := readStoredEdgeCausalFloors(ctx, r.base.store.rows, view, r.base.key, header, present)
+		if err != nil {
+			return err
+		}
+		if !before.equal(*r.ordinaryEdit.retiredBase) {
+			return fmt.Errorf("%w: retired pending Add preimage changed", graphstore.ErrInvalidRow)
+		}
+		return r.base.store.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, r.base.key)
+	}
 	sameGeneration := view.Generation == r.generation
-	if (r.sharedHeader || !sameGeneration) && (present && header != r.header || !present && !r.created) {
+	if !present && !r.created || present && (r.sharedHeader || r.ordinaryEdit != nil || !sameGeneration) && header != r.header {
 		return fmt.Errorf("%w: pending Add Edge header changed before publication", graphstore.ErrInvalidRow)
 	}
 	if !present && r.sharedHeader {
@@ -284,7 +301,7 @@ func (r *pendingStoredEdgeReader[S, T]) validateBase(ctx context.Context, view *
 		if found && present && (source.Equal(pending.Source) || pending.before != nil && source.Equal(*pending.before)) {
 			continue
 		}
-		if !found && pending.before == nil {
+		if !found && (pending.before == nil || r.allowsAbsentPreimage(pending.ID)) {
 			continue
 		}
 		return fmt.Errorf("%w: pending Add Source changed during physical replacement", graphstore.ErrInvalidRow)
@@ -293,14 +310,14 @@ func (r *pendingStoredEdgeReader[S, T]) validateBase(ctx context.Context, view *
 }
 
 func (r *pendingStoredEdgeReader[S, T]) visit(visit func(graphstore.SourceID, graphstore.Source) error) error {
-	return r.base.readHeader(r.created, func(view *graphstore.ReadView, header graphstore.Edge, present bool) error {
+	return r.base.readHeader(r.allowsAbsentBase(), func(view *graphstore.ReadView, header graphstore.Edge, present bool) error {
 		return r.visitPinned(context.Background(), view, header, present, visit)
 	})
 }
 
 func (r *pendingStoredEdgeReader[S, T]) summaryAt(now time.Time) (graph.EdgeSummary, error) {
 	var summary graph.EdgeSummary
-	err := r.base.readHeader(r.created, func(view *graphstore.ReadView, header graphstore.Edge, present bool) error {
+	err := r.base.readHeader(r.allowsAbsentBase(), func(view *graphstore.ReadView, header graphstore.Edge, present bool) error {
 		var err error
 		summary, err = r.summaryOnCut(view, header, present, now)
 		return err

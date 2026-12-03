@@ -4,13 +4,66 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/http"
+	"strconv"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
+
+type finiteSnapshotTail struct {
+	next, through uint64
+	trailer       http.Header
+}
+
+// Called under the same committed cut used to claim the one-use reservation.
+// On native storage the published relay and durable acknowledgement must
+// agree on the end position before any frames are exposed.
+func (s *Replication) checkedFiniteSnapshotTailTip(ctx context.Context, from uint64) (uint64, error) {
+	owner, ok := s.origins.(*Executor)
+	if !ok || owner.log != s.log {
+		return 0, snapshotTailError("claim", "origin_owner", "")
+	}
+	last, _ := s.log.LastSeq()
+	if owner.runtime != nil && owner.runtime.tarp != nil {
+		cut, err := owner.pinPublishedOrigins(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer cut.close()
+		manifest, err := cut.manifest(ctx)
+		if err != nil {
+			return 0, err
+		}
+		last = manifest.last
+	}
+	if from == 0 || last == math.MaxUint64 || from > last+1 {
+		return 0, snapshotTailError("claim", "local_cursor_mismatch", "")
+	}
+	if last+1-from > rpcwire.SnapshotTailMaxFiniteSpan {
+		return 0, snapshotTailError("claim", "finite_span", "")
+	}
+	return last, nil
+}
+
+func (t *finiteSnapshotTail) complete(ctx context.Context, tail *snapshotTail, delivery *replicationDelivery) error {
+	current, ok := peerauth.AdmissionFromContext(ctx)
+	if !ok || current.Check(ctx) != nil || tail.admission.Check(ctx) != nil {
+		return connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership)
+	}
+	if err := delivery.ready(); err != nil {
+		return err
+	}
+	if !time.Now().Before(tail.deadline) {
+		return tail.diagnostic("send", "deadline_expired", "")
+	}
+	t.trailer.Set(rpcwire.SnapshotTailCompleteTrailer, strconv.FormatUint(t.through, 10))
+	return nil
+}
 
 // prepareRingReplay retires only an unclaimed queue that overflowed. The same
 // owner, cut, native admission and deadline survive; no payload or new queue is
@@ -108,7 +161,7 @@ func (t *snapshotTail) unclaimedReplayLost() bool {
 
 // claim runs inside the current publication cut, and bypasses only ring replay
 // admission. It never bypasses per-frame validation or receiver ApplyMutation.
-func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *pb.SubscribeRequest, cursor map[string]uint64, fault <-chan struct{}) (*snapshotTail, error) {
+func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *pb.SubscribeRequest, cursor map[string]uint64, fault <-chan struct{}, finite *finiteSnapshotTail) (*snapshotTail, error) {
 	current, ok := peerauth.AdmissionFromContext(ctx)
 	if !ok || current.Check(ctx) != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership)
@@ -141,6 +194,8 @@ func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *
 		guard = "not_ready"
 	case tail.claimed:
 		guard = "already_claimed"
+	case tail.finite != (finite != nil):
+		guard = "reservation_mode_mismatch"
 	case !tail.ringReplay && tail.subscription.Err() != nil:
 		guard = "subscription_terminal"
 	case tail.fault != fault:
@@ -162,20 +217,29 @@ func (s *Replication) claimSnapshotTail(ctx context.Context, token string, req *
 		return nil, err
 	default:
 	}
-	for origin, cutoff := range tail.origins {
-		if cutoff == math.MaxUint64 {
-			err := tail.diagnosticLocked("claim", "origin_exhausted", "")
-			m.mu.Unlock()
-			return nil, err
-		}
-		if cursor[origin] < cutoff+1 {
-			err := tail.diagnosticLocked("claim", "origin_cursor_mismatch", "")
-			m.mu.Unlock()
-			return nil, err
+	if finite == nil {
+		for origin, cutoff := range tail.origins {
+			if cutoff == math.MaxUint64 {
+				err := tail.diagnosticLocked("claim", "origin_exhausted", "")
+				m.mu.Unlock()
+				return nil, err
+			}
+			if cursor[origin] < cutoff+1 {
+				err := tail.diagnosticLocked("claim", "origin_cursor_mismatch", "")
+				m.mu.Unlock()
+				return nil, err
+			}
 		}
 	}
 	replay := tail.ringReplay
 	m.mu.Unlock()
+	if finite != nil {
+		through, err := s.checkedFiniteSnapshotTailTip(ctx, finite.next)
+		if err != nil {
+			return nil, err
+		}
+		finite.through = through
+	}
 	var candidate *mutationlog.Subscription
 	var start chan struct{}
 	if replay {

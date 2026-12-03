@@ -34,7 +34,7 @@ type KeyPage struct {
 // GetVertices reads each distinct key once per admitted attempt. For repeated
 // keys, copyValue supplies independently mutable values after the winning cut
 // has been released. present converts each owned value into the result shape.
-func GetVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []string, present func(string, V) V, copyValue func(V) V) ([]V, []string, error) {
+func GetVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []string, present func(string, V) V, copyValue func(V) (V, error)) ([]V, []string, error) {
 	distinct, offsets, err := distinctVertexKeys(ctx, keys)
 	if err != nil {
 		return nil, nil, err
@@ -87,7 +87,11 @@ func GetVertices[V any](ctx context.Context, borrow BorrowVertices[V], keys []st
 		row.remaining--
 		value := row.value
 		if row.remaining > 0 {
-			value = copyValue(value)
+			var err error
+			value, err = copyValue(value)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		found = append(found, present(key, value))
 	}

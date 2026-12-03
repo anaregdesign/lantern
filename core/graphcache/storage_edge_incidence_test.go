@@ -136,6 +136,88 @@ func TestFloorFreeEdgeTopologyFollowsOriginalWALOwner(t *testing.T) {
 	}
 }
 
+func TestReceiptTopologyFollowsOriginalStructuralAddWALOwner(t *testing.T) {
+	ctx := t.Context()
+	_, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, _ graphstore.EdgeKey[string]) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "c", graphstore.Vertex[string]{Value: "independent tail"}),
+			rows.PutVertex(w, gen, "d", graphstore.Vertex[string]{Value: "independent head"}),
+		)
+	})
+	graph := recoverTestReceiptTopology(t, db, rows, time.Now)
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	accept := func(key EdgeKey[string], id byte) StorageKeys[string] {
+		t.Helper()
+		outcomes, add, err := graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, []EdgeItem[string]{{
+			Tail: key.Tail, Head: key.Head, NoEndpointCreation: true, ContribID: ContribID{id}, Weight: 2,
+		}}, hlc.Timestamp{WallNs: int64(id) + 1}, &WriteAdmission{RequireLiveEndpoints: true})
+		if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted {
+			t.Fatalf("accept structural Add %v: %v/%v", key, outcomes, err)
+		}
+		return StorageKeys[string]{Edges: []EdgeKey[string]{key}, EdgeRemovals: add.Floors, SkipImplicitVertices: true}
+	}
+	a, b := EdgeKey[string]{Tail: "a", Head: "a"}, EdgeKey[string]{Tail: "c", Head: "d"}
+	first, second := accept(a, 1), accept(b, 2)
+	journal := &graph.storage.pendingEdgeTopology
+	if len(journal.byEndpoint["a"]) != 1 || len(journal.byEndpoint["c"]) != 1 || len(graph.storage.pendingEdgeFloors) != 0 {
+		t.Fatal("floor-free Receipt owners did not preserve their structural incidence")
+	}
+	write := func(keys StorageKeys[string], reject error) error {
+		t.Helper()
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := graph.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			return reject
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		if published != expected {
+			t.Fatal("a floor-free Add advanced a tombstone witness")
+		}
+		return graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys)
+	}
+	refusal := errors.New("definite original structural WAL refusal")
+	if err := write(first, refusal); !errors.Is(err, refusal) || len(journal.edits) != 2 {
+		t.Fatalf("refusal changed Receipt topology ownership: %v", err)
+	}
+	if err := write(second, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(journal.edits) != 1 || journal.edits[a].owner != first.EdgeRemovals.floorOwner {
+		t.Fatal("acknowledging the disjoint Add released a different original owner")
+	}
+	if err := write(first, nil); err != nil {
+		t.Fatal(err)
+	}
+	if journal.edits != nil || journal.byEndpoint != nil || graph.edges.count() != 0 || graph.EdgeCount() != 3 {
+		t.Fatalf("published original owners left %d resident Edges of %d and %d pending incidence edits",
+			graph.edges.count(), graph.EdgeCount(), len(journal.edits))
+	}
+	if degree, err := rows.GetTopologyDegree(old.Snapshot, old.Generation, "a"); err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+		t.Fatalf("old Receipt pin degree = %+v/%v", degree, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, "a")
+		if err != nil || degree != (graphstore.TopologyDegree{Out: 2, In: 1}) {
+			t.Fatalf("selected Receipt degree = %+v/%v", degree, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEndpointIncidenceValidatesRemovalsAgainstCommittedDegree(t *testing.T) {
 	for _, tc := range []struct {
 		name                            string

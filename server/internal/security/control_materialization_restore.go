@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
@@ -54,7 +55,7 @@ func resumeS2LocalWithHooks(path string, scope s2LocalScope, genesis *s2TrustedG
 		}
 	}
 	o.hooks = hooks
-	o.lease, err = mutationlog.AcquireFileWALLease(path)
+	o.lease, err = filewal.AcquireFileWALLease(path)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +78,7 @@ func resumeS2LocalWithHooks(path string, scope s2LocalScope, genesis *s2TrustedG
 		if count == 0 || count != uint64(len(proof))+1 || required.LocalIndex > count {
 			return errS2Restore
 		}
-		o.tip, e = mutationlog.ResumeFileWALTipJournal(canonical, scope.tipBinding())
+		o.tip, e = filewal.ResumeFileWALTipJournal(canonical, scope.tipBinding())
 		if e != nil {
 			return e
 		}
@@ -103,7 +104,7 @@ func resumeS2LocalWithHooks(path string, scope s2LocalScope, genesis *s2TrustedG
 		// Integrity inspection proves the required physical commitment occurs in
 		// the complete selected file; later semantic replay must also match its
 		// whole capsule and control prefix. Never trim an unexplained suffix.
-		cut, e := mutationlog.InspectFileWALCut(canonical, required.LocalIndex, decode, validate)
+		cut, e := filewal.InspectFileWALCut(canonical, required.LocalIndex, decode, validate)
 		if e != nil {
 			return e
 		}
@@ -159,14 +160,15 @@ func resumeS2LocalWithHooks(path string, scope s2LocalScope, genesis *s2TrustedG
 		// The bridge completes detached reconstruction before synchronizing its
 		// exact resumed WAL FD, then catches up and unconditionally synchronizes
 		// its exact tip FD and canonical directory before binding the live Log.
-		o.log, o.walOwner, e = mutationlog.ResumeLogFromFileWALWithDurableTip(canonical, mutationlog.Options{Capacity: 1}, s2EncodeLocalPayload, decode, validate, restore, o.tip)
+		log, owner, e := filewal.ResumeLogFromFileWALWithDurableTip(canonical, mutationlog.Options{Capacity: 1}, s2EncodeLocalPayload, decode, validate, restore, o.tip)
 		if e != nil {
 			return e
 		}
+		o.log, o.walOwner = log, owner
 		if restored != count {
 			return errS2Restore
 		}
-		o.provenance, e = o.log.FileWALTipProvenance(canonical)
+		o.provenance, e = owner.TipProvenance(canonical)
 		if e != nil {
 			return e
 		}

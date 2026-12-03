@@ -47,7 +47,7 @@ type installedPeerSnapshot struct {
 // step. AntiEntropy carries the Snapshot context into its same-tick tail claim.
 func receivePeerSnapshot(
 	ctx context.Context, addr string, client *http.Client, transport *PeerTransport,
-	namespace string, installer SnapshotInstaller, reserveTail bool,
+	namespace string, installer SnapshotInstaller, tailReservation string,
 	afterInstall func(context.Context, installedPeerSnapshot) error,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -74,8 +74,8 @@ func receivePeerSnapshot(
 	request := connect.NewRequest(&pb.SnapshotRequest{
 		RequiredFormat: requiredSnapshotFormat(installer), NamespaceFormat: namespace, MaxFrameBytes: maxFrameBytes,
 	})
-	if reserveTail {
-		request.Header().Set(snapshotTailHeader, "reserve")
+	if tailReservation != "" {
+		request.Header().Set(snapshotTailHeader, tailReservation)
 	}
 	stream, err := cli.Snapshot(ctx, request)
 	if err != nil {
@@ -84,7 +84,7 @@ func receivePeerSnapshot(
 	defer func() { _ = stream.Close() }()
 
 	started := time.Now()
-	tail := &snapshotTailStream{stream: stream, require: reserveTail}
+	tail := &snapshotTailStream{stream: stream, require: tailReservation != ""}
 	result, err := installSnapshot(ctx, installer, &namespaceSnapshotStream{stream: tail, format: namespace})
 	if err != nil {
 		return err

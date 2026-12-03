@@ -21,6 +21,11 @@ type SearchObservation = query.Observation
 // SearchVertices delegates bounded execution and paging to query. The service
 // retains graph publication cuts, namespace handling and authorization scopes.
 func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
+	// The stored hydration and its detached continuation use the transport
+	// reservation. RAM Search keeps its own existing bounded path.
+	if rt := s.runtime; (rt == nil || rt.tarp == nil || rt.tarp.diskSearch == nil) && rpcwire.ResponseMaterializationFrom(ctx) != nil {
+		ctx = rpcwire.WithResponseMaterialization(ctx, nil)
+	}
 	record := func(observation query.Observation) {
 		s.metrics.OnSearchExecution(observation)
 		recordSearchSpan(ctx, observation)
@@ -31,8 +36,7 @@ func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequ
 		if captureErr != nil {
 			return nil, captureErr
 		}
-		lease := ctx.Value(searchPolicyContextKey{}).(searchPolicyLease)
-		response, err := lease.effective.engine.SearchVertices(ctx, in, searchReader{service: s}, record)
+		response, err := s.searchEngineForRequest(ctx).SearchVertices(ctx, in, searchReader{service: s}, record)
 		// Refuse output if authority or effective engine changed during the
 		// capture/page. Existing PublicAPI ACL/output checks still run too.
 		if checkErr := checkSearchPolicyOutput(ctx); checkErr != nil {
@@ -41,6 +45,14 @@ func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequ
 		return response, err
 	}
 	return s.search.SearchVertices(ctx, in, searchReader{service: s}, record)
+}
+
+// The caller captures the managed Search policy before reserving or executing.
+func (s *Executor) searchEngineForRequest(ctx context.Context) *query.Engine {
+	if s.searchPolicies != nil {
+		return ctx.Value(searchPolicyContextKey{}).(searchPolicyLease).effective.engine
+	}
+	return s.search
 }
 
 func recordSearchSpan(ctx context.Context, observation query.Observation) {
@@ -98,6 +110,11 @@ func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.Captu
 	}
 	disk, db := rt.tarp.diskSearch, rt.tarp.db
 	for {
+		select {
+		case <-searchPolicyInvalidated(ctx):
+			return query.CaptureResult{}, checkSearchPolicyOutput(ctx)
+		default:
+		}
 		captured, err := s.capturePinnedDiskSearch(ctx, disk, db, spec)
 		switch err {
 		case nil:
@@ -108,7 +125,10 @@ func (r searchReader) Capture(ctx context.Context, spec query.Spec) (query.Captu
 				return query.CaptureResult{BackendError: search.ErrIndexIncomplete}, nil
 			}
 			if err := disk.waitForPublication(ctx); err != nil {
-				return query.CaptureResult{BackendError: err}, nil
+				if ctx.Err() != nil {
+					return query.CaptureResult{BackendError: ctx.Err()}, nil
+				}
+				return query.CaptureResult{}, err
 			}
 		default:
 			return query.CaptureResult{}, err

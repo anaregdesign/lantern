@@ -6,6 +6,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -42,7 +43,7 @@ type traversalRead struct {
 	redactWork bool
 }
 
-func (s *Executor) borrowTraversalRead(weighting graphcache.EdgeWeighting, budget graphcache.PPRWorkBudget) graphread.BorrowTraversal[*pb.Vertex] {
+func (s *Executor) borrowTraversalRead(weighting graphcache.EdgeWeighting, budget graphcache.PPRWorkBudget, materialization *illuminateMaterialization) graphread.BorrowTraversal[*pb.Vertex] {
 	return func(ctx context.Context, visit func(graphread.TraversalView[*pb.Vertex]) error) error {
 		return s.withPriorGraphRows(ctx, func(read graphRead) error {
 			view := traversalRead{backend: read.backend, weighting: weighting, budget: budget, redactWork: s.dataAuthorization}
@@ -51,6 +52,14 @@ func (s *Executor) borrowTraversalRead(weighting graphcache.EdgeWeighting, budge
 				if err := view.stored.PrepareWeighting(weighting); err != nil {
 					return storedTraversalError(err, s.dataAuthorization)
 				}
+				if materialization != nil {
+					// Traverse drops a discarded attempt before rebuilding.
+					// The transport keeps its request high-water.
+					materialization.vertexBytes = 0
+					view.stored.WithVertexMaterialization(materialization.reserveVertex, materialization.retainVertex)
+				}
+			} else if materialization != nil {
+				return graphReadError(graphstore.ErrGenerationChanged)
 			}
 			return visit(view)
 		})

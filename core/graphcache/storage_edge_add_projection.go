@@ -21,7 +21,7 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 	}
 	var handled []bool
 	err := c.withAppliedEdgeWriteCutLocked(ctx, func(view *graphstore.ReadView) error {
-		if err := c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, &now, false); err != nil {
+		if err := c.captureAppliedEdgeCausalEditsLocked(ctx, view, keys, owner, &now, true); err != nil {
 			return err
 		}
 		var inputs []EdgeItem[S]
@@ -79,6 +79,7 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 				base:       &storedEdgeReader[S, T]{store: c.storage, key: graphstore.EdgeKey[S](key)},
 				generation: appendPlan.generation, lineage: appendPlan.lineage, revision: appendPlan.revision,
 				header: appendBucket.header, appliedAt: now, sources: appendBucket.sources, pruneExpired: appendBucket.pruneExpired,
+				ordinaryEdit: &ordinaryStoredAppendEdit{changes: bucket.changes},
 			}
 			edit.projectedBucket = bucket
 			owner.causal[key] = edit
@@ -88,9 +89,8 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 	return handled, err
 }
 
-// A cold ordinary journal still owns the exact Source predecessors that
-// were selected with its header. Once a point Delete edits the bucket,
-// its applied mutation journal and acknowledged retirement take over.
+// A cold ordinary journal owns the original Source predecessors. An
+// independent C2 can remove a predecessor only for a suppressed position.
 func (r *pendingStoredEdgeReader[S, T]) checkOrdinaryAppendSources(ctx context.Context, snapshot *tarp.Snapshot, generation uint64) error {
 	for _, source := range r.sources {
 		if err := ctx.Err(); err != nil {
@@ -99,6 +99,9 @@ func (r *pendingStoredEdgeReader[S, T]) checkOrdinaryAppendSources(ctx context.C
 		before, found, err := r.base.store.rows.GetSource(snapshot, generation, r.base.key, source.ID)
 		if err != nil {
 			return err
+		}
+		if !found && r.allowsAbsentPreimage(source.ID) {
+			continue
 		}
 		if found != (source.before != nil) || found && !before.Equal(*source.before) {
 			return errStoredEdgeAddNeedsOwner

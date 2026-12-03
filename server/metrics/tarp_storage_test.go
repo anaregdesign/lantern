@@ -22,10 +22,11 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 			Open: true, BTreeMemoryBudgetBytes: 123, PinnedRetiredDataBytes: 456, GraphReadViews: 3, GraphPinnedGenerations: 2,
 			Engine:                         tarp.Stats{ValueCache: tarp.ValueCacheStats{UsedBytes: 789, Hits: 5}},
 			GraphOldestPinnedGenerationAge: 1500 * time.Millisecond,
+			GraphRetiredReadViews:          2, GraphRetiredPinnedGenerations: 1, GraphOldestRetiredPinAge: 1250 * time.Millisecond,
 		}, tarpstorage.Observation{}
 	})
 	families, err := reg.Gather()
-	if err != nil || count != 1 || len(families) != len(collector.stats)+len(collector.graphPins)+2 {
+	if err != nil || count != 1 || len(families) != len(collector.stats)+len(collector.graphPins)+3 {
 		t.Fatalf("families=%d, samples=%d, err=%v", len(families), count, err)
 	}
 	seen := make(map[string]float64)
@@ -57,6 +58,9 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		"lantern_tarp_graph_read_views/graph":                           3,
 		"lantern_tarp_graph_pinned_generations/graph":                   2,
 		"lantern_tarp_graph_oldest_pinned_generation_age_seconds/graph": 1.5,
+		"lantern_tarp_graph_retired_read_views/graph":                   2,
+		"lantern_tarp_graph_retired_pinned_generations/graph":           1,
+		"lantern_tarp_graph_oldest_retired_pin_age_seconds/graph":       1.25,
 	} {
 		if got, ok := seen[key]; !ok || got != want {
 			t.Errorf("%s = %g (present=%t), want %g", key, got, ok, want)

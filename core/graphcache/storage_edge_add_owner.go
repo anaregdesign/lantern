@@ -398,12 +398,16 @@ func (c *GraphCache[S, T]) readOmittedPendingAppendEndpoint(ctx context.Context,
 	if err != nil {
 		return empty, false, err
 	}
-	vertex, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
+	before := storedEdgeEndpointBefore{meta: meta, present: present}
+	if c.storage.receiptVertexHeaders {
+		var header graphstore.VertexHeader
+		header, err = readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, key, before)
+		before.receiptHeader = &header
+	} else {
+		_, err = readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present)
+	}
 	if err != nil || !present || !meta.Expiration.IsZero() {
 		return empty, false, err
-	}
-	if c.storage.limitOmittedVertexPayload && len(vertex.Value) > maxOmittedReceiptVertexPayload {
-		return empty, false, fmt.Errorf("%w: large stored Edge endpoint has no cold slot", graphstore.ErrInvalidRow)
 	}
 	ready, err := rows.HasTopologyStats(view.Snapshot, view.Generation)
 	if err != nil {
@@ -416,7 +420,7 @@ func (c *GraphCache[S, T]) readOmittedPendingAppendEndpoint(ctx context.Context,
 	if err != nil || degree == (graphstore.TopologyDegree{}) {
 		return empty, false, err
 	}
-	return storedLogicalEndpoint{before: storedEdgeEndpointBefore{meta: meta, present: true}, degree: &degree}, true, nil
+	return storedLogicalEndpoint{before: before, degree: &degree}, true, nil
 }
 
 // A nonnil bucket with no Sources conveys a proven result without any graph
@@ -974,8 +978,16 @@ func (o *StoredEdgeAddOwner[S, T]) publishRows(settle bool) error {
 		}
 	}
 	incidence.mu.Unlock()
-	for key := range o.endpoints {
+	var permanent []S
+	settleEndpoints := settle && settleErr == nil && o.cache.usesSettledUnprojectedEdgeHeadersLocked()
+	for key, expiry := range o.endpoints {
 		o.cache.vertices.ReleaseValue(key)
+		if settleEndpoints && expiry.IsZero() {
+			permanent = append(permanent, key)
+		}
+	}
+	if len(permanent) != 0 {
+		return o.cache.storageVerticesSettledLocked(context.Background(), permanent, nil)
 	}
 	return settleErr
 }

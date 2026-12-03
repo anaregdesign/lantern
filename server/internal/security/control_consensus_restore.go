@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/anaregdesign/lantern/core/filewal"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
@@ -202,7 +203,7 @@ func (o *s2cParticipant) verifyBReceipts(required []s2LocalReceipt) error {
 		return nil
 	}
 	// All independently required cuts share one bounded two-pass inspection.
-	cuts, e := mutationlog.InspectFileWALCuts(o.b.lease.Path(), seqs, decode, validate)
+	cuts, e := filewal.InspectFileWALCuts(o.b.lease.Path(), seqs, decode, validate)
 	if e != nil {
 		return e
 	}

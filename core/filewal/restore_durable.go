@@ -1,11 +1,11 @@
-package mutationlog
+package filewal
 
 import (
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"path/filepath"
+
+	"github.com/anaregdesign/lantern/core/mutationlog"
 )
 
 // ResumeLogFromFileWALWithDurableTip reconstructs a detached application and
@@ -28,32 +28,32 @@ import (
 // never removed, truncated, or repaired.
 func ResumeLogFromFileWALWithDurableTip(
 	path string,
-	opts Options,
-	encode func(MutationOp) ([]byte, error),
-	decode func([]byte) (MutationOp, error),
-	validate func(Entry) error,
-	restore func(Entry) error,
+	opts mutationlog.Options,
+	encode func(mutationlog.MutationOp) ([]byte, error),
+	decode func([]byte) (mutationlog.MutationOp, error),
+	validate func(mutationlog.Entry) error,
+	restore func(mutationlog.Entry) error,
 	tip *FileWALTipJournal,
-) (*Log, io.Closer, error) {
+) (*mutationlog.Log, TipLogOwner, error) {
 	return resumeLogFromFileWALWithDurableTip(path, opts, encode, decode, validate, restore, tip,
 		ResumeFileWAL, syncFileWALDirectory)
 }
 
-type resumeFileWALFunc func(string, func(MutationOp) ([]byte, error), func([]byte) (MutationOp, error), func(Entry) error) (*FileWAL, error)
+type resumeFileWALFunc func(string, func(mutationlog.MutationOp) ([]byte, error), func([]byte) (mutationlog.MutationOp, error), func(mutationlog.Entry) error) (*FileWAL, error)
 
 // The private I/O parameters let tests wrap the actual reopened descriptor,
 // without exposing a caller-controlled durability assertion in the public API.
 func resumeLogFromFileWALWithDurableTip(
 	path string,
-	opts Options,
-	encode func(MutationOp) ([]byte, error),
-	decode func([]byte) (MutationOp, error),
-	validate func(Entry) error,
-	restore func(Entry) error,
+	opts mutationlog.Options,
+	encode func(mutationlog.MutationOp) ([]byte, error),
+	decode func([]byte) (mutationlog.MutationOp, error),
+	validate func(mutationlog.Entry) error,
+	restore func(mutationlog.Entry) error,
 	tip *FileWALTipJournal,
 	resume resumeFileWALFunc,
 	syncDirectory func(string) error,
-) (_ *Log, _ io.Closer, err error) {
+) (*mutationlog.Log, TipLogOwner, error) {
 	if opts.WAL != nil || encode == nil || decode == nil || validate == nil || restore == nil || tip == nil {
 		return nil, nil, errors.New("mutationlog: durable tip resume requires encoder, decoder, validator, restore, tip, and no configured WAL")
 	}
@@ -64,52 +64,26 @@ func resumeLogFromFileWALWithDurableTip(
 	if err != nil {
 		return nil, nil, err
 	}
-	capacity := opts.Capacity
-	if capacity <= 0 {
-		capacity = defaultCapacity
-	}
-	tail := &Log{capacity: capacity, ring: make([]Entry, capacity)}
-	wal, err := resume(path, encode, decode, func(entry Entry) error {
-		if tail.lastSeq == math.MaxUint64 || entry.Seq != tail.lastSeq+1 {
-			return fmt.Errorf("%w: restored seq %d after %d", ErrFileWALSequence, entry.Seq, tail.lastSeq)
-		}
-		if err := restore(entry); err != nil {
+	log, owner, err := resumeFileWALLog(opts, 0, restore, func(visit func(mutationlog.Entry) error) (*FileWAL, error) {
+		return resume(path, encode, decode, visit)
+	}, func(wal *FileWAL) error {
+		if err := wal.syncRecoveredPrefix(cut); err != nil {
 			return err
 		}
-		tail.storeLocked(entry)
-		tail.lastSeq = entry.Seq
-		tail.hasEntries = true
-		return nil
+		if err := tip.catchUpRecoveredPrefix(wal.path, cut); err != nil {
+			return err
+		}
+		if err := tip.syncVerifiedPrefix(); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(wal.path)); err != nil {
+			return fmt.Errorf("mutationlog: sync recovered FileWAL directory: %w", err)
+		}
+		return wal.BindTipJournal(tip)
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	transferred := false
-	defer func() {
-		if !transferred {
-			err = errors.Join(err, wal.Close())
-		}
-	}()
-	if err := wal.syncRecoveredPrefix(cut); err != nil {
-		return nil, nil, err
-	}
-	if err := tip.catchUpRecoveredPrefix(wal.path, cut); err != nil {
-		return nil, nil, err
-	}
-	if err := tip.syncVerifiedPrefix(); err != nil {
-		return nil, nil, err
-	}
-	if err := syncDirectory(filepath.Dir(wal.path)); err != nil {
-		return nil, nil, fmt.Errorf("mutationlog: sync recovered FileWAL directory: %w", err)
-	}
-	if err := wal.BindTipJournal(tip); err != nil {
-		return nil, nil, err
-	}
-	log, owner, err := attachResumedFileWAL(opts, wal, tail)
-	if err != nil {
-		return nil, nil, err
-	}
-	transferred = true
 	return log, owner, nil
 }
 
@@ -137,7 +111,7 @@ func (w *FileWAL) syncRecoveredPrefix(cut FileWALCut) error {
 	return nil
 }
 
-func (j *FileWALTipJournal) inspectRecoveredPrefix(path string, decode func([]byte) (MutationOp, error), validate func(Entry) error) (FileWALCut, error) {
+func (j *FileWALTipJournal) inspectRecoveredPrefix(path string, decode func([]byte) (mutationlog.MutationOp, error), validate func(mutationlog.Entry) error) (FileWALCut, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.checkRecoveredPrefix(path); err != nil {

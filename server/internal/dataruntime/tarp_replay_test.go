@@ -41,7 +41,13 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	}
 	r, s = openTarpTestRuntime(t, dir, 2)
 	checkRefs()
-	st, err := r.log.SubscribeStream(1, nil)
+	finalViews := make(chan uint64, 1)
+	st, err := r.log.SubscribeStream(1, func(entry mutationlog.Entry) bool {
+		if entry.Seq == 2 {
+			finalViews <- r.GraphStore().StorageObservation().GraphReadViews
+		}
+		return true
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +60,16 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 		}
 	}
 	for i, key := range []string{"a", "b"} {
+		if i == 1 {
+			select {
+			case views := <-finalViews:
+				if views != 0 {
+					t.Fatalf("delivery retained %d Graph views after decoding the final historical entry", views)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("final retained entry was not decoded")
+			}
+		}
 		select {
 		case e := <-st.Entries():
 			m, ok := graphMutationFromLog(e.Op)
@@ -71,6 +87,20 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 	<-st.Done()
 	if st.Err() != mutationlog.ErrGapped {
 		t.Fatalf("wanted actual post-window gap, got %v", st.Err())
+	}
+	canceled, err := r.log.SubscribeStream(4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = canceled.Close() })
+	if views := r.GraphStore().StorageObservation().GraphReadViews; views != 1 {
+		t.Fatalf("blocked first historical delivery owns %d Graph views, want 1", views)
+	}
+	if err := canceled.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if views := r.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+		t.Fatalf("canceled historical delivery retained %d Graph views", views)
 	}
 }
 

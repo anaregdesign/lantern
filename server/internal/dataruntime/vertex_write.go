@@ -102,7 +102,7 @@ func (p *stagedPublication) publishReplicatedVertexDelete(ctx context.Context, g
 	}
 	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
 	if expiration.IsZero() {
-		stage, err = graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
+		stage, err = graph.BeginStoredReceiptVertexDeleteWithoutTombstones(ctx, keys)
 	} else {
 		stage, err = graph.BeginStoredReplicatedVertexDeleteContext(ctx, keys, ts, expiration)
 	}
@@ -526,11 +526,14 @@ func (s *Executor) putStagedLocalVerticesLocked(
 		}
 	}
 	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
-	if dirty {
+	switch {
+	case dirty:
 		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
-	} else if s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)) {
+	case publication != nil:
+		stage, err = graph.BeginStoredVertexPutContext(ctx, items, ts, ifAbsent, admission)
+	case s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)):
 		stage, err = graph.BeginGraphOnlyVertexPut(ctx, items, ts, ifAbsent, admission)
-	} else {
+	default:
 		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent, admission)
 	}
 	if err != nil {
@@ -582,11 +585,14 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 			return nil, localVertexStageWriteError(err)
 		}
 		var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
-		if dirty {
+		switch {
+		case dirty:
 			stage, err = graph.BeginVertexDeleteInAppliedViewContext(ctx, keys, ts, expiration)
-		} else if s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
+		case publication != nil:
+			stage, err = graph.BeginStoredVertexDeleteContext(ctx, keys, ts, expiration)
+		case s.canUseGraphOnlyConnectedVertexCutLocked(keys):
 			stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, ts, expiration)
-		} else {
+		default:
 			stage, err = graph.BeginVertexDeleteContext(ctx, keys, ts, expiration)
 		}
 		if err == nil {
@@ -655,7 +661,7 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 	}
 	if publication != nil {
 		defer publication.leave()
-		stage, err := graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
+		stage, err := graph.BeginStoredReceiptVertexDeleteWithoutTombstones(ctx, keys)
 		if err != nil {
 			return nil, localVertexStageWriteError(err)
 		}

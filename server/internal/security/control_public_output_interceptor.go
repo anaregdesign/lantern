@@ -9,6 +9,21 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
+// ResponseMaterialization borrows the admitted request's byte reservation.
+// Lending this reservation does not grant authority to publish a response.
+func (p *CurrentOutput) ResponseMaterialization(ctx context.Context) (func(uint64) error, error) {
+	request, err := currentRequest(ctx, p.owner)
+	if err != nil || request.owner != p {
+		if canceled := ctx.Err(); canceled != nil {
+			return nil, canceled
+		}
+		return nil, connect.NewError(connect.CodeUnavailable, errCurrentOutput)
+	}
+	return func(bytes uint64) error {
+		return request.reserveMaterialization(ctx, bytes)
+	}, nil
+}
+
 type currentOutputInterceptor struct{ output *CurrentOutput }
 
 func (i currentOutputInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {

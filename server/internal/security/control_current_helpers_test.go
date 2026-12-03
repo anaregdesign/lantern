@@ -16,7 +16,7 @@ func applyReviewedChangeFixture(t *testing.T, ctx context.Context, public *Curre
 	t.Helper()
 	result, err := public.Apply(ctx, review, producer, [32]byte{})
 	initialProgress, initialErr := result.Progress, err
-	result, err = operationalPolicyCompleteFixture(ctx, review, result, err, public.Lookup,
+	result, err = operationalPolicyCompleteFixture(ctx, review, S1Applied, result, err, public.Lookup,
 		operationalPolicyRetainedFixture(public, review), func(ctx context.Context) bool {
 			return s3aPause(ctx, public.origin.network.limits.Backoff)
 		})
