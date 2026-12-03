@@ -19,7 +19,7 @@ func TestOperationalPolicyFixtureContinuation(t *testing.T) {
 	t.Run("same original and context through bounded pending", func(t *testing.T) {
 		ctx := s3aTestContext(t)
 		lookups, checks, pauses := 0, 0, 0
-		result, err := operationalPolicyCompleteFixture(ctx, review, pending, fmt.Errorf("bounded scheduling: %w", errS3ACredit),
+		result, err := operationalPolicyCompleteFixture(ctx, review, S1Applied, pending, fmt.Errorf("bounded scheduling: %w", errS3ACredit),
 			func(got context.Context, profile CurrentProfile, id FullChangeID, intent [32]byte) (CurrentChangeResult, error) {
 				lookups++
 				if got != ctx || profile != review.Profile || id != review.ID || intent != review.Operation.Digest() {
@@ -76,7 +76,7 @@ func TestOperationalPolicyFixtureContinuation(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(&result)
 			}
-			_, err := operationalPolicyCompleteFixture(s3aTestContext(t), review, result, tc.err,
+			_, err := operationalPolicyCompleteFixture(s3aTestContext(t), review, S1Applied, result, tc.err,
 				func(context.Context, CurrentProfile, FullChangeID, [32]byte) (CurrentChangeResult, error) {
 					t.Fatal("refused invocation entered lookup")
 					return CurrentChangeResult{}, nil
@@ -104,7 +104,7 @@ func TestOperationalPolicyFixtureContinuation(t *testing.T) {
 				input = context.Background()
 			}
 			lookups, pauses := 0, 0
-			gotResult, err := operationalPolicyCompleteFixture(input, review, pending, errS3ACredit,
+			gotResult, err := operationalPolicyCompleteFixture(input, review, S1Applied, pending, errS3ACredit,
 				func(context.Context, CurrentProfile, FullChangeID, [32]byte) (CurrentChangeResult, error) {
 					lookups++
 					if phase == "lookup mismatch" {
@@ -246,7 +246,7 @@ func TestOperationalPolicyNativeRetainedCreditCompletion(t *testing.T) {
 	k.gate.Unlock()
 	release()
 	lookups := 0
-	result, err := operationalPolicyCompleteFixture(ctx, review, pending, err,
+	result, err := operationalPolicyCompleteFixture(ctx, review, S1Applied, pending, err,
 		func(got context.Context, profile CurrentProfile, id FullChangeID, intent [32]byte) (CurrentChangeResult, error) {
 			lookups++
 			if got != ctx {

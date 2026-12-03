@@ -106,7 +106,7 @@ func operationalPolicyApplyFixture(t *testing.T, public *CurrentAuthority, comma
 // A bounded scheduling refusal can retain H without applying it. Continue only
 // that exact original through status lookup, within the first invocation's
 // context. This fixture never prepares, renews, consumes or calls Apply again.
-func operationalPolicyCompleteFixture(ctx context.Context, review CurrentReview, result CurrentChangeResult, err error,
+func operationalPolicyCompleteFixture(ctx context.Context, review CurrentReview, want S1Disposition, result CurrentChangeResult, err error,
 	lookup func(context.Context, CurrentProfile, FullChangeID, [32]byte) (CurrentChangeResult, error),
 	retained func(CurrentChangeResult) error, pause func(context.Context) bool,
 ) (CurrentChangeResult, error) {
@@ -121,7 +121,7 @@ func operationalPolicyCompleteFixture(ctx context.Context, review CurrentReview,
 			return result, errors.Join(err, ErrS1Contract)
 		}
 		if result.Progress == CurrentApplied {
-			if err != nil || result.Original == nil || result.Original.ID() != review.ID || result.Original.Operation() != review.Operation || result.Original.Disposition() != S1Applied {
+			if err != nil || result.Original == nil || result.Original.ID() != review.ID || result.Original.Operation() != review.Operation || result.Original.Disposition() != want {
 				return result, errors.Join(err, ErrS1Contract)
 			}
 			return result, retained(result)

@@ -2,6 +2,7 @@ package security
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
@@ -189,37 +190,72 @@ func TestLogPolicyNativePartialPreparationCannotBlockRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, err := public.Apply(ctx, review, producer, [32]byte{})
-	if err == nil || pending.Progress != CurrentOriginDurable {
+	if !errors.Is(err, ErrLogPolicyUnavailable) || pending.Progress != CurrentOriginDurable || pending.Original != nil {
 		t.Fatal("expected bounded incomplete adoption", err)
 	}
+	local := network.nodes[1].kernel
+	local.gate.Lock()
+	floor := local.logPolicyFloor
+	local.gate.Unlock()
+	second := network.nodes[2].kernel
+	second.gate.Lock()
+	secondPrepared := second.logPolicyFloor.Index != 0
+	second.gate.Unlock()
+	third := network.nodes[3].kernel
+	third.gate.Lock()
+	thirdPrepared := third.logPolicyFloor.Index != 0
+	third.gate.Unlock()
+	if floor.Index == 0 || !secondPrepared || thirdPrepared {
+		t.Fatal("expected partial durable log policy preparation")
+	}
 	bob := s1Bob()
-	a, err = public.Admit(ctx, producer)
+	revokeCtx := s3aTestContext(t)
+	a, err = public.Admit(revokeCtx, producer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	currentCut, _ := a.CurrentCut()
-	revoke, _, err := public.Prepare(ctx, a, producer, public.Profile(), currentCut, s1Changes(Change{Kind: RevokeSessions, Identity: &bob}))
+	revoke, _, err := public.Prepare(revokeCtx, a, producer, public.Profile(), currentCut, s1Changes(Change{Kind: RevokeSessions, Identity: &bob}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := public.Apply(ctx, revoke, producer, [32]byte{})
-	if err != nil || result.Progress != CurrentApplied || result.Original.Disposition() != S1Applied {
-		t.Fatal("incomplete operational intent blocked revocation", err)
+	applyReviewedChangeFixture(t, revokeCtx, public, revoke, producer)
+	local.gate.Lock()
+	lineage := local.replayState.projection.SessionLineage(bob)
+	local.gate.Unlock()
+	if lineage != 2 {
+		t.Fatal("revocation did not advance lineage", lineage)
 	}
-	if network.nodes[1].kernel.replayState.projection.SessionLineage(bob) != 2 {
-		t.Fatal("revocation did not advance lineage")
+
+	// Resolve the original in one independent status window. Hold the drive
+	// slot for the first lookup to exercise the transient scheduling refusal.
+	statusCtx := s3aTestContext(t)
+	retained := operationalPolicyRetainedFixture(public, review)
+	if err := retained(pending); err != nil {
+		t.Fatal(err)
 	}
-	serial := network.nodes[1].kernel.originSerial
-	// Resolve the original with the status request's own bounded budget.
-	rejected, err := public.Lookup(s3aTestContext(t), review.Profile, review.ID, review.Operation.Digest())
-	if err != nil || rejected.Progress != CurrentApplied || rejected.Original == nil || rejected.Original.Disposition() != S1RejectedCAS {
+	driveSlot := public.origin.network.driveSlot
+	select {
+	case driveSlot <- struct{}{}:
+	default:
+		t.Fatal("fixture could not reserve the drive slot for status")
+	}
+	rejected, err := public.Lookup(statusCtx, review.Profile, review.ID, review.Operation.Digest())
+	<-driveSlot
+	if !operationalPolicyCreditOnlyFixture(err) || rejected.Progress != CurrentOriginDurable || rejected.Original != nil {
+		t.Fatal("blocked status did not retain the original", rejected.Progress, err)
+	}
+	rejected, err = operationalPolicyCompleteFixture(statusCtx, review, S1RejectedCAS, rejected, err, public.Lookup, retained,
+		func(ctx context.Context) bool { return s3aPause(ctx, public.origin.network.limits.Backoff) })
+	if err != nil {
 		t.Fatal("stale original did not settle without all support", rejected.Progress, err)
 	}
-	if network.nodes[1].kernel.originSerial != serial || network.nodes[1].kernel.replayState.projection.snapshot.LogPolicy() != nil {
-		t.Fatal("terminal rejection reminted or activated intent")
-	}
-	if network.nodes[1].kernel.logPolicyFloor.Index == 0 {
-		t.Fatal("terminal rejection erased irreversible local version floor")
+	local.gate.Lock()
+	policy := local.replayState.projection.snapshot.LogPolicy()
+	retainedFloor := local.logPolicyFloor
+	local.gate.Unlock()
+	if policy != nil || retainedFloor != floor {
+		t.Fatal("terminal rejection activated intent or changed the irreversible local version floor")
 	}
 }
 

@@ -112,7 +112,7 @@ func TestLogPolicyRuntimeAdmissionRequiresExactCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	applied, err := authority.Apply(ctx, review, producer, [32]byte{})
-	_, err = operationalPolicyCompleteFixture(ctx, review, applied, err, authority.Lookup,
+	_, err = operationalPolicyCompleteFixture(ctx, review, S1Applied, applied, err, authority.Lookup,
 		operationalPolicyRetainedFixture(authority, review), func(ctx context.Context) bool {
 			return s3aPause(ctx, authority.origin.network.limits.Backoff)
 		})
@@ -212,7 +212,7 @@ func TestLogPolicyRuntimeReconcileRejectsConcurrentCutChange(t *testing.T) {
 		t.Fatal("logger application was not entered", ctx.Err())
 	}
 	applied, err := authority.Apply(ctx, review, producer, [32]byte{})
-	_, err = operationalPolicyCompleteFixture(ctx, review, applied, err, authority.Lookup,
+	_, err = operationalPolicyCompleteFixture(ctx, review, S1Applied, applied, err, authority.Lookup,
 		operationalPolicyRetainedFixture(authority, review), func(ctx context.Context) bool {
 			return s3aPause(ctx, authority.origin.network.limits.Backoff)
 		})
