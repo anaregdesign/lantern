@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"time"
 
@@ -26,7 +27,7 @@ const maxActiveNativeSnapshots = 2
 func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.SnapshotFormat, requestedFrameBytes uint32, reserve func(uint64, map[string]uint64, <-chan struct{}) error, stream Sender[pb.SnapshotResponse]) error {
 	owner, ok := s.origins.(*Executor)
 	if !ok || owner.runtime != s.runtime {
-		return errors.New("Tarp Snapshot requires its serving publication owner")
+		return errors.New("serving publication owner required for Tarp Snapshot")
 	}
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
@@ -71,19 +72,30 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		}
 		view = pinned
 		sampledAt = time.Now()
-		durable, err := s.runtime.tarp.readCut(view.Snapshot, view.Generation)
+		local, _ := s.log.LastSeq()
+		cut := tarpPublishedOriginCut{relay: s.runtime.tarp, view: view, relayTip: local}
+		durable, err := cut.manifest(ctx)
 		if err != nil {
 			return err
 		}
-		local, _ := s.log.LastSeq()
-		if local != durable.last {
-			return errors.New("Snapshot relay position differs from its committed cut")
-		}
 		header.CutoffLocalSeq = local
-		origins = s.origins.OriginStates()
-		header.CutoffSeqPerOrigin = make(map[string]uint64, len(origins))
-		for _, o := range origins {
-			header.CutoffSeqPerOrigin[hex.EncodeToString(o.Origin[:])] = o.LastSeq
+		header.CutoffSeqPerOrigin = make(map[string]uint64)
+		// The wire header contains every encoded origin key at least once.
+		// Stop before building a vector whose keys alone exceed the frame.
+		maxOrigins := maxFrame / hex.EncodedLen(len(hlc.NodeID{}))
+		if err := cut.visitRows(ctx, durable, func(origin OriginState) error {
+			if len(header.CutoffSeqPerOrigin) == maxOrigins {
+				return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
+			}
+			header.CutoffSeqPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
+			if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+				// Receipt also includes the exact origin HLC in its signed
+				// evidence and checks Graph causal bounds against it.
+				origins = append(origins, origin)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		if durable.receipts {
 			ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)

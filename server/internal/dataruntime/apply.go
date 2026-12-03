@@ -140,7 +140,7 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 		}
 	}
 	observation.preflightDone()
-	duplicate, pending, err := s.probeCommittedRemoteMutation(m, receiptEnvelope)
+	duplicate, pending, err := s.probeCommittedRemoteMutation(ctx, m, receiptEnvelope)
 	if err != nil {
 		return err
 	}

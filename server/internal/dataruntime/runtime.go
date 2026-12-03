@@ -413,6 +413,9 @@ func (r *ServingRuntime) Close() error {
 	}
 	r.close.Do(func() {
 		r.closed.Store(true)
+		if r.tarp != nil {
+			r.tarp.snapshotOrigins.close()
+		}
 		if r.tarp != nil && r.tarp.searchRefresh != nil {
 			r.tarp.searchRefresh.stop()
 		}

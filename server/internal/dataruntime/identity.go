@@ -37,50 +37,72 @@ func parseOriginCursor(raw map[string]uint64) (map[string]uint64, error) {
 // retainedResumeStart proves that every requested mutation through the
 // published frontier is resident and finds the first local sequence to replay.
 // A verified Snapshot may jump an origin cutoff without inserting the missing
-// entries here, so even after finding the start we check for later holes.
-// Callers hold the publication cut and supply the live tail (last local seq + 1).
-func retainedResumeStart(cursor, frontier map[string]uint64, retained []mutationlog.Entry, liveStart uint64) (uint64, error) {
-	start := liveStart
-	need := make(map[string]uint64)
-	for origin, last := range frontier {
-		if last == math.MaxUint64 {
-			return 0, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %s", origin))
-		}
-		want := cursor[origin]
-		if want == 0 {
-			want = 1
-		}
-		if want <= last {
-			need[origin] = want
-		}
+// entries. Track only origins with retained entries, then check the frontier
+// one row at a time. Callers hold the publication cut and supply the live tail.
+func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry, liveStart uint64, visitFrontier func(func(string, uint64) error) error) (uint64, error) {
+	type retainedPrefix struct {
+		next uint64
+		gap  uint64
 	}
+	start := liveStart
+	prefixes := make(map[string]retainedPrefix)
 	for _, entry := range retained {
 		id, seq, ok := retainedOrigin(entry)
 		if !ok || seq == 0 {
 			return 0, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
 		}
 		origin := hex.EncodeToString(id[:])
-		if seq < cursorNext(cursor, origin) {
+		want := cursorNext(cursor, origin)
+		if seq < want {
 			continue
 		}
 		if start == liveStart {
 			start = entry.Seq
 		}
-		next, needed := need[origin]
-		if !needed {
-			continue
+		prefix, ok := prefixes[origin]
+		if !ok {
+			prefix.next = want
 		}
-		if seq != next {
-			return 0, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d, retained seq %d", origin, next, seq))
+		if prefix.gap == 0 {
+			if seq == prefix.next {
+				prefix.next++
+			} else {
+				prefix.gap = seq
+			}
+			prefixes[origin] = prefix
 		}
-		need[origin] = next + 1
 	}
-	for origin, next := range need {
-		if next != frontier[origin]+1 {
-			return 0, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d through %d", origin, next, frontier[origin]))
+	if err := visitFrontier(func(origin string, last uint64) error {
+		if last == math.MaxUint64 {
+			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %s", origin))
 		}
+		want := cursorNext(cursor, origin)
+		if want > last {
+			return nil
+		}
+		prefix, ok := prefixes[origin]
+		if !ok {
+			prefix.next = want
+		}
+		if prefix.gap != 0 {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d, retained seq %d", origin, prefix.next, prefix.gap))
+		}
+		if prefix.next != last+1 {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d through %d", origin, prefix.next, last))
+		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	return start, nil
+}
+
+func (s *Replication) retainedResumeStartAtCut(ctx context.Context, cursor map[string]uint64, liveStart uint64) (uint64, error) {
+	return retainedResumeStart(cursor, s.log.RetainedEntries(), liveStart, func(visit func(string, uint64) error) error {
+		return visitOriginsAtCut(ctx, s.origins, func(state OriginState) error {
+			return visit(hex.EncodeToString(state.Origin[:]), state.LastSeq)
+		})
+	})
 }
 
 func cursorNext(cursor map[string]uint64, origin string) uint64 {
@@ -117,21 +139,28 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 	)
 	cutErr := cut.withReplicationSubscribeCut(func(generation <-chan struct{}) {
 		faultCh = generation
-		checkpoint = make(map[string]uint64)
-		for _, state := range s.origins.OriginStates() {
-			checkpoint[hex.EncodeToString(state.Origin[:])] = state.LastSeq
-		}
 		lastLocal, _ := s.log.LastSeq()
 		if lastLocal == math.MaxUint64 {
 			openErr = connect.NewError(connect.CodeResourceExhausted, errors.New("replica-local log sequence exhausted"))
 			return
 		}
 		fromLocal := lastLocal + 1
-		if !req.GetBootstrap() {
-			fromLocal, openErr = retainedResumeStart(cursor, checkpoint, s.log.RetainedEntries(), fromLocal)
-			if openErr != nil {
-				return
-			}
+		if req.GetBootstrap() {
+			checkpoint = make(map[string]uint64)
+			openErr = visitOriginsAtCut(ctx, s.origins, func(state OriginState) error {
+				// Every origin key is 32 bytes on the wire. Stop before an
+				// oversized checkpoint can allocate the whole vector.
+				if len(checkpoint) == maxIdentityFrameBytes/32 {
+					return identityCheckpointTooLarge()
+				}
+				checkpoint[hex.EncodeToString(state.Origin[:])] = state.LastSeq
+				return nil
+			})
+		} else {
+			fromLocal, openErr = s.retainedResumeStartAtCut(ctx, cursor, fromLocal)
+		}
+		if openErr != nil {
+			return
 		}
 		ch, cancel, openErr = s.log.SubscribeFiltered(fromLocal, s.cursorEntryFilter(cursor))
 	})
@@ -154,7 +183,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 	if req.GetBootstrap() {
 		frame := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Checkpoint{Checkpoint: &pb.IdentityCheckpoint{LastSeqPerOrigin: checkpoint}}}
 		if proto.Size(frame) > maxIdentityFrameBytes {
-			return connect.NewError(connect.CodeResourceExhausted, errors.New("identity checkpoint exceeds 1 MiB frame cap"))
+			return identityCheckpointTooLarge()
 		}
 		if err := stream.Send(frame); err != nil {
 			s.metrics.OnSubscribeDropped("send_failed")
@@ -528,4 +557,8 @@ func projectMutationIdentities(m *pb.Mutation, send func(*pb.SubscribeResponse) 
 		return err
 	}
 	return p.flush(true)
+}
+
+func identityCheckpointTooLarge() error {
+	return connect.NewError(connect.CodeResourceExhausted, errors.New("identity checkpoint exceeds 1 MiB frame cap"))
 }
