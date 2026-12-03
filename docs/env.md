@@ -28,6 +28,9 @@ Snapshot keeps its independent bounded transport contract.
 In OFF mode, public API and browser Data requests reserve decoding credit
 before the handler reads the body. They share up to eight requests and 2 GiB
 of capacity for input buffers, decoding, response encoding and compression.
+Public API and browser `WatchChanges` streams borrow bytes from the same pool
+for request decoding and frame encoding without taking a Data request slot.
+Their existing 28-second limit also bounds stalled native reads and writes.
 Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before
 fetching Vertex attachments. Point reads also reserve before making
 duplicate result copies. On stored full-Vertex Search, the request reserves

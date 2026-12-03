@@ -75,12 +75,12 @@ func NewPublicLanternListener(lis net.Listener, netCfg NetConfig, tlsCfg TLSConf
 	mux.Handle(runtime.BrowserControlHTTPHandler(browserOptions...))
 	mux.Handle("/auth/", runtime.AuthHTTPHandler())
 	if changes.Enabled {
-		path, handler, err = runtime.PublicChangeHTTPHandler(svc, changes.Options, browserOptions...)
+		path, handler, err = runtime.changeHTTPHandler(svc, changes.Options, ingress, false, browserOptions...)
 		if err != nil {
 			return nil, err
 		}
 		mux.Handle(path, handler)
-		path, handler, err = runtime.BrowserChangeHTTPHandler(svc, changes.Options, browserOptions...)
+		path, handler, err = runtime.changeHTTPHandler(svc, changes.Options, ingress, true, browserOptions...)
 		if err != nil {
 			return nil, err
 		}

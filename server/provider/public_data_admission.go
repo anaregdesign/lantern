@@ -25,8 +25,8 @@ const (
 	publicDataEncodingScratch    = 1 << 20
 )
 
-// publicDataAdmission owns OFF data decode and response reservations
-// through handler return. Browser and API requests share the same pool.
+// publicDataAdmission owns OFF Data and WatchChanges byte reservations through
+// handler return. Browser and API requests share the same pool.
 type publicDataAdmission struct {
 	mu           sync.Mutex
 	active       uint64
@@ -42,9 +42,7 @@ func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
 	if configuredRead > 0 {
 		read = min(read, configuredRead)
 	}
-	// Connect separately holds compressed and uncompressed buffers, including
-	// the read buffer's old backing array during growth.
-	charge := 4*uint64(read) + rpcwire.RequestDecodeCharge(read)
+	charge := publicDataDecodeCharge(read)
 	rpcwire.PrepareRequestDecoder()
 	return &publicDataAdmission{
 		maxActive:    min(publicDataRequests, publicDataPoolBytes/charge),
@@ -52,6 +50,12 @@ func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
 		decodeCharge: charge,
 		readBytes:    read,
 	}
+}
+
+func publicDataDecodeCharge(read int) uint64 {
+	// Connect separately holds compressed and uncompressed buffers, including
+	// the read buffer's old backing array during growth.
+	return 4*uint64(read) + rpcwire.RequestDecodeCharge(read)
 }
 
 func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, options ...connect.HandlerOption) http.Handler {
@@ -63,7 +67,7 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		}
 		defer request.release()
 		owned := make([]connect.HandlerOption, 0, len(options)+5)
-		owned = append(owned, connect.WithInterceptors(publicDataResponseInterceptor{request}))
+		owned = append(owned, connect.WithInterceptors(publicDataResponseInterceptor{request: request, marshalGuard: true}))
 		owned = append(owned, options...)
 		owned = append(owned, rpcwire.BoundedRequestOptions(a.readBytes, request.beforeMarshal)...)
 		// Connect's codecs and buffer pools belong to this HTTP request's
@@ -79,6 +83,8 @@ type publicDataRequest struct {
 	admission *publicDataAdmission
 	request   *http.Request
 	response  protoreflect.MessageDescriptor
+	input     uint64
+	dataSlot  bool
 
 	// The admission mutex protects both the aggregate and this owner's
 	// encoding high-water and one pending handoff to the codec.
@@ -90,14 +96,10 @@ type publicDataRequest struct {
 }
 
 func (a *publicDataAdmission) reserveRequest(req *http.Request) *publicDataRequest {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.active >= a.maxActive || a.decodeCharge > a.maxBytes-a.bytes {
+	request := a.reserve(req, a.decodeCharge, 0, true)
+	if request == nil {
 		return nil
 	}
-	a.active++
-	a.bytes += a.decodeCharge
-	request := &publicDataRequest{admission: a, request: req}
 	name, _ := strings.CutPrefix(req.URL.Path, "/"+graphv1connect.LanternServiceName+"/")
 	if method := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods().ByName(protoreflect.Name(name)); method != nil {
 		request.response = method.Output()
@@ -105,12 +107,27 @@ func (a *publicDataAdmission) reserveRequest(req *http.Request) *publicDataReque
 	return request
 }
 
+func (a *publicDataAdmission) reserve(req *http.Request, input, encoding uint64, dataSlot bool) *publicDataRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if dataSlot && a.active >= a.maxActive || input+encoding > a.maxBytes-a.bytes {
+		return nil
+	}
+	if dataSlot {
+		a.active++
+	}
+	a.bytes += input + encoding
+	return &publicDataRequest{admission: a, request: req, input: input, dataSlot: dataSlot, encodingCharge: encoding}
+}
+
 func (r *publicDataRequest) release() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.active--
-	a.bytes -= a.decodeCharge + r.encodingCharge + r.materializationCharge
+	if r.dataSlot {
+		a.active--
+	}
+	a.bytes -= r.input + r.encodingCharge + r.materializationCharge
 	r.approved = nil
 	r.released = true
 }
@@ -215,7 +232,10 @@ func (r *publicDataRequest) binaryResponse(header http.Header) bool {
 	}
 }
 
-type publicDataResponseInterceptor struct{ request *publicDataRequest }
+type publicDataResponseInterceptor struct {
+	request      *publicDataRequest
+	marshalGuard bool
+}
 
 func (i publicDataResponseInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
@@ -224,7 +244,7 @@ func (i publicDataResponseInterceptor) WrapUnary(next connect.UnaryFunc) connect
 			return response, err
 		}
 		if message, ok := response.Any().(proto.Message); ok {
-			if err := i.request.reserveEncoding(ctx, message, i.request.binaryResponse(req.Header()), true); err != nil {
+			if err := i.request.reserveEncoding(ctx, message, i.request.binaryResponse(req.Header()), i.marshalGuard); err != nil {
 				return nil, err
 			}
 		}
@@ -238,20 +258,23 @@ func (i publicDataResponseInterceptor) WrapStreamingClient(next connect.Streamin
 
 func (i publicDataResponseInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
 	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
-		return next(ctx, publicDataResponseStream{StreamingHandlerConn: conn, request: i.request, ctx: ctx, binary: i.request.binaryResponse(conn.RequestHeader())})
+		return next(ctx, publicDataResponseStream{
+			StreamingHandlerConn: conn, request: i.request, ctx: ctx, binary: i.request.binaryResponse(conn.RequestHeader()), marshalGuard: i.marshalGuard,
+		})
 	}
 }
 
 type publicDataResponseStream struct {
 	connect.StreamingHandlerConn
-	request *publicDataRequest
-	ctx     context.Context
-	binary  bool
+	request      *publicDataRequest
+	ctx          context.Context
+	binary       bool
+	marshalGuard bool
 }
 
 func (s publicDataResponseStream) Send(value any) error {
 	if message, ok := value.(proto.Message); ok {
-		if err := s.request.reserveEncoding(s.ctx, message, s.binary, true); err != nil {
+		if err := s.request.reserveEncoding(s.ctx, message, s.binary, s.marshalGuard); err != nil {
 			return err
 		}
 	}
