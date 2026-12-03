@@ -40,6 +40,20 @@ func parseOriginCursor(raw map[string]uint64) (map[string]uint64, error) {
 // entries. Track only origins with retained entries, then check the frontier
 // one row at a time. Callers hold the publication cut and supply the live tail.
 func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry, liveStart uint64, visitFrontier func(func(string, uint64) error) error) (uint64, error) {
+	start, check, err := prepareRetainedResume(cursor, retained, liveStart)
+	if err != nil {
+		return 0, err
+	}
+	if err := visitFrontier(check); err != nil {
+		return 0, err
+	}
+	return start, nil
+}
+
+// prepareRetainedResume builds the retained prefixes independently of the
+// Origin scan so a caller can finish certifying the frontier before acting
+// on any replay rejection.
+func prepareRetainedResume(cursor map[string]uint64, retained []mutationlog.Entry, liveStart uint64) (uint64, func(string, uint64) error, error) {
 	type retainedPrefix struct {
 		next uint64
 		gap  uint64
@@ -49,7 +63,7 @@ func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry,
 	for _, entry := range retained {
 		id, seq, ok := retainedOrigin(entry)
 		if !ok || seq == 0 {
-			return 0, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
+			return 0, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
 		}
 		origin := hex.EncodeToString(id[:])
 		want := cursorNext(cursor, origin)
@@ -72,7 +86,7 @@ func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry,
 			prefixes[origin] = prefix
 		}
 	}
-	if err := visitFrontier(func(origin string, last uint64) error {
+	check := func(origin string, last uint64) error {
 		if last == math.MaxUint64 {
 			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %s", origin))
 		}
@@ -91,10 +105,8 @@ func retainedResumeStart(cursor map[string]uint64, retained []mutationlog.Entry,
 			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %s needs seq %d through %d", origin, prefix.next, last))
 		}
 		return nil
-	}); err != nil {
-		return 0, err
 	}
-	return start, nil
+	return start, check, nil
 }
 
 func (s *Replication) retainedResumeStartAtCut(ctx context.Context, cursor map[string]uint64, liveStart uint64) (uint64, error) {
