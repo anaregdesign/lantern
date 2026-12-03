@@ -17,8 +17,16 @@ func (c *GraphCache[S, T]) usesSettledUnprojectedEdgeHeadersLocked() bool {
 		store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
 }
 
-// Borrow the current writer snapshot, not an earlier read that happens to
-// name the same lineage.
+// Unprojected occupancy changes only when exact terminal edits remove
+// admitted headers. A projected Add or Delete changes its own bucket count.
+func (c *GraphCache[S, T]) checkUnprojectedEdgeRetirementsLocked(count int) error {
+	if count != 0 && (!c.usesSettledUnprojectedEdgeHeadersLocked() || count > c.storage.unprojectedEdgeCount) {
+		return fmt.Errorf("%w: terminal Edges exceed unprojected occupancy", graphstore.ErrInvalidRow)
+	}
+	return nil
+}
+
+// The writer borrows its current snapshot with its exact sequence and lineage.
 func (c *GraphCache[S, T]) settledWriterEdgeHeaderLookupLocked(
 	ctx context.Context, snapshot *tarp.Snapshot, generation uint64,
 ) settledEdgeHeaderLookup[S] {

@@ -169,9 +169,9 @@ func checkFloorFreeUnprojectedDelete(t *testing.T, omitFloors bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
-	graph.storage.settledEdgeHeaderLineage = old.Lineage()
-	if graph.removeEdgeBucketLocked(key.Tail, key.Head) == nil ||
-		graph.storage.omitsSettledEdgeBarriers != omitFloors || graph.storage.omitsSettledEdgeTombstoneDeadlines != omitFloors {
+	prepareTestUnprojectedEdges(t, graph, old, EdgeKey[string](key))
+	checkTestEdgeOccupancy(t, graph, 2, 3)
+	if graph.storage.omitsSettledEdgeBarriers != omitFloors || graph.storage.omitsSettledEdgeTombstoneDeadlines != omitFloors {
 		t.Fatal("private fixture did not establish the requested projection")
 	}
 	beforeUsage := graph.CausalMetadataStats()
@@ -203,6 +203,9 @@ func checkFloorFreeUnprojectedDelete(t *testing.T, omitFloors bool) {
 	write := func(tx *EdgeDeleteTransaction[string, string], refuse error) error {
 		t.Helper()
 		tx.Apply()
+		if graph.edgeCountLocked() != 1 {
+			t.Fatal("accepted unprojected removal did not debit its logical header")
+		}
 		expected := graph.AppliedTombstoneWitnesses()
 		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}); err != nil {
@@ -228,6 +231,7 @@ func checkFloorFreeUnprojectedDelete(t *testing.T, omitFloors bool) {
 		t.Fatalf("definite refusal = %v", err)
 	}
 	tx.Abort()
+	checkTestEdgeOccupancy(t, graph, 2, 3)
 	checkOmittedFloors()
 	if db.CommittedRevision() != revision || graph.CausalMetadataStats() != beforeUsage ||
 		graph.edges.bucket(key.Tail, key.Head) != nil {
@@ -252,6 +256,7 @@ func checkFloorFreeUnprojectedDelete(t *testing.T, omitFloors bool) {
 		t.Fatal(err)
 	}
 	checkOmittedFloors()
+	checkTestEdgeOccupancy(t, graph, 1, 1)
 	if _, _, present, _ := graph.vertices.PeekResident(key.Tail); present {
 		t.Fatal("committed terminal writer kept an isolated descriptor")
 	}
@@ -370,12 +375,8 @@ func TestCausalStoredDeleteRetainsPhysicalPostimageWithoutProjectingHeader(t *te
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
-	graph.storage.settledEdgeHeaderLineage = old.Lineage()
-	for _, edge := range []EdgeKey[string]{kept, terminal} {
-		if graph.removeEdgeBucketLocked(edge.Tail, edge.Head) == nil {
-			t.Fatalf("no settled projection to omit for %v", edge)
-		}
-	}
+	prepareTestUnprojectedEdges(t, graph, old, kept, terminal)
+	checkTestEdgeOccupancy(t, graph, 3, 5)
 	now = start.Add(time.Minute)
 	deadline := now.Add(2 * time.Hour)
 	_, owner, err := graph.DeleteEdgesCapturingRemovals(ctx, []EdgeKey[string]{pending}, stamp(20), deadline, true)
@@ -424,6 +425,9 @@ func TestCausalStoredDeleteRetainsPhysicalPostimageWithoutProjectingHeader(t *te
 	write := func(tx *EdgeDeleteTransaction[string, string], failure error) error {
 		t.Helper()
 		tx.Apply()
+		if graph.edgeCountLocked() != 2 {
+			t.Fatal("only the accepted terminal header should consume an unprojected credit")
+		}
 		expected := graph.AppliedTombstoneWitnesses()
 		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true}); err != nil {
@@ -449,12 +453,14 @@ func TestCausalStoredDeleteRetainsPhysicalPostimageWithoutProjectingHeader(t *te
 		t.Fatalf("definite refusal = %v", err)
 	}
 	tx.Abort()
+	checkTestEdgeOccupancy(t, graph, 3, 5)
 	if db.CommittedRevision() != revision || graph.AppliedTombstoneWitnesses() != witness || graph.CausalMetadataStats() != usage {
 		t.Fatal("refusal advanced the selected cut or applied metadata")
 	}
 	if err := write(prepare(), nil); err != nil {
 		t.Fatal(err)
 	}
+	checkTestEdgeOccupancy(t, graph, 2, 2)
 	for _, edge := range []EdgeKey[string]{kept, terminal} {
 		if graph.edges.bucket(edge.Tail, edge.Head) != nil {
 			t.Fatalf("staged Delete materialized %v", edge)

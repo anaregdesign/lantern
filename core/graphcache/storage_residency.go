@@ -98,6 +98,7 @@ type storageResidency[S comparable, T any] struct {
 	// A sparse Edge projection may only borrow headers from its admitted
 	// selected image. Serving startup currently installs the complete projection.
 	settledEdgeHeaderLineage uint64
+	unprojectedEdgeCount     int // Applied structural headers without compatibility buckets.
 }
 
 func (s *storageResidency[S, T]) retainLargeVertexDescriptor(key S, retain bool) {

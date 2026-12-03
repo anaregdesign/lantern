@@ -377,6 +377,51 @@ func newStoredEdgeReadTestGraph(t *testing.T, tailDeadline time.Time, extend fun
 	return c, db, rows
 }
 
+// Start the private sparse-header fixture from a complete, acknowledged
+// topology. The scalar is the exact difference from that selected cut.
+func prepareTestUnprojectedEdges[S comparable, T any](t *testing.T, graph *GraphCache[S, T], view *graphstore.ReadView, keys ...EdgeKey[S]) {
+	t.Helper()
+	graph.mu.Lock()
+	defer graph.mu.Unlock()
+	store := graph.storage
+	if store.settledEdgeHeaderLineage != 0 || view.Database() != store.db || view.Revision != store.db.CommittedRevision() {
+		t.Fatal("fixture must start on its current materialized cut")
+	}
+	if err := store.checkAppliedEdgeTombstoneCut(t.Context(), view); err != nil {
+		t.Fatal(err)
+	}
+	stats, ready, err := store.rows.GetTopologyStats(view.Snapshot, view.Generation)
+	projected := graph.edges.count()
+	if err != nil || !ready || stats.Edges != uint64(projected) || len(keys) > projected {
+		t.Fatalf("initial fixture does not have complete topology: %+v/%t/%v, projected %d", stats, ready, err, projected)
+	}
+	for _, key := range keys {
+		physical := graphstore.EdgeKey[S](key)
+		header, found, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
+		if err != nil || !found || !graph.appliedEdgeHeaderLocked(key, graph.edges.bucket(key.Tail, key.Head)).agreesWithCommitted(header, true) {
+			t.Fatalf("fixture cannot omit Edge %v: %t/%v", key, found, err)
+		}
+		if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical); err != nil {
+			t.Fatal(err)
+		}
+		graph.removeEdgeBucketLocked(key.Tail, key.Head)
+	}
+	store.settledEdgeHeaderLineage = view.Lineage()
+	store.unprojectedEdgeCount = projected - graph.edges.count()
+	if !graph.usesSettledUnprojectedEdgeHeadersLocked() || store.unprojectedEdgeCount != len(keys) || graph.edgeCountLocked() != projected {
+		t.Fatal("fixture changed logical occupancy when it omitted headers")
+	}
+}
+
+func checkTestEdgeOccupancy(t *testing.T, graph *GraphCache[string, string], edges, capacity int) {
+	t.Helper()
+	gotEdges := graph.EdgeCount()
+	_, gotCapacity := graph.CapacityFootprint()
+	if gotEdges != edges || gotCapacity != capacity {
+		t.Fatalf("Edge count and capacity = %d/%d, want %d/%d", gotEdges, gotCapacity, edges, capacity)
+	}
+}
+
 func assertStoredEdgeReadDetails(t *testing.T, c *GraphCache[string, string], key EdgeKey[string], want EdgeDetail) {
 	t.Helper()
 	w, exp, found := c.GetEdgeDetail(key.Tail, key.Head)

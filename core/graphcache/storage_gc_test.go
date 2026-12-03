@@ -1824,9 +1824,11 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.unprojected {
-				graph.storage.settledEdgeHeaderLineage = old.Lineage()
-				if graph.removeEdgeBucketLocked(retained.Tail, retained.Head) == nil {
-					t.Fatal("fixture lost its settled Edge projection")
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					prepareTestUnprojectedEdges(t, graph, view, retained)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
 				}
 			}
 			ownerKey := masked
@@ -1876,7 +1878,7 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 				wantResident = 0
 			}
 			if got := graph.CausalMetadataStats(); got.EdgeEntries != before.EdgeEntries-1 || got.EdgeEstimatedBytes != before.EdgeEstimatedBytes-removedBytes ||
-				!got.OldestEdgeRetentionDeadline.Equal(later) || graph.EdgeCount() != wantResident {
+				!got.OldestEdgeRetentionDeadline.Equal(later) || graph.edges.count() != wantResident || graph.EdgeCount() != 1 {
 				t.Fatalf("expiry changed the surviving causal union or effective minimum: %+v", got)
 			}
 			if got, err := old.EdgeFloorCensus(ctx); err != nil || got != (graphstore.EdgeFloorCensus{Barriers: 1, Tombstones: 4, OldestDeadline: due}) {

@@ -184,6 +184,9 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 	}
+	if err := c.checkUnprojectedEdgeRetirementsLocked(len(s.stored.terminalUnprojected)); err != nil {
+		return err
+	}
 	return s.planStoredDeleteTopology(ctx, view)
 }
 

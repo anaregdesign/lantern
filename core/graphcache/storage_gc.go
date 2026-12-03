@@ -933,7 +933,7 @@ func (c *GraphCache[S, T]) checkExpiryEffectsLocked(effects graphstore.ExpiryEff
 
 func (c *GraphCache[S, T]) planEdgeRetirementsLocked(effects []graphstore.EdgeExpiry[S], lookup settledEdgeHeaderLookup[S]) ([]storedEdgeRetirement[S], error) {
 	retirements := make([]storedEdgeRetirement[S], 0, len(effects))
-	var omitted int
+	var omitted, retiredUnprojected int
 	for _, effect := range effects {
 		retirement, err := c.planEdgeRetirementLocked(effect, c.storage.recoveryExpired, lookup)
 		if err != nil {
@@ -942,10 +942,16 @@ func (c *GraphCache[S, T]) planEdgeRetirementsLocked(effects []graphstore.EdgeEx
 		if !retirement.causal.before.present {
 			omitted++
 		}
+		if retirement.settledUnprojected {
+			retiredUnprojected++
+		}
 		retirements = append(retirements, retirement)
 	}
 	if startup := c.storage.startupEdgeFloors; startup != nil && omitted > startup.omittedHeaders {
 		return nil, fmt.Errorf("%w: surplus expired Edge headers in private startup recovery", graphstore.ErrInvalidRow)
+	}
+	if err := c.checkUnprojectedEdgeRetirementsLocked(retiredUnprojected); err != nil {
+		return nil, err
 	}
 	return retirements, nil
 }
@@ -1032,6 +1038,9 @@ func (c *GraphCache[S, T]) planEdgeRetirementLocked(effect graphstore.EdgeExpiry
 			if !present || header != before.header {
 				return storedEdgeRetirement[S]{}, fmt.Errorf("%w: retirement differs from its settled Edge header", graphstore.ErrInvalidRow)
 			}
+			if err := c.checkUnprojectedEdgeRetirementsLocked(1); err != nil {
+				return storedEdgeRetirement[S]{}, err
+			}
 			plan.settledUnprojected = true
 		} else if !applied.agreesWithCommitted(before.header, before.present) {
 			return storedEdgeRetirement[S]{}, fmt.Errorf("%w: reclaimed Edge differs from the applied topology", graphstore.ErrInvalidRow)
@@ -1070,7 +1079,12 @@ func (c *GraphCache[S, T]) installEdgeExpiryLocked(retirement storedEdgeRetireme
 		c.storage.installContributionEdgeRetirementLocked(key, retirement.causal.after, retirement.causal.after, time.Time{})
 		return nil
 	}
-	if !retirement.settledUnprojected && c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
+	if retirement.settledUnprojected {
+		if err := c.checkUnprojectedEdgeRetirementsLocked(1); err != nil {
+			return err
+		}
+		c.storage.unprojectedEdgeCount--
+	} else if c.removeEdgeBucketLocked(key.Tail, key.Head) == nil {
 		return fmt.Errorf("%w: retired Edge is missing from the applied topology", graphstore.ErrInvalidRow)
 	}
 	if c.storage.startupEdgeFloors == nil {

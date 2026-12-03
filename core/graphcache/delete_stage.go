@@ -60,6 +60,7 @@ type retiredEdgeEndpoint[S comparable] struct {
 
 type stagedEdgeDeleteUndo[S comparable] struct {
 	oldEdgeCount     int
+	unprojectedEdges int
 	tailsBefore      map[vertexID]edgeHeadSet
 	df               map[vertexID]stagedValue[int]
 	headIndexes      map[vertexID]*headIndex
@@ -421,6 +422,9 @@ func (s *stagedEdgeDelete[S, T]) captureUndoLocked() {
 	c := s.cache
 	u := &s.undo
 	u.oldEdgeCount = c.edges.edgeCount
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		u.unprojectedEdges = c.storage.unprojectedEdgeCount
+	}
 	if !s.storedProjection {
 		u.tailsBefore = make(map[vertexID]edgeHeadSet)
 	}
@@ -497,6 +501,9 @@ func (s *stagedEdgeDelete[S, T]) applyLocked() {
 			s.rollbackLocked()
 		}
 	}()
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		s.cache.storage.unprojectedEdgeCount -= len(s.stored.terminalUnprojected)
+	}
 	for _, plan := range s.plans {
 		before := plan.causalBefore
 		var after edgeCausalPreimage
@@ -560,6 +567,9 @@ func (s *stagedEdgeDelete[S, T]) rollbackLocked() {
 	}
 	c := s.cache
 	u := &s.undo
+	if s.stored != nil && len(s.stored.terminalUnprojected) != 0 {
+		c.storage.unprojectedEdgeCount = u.unprojectedEdges
+	}
 	if s.certifiedFloors {
 		for _, plan := range s.plans {
 			if plan.barrierEdited {
