@@ -3724,7 +3724,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 	for _, mode := range []string{
 		"permanent", "finite selected rebuild", "selector refusal", "finite selector refusal",
 		"finite retry on refused cut", "finite retry after intervening revision",
-		"postselector peer cancellation", "postselector selected read failure", "finite selected rebuild with disk Search",
+		"postselector peer cancellation", "postselector later Service revision", "finite selected rebuild with disk Search",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -3799,7 +3799,6 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			interveningRevision := mode == "finite retry after intervening revision"
 			retry := mode == "finite retry on refused cut" || interveningRevision
 			refused := strings.HasSuffix(mode, "selector refusal") || retry
-			rebuildFailed := mode == "postselector selected read failure"
 			if strings.HasPrefix(mode, "finite ") || strings.HasPrefix(mode, "postselector ") {
 				after.Expiration = now.Add(time.Hour)
 			}
@@ -3968,11 +3967,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 					}
 				} else {
 					testSelectedGraphOnlyProjectionWindow(t, receiver, installer, sink.frames, old, mode)
-					want := "graph_projection_rebuilt=true"
-					if rebuildFailed {
-						want = "result=selected_projection_rebuild_failed"
-					}
-					if probe.installed == rebuildFailed || !strings.Contains(events.String(), want) {
+					if !probe.installed || !strings.Contains(events.String(), "graph_projection_rebuilt=true") {
 						t.Fatalf("wrong selected Graph rebuild: %t; %s", probe.installed, &events)
 					}
 				}
@@ -4034,9 +4029,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if !rebuildFailed {
-				checkSelected(target)
-			}
+			checkSelected(target)
 			checkRows(old, before)
 			if err := errors.Join(old.Close(), target.Close()); err != nil {
 				t.Fatal(err)
@@ -4174,25 +4167,16 @@ func testSelectedGraphOnlyProjectionWindow(
 	switch mode {
 	case "postselector peer cancellation":
 		cancelInstall()
-	case "postselector selected read failure":
+	case "postselector later Service revision":
 		advanceSnapshotTestServiceRevision(t, db)
 		wantRevision++
 	}
 	resumeRebuild()
-	if err := <-installed; mode == "postselector selected read failure" {
-		if !errors.Is(err, graphstore.ErrGenerationChanged) || !receiver.SnapshotRepairRequired() || !receiver.snapshotGenerationAttempted {
-			t.Fatalf("selected-read failure released its fence: %v", err)
-		}
-		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames}); err == nil {
-			t.Fatal("failed selected read retried the old Snapshot")
-		}
-	} else {
-		if err != nil || receiver.SnapshotRepairRequired() {
-			t.Fatalf("owned rebuild failed to resume service: %v", err)
-		}
-		if _, err := receiver.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "head"}); err != nil {
-			t.Fatalf("public read after owned rebuild: %v", err)
-		}
+	if err := <-installed; err != nil || receiver.SnapshotRepairRequired() {
+		t.Fatalf("owned rebuild failed to resume service: %v", err)
+	}
+	if _, err := receiver.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "head"}); err != nil {
+		t.Fatalf("public read after owned rebuild: %v", err)
 	}
 	if revision := db.CommittedRevision(); revision != wantRevision {
 		t.Fatalf("postselector work advanced revision to %d, want %d", revision, wantRevision)

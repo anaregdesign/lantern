@@ -609,3 +609,64 @@ func TestStagedConnectedVertexWriterRejectsChangedPrimary(t *testing.T) {
 	}
 	f.checkSelected(t, intervening.Value, true, graphstore.Floor{})
 }
+
+func TestStagedVertexPutRetiresOnlySettledPermanentConnectedDescriptor(t *testing.T) {
+	for _, permanent := range []bool{true, false} {
+		name := "finite"
+		if permanent {
+			name = "permanent"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newGraphOnlyVertexFixture(t)
+			ctx := t.Context()
+			if err := f.graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.graph.storage.omitsPermanentConnectedVertices = true
+			item := VertexItem[string, string]{Key: f.key, Value: "selected"}
+			if !permanent {
+				item.Expiration = time.Now().Add(time.Hour)
+			}
+			tx, err := f.graph.BeginGraphOnlyVertexPut(ctx, []VertexItem[string, string]{item}, hlc.Timestamp{WallNs: 2}, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort()
+			keys := StorageKeys[string]{Vertices: []string{f.key}}
+			if err := tx.StorageVerticesSettled(ctx, keys.Vertices); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, present, cold := f.graph.vertices.PeekResident(f.key); !present || cold {
+				t.Fatal("unpublished Put lost its warm descriptor")
+			}
+			expected := f.graph.AppliedTombstoneWitnesses()
+			published, err := f.db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, f.rows, snap, w, gen, keys)
+			}, nil, expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			if err := errors.Join(
+				f.graph.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex),
+				f.graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys),
+			); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.StorageVerticesSettled(ctx, []string{f.key, f.other}); err != nil {
+				t.Fatal(err)
+			}
+			tx.Commit()
+			if _, _, present, cold := f.graph.vertices.PeekResident(f.key); present == permanent || present && !cold {
+				t.Fatalf("selected descriptor present=%t cold=%t, permanent=%t", present, cold, permanent)
+			}
+			if _, _, present, _ := f.graph.vertices.PeekResident(f.other); !present {
+				t.Fatal("Put retired an independently held descriptor")
+			}
+			if value, found, err := f.graph.ReadVertex(f.key); err != nil || !found || value != item.Value || f.graph.VertexCount() != 2 {
+				t.Fatalf("selected Vertex = %q/%t/%v, count=%d", value, found, err, f.graph.VertexCount())
+			}
+			f.checkSelected(t, item.Value, true, graphstore.Floor{})
+		})
+	}
+}

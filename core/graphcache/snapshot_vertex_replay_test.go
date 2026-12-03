@@ -892,18 +892,24 @@ func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stage.Abort()
-	expected := graph.AppliedVertexTombstoneWitness()
-	view, published, selected, err := target.PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
+	expected := graph.AppliedTombstoneWitnesses()
+	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, func(_, staged uint64, snap *tarp.Snapshot) error {
 		return graphstore.VerifyVertexTombstoneAdmission(ctx, snap, staged, first)
 	}, expected)
 	if err != nil || !selected {
 		t.Fatalf("selector = %t/%v", selected, err)
 	}
-	if err := stage.CompletePinned(ctx, view, nil); err != nil {
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(append(graphstore.ServicePrefix(gen), 's'), []byte("advanced"))
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.StorageVertexTombstoneGenerationPublished(expected, published); err != nil {
+	if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, expected, published); err != nil {
 		t.Fatal(err)
+	}
+	if applied := graph.AppliedTombstoneWitnesses(); applied != published || applied.Vertex == expected.Vertex {
+		t.Fatalf("applied floor witnesses = %+v, want selected %+v", applied, published)
 	}
 	after := graph.CausalMetadataStats()
 	if after.VertexEntries != 4 || !after.OldestVertexRetentionDeadline.Equal(third) ||

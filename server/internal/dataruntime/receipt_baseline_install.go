@@ -485,7 +485,7 @@ func (s *Executor) commitReceiptBaselineAttempt(
 		if graphStage == nil {
 			return errors.New("service: receipt Snapshot requires a staged graph")
 		}
-		rebuild := graphStage.selectedRebuild(s.runtime.tarp.diskSearch != nil)
+		rebuild := graphStage.selectedRebuild()
 		if rebuild != nil {
 			defer rebuild.abort()
 		} else {

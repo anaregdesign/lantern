@@ -454,6 +454,8 @@ func (r *tarpRelay) writeWithApplyWindow(
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
 	}
 	if err == nil {
+		var vertexPut *graphcache.VertexPutTransaction[string, *pb.Vertex]
+		var vertexKeys []string
 		// A scoped writer publishes only its own rows. Leave other pending
 		// effects in the affected Edge journals intact.
 		switch {
@@ -487,6 +489,8 @@ func (r *tarpRelay) writeWithApplyWindow(
 				StorageVerticesPublished(graphcache.StorageKeys[string])
 			}); ok {
 				vertexStage.StorageVerticesPublished(keys)
+				vertexPut, _ = acker.(*graphcache.VertexPutTransaction[string, *pb.Vertex])
+				vertexKeys = keys.Vertices
 				keys.Vertices = nil
 				keys.SkipImplicitVertices = true
 			} else if staged == nil || localVertex != nil && localVertex.repairing {
@@ -524,6 +528,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		if err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Contribution tombstone publication", Outcome: tarp.Committed, Err: err}
+		}
+		if vertexPut != nil {
+			if err := vertexPut.StorageVerticesSettled(context.Background(), vertexKeys); err != nil {
+				return nil, &tarp.OpError{Operation: "settle Vertex descriptors", Outcome: tarp.Committed, Err: err}
+			}
 		}
 		if prepared != nil {
 			*prepared = nextOrigins

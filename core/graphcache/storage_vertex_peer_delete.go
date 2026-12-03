@@ -29,7 +29,7 @@ func (c *GraphCache[S, T]) TryApplyOwnedPeerVertexDeletes(
 }
 
 // TryApplyGraphOnlyPeerVertexDeletes can acquire a permanent connected
-// preimage. The caller excludes all pending graph WALs on the initial cut.
+// preimage. The caller excludes pending Vertex writes and incident Edge effects.
 func (c *GraphCache[S, T]) TryApplyGraphOnlyPeerVertexDeletes(
 	ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time,
 ) (DeleteOutcomes, *StoredVertexAbsence[S, T], error) {

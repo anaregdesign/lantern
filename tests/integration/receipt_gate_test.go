@@ -7939,9 +7939,9 @@ func TestDurableReceiptSnapshotSignedWireProtectedResetProjection(t *testing.T) 
 	t.Run("prior finite falls back", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{resetCount: 1, finitePriorReset: true})
 	})
-	t.Run("selected read failure requires reopen", func(t *testing.T) {
+	t.Run("selected pin survives a later Service revision", func(t *testing.T) {
 		testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{
-			resetCount: 1, finitePriorReset: true, failSelectedRead: true,
+			resetCount: 1, finitePriorReset: true, advanceServiceRevision: true,
 		})
 	})
 	t.Run("selected disk Search races its worker", func(t *testing.T) {
@@ -8060,7 +8060,7 @@ type receiptSnapshotGraphChange struct {
 	multiEdgeSources, mixedTopology bool
 	resetCount                      int
 	finitePriorReset                bool
-	failSelectedRead                bool
+	advanceServiceRevision          bool
 	diskSearch                      bool
 }
 
@@ -8145,12 +8145,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if err != nil {
 		t.Fatal(err)
 	}
-	var installer replication.SnapshotInstaller = newDurableReceiptSnapshotInstaller(t, configs[1], target.server)
-	var selectedReadFailure chan error
-	if change.failSelectedRead {
-		selectedReadFailure = make(chan error, 1)
-		installer = observedGraphSnapshotInstaller{SnapshotInstaller: installer, failed: selectedReadFailure}
-	}
+	installer := newDurableReceiptSnapshotInstaller(t, configs[1], target.server)
 	var cancelPeer context.CancelFunc
 	start := func() func() {
 		t.Helper()
@@ -8621,7 +8616,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			t.Fatalf("receipt capability exposed an endpoint during selected rebuild: %v/%v", capability, err)
 		}
 		oldBackup = finishBackup()
-		if change.failSelectedRead {
+		if change.advanceServiceRevision {
 			// Advance only the active revision, with exact same service bytes.
 			if err := target.runtime.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
 				lo, hi := tarp.PrefixRange(graphstore.ServicePrefix(gen))
@@ -8641,19 +8636,6 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 		resumeRebuild()
 	}
-	if change.failSelectedRead {
-		select {
-		case err := <-selectedReadFailure:
-			if !errors.Is(err, graphstore.ErrGenerationChanged) || !strings.Contains(err.Error(), "requires reopen") {
-				t.Fatalf("postmarker Receipt pin failure = %v", err)
-			}
-		case <-ctx.Done():
-			t.Fatal("signed native Receipt did not report its postmarker failure", ctx.Err())
-		}
-		if revision := target.runtime.GraphStore().CommittedRevision(); revision != old.Revision+2 {
-			t.Fatalf("failed selected Receipt moved durable revision to %d, want %d", revision, old.Revision+2)
-		}
-	}
 	wait, doneWaiting := context.WithTimeout(ctx, 5*time.Second)
 	defer doneWaiting()
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -8666,12 +8648,17 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 		}
 	}
 	stopInstall()
+	if change.advanceServiceRevision {
+		if revision := target.runtime.GraphStore().CommittedRevision(); revision != old.Revision+2 {
+			t.Fatalf("selected Receipt published at revision %d, want %d", revision, old.Revision+2)
+		}
+	}
 	projected := configuredTarget.Load()
 	if projected == nil || projected == target.runtime.GraphCache() {
 		t.Fatal("signed Snapshot did not configure a separate candidate")
 	}
 	projectionBuilt := projected.StorageBoundTo(target.runtime.GraphStore()) || projected.VertexCount() != 0 || projected.EdgeCount() != 0
-	if projectionBuilt != (change.finitePriorReset && !change.failSelectedRead || distinctEndpoints &&
+	if projectionBuilt != (change.finitePriorReset || distinctEndpoints &&
 		change.replaceVertex && !change.isolatedReplacement) {
 		t.Fatalf("signed Snapshot built a Graph projection = %t under %+v", projectionBuilt, change)
 	}
@@ -8808,11 +8795,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	if change.reclaimVertex {
 		checkReclaimed(old)
 	}
-	if change.failSelectedRead {
-		if _, err := target.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: resident})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("failed rebuilt Receipt admitted a Graph read: %v", err)
-		}
-	} else if newEndpoint := receiptProtocolCapability(t, target).GetEndpoint(); proto.Equal(newEndpoint, oldEndpoint) {
+	if newEndpoint := receiptProtocolCapability(t, target).GetEndpoint(); proto.Equal(newEndpoint, oldEndpoint) {
 		t.Fatal("native Graph selector did not rotate the receipt endpoint")
 	}
 	if change.replaceVertex && vertexMeta(old, replacementExpiration) != oldVertex {
@@ -9035,9 +9018,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 			}
 		}
 	}
-	if !change.failSelectedRead {
-		check(target)
-	}
+	check(target)
 	closeOld()
 	if err := target.runtime.Close(); err != nil {
 		t.Fatal(err)

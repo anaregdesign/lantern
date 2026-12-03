@@ -344,6 +344,50 @@ type contributionEdgeRetirement struct {
 	appliedAt time.Time
 }
 
+// matchesSettledContributionRetirementIncidenceLocked explains a selected
+// degree surplus with acknowledged point Deletes that still retain expired
+// physical Sources. Only the mismatch path needs to inspect these owners.
+func (c *GraphCache[S, T]) matchesSettledContributionRetirementIncidenceLocked(
+	view *graphstore.ReadView, key S, committed, applied graphstore.TopologyDegree,
+) (bool, error) {
+	store := c.storage
+	if len(store.contributionEdgeRetirements) == 0 || committed == applied || committed.In < applied.In || committed.Out < applied.Out {
+		return false, nil
+	}
+	want := graphstore.TopologyDegree{In: committed.In - applied.In, Out: committed.Out - applied.Out}
+	var retiredDegree graphstore.TopologyDegree
+	for edge, retirement := range store.contributionEdgeRetirements {
+		if edge.Tail != key && edge.Head != key || !retirement.before.present || retirement.after.present ||
+			store.pendingContributionDeletes[edge] != 0 {
+			continue
+		}
+		physical := graphstore.EdgeKey[S](edge)
+		header, found, err := store.rows.GetEdge(view.Snapshot, view.Generation, physical)
+		if err != nil {
+			return false, err
+		}
+		// The graph lock already holds topology stable. Vertex reads may
+		// also hold the resident cache latch, so avoid the edge cache lock.
+		tailID, headID, endpoints := c.edges.lookupIDs(edge.Tail, edge.Head)
+		if !found || header != retirement.before.header || endpoints && c.edges.tf[tailID].get(headID) != nil {
+			return false, fmt.Errorf("%w: settled Contribution retirement differs from Edge incidence", graphstore.ErrInvalidRow)
+		}
+		if err := store.rows.CheckIncomingEdge(view.Snapshot, view.Generation, physical); err != nil {
+			return false, err
+		}
+		if edge.Tail == key {
+			retiredDegree.Out++
+		}
+		if edge.Head == key {
+			retiredDegree.In++
+		}
+		if retiredDegree.Out > want.Out || retiredDegree.In > want.In {
+			return false, nil
+		}
+	}
+	return retiredDegree == want, nil
+}
+
 func (s *storageResidency[S, T]) installContributionEdgeRetirementLocked(
 	key EdgeKey[S], physical, applied edgeCausalPreimage, at time.Time,
 ) {

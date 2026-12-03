@@ -106,6 +106,17 @@ topology. Edge D3/D4 edits are held in unselectable scratch through refusal and
 retry. The selected cut and its acknowledged floor witness replace those edits.
 An interrupted projection after selection fences the runtime until recovery.
 
+The namespaced GraphOnly provider can omit a permanent connected Vertex
+descriptor while its primary and metadata remain in Tarp. Startup and a
+selected Snapshot verify the Vertex pair and the matching topology on the
+same certified cut before omitting the slot. A staged Put can release its
+permanent descriptor after the durable writer and floor owners acknowledge
+the result. An uncertified or normalized cut retains the affected slots.
+Pending protected Add owners retain their exact Source journals until WAL
+acknowledgement, so Core readers can reconcile missing endpoint descriptors
+with incidence from the same pin. Existing Edge buckets still own the
+applied topology.
+
 Fresh disk Search certifies its Graph and derived index pins under
 the shared publication gate, then ranks once and detaches full Vertices while
 holding the Snapshot-read latch. It releases the disk reader before rechecking

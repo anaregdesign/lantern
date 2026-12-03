@@ -1344,3 +1344,216 @@ func (w *missingStartupVertexProjection) Put(key, value []byte) {
 		w.wrotePrimary = true
 	}
 }
+
+func TestRestoreGraphOnlyStartupConnectedVertexOmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		enable     bool
+		certified  bool
+		normalized bool
+		stale      bool
+	}{
+		{name: "default", certified: true},
+		{name: "certified", enable: true, certified: true},
+		{name: "missing_topology", enable: true},
+		{name: "normalized_header", enable: true, certified: true, normalized: true},
+		{name: "stale_revision", enable: true, certified: true, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			stamp := hlc.Timestamp{WallNs: 2, NodeID: db.NodeID()}
+			live := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			loop := graphstore.EdgeKey[string]{Tail: "loop", Head: "loop"}
+			finite := graphstore.EdgeKey[string]{Tail: "finite", Head: "head"}
+			expired := graphstore.EdgeKey[string]{Tail: "tail", Head: "loop"}
+			keys := []string{"tail", "head", "loop", "finite", "isolated"}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for _, key := range keys {
+					v := graphstore.Vertex[string]{Value: key, HLC: stamp}
+					if key == finite.Tail {
+						v.Expiration = now.Add(time.Hour)
+					}
+					if err := rows.PutVertex(w, gen, key, v); err != nil {
+						return err
+					}
+				}
+				for _, edge := range []graphstore.EdgeKey[string]{live, loop, finite} {
+					if err := putTestResetEdge(rows, w, gen, edge, graphstore.Edge{HLC: stamp},
+						graphstore.Source{Weight: 3, HLC: stamp}); err != nil {
+						return err
+					}
+				}
+				if tc.normalized {
+					if err := putTestResetEdge(rows, w, gen, expired, graphstore.Edge{HLC: stamp},
+						graphstore.Source{Weight: 5, HLC: stamp, Expiration: now}); err != nil {
+						return err
+					}
+				}
+				return rows.MarkSourceOrder(w, gen)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.EnsureIncomingEdgeIndex(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			if tc.certified {
+				if err := db.EnsureTopologyStats(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			EnableStorageKeyPrefixIndex(graph)
+			before := db.CommittedRevision()
+			err = db.WithReadView(func(view *graphstore.ReadView) error {
+				if tc.stale {
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return rows.PutVertex(w, gen, "late", graphstore.Vertex[string]{Value: "new revision", HLC: stamp})
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.enable {
+					return graph.restoreGraphOnlyStorageForServing(ctx, rows, view, true)
+				}
+				return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+			})
+			if tc.stale {
+				if !errors.Is(err, graphstore.ErrGenerationChanged) || graph.StorageBoundTo(db) {
+					t.Fatalf("stale startup revision was admitted: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOmit := tc.enable && tc.certified && !tc.normalized
+			wantDescriptors := 4
+			if wantOmit {
+				wantDescriptors = 1
+			}
+			if graph.storage.omitsPermanentConnectedVertices != tc.enable ||
+				graph.storage.vertexOmissionPolicy()&restoreStorageOmitConnectedStartup != 0 {
+				t.Fatal("private startup policy was lost or propagated to detached projection")
+			}
+			if before == 0 || db.CommittedRevision() != before || graph.vertices.Count() != wantDescriptors ||
+				graph.VertexCount() != len(keys) || graph.EdgeCount() != 3 || graph.CausalMetadataStats().VertexEntries != len(keys) {
+				t.Fatalf("private graph: revision=%d/%d descriptors=%d vertices=%d edges=%d causal=%d",
+					before, db.CommittedRevision(), graph.vertices.Count(), graph.VertexCount(), graph.EdgeCount(), graph.CausalMetadataStats().VertexEntries)
+			}
+			for _, key := range keys {
+				_, _, present, cold := graph.vertices.PeekResident(key)
+				want := key == finite.Tail || key != "isolated" && !wantOmit
+				if present != want || present && !cold {
+					t.Fatalf("private descriptor %q = present:%t cold:%t, want:%t", key, present, cold, want)
+				}
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range keys {
+				value, found, err := graph.ReadVertex(key)
+				if err != nil || !found || value != key {
+					t.Fatalf("settled Vertex %q = %q/%t/%v", key, value, found, err)
+				}
+			}
+			for _, edge := range []graphstore.EdgeKey[string]{live, loop, finite} {
+				if value, found := graph.GetWeight(edge.Tail, edge.Head); !found || value != 3 {
+					t.Fatalf("settled Edge %+v = %v/%t", edge, value, found)
+				}
+			}
+			if wantOmit {
+				// Preserve physical rows and private global totals. An
+				// extra private reference must still fail per-key proof.
+				graph.mu.Lock()
+				id := graph.dict.intern(live.Head)
+				err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.checkRestoredConnectedIncidence(ctx, view, live.Head)
+				})
+				graph.dict.release(id)
+				graph.mu.Unlock()
+				if !errors.Is(err, errStoredEndpointIncidenceMismatch) {
+					t.Fatalf("private incoming degree mismatch was accepted: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRestoreGraphOnlyStartupConnectedVertexRefusesContradictoryRows(t *testing.T) {
+	for _, family := range []string{"primary", "metadata", "incoming"} {
+		t.Run(family, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp := hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}
+			pair := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			var vertexKeys, edgeKeys [][]byte
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				vertex := graphstore.Vertex[string]{Value: "original", HLC: stamp}
+				return errors.Join(
+					rows.PutVertex(&captureStartupRowKeys{Writer: w, keys: &vertexKeys}, gen, pair.Head, vertex),
+					rows.PutVertex(w, gen, pair.Tail, vertex),
+					rows.PutEdge(&captureStartupRowKeys{Writer: w, keys: &edgeKeys}, gen, pair, graphstore.Edge{HLC: stamp}),
+					rows.ReplaceSource(w, gen, pair, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 1, HLC: stamp}),
+					rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+				t.Fatal(err)
+			}
+			missing := map[string][]byte{"primary": vertexKeys[0], "metadata": vertexKeys[1], "incoming": edgeKeys[1]}[family]
+			if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				w.Delete(missing)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			err = db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.restoreGraphOnlyStorageForServing(ctx, rows, view, true)
+			})
+			if !errors.Is(err, graphstore.ErrInvalidRow) || graph.OmitsPermanentIsolatedVertices() {
+				t.Fatalf("contradictory %s row certified startup: %v", family, err)
+			}
+		})
+	}
+}
+
+type captureStartupRowKeys struct {
+	graphstore.Writer
+	keys *[][]byte
+}
+
+func (w *captureStartupRowKeys) Put(key, value []byte) {
+	*w.keys = append(*w.keys, append([]byte(nil), key...))
+	w.Writer.Put(key, value)
+}

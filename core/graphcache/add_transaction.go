@@ -45,6 +45,7 @@ const (
 	edgeAddCommittedView
 	edgeAddStoredAppend
 	edgeAddStoredAppendOverPending
+	edgeAddStoredAppendWithCommittedEndpoints
 )
 
 // BeginEdgeAdd stages a locally originated Add batch.
@@ -90,6 +91,17 @@ func (c *GraphCache[S, T]) TryStoredEdgeBatchAppendOverPending(ctx context.Conte
 		return nil, nil
 	}
 	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendOverPending)
+}
+
+// TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints also accepts
+// omitted permanent endpoints of existing buckets. The caller holds the
+// serving publication cut and has proved that no pending effect changes
+// these implicit Add endpoints.
+func (c *GraphCache[S, T]) TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendWithCommittedEndpoints)
 }
 
 func (c *GraphCache[S, T]) beginEdgeAdd(
@@ -178,7 +190,8 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		lockState = 3
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{cache: c}
-		graphFirst := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOverPending
+		overPending := plan == edgeAddStoredAppendOverPending || plan == edgeAddStoredAppendWithCommittedEndpoints
+		graphFirst := plan == edgeAddStoredAppend || overPending
 		// An acknowledged Contribution Delete can still own a physical
 		// header outside the applied degree until its expired Sources drain.
 		settledGraphFirst := plan == edgeAddStoredAppend && c.storage.readsOmittedVertexSlots() &&
@@ -186,8 +199,8 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		logicalProtected := (plan == edgeAddCommittedView || settledGraphFirst) && c.supportsStoredProtectedAddEndpointsLocked(items)
 		if plan != edgeAddAppliedView && len(items) != 0 {
 			var err error
-			if plan == edgeAddStoredAppendOverPending {
-				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime)
+			if overPending {
+				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime, plan == edgeAddStoredAppendWithCommittedEndpoints)
 			} else {
 				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil, logicalProtected)
 			}
@@ -329,6 +342,7 @@ func (tx *EdgeAddTransaction[S, T]) Commit() {
 		panic("graphcache: staged Add committed in invalid state")
 	}
 	tx.stage.floorReads = AppliedEdgeRemovals[S]{}
+	tx.stage.commitProtectedIncidenceLocked()
 	tx.stagedMutationLifecycle.commit(tx.stage.vertex.release)
 }
 

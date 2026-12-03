@@ -37,6 +37,7 @@ type storageResidency[S comparable, T any] struct {
 	pendingContributionDeletes  map[EdgeKey[S]]int                  // graph mu
 	pendingContributionWriters  map[*AppliedContributionDeletes[S, T]]struct{}
 	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
+	pendingProtectedIncidence   pendingProtectedEdgeIncidence[S]
 	recoveryAt                  time.Time
 	recoveryExpired             bool
 	startupEdgeFloors           *startupEdgeFloorRecovery
@@ -56,6 +57,9 @@ type storageResidency[S comparable, T any] struct {
 	omitsFiniteIsolatedVertices bool
 	limitOmittedVertexPayload   bool
 	largeVertexDescriptors      map[S]struct{} // Cold descriptors with an oversized or unsized payload.
+
+	// Requested GraphOnly policy. Each cut still needs its own proof.
+	omitsPermanentConnectedVertices bool
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
@@ -353,6 +357,10 @@ func (c *GraphCache[S, T]) storageGenerationPublishedLocked(materialized materia
 		_ = c.storage.fence(ErrStoredVertexAbsencePending)
 		return
 	}
+	// This selected image replaces all previous pending Edge journals.
+	c.storage.pendingProtectedIncidence.mu.Lock()
+	c.storage.pendingProtectedIncidence.byEndpoint = nil
+	c.storage.pendingProtectedIncidence.mu.Unlock()
 	c.vertices.SetValueLoader(c.storage.vertex)
 	c.vertices.ReleaseValues()
 	c.vertexHLCHighWater = max(c.vertexHLCHighWater, len(c.vertexHLC))

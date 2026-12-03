@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -77,13 +78,21 @@ func (s *SelectedStorageRebuild[S, T]) Abort() {
 func (s *SelectedStorageRebuild[S, T]) Complete(ctx context.Context) error {
 	return s.complete(ctx, func() (*graphstore.ReadView, error) {
 		return s.target.PinSelectedSealedGraph(ctx)
-	})
+	}, graphstore.TombstoneWitnesses{}, graphstore.TombstoneWitnesses{})
 }
 
 // CompletePinned consumes the exact pin taken under the selector's writer
 // gate, or fences the runtime if selection succeeded without obtaining it.
 // A later active Service revision leaves this immutable Graph cut valid.
 func (s *SelectedStorageRebuild[S, T]) CompletePinned(ctx context.Context, view *graphstore.ReadView, pinErr error) error {
+	return s.CompletePinnedWithTombstoneWitnesses(ctx, view, pinErr, graphstore.TombstoneWitnesses{}, graphstore.TombstoneWitnesses{})
+}
+
+// CompletePinnedWithTombstoneWitnesses adopts the replacement projection and
+// its certified floor witnesses under the same publication fence and read pin.
+func (s *SelectedStorageRebuild[S, T]) CompletePinnedWithTombstoneWitnesses(ctx context.Context, view *graphstore.ReadView, pinErr error,
+	previous, published graphstore.TombstoneWitnesses,
+) error {
 	if s.stage.closed && view != nil {
 		return errors.Join(graphstore.ErrGenerationChanged, view.Close())
 	}
@@ -95,10 +104,12 @@ func (s *SelectedStorageRebuild[S, T]) CompletePinned(ctx context.Context, view 
 			return view, graphstore.ErrGenerationChanged
 		}
 		return view, nil
-	})
+	}, previous, published)
 }
 
-func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() (*graphstore.ReadView, error)) (err error) {
+func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() (*graphstore.ReadView, error),
+	previous, published graphstore.TombstoneWitnesses,
+) (err error) {
 	if s.stage.closed {
 		return graphstore.ErrGenerationChanged
 	}
@@ -129,12 +140,58 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.replayVertices != nil {
-		err := s.replayVertices.complete(ctx, view)
-		completed = err == nil
+	if previous.Certified() {
+		if previous != c.AppliedTombstoneWitnesses() {
+			return fmt.Errorf("%w: selected Graph has a different predecessor floor cut", graphstore.ErrInvalidRow)
+		}
+		if err := checkSelectedVertexAndContributionWitnesses(ctx, view, previous, published); err != nil {
+			return err
+		}
+	}
+	omitConnected, err := s.qualifySelectedConnectedCut(ctx, view, previous, published)
+	if err != nil {
 		return err
 	}
+	if s.replayVertices != nil {
+		err = s.replayVertices.complete(ctx, view, omitConnected)
+	} else {
+		err = s.rebuildSelected(ctx, view, omitConnected)
+	}
+	if err != nil {
+		return err
+	}
+	if err := c.acknowledgeSelectedStorageFloorsLocked(ctx, view, previous, published); err != nil {
+		return err
+	}
+	completed = true
+	return nil
+}
 
+// Only the GraphOnly routes can borrow the startup's connected omission
+// policy. Every selection supplies its own co-published floor witnesses.
+func (s *SelectedStorageRebuild[S, T]) qualifySelectedConnectedCut(ctx context.Context, view *graphstore.ReadView,
+	previous, published graphstore.TombstoneWitnesses,
+) (bool, error) {
+	store := s.stage.cache.storage
+	if !store.omitsPermanentConnectedVertices || !store.omitsPermanentIsolatedVertices ||
+		(s.replayVertices == nil && s.mode&restoreStorageGraphOnlySnapshot == 0) ||
+		!previous.Vertex.Certified() || !previous.Edge.Certified() || !published.Vertex.Certified() || !published.Edge.Certified() {
+		return false, nil
+	}
+	// The selected Vertex witness was already checked above. Check Edge's
+	// witness before the old map is released or a descriptor is omitted.
+	edge, err := view.EdgeTombstoneWitness(ctx)
+	if err != nil {
+		return false, err
+	}
+	if edge != published.Edge {
+		return false, fmt.Errorf("%w: selected Graph has a different Edge floor cut", graphstore.ErrInvalidRow)
+	}
+	return true, nil
+}
+
+func (s *SelectedStorageRebuild[S, T]) rebuildSelected(ctx context.Context, view *graphstore.ReadView, omitConnected bool) error {
+	c := s.stage.cache
 	rows := c.storage.rows
 	candidate := s.candidate
 	if err := candidate.bindStorage(rows, view.Database()); err != nil {
@@ -148,7 +205,11 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	c.resetStorageGenerationMaintenanceLocked()
 	// All references reachable from the receiver now name the empty
 	// projection. The old durable Backup pins do not own its descriptors.
-	if err := candidate.restoreStorageRows(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil); err != nil {
+	var connectedCut *graphstore.ReadView
+	if omitConnected {
+		connectedCut = view
+	}
+	if err := candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, s.mode, nil, connectedCut); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -158,9 +219,51 @@ func (s *SelectedStorageRebuild[S, T]) complete(ctx context.Context, pin func() 
 	next.preserveLifetimeLocked(c)
 	c.installWholeStateLocked(next)
 	c.storageGenerationPublishedLocked(candidate.storage.materializedVertexFloors)
-	if err := c.StorageError(); err != nil {
+	return c.StorageError()
+}
+
+func checkSelectedVertexAndContributionWitnesses(ctx context.Context, view *graphstore.ReadView,
+	previous, published graphstore.TombstoneWitnesses,
+) error {
+	if previous.Vertex.Certified() {
+		witness, err := view.VertexTombstoneWitness(ctx)
+		if err != nil {
+			return err
+		}
+		if !witness.Certified() || witness != published.Vertex {
+			return fmt.Errorf("%w: selected Graph has a different Vertex floor cut", graphstore.ErrInvalidRow)
+		}
+	}
+	if previous.Contribution.Certified() {
+		witness, err := view.ContributionTombstoneWitness(ctx)
+		if err != nil {
+			return err
+		}
+		if !witness.Certified() || witness != published.Contribution {
+			return fmt.Errorf("%w: selected Graph has a different Contribution floor cut", graphstore.ErrInvalidRow)
+		}
+	}
+	return nil
+}
+
+func (c *GraphCache[S, T]) acknowledgeSelectedStorageFloorsLocked(ctx context.Context, view *graphstore.ReadView,
+	previous, published graphstore.TombstoneWitnesses,
+) error {
+	if !previous.Certified() {
+		return nil
+	}
+	if err := c.StorageVertexTombstonesPublished(previous.Vertex, published.Vertex); err != nil {
 		return err
 	}
-	completed = true
-	return nil
+	c.releaseSettledVertexTombstoneHeapLocked()
+	if err := c.acknowledgeEdgeFloorCutWithRead(ctx, view, previous.Edge, published.Edge, nil); err != nil {
+		return err
+	}
+	if err := c.acknowledgeContributionWitness(previous.Contribution, published.Contribution); err != nil {
+		return err
+	}
+	if !previous.Contribution.Certified() || c.storage.recoveryExpired || c.durableContributionTombstones.active {
+		return nil
+	}
+	return c.releaseSettledContributionTombstonesLocked(ctx, view, false)
 }

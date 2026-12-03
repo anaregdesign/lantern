@@ -186,27 +186,46 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight || got.Msg.GetEdge().GetExpiration() != nil {
 		t.Fatalf("first retained Edge on isolated endpoints = %v/%v", got, err)
 	}
-	removed, err := second.DeleteEdge(ctx, connect.NewRequest(&pb.DeleteEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
+	closeSecond()
+
+	third, closeThird := open()
+	got, err = third.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
+	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight {
+		t.Fatalf("Edge with a reopened permanent endpoint = %v/%v", got, err)
+	}
+	pinned, err := third.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex(edge.Head, "original rejected"), IfAbsent: true}))
+	if err != nil || pinned.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET {
+		t.Fatalf("conditional Put on reopened connected Vertex = %v/%v", pinned, err)
+	}
+	replaced, err := third.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex(edge.Head, "updated endpoint")}))
+	if err != nil || replaced.Msg.GetOutcome() != live {
+		t.Fatalf("replacement of reopened connected Vertex = %v/%v", replaced, err)
+	}
+	point, err := third.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: edge.Head}))
+	if err != nil || point.Msg.GetVertex().GetString_() != "updated endpoint" {
+		t.Fatalf("connected Put read-back = %v/%v", point, err)
+	}
+	removed, err := third.DeleteEdge(ctx, connect.NewRequest(&pb.DeleteEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
 	if err != nil || !removed.Msg.GetExisted() {
 		t.Fatalf("last retained Edge removal = %v/%v", removed, err)
 	}
-	victim, err := second.DeleteVertices(ctx, connect.NewRequest(&pb.DeleteVerticesRequest{Keys: []string{"sparse:b", "sparse:b", "missing"}}))
+	victim, err := third.DeleteVertices(ctx, connect.NewRequest(&pb.DeleteVerticesRequest{Keys: []string{"sparse:b", "sparse:b", "missing"}}))
 	if err != nil || victim.Msg.GetDeleted() != 1 || !slices.Equal(victim.Msg.GetExisted(), []bool{true, false, false}) {
 		t.Fatalf("delete formerly incident Vertex = %v/%v", victim, err)
 	}
-	prefix, err := second.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: "sparse:", Limit: 1}))
+	prefix, err := third.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: "sparse:", Limit: 1}))
 	if err != nil || prefix.Msg.GetDeleted() != 1 {
 		t.Fatalf("ordered prefix Delete = %v/%v", prefix, err)
 	}
-	closeSecond()
+	closeThird()
 
-	third, _ := open()
+	fourth, _ := open()
 	for _, key := range []string{"sparse:a", "sparse:b"} {
-		if _, err := third.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: key})); connect.CodeOf(err) != connect.CodeNotFound {
+		if _, err := fourth.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: key})); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Fatalf("selected removal %q after reopen = %v", key, err)
 		}
 	}
-	keys, err := third.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "sparse:"}))
+	keys, err := fourth.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "sparse:"}))
 	if err != nil || !slices.Equal(keys.Msg.GetKeys(), []string{"sparse:c", "sparse:new"}) {
 		t.Fatalf("reopened ordered survivors = %v/%v", keys, err)
 	}

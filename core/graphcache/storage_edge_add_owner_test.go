@@ -82,6 +82,155 @@ func TestScopedStoredEdgeAddUsesCertifiedFloorsAndPendingContribution(t *testing
 	}
 }
 
+func TestScopedImplicitAppendUsesCertifiedOmittedEndpoint(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	stamp := func(at int64) hlc.Timestamp { return hlc.Timestamp{WallNs: at} }
+	vertex := graphstore.Vertex[string]{Value: "permanent", HLC: stamp(1)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, key.Tail, vertex), rows.PutVertex(w, gen, key.Head, vertex),
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(1)}, graphstore.Source{Weight: 1, HLC: stamp(1)}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := NewGraphCacheWithStaging[string, string](time.Hour)
+	c.RetainDanglingEdgeHistory()
+	now := time.Unix(100, 0)
+	c.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return c.RestoreGraphOnlyStorageForServing(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 2, NoEndpointCreation: true}
+	tx, err := c.TryStoredEdgeAppend(ctx, []EdgeItem[string]{first}, stamp(2), nil)
+	if err != nil || tx == nil {
+		t.Fatalf("stage original protected Add: %v/%v", tx, err)
+	}
+	retain := func(tx *EdgeAddTransaction[string, string]) *StoredEdgeAddOwner[string, string] {
+		t.Helper()
+		if err := tx.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		owner := tx.StoredEdgeAddOwner()
+		if !owner.RequiresIsolatedStorage() {
+			t.Fatal("expected exact source owner")
+		}
+		tx.Commit()
+		return owner
+	}
+	firstOwner := retain(tx)
+	if !c.vertices.Detach(key.Tail) {
+		t.Fatal("expected cold Vertex slot before test omission")
+	}
+	peer := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{2}, Weight: 4}
+	items := []EdgeItem[string]{peer, peer}
+	if tx, err := c.TryStoredEdgeBatchAppendOverPending(ctx, items, stamp(3)); err != nil || tx != nil {
+		t.Fatalf("unproved dirty cut used omitted endpoint: %v/%v", tx, err)
+	}
+	plan := func() *EdgeAddTransaction[string, string] {
+		t.Helper()
+		tx, err := c.TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx, items, stamp(3))
+		want := []EdgeAddOutcome{{Accepted: true, Effective: 7}, {Effective: 7}}
+		if err != nil || tx == nil || !slices.Equal(tx.Result(), want) || len(tx.stage.vertex.keys) != 0 {
+			t.Fatalf("qualified scoped Add did not preserve the ordered Source-only effect: %v/%v", tx, err)
+		}
+		return tx
+	}
+	write := func(writer StorageRowWriter[string, string], refusal error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := writer.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+				return err
+			}
+			return refusal
+		})
+	}
+	writeVertex := func(row graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, key.Tail, row)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx = plan()
+	changed := vertex
+	changed.Expiration = now.Add(time.Hour)
+	writeVertex(changed)
+	if err := write(tx, nil); !errors.Is(err, ErrProtectedEdgeAddEndpointChanged) || c.StorageError() != nil {
+		t.Fatalf("stale admission proof did not refuse the first selection: %v", err)
+	}
+	tx.Abort()
+	writeVertex(vertex)
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	tx = plan()
+	refused := errors.New("selector refused scoped implicit Add")
+	if err := write(tx, refused); !errors.Is(err, refused) {
+		t.Fatalf("first selection bypassed the expected refusal: %v", err)
+	}
+	peerOwner := retain(tx)
+	if err := write(peerOwner, nil); err != nil {
+		t.Fatal(err)
+	}
+	peerOwner.StoragePublished()
+	check := func(view *graphstore.ReadView, firstPresent, peerPresent bool) {
+		t.Helper()
+		for id, want := range map[ContribID]bool{first.ContribID: firstPresent, peer.ContribID: peerPresent} {
+			_, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id})
+			if err != nil || present != want {
+				t.Fatalf("Source %x = %t/%v, want %t", id, present, err, want)
+			}
+		}
+	}
+	check(old, false, false)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { check(view, false, true); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(firstOwner, nil); err != nil {
+		t.Fatal(err)
+	}
+	firstOwner.StoragePublished()
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		check(view, true, true)
+		actual, present, err := rows.GetVertex(view.Snapshot, view.Generation, key.Tail)
+		if err != nil || !present || actual != vertex {
+			t.Fatalf("the admitted endpoint changed after Source repairs: %+v/%t/%v", actual, present, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, resident, _ := c.vertices.PeekResident(key.Tail); resident {
+		t.Fatal("scoped implicit Add materialized a permanent omitted endpoint")
+	}
+}
+
 func TestStoredEdgeAddOwnerWalkSnapshotSources(t *testing.T) {
 	token := new(storedEdgeAddOwnership)
 	owner := &StoredEdgeAddOwner[string, string]{token: token}

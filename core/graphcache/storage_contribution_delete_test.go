@@ -121,6 +121,135 @@ func TestAppliedContributionDeletesPublishThePhysicalLastSourceOutOfOrder(t *tes
 	}
 }
 
+func TestSettledContributionRetirementChecksOnlyRequestedOmittedEndpoints(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	masked := graphstore.EdgeKey[string]{Tail: "shared", Head: "retired"}
+	shared := graphstore.EdgeKey[string]{Tail: "shared", Head: "still-live"}
+	disjoint := graphstore.EdgeKey[string]{Tail: "unrelated", Head: "remote"}
+	stamp := func(at int64) hlc.Timestamp { return hlc.Timestamp{WallNs: at} }
+	now := time.Unix(100, 0)
+	due := now.Add(time.Hour)
+	initial := graphstore.Source{Weight: 1, HLC: stamp(1)}
+	id := graphstore.SourceID{ContribID: ContribID{1}}
+	elapsed := graphstore.Source{Weight: 2, HLC: stamp(2), Expiration: due}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{masked.Tail, masked.Head, shared.Head, disjoint.Tail, disjoint.Head} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: stamp(1)}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.PutEdge(w, gen, masked, graphstore.Edge{HLC: stamp(1)}),
+			rows.ReplaceSource(w, gen, masked, id, nil, &initial),
+			rows.ReplaceSource(w, gen, masked, graphstore.SourceID{ContribID: ContribID{2}}, nil, &elapsed),
+			putTestResetEdge(rows, w, gen, shared, graphstore.Edge{HLC: stamp(1)}, initial),
+			putTestResetEdge(rows, w, gen, disjoint, graphstore.Edge{HLC: stamp(1)}, initial),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.vertices.Detach(shared.Tail) || !graph.vertices.Detach(disjoint.Tail) {
+		t.Fatal("expected connected Vertex descriptors before test omission")
+	}
+	now = due
+	result, owner, err := graph.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{
+		{Tail: masked.Tail, Head: masked.Head, ContribID: id.ContribID},
+	}, stamp(3), now.Add(time.Hour), false)
+	if err != nil || owner == nil || len(result) != 1 || !result[0].Existed {
+		t.Fatalf("apply exact Contribution Delete: %v/%v", result, err)
+	}
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return owner.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageContributionEdgeFloorsPublished(expected.Edge, published.Edge, owner); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.storage.contributionEdgeRetirements[EdgeKey[string](masked)].before.present || len(graph.storage.pendingContributionDeletes) != 0 {
+		t.Fatal("the test needs a settled retirement with only expired physical Sources")
+	}
+	putVertex := func(key string) (*VertexPutTransaction[string, string], error) {
+		return graph.BeginGraphOnlyVertexPut(ctx, []VertexItem[string, string]{{Key: key, Value: "updated"}}, stamp(4), false, nil)
+	}
+	tx, err := putVertex(disjoint.Tail)
+	if err != nil || tx == nil {
+		t.Fatalf("disjoint omitted Vertex could not acquire its exact preimage: %v/%v", tx, err)
+	}
+	tx.Abort()
+	if value, found, err := graph.ReadVertex(shared.Tail); err != nil || !found || value != shared.Tail {
+		t.Fatalf("Vertex with acknowledged retirement = %q/%t/%v", value, found, err)
+	}
+	tx, err = putVertex(shared.Tail)
+	if err != nil || tx == nil {
+		t.Fatalf("overlapping omitted Vertex could not acquire its exact Put preimage: %v/%v", tx, err)
+	}
+	if got := tx.Result().Outcomes; len(got) != 1 || got[0] != PutOutcomeAppliedAndLive {
+		t.Errorf("Put outcome at overlapping Vertex = %v", got)
+	}
+	tx.Abort()
+	deleted, err := graph.BeginGraphOnlyVertexDelete(ctx, []string{shared.Tail}, stamp(4), time.Time{})
+	if err != nil || deleted == nil {
+		t.Fatalf("overlapping omitted Vertex could not acquire its exact Delete preimage: %v/%v", deleted, err)
+	}
+	if got := deleted.Result(); len(got) != 1 || !got[0].Accepted || !got[0].Existed {
+		t.Errorf("Delete outcome at overlapping Vertex = %v", got)
+	}
+	deleted.Abort()
+	putSharedEdge := func(protected bool) error {
+		_, _, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx,
+			[]EdgeItem[string]{{Tail: shared.Tail, Head: shared.Head, Weight: 3, NoEndpointCreation: protected}}, stamp(4), nil, true)
+		return err
+	}
+	for _, protected := range []bool{false, true} {
+		if err := putSharedEdge(protected); !errors.Is(err, ErrStoredVertexPutPreimage) || graph.StorageError() != nil {
+			t.Fatalf("protected=%t Put could not distinguish the acknowledged overlap: %v", protected, err)
+		}
+	}
+	// An unowned physical Edge at the same endpoint cannot hide behind the
+	// known retirement. This is deliberately outside the publication API.
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: shared.Tail, Head: "drift"}, graphstore.Edge{HLC: stamp(1)}, initial)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := putSharedEdge(true); !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) {
+		t.Fatalf("unexplained incidence did not fence the cut: %v", err)
+	}
+}
+
 func TestContributionRetirementOutlivesPointWALUntilSelectionOrExpiry(t *testing.T) {
 	for _, mode := range []string{"online expiry", "dense selection"} {
 		t.Run(mode, func(t *testing.T) {

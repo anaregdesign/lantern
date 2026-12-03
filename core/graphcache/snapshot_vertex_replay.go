@@ -323,8 +323,18 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	return &SelectedStorageRebuild[S, T]{stage: stage, target: target, replayVertices: p}, nil
 }
 
-func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, view *graphstore.ReadView) error {
+func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, view *graphstore.ReadView, omitConnected bool) error {
 	c := p.graph
+	if omitConnected && p.causal != nil && p.edgeCausal != nil && !p.store.recoveryExpired &&
+		!p.store.hasDetachedReset.Load() && len(p.store.contributionEdgeRetirements) == 0 {
+		var err error
+		omitConnected, err = c.qualifiesRestoredConnectedTopology(view)
+		if err != nil {
+			return err
+		}
+	} else {
+		omitConnected = false
+	}
 	// The exact selected pin outlives the applied replay descriptors. Release
 	// both references before building the compact map so their backing storage
 	// can be collected independently of the size of the selected projection.
@@ -337,7 +347,18 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, vi
 				return err
 			}
 			count++
-			if !c.isolatedVertexLocked(row.Key) || !p.store.omitsFiniteIsolatedVertices && !row.Vertex.Expiration.IsZero() {
+			connected := !c.isolatedVertexLocked(row.Key)
+			if connected && omitConnected && row.Vertex.Expiration.IsZero() {
+				meta := graphstore.VertexMetadata{Expiration: row.Vertex.Expiration, HLC: row.Vertex.HLC}
+				if _, err := readVertexPrimaryMatching(p.store.rows, view.Snapshot, view.Generation, row.Key, meta, true); err != nil {
+					return err
+				}
+				if err := c.checkRestoredConnectedIncidence(ctx, view, row.Key); err != nil {
+					return err
+				}
+				continue
+			}
+			if connected || !p.store.omitsFiniteIsolatedVertices && !row.Vertex.Expiration.IsZero() {
 				key := c.dict.canonicalKey(row.Key)
 				var zero T
 				c.vertices.UpsertWithExpiration(key, zero, row.Vertex.Expiration)

@@ -47,6 +47,10 @@ func (c *GraphCache[S, T]) VisitVertices(ctx context.Context, keys []S, visit fu
 }
 
 func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys []S, now time.Time, visit func(S, T, bool)) error {
+	pending, err := c.capturePendingVertexReadHeadersLocked(ctx, keys)
+	if err != nil {
+		return err
+	}
 	// Storage publication can cool a warm key without taking c.mu. Keep the
 	// applied residency stable across callbacks and pin before yielding any
 	// item when this request includes a cold payload.
@@ -113,7 +117,7 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 				if pinErr != nil {
 					return c.storage.fence(pinErr)
 				}
-				raw, found, err := c.readOmittedVertexLocked(ctx, cut, key, nil, c.storage.topologyRequired)
+				raw, found, err := c.readOmittedVertexOnCutLocked(ctx, cut, key, nil, c.storage.topologyRequired, pending[key], true)
 				if err != nil {
 					if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ctx.Err()) {
 						return err
@@ -133,6 +137,37 @@ func (c *GraphCache[S, T]) visitStoredVerticesLocked(ctx context.Context, keys [
 		}
 		return c.StorageError()
 	})
+}
+
+// Take any weight locks needed by pending incidence before the resident
+// cache latch. The graph lock holds membership stable across both phases.
+// Keep only immutable header evidence for requested omitted keys. Choose
+// the durable pin after taking the residency latch to include any cooling.
+func (c *GraphCache[S, T]) capturePendingVertexReadHeadersLocked(ctx context.Context, keys []S) (map[S][]protectedPendingHeader[S], error) {
+	store := c.storage
+	if !store.readsOmittedVertexSlots() || !store.topologyRequired {
+		return nil, nil
+	}
+	incidence := &store.pendingProtectedIncidence
+	incidence.mu.RLock()
+	defer incidence.mu.RUnlock()
+	if len(incidence.byEndpoint) == 0 {
+		return nil, nil
+	}
+	var checked map[S][]protectedPendingHeader[S]
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, found := checked[key]; len(incidence.byEndpoint[key]) == 0 || found || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
+			continue
+		}
+		if checked == nil {
+			checked = make(map[S][]protectedPendingHeader[S])
+		}
+		checked[key] = c.capturePendingEndpointHeadersLocked(key)
+	}
+	return checked, nil
 }
 
 // EdgeDetail is one request-index-aligned GetEdgeDetails result. Found is
@@ -188,10 +223,10 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 		unique = append(unique, entry)
 	}
 
-	cut, omitted := c.pinOmittedEdgeEndpointsLocked(unique)
-	if cut != nil {
+	read := c.pinOmittedEdgeEndpointsLocked(unique)
+	if read.incidence != nil {
 		defer func() {
-			if err := cut.Close(); err != nil {
+			if err := read.close(); err != nil {
 				_ = c.storage.fence(err)
 			}
 		}()
@@ -217,13 +252,14 @@ func (c *GraphCache[S, T]) GetEdgeDetails(keys []EdgeKey[S]) []EdgeDetail {
 	// locked and the graph structure is stable. Apply it to both endpoint
 	// liveness and contribution expiration.
 	now := time.Now()
+	omitted := read.endpoints
 	for _, i := range order {
 		entry := &unique[i]
 		if !c.edgeEndpointLiveLocked(entry.key.Tail, omitted, now) || !c.edgeEndpointLiveLocked(entry.key.Head, omitted, now) {
 			continue
 		}
 		if omitted[entry.key.Tail].present || omitted[entry.key.Head].present {
-			entry.detail = c.edgeDetailOnOmittedCutLocked(cut, entry.key, entry.weight, now)
+			entry.detail = c.edgeDetailOnOmittedCutLocked(read.view, entry.key, entry.weight, now)
 			continue
 		}
 		w, exp, ok := entry.weight.snapshotLockedAt(now, c.edges.edgeReader(entry.key.Tail, entry.key.Head).load)

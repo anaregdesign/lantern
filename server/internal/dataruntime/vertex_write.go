@@ -184,7 +184,7 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 			applyCtx = context.Background()
 		}
 		apply := graph.TryApplyOwnedPeerVertexPuts
-		if !dirty {
+		if s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)) {
 			apply = graph.TryApplyGraphOnlyPeerVertexPuts
 		}
 		outcomes, final, repair, err := apply(applyCtx, items, ts, graphstorage.EqualVertexBytes)
@@ -231,6 +231,17 @@ func peerVertexItemKeys(items []graphcache.VertexItem[string, *pb.Vertex]) []str
 
 // Prove that no earlier faulted writer can publish the proposed key.
 func (s *Executor) canOwnDisjointVertexWritesLocked(keys []string) bool {
+	return s.canOwnDisjointVertexScopeLocked(keys, false)
+}
+
+// A missing connected descriptor also requires stable Edge incidence. A
+// protected writer may change that incidence without writing a Vertex row.
+func (s *Executor) canUseGraphOnlyConnectedVertexCutLocked(keys []string) bool {
+	return !s.runtime.ReceiptsEnabled() &&
+		(s.publicationFaultCount == 0 || s.canOwnDisjointVertexScopeLocked(keys, true))
+}
+
+func (s *Executor) canOwnDisjointVertexScopeLocked(keys []string, includeIncidence bool) bool {
 	touched := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
 		touched[key] = struct{}{}
@@ -244,7 +255,7 @@ func (s *Executor) canOwnDisjointVertexWritesLocked(keys []string) bool {
 				return ok
 			})
 		}
-		return unownedGraphWriteTouchesVertices(op, touched)
+		return graphWriteTouchesVertexScope(op, touched, includeIncidence)
 	})
 	return !blocked && covered == s.publicationFaultCount
 }
@@ -334,7 +345,7 @@ func (s *Executor) tryApplyOwnedPeerVertexDeletes(
 			applyCtx = context.Background()
 		}
 		apply := graph.TryApplyOwnedPeerVertexDeletes
-		if !dirty {
+		if s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 			apply = graph.TryApplyGraphOnlyPeerVertexDeletes
 		}
 		outcomes, absence, err := apply(applyCtx, keys, stamp, expiration)
@@ -517,7 +528,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
 	if dirty {
 		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
-	} else if s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
+	} else if s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)) {
 		stage, err = graph.BeginGraphOnlyVertexPut(ctx, items, ts, ifAbsent, admission)
 	} else {
 		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent, admission)
@@ -573,7 +584,7 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
 		if dirty {
 			stage, err = graph.BeginVertexDeleteInAppliedViewContext(ctx, keys, ts, expiration)
-		} else if s.publicationFaultCount == 0 && !s.runtime.ReceiptsEnabled() {
+		} else if s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 			stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, ts, expiration)
 		} else {
 			stage, err = graph.BeginVertexDeleteContext(ctx, keys, ts, expiration)
@@ -684,7 +695,7 @@ func (s *Executor) beginFloorFreeVertexDeleteLocked(ctx context.Context, keys []
 		return nil, err
 	}
 	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
-	if s.publicationFaultCount == 0 {
+	if s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 		stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, hlc.Timestamp{}, time.Time{})
 	} else {
 		stage, err = graph.BeginStoredVertexDeleteWithoutTombstones(ctx, keys)
@@ -1162,6 +1173,10 @@ func (s *Executor) exactVertexMutationCut(m *pb.Mutation, cut *pendingVertexPutC
 // Even an unchanged cold preimage could be in a generic pending writer's
 // scope. Once this batch warms it, that repair could copy the batch payload.
 func unownedGraphWriteTouchesVertices(op mutationlog.MutationOp, touched map[string]struct{}) bool {
+	return graphWriteTouchesVertexScope(op, touched, false)
+}
+
+func graphWriteTouchesVertexScope(op mutationlog.MutationOp, touched map[string]struct{}, includeIncidence bool) bool {
 	if effect, ok := op.(*graphPutEffectEnvelope); ok && effect != nil && effect.ownedVertices != nil {
 		return false
 	}
@@ -1178,7 +1193,7 @@ func unownedGraphWriteTouchesVertices(op mutationlog.MutationOp, touched map[str
 			return true
 		}
 	}
-	if !keys.SkipImplicitVertices {
+	if includeIncidence || !keys.SkipImplicitVertices {
 		for _, edge := range keys.Edges {
 			_, tail := touched[edge.Tail]
 			_, head := touched[edge.Head]
