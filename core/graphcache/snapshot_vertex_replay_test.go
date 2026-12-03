@@ -511,7 +511,7 @@ func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer original.Close()
+	defer func() { _ = original.Close() }()
 	if err := graph.RestoreStorageForServing(ctx, rows, original); err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +556,7 @@ func TestDenseGraphOnlyReplayKeepsDurableFloorsThroughSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer replay.Close()
+	defer func() { _ = replay.Close() }()
 	if err := errors.Join(
 		replay.ApplyTombstone("added", changedStamp, third),
 		replay.ApplyBarrier("added-barrier", changedStamp),

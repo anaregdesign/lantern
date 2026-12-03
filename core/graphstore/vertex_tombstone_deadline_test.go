@@ -43,7 +43,7 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer legacy.Close()
+	defer func() { _ = legacy.Close() }()
 	if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pinned.Close()
+	defer func() { _ = pinned.Close() }()
 	if pinned.Revision != legacy.Revision {
 		t.Fatalf("index build advanced revision %d to %d", legacy.Revision, pinned.Revision)
 	}
@@ -112,7 +112,7 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reclaimPin.Close()
+	defer func() { _ = reclaimPin.Close() }()
 	expected, err := reclaimPin.VertexTombstoneWitness(ctx)
 	if err != nil || !expected.Certified() {
 		t.Fatalf("reclaim preimage has no witness: %+v/%v", expected, err)
@@ -149,7 +149,7 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer oldGeneration.Close()
+	defer func() { _ = oldGeneration.Close() }()
 	target, err := db.BeginGeneration()
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestVertexTombstoneDeadlinesRejectCorruptGenerationOrReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
@@ -288,7 +288,7 @@ func TestVertexTombstoneDeadlinesTrackSpilledUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -397,7 +397,7 @@ func TestVertexTombstoneRevisionTracksPhysicalChangesWithinLineage(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pin.Close()
+	defer func() { _ = pin.Close() }()
 	before, err := pin.VertexTombstoneWitness(ctx)
 	if err != nil || !before.Certified() {
 		t.Fatalf("initial witness = %+v, %v", before, err)
@@ -443,7 +443,7 @@ func TestVertexTombstoneRevisionTracksPhysicalChangesWithinLineage(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer found.Close()
+	defer func() { _ = found.Close() }()
 	if found.Lineage() != pin.Lineage() {
 		t.Fatal("ordinary updates changed the D4 image lineage")
 	}
@@ -591,7 +591,7 @@ func testVertexTombstoneDeadlinesPhysicalReplacement(t *testing.T, certified boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
 	if err != nil {
 		t.Fatal(err)
@@ -624,9 +624,9 @@ func testVertexTombstoneDeadlinesPhysicalReplacement(t *testing.T, certified boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pinned.Close()
+	defer func() { _ = pinned.Close() }()
 	plan := newRowUpdate(ctx, pinned.Generation, db.planDir)
-	defer plan.sorter.Close()
+	defer func() { _ = plan.sorter.Close() }()
 	plan.Put(append(ServicePrefix(pinned.Generation), 250), []byte("owned service row"))
 	if err := plan.sorter.Seal(); err != nil {
 		t.Fatal(err)

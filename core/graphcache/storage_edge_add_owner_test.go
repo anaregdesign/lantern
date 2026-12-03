@@ -937,7 +937,7 @@ func TestStoredEdgeAddOwnerChecksCertifiedImplicitEndpointD4(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	publish := func() error {
 		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			return owner.StoreRows(ctx, rows, snap, w, gen, keys)

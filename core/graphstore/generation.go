@@ -234,7 +234,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err != nil {
 		return err
 	}
-	defer snap.Close()
+	defer func() { _ = snap.Close() }()
 	if g.graphSeal != generationGraphVerified {
 		if err := verifyVertexDeadlines(ctx, snap, g.id, true); err != nil {
 			return err
@@ -299,7 +299,7 @@ func (db *DB) Reclaim(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer snap.Close()
+	defer func() { _ = snap.Close() }()
 	lower, upper := tarp.PrefixRange([]byte{'M'})
 	for key, err := range snap.KeysRange(ctx, lower, upper) {
 		if err != nil {

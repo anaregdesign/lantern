@@ -357,7 +357,7 @@ func (db *DB) EnsureVertexTombstoneDeadlines(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer snap.Close()
+	defer func() { _ = snap.Close() }()
 	return buildVertexDeadlines(ctx, snap, db.head.active, func(writer *generationWriter) error {
 		return db.apply(&writer.batch)
 	})
