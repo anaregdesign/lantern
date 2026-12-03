@@ -165,6 +165,8 @@ func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 			marker, err = v.hasSourceOrder()
 		case rowcodec.VertexTombstoneDeadlineFamily:
 			marker, err = vertexDeadlineReady(ctx, v.snapshot, v.generation)
+		case rowcodec.ContributionTombstoneDeadlineFamily:
+			marker, err = tombstoneDeadlineIndexes[contributionDeadlineIndex].ready(ctx, v.snapshot, v.generation)
 		case rowcodec.TopologyFamily:
 			var stats TopologyStats
 			stats, marker, err = topology.ReadStats(v.snapshot, v.generation)
@@ -198,6 +200,7 @@ func (v GenerationRows) VertexOnlyGraph(ctx context.Context) (bool, error) {
 		{append(family(rowcodec.IncomingEdgeFamily), 0), family(rowcodec.TopologyFamily)},
 		{append(family(rowcodec.TopologyFamily), 0), family(rowcodec.SourceOrderFamily)},
 		{append(family(rowcodec.SourceOrderFamily), 0), family(rowcodec.VertexExpiryFamily)},
+		{append(family(rowcodec.ContributionTombstoneDeadlineFamily), 0), family(rowcodec.ContributionTombstoneDeadlineFamily + 1)},
 	} {
 		for _, err := range v.snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
 			return false, err

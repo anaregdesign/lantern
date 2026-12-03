@@ -41,7 +41,7 @@ func TestDeleteEdgeContributionsPreservesOtherRowsAndFencesDelayedAdd(t *testing
 		t.Fatal("deleted or never-observed Add identity was resurrected")
 	}
 	for _, key := range []EdgeContributionKey[string]{a, b, missing} {
-		if _, ok := cache.edgeContributionTombstones[key]; !ok {
+		if _, ok := cache.edgeContributionTombstones.lookup(key); !ok {
 			t.Fatalf("missing D4 floor for %v", key)
 		}
 	}
@@ -84,7 +84,7 @@ func TestDeleteEdgeContributionAbsentStillConsumesCapacityAndExpiryReclaimsIt(t 
 		capacity.Current != 1 || capacity.Requested != 1 {
 		t.Fatalf("partial capacity rejection = %v, %v, %v", existed, accepted, err)
 	}
-	if _, ok := cache.edgeContributionTombstones[b]; ok {
+	if _, ok := cache.edgeContributionTombstones.lookup(b); ok {
 		t.Fatal("rejected absent identity acquired a floor")
 	}
 	// An already-committed remote Delete must still converge across a
@@ -133,7 +133,7 @@ func TestDeleteEdgeContributionStagesAndRestoresExactState(t *testing.T) {
 	if got := tx.Result(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("result aliases authoritative state: %+v", got)
 	}
-	if len(cache.edgeContributionTombstones) != 0 || cache.edges.edgeCount != 1 {
+	if cache.edgeContributionTombstones.Len() != 0 || cache.edges.edgeCount != 1 {
 		t.Fatal("Prepare changed graph before WAL admission")
 	}
 	tx.Apply()
@@ -157,7 +157,7 @@ func TestDeleteEdgeContributionStagesAndRestoresExactState(t *testing.T) {
 	if weight, ok := cache.GetWeight("tail", "head"); !ok || weight != 7 {
 		t.Fatalf("committed partial Delete=%v, present=%v", weight, ok)
 	}
-	if _, ok := cache.edgeContributionTombstones[a]; !ok {
+	if _, ok := cache.edgeContributionTombstones.lookup(a); !ok {
 		t.Fatal("committed Delete lost tombstone")
 	}
 }
@@ -204,7 +204,7 @@ func TestEdgeContributionDeleteTransactionLifecycle(t *testing.T) {
 				}
 				defer tx.Abort()
 				if strings.HasPrefix(action, "prepare") {
-					if c.edges.edgeCount != 1 || len(c.edgeContributionTombstones) != 0 {
+					if c.edges.edgeCount != 1 || c.edgeContributionTombstones.Len() != 0 {
 						t.Fatal("Prepare changed graph or contribution tombstones")
 					}
 					assertTransactionPanics(t, tx.Commit)
@@ -213,7 +213,7 @@ func TestEdgeContributionDeleteTransactionLifecycle(t *testing.T) {
 					}
 				}
 				if action != "prepare abort" {
-					if c.edges.edgeCount != 0 || len(c.edgeContributionTombstones) != 1 {
+					if c.edges.edgeCount != 0 || c.edgeContributionTombstones.Len() != 1 {
 						t.Fatal("Apply or Begin did not stage the contribution Delete")
 					}
 					assertTransactionPanics(t, tx.Apply)
@@ -243,4 +243,62 @@ func TestEdgeContributionDeleteTransactionNilClose(t *testing.T) {
 	tx.Abort()
 	assertTransactionPanics(t, tx.Apply)
 	assertTransactionPanics(t, tx.Commit)
+}
+
+func TestStagedContributionFloorRenewalAbortRestoresHLCAndDeadline(t *testing.T) {
+	cache := NewGraphCacheWithStaging[string, string](time.Hour)
+	now := time.Now()
+	cache.applicationClock = func() time.Time { return now }
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	key := EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: ContribID{1}}
+	sibling := EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{2}}
+	deadline := now.Add(time.Hour)
+	commit := func(key EdgeContributionKey[string], ts hlc.Timestamp, deadline time.Time) {
+		t.Helper()
+		tx, err := cache.BeginEdgeContributionDelete([]EdgeContributionKey[string]{key}, ts, deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.Commit()
+	}
+	commit(key, stamp(1), deadline)
+	commit(sibling, stamp(2), deadline.Add(time.Hour))
+	before := cache.CausalMetadataStats()
+
+	for _, test := range []struct {
+		name     string
+		deadline time.Time
+	}{
+		{name: "HLC only", deadline: deadline},
+		{name: "moves heap minimum", deadline: deadline.Add(2 * time.Hour)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tx, err := cache.BeginEdgeContributionDelete([]EdgeContributionKey[string]{key}, stamp(3), test.deadline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort()
+			if floor, found := cache.edgeContributionTombstoneLocked(key); !found || floor.ts != stamp(3) || !floor.expiration.Equal(test.deadline) {
+				t.Fatalf("staged floor = %+v, present=%v", floor, found)
+			}
+			tx.Abort()
+			if floor, found := cache.edgeContributionTombstoneLocked(key); !found || floor.ts != stamp(1) || !floor.expiration.Equal(deadline) {
+				t.Fatalf("restored floor = %+v, present=%v", floor, found)
+			}
+			if got := cache.CausalMetadataStats(); got != before {
+				t.Fatalf("aborted expiry ordering or accounting drifted: %+v != %+v", got, before)
+			}
+		})
+	}
+
+	commit(key, stamp(1), deadline.Add(time.Minute))
+	if got := cache.CausalMetadataStats().OldestEdgeRetentionDeadline; !got.Equal(deadline) {
+		t.Fatalf("same-HLC replay extended deadline to %v", got)
+	}
+	cache.mu.Lock()
+	cache.sweepExpiredTombstonesLocked(deadline)
+	cache.mu.Unlock()
+	if got := cache.CausalMetadataStats(); got.EdgeEntries != 1 || !got.OldestEdgeRetentionDeadline.Equal(deadline.Add(time.Hour)) {
+		t.Fatalf("expiry did not retain the later sibling precisely: %+v", got)
+	}
 }

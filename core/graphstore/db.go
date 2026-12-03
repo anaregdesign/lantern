@@ -190,7 +190,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	if err := verifyVertexDeadlines(ctx, snap, head.active, false); err != nil {
+	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
 	}
 	db := &DB{raw: raw, planDir: path, node: head.node, head: head, lineage: head.active, pins: make(map[uint64]int), retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1)}

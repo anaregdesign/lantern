@@ -131,7 +131,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storedDeleteAllowed(view *graphstor
 		return false, err
 	}
 	live := found && !floor.Expiration.IsZero() && s.now.Before(floor.Expiration)
-	resident := c.edgeContributionTombstones[key]
+	resident, _ := c.edgeContributionTombstoneLocked(key)
 	residentLive := !resident.expiration.IsZero() && s.now.Before(resident.expiration)
 	if live != residentLive || live && (floor.HLC != resident.ts || !floor.Expiration.Equal(resident.expiration)) {
 		return false, fmt.Errorf("%w: committed contribution tombstone differs from the cache", graphstore.ErrInvalidRow)
@@ -157,7 +157,7 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionRows(ctx context.C
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		after, present := s.base.cache.edgeContributionTombstones[key]
+		after, present := s.base.cache.edgeContributionTombstoneLocked(key)
 		if present == before.set && after.ts == before.value.ts && after.expiration.Equal(before.value.expiration) {
 			continue
 		}

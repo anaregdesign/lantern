@@ -199,8 +199,10 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 		if err != nil {
 			return err
 		}
-		bucket.sharedHeader = bucket.sharedHeader && !floorFound &&
-			c.edgeContributionTombstones[EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: item.ContribID}].ts == (hlc.Timestamp{})
+		_, retainedContribution := c.edgeContributionTombstones.lookup(EdgeContributionKey[S]{
+			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
+		})
+		bucket.sharedHeader = bucket.sharedHeader && !floorFound && !retainedContribution
 		state := bucket.state
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		id := graphstore.SourceID{ContribID: item.ContribID}

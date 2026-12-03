@@ -67,7 +67,7 @@ type stagedEdgeDeleteUndo[S comparable] struct {
 	usageBytes     uint64
 	highWater      int
 	bytesHigh      uint64
-	deadlines      stagedIndexedDeadlineUndo[EdgeKey[S]]
+	deadlines      stagedIndexedDeadlineUndo[EdgeKey[S], struct{}]
 	deadlineBytes  uint64
 	oldestDeadline time.Time
 }
@@ -75,23 +75,23 @@ type stagedEdgeDeleteUndo[S comparable] struct {
 // stagedIndexedDeadlineUndo records only heap paths touched by this batch.
 // The indexed heap has one entry per key, so an upsert/remove performs at
 // most O(log retained tombstones) swaps without rebuilding unrelated entries.
-type stagedIndexedDeadlineUndo[K comparable] struct {
-	entries   []causalDeadlineEntry[K]
+type stagedIndexedDeadlineUndo[K comparable, V comparable] struct {
+	entries   []causalDeadlineEntry[K, V]
 	positions map[K]int
 	peak      int
-	cells     map[int]causalDeadlineEntry[K]
+	cells     map[int]causalDeadlineEntry[K, V]
 	keys      map[K]stagedValue[int]
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) capture(h *indexedCausalDeadlineHeap[K]) {
+func (u *stagedIndexedDeadlineUndo[K, V]) capture(h *indexedCausalDeadlineHeap[K, V]) {
 	u.entries = h.entries
 	u.positions = h.positions
 	u.peak = h.peak
-	u.cells = make(map[int]causalDeadlineEntry[K])
+	u.cells = make(map[int]causalDeadlineEntry[K, V])
 	u.keys = make(map[K]stagedValue[int])
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) touchCell(index int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) touchCell(index int) {
 	if index >= len(u.entries) {
 		return
 	}
@@ -100,14 +100,14 @@ func (u *stagedIndexedDeadlineUndo[K]) touchCell(index int) {
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) touchKey(key K) {
+func (u *stagedIndexedDeadlineUndo[K, V]) touchKey(key K) {
 	if _, seen := u.keys[key]; !seen {
 		pos, ok := u.positions[key]
 		u.keys[key] = stagedValue[int]{pos, ok}
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) swap(h *indexedCausalDeadlineHeap[K], i, j int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) swap(h *indexedCausalDeadlineHeap[K, V], i, j int) {
 	u.touchCell(i)
 	u.touchCell(j)
 	u.touchKey(h.entries[i].key)
@@ -117,7 +117,7 @@ func (u *stagedIndexedDeadlineUndo[K]) swap(h *indexedCausalDeadlineHeap[K], i, 
 	h.positions[h.entries[j].key] = j
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) up(h *indexedCausalDeadlineHeap[K], index int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) up(h *indexedCausalDeadlineHeap[K, V], index int) {
 	for index > 0 {
 		parent := (index - 1) / 2
 		if !h.Less(index, parent) {
@@ -128,7 +128,7 @@ func (u *stagedIndexedDeadlineUndo[K]) up(h *indexedCausalDeadlineHeap[K], index
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) down(h *indexedCausalDeadlineHeap[K], index int) bool {
+func (u *stagedIndexedDeadlineUndo[K, V]) down(h *indexedCausalDeadlineHeap[K, V], index int) bool {
 	start := index
 	for {
 		left := 2*index + 1
@@ -148,17 +148,22 @@ func (u *stagedIndexedDeadlineUndo[K]) down(h *indexedCausalDeadlineHeap[K], ind
 	return index != start
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) fix(h *indexedCausalDeadlineHeap[K], index int) {
+func (u *stagedIndexedDeadlineUndo[K, V]) fix(h *indexedCausalDeadlineHeap[K, V], index int) {
 	if !u.down(h, index) {
 		u.up(h, index)
 	}
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) upsert(h *indexedCausalDeadlineHeap[K], key K, deadline time.Time) bool {
+func (u *stagedIndexedDeadlineUndo[K, V]) upsert(h *indexedCausalDeadlineHeap[K, V], key K, deadline time.Time, value V) bool {
 	if index, ok := h.positions[key]; ok {
-		if !h.entries[index].deadline.Equal(deadline) {
+		entry := &h.entries[index]
+		changedDeadline := !entry.deadline.Equal(deadline)
+		if changedDeadline || entry.value != value {
 			u.touchCell(index)
-			h.entries[index].deadline = deadline
+			entry.value = value
+		}
+		if changedDeadline {
+			entry.deadline = deadline
 			u.fix(h, index)
 		}
 		return false
@@ -168,7 +173,7 @@ func (u *stagedIndexedDeadlineUndo[K]) upsert(h *indexedCausalDeadlineHeap[K], k
 	}
 	u.touchKey(key)
 	h.positions[key] = len(h.entries)
-	h.entries = append(h.entries, causalDeadlineEntry[K]{key: key, deadline: deadline})
+	h.entries = append(h.entries, causalDeadlineEntry[K, V]{key: key, deadline: deadline, value: value})
 	if len(h.entries) > h.peak {
 		h.peak = len(h.entries)
 	}
@@ -176,7 +181,7 @@ func (u *stagedIndexedDeadlineUndo[K]) upsert(h *indexedCausalDeadlineHeap[K], k
 	return true
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) remove(h *indexedCausalDeadlineHeap[K], key K) bool {
+func (u *stagedIndexedDeadlineUndo[K, V]) remove(h *indexedCausalDeadlineHeap[K, V], key K) bool {
 	index, ok := h.positions[key]
 	if !ok {
 		return false
@@ -188,7 +193,7 @@ func (u *stagedIndexedDeadlineUndo[K]) remove(h *indexedCausalDeadlineHeap[K], k
 	u.touchCell(last)
 	u.touchKey(key)
 	delete(h.positions, key)
-	var zero causalDeadlineEntry[K]
+	var zero causalDeadlineEntry[K, V]
 	h.entries[last] = zero
 	if last == 0 {
 		h.entries = nil
@@ -203,7 +208,7 @@ func (u *stagedIndexedDeadlineUndo[K]) remove(h *indexedCausalDeadlineHeap[K], k
 	return true
 }
 
-func (u *stagedIndexedDeadlineUndo[K]) restore(h *indexedCausalDeadlineHeap[K]) {
+func (u *stagedIndexedDeadlineUndo[K, V]) restore(h *indexedCausalDeadlineHeap[K, V]) {
 	for index, old := range u.cells {
 		u.entries[index] = old
 	}
@@ -506,7 +511,7 @@ func (s *stagedEdgeDelete[S, T]) stageDeadlineLocked(key EdgeKey[S], deadline ti
 		if s.undo.deadlines.remove(&c.edgeTombstoneDeadlines, key) {
 			c.edgeTombstoneDeadlineBytes -= causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 		}
-	} else if s.undo.deadlines.upsert(&c.edgeTombstoneDeadlines, key, deadline) {
+	} else if s.undo.deadlines.upsert(&c.edgeTombstoneDeadlines, key, deadline, struct{}{}) {
 		c.edgeTombstoneDeadlineBytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 		c.updateEdgeCausalBytesHighWaterLocked()
 	}

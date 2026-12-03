@@ -263,12 +263,13 @@ func TestEdgeCausalCounterTracksTheRetainedUnion(t *testing.T) {
 		for k := range keys {
 			bytes += causalEdgeIdentityBaseBytes + uint64(len(k.Tail)+len(k.Head))
 		}
-		for k := range c.edgeContributionTombstones {
+		for _, entry := range c.edgeContributionTombstones.entries {
+			k := entry.key
 			bytes += causalEdgeContributionBaseBytes + causalEdgeContributionDeadlineBaseBytes +
 				2*uint64(len(k.Tail)+len(k.Head))
 		}
 		got := c.CausalMetadataStats()
-		if fromRows := len(keys) + len(c.edgeContributionTombstones); fromRows != want ||
+		if fromRows := len(keys) + c.edgeContributionTombstones.Len(); fromRows != want ||
 			got.EdgeEntries != want || got.EdgeEstimatedBytes != bytes ||
 			got.EdgeEntriesHighWater < want || got.EdgeEstimatedBytesHighWater < bytes {
 			t.Fatalf("retained union=%d/%d bytes, counters=%d/%d bytes, high-water=%d/%d bytes, want %d entries",

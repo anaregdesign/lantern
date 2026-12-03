@@ -24,7 +24,10 @@ const (
 	VertexExpiryFamily   byte = 13
 )
 
-const VertexTombstoneDeadlineFamily byte = 14
+const (
+	VertexTombstoneDeadlineFamily       byte = 14
+	ContributionTombstoneDeadlineFamily byte = 15
+)
 
 type Header struct {
 	Domain     byte

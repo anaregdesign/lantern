@@ -1,0 +1,245 @@
+package graphstore
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestContributionTombstoneDeadlineDiscoveryChecksWriterPreimage(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(-10, 10).UTC()
+	id := FloorKey[string]{Kind: ContributionTombstone, Tail: "z\x00", Head: "head\x00", ContribID: [24]byte{1}}
+	initial := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: at}
+	const future = 2 * expiryChunkRows
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for n := range future {
+			key := FloorKey[string]{Kind: ContributionTombstone, Tail: "future", Head: fmt.Sprint(n), ContribID: [24]byte{1}}
+			if err := rows.PutFloor(w, gen, key, Floor{HLC: initial.HLC, Expiration: at.Add(time.Hour)}); err != nil {
+				return err
+			}
+		}
+		return rows.PutFloor(w, gen, id, initial)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	cursor := ExpiryCursor{generation: pinned.Generation, family: slices.Index(expiryFamilies[:], byte(ContributionTombstone))}
+	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+	revisionAt := func(view *ReadView, want uint64) {
+		t.Helper()
+		if got, err := index.revision(ctx, view.Snapshot, view.Generation); got != want || err != nil {
+			t.Fatalf("Contribution revision=%d, want %d: %v", got, want, err)
+		}
+	}
+	revisionAt(pinned, 1)
+	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 {
+		t.Fatalf("indexed discovery visited %d rows and retained %d candidates: %v", plan.scanned, len(plan.rows), err)
+	}
+	rejected := errors.New("publication stopped")
+	updated := initial
+	updated.HLC.WallNs++
+	write := func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.PutFloor(w, gen, id, updated)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		return errors.Join(write(gen, snap, w), rejected)
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("rejected update returned %v", err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		revisionAt(view, 1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, write); err != nil {
+		t.Fatal(err)
+	}
+	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan); err != nil || len(effects.Floors) != 0 {
+		t.Fatalf("an older HLC plan removed a replacement: %+v/%v", effects.Floors, err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		revisionAt(view, 2)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+	if err != nil || plan.scanned != 1 {
+		t.Fatalf("rediscovery visited %d: %v", plan.scanned, err)
+	}
+	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan); err != nil || len(effects.Floors) != 1 ||
+		effects.Floors[0].Key != id || effects.Floors[0].Floor.HLC != updated.HLC || !effects.Floors[0].Floor.Expiration.Equal(at) {
+		t.Fatalf("exact Contribution effect=%+v/%v", effects.Floors, err)
+	}
+	if plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor); err != nil || plan.scanned != 0 || plan.Pending() || !plan.Next().Done() {
+		t.Fatalf("future floors require no candidate visits, got %d/%t/%v", plan.scanned, plan.Pending(), err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		revisionAt(view, 3)
+		return index.verify(ctx, view.Snapshot, view.Generation, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revisionAt(pinned, 1)
+	if floor, ok, err := rows.GetFloor(pinned.Snapshot, pinned.Generation, id); err != nil || !ok || floor.HLC != initial.HLC || !floor.Expiration.Equal(at) {
+		t.Fatalf("old pin lost its exact floor: %+v/%t/%v", floor, ok, err)
+	}
+}
+
+func TestContributionTombstoneDeadlineBuildAndSelectionRequireExactProjection(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	dir := t.TempDir()
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := FloorKey[string]{Kind: ContributionTombstone, Tail: "a", Head: "b", ContribID: [24]byte{1}}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Unix(5, 1)}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w Writer) error { return rows.PutFloor(w, gen, key, floor) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("selected uncertified candidate: %v", err)
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		raw, err := rows.floorKey(gen, key)
+		if err != nil {
+			return err
+		}
+		w.Put(index.key(gen, raw, floor.Expiration.Add(time.Nanosecond)), nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); !errors.Is(err, ErrInvalidRow) || db.CommittedRevision() != 0 {
+		t.Fatalf("orphan Contribution deadline changed selection: rev=%d, err=%v", db.CommittedRevision(), err)
+	}
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		raw, err := rows.floorKey(gen, key)
+		if err != nil {
+			return err
+		}
+		w.Delete(index.key(gen, raw, floor.Expiration.Add(time.Nanosecond)))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	raw, err := rows.floorKey(reopened.head.active, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.raw.Delete(index.key(reopened.head.active, raw, floor.Expiration)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if invalid, err := OpenExisting(ctx, dir, node); !errors.Is(err, ErrInvalidRow) {
+		if invalid != nil {
+			_ = invalid.Close()
+		}
+		t.Fatalf("reopened a marked cut with a missing deadline: %v", err)
+	}
+}
+
+func TestContributionTombstoneDeadlinesCoPublishLargeEdit(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const count = 4097
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Unix(1, 0)}
+	var calls int
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		calls++
+		filler := append(ServicePrefix(gen), 250)
+		for range tarp.MaxWriteBatchEntries {
+			writer.Delete(filler)
+		}
+		for i := range count {
+			key := FloorKey[string]{Kind: ContributionTombstone, Tail: "tail", Head: "head"}
+			binary.BigEndian.PutUint64(key.ContribID[:8], uint64(i+1))
+			if err := rows.PutFloor(writer, gen, key, floor); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if calls < 2 || db.CommittedRevision() != 1 {
+		t.Fatalf("expected a single spilled publication: calls=%d, rev=%d", calls, db.CommittedRevision())
+	}
+	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+	if err := db.WithReadView(func(view *ReadView) error {
+		if revision, err := index.revision(ctx, view.Snapshot, view.Generation); revision != 2 || err != nil {
+			t.Fatalf("index commitment %d/%v, want revision 2", revision, err)
+		}
+		return verifyTombstoneDeadlines(ctx, view.Snapshot, view.Generation, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

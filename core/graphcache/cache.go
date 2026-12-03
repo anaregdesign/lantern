@@ -129,20 +129,17 @@ type GraphCache[S comparable, T any] struct {
 	vertexDeadlinesOwnMembership bool                 // Durable D4 membership comes from the deadline index.
 	vertexTombstoneEdits         map[S]tombstoneEntry // Missing is settled; the zero entry clears D4.
 	edgeTombstones               map[EdgeKey[S]]tombstoneEntry
-	edgeContributionTombstones   map[EdgeContributionKey[S]]tombstoneEntry
+	edgeContributionTombstones   indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
 	// Once a contribution floor exists, the non-HLC Add fast path must use
 	// the aggregate lock to consult it before appending to a live bucket.
 	contributionTombstonesPresent  atomic.Bool
-	vertexTombstoneDeadlines       indexedCausalDeadlineHeap[S]
+	vertexTombstoneDeadlines       indexedCausalDeadlineHeap[S, struct{}]
 	durableVertexTombstones        durableVertexTombstoneStats
-	edgeTombstoneDeadlines         indexedCausalDeadlineHeap[EdgeKey[S]]
-	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
+	edgeTombstoneDeadlines         indexedCausalDeadlineHeap[EdgeKey[S], struct{}]
 	vertexTombstoneDeadlineBytes   uint64
 	edgeTombstoneDeadlineBytes     uint64
-	edgeContributionDeadlineBytes  uint64
 	edgeContributionTombstoneBytes uint64
 	oldestEdgeTombstoneDeadline    time.Time
-	oldestEdgeContributionDeadline time.Time
 
 	// vertexCausalBarriers / edgeCausalBarriers retain the HLC of an
 	// accepted Put whose absolute expiration was already dead at the final

@@ -9,33 +9,33 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
-type causalDeadlineEntry[K comparable] struct {
+type causalDeadlineEntry[K comparable, V comparable] struct {
+	value    V
 	key      K
 	deadline time.Time
 }
 
-// indexedCausalDeadlineHeap keeps exactly one deadline per key. The position
-// map follows heap swaps so a renewal or removal touches only its own heap
-// path, regardless of how many other tombstones are retained.
-type indexedCausalDeadlineHeap[K comparable] struct {
-	entries   []causalDeadlineEntry[K]
+// indexedCausalDeadlineHeap owns one entry per key and can carry its value.
+// The position map follows swaps so renewal and removal touch one heap path.
+type indexedCausalDeadlineHeap[K comparable, V comparable] struct {
+	entries   []causalDeadlineEntry[K, V]
 	positions map[K]int
 	peak      int
 }
 
-func (h indexedCausalDeadlineHeap[K]) Len() int { return len(h.entries) }
-func (h indexedCausalDeadlineHeap[K]) Less(i, j int) bool {
+func (h indexedCausalDeadlineHeap[K, V]) Len() int { return len(h.entries) }
+func (h indexedCausalDeadlineHeap[K, V]) Less(i, j int) bool {
 	a, b := h.entries[i].deadline, h.entries[j].deadline
 	// An untimed applied Vertex floor sorts after every finite deadline.
 	return !a.IsZero() && (b.IsZero() || a.Before(b))
 }
-func (h indexedCausalDeadlineHeap[K]) Swap(i, j int) {
+func (h indexedCausalDeadlineHeap[K, V]) Swap(i, j int) {
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
 	h.positions[h.entries[i].key] = i
 	h.positions[h.entries[j].key] = j
 }
-func (h *indexedCausalDeadlineHeap[K]) Push(value any) {
-	entry := value.(causalDeadlineEntry[K])
+func (h *indexedCausalDeadlineHeap[K, V]) Push(value any) {
+	entry := value.(causalDeadlineEntry[K, V])
 	if h.positions == nil {
 		h.positions = make(map[K]int)
 	}
@@ -45,11 +45,11 @@ func (h *indexedCausalDeadlineHeap[K]) Push(value any) {
 		h.peak = len(h.entries)
 	}
 }
-func (h *indexedCausalDeadlineHeap[K]) Pop() any {
+func (h *indexedCausalDeadlineHeap[K, V]) Pop() any {
 	last := len(h.entries) - 1
 	entry := h.entries[last]
 	delete(h.positions, entry.key)
-	var zero causalDeadlineEntry[K]
+	var zero causalDeadlineEntry[K, V]
 	h.entries[last] = zero
 	if last == 0 {
 		h.entries = nil
@@ -61,20 +61,21 @@ func (h *indexedCausalDeadlineHeap[K]) Pop() any {
 	return entry
 }
 
-// upsert returns true only when the key first acquires a deadline.
-func (h *indexedCausalDeadlineHeap[K]) upsert(key K, deadline time.Time) bool {
+// upsert reports whether it inserted a new entry.
+func (h *indexedCausalDeadlineHeap[K, V]) upsert(key K, deadline time.Time, value V) bool {
 	if pos, ok := h.positions[key]; ok {
+		h.entries[pos].value = value
 		if !h.entries[pos].deadline.Equal(deadline) {
 			h.entries[pos].deadline = deadline
 			heap.Fix(h, pos)
 		}
 		return false
 	}
-	heap.Push(h, causalDeadlineEntry[K]{key: key, deadline: deadline})
+	heap.Push(h, causalDeadlineEntry[K, V]{key: key, deadline: deadline, value: value})
 	return true
 }
 
-func (h *indexedCausalDeadlineHeap[K]) remove(key K) bool {
+func (h *indexedCausalDeadlineHeap[K, V]) remove(key K) bool {
 	pos, ok := h.positions[key]
 	if !ok {
 		return false
@@ -83,22 +84,27 @@ func (h *indexedCausalDeadlineHeap[K]) remove(key K) bool {
 	return true
 }
 
-func (h *indexedCausalDeadlineHeap[K]) deadline(key K) (time.Time, bool) {
+func (h *indexedCausalDeadlineHeap[K, V]) lookup(key K) (causalDeadlineEntry[K, V], bool) {
 	pos, ok := h.positions[key]
 	if !ok {
-		return time.Time{}, false
+		return causalDeadlineEntry[K, V]{}, false
 	}
-	return h.entries[pos].deadline, true
+	return h.entries[pos], true
+}
+
+func (h *indexedCausalDeadlineHeap[K, V]) deadline(key K) (time.Time, bool) {
+	entry, ok := h.lookup(key)
+	return entry.deadline, ok
 }
 
 // shrink releases backing storage after a large fall in retained deadlines.
 // Call it from the periodic GC sweep, never from an individual write: rebuilding
 // the position map scans every surviving entry.
-func (h *indexedCausalDeadlineHeap[K]) shrink() {
+func (h *indexedCausalDeadlineHeap[K, V]) shrink() {
 	if h.peak < causalUsageShrinkFloor || len(h.entries) > h.peak/causalUsageShrinkDivisor {
 		return
 	}
-	entries := make([]causalDeadlineEntry[K], len(h.entries))
+	entries := make([]causalDeadlineEntry[K, V], len(h.entries))
 	copy(entries, h.entries) // The existing heap order remains valid.
 	positions := make(map[K]int, len(entries))
 	for i, entry := range entries {
@@ -222,9 +228,11 @@ func (c *GraphCache[S, T]) CausalMetadataStats() CausalMetadataStats {
 		stats.OldestVertexRetentionDeadline = c.vertexTombstoneDeadlines.entries[0].deadline
 	}
 	stats.OldestEdgeRetentionDeadline = c.oldestEdgeTombstoneDeadline
-	if deadline := c.oldestEdgeContributionDeadline; !deadline.IsZero() &&
-		(stats.OldestEdgeRetentionDeadline.IsZero() || deadline.Before(stats.OldestEdgeRetentionDeadline)) {
-		stats.OldestEdgeRetentionDeadline = deadline
+	if c.edgeContributionTombstones.Len() > 0 {
+		deadline := c.edgeContributionTombstones.entries[0].deadline
+		if !deadline.IsZero() && (stats.OldestEdgeRetentionDeadline.IsZero() || deadline.Before(stats.OldestEdgeRetentionDeadline)) {
+			stats.OldestEdgeRetentionDeadline = deadline
+		}
 	}
 	return stats
 }
@@ -246,7 +254,7 @@ func (c *GraphCache[S, T]) setVertexTombstoneDeadlineLocked(key S, previous, dea
 			c.durableVertexTombstones.oldest = deadline
 		}
 	} else if retained {
-		c.vertexTombstoneDeadlines.upsert(key, deadline)
+		c.vertexTombstoneDeadlines.upsert(key, deadline, struct{}{})
 	} else {
 		c.vertexTombstoneDeadlines.remove(key)
 	}
@@ -263,7 +271,7 @@ func (c *GraphCache[S, T]) trackEdgeTombstoneDeadlineLocked(key EdgeKey[S], dead
 		c.removeEdgeTombstoneDeadlineLocked(key)
 		return
 	}
-	if c.edgeTombstoneDeadlines.upsert(key, deadline) {
+	if c.edgeTombstoneDeadlines.upsert(key, deadline, struct{}{}) {
 		c.edgeTombstoneDeadlineBytes += causalEdgeDeadlineEntryBaseBytes + causalKeyPayloadBytes(key.Tail) + causalKeyPayloadBytes(key.Head)
 		c.updateEdgeCausalBytesHighWaterLocked()
 	}
@@ -291,11 +299,11 @@ func (c *GraphCache[S, T]) vertexCausalEstimatedBytesLocked() uint64 {
 
 func (c *GraphCache[S, T]) edgeCausalEstimatedBytesLocked() uint64 {
 	return c.edgeCausalUsageBytes + c.edgeTombstoneDeadlineBytes +
-		c.edgeContributionTombstoneBytes + c.edgeContributionDeadlineBytes
+		c.edgeContributionTombstoneBytes
 }
 
 func (c *GraphCache[S, T]) edgeCausalEntriesLocked() int {
-	return c.edgeCausalIdentityCount + len(c.edgeContributionTombstones)
+	return c.edgeCausalIdentityCount + c.edgeContributionTombstones.Len()
 }
 
 func (c *GraphCache[S, T]) updateEdgeCausalHighWaterLocked() {
@@ -485,7 +493,7 @@ func (c *GraphCache[S, T]) checkEdgeContributionCausalCapacityLocked(keys []Edge
 			continue
 		}
 		seen[key] = struct{}{}
-		if _, retained := c.edgeContributionTombstones[key]; !retained {
+		if _, retained := c.edgeContributionTombstones.lookup(key); !retained {
 			requested++
 		}
 	}

@@ -44,7 +44,7 @@ func restoreGraphStorage(
 	// Revision zero must remain empty until native application initialization.
 	// An existing cut can certify its derived rows before private recovery.
 	if db.CommittedRevision() != 0 {
-		if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+		if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 			return nil, err
 		}
 	}

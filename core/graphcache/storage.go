@@ -85,7 +85,8 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 	for _, key := range keys.Contributions {
 		edges[EdgeKey[S]{Tail: key.Tail, Head: key.Head}] = struct{}{}
 		fk := graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: key.Tail, Head: key.Head, ContribID: key.ContribID}
-		if err := storeFloor(rows, batch, generation, fk, c.edgeContributionTombstones[key]); err != nil {
+		floor, _ := c.edgeContributionTombstoneLocked(key)
+		if err := storeFloor(rows, batch, generation, fk, floor); err != nil {
 			return err
 		}
 	}

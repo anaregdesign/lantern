@@ -206,7 +206,7 @@ func restoreStagedVertexCausalUndo[S comparable, T any](
 	c.vertexCausalRejected = u.rejected
 	for key := range u.hlcs {
 		if deadline, retained := u.deadlines[key]; retained {
-			c.vertexTombstoneDeadlines.upsert(key, deadline)
+			c.vertexTombstoneDeadlines.upsert(key, deadline, struct{}{})
 		} else {
 			c.vertexTombstoneDeadlines.remove(key)
 		}

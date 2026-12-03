@@ -26,7 +26,7 @@ type stagedDeleteState struct {
 	}
 	free         []vertexID
 	indexed      []string
-	deadlines    []causalDeadlineEntry[EdgeKey[string]]
+	deadlines    []causalDeadlineEntry[EdgeKey[string], struct{}]
 	positions    map[EdgeKey[string]]int
 	deadlinePeak int
 }
@@ -38,7 +38,7 @@ func captureStagedDeleteState(c *GraphCache[string, string]) stagedDeleteState {
 	}
 	c.mu.RLock()
 	snapshot.Tombstones = c.snapshotTombstonesRLocked(time.Now())
-	deadlineEntries := append([]causalDeadlineEntry[EdgeKey[string]](nil), c.edgeTombstoneDeadlines.entries...)
+	deadlineEntries := append([]causalDeadlineEntry[EdgeKey[string], struct{}](nil), c.edgeTombstoneDeadlines.entries...)
 	deadlinePositions := make(map[EdgeKey[string]]int, len(c.edgeTombstoneDeadlines.positions))
 	for key, position := range c.edgeTombstoneDeadlines.positions {
 		deadlinePositions[key] = position
@@ -467,13 +467,13 @@ func TestStagedIndexedDeadlineJournalMatchesHeapOperations(t *testing.T) {
 	rng := rand.New(rand.NewSource(1115))
 	for _, initial := range []int{0, 1, 5, 64} {
 		t.Run(fmt.Sprintf("initial=%d", initial), func(t *testing.T) {
-			var staged, reference indexedCausalDeadlineHeap[int]
+			var staged, reference indexedCausalDeadlineHeap[int, int]
 			for key := 0; key < initial; key++ {
 				deadline := time.Unix(int64(rng.Intn(1000)+1), 0)
-				staged.upsert(key, deadline)
-				reference.upsert(key, deadline)
+				staged.upsert(key, deadline, key)
+				reference.upsert(key, deadline, key)
 			}
-			originalEntries := append([]causalDeadlineEntry[int](nil), staged.entries...)
+			originalEntries := append([]causalDeadlineEntry[int, int](nil), staged.entries...)
 			var originalPositions map[int]int
 			if staged.positions != nil {
 				originalPositions = make(map[int]int, len(staged.positions))
@@ -482,7 +482,7 @@ func TestStagedIndexedDeadlineJournalMatchesHeapOperations(t *testing.T) {
 				}
 			}
 			originalPeak := staged.peak
-			var journal stagedIndexedDeadlineUndo[int]
+			var journal stagedIndexedDeadlineUndo[int, int]
 			journal.capture(&staged)
 			for step := 0; step < 200; step++ {
 				key := rng.Intn(initial + 30)
@@ -492,7 +492,7 @@ func TestStagedIndexedDeadlineJournalMatchesHeapOperations(t *testing.T) {
 					}
 				} else {
 					deadline := time.Unix(int64(rng.Intn(1000)+1), 0)
-					if got, want := journal.upsert(&staged, key, deadline), reference.upsert(key, deadline); got != want {
+					if got, want := journal.upsert(&staged, key, deadline, step), reference.upsert(key, deadline, step); got != want {
 						t.Fatalf("step %d upsert(%d) = %v, want %v", step, key, got, want)
 					}
 				}

@@ -148,7 +148,7 @@ func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time) error
 		return err
 	}
 	snap, gen := r.cut.snapshot, r.cut.generation
-	if err := verifyVertexDeadlines(ctx, snap, gen, true); err != nil {
+	if err := verifyTombstoneDeadlines(ctx, snap, gen, true); err != nil {
 		return err
 	}
 	for edge, err := range r.Edges(ctx, at) {

@@ -378,7 +378,7 @@ func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, mainten
 	c.shrinkVertexHLCLocked(sweep.vertexHLCBefore)
 	c.vertexTombstoneDeadlines.shrink()
 	c.edgeTombstoneDeadlines.shrink()
-	c.edgeContributionDeadlines.shrink()
+	c.edgeContributionTombstones.shrink()
 	sweep.stats.ZeroRemoved, sweep.stats.DanglingRemoved = sweep.edges+zero, dangling
 	c.gcLastSweep = sweep.stats
 	c.mu.Unlock()
@@ -728,7 +728,11 @@ func (c *GraphCache[S, T]) installExpiryFloorLocked(floor graphstore.FloorExpiry
 	case graphstore.EdgeTombstone:
 		c.clearEdgeTombstoneLocked(key.Tail, key.Head)
 	case graphstore.ContributionTombstone:
-		c.clearEdgeContributionTombstoneLocked(EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID})
+		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: key.ContribID}
+		current, present := c.edgeContributionTombstoneLocked(contribution)
+		if present && current.matchesFloor(floor.Floor) {
+			c.clearEdgeContributionTombstoneLocked(contribution)
+		}
 	}
 }
 

@@ -223,9 +223,9 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 		case graphstore.EdgeTombstone:
 			actual = c.edgeTombstones[EdgeKey[S]{Tail: want.Key.Tail, Head: want.Key.Head}]
 		case graphstore.ContributionTombstone:
-			actual = c.edgeContributionTombstones[EdgeContributionKey[S]{
+			actual, _ = c.edgeContributionTombstoneLocked(EdgeContributionKey[S]{
 				Tail: want.Key.Tail, Head: want.Key.Head, ContribID: ContribID(want.Key.ContribID),
-			}]
+			})
 		default:
 			return false, nil
 		}
@@ -250,9 +250,14 @@ func (c *GraphCache[S, T]) MatchesUniqueReplicationTombstones(
 	if err != nil {
 		return false, err
 	}
-	contributions, err := countLiveSnapshotTombstones(ctx, c.edgeContributionTombstones, now)
-	if err != nil {
-		return false, err
+	var contributions int
+	for _, entry := range c.edgeContributionTombstones.entries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if !entry.deadline.IsZero() && now.Before(entry.deadline) {
+			contributions++
+		}
 	}
 	return wantCount == vertices+edges+contributions, ctx.Err()
 }
@@ -274,7 +279,7 @@ func (c *GraphCache[S, T]) snapshotTombstonesRLocked(now time.Time) TombstoneSna
 	out := TombstoneSnapshot[S]{
 		Vertices:          make([]SnapshotVertexTombstone[S], 0, c.vertexTombstoneCountLocked()),
 		Edges:             make([]SnapshotEdgeTombstone[S], 0, len(c.edgeTombstones)),
-		EdgeContributions: make([]SnapshotEdgeContributionTombstone[S], 0, len(c.edgeContributionTombstones)),
+		EdgeContributions: make([]SnapshotEdgeContributionTombstone[S], 0, c.edgeContributionTombstones.Len()),
 	}
 	if err := c.visitVertexTombstonesLocked(context.Background(), nil, func(key S, tombstone tombstoneEntry) error {
 		if now.Before(tombstone.expiration) {
@@ -290,13 +295,12 @@ func (c *GraphCache[S, T]) snapshotTombstonesRLocked(now time.Time) TombstoneSna
 		}
 		out.Edges = append(out.Edges, SnapshotEdgeTombstone[S]{Tail: key.Tail, Head: key.Head, HLC: tombstone.ts, Expiration: tombstone.expiration})
 	}
-	for key, tombstone := range c.edgeContributionTombstones {
-		if tombstone.expiration.IsZero() || !now.Before(tombstone.expiration) {
-			continue
+	for _, entry := range c.edgeContributionTombstones.entries {
+		if !entry.deadline.IsZero() && now.Before(entry.deadline) {
+			out.EdgeContributions = append(out.EdgeContributions, SnapshotEdgeContributionTombstone[S]{
+				EdgeContributionKey: entry.key, HLC: entry.value, Expiration: entry.deadline,
+			})
 		}
-		out.EdgeContributions = append(out.EdgeContributions, SnapshotEdgeContributionTombstone[S]{
-			EdgeContributionKey: key, HLC: tombstone.ts, Expiration: tombstone.expiration,
-		})
 	}
 	return out
 }

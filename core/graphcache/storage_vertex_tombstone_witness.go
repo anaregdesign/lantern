@@ -65,7 +65,7 @@ func (c *GraphCache[S, T]) releaseSettledVertexTombstoneHeapLocked() {
 	if count != 0 {
 		c.durableVertexTombstones.oldest = c.vertexTombstoneDeadlines.entries[0].deadline
 	}
-	c.vertexTombstoneDeadlines = indexedCausalDeadlineHeap[S]{}
+	c.vertexTombstoneDeadlines = indexedCausalDeadlineHeap[S, struct{}]{}
 }
 
 func (c *GraphCache[S, T]) refreshDurableVertexTombstoneOldestLocked() error {

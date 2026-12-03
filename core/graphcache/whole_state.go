@@ -46,17 +46,14 @@ type graphCacheWholeState[S comparable, T any] struct {
 	vertexTombstoneEdits           map[S]tombstoneEntry
 	vertexDeadlinesOwnMembership   bool
 	edgeTombstones                 map[EdgeKey[S]]tombstoneEntry
-	edgeContributionTombstones     map[EdgeContributionKey[S]]tombstoneEntry
-	vertexDeadlines                indexedCausalDeadlineHeap[S]
+	edgeContributionTombstones     indexedCausalDeadlineHeap[EdgeContributionKey[S], hlc.Timestamp]
+	vertexDeadlines                indexedCausalDeadlineHeap[S, struct{}]
 	durableVertexTombstones        durableVertexTombstoneStats
-	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S]]
-	edgeContributionDeadlines      indexedCausalDeadlineHeap[EdgeContributionKey[S]]
+	edgeDeadlines                  indexedCausalDeadlineHeap[EdgeKey[S], struct{}]
 	vertexDeadlineBytes            uint64
 	edgeDeadlineBytes              uint64
-	edgeContributionDeadlineBytes  uint64
 	edgeContributionTombstoneBytes uint64
 	oldestEdge                     time.Time
-	oldestEdgeContribution         time.Time
 
 	vertexBarriers     map[S]hlc.Timestamp
 	vertexBarrierEdits map[S]hlc.Timestamp
@@ -319,7 +316,7 @@ func (c *GraphCache[S, T]) canInstallSnapshotEdgeBucketLocked(key graphstore.Edg
 	}
 	for id := range sources {
 		contribution := EdgeContributionKey[S]{Tail: key.Tail, Head: key.Head, ContribID: id}
-		if _, retained := c.edgeContributionTombstones[contribution]; retained {
+		if _, retained := c.edgeContributionTombstones.lookup(contribution); retained {
 			return false
 		}
 	}
@@ -487,13 +484,10 @@ func (c *GraphCache[S, T]) wholeStateLocked() graphCacheWholeState[S, T] {
 		vertexDeadlines:                c.vertexTombstoneDeadlines,
 		durableVertexTombstones:        c.durableVertexTombstones,
 		edgeDeadlines:                  c.edgeTombstoneDeadlines,
-		edgeContributionDeadlines:      c.edgeContributionDeadlines,
 		vertexDeadlineBytes:            c.vertexTombstoneDeadlineBytes,
 		edgeDeadlineBytes:              c.edgeTombstoneDeadlineBytes,
-		edgeContributionDeadlineBytes:  c.edgeContributionDeadlineBytes,
 		edgeContributionTombstoneBytes: c.edgeContributionTombstoneBytes,
 		oldestEdge:                     c.oldestEdgeTombstoneDeadline,
-		oldestEdgeContribution:         c.oldestEdgeContributionDeadline,
 
 		vertexBarriers:     c.vertexCausalBarriers,
 		vertexBarrierEdits: c.vertexBarrierEdits,
@@ -534,17 +528,14 @@ func (c *GraphCache[S, T]) installWholeStateLocked(state graphCacheWholeState[S,
 	c.vertexDeadlinesOwnMembership = state.vertexDeadlinesOwnMembership
 	c.edgeTombstones = state.edgeTombstones
 	c.edgeContributionTombstones = state.edgeContributionTombstones
-	c.contributionTombstonesPresent.Store(len(state.edgeContributionTombstones) > 0)
+	c.contributionTombstonesPresent.Store(state.edgeContributionTombstones.Len() > 0)
 	c.vertexTombstoneDeadlines = state.vertexDeadlines
 	c.durableVertexTombstones = state.durableVertexTombstones
 	c.edgeTombstoneDeadlines = state.edgeDeadlines
-	c.edgeContributionDeadlines = state.edgeContributionDeadlines
 	c.vertexTombstoneDeadlineBytes = state.vertexDeadlineBytes
 	c.edgeTombstoneDeadlineBytes = state.edgeDeadlineBytes
-	c.edgeContributionDeadlineBytes = state.edgeContributionDeadlineBytes
 	c.edgeContributionTombstoneBytes = state.edgeContributionTombstoneBytes
 	c.oldestEdgeTombstoneDeadline = state.oldestEdge
-	c.oldestEdgeContributionDeadline = state.oldestEdgeContribution
 
 	c.vertexCausalBarriers = state.vertexBarriers
 	c.vertexBarrierEdits = state.vertexBarrierEdits

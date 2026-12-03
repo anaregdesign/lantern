@@ -480,7 +480,7 @@ func (c *GraphCache[S, T]) materializeVertexFloorsForReplayLocked(ctx context.Co
 	}()
 	var barriers map[S]hlc.Timestamp
 	var tombstones map[S]tombstoneEntry
-	var deadlines indexedCausalDeadlineHeap[S]
+	var deadlines indexedCausalDeadlineHeap[S, struct{}]
 	if needBarriers {
 		barriers = make(map[S]hlc.Timestamp, c.vertexBarrierCount)
 		if err := c.visitVertexBarriersLocked(ctx, view, func(key S, stamp hlc.Timestamp) error {
@@ -498,7 +498,7 @@ func (c *GraphCache[S, T]) materializeVertexFloorsForReplayLocked(ctx context.Co
 		if err := c.visitVertexTombstonesLocked(ctx, view, func(key S, marker tombstoneEntry) error {
 			tombstones[key] = marker
 			if c.durableVertexTombstones.active {
-				deadlines.upsert(key, marker.expiration)
+				deadlines.upsert(key, marker.expiration, struct{}{})
 			}
 			return nil
 		}); err != nil {

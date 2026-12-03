@@ -167,13 +167,14 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	cursor := &plan.next
 	family := expiryFamilies[cursor.family]
 	plan.family = family
-	if family == byte(VertexTombstone) {
-		ready, err := vertexDeadlineReady(ctx, snap, cursor.generation)
+	if id, indexed := deadlineIndexForPrimary(family); indexed {
+		index := tombstoneDeadlineIndexes[id]
+		ready, err := index.ready(ctx, snap, cursor.generation)
 		if err != nil {
 			return err
 		}
 		if ready {
-			return discoverVertexDeadlineRows(ctx, snap, now, plan)
+			return index.discover(ctx, snap, now, plan)
 		}
 	}
 	prefix, err := rowcodec.FamilyPrefix(cursor.generation, family)

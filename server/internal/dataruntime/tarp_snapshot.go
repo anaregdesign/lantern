@@ -276,7 +276,7 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
-	if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 		return nil, err
 	}
 	var compareGraph, rebuildProjection bool
@@ -838,7 +838,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
-		if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
 		verifiedNative := item.capture.GraphSource != nil
@@ -871,7 +871,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
-		if err := target.BuildVertexTombstoneDeadlines(ctx); err != nil {
+		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
 	}

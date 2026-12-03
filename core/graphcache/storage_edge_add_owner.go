@@ -438,9 +438,10 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		if err != nil {
 			return nil, err
 		}
-		if pending.created && (floorFound || c.edgeContributionTombstones[EdgeContributionKey[S]{
+		_, retainedContribution := c.edgeContributionTombstones.lookup(EdgeContributionKey[S]{
 			Tail: key.Tail, Head: key.Head, ContribID: item.ContribID,
-		}].ts != (hlc.Timestamp{})) {
+		})
+		if pending.created && (floorFound || retainedContribution) {
 			return nil, nil
 		}
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}

@@ -21,6 +21,8 @@ The process budget counts base state, all live and retiring Tarp and Lantern cac
 
 Expiry and compaction use the physical store, with [expiry discovery and writer-side revalidation](../core/graphstore/expiry.go) on separate cuts. Recovery may use disk-backed, rewindable staging. The [bounded row sorter](../core/graphstore/internal/rowrun/sorter.go) caps one in-memory run by count and bytes, with progress for a valid large row. Scratch volume, merge work and file descriptors need separate accounting. Use the selected physical generation and a verified cut as the common authority through cleanup.
 
+Contribution D4 keeps its HLC and deadline in the same applied index entry. Production GraphStore discovers due Contribution floors through a certified ordered projection. The writer checks the exact primary row on its current cut and co-publishes changes to both records. Startup and native Snapshot selection verify the projection in both directions. An already-pinned view keeps its own primary and deadline rows. Standalone GraphStore cuts created without a projection can still use the primary-row expiry scan.
+
 ## Derived and transient state
 
 | State | Current owner and bound | Lifetime and remaining work |

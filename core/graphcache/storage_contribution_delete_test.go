@@ -109,7 +109,7 @@ func TestStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T) {
 		t.Fatalf("staged rejection = %v", err)
 	}
 	failed.Abort()
-	if failed.stage.stored != nil || c.edges.bucket(pair.Tail, pair.Head) != before || len(c.edgeContributionTombstones) != 0 {
+	if failed.stage.stored != nil || c.edges.bucket(pair.Tail, pair.Head) != before || c.edgeContributionTombstones.Len() != 0 {
 		t.Fatal("aborted contribution Delete changed the cache")
 	}
 	committed := prepare()

@@ -113,7 +113,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		return false
 	}
 	w.bytes += cost
-	w.graph = w.graph || key[0] == rowcodec.GraphDomain || key[9] == vertexTombstoneRevisionFamily
+	w.graph = w.graph || key[0] == rowcodec.GraphDomain || (key[9] == vertexTombstoneRevisionFamily || key[9] == contributionTombstoneRevisionFamily)
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
@@ -236,9 +236,12 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	}
 	defer func() { _ = snap.Close() }()
 	if g.graphSeal != generationGraphVerified {
-		if err := verifyVertexDeadlines(ctx, snap, g.id, true); err != nil {
+		if err := verifyTombstoneDeadlines(ctx, snap, g.id, true); err != nil {
 			return err
 		}
+	}
+	if err := verifySelectedContributionDeadlines(ctx, snap, db.head.active, g.id); err != nil {
+		return err
 	}
 	if validate != nil {
 		if err := validate(db.head.active, g.id, snap); err != nil {

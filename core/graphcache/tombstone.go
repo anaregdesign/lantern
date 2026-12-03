@@ -523,15 +523,17 @@ func (c *GraphCache[S, T]) sweepExpiredTombstonesLocked(now time.Time) {
 			c.clearEdgeTombstoneLocked(k.Tail, k.Head)
 		}
 	}
-	for k, t := range c.edgeContributionTombstones {
-		if !t.expiration.IsZero() && !now.Before(t.expiration) {
-			if c.storage != nil {
-				c.storage.pending.floors = append(c.storage.pending.floors, graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: k.Tail, Head: k.Head, ContribID: k.ContribID})
-			}
-			c.clearEdgeContributionTombstoneLocked(k)
+	for c.edgeContributionTombstones.Len() > 0 {
+		first := c.edgeContributionTombstones.entries[0]
+		if first.deadline.IsZero() || now.Before(first.deadline) {
+			break
 		}
+		if c.storage != nil {
+			c.storage.pending.floors = append(c.storage.pending.floors, contributionDeleteFloor(first.key))
+		}
+		c.clearEdgeContributionTombstoneLocked(first.key)
 	}
 	c.edgeTombstoneDeadlines.shrink()
-	c.edgeContributionDeadlines.shrink()
+	c.edgeContributionTombstones.shrink()
 	c.vertexTombstoneDeadlines.shrink()
 }

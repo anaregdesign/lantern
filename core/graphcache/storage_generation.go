@@ -144,12 +144,13 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 			chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: k.Tail, Head: k.Head}, graphstore.Floor{HLC: t.ts, Expiration: t.expiration}))
 		}
 	}
-	for k, t := range c.edgeContributionTombstones {
+	for _, entry := range c.edgeContributionTombstones.entries {
 		if chunk.Err() != nil {
 			return chunk.Err()
 		}
-		if t.expiration.After(now) {
-			chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.ContributionTombstone, Tail: k.Tail, Head: k.Head, ContribID: k.ContribID}, graphstore.Floor{HLC: t.ts, Expiration: t.expiration}))
+		if entry.deadline.After(now) {
+			key := contributionDeleteFloor(entry.key)
+			chunk.Check(rows.PutFloor(chunk, g, key, graphstore.Floor{HLC: entry.value, Expiration: entry.deadline}))
 		}
 	}
 	if err := c.StorageError(); err != nil {
