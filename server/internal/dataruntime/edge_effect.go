@@ -323,7 +323,7 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 			for _, item := range items {
 				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
 			}
-			if s.canStageDisjointEdgeEndpointsLocked(endpoints) || s.canStageEdgePutWithSharedEndpointsLocked(items, endpoints, strict) {
+			if s.canStageDisjointEdgeEndpointsLocked(endpoints) || s.canStageEdgePutWithSharedEndpointsLocked(items, endpoints) {
 				return graph.PutEdgesCapturingStorageEffectsWithPendingOwners(ctx, items, ts, admission, strict)
 			}
 		}
@@ -337,14 +337,14 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 }
 
 // A Put can borrow shared endpoint rows when the tracked owners preserve
-// them. An implicit peer Put also needs the existing physical incidence.
+// them. An implicit Put also needs the existing physical incidence.
 // Accepted Edge pairs scope every Source identity in either case.
-func (s *Executor) canStageEdgePutWithSharedEndpointsLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}, strict bool) bool {
+func (s *Executor) canStageEdgePutWithSharedEndpointsLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) bool {
 	if len(items) == 0 {
 		return false
 	}
 	protected := items[0].NoEndpointCreation
-	if !protected && strict || slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation != protected }) {
+	if slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation != protected }) {
 		return false
 	}
 	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(items))

@@ -5141,7 +5141,7 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 	for _, tc := range []struct {
 		name                                                                 string
 		peerPut, protected, repairOwnerFirst, changedPayload, sharedEndpoint bool
-		expired, newHeader                                                   bool
+		expired, newHeader, reply                                            bool
 	}{
 		{name: "local Put repairs first"},
 		{name: "peer Put repairs first", peerPut: true},
@@ -5155,6 +5155,11 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 		{name: "shared endpoint Add repairs before ordinary Put", peerPut: true, sharedEndpoint: true, repairOwnerFirst: true},
 		{name: "ordinary peer expiry revival repairs first", peerPut: true, sharedEndpoint: true, expired: true},
 		{name: "ordinary peer expiry revival repairs second", peerPut: true, sharedEndpoint: true, expired: true, repairOwnerFirst: true},
+		{name: "ordinary local shared endpoint Put repairs first", sharedEndpoint: true},
+		{name: "ordinary local shared endpoint Put repairs second", sharedEndpoint: true, repairOwnerFirst: true},
+		{name: "ordinary local shared endpoint expiry revival repairs first", sharedEndpoint: true, expired: true},
+		{name: "ordinary local shared endpoint expiry revival repairs second", sharedEndpoint: true, expired: true, repairOwnerFirst: true},
+		{name: "ordinary local shared endpoint reply", sharedEndpoint: true, reply: true},
 		{name: "shared endpoint new pending Add header stays outside ordinary scope", peerPut: true, sharedEndpoint: true, newHeader: true},
 	} {
 		run := func(t *testing.T) {
@@ -5197,20 +5202,17 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 					endpoints := map[string]struct{}{put.Tail: {}, put.Head: {}}
 					candidate := []graphcache.EdgeItem[string]{{Tail: put.Tail, Head: put.Head, NoEndpointCreation: tc.protected}}
 					if executor.canStageDisjointEdgeEndpointsLocked(endpoints) ||
-						executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints, false) == tc.newHeader {
+						executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints) == tc.newHeader {
 						t.Fatal("shared endpoint scope did not match the original Add's physical incidence")
-					}
-					if !tc.protected && executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints, true) {
-						t.Fatal("the ordinary peer scope admitted a local Put")
 					}
 					if executor.canStageEdgePutWithSharedEndpointsLocked([]graphcache.EdgeItem[string]{{
 						Tail: queued.Tail, Head: queued.Head, NoEndpointCreation: tc.protected,
-					}}, map[string]struct{}{queued.Tail: {}, queued.Head: {}}, false) {
+					}}, map[string]struct{}{queued.Tail: {}, queued.Head: {}}) {
 						t.Fatal("shared endpoint proof admitted the Edge and Sources of the pending Add")
 					}
 					tracked := executor.pendingGraphOwners[origin]
 					delete(executor.pendingGraphOwners, origin)
-					admitted := executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints, false)
+					admitted := executor.canStageEdgePutWithSharedEndpointsLocked(candidate, endpoints)
 					executor.pendingGraphOwners[origin] = tracked
 					if admitted {
 						t.Fatal("applied owner without tracked WAL evidence qualified the shared proof")
@@ -5240,6 +5242,33 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				time.Sleep(time.Minute)
 			}
 			write := &pb.Edge{Tail: vertex.Key, Head: "fresh", Weight: 7, Expiration: timestamppb.New(time.Now().Add(10 * time.Minute))}
+			local := executor.LocalSeq(runtime.NodeID())
+			if !tc.peerPut && tc.sharedEndpoint {
+				limits := executor.capacityLimits()
+				_, edges := runtime.graph.CapacityFootprint()
+				executor.WithCapacityLimits(CapacityLimits{MaxEdges: edges})
+				_, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: write})
+				executor.WithCapacityLimits(limits)
+				if connect.CodeOf(err) != connect.CodeResourceExhausted || executor.LocalSeq(runtime.NodeID()) != local ||
+					runtime.GraphStore().CommittedRevision() != prior.Revision || executor.pendingLocalMutation != nil {
+					t.Fatalf("local Edge capacity did not refuse before assigning an owner: %v", err)
+				}
+			}
+			if tc.reply {
+				got, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: write})
+				if err != nil || got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || executor.LocalSeq(runtime.NodeID()) != local+1 ||
+					requireCommittedOriginSequence(t, executor, origin) != 0 {
+					t.Fatalf("ordinary local shared-endpoint Put = %v/%v", got, err)
+				}
+				if err := executor.ApplyMutation(ctx, owner); err != nil || requireCommittedOriginSequence(t, executor, origin) != 1 {
+					t.Fatalf("repair held Add after successful Put = %v", err)
+				}
+				edge, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: write.Tail, Head: write.Head})
+				if err != nil || !proto.Equal(edge.GetEdge(), write) {
+					t.Fatalf("selected ordinary Edge = %v/%v", edge, err)
+				}
+				return
+			}
 			peer := proto.CloneOf(write)
 			peer.Tail, peer.Head = put.Tail, put.Head
 			mutation := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putOrigin[:], Seq: 1, Hlc: newHLC(stamp+1, putOrigin),
@@ -5265,7 +5294,6 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				}
 				return refusal
 			}
-			local := executor.LocalSeq(runtime.NodeID())
 			err = apply()
 			runtime.tarp.stage = stage
 			if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != prior.Revision || executor.publicationFaultCount != 2 {
@@ -5316,8 +5344,12 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			}
 			if tc.repairOwnerFirst {
 				repairAdd()
-				if requireCommittedOriginSequence(t, executor, putOrigin) != 0 {
-					t.Fatal("repairing the unrelated Add advanced the retained Put")
+				if tc.peerPut {
+					if requireCommittedOriginSequence(t, executor, putOrigin) != 0 {
+						t.Fatal("repairing the Add advanced the retained peer Put")
+					}
+				} else if executor.LocalSeq(runtime.NodeID()) != local || executor.pendingLocalMutation != original {
+					t.Fatal("repairing the Add advanced or replaced the retained local Put")
 				}
 				repairPut()
 			} else {
