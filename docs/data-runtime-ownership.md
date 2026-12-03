@@ -168,6 +168,13 @@ Dense durable Receipt archive capture borrows one certified pin for Graph,
 Receipt and Origin rows. Its Graph frames include retained Edge floors and
 the barriers derived from expired Put rows.
 
+The namespaced Receipt provider certifies the same selected durable Edge
+topology while qualifying its Vertex attachment headers. Graph certification
+precedes the initial Receipt clock write and the relay trim. Ordinary and
+Receipt-backed writes retain only the affected ownership evidence, and a native
+selection can carry the topology witness into the replacement generation while
+admitted readers finish on their old cuts.
+
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
 use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as
