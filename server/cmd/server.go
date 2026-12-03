@@ -232,7 +232,7 @@ func newLanternService(
 			},
 			MaxResults: trc.MaxResults,
 		}).
-		WithHotPathMetrics(dm).
+		WithHotPathMetrics(provider.ExecutorObservations{DomainMetrics: dm}).
 		WithLogger(logger).
 		WithStatusInfo(dataruntime.StatusInfo{
 			Version:            obs.Version,

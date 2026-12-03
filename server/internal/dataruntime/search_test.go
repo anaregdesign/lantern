@@ -12,8 +12,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestSearchVertices_TerminalObservationExactlyOnce(t *testing.T) {
@@ -747,45 +745,6 @@ func TestSearchVertices_CancelsInFlightBackend(t *testing.T) {
 	cancel()
 	if err := <-done; connect.CodeOf(err) != connect.CodeCanceled {
 		t.Fatalf("error = %v, want Canceled", err)
-	}
-}
-
-func TestSearchVertices_RecordsBoundedTraceWork(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer func() { _ = provider.Shutdown(context.Background()) }()
-	ctx, span := provider.Tracer("test").Start(context.Background(), "search")
-	fb := newFakeBackend()
-	fb.searchContextFn = func(context.Context) ([]search.Result[string], search.Stats, error) {
-		return nil, search.Stats{QueryTerms: 2, DictionaryVisits: 3, PostingVisits: 5, PositionVisits: 7, CandidateVisits: 11, CandidateSkips: 4}, nil
-	}
-	svc := NewExecutor(fb).WithSearchLimits(SearchLimits{Enabled: true, DefaultLimit: 10, MaxLimit: 100})
-	if _, err := svc.SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "alpha beta"}); err != nil {
-		t.Fatalf("SearchVertices: %v", err)
-	}
-	span.End()
-
-	ended := recorder.Ended()
-	if len(ended) != 1 {
-		t.Fatalf("ended spans = %d, want 1", len(ended))
-	}
-	attrs := map[string]any{}
-	for _, attr := range ended[0].Attributes() {
-		attrs[string(attr.Key)] = attr.Value.AsInterface()
-	}
-	for key, want := range map[string]any{
-		"lantern.search.outcome":           "ok",
-		"lantern.search.reason":            "no_hits",
-		"lantern.search.query_terms":       int64(2),
-		"lantern.search.dictionary_visits": int64(3),
-		"lantern.search.posting_visits":    int64(5),
-		"lantern.search.position_visits":   int64(7),
-		"lantern.search.candidate_visits":  int64(11),
-		"lantern.search.candidate_skips":   int64(4),
-	} {
-		if got := attrs[key]; got != want {
-			t.Errorf("attribute %s = %#v, want %#v", key, got, want)
-		}
 	}
 }
 

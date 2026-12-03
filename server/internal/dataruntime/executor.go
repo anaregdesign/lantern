@@ -148,16 +148,15 @@ type Executor struct {
 }
 
 // HotPathMetrics is the narrow observability surface consumed by the
-// hot-path handlers (#220). Implemented by *server/metrics.DomainMetrics in
-// production; tests can install a fake to assert per-RPC instrumentation
-// fires.
+// hot-path handlers (#220). The serving provider binds the observation
+// sinks. Tests can install a fake to assert per-RPC instrumentation.
 //
 // Implementations must be safe for concurrent use.
 type HotPathMetrics interface {
 	OnIlluminate(algorithm, reduction, objective, weighting string, visitedVertices, visitedEdges int, traversal, optimize time.Duration)
 	OnIlluminateResult(algorithm, reduction, objective, weighting, phase, code string)
 	OnScan(op string, results int, duration time.Duration)
-	OnSearchExecution(observation SearchObservation)
+	OnSearchExecution(ctx context.Context, observation SearchObservation)
 	OnBatch(op string, size int)
 	OnGetVertices(hits, misses int)
 	OnGetEdges(hits, misses int)
@@ -170,12 +169,12 @@ func (noopHotPathMetrics) OnIlluminate(string, string, string, string, int, int,
 }
 func (noopHotPathMetrics) OnIlluminateResult(string, string, string, string, string, string) {
 }
-func (noopHotPathMetrics) OnScan(string, int, time.Duration)   {}
-func (noopHotPathMetrics) OnSearchExecution(SearchObservation) {}
-func (noopHotPathMetrics) OnBatch(string, int)                 {}
-func (noopHotPathMetrics) OnGetVertices(int, int)              {}
-func (noopHotPathMetrics) OnGetEdges(int, int)                 {}
-func (noopHotPathMetrics) OnEdgeContribDeduped(int)            {}
+func (noopHotPathMetrics) OnScan(string, int, time.Duration)                    {}
+func (noopHotPathMetrics) OnSearchExecution(context.Context, SearchObservation) {}
+func (noopHotPathMetrics) OnBatch(string, int)                                  {}
+func (noopHotPathMetrics) OnGetVertices(int, int)                               {}
+func (noopHotPathMetrics) OnGetEdges(int, int)                                  {}
+func (noopHotPathMetrics) OnEdgeContribDeduped(int)                             {}
 
 // ScanLimits caps the per-call pagination knobs for the prefix RPCs. It is
 // a value type. The Server composition derives it from provider.ScanConfig;

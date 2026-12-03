@@ -263,7 +263,7 @@ func (m *wireSearchMetrics) OnIlluminate(string, string, string, string, int, in
 func (m *wireSearchMetrics) OnIlluminateResult(string, string, string, string, string, string) {
 }
 func (m *wireSearchMetrics) OnScan(string, int, time.Duration) {}
-func (m *wireSearchMetrics) OnSearchExecution(observation service.SearchObservation) {
+func (m *wireSearchMetrics) OnSearchExecution(_ context.Context, observation service.SearchObservation) {
 	m.executions <- observation
 }
 func (m *wireSearchMetrics) OnBatch(string, int)      {}
@@ -674,7 +674,7 @@ func TestSearchVertices_TerminalMetricsOverRealH2C(t *testing.T) {
 	}
 	svc := service.NewLanternService(cache).WithSearchLimits(service.SearchLimits{
 		Enabled: true, PositionsEnabled: true, DefaultLimit: 10, MaxLimit: 100,
-	}).WithHotPathMetrics(m)
+	}).WithHotPathMetrics(provider.ExecutorObservations{DomainMetrics: m})
 	srv := newConnectTestServer(t, svc, nil)
 	c := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)
 	scrape := httptest.NewServer(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))

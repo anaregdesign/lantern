@@ -2596,7 +2596,7 @@ func (f *fakeHotPathMetrics) OnIlluminateResult(algorithm, reduction, objective,
 func (f *fakeHotPathMetrics) OnScan(op string, results int, d time.Duration) {
 	f.scan = append(f.scan, scanObs{op, results, d})
 }
-func (f *fakeHotPathMetrics) OnSearchExecution(observation SearchObservation) {
+func (f *fakeHotPathMetrics) OnSearchExecution(_ context.Context, observation SearchObservation) {
 	f.searchExecution = append(f.searchExecution, observation)
 }
 func (f *fakeHotPathMetrics) OnBatch(op string, size int) {

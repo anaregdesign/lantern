@@ -31,7 +31,7 @@ func TestMCP_TraversalFamilies_EndToEnd(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := metrics.New(reg, metrics.Options{SampleInterval: time.Hour})
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	svc := service.NewLanternService(cache).WithHotPathMetrics(m)
+	svc := service.NewLanternService(cache).WithHotPathMetrics(provider.ExecutorObservations{DomainMetrics: m})
 	val := provider.NewValidationInterceptor(defaultIntegrationValidationLimits())
 	connectSrv := newConnectTestServer(t, svc, nil, val.ConnectInterceptor())
 	lan := newConnectClientFor(t, connectSrv.url)

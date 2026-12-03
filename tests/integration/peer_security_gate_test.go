@@ -328,12 +328,12 @@ func (*peerApplyObservation) OnIlluminate(string, string, string, string, int, i
 }
 func (*peerApplyObservation) OnIlluminateResult(string, string, string, string, string, string) {
 }
-func (*peerApplyObservation) OnScan(string, int, time.Duration)           {}
-func (*peerApplyObservation) OnSearchExecution(service.SearchObservation) {}
-func (*peerApplyObservation) OnBatch(string, int)                         {}
-func (*peerApplyObservation) OnGetVertices(int, int)                      {}
-func (*peerApplyObservation) OnGetEdges(int, int)                         {}
-func (*peerApplyObservation) OnEdgeContribDeduped(int)                    {}
+func (*peerApplyObservation) OnScan(string, int, time.Duration)                            {}
+func (*peerApplyObservation) OnSearchExecution(context.Context, service.SearchObservation) {}
+func (*peerApplyObservation) OnBatch(string, int)                                          {}
+func (*peerApplyObservation) OnGetVertices(int, int)                                       {}
+func (*peerApplyObservation) OnGetEdges(int, int)                                          {}
+func (*peerApplyObservation) OnEdgeContribDeduped(int)                                     {}
 
 type peerHeldApply struct {
 	*service.LanternService
