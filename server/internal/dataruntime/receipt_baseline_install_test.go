@@ -475,7 +475,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, oldRetired, err := oldTable.capture(t.Context(), false)
+		oldRetired, err := oldTable.captureRetired(t.Context())
 		if err != nil || !reflect.DeepEqual(oldRetired, local) ||
 			oldTable.cut.baselineDigest != oldDigest || oldTable.cut.endpoint != oldEndpoint {
 			t.Fatalf("old pin changed to %+v, %v", oldRetired, err)

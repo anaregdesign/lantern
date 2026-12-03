@@ -402,15 +402,33 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 }
 
 // readTarpReceiptStartupState certifies both ledger families before attaching
-// the Store's clock sink. Only active admission state is returned for restore.
+// the Store's clock sink. It keeps active admission rows, and checks retired
+// evidence in ID order using only the current epoch's bounded identity keys.
 func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config) (tarpReceiptCut, mutationreceipt.Snapshot, error) {
 	t, err := openTarpReceiptTable(ctx, gen, snap, policy)
 	if err != nil {
 		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
 	}
-	active, retired, err := t.capture(ctx, true)
+	retiredConfig, _, err := retiredCatalogConfig(policy, t.cut.highWater)
 	if err != nil {
 		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
 	}
-	return t.cut, active, validateTarpRetiredReceiptState(policy, retired)
+	retired, err := mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
+	if err != nil {
+		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
+	}
+	active := mutationreceipt.Snapshot{
+		Version: 1, Epoch: t.cut.epoch, PolicyFingerprint: t.cut.policy, ClockHighWaterMillis: t.cut.highWater,
+	}
+	_, err = t.scan(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
+		if epoch != t.cut.epoch {
+			return retired.Add(tarpRetiredEpochPolicy(t.policies[epoch]), receipt)
+		}
+		active.Receipts = append(active.Receipts, receipt)
+		return nil
+	})
+	if err != nil {
+		return tarpReceiptCut{}, mutationreceipt.Snapshot{}, err
+	}
+	return t.cut, active, nil
 }

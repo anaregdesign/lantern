@@ -159,31 +159,38 @@ func (t *tarpReceiptTable) scan(ctx context.Context, visit func(mutationreceipt.
 	return counts, ctx.Err()
 }
 
-func (t *tarpReceiptTable) capture(ctx context.Context, includeActive bool) (mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {
-	active := mutationreceipt.Snapshot{Version: 1, Epoch: t.cut.epoch, PolicyFingerprint: t.cut.policy, ClockHighWaterMillis: t.cut.highWater}
+func tarpRetiredEpochPolicy(config mutationreceipt.Config) mutationreceipt.RetiredEpochPolicy {
+	return mutationreceipt.RetiredEpochPolicy{
+		Epoch: config.Epoch, Retention: config.Retention, MaxEntries: config.MaxEntries, MaxBytes: config.MaxBytes,
+	}
+}
+
+func (t *tarpReceiptTable) captureRetired(ctx context.Context) (mutationreceipt.RetiredCatalogSnapshot, error) {
 	retired := mutationreceipt.RetiredCatalogSnapshot{Version: 1, ClockHighWaterMillis: t.cut.highWater}
 	members := make(map[mutationreceipt.Epoch]*mutationreceipt.RetiredEpochSnapshot)
 	for _, epoch := range t.retired {
 		cfg := t.policies[epoch]
 		validator, err := mutationreceipt.New(cfg)
 		if err != nil {
-			return active, retired, err
+			return retired, err
 		}
-		members[epoch] = &mutationreceipt.RetiredEpochSnapshot{Policy: mutationreceipt.RetiredEpochPolicy{Epoch: epoch, Retention: cfg.Retention, MaxEntries: cfg.MaxEntries, MaxBytes: cfg.MaxBytes}, State: mutationreceipt.Snapshot{Version: 1, Epoch: epoch, PolicyFingerprint: validator.PolicyFingerprint(), ClockHighWaterMillis: t.cut.highWater}}
+		members[epoch] = &mutationreceipt.RetiredEpochSnapshot{
+			Policy: tarpRetiredEpochPolicy(cfg),
+			State: mutationreceipt.Snapshot{
+				Version: 1, Epoch: epoch, PolicyFingerprint: validator.PolicyFingerprint(),
+				ClockHighWaterMillis: t.cut.highWater,
+			},
+		}
 	}
 	_, err := t.scan(ctx, func(epoch mutationreceipt.Epoch, receipt mutationreceipt.Receipt) error {
-		if epoch == t.cut.epoch {
-			if includeActive {
-				active.Receipts = append(active.Receipts, receipt)
-			}
-		} else {
+		if epoch != t.cut.epoch {
 			m := members[epoch]
 			m.State.Receipts = append(m.State.Receipts, receipt)
 		}
 		return nil
 	})
 	if err != nil {
-		return active, retired, err
+		return retired, err
 	}
 	for _, e := range t.retired {
 		m := members[e]
@@ -191,7 +198,7 @@ func (t *tarpReceiptTable) capture(ctx context.Context, includeActive bool) (mut
 			retired.Epochs = append(retired.Epochs, *m)
 		}
 	}
-	return active, retired, nil
+	return retired, nil
 }
 
 // tarpReceiptIdentity binds the checked witnesses to the selected baseline.
@@ -228,7 +235,7 @@ func (r *tarpRelay) captureRetiredReceiptState(ctx context.Context, runtime *rec
 		if err != nil {
 			return err
 		}
-		_, retired, err = table.capture(ctx, false)
+		retired, err = table.captureRetired(ctx)
 		if err != nil {
 			return err
 		}

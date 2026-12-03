@@ -211,7 +211,7 @@ func inspectSnapshot(config Config, state Snapshot, restore bool) (*Store, error
 		if i != 0 && bytes.Compare(state.Receipts[i-1].ID[:], receipt.ID[:]) >= 0 {
 			return nil, ErrInvalidSnapshot
 		}
-		if err := s.validateSnapshotReceipt(receipt, state.ClockHighWaterMillis); err != nil {
+		if err := validateSnapshotReceipt(receipt, s.epoch, s.retentionMS, state.ClockHighWaterMillis); err != nil {
 			return nil, err
 		}
 		cost := receipt.cost()
@@ -245,30 +245,52 @@ func (s *Store) restoreSnapshotReceipt(receipt Receipt, cost uint64) {
 	s.bytes += cost
 }
 
+type snapshotGroupPosition struct {
+	group GroupID
+	index uint32
+}
+
+type snapshotRelationships struct {
+	groupCounts   map[GroupID]uint32
+	positions     map[snapshotGroupPosition]struct{}
+	contributions map[ContribID]struct{}
+}
+
+func newSnapshotRelationships() snapshotRelationships {
+	return snapshotRelationships{
+		groupCounts: make(map[GroupID]uint32), positions: make(map[snapshotGroupPosition]struct{}),
+		contributions: make(map[ContribID]struct{}),
+	}
+}
+
+func (r snapshotRelationships) add(receipt Receipt) error {
+	if receipt.Count == 0 || receipt.Index >= receipt.Count {
+		return ErrInvalidSnapshot
+	}
+	if receipt.HasContrib {
+		if _, exists := r.contributions[receipt.ContribID]; exists {
+			return ErrInvalidSnapshot
+		}
+		r.contributions[receipt.ContribID] = struct{}{}
+	}
+	if count, exists := r.groupCounts[receipt.Group]; exists && count != receipt.Count {
+		return ErrInvalidSnapshot
+	}
+	r.groupCounts[receipt.Group] = receipt.Count
+	position := snapshotGroupPosition{group: receipt.Group, index: receipt.Index}
+	if _, duplicate := r.positions[position]; duplicate {
+		return ErrInvalidSnapshot
+	}
+	r.positions[position] = struct{}{}
+	return nil
+}
+
 func validateSnapshotRelationships(receipts []Receipt) error {
-	seenContributions := make(map[ContribID]struct{})
-	seenGroups := make(map[GroupID]*groupReceiptRows)
+	relationships := newSnapshotRelationships()
 	for _, receipt := range receipts {
-		if receipt.Count == 0 || receipt.Index >= receipt.Count {
-			return ErrInvalidSnapshot
+		if err := relationships.add(receipt); err != nil {
+			return err
 		}
-		if receipt.HasContrib {
-			if _, exists := seenContributions[receipt.ContribID]; exists {
-				return ErrInvalidSnapshot
-			}
-			seenContributions[receipt.ContribID] = struct{}{}
-		}
-		group := seenGroups[receipt.Group]
-		if group == nil {
-			group = newGroupReceiptRows(receipt.Count, 0)
-			seenGroups[receipt.Group] = group
-		} else if group.count != receipt.Count {
-			return ErrInvalidSnapshot
-		}
-		if _, duplicate := group.get(receipt.Index); duplicate {
-			return ErrInvalidSnapshot
-		}
-		group.put(receipt.Index, receipt.ID)
 	}
 	return nil
 }
@@ -379,10 +401,10 @@ func validateRetainedReceiptDominance(candidate, current map[ID]Receipt, effecti
 	return nil
 }
 
-func (s *Store) validateSnapshotReceipt(receipt Receipt, snapshotHighWater int64) error {
+func validateSnapshotReceipt(receipt Receipt, expectedEpoch Epoch, retentionMS, snapshotHighWater int64) error {
 	item := receipt.Intent
 	epoch, issued, err := item.ID.parts()
-	if err != nil || epoch != s.epoch || issued > math.MaxInt64-s.retentionMS ||
+	if err != nil || epoch != expectedEpoch || issued > math.MaxInt64-retentionMS ||
 		tooFarFuture(issued, snapshotHighWater) ||
 		item.Group == (GroupID{}) || item.Count == 0 || item.Index >= item.Count ||
 		item.Kind < PutVertex || item.Kind > CreateEdge || !item.Resource.valid(item.Kind) ||
@@ -390,7 +412,7 @@ func (s *Store) validateSnapshotReceipt(receipt Receipt, snapshotHighWater int64
 		(item.HasContrib && item.ContribID == (ContribID{})) ||
 		(!item.HasContrib && item.ContribID != (ContribID{})) ||
 		(item.Kind == DeleteEdgeContribution && !validEdgeContributionDeleteResult(receipt.Result)) || (item.Kind == CreateEdge && !validCreateEdgeResult(receipt.Result)) || !validLifecycleReduction(receipt) ||
-		receipt.DeadlineMillis != issued+s.retentionMS ||
+		receipt.DeadlineMillis != issued+retentionMS ||
 		receipt.DeadlineMillis <= snapshotHighWater {
 		return ErrInvalidSnapshot
 	}

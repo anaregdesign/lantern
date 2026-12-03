@@ -289,6 +289,70 @@ func TestTarpReceiptRetiredWitnessCorruptionRejectsCaptureAndRestart(t *testing.
 	}
 }
 
+func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		conflictContribution bool
+	}{
+		{name: "group position"},
+		{name: "contribution owner", conflictContribution: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+			image := newReceiptBaselineTestImage(t, config)
+			highWater := image.capture.Receipts.ClockHighWaterMillis
+			retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x53)
+			member := &retired.Epochs[0]
+			row := &member.State.Receipts[0]
+			if tc.conflictContribution {
+				row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, mutationreceipt.ContribID{0x53}
+				row.Result = []byte{0x3f, 0x80, 0, 0}
+			}
+			setReceiptBaselineTestRetired(&image, retired)
+			config.BaselineCodec = image.codec
+			runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+			if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
+				t.Fatal(err)
+			}
+			duplicate := *row
+			duplicate.ID = receiptOperationID(t, member.Policy.Epoch, time.UnixMilli(highWater), 0x54)
+			if tc.conflictContribution {
+				duplicate.Group = mutationreceipt.GroupID{0x54}
+			}
+			err := runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				cut, err := readTarpReceiptCut(view, gen)
+				if err != nil {
+					return err
+				}
+				raw, err := encodeTarpReceipt(duplicate)
+				if err != nil {
+					return err
+				}
+				// The row and witness are internally consistent. Only the
+				// relationship with a different committed ID is invalid.
+				identity := append(append([]byte(nil), member.Policy.Epoch[:]...), duplicate.ID[:]...)
+				cut.addRetired(tarpRetiredRow, identity, raw)
+				batch.Put(append(tarpServiceKey(gen, tarpRetiredRow), identity...), raw)
+				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenReceiptDatabase(t.Context(), config, false)
+			if reopened != nil {
+				_ = reopened.Close()
+			}
+			if reopened != nil || !errors.Is(err, mutationreceipt.ErrInvalidSnapshot) {
+				t.Fatalf("restart with conflicting retired evidence = %v, %v", reopened, err)
+			}
+		})
+	}
+}
+
 func TestTarpReceiptRestartPreservesAcceptedRemoteClockFloor(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	config := durableRuntimeTestConfig("")

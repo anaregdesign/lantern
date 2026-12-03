@@ -119,9 +119,9 @@ func RetiredCatalogSnapshotFromActive(
 // NewRetiredCatalog returns an empty catalog. Retired evidence is installed
 // only by constructing a new catalog from a complete validated snapshot.
 func NewRetiredCatalog(config RetiredCatalogConfig) (*RetiredCatalog, error) {
-	highWaterMS, err := retiredCatalogClockMillis(config.ClockHighWater)
-	if config.ActiveEpoch == (Epoch{}) || config.MaxEntries <= 0 || config.MaxBytes == 0 || err != nil {
-		return nil, ErrInvalidRetiredCatalogConfig
+	highWaterMS, err := validateRetiredCatalogConfig(config)
+	if err != nil {
+		return nil, err
 	}
 	return &RetiredCatalog{
 		activeEpoch: config.ActiveEpoch,
@@ -130,6 +130,14 @@ func NewRetiredCatalog(config RetiredCatalogConfig) (*RetiredCatalog, error) {
 		highWaterMS: highWaterMS,
 		epochs:      make(map[Epoch]retiredCatalogEpoch),
 	}, nil
+}
+
+func validateRetiredCatalogConfig(config RetiredCatalogConfig) (int64, error) {
+	highWaterMS, err := retiredCatalogClockMillis(config.ClockHighWater)
+	if config.ActiveEpoch == (Epoch{}) || config.MaxEntries <= 0 || config.MaxBytes == 0 || err != nil {
+		return 0, ErrInvalidRetiredCatalogConfig
+	}
+	return highWaterMS, nil
 }
 
 // ValidateCanonicalRetiredCatalogSnapshot checks exact same-clock rows
