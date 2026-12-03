@@ -30,6 +30,7 @@ type stagedEdgeDeletePlan[S comparable] struct {
 	key          EdgeKey[S]
 	before       *weight
 	after        *weight
+	causalBefore edgeCausalPreimage
 	tailID       vertexID
 	headID       vertexID
 	removedIndex bool

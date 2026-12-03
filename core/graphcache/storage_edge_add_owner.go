@@ -414,10 +414,11 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 			return nil, err
 		}
 	}
-	state, err := readStoredEdgeCausalState(ctx, rows, view, key, header)
+	preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, key, header, present)
 	if err != nil {
 		return nil, err
 	}
+	state := preimage.state()
 	if pending.created && (!edgeAddFloorFree(state) || c.edgeHasFloorsLocked(EdgeKey[S](key))) {
 		return nil, nil
 	}
@@ -733,11 +734,11 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 	}
 	checkSharedHeader := ownedBucket.sharedHeader && pending.reset == nil
 	if checkSharedHeader {
-		state, err := readStoredEdgeCausalState(ctx, rows, view, ownedBucket.key, ownedBucket.header)
+		preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, ownedBucket.key, ownedBucket.header, !createHeader)
 		if err != nil {
 			return err
 		}
-		if !edgeAddFloorFree(state) {
+		if !edgeAddFloorFree(preimage.state()) {
 			return errStoredEdgeAddNeedsOwner
 		}
 		if !ownedBucket.edgeOnly {

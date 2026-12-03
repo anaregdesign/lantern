@@ -94,16 +94,15 @@ func (c *GraphCache[S, T]) removeEdgeContributionLocked(key EdgeContributionKey[
 		return false
 	}
 	existed, empty := bucket.removeContributionAt(key.ContribID, now, c.edges.edgeReader(key.Tail, key.Head).load)
-	floor := hlc.Timestamp{}
+	var retirement edgeCausalOverlay
+	edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 	if empty {
-		floor = bucket.lastPutTimestamp()
+		retirement = c.appliedEdgeCausalPreimageLocked(edge, edgeBucketHeader(bucket), true).retireBucket()
 		c.edges.deleteLocked(tailID, headID)
 	}
 	c.edges.mu.Unlock()
 	if empty {
-		if floor != (hlc.Timestamp{}) {
-			c.setEdgeCausalBarrierLocked(EdgeKey[S]{Tail: key.Tail, Head: key.Head}, floor)
-		}
+		c.applyEdgeCausalOverlayLocked(edge, retirement)
 		c.onEdgeDeletedLocked(tailID, headID, key.Head)
 	}
 	return existed
@@ -411,6 +410,7 @@ func (s *stagedEdgeDelete[S, T]) planBucketLocked(pair EdgeKey[S]) (*stagedEdgeD
 	if plan.before == nil {
 		return plan, nil
 	}
+	plan.causalBefore = c.appliedEdgeCausalPreimageLocked(pair, edgeBucketHeader(plan.before), true)
 	var found bool
 	plan.tailID, plan.headID, found = c.edges.lookupIDs(pair.Tail, pair.Head)
 	if !found {
@@ -472,9 +472,6 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 			continue
 		}
 		if plan.after == nil {
-			if floor := plan.before.lastPutTimestamp(); floor != (hlc.Timestamp{}) {
-				c.setEdgeCausalBarrierLocked(plan.key, floor)
-			}
 			c.edges.mu.Lock()
 			deleted := c.edges.deleteLocked(plan.tailID, plan.headID)
 			c.edges.mu.Unlock()
@@ -488,6 +485,7 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 					delete(c.headByTail, plan.tailID)
 				}
 			}
+			c.applyEdgeCausalOverlayLocked(plan.key, plan.causalBefore.retireBucket())
 		} else {
 			c.edges.mu.Lock()
 			c.edges.replaceBucketLocked(plan.tailID, plan.headID, plan.after)

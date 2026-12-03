@@ -184,10 +184,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				return err
 			}
 			bucket.edgeOnly = true
-			bucket.state, err = readStoredEdgeCausalState(ctx, rows, view, physical, actual)
+			preimage, err := readStoredEdgeCausalFloors(ctx, rows, view, physical, actual, found)
 			if err != nil {
 				return err
 			}
+			bucket.state = preimage.state()
 			bucket.sharedHeader = !found && actual == (graphstore.Edge{}) && edgeAddFloorFree(bucket.state) &&
 				!c.edgeHasFloorsLocked(key)
 			if bucket.mayExpire {
