@@ -194,6 +194,35 @@ handles together and allow memory for Go heap overhead, concurrent work,
 replication, and filesystem cache. The settings above control logical cache
 charges and B+tree workspace. [Tarp storage options](https://github.com/anaregdesign/tarp/blob/v0.17.0/README.md#options)
 
+The `/metrics` endpoint reports the two handles with `store="graph"` and
+`store="search"`. `lantern_tarp_store_open` is `0` until a handle is open or
+when Search is disabled. Other series for that store appear when the handle
+opens. Search can open while its index is still warming. Use the Search index
+health metrics to track readiness.
+
+| Metric | Type | Meaning per open handle |
+| --- | --- | --- |
+| `lantern_tarp_btree_memory_budget_bytes` | gauge | Configured B+tree workspace budget including maintenance, with the default resolved. |
+| `lantern_tarp_value_cache_limit_bytes` / `_used_bytes` | gauge | Effective logical value LRU limit and resident key, value, and entry charges. |
+| `lantern_tarp_value_cache_hits_total` / `_misses_total` | counter | Distinct encoded keys served by the value LRU, or live keys missing from it, per counted Tarp lookup call. |
+| `lantern_tarp_missing_key_lookups_total` | counter | Distinct absent encoded keys per counted Tarp lookup call. |
+| `lantern_tarp_value_cache_evictions_total` | counter | Value LRU entries evicted to enforce the byte limit. |
+| `lantern_tarp_live_keys` / `_live_record_bytes` | gauge | Live index key count and encoded bytes of latest live Put records, including metadata and internal keys. |
+| `lantern_tarp_selected_segments` / `_selected_data_bytes` | gauge | DATA files in the selected catalog and their committed lengths, including headers. |
+| `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
+| `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
+
+Each scrape reads one engine snapshot and the latest cleaner observation per
+open handle. Counters start at handle open. The value LRU counters cover Tarp's
+counted point lookups and BatchGet calls. Ordered scans and reads from older
+pinned cuts can do work outside those counters. A staged Apply can clear the
+value LRU without increasing capacity evictions. The retired-DATA gauge can
+lag pin release and reports bytes from the cleaner, so use it alongside the
+selected DATA gauges. Process memory remains separately observable through
+the Go and process collectors. B+tree page residency, an exact pin count,
+scratch bytes, and cgroup memory components require separate instrumentation.
+[Tarp statistics](https://github.com/anaregdesign/tarp/blob/v0.17.0/docs/stats.md)
+
 ## Environment variables
 
 The exhaustive, generated reference is [`docs/env.md`](../docs/env.md)

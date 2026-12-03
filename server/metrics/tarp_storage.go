@@ -1,0 +1,102 @@
+package metrics
+
+import (
+	"sync/atomic"
+
+	"github.com/anaregdesign/lantern/core/storage/tarp"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+type tarpStorageSampler func() (graph, search tarpstorage.Observation)
+
+type tarpStorageCollector struct {
+	sample atomic.Pointer[tarpStorageSampler]
+	open   *prometheus.Desc
+	stats  []tarpStorageMetric
+}
+
+type tarpStorageMetric struct {
+	desc  *prometheus.Desc
+	kind  prometheus.ValueType
+	value func(tarpstorage.Observation) uint64
+}
+
+func newTarpStorageCollector() *tarpStorageCollector {
+	desc := func(name, help string) *prometheus.Desc {
+		return prometheus.NewDesc("lantern_tarp_"+name, help, []string{"store"}, nil)
+	}
+	gauge := func(name, help string, value func(tarpstorage.Observation) uint64) tarpStorageMetric {
+		return tarpStorageMetric{desc(name, help), prometheus.GaugeValue, value}
+	}
+	counter := func(name, help string, value func(tarpstorage.Observation) uint64) tarpStorageMetric {
+		return tarpStorageMetric{desc(name, help), prometheus.CounterValue, value}
+	}
+	return &tarpStorageCollector{
+		open: desc("store_open", "Whether the serving runtime owns an open Tarp handle for this store. Search can open before its index serves queries."),
+		stats: []tarpStorageMetric{
+			gauge("btree_memory_budget_bytes", "Tarp B+tree workspace budget including maintenance, in bytes.",
+				func(s tarpstorage.Observation) uint64 { return s.BTreeMemoryBudgetBytes }),
+			gauge("value_cache_limit_bytes", "Effective Tarp value LRU limit in logical bytes.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.ValueCache.LimitBytes }),
+			gauge("value_cache_used_bytes", "Logical bytes charged to Tarp's value LRU for keys, values, and entry metadata.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.ValueCache.UsedBytes }),
+			counter("value_cache_hits_total", "Distinct encoded keys found in the Tarp value LRU per counted lookup call, since open.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.ValueCache.Hits }),
+			counter("value_cache_misses_total", "Distinct live encoded keys absent from the Tarp value LRU per counted lookup call, since open.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.ValueCache.Misses }),
+			counter("missing_key_lookups_total", "Distinct absent encoded keys per counted Tarp lookup call, since open.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.MissingKeyLookups }),
+			counter("value_cache_evictions_total", "Tarp value LRU entries evicted to enforce the byte limit, since open.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.ValueCache.Evictions }),
+			gauge("live_keys", "Keys in the live Tarp index, including store-internal keys.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.LiveKeys }),
+			gauge("live_record_bytes", "Encoded bytes of the latest Put records for live Tarp keys, including record headers.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.LiveRecordBytes }),
+			gauge("selected_data_bytes", "Committed lengths of selected Tarp DATA files, including segment headers.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.SelectedDataBytes }),
+			gauge("selected_segments", "Tarp DATA files in the selected catalog, including the active log.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.SelectedSegments }),
+			gauge("pinned_retired_data_bytes", "Retired Tarp DATA bytes held by pins or live index references at the last completed retirement sweep.",
+				func(s tarpstorage.Observation) uint64 { return s.PinnedRetiredDataBytes }),
+			counter("write_commits_total", "Nonempty foreground writes published by the Tarp handle, since open.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.WriteCommits }),
+			counter("written_records_total", "Put and Delete records published by Tarp foreground writes, since open.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.WrittenRecords }),
+		},
+	}
+}
+
+func (c *tarpStorageCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.open
+	for _, m := range c.stats {
+		ch <- m.desc
+	}
+}
+
+func (c *tarpStorageCollector) Collect(ch chan<- prometheus.Metric) {
+	if sample := c.sample.Load(); sample != nil {
+		graph, search := (*sample)()
+		c.collectStore(ch, "graph", graph)
+		c.collectStore(ch, "search", search)
+	}
+}
+
+func (c *tarpStorageCollector) collectStore(ch chan<- prometheus.Metric, store string, sample tarpstorage.Observation) {
+	if !sample.Open {
+		ch <- prometheus.MustNewConstMetric(c.open, prometheus.GaugeValue, 0, store)
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.open, prometheus.GaugeValue, 1, store)
+	for _, m := range c.stats {
+		ch <- prometheus.MustNewConstMetric(m.desc, m.kind, float64(m.value(sample)), store)
+	}
+}
+
+// BindTarpStorageSampler installs the selected runtime's scrape source for
+// both Tarp handles. Each scrape takes one sample from that runtime.
+func (m *DomainMetrics) BindTarpStorageSampler(sample func() (graph, search tarpstorage.Observation)) {
+	if m != nil && m.tarpStorage != nil && sample != nil {
+		source := tarpStorageSampler(sample)
+		m.tarpStorage.sample.Store(&source)
+	}
+}
