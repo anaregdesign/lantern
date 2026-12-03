@@ -102,6 +102,33 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneOldestLocked() error {
 	})
 }
 
+func (c *GraphCache[S, T]) vertexTombstoneFromReplayLocked(key S) (graphstore.Floor, error) {
+	floor, err := c.storage.vertexTombstoneReplay.Get(context.Background(), key)
+	if err != nil {
+		return graphstore.Floor{}, c.storage.fence(err)
+	}
+	return floor, nil
+}
+
+func (c *GraphCache[S, T]) storeReplayedVertexTombstoneLocked(key S, previous time.Time, entry tombstoneEntry) {
+	overlay := c.storage.vertexTombstoneReplay
+	ctx := context.Background()
+	if err := overlay.Put(ctx, key, entry.floor()); err != nil {
+		_ = c.storage.fence(err)
+		return
+	}
+	c.setVertexTombstoneDeadlineLocked(key, previous, entry.expiration, !entry.expiration.IsZero())
+	oldest := c.durableVertexTombstones.oldest
+	if !previous.IsZero() && oldest.Equal(previous) && !oldest.Equal(entry.expiration) {
+		replacement, err := overlay.Oldest(ctx)
+		if err != nil {
+			_ = c.storage.fence(err)
+			return
+		}
+		c.durableVertexTombstones.oldest = replacement
+	}
+}
+
 // AppliedVertexTombstoneWitness returns the last D4 state acknowledged by
 // the serving owner. The owner serializes graph publication around this
 // observation and advances it after applying the associated effects.

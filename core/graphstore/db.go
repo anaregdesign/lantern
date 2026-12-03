@@ -89,6 +89,9 @@ type DB struct {
 	fault         atomic.Pointer[admissionFailure]
 	closed        bool
 	closeErr      error
+
+	// The private replay range owns no selector slot and never becomes active.
+	vertexTombstoneReplay uint64
 }
 
 // Open creates or reopens a node database. An explicit expected node ID is

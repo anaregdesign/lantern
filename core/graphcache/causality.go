@@ -230,7 +230,12 @@ func (c *GraphCache[S, T]) applyEdgeCausalBarrierLocked(tail, head S, ts hlc.Tim
 }
 
 func (c *GraphCache[S, T]) vertexCausalStateLocked(key S) causalState {
-	return causalState{watermark: c.vertexHLC[key], barrier: c.vertexBarrierForApplyLocked(key), tombstone: c.vertexTombstones[key]}
+	state := causalState{watermark: c.vertexHLC[key], barrier: c.vertexBarrierForApplyLocked(key), tombstone: c.vertexTombstones[key]}
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		floor, _ := c.vertexTombstoneFromReplayLocked(key)
+		state.tombstone = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
+	}
+	return state
 }
 
 func (c *GraphCache[S, T]) vertexWriteAllowedLockedAt(key S, ts hlc.Timestamp, now time.Time) bool {

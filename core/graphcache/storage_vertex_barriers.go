@@ -121,6 +121,10 @@ func (c *GraphCache[S, T]) trackVertexBarrierEditLocked(key S, stamp hlc.Timesta
 // Pending WAL edits override presence and absence. Materialized modes use
 // their own retained deadlines.
 func (c *GraphCache[S, T]) vertexTombstoneDeadlineLocked(key S) (time.Time, bool) {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		floor, _ := c.vertexTombstoneFromReplayLocked(key)
+		return floor.Expiration, floor.HLC != (hlc.Timestamp{})
+	}
 	if c.durableVertexTombstones.active {
 		if edit, changed := c.vertexTombstoneEdits[key]; changed {
 			return edit.expiration, edit.ts != (hlc.Timestamp{})
@@ -224,6 +228,10 @@ func (c *GraphCache[S, T]) setVertexTombstoneProjectionLocked(key S, entry tombs
 }
 
 func (c *GraphCache[S, T]) setVertexTombstoneProjectionFromPreimageLocked(key S, previous time.Time, entry tombstoneEntry) {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		c.storeReplayedVertexTombstoneLocked(key, previous, entry)
+		return
+	}
 	if !c.readsSettledVertexTombstones() {
 		if c.vertexTombstones == nil {
 			c.vertexTombstones = make(map[S]tombstoneEntry)
@@ -236,11 +244,18 @@ func (c *GraphCache[S, T]) setVertexTombstoneProjectionFromPreimageLocked(key S,
 }
 
 func (c *GraphCache[S, T]) clearVertexTombstoneProjectionFromPreimageLocked(key S, deadline time.Time) {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		c.storeReplayedVertexTombstoneLocked(key, deadline, tombstoneEntry{})
+		return
+	}
 	delete(c.vertexTombstones, key)
 	c.setVertexTombstoneDeadlineLocked(key, deadline, time.Time{}, false)
 }
 
 func (c *GraphCache[S, T]) appliedVertexTombstoneFromCutLocked(view *graphstore.ReadView, key S) (graphstore.Floor, error) {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		return c.vertexTombstoneFromReplayLocked(key)
+	}
 	if !c.readsSettledVertexTombstones() {
 		return c.vertexTombstones[key].floor(), nil
 	}
@@ -278,6 +293,9 @@ func (c *GraphCache[S, T]) appliedVertexTombstoneFromCutLocked(view *graphstore.
 }
 
 func (c *GraphCache[S, T]) appliedVertexTombstoneFromCommittedLocked(key S, floor graphstore.Floor) (graphstore.Floor, error) {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		return c.vertexTombstoneFromReplayLocked(key)
+	}
 	if !c.readsSettledVertexTombstones() {
 		return c.vertexTombstones[key].floor(), nil
 	}
@@ -296,6 +314,10 @@ func (c *GraphCache[S, T]) matchesSettledVertexTombstoneLocked(key S, floor grap
 }
 
 func (c *GraphCache[S, T]) vertexTombstoneBeforeApplyLocked(key S, floor graphstore.Floor) tombstoneEntry {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		floor, _ := c.vertexTombstoneFromReplayLocked(key)
+		return tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
+	}
 	if !c.readsSettledVertexTombstones() {
 		return c.vertexTombstones[key]
 	}
@@ -351,20 +373,43 @@ func (c *GraphCache[S, T]) BeginStorageGraphSnapshotReplay(ctx context.Context) 
 			return err
 		}
 	}
-	if err := c.materializeVertexFloorsForReplayLocked(ctx); err != nil {
+	var overlay *graphstore.VertexTombstoneReplayOverlay[S, T]
+	defer func() {
+		if overlay != nil && c.storage.vertexTombstoneReplay != overlay {
+			overlay.Close()
+		}
+	}()
+	if c.SupportsMutationStaging() && c.durableVertexTombstones.active {
+		var err error
+		overlay, err = c.storage.rows.BeginVertexTombstoneReplay(ctx, c.storage.db, c.AppliedVertexTombstoneWitness())
+		if err != nil {
+			return err
+		}
+		for key, edit := range c.vertexTombstoneEdits {
+			if err := overlay.Put(ctx, key, edit.floor()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.materializeVertexFloorsForReplayLocked(ctx, overlay != nil); err != nil {
 		return err
 	}
 	if dense != nil {
 		c.vertices = dense
 	}
-	c.durableVertexTombstones = durableVertexTombstoneStats{}
+	if overlay == nil {
+		c.durableVertexTombstones = durableVertexTombstoneStats{}
+	} else {
+		c.storage.vertexTombstoneReplay = overlay
+		c.vertexTombstoneEdits = nil
+	}
 	c.storage.graphSnapshotReplay = true
 	return nil
 }
 
-func (c *GraphCache[S, T]) materializeVertexFloorsForReplayLocked(ctx context.Context) (err error) {
+func (c *GraphCache[S, T]) materializeVertexFloorsForReplayLocked(ctx context.Context, hasD4Overlay bool) (err error) {
 	needBarriers := c.storage.readsSettledVertexBarriers() && c.vertexBarrierCount != 0
-	needTombstones := c.readsSettledVertexTombstones() && c.vertexTombstoneCountLocked() != 0
+	needTombstones := !hasD4Overlay && c.readsSettledVertexTombstones() && c.vertexTombstoneCountLocked() != 0
 	if !needBarriers && !needTombstones {
 		return nil
 	}
@@ -413,7 +458,7 @@ func (c *GraphCache[S, T]) materializeVertexFloorsForReplayLocked(ctx context.Co
 	if needTombstones {
 		c.vertexTombstones = tombstones
 	}
-	if c.durableVertexTombstones.active {
+	if c.durableVertexTombstones.active && !hasD4Overlay {
 		c.vertexTombstoneDeadlines = deadlines
 	}
 	return nil
@@ -479,6 +524,11 @@ func (c *GraphCache[S, T]) visitVertexBarriersLocked(ctx context.Context, view *
 // visitVertexTombstonesLocked walks the full applied D4 family on one cut.
 // Temporary membership only tracks touched edits; settled stamps stay on disk.
 func (c *GraphCache[S, T]) visitVertexTombstonesLocked(ctx context.Context, view *graphstore.ReadView, visit func(S, tombstoneEntry) error) (err error) {
+	if c.storage != nil && c.storage.vertexTombstoneReplay != nil {
+		return c.storage.vertexTombstoneReplay.Visit(ctx, func(key S, floor graphstore.Floor) error {
+			return visit(key, tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration})
+		})
+	}
 	if !c.readsSettledVertexTombstones() {
 		for key, marker := range c.vertexTombstones {
 			if err := ctx.Err(); err != nil {

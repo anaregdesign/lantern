@@ -4372,6 +4372,14 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	}
 	apply(source, 3, 1, vertex("keep", "older donor"), vertex("new", "imported"))
 	apply(target, 4, 2, vertex("keep", "newer resident"), vertex("receiver-only", "retained"))
+	source.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := source.Executor().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "donor-d4"}); err != nil {
+		t.Fatal(err)
+	}
+	target.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := target.Executor().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "receiver-d4"}); err != nil {
+		t.Fatal(err)
+	}
 	old, err := target.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -4381,11 +4389,13 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
 		t.Fatal(err)
 	}
-	if len(sink.frames) != 4 || sink.frames[1].GetVertex() == nil || sink.frames[2].GetVertex() == nil {
+	if len(sink.frames) != 5 || sink.frames[1].GetVertexTombstone().GetKey() != "donor-d4" ||
+		sink.frames[2].GetVertex() == nil || sink.frames[3].GetVertex() == nil {
 		t.Fatal("expected ordered baseline body")
 	}
+	donorD4 := sink.frames[1].GetVertexTombstone()
 	// A valid body with unordered Vertices must use the legacy replay.
-	sink.frames[1], sink.frames[2] = sink.frames[2], sink.frames[1]
+	sink.frames[2], sink.frames[3] = sink.frames[3], sink.frames[2]
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -4412,7 +4422,7 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	}
 	applier.onBegin = nil
 	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
-	if err != nil || probe.installed || result.Graph.Vertices != 2 || target.Executor().SnapshotRepairRequired() {
+	if err != nil || probe.installed || result.Graph.Vertices != 2 || result.Graph.VertexTombstones != 1 || target.Executor().SnapshotRepairRequired() {
 		t.Fatalf("unordered replay failed: result=%+v direct=%t error=%v", result, probe.installed, err)
 	}
 	rows, err := diskRows()
@@ -4426,6 +4436,19 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 			t.Fatalf("wrong selected sparse policy, census or frontier: %d", rt.graph.VertexCount())
 		}
 		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			for _, want := range []struct {
+				key    string
+				origin hlc.NodeID
+			}{{"donor-d4", hlc.NodeID{1}}, {"receiver-d4", hlc.NodeID{2}}} {
+				key := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: want.key}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, key)
+				if err != nil || !found || floor.HLC.NodeID != want.origin {
+					t.Fatalf("selected fallback D4 %q = %+v/%t/%v", want.key, floor, found, err)
+				}
+				if want.key == "donor-d4" && !floor.Expiration.Equal(donorD4.GetExpiration().AsTime()) {
+					t.Fatal("unordered fallback changed the signed donor D4 deadline")
+				}
+			}
 			for _, want := range []struct {
 				key, value string
 				stamp      hlc.Timestamp
