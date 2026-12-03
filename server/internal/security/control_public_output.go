@@ -153,7 +153,7 @@ func (p *CurrentOutput) RequestCapacityRefusals() uint64 {
 
 func (r *currentOutputRequest) reserveMaterialization(ctx context.Context, bytes uint64) error {
 	if err := ctx.Err(); err != nil {
-		return rpcwire.ContextError(err)
+		return err
 	}
 	p := r.owner
 	p.mu.Lock()

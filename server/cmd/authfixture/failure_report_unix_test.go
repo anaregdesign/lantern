@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestFixtureReportDescriptorIsPrivateToSupervisor(t *testing.T) {
@@ -19,12 +21,13 @@ func TestFixtureReportDescriptorIsPrivateToSupervisor(t *testing.T) {
 	args := []string{"-test.run=^TestFixtureReportDescriptorIsPrivateToSupervisor$"}
 	switch os.Args[0] {
 	case childRole:
-		original, err := os.Stat("report")
-		if err != nil {
+		var original, inherited unix.Stat_t
+		if err := unix.Stat("report", &original); err != nil {
 			t.Fatal(err)
 		}
-		inherited, err := os.NewFile(3, "inherited").Stat()
-		if err == nil && os.SameFile(original, inherited) {
+		// Inspect the descriptor without taking ownership. The coverage
+		// runtime may already have reused this number for an unrelated file.
+		if err := unix.Fstat(3, &inherited); err == nil && original.Dev == inherited.Dev && original.Ino == inherited.Ino {
 			t.Fatal("supervised child inherited the failure descriptor")
 		}
 	case supervisorRole:

@@ -325,7 +325,7 @@ func TestCurrentPublicOutputHTTP2RequestsCannotShareFinalEvent(t *testing.T) {
 				return nil, err
 			}
 			return connect.NewResponse(&pb.GetCurrentPrincipalResponse{Identity: &pb.SecurityIdentity{Subject: req.Header().Get("X-Test-Request")}}), nil
-		}, p.Options(p.ResponseMaterializationOption())...)
+		}, p.Options(rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
 	server.StartTLS()
 	client := connect.NewClient[pb.GetCurrentPrincipalRequest, pb.GetCurrentPrincipalResponse](server.Client(), server.URL+path)
@@ -519,7 +519,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 				return nil, status
 			}
 			return connect.NewResponse(&pb.GetVerticesResponse{Vertices: []*pb.Vertex{{Key: "authenticated"}}}), nil
-		}, p.Options(connect.WithInterceptors(authenticate), p.ResponseMaterializationOption())...)
+		}, p.Options(connect.WithInterceptors(authenticate), rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() { finished <- r.Header.Get(operation) }()

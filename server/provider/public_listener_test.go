@@ -54,7 +54,11 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	defer server.Close()
 	rateOwner, recovery := operational.rate, operational.recovery
 	validator := operational.validator
-	listener, err := NewPublicLanternListener(server.Listener, limits, TLSConfig{}, ObservabilityConfig{EnableReflection: true}, CORSConfig{}, primary, runtime, ChangeConfig{}, validator, rateOwner, nil, nil, slowOwner, NewHealthChecker(), logger, public, recovery)
+	listen := func(socket net.Listener, settings NetConfig) (*LanternListener, error) {
+		return NewPublicLanternListener(socket, settings, TLSConfig{}, ObservabilityConfig{EnableReflection: true}, CORSConfig{},
+			primary, runtime, ChangeConfig{}, validator, rateOwner, nil, nil, slowOwner, NewHealthChecker(), logger, public, recovery)
+	}
+	listener, err := listen(server.Listener, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,8 +130,22 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 		checkFlowControlledBackupRelease(t, server, reflectionClient, data, false)
 	})
 	t.Run("BackupPrefixBeyondKeySize", func(t *testing.T) {
-		client := graphv1connect.NewLanternServiceClient(reflectionClient, server.URL)
-		stream, err := client.BackupSnapshot(t.Context(), connect.NewRequest(&pb.BackupSnapshotRequest{
+		// Use the default Backup lifetime while testing the large input.
+		// The other Backup cases use a short server deadline to prove drain.
+		cfg := limits
+		cfg.BackupSnapshotMaxLifetime = 0
+		largeInput := httptest.NewUnstartedServer(nil)
+		t.Cleanup(largeInput.Close)
+		listener, err := listen(largeInput.Listener, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		largeInput.Config = listener.Server()
+		largeInput.Start()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		client := graphv1connect.NewLanternServiceClient(reflectionClient, largeInput.URL)
+		stream, err := client.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{
 			VertexPrefix: strings.Repeat("x", tarpstorage.GraphMaxRecordBytes+1),
 		}))
 		if err != nil {
