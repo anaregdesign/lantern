@@ -179,7 +179,11 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{cache: c}
 		graphFirst := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOverPending
-		logicalProtected := plan == edgeAddCommittedView && c.supportsStoredProtectedAddEndpointsLocked(items)
+		// An acknowledged Contribution Delete can still own a physical
+		// header outside the applied degree until its expired Sources drain.
+		settledGraphFirst := plan == edgeAddStoredAppend && c.storage.readsOmittedVertexSlots() &&
+			c.storage.topologyRequired && len(c.storage.contributionEdgeRetirements) == 0
+		logicalProtected := (plan == edgeAddCommittedView || settledGraphFirst) && c.supportsStoredProtectedAddEndpointsLocked(items)
 		if plan != edgeAddAppliedView && len(items) != 0 {
 			var err error
 			if plan == edgeAddStoredAppendOverPending {

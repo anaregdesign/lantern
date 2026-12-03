@@ -15,6 +15,10 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// ErrProtectedEdgeAddEndpointChanged identifies a definite first-write
+// refusal of an endpoint preimage. There is no accepted Add to repair.
+var ErrProtectedEdgeAddEndpointChanged = errors.New("graphcache: protected Edge Add endpoint preimage changed")
+
 type storedEdgeAppend[S comparable] struct {
 	generation uint64
 	lineage    uint64
@@ -724,7 +728,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredProtectedEndpointRows(ctx context.Conte
 		}
 		if !proof.before.matches(meta, present) {
 			return &tarp.OpError{Operation: "stage protected Edge Add", Phase: "prepare", Outcome: tarp.NotApplied,
-				Err: fmt.Errorf("%w: protected Edge Add endpoint changed", graphstore.ErrGenerationChanged)}
+				Err: fmt.Errorf("%w: %w (metadata)", ErrProtectedEdgeAddEndpointChanged, graphstore.ErrGenerationChanged)}
 		}
 		if proof.degree == nil {
 			continue
@@ -749,7 +753,7 @@ func (s *stagedEdgeAdd[S, T]) checkStoredProtectedEndpointRows(ctx context.Conte
 		}
 		if degree != *proof.degree {
 			return &tarp.OpError{Operation: "stage protected Edge Add", Phase: "prepare", Outcome: tarp.NotApplied,
-				Err: fmt.Errorf("%w: protected Edge Add endpoint incidence changed", graphstore.ErrGenerationChanged)}
+				Err: fmt.Errorf("%w: %w (incidence)", ErrProtectedEdgeAddEndpointChanged, graphstore.ErrGenerationChanged)}
 		}
 	}
 	return nil

@@ -149,6 +149,12 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if s.receiptCommitFaulted {
 		return nil, nil, err
 	}
+	// The rejected endpoint proof never authorized the staged Add. Let
+	// its deferred Abort restore the graph before a fresh attempt.
+	var refused *mutationlog.DefiniteWALAbort
+	if errors.As(err, &refused) && errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) {
+		return nil, nil, err
+	}
 	scoped := !s.runtime.ReceiptsEnabled()
 	if retainErr := stage.RetainStoredEdgeAppend(scoped); retainErr != nil {
 		s.markReceiptCommitFaultLocked()

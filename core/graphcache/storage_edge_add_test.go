@@ -16,6 +16,12 @@ import (
 )
 
 func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
+	t.Run("committed", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, false) })
+	t.Run("graph-first", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, true) })
+}
+
+func testCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T, graphFirst bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -79,8 +85,12 @@ func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
 	}
 	addStamp := hlc.Timestamp{WallNs: 2}
 	requireLive := &WriteAdmission{RequireLiveEndpoints: true}
+	beginAdd := graph.BeginStoredEdgeAdd
+	if graphFirst {
+		beginAdd = graph.TryStoredEdgeAppend
+	}
 	now = head.Expiration
-	if tx, err := graph.BeginStoredEdgeAdd(ctx, items[:1], addStamp, requireLive); !errors.Is(err, ErrEdgeEndpointNotLive) || tx != nil {
+	if tx, err := beginAdd(ctx, items[:1], addStamp, requireLive); !errors.Is(err, ErrEdgeEndpointNotLive) || tx != nil {
 		if tx != nil {
 			tx.Abort()
 		}
@@ -104,14 +114,14 @@ func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
 	checkApplied(false)
 	begin := func() *EdgeAddTransaction[string, string] {
 		t.Helper()
-		tx, err := graph.BeginStoredEdgeAdd(ctx, items, addStamp, nil)
+		tx, err := beginAdd(ctx, items, addStamp, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(tx.Abort)
 		want := EdgeAddOutcomes{{Accepted: true, Effective: 2}, {Effective: 2}, {Accepted: true, Effective: 3}}
 		if !slices.Equal(tx.Result(), want) || tx.stage.storedAppend == nil || len(tx.stage.storedAppend.protectedEndpoints) != 3 {
-			t.Fatalf("protected receipt Add stage=%+v, want exact logical proof and %+v", tx.Result(), want)
+			t.Fatalf("protected Add stage=%+v, want exact logical proof and %+v", tx.Result(), want)
 		}
 		return tx
 	}
@@ -135,7 +145,8 @@ func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
 	changed.Expiration = now.Add(time.Hour)
 	putHead(changed)
 	var refusal *tarp.OpError
-	if err := publish(tx); !errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &refusal) || refusal.Outcome != tarp.NotApplied {
+	if err := publish(tx); !errors.Is(err, ErrProtectedEdgeAddEndpointChanged) ||
+		!errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &refusal) || refusal.Outcome != tarp.NotApplied {
 		t.Fatalf("protected Add published from obsolete endpoint evidence: %v", err)
 	}
 	tx.Abort()
