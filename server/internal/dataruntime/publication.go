@@ -34,6 +34,36 @@ const (
 	maxPendingSeqGap    = 4096
 )
 
+func mixedPendingCharge(wireBytes, items int) int {
+	// Charge the complete frame, parsed receipts and a possible retry WAL.
+	return 4*wireBytes + 1024*items
+}
+
+func (s *Executor) canAdmitPendingMutation(size int, future bool) bool {
+	countLimit, byteLimit := maxPendingMutations, maxPendingBytes
+	if future {
+		// The missing next sequence must be able to enter and drain future
+		// entries. Keep its allowance inside the same global envelope.
+		countLimit--
+		byteLimit -= s.pendingPredecessorBytes()
+	}
+	return s.pendingCount < countLimit && size <= byteLimit-s.pendingBytes
+}
+
+func (s *Executor) pendingPredecessorBytes() int {
+	if s.frames == nil || s.frames.maxBytes <= 0 {
+		// An uncapped caller has no certified wire bound. Its existing byte
+		// allowance remains shared between contiguous and future entries.
+		return 0
+	}
+	frameBytes := min(s.frames.maxBytes, maxPendingBytes)
+	if s.receipts != nil {
+		maxMixedWire := min(frameBytes, graphMutationMaxBytes-walwire.RecordHeaderSize)
+		frameBytes = max(frameBytes, mixedPendingCharge(maxMixedWire, graphcache.GraphMutationMaxItems))
+	}
+	return frameBytes
+}
+
 type pendingMutation struct {
 	mutation       *pb.Mutation // graph-only input owned through publication
 	receipt        receiptMutationEnvelope
@@ -1300,10 +1330,9 @@ func (s *Executor) publishRemoteMutation(
 		size := proto.Size(m)
 		mixed, _ := receipt.(*graphMutationEnvelope)
 		if mixed != nil {
-			// Charge for the complete frame, parsed receipts and a possible retry WAL.
-			size = 4*size + 1024*len(mixed.Receipts)
+			size = mixedPendingCharge(size, len(mixed.Receipts))
 		}
-		if s.pendingCount >= maxPendingMutations || size > maxPendingBytes-s.pendingBytes {
+		if !s.canAdmitPendingMutation(size, m.GetSeq()-committed > 1) {
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
 		pending := &pendingMutation{receipt: receipt, size: size}
