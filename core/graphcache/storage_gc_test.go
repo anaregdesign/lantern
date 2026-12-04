@@ -2295,6 +2295,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 			later := graphstore.EdgeKey[string]{Tail: "b-small", Head: "head"}
 			legacy := graphstore.EdgeKey[string]{Tail: "c-ordinal", Head: "head"}
 			live := graphstore.EdgeKey[string]{Tail: "d-live", Head: "head"}
+			smallLegacy := graphstore.EdgeKey[string]{Tail: "e-small-ordinal", Head: "head"}
 			const largeCount = 256
 			putIdentified := func(gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string], expires time.Time) error {
 				for i := 1; i <= largeCount; i++ {
@@ -2307,7 +2308,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 				return nil
 			}
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-				for _, key := range []string{"head", oversized.Tail, later.Tail, legacy.Tail, live.Tail} {
+				for _, key := range []string{"head", oversized.Tail, later.Tail, legacy.Tail, live.Tail, smallLegacy.Tail} {
 					if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
 						return err
 					}
@@ -2318,13 +2319,18 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 					}
 				}
 				if !tc.growWriter {
-					if err := rows.PutEdge(w, gen, legacy, graphstore.Edge{LastOrdinal: largeCount}); err != nil {
-						return err
-					}
-					for i := 1; i <= largeCount; i++ {
-						weight := float32(2*(i%2) - 1)
-						if err := rows.ReplaceSource(w, gen, legacy, graphstore.SourceID{Ordinal: uint64(i)}, nil, &graphstore.Source{Weight: weight}); err != nil {
+					for _, bucket := range []struct {
+						key   graphstore.EdgeKey[string]
+						count uint64
+					}{{key: legacy, count: largeCount}, {key: smallLegacy, count: 2}} {
+						if err := rows.PutEdge(w, gen, bucket.key, graphstore.Edge{LastOrdinal: bucket.count}); err != nil {
 							return err
+						}
+						for i := uint64(1); i <= bucket.count; i++ {
+							source := graphstore.Source{Weight: 2*float32(i%2) - 1}
+							if err := rows.ReplaceSource(w, gen, bucket.key, graphstore.SourceID{Ordinal: i}, nil, &source); err != nil {
+								return err
+							}
 						}
 					}
 					if err := errors.Join(rows.PutEdge(w, gen, live, graphstore.Edge{}), putIdentified(gen, w, live, time.Time{}), putIdentified(gen, w, oversized, deadline)); err != nil {
@@ -2380,7 +2386,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 					break
 				}
 			}
-			wantRetired := 2
+			wantRetired := 3
 			if tc.growWriter {
 				wantRetired = 1
 			}
@@ -2393,7 +2399,8 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 					return fmt.Errorf("deferred bucket has %d Sources, want %d", count, largeCount+1)
 				}
 				return errors.Join(err, rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, later),
-					rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, legacy))
+					rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, legacy),
+					rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, smallLegacy))
 			}); err != nil {
 				t.Fatal(err)
 			}

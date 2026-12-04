@@ -234,7 +234,8 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 		{head: "over limit", count: expiryChunkRows + 1, breakLast: true, deferred: true, lastOrdinal: 42},
 		{head: "leading live explicit", count: 2, liveFirst: true, breakLast: true},
 		{head: "primary missing from order", count: 2, missingOrder: true},
-		{head: "local ordinal", count: 2, lastOrdinal: 1, localLast: true},
+		{head: "local ordinal", count: 2, lastOrdinal: 1, localLast: true, reclaim: true},
+		{head: "local primary missing from order", count: 2, lastOrdinal: 1, localLast: true, missingOrder: true},
 		{head: "orphaned local order", count: 2, lastOrdinal: 1, localLast: true, breakLast: true},
 	}
 	idFor := func(i int, local bool) SourceID {
@@ -251,7 +252,7 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 			}
 			for i := 1; i <= tc.count; i++ {
 				source := Source{HLC: hlc.Timestamp{WallNs: int64(i)}, Expiration: now}
-				if tc.liveFirst && i == 1 {
+				if tc.liveFirst && i == 1 || tc.localLast && i == tc.count {
 					source.Expiration = time.Time{}
 				}
 				id := idFor(i, tc.localLast && i == tc.count)
@@ -302,7 +303,7 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 				}
 				return err
 			})
-			wantInvalid := tc.missingOrder || tc.localLast
+			wantInvalid := tc.missingOrder || tc.localLast && tc.breakLast
 			if wantInvalid && !errors.Is(err, ErrInvalidRow) || !wantInvalid && err != nil {
 				t.Fatalf("retirement error = %v, want ErrInvalidRow = %t", err, wantInvalid)
 			}
