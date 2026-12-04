@@ -97,6 +97,7 @@ type mutationReceiveStream interface {
 
 type ordinaryMutationStream struct {
 	*connect.ServerStreamForClient[pb.SubscribeResponse]
+	ctx   context.Context
 	codec *peerMutationCodec
 }
 
@@ -104,14 +105,14 @@ func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error
 	if s.codec != nil {
 		conn, err := s.Conn()
 		if err != nil {
-			return err, nil
+			return peerMutationReceiveError(s.ctx, err), nil
 		}
 		// Both full-mutation protocols carry Mutation in field 1. Decode
 		// the mutation-only envelope so an unrelated identity map cannot
 		// allocate, and keep the message out of ServerStream.Msg.
 		var response pb.SubscribeWithResumeResponse
 		if err := conn.Receive(&response); err != nil {
-			return peerMutationReceiveError(err), nil
+			return peerMutationReceiveError(s.ctx, err), nil
 		}
 		return consumePeerMutation(&response, s.codec, consume)
 	}
@@ -119,22 +120,23 @@ func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error
 		return nil, consume(s.Msg().GetMutation())
 	}
 	if err := s.Err(); err != nil {
-		return err, nil
+		return peerMutationReceiveError(s.ctx, err), nil
 	}
-	return io.EOF, nil
+	return peerMutationReceiveError(s.ctx, io.EOF), nil
 }
 
 func (s ordinaryMutationStream) close() error { return s.Close() }
 
 type nativeMutationStream struct {
 	*connect.BidiStreamForClient[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]
+	ctx   context.Context
 	codec *peerMutationCodec
 }
 
 func (s nativeMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
 	response, err := s.Receive()
 	if err != nil {
-		return peerMutationReceiveError(err), nil
+		return peerMutationReceiveError(s.ctx, err), nil
 	}
 	return consumePeerMutation(response, s.codec, consume)
 }
@@ -160,7 +162,7 @@ func (t *nativeResumeTransport) open(ctx context.Context, baseURL, namespace str
 		opts = append(opts, connect.WithCodec(codec))
 	}
 	client := graphv1connect.NewLanternNativeResumeServiceClient(t.client, baseURL, opts...)
-	stream := nativeMutationStream{BidiStreamForClient: client.SubscribeWithResume(ctx), codec: codec}
+	stream := nativeMutationStream{BidiStreamForClient: client.SubscribeWithResume(ctx), ctx: ctx, codec: codec}
 	err := sendNativeResume(ctx, stream.Send, resume, namespace, acceptReceipts, exclude)
 	if err == nil {
 		err = stream.CloseRequest()

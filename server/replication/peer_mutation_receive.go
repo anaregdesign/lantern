@@ -1,7 +1,9 @@
 package replication
 
 import (
+	"context"
 	"errors"
+	"io"
 	"math"
 	"sync"
 
@@ -9,6 +11,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -134,11 +137,18 @@ func (c *peerMutationCodec) release() {
 	}
 }
 
-func peerMutationReceiveError(err error) error {
+func peerMutationReceiveError(ctx context.Context, err error) error {
 	// Connect wraps codec failures in InvalidArgument. Only local, identified
 	// admission failure is transient capacity; malformed frames keep their code.
 	if errors.Is(err, errPeerMutationReceiveCapacity) {
 		return connect.NewError(connect.CodeResourceExhausted, errPeerMutationReceiveCapacity)
+	}
+	// Closing the HTTP response during local cancellation can reach the
+	// reader before the transport returns the context error.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if err := ctx.Err(); err != nil {
+			return rpcwire.ContextError(err)
+		}
 	}
 	return err
 }

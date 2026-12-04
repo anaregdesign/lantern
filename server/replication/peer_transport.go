@@ -76,7 +76,7 @@ func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.Lan
 			connect.WithReadMaxBytes(t.maxMutationResponseBytes), connect.WithCodec(codec))
 	}
 	stream, err := client.Subscribe(ctx, request)
-	return ordinaryMutationStream{ServerStreamForClient: stream, codec: codec}, err
+	return ordinaryMutationStream{ServerStreamForClient: stream, ctx: ctx, codec: codec}, err
 }
 
 func validatePeerDNSName(name string) error {
