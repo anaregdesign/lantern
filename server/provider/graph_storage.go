@@ -18,6 +18,9 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	if cacheConfig.DataDir == "" {
 		return nil, errors.New("LANTERN_DATA_DIR must identify a node-owned directory")
 	}
+	if cacheConfig.MixedRowRunScratchBytes < 0 {
+		return nil, errors.New("graph mixed-mutation scratch byte budget must be zero or positive")
+	}
 	dir, err := filepath.Abs(cacheConfig.DataDir)
 	if err != nil {
 		return nil, err
@@ -101,6 +104,8 @@ func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptC
 		NodeID:          db.NodeID(),
 		Now:             now,
 		BaselineCodec:   backup.ReceiptBaselineCodec{},
+
+		MixedRowRunScratchBytes: uint64(cacheConfig.MixedRowRunScratchBytes),
 	}
 	return dataruntime.NewTarpReceiptServingRuntime(ctx, graph, db, stage, config, receipt.Mode == ReceiptModeFresh)
 }

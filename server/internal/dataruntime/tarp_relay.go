@@ -207,11 +207,11 @@ func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry)
 }
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
-	return r.writeWithApplyWindow(entry, staged, nil, nil)
+	return r.writeWithApplyWindow(entry, staged, nil, nil, 0)
 }
 
 func (r *tarpRelay) writeWithApplyWindow(
-	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins,
+	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins, scratchBytes uint64,
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
@@ -467,7 +467,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 	}
 	expectedD4 := r.graph.AppliedTombstoneWitnesses()
 	var publishedD4 graphstore.TombstoneWitnesses
-	if expectedD4.Certified() {
+	if scratchBytes != 0 {
+		publishedD4, err = r.db.UpdateRowsWithScratchBudget(context.Background(), prepare, window, expectedD4, scratchBytes)
+	} else if expectedD4.Certified() {
 		publishedD4, err = r.db.UpdateRowsWithTombstoneWitnesses(context.Background(), prepare, window, expectedD4)
 	} else {
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)

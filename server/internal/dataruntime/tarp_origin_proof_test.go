@@ -434,7 +434,7 @@ func TestTarpOriginAcknowledgementWaitsForPostRingRelease(t *testing.T) {
 					if name == "refused" {
 						return nil, &mutationlog.DefiniteWALAbort{Cause: refusal}
 					}
-					reference, err := relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared)
+					reference, err := relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared, 0)
 					if err != nil {
 						return nil, err
 					}

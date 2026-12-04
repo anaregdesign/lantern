@@ -540,7 +540,7 @@ func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) (
 		if wal != relay {
 			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("graph publication requires the serving Tarp owner")}
 		}
-		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared)
+		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared, 0)
 	}, nil)
 	if stagedPublicationRequiresRecovery(err) {
 		s.markReceiptCommitFaultLocked()

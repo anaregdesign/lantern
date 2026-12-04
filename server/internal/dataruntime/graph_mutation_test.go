@@ -724,3 +724,211 @@ func graphMutationDiagnosticStages(t *testing.T, capture *decisiontrace.Capture)
 	}
 	return stages
 }
+
+func TestGraphMutationReservesRowRunBytesBeforeSpill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		config := durableRuntimeTestConfig(t.TempDir())
+		config.NamespaceFormat = keyspace.Version
+		config.MixedRowRunScratchBytes = 1
+		config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graph.RetainDanglingEdgeHistory()
+			graphcache.EnableStorageKeyPrefixIndex(graph)
+			return nil
+		}
+		rt, service, _ := newActivatedReceiptServiceWithConfig(t, config)
+		api := service.Public()
+		seed := &pb.Vertex{Key: "a", Value: &pb.Vertex_String_{String_: "original"}}
+		if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: seed}); err != nil {
+			t.Fatal(err)
+		}
+		db := rt.GraphStore()
+		old, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func(view *graphstore.ReadView) { _ = view.Close() }(old)
+		before, err := rt.tarp.readCut(old.Snapshot, old.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeSeq := service.LocalSeq(rt.NodeID())
+		beforeLog := rt.log.Len()
+		beforeReceipts := rt.ReceiptStats().Entries
+		beforeRuns := db.StorageObservation()
+		request := graphMutationTestRequest(t, rt, 0x91)
+		undoStage := addMixedGraphScratchEdits(rt)
+		response, err := api.MutateGraph(ctx, request)
+		undoStage()
+		if response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+			!errors.Is(err, graphstore.ErrRowRunScratchBudget) {
+			t.Fatalf("staged mutation lease refusal = %v/%v", response, err)
+		}
+		if got := db.StorageObservation(); got.GraphRowRunOpenFiles != beforeRuns.GraphRowRunOpenFiles ||
+			got.GraphRowRunPeakOpenFiles != beforeRuns.GraphRowRunPeakOpenFiles ||
+			got.GraphRowRunPeakEncodedBytes != beforeRuns.GraphRowRunPeakEncodedBytes {
+			t.Fatalf("denied staging opened a scratch file: before %+v, after %+v", beforeRuns, got)
+		}
+		if service.LocalSeq(rt.NodeID()) != beforeSeq || rt.log.Len() != beforeLog ||
+			rt.ReceiptStats().Entries != beforeReceipts || rt.graph.VertexCount() != 1 || rt.graph.EdgeCount() != 0 ||
+			service.publicationFaultCount != 0 || rt.graph.StorageError() != nil {
+			t.Fatal("scratch refusal left an accepted Graph, Receipt, Origin or relay effect")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			after, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+			if err != nil || after != before {
+				t.Fatalf("scratch refusal changed selected relay/origin proof: %+v/%v", after, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: seed.Key}); err != nil || !proto.Equal(got.GetVertex(), seed) {
+			t.Fatalf("scratch refusal changed the original vertex: %v/%v", got, err)
+		}
+		statuses, err := api.GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{OperationIds: request.GetReceiptContext().GetOperationIds()})
+		if err != nil || len(statuses.GetStatuses()) != 3 {
+			t.Fatalf("look up refused Receipt decisions: %v/%v", statuses, err)
+		}
+		for _, status := range statuses.GetStatuses() {
+			if status.GetReceipt() != nil {
+				t.Fatalf("refused scratch lease selected a receipt: %v", status)
+			}
+		}
+
+		if err := errors.Join(old.Close(), rt.Close()); err != nil {
+			t.Fatal(err)
+		}
+		const allowed = 16 << 20
+		config.MixedRowRunScratchBytes = allowed
+		rt, service = openTarpReceiptTestRuntime(t, config.Path, config, false)
+		api, db = service.Public(), rt.GraphStore()
+		old, err = db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func(view *graphstore.ReadView) { _ = view.Close() }(old)
+		if retained, err := rt.tarp.readCut(old.Snapshot, old.Generation); err != nil || retained != before {
+			t.Fatalf("reopen changed a definitely rejected decision: %+v/%v", retained, err)
+		}
+		undoStage = addMixedGraphScratchEdits(rt)
+		response, err = api.MutateGraph(ctx, request)
+		undoStage()
+		if err != nil || len(response.GetResults()) != 3 ||
+			response.Results[0].GetPutVertex() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+			response.Results[1].GetPutVertex() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+			response.Results[2].GetAddEdgeEffectiveWeight() != 2 {
+			t.Fatalf("same request with scratch lease = %v/%v", response, err)
+		}
+		got := db.StorageObservation()
+		if got.GraphRowRunOpenFiles != 0 || got.GraphRowRunEncodedBytes != 0 ||
+			got.GraphRowRunPeakOpenFiles == 0 || got.GraphRowRunPeakEncodedBytes == 0 ||
+			got.GraphRowRunPeakEncodedBytes > allowed {
+			t.Fatalf("run bytes exceeded their reservation or leaked: peak %d, limit %d, live %d",
+				got.GraphRowRunPeakEncodedBytes, allowed, got.GraphRowRunEncodedBytes)
+		}
+		t.Logf("logical scratch peak %d encoded bytes, limit %d", got.GraphRowRunPeakEncodedBytes, allowed)
+		if requireCommittedOriginSequence(t, service, rt.NodeID()) != beforeSeq+1 ||
+			rt.log.Len() != beforeLog+1 || rt.ReceiptStats().Entries != beforeReceipts+3 {
+			t.Fatal("retry must publish exactly one relay and Origin decision and all receipts")
+		}
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:a")
+		if err != nil || !found || prior.Value.GetString_() != "original" {
+			t.Fatalf("old pinned attachment changed: %+v/%t/%v", prior, found, err)
+		}
+		if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:b"); err != nil || found {
+			t.Fatalf("old pin acquired the retry's graph row: %t/%v", found, err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return view.Rows().VerifyGraphMetadata(ctx)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		payloads := mustRetainedPayloads(t, rt.log)
+		seedWire, err := subscribeMutationFrame(payloads[0].Op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := payloads[beforeLog].Op.(*graphMutationEnvelope)
+		wire, err := original.ReplicationMutation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(old.Close(), rt.Close()); err != nil {
+			t.Fatal(err)
+		}
+		config.MixedRowRunScratchBytes = 1
+		rt, service = openTarpReceiptTestRuntime(t, config.Path, config, false)
+		if duplicate, err := service.Public().MutateGraph(ctx, request); err != nil ||
+			!proto.Equal(response, duplicate) || service.LocalSeq(rt.NodeID()) != beforeSeq+1 || rt.log.Len() != beforeLog+1 {
+			t.Fatalf("reopen returned a new decision for the accepted original: %v/%v", duplicate, err)
+		}
+		next := graphMutationTestRequest(t, rt, 0xa1)
+		next.Items[2].GetAddEdge().ContribId[0] = 2
+		undoStage = addMixedGraphScratchEdits(rt)
+		nextResponse, err := service.Public().MutateGraph(ctx, next)
+		undoStage()
+		if nextResponse != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+			!errors.Is(err, graphstore.ErrRowRunScratchBudget) || service.LocalSeq(rt.NodeID()) != beforeSeq+1 ||
+			rt.GraphStore().StorageObservation().GraphRowRunPeakOpenFiles != 0 {
+			t.Fatalf("reopen failed to enforce the configured budget for a new original: %v/%v", nextResponse, err)
+		}
+
+		config.NodeID[0]++
+		receiver, peer := openTarpReceiptTestRuntime(t, t.TempDir(), config, true)
+		if err := peer.ApplyMutation(ctx, seedWire.GetMutation()); err != nil {
+			t.Fatal(err)
+		}
+		stage := receiver.tarp.stage
+		rejected := errors.New("reject original once before publishing")
+		receiver.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			return &tarp.OpError{Operation: "test mixed write", Outcome: tarp.NotApplied, Err: rejected}
+		}
+		err = peer.ApplyMutation(ctx, wire)
+		receiver.tarp.stage = stage
+		if seq := requireCommittedOriginSequence(t, peer, rt.NodeID()); !errors.Is(err, rejected) || seq != beforeSeq {
+			t.Fatalf("definitely rejected peer original changed Origin: seq=%d, err=%v", seq, err)
+		}
+		undoStage = addMixedGraphScratchEdits(receiver)
+		err = peer.ApplyMutation(ctx, wire)
+		undoStage()
+		if seq := requireCommittedOriginSequence(t, peer, rt.NodeID()); err != nil || seq != beforeSeq+1 {
+			t.Fatalf("local scratch limit interfered with accepted peer original: seq=%d, err=%v", seq, err)
+		}
+		if got := receiver.GraphStore().StorageObservation(); got.GraphRowRunPeakEncodedBytes == 0 || got.GraphRowRunEncodedBytes != 0 {
+			t.Fatalf("accepted peer original did not exercise and release its sort runs: %+v", got)
+		}
+		repaired := mustRetainedPayloads(t, receiver.log)[beforeLog].Op.(*graphMutationEnvelope)
+		if !sameGraphMutationIntent(original, repaired) {
+			t.Fatal("peer repair replaced the accepted original")
+		}
+	})
+}
+
+// Missing service rows force real ordinary-count fallback and a run flush.
+// The coalesced storage effect and original accepted graph envelope are unchanged.
+func addMixedGraphScratchEdits(rt *ServingRuntime) func() {
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, generation uint64, snap *tarp.Snapshot, out graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if err := stage(ctx, generation, snap, out, keys, writer); err != nil {
+			return err
+		}
+		// Sequence zero with a suffix cannot be a retained relay entry.
+		missing := append(tarpEntryKey(generation, 0), 0)
+		for range tarp.MaxWriteBatchEntries {
+			out.Delete(missing)
+		}
+		missing = append(missing, make([]byte, 2048)...)
+		for i := range uint32(2200) {
+			binary.BigEndian.PutUint32(missing[len(missing)-4:], i)
+			out.Delete(missing)
+		}
+		return nil
+	}
+	return func() { rt.tarp.stage = stage }
+}

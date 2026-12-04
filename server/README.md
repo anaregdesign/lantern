@@ -188,6 +188,18 @@ allows 4 MiB records and uses Indexed reopen for rebuildable data. Use the
 Graph settings with serving, `restore-graph-store`, and `compact-graph-store`.
 Generation installation retains its own bounded staging chunks.
 
+`LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES` optionally bounds the overlapping
+GraphStore sort-run files of a new local receipt-backed `MutateGraph`. It
+applies to serving after both fresh initialization and restart. Zero leaves
+the limit unset by default. The writer charges the actual prepared keys and
+values, derived rows, and merge overlap before opening a sort-run file.
+A small request can retire many retained Source rows, which count toward
+the reservation. A spill above the configured limit returns
+`ResourceExhausted` before Graph, Receipt, Origin, or relay publication.
+Ordinary batches and in-memory coalescing remain available at every setting.
+The limit uses logical encoded file lengths. Filesystem allocation, Tarp
+DATA, Tarp staging, and Snapshot workspaces have separate ownership.
+
 Each handle also uses Tarp's default 256 MiB segment target, up to 256
 reusable DATA file handles, and 16 concurrent BatchGet reads. Budget both
 handles together and allow memory for Go heap overhead, concurrent work,

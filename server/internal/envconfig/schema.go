@@ -52,6 +52,7 @@ var (
 	DrainDelaySeconds               = setting[int]("LANTERN_DRAIN_DELAY_SECONDS", 0, (*Reader).Int)
 	GCEdgeBudget                    = setting[int]("LANTERN_GC_EDGE_BUDGET", 0, (*Reader).Int)
 	GCIntervalSeconds               = setting[int]("LANTERN_GC_INTERVAL_SECONDS", 60, (*Reader).Int)
+	GraphMixedRowRunScratchBytes    = setting[int]("LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES", 0, (*Reader).Int)
 	GraphSnapshotSpoolDir           = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR", "", (*Reader).String)
 	GraphSnapshotSpoolMaxDiskBytes  = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES", "0", (*Reader).String)
 	GraphSnapshotSpoolMaxFrameBytes = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES", "0", (*Reader).String)
@@ -294,6 +295,7 @@ var descriptions = map[string]string{
 	GraphSnapshotSpoolMaxDiskBytes.Key():  "Positive logical disk budget for graph-only Snapshot frame, index, sort and merge files, charged in 4096-byte extents plus 4096 bytes per file including the owner lease. Required with the spool directory; zero/empty settings disable staging only when graph-only HA is disabled. Staged data remains invisible until the active Tarp generation changes.",
 	GraphSnapshotSpoolMaxFrameBytes.Key(): "Positive finite graph-only Snapshot protobuf frame limit, no larger than the configured disk allowance, required with an explicit spool directory and disk budget. Decoded frame, contribution rows and per-frame maps consume additional memory; this is not a whole-heap quota. Independent of public request/send caps.",
 	ReceiptMode.Key():                     "Select graph-only (default), fresh receipt initialization or receipt restart in the node-owned Tarp database. Receipt capability and status become available after runtime, recovery, replication, Snapshot, backup and authentication certification. GetReceiptCapability reports the operations enabled at that endpoint.",
+	GraphMixedRowRunScratchBytes.Key():    "Optional logical byte limit for overlapping GraphStore sort-run files of a new local receipt-backed MutateGraph. Zero disables the limit. Applies to serving after fresh initialization or restart; ordinary in-memory coalescing remains available.",
 	GraphTarpBTreeBudget.Key():            "Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	GraphTarpValueBudget.Key():            "Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	DataDir.Key():                         "Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory.",

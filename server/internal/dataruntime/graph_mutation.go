@@ -91,7 +91,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 			return nil, invalidReceiptRequest(err)
 		}
 	}
-	pub := stagedPublication{service: s, observe: observation.mark}
+	pub := stagedPublication{service: s, observe: observation.mark, scratchBytes: runtime.mixedRowRunScratchBytes}
 	defer pub.leave()
 	prior, err := pub.admitLocal(ctx, runtime.store, intents, len(vertices), len(edges))
 	if err != nil {

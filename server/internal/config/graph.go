@@ -42,6 +42,8 @@ type CacheConfig struct {
 	MaxEdges               int
 	MaxVertexCausalEntries int
 	MaxEdgeCausalEntries   int
+
+	MixedRowRunScratchBytes int64
 }
 
 // TraversalConfig bounds the wall-clock budget of the traversal-heavy
@@ -101,6 +103,8 @@ func loadCache(reader *envconfig.Reader) CacheConfig {
 		MaxEdges:               envconfig.MaxEdges.Read(reader),
 		MaxVertexCausalEntries: envconfig.MaxVertexCausalEntries.Read(reader),
 		MaxEdgeCausalEntries:   envconfig.MaxEdgeCausalEntries.Read(reader),
+
+		MixedRowRunScratchBytes: int64(envconfig.GraphMixedRowRunScratchBytes.Read(reader)),
 	}
 }
 

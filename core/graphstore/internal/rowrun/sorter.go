@@ -22,6 +22,9 @@ import (
 const (
 	maxPendingEntries = 4096
 	maxPendingBytes   = 4 << 20
+
+	// EditHeaderBytes counts the fixed framing and checksum of each edit.
+	EditHeaderBytes = 13
 )
 
 // Edit is a row's final value or deletion.
@@ -45,6 +48,7 @@ type Sorter struct {
 	dir            string
 	exactDirectory bool
 	workspace      *Workspace
+	byteLease      *ByteLease
 	pending        map[string]rowChange
 	bytes          int
 	levels         []*rowRun
@@ -55,6 +59,11 @@ type Sorter struct {
 // A supplied workspace owns the sorter's open files and observes its encoded bytes.
 func New(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
 	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace}
+}
+
+// UseByteLease binds a serial producer's scratch lease before it writes.
+func (s *Sorter) UseByteLease(lease *ByteLease) {
+	s.byteLease = lease
 }
 
 // NewInDirectory keeps every run in the explicitly supplied scratch directory.
@@ -203,10 +212,19 @@ type rowRun struct {
 	file      *os.File
 	size      int64
 	workspace *Workspace
+	byteLease *ByteLease
 }
 
 func (r *rowRun) Write(raw []byte) (int, error) {
+	if r.byteLease != nil {
+		if err := r.byteLease.reserve(uint64(len(raw))); err != nil {
+			return 0, err
+		}
+	}
 	n, err := r.file.Write(raw)
+	if r.byteLease != nil {
+		r.byteLease.release(uint64(len(raw) - n))
+	}
 	r.size += int64(n)
 	if r.workspace != nil && n != 0 {
 		r.workspace.written(n)
@@ -219,6 +237,10 @@ func (r *rowRun) close() error {
 		return nil
 	}
 	err := r.file.Close()
+	if r.byteLease != nil {
+		r.byteLease.release(uint64(r.size))
+		r.byteLease = nil
+	}
 	if r.workspace != nil {
 		r.workspace.close(r.size)
 		r.workspace = nil
@@ -227,6 +249,9 @@ func (r *rowRun) close() error {
 }
 
 func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
+	if s.byteLease != nil && s.byteLease.Limit == 0 {
+		return nil, ErrByteLease
+	}
 	if s.workspace != nil {
 		if err := s.workspace.reserveOpen(); err != nil {
 			return nil, err
@@ -239,14 +264,14 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 	if err != nil {
 		return nil, err
 	}
-	run := &rowRun{file: file, workspace: s.workspace}
+	run := &rowRun{file: file, workspace: s.workspace, byteLease: s.byteLease}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, run.close())
 		}
 	}()
 	w := bufio.NewWriter(run)
-	var header [13]byte
+	var header [EditHeaderBytes]byte
 	for row, err := range rows {
 		if err != nil {
 			return nil, err
@@ -301,7 +326,7 @@ func (r *rowRun) rows(ctx context.Context, maxRecordBytes int64) iter.Seq2[Edit,
 	return func(yield func(Edit, error) bool) {
 		input := bufio.NewReader(io.NewSectionReader(r.file, 0, r.size))
 		var offset int64
-		var header [13]byte
+		var header [EditHeaderBytes]byte
 		for offset < r.size {
 			if err := ctx.Err(); err != nil {
 				yield(Edit{}, err)

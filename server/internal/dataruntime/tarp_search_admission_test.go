@@ -74,7 +74,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}}},
 		}}
 		var acknowledged tarpAcknowledgedOrigins
-		if _, err := r.writeWithApplyWindow(entry, tx, nil, &acknowledged); err != nil {
+		if _, err := r.writeWithApplyWindow(entry, tx, nil, &acknowledged, 0); err != nil {
 			return err
 		}
 		tx.Commit()

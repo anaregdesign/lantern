@@ -188,7 +188,7 @@ func TestUpdateRowsSegmentBoundary(t *testing.T) {
 			defer old.Close()
 			first := bytes.Repeat([]byte("a"), 63)
 			second := bytes.Repeat([]byte("b"), tc.secondSize)
-			err = db.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			_, err = db.UpdateRowsWithScratchBudget(t.Context(), func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 				a := append(ServicePrefix(gen), 1)
 				if tc.coalesce {
 					// Force re-planning by input count, then fold to the same two keys.
@@ -199,9 +199,12 @@ func TestUpdateRowsSegmentBoundary(t *testing.T) {
 				w.Put(a, first)
 				w.Put(append(ServicePrefix(gen), 2), second)
 				return nil
-			})
+			}, nil, TombstoneWitnesses{}, 1)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got := db.StorageObservation(); got.GraphRowRunPeakOpenFiles != 0 || got.GraphRowRunPeakEncodedBytes != 0 {
+				t.Fatalf("ordinary or resident coalesced plan consumed scratch: %+v", got)
 			}
 			if _, err := old.Snapshot.Get(append(ServicePrefix(old.Generation), 1)); !errors.Is(err, tarp.ErrNotFound) {
 				t.Fatalf("old snapshot contains updated row: %v", err)
