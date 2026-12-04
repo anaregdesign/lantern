@@ -426,15 +426,14 @@ func (w *localVertexWALWriter) StorageApplicationTime() time.Time {
 	return time.Time{}
 }
 
-func (s *Executor) commitLocalVertexWALLocked(
-	effect mutationlog.MutationOp, ts hlc.Timestamp, writer *localVertexWALWriter, release func(mutationlog.Entry),
-) error {
-	var window graphstore.RowApplyWindow
+func (p *stagedPublication) commitLocalVertexWAL(
+	effect mutationlog.MutationOp, mutation *pb.Mutation, ts hlc.Timestamp, writer *localVertexWALWriter, release func(),
+) (publicationDisposition, error) {
+	s := p.service
 	if !writer.repairing() && writer.requiresSearchAdmission() {
-		window = s.replicationCutMu.priorGraphApplyWindow(s.runtime.tarp.db)
+		p.applyWindow = s.replicationCutMu.priorGraphApplyWindow(s.runtime.tarp.db)
 	}
-	_, err := s.commitStagedMutationLocked(effect, ts, writer, window, 0, release)
-	return err
+	return p.commitGraph(context.Background(), effect, mutation, ts, writer, nil, release)
 }
 
 func (s *Executor) putLocalVerticesLocked(
@@ -446,10 +445,11 @@ func (s *Executor) putLocalVerticesLocked(
 	if err != nil {
 		return nil, err
 	}
-	if publication != nil {
-		defer publication.leave()
-	}
 	if graph != nil {
+		if publication == nil {
+			publication = &stagedPublication{service: s}
+		}
+		defer publication.leave()
 		return s.putStagedLocalVerticesLocked(ctx, graph, items, ts, ifAbsent, admission, publication)
 	}
 	outcomes, err := s.putVertexBatchAtCut(items, ts, ifAbsent, admission)
@@ -526,7 +526,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if err != nil {
 		return nil, rpcwire.ContextError(err)
 	}
-	defer release()
+	publication.releaseSearch = release
 	ctx = context.WithoutCancel(ctx)
 	dirty := s.publicationFaultCount != 0
 	if dirty {
@@ -539,7 +539,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	switch {
 	case dirty:
 		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
-	case publication != nil:
+	case publication.originHeld:
 		stage, err = graph.BeginStoredVertexPutContext(ctx, items, ts, ifAbsent, admission)
 	case s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)):
 		stage, err = graph.BeginGraphOnlyVertexPut(ctx, items, ts, ifAbsent, admission)
@@ -549,7 +549,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if err != nil {
 		return nil, localVertexStageWriteError(err)
 	}
-	defer stage.Abort()
+	publication.graph = stage
 	outcomes := stage.Result().Outcomes
 	wireOutcomes, err := putOutcomes(outcomes, len(items))
 	if err != nil {
@@ -769,28 +769,27 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 	ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, stage stagedGraph, dirty bool, publication *stagedPublication,
 ) error {
 	writer := &localVertexWALWriter{StorageRowWriter: stage, effect: effect, dirtyCut: dirty}
-	if publication != nil {
-		publication.graph = stage
+	if publication == nil {
+		publication = &stagedPublication{service: s}
+	}
+	publication.graph = stage
+	if publication.originHeld {
 		ts := hlcFromProto(effect.GraphMutation().GetHlc())
 		return publication.publishLocalGraph(ctx, effect, ts, writer)
 	}
-	released := false
-	err := s.appendLocalGraphWALLocked(effect, writer, func(mutationlog.Entry) {
-		stage.Commit()
-		released = true
-	})
+	mutation := effect.GraphMutation()
+	ts := hlcFromProto(mutation.GetHlc())
+	disposition, err := publication.commitLocalVertexWAL(effect, mutation, ts, writer, stage.Commit)
 	if err != nil {
-		if errors.Is(err, errLocalMutationOriginGap) {
+		if !publication.attempted {
 			return err
 		}
-		if released {
-			// The write is durable and must not enter append-only repair.
-			s.markReceiptCommitFaultLocked()
-			return publicationGapError()
+		if disposition.requiresRecovery() {
+			return publicationRPCError(err, disposition)
 		}
 		var abort *mutationlog.DefiniteWALAbort
 		var rejection interface{ graphWriteRejection() error }
-		if !stagedPublicationRequiresRecovery(err) && errors.As(err, &abort) {
+		if disposition == publicationNotApplied && errors.As(err, &abort) {
 			if errors.As(err, &rejection) {
 				return rejection.graphWriteRejection()
 			}
@@ -803,8 +802,7 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		}
 		// Match graph-first semantics after admission. A definite write
 		// failure leaves the graph-applied candidate for append-only repair.
-		// An unknown result is fenced by commitLocalVertexWALLocked.
-		ownsDefiniteRejection := !dirty && abort != nil && !stagedPublicationRequiresRecovery(err) && !s.runtime.ReceiptsEnabled()
+		ownsDefiniteRejection := !dirty && abort != nil && !s.runtime.ReceiptsEnabled()
 		if ownsDefiniteRejection {
 			retainedExactScope := false
 			switch op := effect.(type) {
@@ -833,7 +831,10 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 			}
 		}
 		approval := &localVertexWALApproval{effect: effect, diskApproved: writer.search.approved}
-		return s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, approval, err)
+		return s.retainLocalGraphPublicationLocked(mutation, effect, approval, err)
+	}
+	if s.onAppend != nil {
+		s.onAppend()
 	}
 	return nil
 }

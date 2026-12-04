@@ -753,7 +753,7 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 			writer.StorageRowWriter = effect.vertexAbsence
 		}
 	}
-	if err := s.appendLocalGraphWALLocked(pending.walOp, writer, nil); err != nil {
+	if err := s.appendLocalGraphWALLocked(pending.walOp, writer); err != nil {
 		return connect.NewError(connect.CodeUnavailable,
 			fmt.Errorf("local mutation publication repair: %w", err))
 	}
@@ -1530,7 +1530,10 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			}
 		}
 		var err error
-		storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
+		storedOperation, err = s.commitReplicatedGraphOnlyVertexPut(ctx, pending)
+		if storedOperation == "" && err == nil {
+			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
+		}
 		if storedOperation == "" && err == nil {
 			if isAnyGraphAdd(m) {
 				storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)

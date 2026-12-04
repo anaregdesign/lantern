@@ -56,13 +56,23 @@ while Log excludes readers and the outer gates are held. Legacy graph-first
 WAL failures retain the original mutation for append-only repair; indeterminate
 receipt commits remain fail-stop. A closed CDC fault channel is never reused.
 
-Vertex Put projects the Core decision in request order. The public response
-keeps every slot, ordinary relay evidence has contiguous indexes for the
-accepted slots, and Receipt evidence preserves the original request indexes.
-A local Receipt call owns one immutable original Vertex per slot and its
-accepted live evidence shares that value. The ordinary graph-first envelope
-owns its live payloads through repair. Reusing that envelope preserves its
-HLC, accepted slots and bytes even when the original TTL has elapsed.
+On the certified serving cut, ordinary local Vertex Put, Receipt-backed
+Vertex Put, and clean GraphOnly peer Vertex Put share the staged publication
+owner. Core prepares the ordered decisions and keeps a reversible Graph
+stage under the writer cut. The public response keeps every request slot,
+ordinary relay indexes cover the accepted slots, and Receipt evidence
+preserves the original request indexes. A local Receipt call owns one
+immutable Vertex per original slot and shares it with accepted live evidence.
+Tarp writes Graph, the applicable Receipt rows, Origin/HLC, relay and the
+Search journal on the same cut. Repeated preparation uses the same owned
+decision. Visibility releases after the Log installs the entry.
+
+An admitted GraphOnly Put can retain the exact original for repair after a
+definite WAL refusal. The owner keeps the accepted bytes, HLC and repair
+preimage through TTL changes. Receipt reservations roll back after a definite
+refusal. An indeterminate write fences the runtime for durable recovery, as
+does an interruption between Tarp selection and visibility release. Pending
+GraphOnly effects with overlapping scope still use their ordered repair proof.
 
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut

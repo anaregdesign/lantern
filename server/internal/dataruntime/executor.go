@@ -799,12 +799,10 @@ func (s *Executor) newLocalMutationLocked(op *pb.MutationOp, ts hlc.Timestamp) *
 // appendPreparedLocalMutationLocked never reapplies graph effects. Its owned
 // effect envelope is reused verbatim after a graph-first WAL failure.
 func (s *Executor) appendPreparedLocalMutationLocked(effect mutationlog.MutationOp) error {
-	return s.appendLocalGraphWALLocked(effect, nil, nil)
+	return s.appendLocalGraphWALLocked(effect, nil)
 }
 
-var errLocalMutationOriginGap = errors.New("local mutation origin is not contiguous")
-
-func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writer *localVertexWALWriter, release func(mutationlog.Entry)) error {
+func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writer *localVertexWALWriter) error {
 	mutation, err := graphEffectMutation(effect)
 	if err != nil {
 		return err
@@ -820,25 +818,8 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
 		}
 	} else {
-		accept := func() {
-			if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
-				s.origins.recordProven(origin, mutation.GetSeq(), ts)
-			}
-		}
-		if s.runtime == nil || s.runtime.tarp == nil {
-			originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
-			if !ok {
-				return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x, seq %d", errLocalMutationOriginGap, origin, mutation.GetSeq()))
-			}
-			defer originStage.Abort()
-			accept = originStage.Commit
-		}
-		err := s.commitLocalVertexWALLocked(effect, ts, writer, func(entry mutationlog.Entry) {
-			if release != nil {
-				release(entry)
-			}
-			accept()
-		})
+		publication := stagedPublication{service: s}
+		_, err := publication.commitLocalVertexWAL(effect, mutation, ts, writer, nil)
 		if err != nil {
 			return err
 		}

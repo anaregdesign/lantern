@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
@@ -26,6 +27,121 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestVertexPutPublishesOneCutThroughTarpStagedApply(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		name := "GraphOnly"
+		if receipt {
+			name = "Receipt"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			cfg := durableRuntimeTestConfig(dir)
+			cfg.NamespaceFormat = keyspace.Version
+			open := func(fresh bool) *ServingRuntime {
+				if receipt {
+					runtime, _ := openTarpReceiptTestRuntime(t, dir, cfg, fresh)
+					return runtime
+				}
+				return openDurableD3SnapshotTestRuntime(t, dir, 1)
+			}
+			rt := open(true)
+			rt.tarp.trackSearch = true
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+
+			// Force both preparations and a real ApplyStaged. Distinct keys
+			// keep the effective output over the ordinary Apply entry limit.
+			paddingKey := func(generation uint64, i uint32) []byte {
+				const testFamily = 0xfe
+				return binary.BigEndian.AppendUint32(tarpServiceKey(generation, testFamily), i)
+			}
+			stage := rt.tarp.stage
+			preparations := 0
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				preparations++
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				for i := range uint32(tarp.MaxWriteBatchEntries) {
+					batch.Put(paddingKey(gen, i), []byte{1})
+				}
+				return nil
+			}
+			const liveKey, expiredKey = "same", "terminal"
+			live := &pb.Vertex{Key: liveKey, Value: &pb.Vertex_String_{String_: "original"}}
+			request := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{
+				live,
+				{Key: liveKey, Value: &pb.Vertex_String_{String_: "skip"}},
+				{Key: expiredKey, Expiration: timestamppb.New(time.Now().Add(-time.Hour))},
+			}}
+			if receipt {
+				request.ReceiptContext = publicReceiptContext(t, rt, 0x91, len(request.Vertices))
+			}
+			response, err := rt.Executor().Public().PutVertices(ctx, request)
+			rt.tarp.stage = stage
+			want := []pb.PutOutcome{
+				pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE,
+				pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET,
+				pb.PutOutcome_PUT_OUTCOME_EXPIRED,
+			}
+			if err != nil || !slices.Equal(response.GetOutcomes(), want) || preparations != 2 {
+				t.Fatalf("staged Put = %v/%v after %d preparations", response, err, preparations)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+liveKey); err != nil || found {
+				t.Fatalf("prior pin observed the staged Put: %t/%v", found, err)
+			}
+			check := func(runtime *ServingRuntime) {
+				t.Helper()
+				if seq := requireCommittedOriginSequence(t, runtime.Executor(), runtime.NodeID()); seq != 1 || runtime.log.Len() != 1 {
+					t.Fatalf("Put selected origin %d and %d relay entries", seq, runtime.log.Len())
+				}
+				if err := runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					if gen != old.Generation {
+						t.Fatalf("staged Apply changed generation from %d to %d", old.Generation, gen)
+					}
+					stored, found, err := rows.GetVertex(snap, gen, keyspace.DataPrefix+liveKey)
+					if err != nil || !found || stored.Value.GetString_() != live.GetString_() {
+						t.Fatalf("selected Vertex = %v/%t/%v", stored, found, err)
+					}
+					floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: keyspace.DataPrefix + expiredKey})
+					if err != nil || !found || floor.HLC != runtime.log.RetainedEntries()[0].HLC {
+						t.Fatalf("selected expiration barrier = %v/%t/%v", floor, found, err)
+					}
+					cut, err := readTarpSearchCut(ctx, snap, gen)
+					if err != nil || cut.last != 1 {
+						t.Fatalf("selected Search journal = %v/%v", cut, err)
+					}
+					_, err = snap.Get(paddingKey(gen, tarp.MaxWriteBatchEntries-1))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(rt)
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt = open(false)
+			check(rt)
+			if receipt {
+				duplicate, err := rt.Executor().Public().PutVertices(ctx, request)
+				if err != nil || !proto.Equal(duplicate, response) {
+					t.Fatalf("reopened original Receipt = %v/%v, want %v", duplicate, err, response)
+				}
+				check(rt)
+			}
+		})
+	}
+}
 
 func TestGraphFirstVertexWritesUseCommittedCut(t *testing.T) {
 	ctx := t.Context()
@@ -2427,6 +2543,21 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	if err != nil {
 		t.Fatal(err)
 	}
+	relayBefore, err := rt.TarpBackupWitness(old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOldPublication := func(view *graphstore.ReadView) {
+		t.Helper()
+		searchCut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil || searchCut != searchBefore {
+			t.Fatalf("original Graph cut changed its Search journal: %+v, %v", searchCut, err)
+		}
+		relay, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || relay != relayBefore || view.Revision != old.Revision {
+			t.Fatalf("original Graph cut changed its relay or revision: %+v, %d, %v", relay, view.Revision, err)
+		}
+	}
 	stage := rt.tarp.stage
 	const beforeAdmission, afterAdmission, allowRepair = 0, 1, 2
 	fault := beforeAdmission
@@ -2633,7 +2764,13 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 			t.Fatal(err)
 		}
 	}
-	checkCommitted(rt, false)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, false)
+		checkOldPublication(view)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var deferred *pb.Mutation
 	if predecessor != 0 {
 		peer, independent := hlc.NodeID{3}, hlc.NodeID{7}
@@ -2676,6 +2813,19 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 		}
 		searchChanges++
 	}
+	var beforeRepair tarpSearchCut
+	var relayBeforeRepair TarpBackupWitness
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		var err error
+		beforeRepair, err = readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		relayBeforeRepair, err = rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	fault = allowRepair
 	// The new local Put selects the old owner before obtaining its own
 	// Search approval. Its key and postimage are independent.
@@ -2685,7 +2835,6 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	if s.pendingLocalMutation != nil || s.LocalSeq(local) != 3 || rt.graph.VertexCount() != wantLive+1 || rt.graph.VertexHLCCount() != 0 {
 		t.Fatal("repair changed an unrelated graph effect or skipped relay position")
 	}
-	checkCommitted(rt, true)
 	probe := errors.New("terminal custody released")
 	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		if err := rt.graph.StoreRows(ctx, rows, snap, batch, gen, graphcache.StorageKeys[string]{Vertices: []string{keys[0]}}); err != nil {
@@ -2696,14 +2845,29 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 		t.Fatalf("successful mixed repair retained terminal custody: %v", err)
 	}
 	check(old, false)
+	checkOldPublication(old)
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, true)
 		after, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
 		if err != nil || after.last != searchBefore.last+searchChanges {
 			t.Fatalf("repair and next Write did not each publish the expected Search change: %+v, %v", after, err)
 		}
+		relay, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || relay.LocalSeq != relayBeforeRepair.LocalSeq+2 {
+			t.Fatalf("repair and next Write did not each publish the expected relay entry: %+v, %v", relay, err)
+		}
+		repairKeys := slices.Clone(keys)
+		if supersedeLive {
+			repairKeys = slices.DeleteFunc(repairKeys, func(key string) bool { return key == liveKey })
+		}
+		slices.Sort(repairKeys)
+		checkSearchJournalPublications(t, view, beforeRepair, after,
+			searchJournalPublication{digest: tarpEntryDigest(relayBeforeRepair.Digest, relayBeforeRepair.LocalSeq+1, original), keys: repairKeys},
+			searchJournalPublication{digest: relay.Digest, keys: []string{"new"}},
+		)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

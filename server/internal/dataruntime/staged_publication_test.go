@@ -14,11 +14,13 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -99,6 +101,146 @@ func TestStagedPublicationRecoveryClassification(t *testing.T) {
 		if !stagedPublicationRequiresRecovery(err) {
 			t.Errorf("unproven outcome classified as safe: %v", err)
 		}
+	}
+}
+
+func TestNativeStagedGraphPublicationReopensAfterInterruptedRelease(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)
+	s := rt.Executor()
+	rt.tarp.trackSearch = true
+	key, err := keyspace.LogicalKey("selected").Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertex := func(value string) *pb.Vertex {
+		return &pb.Vertex{Key: string(key), Value: &pb.Vertex_String_{String_: value}}
+	}
+	prior, next := vertex("prior"), vertex("committed")
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: prior}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	oldSearch, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRelay, err := rt.TarpBackupWitness(old.Snapshot, old.Generation)
+	if err != nil || oldRelay.LocalSeq != 1 {
+		t.Fatalf("initial relay = %+v, %v", oldRelay, err)
+	}
+	var original []byte
+	var stamp hlc.Timestamp
+	interrupt := errors.New("interrupt native publication after Tarp Apply")
+	func() {
+		defer func() {
+			if got := recover(); got != interrupt {
+				t.Fatalf("publication panic = %v, want %v", got, interrupt)
+			}
+		}()
+		gate := s.lockPublicationGate("test_native_interrupted_put", false)
+		defer gate.Unlock()
+		if err := s.admitOriginWrite(ctx, rt.NodeID(), 1); err != nil {
+			t.Fatal(err)
+		}
+		stamp = s.clock.Now()
+		items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: string(key), Value: next}}
+		stage, err := rt.graph.BeginGraphOnlyVertexPut(ctx, items, stamp, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication := stagedPublication{service: s, graph: stage}
+		defer publication.leave()
+		effect, err := s.localVertexPutEffectLocked(items, stage.Result().Outcomes, stamp)
+		if err != nil || effect == nil {
+			t.Fatalf("staged effect = %v, %v", effect, err)
+		}
+		original, err = encodeRelayRecord(effect, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := false
+		publication.applyWindow = func(generation, revision uint64, active bool) {
+			if generation != old.Generation || revision != old.Revision {
+				t.Fatalf("Apply base = (%d, %d), want (%d, %d)", generation, revision, old.Generation, old.Revision)
+			}
+			if active {
+				entered = true
+				return
+			}
+			if selected := db.CommittedRevision(); !entered || selected != old.Revision+1 {
+				t.Fatalf("Apply did not select one durable revision: entered=%t revision=%d", entered, selected)
+			}
+			panic(interrupt)
+		}
+		writer := &localVertexWALWriter{StorageRowWriter: stage, effect: effect}
+		disposition, err := publication.commitGraph(ctx, effect, effect.Mutation, stamp, writer, nil, stage.Commit)
+		t.Fatalf("interrupted native commit returned %v, %v", disposition, err)
+	}()
+	if !s.receiptCommitFaulted || s.pendingLocalMutation != nil {
+		t.Fatal("interrupted native commit did not fence writes or was retained for append-only repair")
+	}
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: next}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("write crossed the interrupted cut: %v", err)
+	}
+	if seq, err := s.CommittedOriginSequence(ctx, rt.NodeID()); err != nil || seq != 1 {
+		t.Fatalf("interrupted runtime acknowledged Origin = %d, %v", seq, err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, string(key)); err != nil || !found || !proto.Equal(row.Value, prior) {
+		t.Fatalf("old Graph pin = %v, %t, %v", row.Value, found, err)
+	}
+	if cut, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || cut != oldSearch {
+		t.Fatalf("old Search pin = %v, %v", cut, err)
+	}
+	if witness, err := rt.TarpBackupWitness(old.Snapshot, old.Generation); err != nil || witness != oldRelay {
+		t.Fatalf("old relay pin = %+v, %v", witness, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)
+	recovered := reopened.Executor()
+	if got, err := recovered.GetVertex(ctx, &pb.GetVertexRequest{Key: string(key)}); err != nil || !proto.Equal(got.GetVertex(), next) {
+		t.Fatalf("reopened Graph = %v, %v", got, err)
+	}
+	if seq, err := recovered.CommittedOriginSequence(ctx, reopened.NodeID()); err != nil || seq != 2 {
+		t.Fatalf("reopened Origin = %d, %v", seq, err)
+	}
+	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		witness, err := reopened.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || witness.LocalSeq != oldRelay.LocalSeq+1 || witness.Digest != tarpEntryDigest(oldRelay.Digest, witness.LocalSeq, original) {
+			t.Fatalf("reopened relay = %+v, %v", witness, err)
+		}
+		cut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		row, found, err := rows.GetVertex(view.Snapshot, view.Generation, string(key))
+		if err != nil || !found || !proto.Equal(row.Value, next) || row.HLC != stamp {
+			t.Fatalf("reopened Graph/Search cut = %+v, %t, %v", row, found, err)
+		}
+		checkSearchJournalPublications(t, view, oldSearch, cut, searchJournalPublication{digest: witness.Digest, keys: []string{string(key)}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entry := mustMutationLogEntry(t, reopened.log, oldRelay.LocalSeq+1)
+	encoded, err := encodeRelayRecord(entry.Op, 0)
+	if err != nil || !bytes.Equal(encoded, original) || entry.HLC != stamp {
+		t.Fatalf("reopened relay changed original bytes or HLC: %v", err)
 	}
 }
 
