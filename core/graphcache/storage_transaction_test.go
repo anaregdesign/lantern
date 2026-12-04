@@ -855,7 +855,10 @@ func testReceiptFiniteConnectedPublicationSettlement(t *testing.T, enable bool, 
 		t.Fatal(err)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return graph.RestoreReceiptStorageWithConnectedOmission(ctx, rows, view)
+		if enable {
+			return graph.RestoreReceiptStorageWithConnectedOmission(ctx, rows, view)
+		}
+		return graph.restoreConnectedStorage(ctx, rows, view, restoreStorageReceiptVertexHeaders|restoreStorageOmitStartupEdgeHeaders)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -865,10 +868,9 @@ func testReceiptFiniteConnectedPublicationSettlement(t *testing.T, enable bool, 
 	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
 		t.Fatal(err)
 	}
-	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.storage.requestsFiniteConnectedOmission {
-		t.Fatal("expected the certified default Receipt profile")
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.storage.requestsFiniteConnectedOmission != enable {
+		t.Fatal("Receipt restore did not select the requested policy")
 	}
-	graph.storage.requestsFiniteConnectedOmission = enable
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

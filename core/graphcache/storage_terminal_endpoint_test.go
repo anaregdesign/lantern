@@ -58,8 +58,8 @@ func TestReceiptTerminalExpiryReleasesFiniteEndpointFromCertifiedTopology(t *tes
 		)
 	})
 	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
-	if _, expiry, resident, cold := graph.vertices.PeekResident("a"); !resident || !cold || !expiry.Equal(vertexDeadline) {
-		t.Fatal("connected finite endpoint must retain its cold deadline until terminal expiry")
+	if _, _, resident, _ := graph.vertices.PeekResident("a"); resident {
+		t.Fatal("certified Receipt restore retained the finite connected endpoint")
 	}
 	old, err := db.Read()
 	if err != nil {
@@ -86,6 +86,9 @@ func TestReceiptTerminalExpiryReleasesFiniteEndpointFromCertifiedTopology(t *tes
 	}
 	if before, found, err := rows.GetSource(old.Snapshot, old.Generation, retiring, graphstore.SourceID{}); err != nil || !found || !before.Equal(elapsed) {
 		t.Fatalf("old pin lost the retired Source: %+v/%t/%v", before, found, err)
+	}
+	if before, found, err := rows.GetVertexMetadata(old.Snapshot, old.Generation, "a"); err != nil || !found || !before.Expiration.Equal(vertexDeadline) {
+		t.Fatalf("old pin lost the finite endpoint: %+v/%t/%v", before, found, err)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, retiring); err != nil || found {

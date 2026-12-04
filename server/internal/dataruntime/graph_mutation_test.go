@@ -309,8 +309,9 @@ func testGraphMutationPreservesCertifiedTopology(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := activate(seed)
-	large := &pb.Vertex{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0x37}, graphcache.GraphMutationMaxScratchBytes+1)}}
-	head := &pb.Vertex{Key: "head", Value: &pb.Vertex_String_{String_: "initial"}}
+	deadline := timestamppb.New(time.Now().Add(30 * time.Minute))
+	large := &pb.Vertex{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0x37}, graphcache.GraphMutationMaxScratchBytes+1)}, Expiration: deadline}
+	head := &pb.Vertex{Key: "head", Value: &pb.Vertex_String_{String_: "initial"}, Expiration: deadline}
 	for _, vertex := range []*pb.Vertex{large, head, {Key: "isolated"}} {
 		if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
 			t.Fatal(err)
@@ -336,9 +337,7 @@ func testGraphMutationPreservesCertifiedTopology(t *testing.T) {
 		if err := cfg.ConfigureGraph(graph); err != nil {
 			t.Fatal(err)
 		}
-		// Exercise the real Receipt relay on a certified topology before
-		// the Receipt provider elects this profile by default.
-		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+		stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -350,7 +349,7 @@ func testGraphMutationPreservesCertifiedTopology(t *testing.T) {
 	}
 	rt, svc := open()
 	if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.VertexCount() != 3 || rt.graph.EdgeCount() != 1 || len(rt.graph.SnapshotVertices()) != 0 {
-		t.Fatal("predecessor did not reopen with omitted permanent topology")
+		t.Fatal("predecessor did not reopen with omitted finite connected topology")
 	}
 	rows, err := graphstorage.Rows()
 	if err != nil {
@@ -363,7 +362,7 @@ func testGraphMutationPreservesCertifiedTopology(t *testing.T) {
 	t.Cleanup(func() { _ = old.Close() })
 	put := func(key, value string) *pb.GraphMutationItem {
 		return &pb.GraphMutationItem{Operation: &pb.GraphMutationItem_PutVertex{
-			PutVertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+			PutVertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: deadline},
 		}}
 	}
 	add := func(tail, head string, weight float32, identity byte) *pb.GraphMutationItem {
@@ -401,7 +400,7 @@ func testGraphMutationPreservesCertifiedTopology(t *testing.T) {
 		t.Fatalf("mixed publication = %v/%v", result, err)
 	}
 	if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.VertexCount() != 4 || rt.graph.EdgeCount() != 3 || len(rt.graph.SnapshotVertices()) != 0 {
-		t.Fatal("mixed publication grew eligible permanent Vertex descriptors or lost topology")
+		t.Fatal("mixed publication grew eligible finite Vertex descriptors or lost topology")
 	}
 	if observed, err := svc.CommittedOriginSequence(ctx, cfg.NodeID); err != nil || observed != originalSeq+1 {
 		t.Fatalf("mixed Native Origin = %d/%v", observed, err)

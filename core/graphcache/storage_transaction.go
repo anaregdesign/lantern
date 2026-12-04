@@ -256,7 +256,7 @@ func (tx *GraphMutationTransaction[S, T]) StorageVerticesSettled(ctx context.Con
 	if !tx.vertex.stage.cache.usesSettledUnprojectedEdgeHeadersLocked() {
 		return nil
 	}
-	return tx.vertex.stage.storageVerticesSettled(ctx, keys, false)
+	return tx.vertex.stage.storageVerticesSettled(ctx, keys, tx.mixed.stored)
 }
 
 // StorageVerticesSettled retires connected descriptors for graph-first Put

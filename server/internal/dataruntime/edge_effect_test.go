@@ -194,7 +194,7 @@ func TestReceiptOrderedEdgePutSettlesFiniteRevival(t *testing.T) {
 		if err := seed.Close(); err != nil {
 			t.Fatal(err)
 		}
-		rt, svc := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+		rt, svc := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
 		resident := func(key string) bool {
 			return slices.ContainsFunc(rt.graph.SnapshotVertices(), func(slot graphcache.SnapshotVertex[string, *pb.Vertex]) bool {
 				return slot.Key == key
@@ -2839,11 +2839,19 @@ func TestCertifiedReceiptOrdinaryAddRollsBackWhenOriginalRowsHaveNoScopedOwner(t
 }
 
 func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
-	for _, name := range []string{"missing", "elapsed"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		elapsed, newBucket, receipt bool
+	}{
+		{name: "missing"},
+		{name: "elapsed", elapsed: true},
+		{name: "elapsed on new bucket", elapsed: true, newBucket: true},
+		{name: "elapsed on new receipt-bearing bucket", elapsed: true, newBucket: true, receipt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
-				elapsed := name == "elapsed"
+				elapsed, newBucket := tc.elapsed, tc.newBucket
 				seed, _ := openCertifiedReceiptOrdinaryAddRuntime(t)
 				cfg := certifiedReceiptOrdinaryAddConfig(seed.GraphStore().Directory())
 				rows, err := graphstorage.Rows()
@@ -2851,6 +2859,10 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 					t.Fatal(err)
 				}
 				key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "a", Head: keyspace.DataPrefix + "b"}
+				target, tail, weight := key, "a", float32(8)
+				if newBucket {
+					target.Tail, tail, weight = keyspace.DataPrefix+"x", "x", 3
+				}
 				deadline := time.Now().Add(time.Minute)
 				// Prepare the accepted dormant Edge with either a physically
 				// absent endpoint or a cold endpoint that expires below.
@@ -2871,7 +2883,7 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 				if err := seed.Close(); err != nil {
 					t.Fatal(err)
 				}
-				rt, svc := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+				rt, svc := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
 				db := rt.GraphStore()
 				old, err := db.Read()
 				if err != nil {
@@ -2889,9 +2901,12 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 					t.Fatalf("dormant endpoint still served before Add: %v", err)
 				}
 				id := graphcache.ContribID{0xd5}
-				req := &pb.AddEdgeRequest{ContribId: id[:], Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 3}}
+				req := &pb.AddEdgeRequest{ContribId: id[:], Edge: &pb.Edge{Tail: tail, Head: "b", Weight: 3}}
+				if tc.receipt {
+					req.ReceiptContext = publicReceiptContext(t, rt, 0x31, 1)
+				}
 				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse dormant endpoint revival")}
-				restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 8}}, refusal)
+				restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: weight}}, refusal)
 				seq := svc.LocalSeq(rt.NodeID())
 				_, err = svc.Public().AddEdge(ctx, req)
 				restore()
@@ -2903,7 +2918,7 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 					if err != nil || found != elapsed || head != prior {
 						t.Fatalf("definite refusal changed the selected endpoint: %+v/%t/%v", head, found, err)
 					}
-					if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || found {
+					if _, found, err := rows.GetSource(view.Snapshot, view.Generation, target, graphstore.SourceID{ContribID: id}); err != nil || found {
 						t.Fatalf("definite refusal published the Source: %t/%v", found, err)
 					}
 					return nil
@@ -2923,7 +2938,7 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 					advance++
 				}
 				replay, err := svc.Public().AddEdge(ctx, req)
-				if err != nil || replay.GetEffectiveWeight() != 8 || svc.LocalSeq(rt.NodeID()) != seq+advance ||
+				if err != nil || replay.GetEffectiveWeight() != weight || svc.LocalSeq(rt.NodeID()) != seq+advance ||
 					rt.graph.ResidentEdgeCount() != 0 || len(rt.graph.SnapshotVertices()) != 0 {
 					t.Fatalf("dormant Add repair/retry = %v/%v, resident Edge count %d", replay, err, rt.graph.ResidentEdgeCount())
 				}
@@ -2933,13 +2948,23 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 				if err := errors.Join(old.Close(), rt.Close()); err != nil {
 					t.Fatal(err)
 				}
-				reopened, next := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+				wantEdges := 2
+				if newBucket {
+					wantEdges++
+				}
+				reopened, next := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, wantEdges)
 				if reply, err := next.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "b"}); err != nil || reply.GetVertex().GetExpiration() != nil {
 					t.Fatalf("reopened permanent endpoint = %v/%v", reply, err)
 				}
-				if reply, err := next.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"}); err != nil ||
-					reply.GetEdge().GetWeight() != 8 || next.LocalSeq(reopened.NodeID()) != seq+advance || reopened.graph.ResidentEdgeCount() != 0 {
+				if reply, err := next.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: "b"}); err != nil ||
+					reply.GetEdge().GetWeight() != weight || next.LocalSeq(reopened.NodeID()) != seq+advance || reopened.graph.ResidentEdgeCount() != 0 {
 					t.Fatalf("reopened dormant Edge = %v/%v", reply, err)
+				}
+				if tc.receipt {
+					original, err := next.Public().AddEdge(ctx, req)
+					if err != nil || !proto.Equal(original, replay) || next.LocalSeq(reopened.NodeID()) != seq+advance {
+						t.Fatalf("reopened Add original = %v/%v, want %v", original, err, replay)
+					}
 				}
 			})
 		})
@@ -2975,10 +3000,10 @@ func openCertifiedReceiptOrdinaryAddRuntime(t *testing.T) (*ServingRuntime, *Exe
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg)
+	return reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
 }
 
-func reopenCertifiedReceiptOrdinaryAddRuntime(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
+func reopenCertifiedReceiptOrdinaryAddRuntime(t *testing.T, cfg ReceiptDatabaseConfig, wantEdges int) (*ServingRuntime, *Executor) {
 	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.OpenExisting(ctx, cfg.Path, cfg.NodeID)
@@ -3009,8 +3034,9 @@ func reopenCertifiedReceiptOrdinaryAddRuntime(t *testing.T, cfg ReceiptDatabaseC
 	if err := rt.ActivatePublicReceipts(service, replication); err != nil {
 		t.Fatal(err)
 	}
-	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.ResidentEdgeCount() != 0 || graph.EdgeCount() != 2 {
-		t.Fatal("Receipt fixture did not reopen with certified dormant Edges")
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.ResidentEdgeCount() != 0 || graph.EdgeCount() != wantEdges {
+		t.Fatalf("Receipt fixture reopened with %d Edges (%d resident), want %d certified durable Edges",
+			graph.EdgeCount(), graph.ResidentEdgeCount(), wantEdges)
 	}
 	return rt, service
 }

@@ -29,8 +29,8 @@ func testCertifiedReceiptOrdinaryEdgePutUsesOmittedFiniteEndpoint(t *testing.T, 
 	}
 	applicationTime := now
 	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return applicationTime })
-	if !graph.vertices.Detach("a") {
-		t.Fatal("fixture did not have a finite connected descriptor")
+	if _, _, resident, _ := graph.vertices.PeekResident("a"); resident {
+		t.Fatal("certified Receipt restore retained the finite connected descriptor")
 	}
 	old, err := db.Read()
 	if err != nil {

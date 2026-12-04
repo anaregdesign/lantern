@@ -171,11 +171,21 @@ func (s *stagedEdgeAdd[S, T]) omittedVertexPreimages(keys []S) map[S]storedVerte
 	}
 	var preimages map[S]storedVertexBefore
 	for _, key := range keys {
-		if row := omitted[key]; row.present {
+		row := omitted[key]
+		if !row.present && s.storedAppend != nil {
+			if dormant := s.storedAppend.endpointPreimages[key]; dormant.receiptOmitted != nil {
+				row = dormant
+			}
+		}
+		if row.present {
 			if preimages == nil {
 				preimages = make(map[S]storedVertexBefore)
 			}
-			preimages[key] = storedVertexBefore{omitted: true, meta: row.meta, present: true}
+			if row.receiptOmitted == nil {
+				preimages[key] = storedVertexBefore{omitted: true, meta: row.meta, present: true}
+			} else {
+				preimages[key] = *row.receiptOmitted
+			}
 		}
 	}
 	return preimages

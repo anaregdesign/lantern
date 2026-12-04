@@ -6059,13 +6059,18 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		spool.MaxFrameBytes = frameCap
 		installer = replication.NewStoredGraphOnlySnapshotInstaller(f.primary[1], f.data[1].GraphCache(), f.primary[1], spool)
 	}
+	vertexExpiry := timestamppb.New(now.Add(30 * time.Minute))
 	for _, key := range []string{tail, head} {
 		var putReceipt *pb.MutationReceiptContext
+		vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}
 		if key == tail {
 			putReceipt = receipt
+			if receipts {
+				vertex.Expiration = vertexExpiry
+			}
 		}
 		got, err := sender.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
-			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: true}}, ReceiptContext: putReceipt,
+			Vertex: vertex, ReceiptContext: putReceipt,
 		}))
 		if err != nil || got.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
 			t.Fatalf("seed Vertex %q = %v/%v", key, got, err)
@@ -6154,6 +6159,15 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			}
 		}
 	}()
+	selectedVertexExpiry := timestamppb.New(now.Add(45 * time.Minute))
+	if receipts {
+		updated, err := sender.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: tail, Value: &pb.Vertex_String_{String_: "selected finite"}, Expiration: selectedVertexExpiry},
+		}))
+		if err != nil || updated.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("update omitted finite Receipt endpoint = %v/%v", updated, err)
+		}
+	}
 	putEdge(8)
 	deadline := timestamppb.New(now.Add(time.Hour))
 	for first := 0; first < count; first += batchSize {
@@ -6263,7 +6277,14 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		t.Fatalf("receiver opened %d extra Snapshots instead of resuming the same signed sender", next)
 	}
 	var priorEdges int
+	var priorFinite bool
 	for _, item := range finishBackup() {
+		if vertex := item.GetVertex(); receipts && vertex != nil && vertex.GetKey() == tail {
+			priorFinite = true
+			if !vertex.GetNil() || !proto.Equal(vertex.GetExpiration(), vertexExpiry) {
+				t.Fatalf("old pinned Backup changed the finite Endpoint: %v", vertex)
+			}
+		}
 		if edge := item.GetEdge(); edge != nil {
 			priorEdges++
 			if edge.GetWeight() != 4 || edge.GetTail() != tail || edge.GetHead() != head {
@@ -6273,6 +6294,9 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	}
 	if priorEdges != 1 {
 		t.Fatalf("old pinned Backup had %d Edges, want 1", priorEdges)
+	}
+	if receipts && !priorFinite {
+		t.Fatal("old pinned Backup lost the finite Endpoint")
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
@@ -6285,6 +6309,15 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			pair := graphcache.EdgeKey[string]{Tail: "data:" + tail, Head: "data:" + head}
 			if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{pair}) {
 				t.Fatal("Receipt provider retained the settled Edge descriptor")
+			}
+			for _, slot := range graph.SnapshotVertices() {
+				if slot.Key == pair.Tail {
+					t.Fatalf("Receipt provider retained the finite connected Vertex: %+v", slot)
+				}
+			}
+			got, err := runtime.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: tail})
+			if err != nil || got.GetVertex().GetString_() != "selected finite" || !proto.Equal(got.GetVertex().GetExpiration(), selectedVertexExpiry) {
+				t.Fatalf("selected finite Receipt endpoint = %v/%v", got, err)
 			}
 		}
 		for _, origin := range origins {

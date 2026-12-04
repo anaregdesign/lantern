@@ -221,6 +221,10 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		Expiration: timestamppb.New(time.Now().UTC().Add(time.Hour)),
 	}
 	edge := &pb.Edge{Tail: "tail", Head: "head", Weight: 7}
+	connected := &pb.Vertex{
+		Key: edge.GetTail(), Value: &pb.Vertex_String_{String_: "connected finite"},
+		Expiration: timestamppb.New(time.Now().UTC().Add(30 * time.Minute)),
+	}
 	physical := graphcache.EdgeKey[string]{Tail: keyspace.DataPrefix + edge.GetTail(), Head: keyspace.DataPrefix + edge.GetHead()}
 	for _, mode := range []ReceiptMode{ReceiptModeFresh, ReceiptModeRestart} {
 		receipt := validReceiptProviderConfig(mode)
@@ -239,7 +243,7 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		public := runtime.Executor().Public()
 		if mode == ReceiptModeFresh {
 			if _, err := public.PutVertices(t.Context(), &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
-				vertex, {Key: edge.GetTail()}, {Key: edge.GetHead()},
+				vertex, connected, {Key: edge.GetHead()},
 			}}); err != nil {
 				t.Fatal(err)
 			}
@@ -255,6 +259,10 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		got, err := public.GetVertex(t.Context(), &pb.GetVertexRequest{Key: vertex.GetKey()})
 		if err != nil || !proto.Equal(got.GetVertex(), vertex) || runtime.Executor().LocalSeq(replication.NodeID) != 2 {
 			t.Fatalf("Receipt mode %v changed the exact namespaced cut: %v, %v", mode, got, err)
+		}
+		got, err = public.GetVertex(t.Context(), &pb.GetVertexRequest{Key: connected.GetKey()})
+		if err != nil || !proto.Equal(got.GetVertex(), connected) {
+			t.Fatalf("Receipt mode %v changed the finite connected Vertex: %v, %v", mode, got, err)
 		}
 		visible, err := public.GetEdge(t.Context(), &pb.GetEdgeRequest{Tail: edge.GetTail(), Head: edge.GetHead()})
 		if err != nil || visible.GetEdge().GetWeight() != edge.GetWeight() {

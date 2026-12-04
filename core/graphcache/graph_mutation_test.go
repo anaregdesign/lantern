@@ -804,9 +804,8 @@ func TestStoredMixedChecksOmittedFiniteEndpoint(t *testing.T) {
 				}
 			} else {
 				graph = recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
-				// Receipt does not elect finite connected omission at startup.
-				if !graph.vertices.Detach(anchor.Tail) {
-					t.Fatal("fixture did not have its original finite descriptor")
+				if _, _, found, _ := graph.vertices.PeekResident(anchor.Tail); found {
+					t.Fatal("certified Receipt restore retained the finite connected descriptor")
 				}
 			}
 			old, err := db.Read()

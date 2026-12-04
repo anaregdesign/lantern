@@ -303,8 +303,8 @@ func testReceiptStoredAppendUsesOmittedFiniteConnectedEndpoint(t *testing.T, pro
 		graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
 		t.Fatal(err)
 	}
-	if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.vertices.Detach("finite") {
-		t.Fatal("fixture did not start from a certified topology with a finite descriptor to omit")
+	if _, _, resident, _ := graph.vertices.PeekResident("finite"); !graph.UsesSettledUnprojectedEdgeHeaders() || resident {
+		t.Fatal("certified Receipt restore retained the finite connected descriptor")
 	}
 	old, err := db.Read()
 	if err != nil {

@@ -301,17 +301,30 @@ func (c *GraphCache[S, T]) checkStoredAppendFirstBucketEndpointLocked(
 			if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
 				return err
 			}
-			before.promotionDegree = &degree
 			if receiptFinite {
-				// readEndpoint obtained the header on this same pin. The
-				// writer checks it again with the exact degree before the WAL.
 				before.retainOmission = true
-				return nil
+				return c.captureStoredReceiptAppendEndpoint(view, key, before, degree)
 			}
+			before.promotionDegree = &degree
 			return checkStoredPromotedEndpoint(ctx, store.rows, view.Snapshot, view.Generation, key, *before)
 		}
 	}
 	return c.checkStoredFirstBucketEndpointLocked(ctx, view, key, kind, *before, checkedVertex)
+}
+
+// Transfer the omitted physical preimage to the Add writer and undo stage.
+// Its applied slot and local clock may change before the original is written.
+func (c *GraphCache[S, T]) captureStoredReceiptAppendEndpoint(
+	view *graphstore.ReadView, key S, before *storedEdgeEndpointBefore, degree graphstore.TopologyDegree,
+) error {
+	prior := storedVertexBefore{meta: before.meta, present: true, omitted: true}
+	prior, err := c.storage.readVertexFloors(view.Snapshot, view.Generation, key, prior)
+	if err != nil {
+		return err
+	}
+	before.promotionDegree = &degree
+	before.receiptOmitted = &prior
+	return nil
 }
 
 func checkStoredPromotedEndpoint[S comparable, T any](

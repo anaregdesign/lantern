@@ -2697,7 +2697,7 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 			excluded, victim, beyond := prefix+"0", prefix+"a", prefix+"b"
 			items := []*pb.Vertex{{Key: excluded}, {Key: victim}, {Key: beyond}}
 			var expires time.Time
-			if !profile.connected {
+			if !profile.connected || !profile.corrupt {
 				expires = time.Now().Add(30 * time.Minute)
 				items[1].Expiration = timestamppb.New(expires)
 			}
