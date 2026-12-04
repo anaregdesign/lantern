@@ -21,6 +21,7 @@ import (
 // tarpDiskSearchInput is tied to a pinned graph read. Building or opening a
 // derived view cannot resolve any Vertex from a newer graph revision.
 type tarpDiskSearchInput struct {
+	view       *graphstore.ReadView // populated by captureTarpDiskSearchInput for build
 	snapshot   *tarp.Snapshot
 	generation uint64
 	rows       *graphstore.Rows[string, *pb.Vertex]
@@ -55,7 +56,7 @@ func captureTarpDiskSearchInput(ctx context.Context, view *graphstore.ReadView, 
 		// backup and applying a different suffix at the same sequence.
 		Digest: cut.digest,
 	}
-	return tarpDiskSearchInput{snapshot: view.Snapshot, generation: view.Generation, rows: rows, source: source, changeCut: cut, projection: projection}, nil
+	return tarpDiskSearchInput{view: view, snapshot: view.Snapshot, generation: view.Generation, rows: rows, source: source, changeCut: cut, projection: projection}, nil
 }
 
 func (in tarpDiskSearchInput) documents(ctx context.Context) iter.Seq2[search.DiskDocument, error] {
@@ -72,8 +73,24 @@ func (in tarpDiskSearchInput) documents(ctx context.Context) iter.Seq2[search.Di
 	}
 }
 
+func (in tarpDiskSearchInput) buildDocuments(ctx context.Context) iter.Seq2[search.DiskDocument, error] {
+	return func(yield func(search.DiskDocument, error) bool) {
+		// Close after the source iterator unwinds. The remaining build work
+		// reads only the derived records and the copied source witness.
+		defer func() { _ = in.view.Close() }()
+		in.documents(ctx)(yield)
+	}
+}
+
+// build consumes the captured Graph view. Selection can use the copied source
+// witness to check a fresh writer cut.
 func (in tarpDiskSearchInput) build(ctx context.Context, db *tarp.DB, base uint64, analyzer search.Analyzer, opts ...search.IndexOption) error {
-	return search.BuildDiskBase(ctx, db, base, in.source, in.documents(ctx), analyzer, opts...)
+	if in.view == nil {
+		return errTarpSearchCut
+	}
+	// A build can fail before it starts reading documents.
+	defer func() { _ = in.view.Close() }()
+	return search.BuildDiskBase(ctx, db, base, in.source, in.buildDocuments(ctx), analyzer, opts...)
 }
 
 func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.Vertex]) search.DiskDocument {
