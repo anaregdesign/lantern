@@ -56,6 +56,14 @@ while Log excludes readers and the outer gates are held. Legacy graph-first
 WAL failures retain the original mutation for append-only repair; indeterminate
 receipt commits remain fail-stop. A closed CDC fault channel is never reused.
 
+Vertex Put projects the Core decision in request order. The public response
+keeps every slot, ordinary relay evidence has contiguous indexes for the
+accepted slots, and Receipt evidence preserves the original request indexes.
+A local Receipt call owns one immutable original Vertex per slot and its
+accepted live evidence shares that value. The ordinary graph-first envelope
+owns its live payloads through repair. Reusing that envelope preserves its
+HLC, accepted slots and bytes even when the original TTL has elapsed.
+
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
 retains publication -> receipt-origin -> Store snapshot -> retired catalog ->

@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -366,6 +367,8 @@ func TestVertexPutReceiptCoordinatorPreservesExactOutcomesAndRetry(t *testing.T)
 	if !ok || len(envelope.Accepted) != 2 ||
 		envelope.Accepted[0].Index != 0 ||
 		envelope.Accepted[0].Outcome != graphcache.PutOutcomeAppliedAndLive ||
+		envelope.Accepted[0].Item.Value != envelope.Original[0] ||
+		envelope.Original[0] == first ||
 		envelope.Accepted[1].Index != 2 ||
 		envelope.Accepted[1].Outcome != graphcache.PutOutcomeExpired {
 		t.Fatalf("accepted projection = %#v", envelope)
@@ -699,12 +702,13 @@ func TestVertexPutReceiptMultiHopReconstructsOriginEffects(t *testing.T) {
 
 func TestSparseReceiptVertexPutRollsBackDefiniteWALRefusal(t *testing.T) {
 	ctx := t.Context()
+	dir := t.TempDir()
 	cfg := durableRuntimeTestConfig("")
 	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
 		graphcache.EnableStorageKeyPrefixIndex(graph)
 		return nil
 	}
-	rt, executor := openTarpReceiptTestRuntimeWithStoragePolicy(t, t.TempDir(), cfg, true, true)
+	rt, executor := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, true, true)
 	const key, peer = "connected", "neighbor"
 	original := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "original"}}
 	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{original, {Key: peer}}}); err != nil {
@@ -771,5 +775,23 @@ func TestSparseReceiptVertexPutRollsBackDefiniteWALRefusal(t *testing.T) {
 	res, err = executor.PutVertices(ctx, input)
 	if err != nil || !slices.Equal(res.GetOutcomes(), wanted) || executor.LocalSeq(cfg.NodeID) != seq+1 {
 		t.Fatalf("durable Receipt replay changed the original outcomes: %v, %v", res, err)
+	}
+	entry := mustMutationLogEntry(t, rt.log, seq+1)
+	wire, err := encodeReceiptVertexPutWAL(entry.Op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, executor = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
+	res, err = executor.PutVertices(ctx, input)
+	if err != nil || !slices.Equal(res.GetOutcomes(), wanted) || executor.LocalSeq(cfg.NodeID) != seq+1 {
+		t.Fatalf("Receipt replay after reopen changed the original outcomes: %v, %v", res, err)
+	}
+	restored := mustMutationLogEntry(t, rt.log, seq+1)
+	gotWire, err := encodeReceiptVertexPutWAL(restored.Op)
+	if err != nil || !bytes.Equal(gotWire, wire) || restored.HLC != entry.HLC {
+		t.Fatalf("Receipt reopen changed original relay bytes or HLC: %v", err)
 	}
 }

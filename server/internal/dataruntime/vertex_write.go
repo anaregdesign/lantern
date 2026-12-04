@@ -438,7 +438,7 @@ func (s *Executor) commitLocalVertexWALLocked(
 }
 
 func (s *Executor) putLocalVerticesLocked(
-	ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], in []*pb.Vertex, ts hlc.Timestamp, ifAbsent bool,
+	ctx context.Context, items []graphcache.VertexItem[string, *pb.Vertex], ts hlc.Timestamp, ifAbsent bool,
 	admission *graphcache.WriteAdmission,
 ) (*pb.PutVerticesResponse, error) {
 	graph := s.stagedLocalVertexGraphLocked()
@@ -450,18 +450,22 @@ func (s *Executor) putLocalVerticesLocked(
 		defer publication.leave()
 	}
 	if graph != nil {
-		return s.putStagedLocalVerticesLocked(ctx, graph, items, in, ts, ifAbsent, admission, publication)
+		return s.putStagedLocalVerticesLocked(ctx, graph, items, ts, ifAbsent, admission, publication)
 	}
 	outcomes, err := s.putVertexBatchAtCut(items, ts, ifAbsent, admission)
 	if err != nil {
 		return nil, searchIndexWriteError(err)
 	}
-	wireOutcomes, err := putOutcomes(outcomes, len(in))
+	wireOutcomes, err := putOutcomes(outcomes, len(items))
 	if err != nil {
 		return nil, err
 	}
-	if op := replicatedPutVerticesMutation(in, outcomes); op != nil {
-		if err := s.publishLocalGraphPutLocked(op, ts, acceptedPutOutcomes(outcomes), graphcache.EdgePutStorageEffects[string]{}, nil); err != nil {
+	effect, err := s.localVertexPutEffectLocked(items, outcomes, ts)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
+	}
+	if effect != nil {
+		if err := s.publishLocalGraphEffectLocked(effect); err != nil {
 			return nil, err
 		}
 	}
@@ -512,7 +516,7 @@ func (s *Executor) localVertexStageUsesAppliedView(graph *graphcache.GraphCache[
 }
 
 func (s *Executor) putStagedLocalVerticesLocked(
-	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.VertexItem[string, *pb.Vertex], in []*pb.Vertex,
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.VertexItem[string, *pb.Vertex],
 	ts hlc.Timestamp, ifAbsent bool,
 	admission *graphcache.WriteAdmission, publication *stagedPublication,
 ) (*pb.PutVerticesResponse, error) {
@@ -547,24 +551,22 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	}
 	defer stage.Abort()
 	outcomes := stage.Result().Outcomes
-	wireOutcomes, err := putOutcomes(outcomes, len(in))
+	wireOutcomes, err := putOutcomes(outcomes, len(items))
 	if err != nil {
 		return nil, err
 	}
-	op := replicatedPutVerticesMutation(in, outcomes)
-	if op == nil {
-		return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
-	}
-	mutation := s.newLocalMutationLocked(op, ts)
-	if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
-		return nil, err
-	}
-	if _, err := s.pendingVertexPutCut(ctx, mutation, false); err != nil {
-		return nil, err
-	}
-	effect, err := newGraphPutEffectEnvelope(mutation, acceptedPutOutcomes(outcomes))
+	effect, err := s.localVertexPutEffectLocked(items, outcomes, ts)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
+	}
+	if effect == nil {
+		return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
+	}
+	if err := s.checkUnscopedOwnedEdgeOverlap(effect.Mutation); err != nil {
+		return nil, err
+	}
+	if _, err := s.pendingVertexPutCut(ctx, effect.Mutation, false); err != nil {
+		return nil, err
 	}
 	if err := s.publishStagedLocalVertexWALLocked(ctx, effect, stage, dirty, publication); err != nil {
 		return nil, err

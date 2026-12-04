@@ -1114,6 +1114,82 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 	})
 }
 
+func TestLocalVertexPutRetainsExactAcceptedSlotsForRepair(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "occupied"}}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(time.Second)
+		live := &pb.Vertex{Key: "repeated", Value: &pb.Vertex_Bytes{Bytes: []byte("accepted")}, Expiration: timestamppb.New(deadline)}
+		request := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{
+			{Key: "occupied"},
+			{Key: "repeated", Expiration: timestamppb.New(time.Now().Add(-time.Second))},
+			live,
+			{Key: "repeated", Value: &pb.Vertex_String_{String_: "skipped"}},
+		}}
+		stage := rt.tarp.stage
+		refusal := errors.New("definite write refusal")
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+			keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+		) error {
+			if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+				return err
+			}
+			return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: refusal}
+		}
+		response, err := executor.PutVertices(ctx, request)
+		rt.tarp.stage = stage
+		if response != nil || !errors.Is(err, refusal) || executor.pendingLocalMutation == nil || executor.LocalSeq(rt.clock.NodeID()) != 1 {
+			t.Fatalf("Put before repair = %v/%v, pending %v", response, err, executor.pendingLocalMutation)
+		}
+		effect := executor.pendingLocalMutation.walOp.(*graphPutEffectEnvelope)
+		entries := effect.Mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+		wantAccepted := []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}, {Index: 1, Kind: graphPutEffectLive}}
+		if !slices.Equal(effect.Accepted, wantAccepted) || len(entries) != 2 ||
+			entries[0].GetCausalBarrier().GetKey() != "repeated" || !proto.Equal(entries[1].GetLive(), live) {
+			t.Fatalf("accepted relay slots = %v, %v", effect.Accepted, entries)
+		}
+		want, err := encodeGraphPutEffectWAL(effect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		live.GetBytes()[0] = 'X'
+		time.Sleep(time.Until(deadline))
+		if err := func() error {
+			gate := executor.lockPublicationGate("test_vertex_repair", false)
+			defer gate.Unlock()
+			return executor.prepareLocalMutationLocked()
+		}(); err != nil {
+			t.Fatal(err)
+		}
+		checkRelay := func(rt *ServingRuntime) {
+			t.Helper()
+			var found bool
+			if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+				if entry.Seq == 2 {
+					got, err := encodeGraphPutEffectWAL(entry.Op)
+					if err != nil || !bytes.Equal(got, want) || entry.HLC != hlcFromProto(effect.Mutation.GetHlc()) {
+						t.Fatalf("repaired relay changed original bytes or HLC: %v", err)
+					}
+					found = true
+				}
+				return nil
+			}); err != nil || !found {
+				t.Fatalf("repaired relay missing: %v", err)
+			}
+		}
+		checkRelay(rt)
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rt, _ = newStagedGraphFirstVertexRuntime(t, dir)
+		checkRelay(rt)
+	})
+}
+
 func TestExpiredPeerVertexOwnerRetriesThroughOrdinaryBarrier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()

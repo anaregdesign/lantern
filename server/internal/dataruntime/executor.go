@@ -1028,7 +1028,7 @@ func (s *Executor) PutVertices(ctx context.Context, request *pb.PutVerticesReque
 		if err := s.preflightLocalGraphPutVerticesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		return s.putLocalVerticesLocked(ctx, items, in, ts, request.GetIfAbsent(), admission)
+		return s.putLocalVerticesLocked(ctx, items, ts, request.GetIfAbsent(), admission)
 	}
 	var outcomes []graphcache.PutOutcome
 	var err error

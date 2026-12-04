@@ -385,7 +385,7 @@ func TestTarpGraphFirstUncertainWriteTransfersThePreGraphOriginView(t *testing.T
 		}
 		vertex := &pb.Vertex{Key: "unreleased"}
 		items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: vertex.GetKey(), Value: vertex}}
-		_, err := s.putLocalVerticesLocked(ctx, items, []*pb.Vertex{vertex}, s.clock.Now(), false, nil)
+		_, err := s.putLocalVerticesLocked(ctx, items, s.clock.Now(), false, nil)
 		if !errors.Is(err, mutationlog.ErrWALIndeterminate) || !s.receiptCommitFaulted {
 			t.Fatalf("unprovable WAL after graph apply = %v", err)
 		}

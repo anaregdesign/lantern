@@ -244,11 +244,6 @@ func prepareVertexPutReceiptCall(
 	if err := validateReceiptVertexPutWALRequestCapacity(original); err != nil {
 		return nil, nil, nil, connect.NewError(connect.CodeResourceExhausted, err)
 	}
-	for i, vertex := range original {
-		cloned := proto.Clone(vertex).(*pb.Vertex)
-		original[i] = cloned
-		items[i].Value = cloned
-	}
 	return original, items, intents, nil
 }
 
@@ -268,44 +263,6 @@ func receiptVertexPutResponse(receipts []mutationreceipt.Receipt) (*pb.PutVertic
 		outcomes[i] = outcome
 	}
 	return &pb.PutVerticesResponse{Outcomes: outcomes}, nil
-}
-
-type admittedVertexPut struct {
-	Index   int
-	Item    graphcache.VertexItem[string, *pb.Vertex]
-	Outcome graphcache.PutOutcome
-}
-
-// Project only the live writes and causal barriers accepted on this cut.
-// Live values borrow the inputs. indexes maps compacted inputs to wire slots.
-func normalizedVertexPutAccepted(items []graphcache.VertexItem[string, *pb.Vertex], outcomes []graphcache.PutOutcome, indexes []int) ([]admittedVertexPut, error) {
-	if len(items) != len(outcomes) || len(items) != len(indexes) {
-		return nil, errors.New("staged Vertex Put result alignment drift")
-	}
-	accepted := 0
-	for _, outcome := range outcomes {
-		if outcome == graphcache.PutOutcomeAppliedAndLive || outcome == graphcache.PutOutcomeExpired {
-			accepted++
-		}
-	}
-	result := make([]admittedVertexPut, 0, accepted)
-	for i, outcome := range outcomes {
-		item := items[i]
-		switch outcome {
-		case graphcache.PutOutcomeAppliedAndLive:
-			if item.CausalBarrier || item.Value == nil {
-				return nil, errors.New("staged Vertex Put live effect drift")
-			}
-		case graphcache.PutOutcomeExpired:
-			item = graphcache.VertexItem[string, *pb.Vertex]{Key: item.Key, CausalBarrier: true}
-		case graphcache.PutOutcomeSuperseded, graphcache.PutOutcomeConditionNotMet:
-			continue
-		default:
-			return nil, errors.New("staged Vertex Put outcome drift")
-		}
-		result = append(result, admittedVertexPut{Index: indexes[i], Item: item, Outcome: outcome})
-	}
-	return result, nil
 }
 
 func identityIndexes(count int) []int {
@@ -373,6 +330,14 @@ func (c *receiptCoordinator) commitVertexPut(
 	if prior != nil {
 		return receiptVertexPutResponse(prior)
 	}
+	// A new call takes ownership of one immutable payload per request slot.
+	// Accepted live evidence will share that original. Exact duplicates return
+	// above without taking ownership of the retry's payloads.
+	for i, vertex := range original {
+		cloned := proto.Clone(vertex).(*pb.Vertex)
+		original[i] = cloned
+		items[i].Value = cloned
+	}
 	origin, seq := pub.origin, pub.seq
 	ts := s.clock.Now()
 	releaseSearch, err := s.holdDiskSearchAdmission(ctx)
@@ -402,14 +367,9 @@ func (c *receiptCoordinator) commitVertexPut(
 	if err != nil {
 		return nil, err
 	}
-	accepted, err := normalizedVertexPutAccepted(items, result.Outcomes, identityIndexes(len(items)))
+	accepted, err := normalizedVertexPutAccepted(items, result.Outcomes, nil)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	for i := range accepted {
-		if item := &accepted[i].Item; item.Value != nil {
-			item.Value = proto.Clone(item.Value).(*pb.Vertex)
-		}
 	}
 	envelope := &vertexPutReceiptEnvelope{
 		NamespaceFormat: s.namespaceFormat,
