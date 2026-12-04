@@ -91,20 +91,44 @@ type graphPoint struct {
 	name string
 }
 
-func (b *Backupper) graphPoints(ctx context.Context) ([]graphPoint, error) {
+func (b *Backupper) scanGraphPoints(ctx context.Context, visit func(graphPoint)) error {
 	prefix := graphPointPrefix(b.cfg.InstanceID)
-	var points []graphPoint
-	err := b.scanReceiptBackupDirectory(func(entry os.DirEntry) error {
+	return b.scanReceiptBackupDirectory(func(entry os.DirEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		suffix, ok := strings.CutPrefix(entry.Name(), prefix)
-		if ok {
+		name := entry.Name()
+		if suffix, ok := strings.CutPrefix(name, prefix); ok {
 			if id, ok := parseGraphPointID(suffix); ok {
-				points = append(points, graphPoint{id, entry.Name()})
+				visit(graphPoint{id, name})
 			}
 		}
 		return nil
+	})
+}
+
+// latestGraphPoint selects by canonical name alone. Restore must verify that
+// exact point, even if an older catalog entry would be easier to recover.
+func (b *Backupper) latestGraphPoint(ctx context.Context) (graphPoint, error) {
+	var latest graphPoint
+	err := b.scanGraphPoints(ctx, func(point graphPoint) {
+		if point.id > latest.id {
+			latest = point
+		}
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return graphPoint{}, nil
+	}
+	if err != nil {
+		return graphPoint{}, err
+	}
+	return latest, nil
+}
+
+func (b *Backupper) graphPoints(ctx context.Context) ([]graphPoint, error) {
+	var points []graphPoint
+	err := b.scanGraphPoints(ctx, func(point graphPoint) {
+		points = append(points, point)
 	})
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -126,16 +150,26 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 	if err = b.ensureReceiptBackupDirectory(); err != nil {
 		return stats, err
 	}
-	points, err := b.graphPoints(ctx)
+	retain := policy.Config.Retain
+	var points []graphPoint
+	var latest graphPoint
+	if retain > 0 {
+		points, err = b.graphPoints(ctx)
+		if len(points) > 0 {
+			latest = points[0]
+		}
+	} else {
+		latest, err = b.latestGraphPoint(ctx)
+	}
 	if err != nil {
 		return stats, err
 	}
 	id := uint64(max(start.UnixNano(), 1))
-	if len(points) > 0 && points[0].id >= id {
-		if points[0].id == math.MaxUint64 {
+	if latest.id >= id {
+		if latest.id == math.MaxUint64 {
 			return stats, errors.New("backup: graph storage recovery point ID exhausted")
 		}
-		id = points[0].id + 1
+		id = latest.id + 1
 	}
 	if b.cfg.InstanceID == "" {
 		return stats, errors.New("backup: graph storage recovery point requires instance ID")
@@ -205,7 +239,7 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 		b.metrics.observeBackup(stats, b.now().Sub(start), b.now())
 	}
 	b.logger.Info("backup: wrote private graph storage recovery point", "source", source, "point", tick, "tick_id", tick, "started_unix_ns", start.UnixNano(), "finished_unix_ns", b.now().UnixNano(), "bytes", size, "cut_sha256", fmt.Sprintf("%x", sha256.Sum256(raw)), "local_seq", cut.Application.LocalSeq, "took", b.now().Sub(start))
-	if retain := policy.Config.Retain; retain > 0 && len(points) >= retain {
+	if retain > 0 && len(points) >= retain {
 		stats.RetentionError = b.pruneGraphPoints(ctx, points, retain-1)
 		if stats.RetentionError != nil {
 			b.logger.Warn("backup: retention failed after publication", "point", tick, "err", stats.RetentionError)

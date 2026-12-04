@@ -229,6 +229,9 @@ func TestReceiptBackupDirectoryScansAreBounded(t *testing.T) {
 	if _, err := b.graphPoints(t.Context()); !errors.Is(err, errReceiptBackupDirectoryLimit) {
 		t.Fatalf("entry-limit error = %v", err)
 	}
+	if point, err := b.latestGraphPoint(t.Context()); point.id != 0 || !errors.Is(err, errReceiptBackupDirectoryLimit) {
+		t.Fatalf("latest point over directory limit = %+v, %v", point, err)
+	}
 }
 
 func TestReceiptBackupDirectoryScanReportsReadAndCloseErrors(t *testing.T) {

@@ -141,6 +141,12 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if _, err = os.Lstat(rejected); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
+	if err := RestoreGraphStoreOnStartup(ctx, rejected, node, cfg); err == nil {
+		t.Fatal("startup fell back from the damaged highest point")
+	}
+	if _, err := os.Lstat(rejected); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed startup restore published its target: %v", err)
+	}
 	if err = os.WriteFile(filepath.Join(newest, cutFile), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +158,38 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	preview, err := b.PreviewRetention(ctx, 1)
 	if err != nil || !preview.Complete || preview.ValidBackups != 2 || preview.PruneBackups != 1 || preview.PruneBytes == 0 {
 		t.Fatalf("preview %+v, %v", preview, err)
+	}
+}
+
+func TestGraphStoreUnlimitedRetentionAdvancesPastHighestCanonicalPoint(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig(t.TempDir())
+	cfg.Retain = 0
+	b := testBackupper(t, cfg)
+	b.now = func() time.Time { return time.Unix(0, 10) }
+	first, err := b.BackupNow(ctx)
+	if err != nil || first.PointID != 10 {
+		t.Fatalf("first recovery point = %+v, %v", first, err)
+	}
+
+	prefix := graphPointPrefix(cfg.InstanceID)
+	for _, name := range []string{
+		prefix + graphPointID(100),
+		prefix + "1000",
+		graphPointPrefix("another-instance") + graphPointID(1000),
+	} {
+		if err := os.WriteFile(filepath.Join(cfg.Dir, name), []byte("invalid recovery point"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := b.BackupNow(ctx)
+	if err != nil || next.PointID != 101 || next.RetentionError != nil {
+		t.Fatalf("unlimited retention recovery point = %+v, %v", next, err)
+	}
+	points, err := b.graphPoints(ctx)
+	if err != nil || len(points) != 3 || points[0].id != 101 || points[1].id != 100 || points[2].id != 10 {
+		t.Fatalf("unlimited retention points = %+v, %v", points, err)
 	}
 }
 
