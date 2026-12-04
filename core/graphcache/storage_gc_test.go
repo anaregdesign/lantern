@@ -2350,7 +2350,11 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer pin.Close()
+			defer func() {
+				if err := pin.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			now = deadline
 			grew := false
 			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
