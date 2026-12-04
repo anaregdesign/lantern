@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestStoredIlluminateMaterializationUsesWinningAttempt(t *testing.T) {
@@ -123,5 +124,79 @@ func TestStoredIlluminateForwardPushBorrowsRequestWorkspace(t *testing.T) {
 		if response != nil || !errors.Is(err, refusal) || calls != 2 {
 			t.Fatalf("%T rejected solver returned partial result or continued work: %v/%v, calls %d", request.GetParams(), response, err, calls)
 		}
+	}
+}
+
+func TestStoredIlluminateReductionBorrowsDetachedCut(t *testing.T) {
+	for _, reduction := range []pb.Reduction{
+		pb.Reduction_REDUCTION_MINIMUM_SPANNING_TREE,
+		pb.Reduction_REDUCTION_SHORTEST_PATH_TREE,
+	} {
+		t.Run(reduction.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+			deadline := time.Date(2060, time.January, 1, 0, 0, 0, 0, time.UTC)
+			put := func(tail, head string, weight float32) error {
+				_, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+					Tail: tail, Head: head, Weight: weight, Expiration: timestamppb.New(deadline),
+				}})
+				return err
+			}
+			for _, edge := range []struct {
+				tail, head string
+				weight     float32
+			}{{"r", "a", 8}, {"r", "b", 11}, {"a", "b", 1}, {"b", "a", 2}} {
+				if err := put(edge.tail, edge.head, edge.weight); err != nil {
+					t.Fatal(err)
+				}
+			}
+			params := &pb.BfsParams{Step: 2, FanOut: 2, Objective: pb.Objective_OBJECTIVE_MINIMIZE}
+			request := &pb.IlluminateRequest{Seed: "r", Params: &pb.IlluminateRequest_Bfs{Bfs: params}}
+			read := func(reserve func(uint64) error) (*pb.IlluminateResponse, error) {
+				return executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, reserve), request)
+			}
+			traversal := 0
+			raw, err := read(func(uint64) error { traversal++; return nil })
+			if err != nil || len(raw.GetGraph().GetEdges()) != 4 || traversal < 2 {
+				t.Fatalf("raw traversal = %v/%v with %d reservations", raw, err, traversal)
+			}
+			// The raw call's final reservation assembles protobuf. In the
+			// reduced call the solver first borrows that detached input.
+			params.Reduction = reduction
+			refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("reduction workspace exhausted"))
+			calls := 0
+			denied, err := read(func(uint64) error {
+				calls++
+				if calls == traversal {
+					return refusal
+				}
+				return nil
+			})
+			if denied != nil || !errors.Is(err, refusal) || calls != traversal {
+				t.Fatalf("denied reduction returned %v/%v with %d reservations", denied, err, calls)
+			}
+
+			calls = 0
+			reduced, err := read(func(uint64) error {
+				calls++
+				if calls == traversal {
+					// Publish a cheaper direct path after selection. Reduction
+					// and its TTLs still come from the winning detached input.
+					return put("r", "b", 3)
+				}
+				return nil
+			})
+			if err != nil || len(reduced.GetGraph().GetVertices()) != 3 || len(reduced.GetGraph().GetEdges()) != 2 || calls <= traversal+1 {
+				t.Fatalf("reduction returned %v/%v with %d reservations", reduced, err, calls)
+			}
+			expected := map[[2]string]float32{{"r", "a"}: 8, {"a", "b"}: 1}
+			for _, edge := range reduced.GetGraph().GetEdges() {
+				weight, found := expected[[2]string{edge.GetTail(), edge.GetHead()}]
+				if !found || edge.GetWeight() != weight || !edge.GetExpiration().AsTime().Equal(deadline) {
+					t.Fatalf("reduction escaped its detached cut: %v", edge)
+				}
+			}
+		})
 	}
 }

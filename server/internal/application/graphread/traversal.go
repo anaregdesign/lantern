@@ -34,7 +34,7 @@ type TraversalResult[V any] struct {
 
 type BorrowTraversal[V any] func(context.Context, func(TraversalView[V]) error) error
 type Walk[V any] func(context.Context, TraversalView[V]) (TraversalResult[V], error)
-type Reduction[V any] func(context.Context, *graph.Graph[string, V], string) (*graph.Graph[string, V], error)
+type Reduction[V any] func(context.Context, *graph.Graph[string, V], string, *graph.TreeWorkspace) (*graph.Graph[string, V], error)
 
 // Traverse returns the result of the final, certified attempt, if any.
 func Traverse[V any](ctx context.Context, borrow BorrowTraversal[V], walk Walk[V]) (TraversalResult[V], error) {
@@ -54,16 +54,14 @@ func Traverse[V any](ctx context.Context, borrow BorrowTraversal[V], walk Walk[V
 
 // Reduce runs on the detached result. A Community can include members that
 // the reduced tree cannot reach from the seed; they remain isolated Vertices.
-func (r TraversalResult[V]) Reduce(ctx context.Context, seed string, reduce Reduction[V], keepUnreachable bool) (TraversalResult[V], error) {
-	result, err := reduce(ctx, r.Graph, seed)
+func (r TraversalResult[V]) Reduce(ctx context.Context, seed string, reduce Reduction[V], keepUnreachable bool, workspace *graph.TreeWorkspace) (TraversalResult[V], error) {
+	result, err := reduce(ctx, r.Graph, seed, workspace)
 	if err != nil {
 		return TraversalResult[V]{}, err
 	}
 	if keepUnreachable {
-		for key, value := range r.Graph.Vertices {
-			if _, present := result.Vertices[key]; !present {
-				result.Vertices[key] = value
-			}
+		if err := result.KeepTreeMembers(ctx, r.Graph, workspace); err != nil {
+			return TraversalResult[V]{}, err
 		}
 	}
 	r.Graph = result

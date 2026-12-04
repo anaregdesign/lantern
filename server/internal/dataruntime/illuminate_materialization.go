@@ -18,6 +18,7 @@ type illuminateMaterialization struct {
 	vertexBytes    uint64
 	workspaceBytes uint64
 	resultBytes    uint64
+	reductionBytes uint64
 }
 
 func (m *illuminateMaterialization) reserveVertex(encodedBytes uint64) error {
@@ -41,6 +42,12 @@ func (m *illuminateMaterialization) retainWorkspaceResult(bytes uint64) {
 	m.workspaceBytes, m.resultBytes = bytes, bytes
 }
 
+func (m *illuminateMaterialization) reserveReduction(bytes uint64) error {
+	// The solver borrows the already charged detached input. Its graph
+	// topology and scratch can coexist with that input and the expiry index.
+	return m.reserve(m.vertexBytes + m.resultBytes + bytes)
+}
+
 func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb.Vertex]) error {
 	items := uint64(len(result.Vertices))
 	for _, heads := range result.Edges {
@@ -48,5 +55,5 @@ func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb
 	}
 	// This is the reduced shape's protobuf and namespace shell/slice
 	// allowance. Owned Vertex bodies are already counted once above.
-	return m.reserve(m.vertexBytes + m.resultBytes + vertexPositionBytes + illuminateWireItemShellBytes*items)
+	return m.reserveReduction(m.reductionBytes + vertexPositionBytes + illuminateWireItemShellBytes*items)
 }

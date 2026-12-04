@@ -9,13 +9,9 @@ import (
 	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/application/graphread"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
-
-// optimizer post-processes the illuminated subgraph for a given seed.
-// Implementations may rebuild the graph (e.g. spanning trees, shortest-path
-// trees) and must honour ctx for cancellation.
-type optimizer func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string) (*coregraph.Graph[string, *pb.Vertex], error)
 
 // resolveOptimizer returns the post-traversal reduction for a
 // (reduction, objective) pair (#846: reductions are a BfsParams knob, not
@@ -28,25 +24,20 @@ type optimizer func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex],
 // OBJECTIVE_UNSPECIFIED resolves to MAXIMIZE per the proto-level default
 // (#560): an objective-unspecified BFS request keeps the strongest edges both
 // when pruning the per-hop top-k and when reducing the discovered subgraph.
-func resolveOptimizer(red pb.Reduction, obj pb.Objective) optimizer {
+func resolveOptimizer(red pb.Reduction, obj pb.Objective) graphread.Reduction[*pb.Vertex] {
 	switch red {
 	case pb.Reduction_REDUCTION_MINIMUM_SPANNING_TREE:
-		if obj == pb.Objective_OBJECTIVE_MINIMIZE {
-			return func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string) (*coregraph.Graph[string, *pb.Vertex], error) {
-				return g.MinimumSpanningTreeContext(ctx, seed)
-			}
-		}
-		return func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string) (*coregraph.Graph[string, *pb.Vertex], error) {
-			return g.MaximumSpanningTreeContext(ctx, seed)
+		maximize := obj != pb.Objective_OBJECTIVE_MINIMIZE
+		return func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string, workspace *coregraph.TreeWorkspace) (*coregraph.Graph[string, *pb.Vertex], error) {
+			return g.SpanningTreeWithWorkspace(ctx, seed, maximize, workspace)
 		}
 	case pb.Reduction_REDUCTION_SHORTEST_PATH_TREE:
+		cost := inverseCost
 		if obj == pb.Objective_OBJECTIVE_MINIMIZE {
-			return func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string) (*coregraph.Graph[string, *pb.Vertex], error) {
-				return g.ShortestPathTreeContext(ctx, seed, identityCost)
-			}
+			cost = identityCost
 		}
-		return func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string) (*coregraph.Graph[string, *pb.Vertex], error) {
-			return g.ShortestPathTreeContext(ctx, seed, inverseCost)
+		return func(ctx context.Context, g *coregraph.Graph[string, *pb.Vertex], seed string, workspace *coregraph.TreeWorkspace) (*coregraph.Graph[string, *pb.Vertex], error) {
+			return g.ShortestPathTreeWithWorkspace(ctx, seed, cost, workspace)
 		}
 	}
 	return nil

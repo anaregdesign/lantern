@@ -113,7 +113,7 @@ func (g *Graph[S, T]) ConnectedGraphContext(ctx context.Context, seed S) (*Graph
 // is not an undirected Prim MST: every non-seed vertex has exactly one
 // selected incoming edge and remains reachable from seed in the result.
 func (g *Graph[S, T]) MinimumSpanningTree(seed S) *Graph[S, T] {
-	mst, _ := g.spanningTreeContext(context.Background(), seed, false)
+	mst, _ := g.SpanningTreeWithWorkspace(context.Background(), seed, false, nil)
 	return mst
 }
 
@@ -121,24 +121,25 @@ func (g *Graph[S, T]) MinimumSpanningTree(seed S) *Graph[S, T] {
 // over every vertex reachable from seed. See [Graph.MinimumSpanningTree] for
 // the directed semantics.
 func (g *Graph[S, T]) MaximumSpanningTree(seed S) *Graph[S, T] {
-	mst, _ := g.spanningTreeContext(context.Background(), seed, true)
+	mst, _ := g.SpanningTreeWithWorkspace(context.Background(), seed, true, nil)
 	return mst
 }
 
 // MinimumSpanningTreeContext is the context-aware variant of [Graph.MinimumSpanningTree].
 func (g *Graph[S, T]) MinimumSpanningTreeContext(ctx context.Context, seed S) (*Graph[S, T], error) {
-	return g.spanningTreeContext(ctx, seed, false)
+	return g.SpanningTreeWithWorkspace(ctx, seed, false, nil)
 }
 
 // MaximumSpanningTreeContext is the context-aware variant of [Graph.MaximumSpanningTree].
 func (g *Graph[S, T]) MaximumSpanningTreeContext(ctx context.Context, seed S) (*Graph[S, T], error) {
-	return g.spanningTreeContext(ctx, seed, true)
+	return g.SpanningTreeWithWorkspace(ctx, seed, true, nil)
 }
 
-// spanningTreeContext computes either the minimum (maximize=false) or
+// SpanningTreeWithWorkspace computes either the minimum (maximize=false) or
 // maximum (maximize=true) rooted directed arborescence. It is the shared
 // implementation behind the exported MinimumSpanningTree /
-// MaximumSpanningTree variants.
+// MaximumSpanningTree variants and admits its live allocations when a
+// workspace is supplied.
 //
 // Implementation: Chu–Liu/Edmonds. It selects the best incoming edge for
 // every non-root vertex, contracts any selected-edge cycles, recursively
@@ -148,10 +149,20 @@ func (g *Graph[S, T]) MaximumSpanningTreeContext(ctx context.Context, seed S) (*
 // guarantee applies only to undirected graphs). The worst-case running time
 // is O(VE); traversal work limits bound this post-processing at the service
 // boundary.
-func (g *Graph[S, T]) spanningTreeContext(ctx context.Context, seed S, maximize bool) (*Graph[S, T], error) {
-	mst := NewGraph[S, T]()
-	mst.PutVertex(seed, g.Vertices[seed])
+func (g *Graph[S, T]) SpanningTreeWithWorkspace(ctx context.Context, seed S, maximize bool, workspace *TreeWorkspace) (*Graph[S, T], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	defer workspace.resetScratch(0)
+	mst, err := newTreeResult(g, seed, workspace)
+	if err != nil {
+		return nil, err
+	}
 	const root = 0
+	indexEntryBytes := treeMapEntryBytes[S, int]()
+	if err := workspace.addScratch(treeSliceBytes[S](1) + indexEntryBytes); err != nil {
+		return nil, err
+	}
 	vertices := []S{seed}
 	index := map[S]int{seed: root}
 	var edges []*directedArborescenceEdge
@@ -163,15 +174,27 @@ func (g *Graph[S, T]) spanningTreeContext(ctx context.Context, seed S, maximize 
 		}
 		tail := vertices[from]
 		for head, weight := range g.Edges[tail] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if head == seed || head == tail {
 				continue
 			}
 			to, seen := index[head]
 			if !seen {
+				if err := workspace.addScratch(indexEntryBytes); err != nil {
+					return nil, err
+				}
+				vertices, err = growTreeSlice(vertices, workspace)
+				if err != nil {
+					return nil, err
+				}
 				to = len(vertices)
 				index[head] = to
 				vertices = append(vertices, head)
-				mst.PutVertex(head, g.Vertices[head])
+				if err := mst.addTreeVertex(head, g.Vertices[head], workspace); err != nil {
+					return nil, err
+				}
 			}
 			cost := weight
 			if maximize {
@@ -179,6 +202,13 @@ func (g *Graph[S, T]) spanningTreeContext(ctx context.Context, seed S, maximize 
 				// weight for the returned graph while selecting the maximum
 				// total-weight arborescence.
 				cost = -cost
+			}
+			if err := workspace.addScratch(treeSliceBytes[directedArborescenceEdge](1)); err != nil {
+				return nil, err
+			}
+			edges, err = growTreeSlice(edges, workspace)
+			if err != nil {
+				return nil, err
 			}
 			edges = append(edges, &directedArborescenceEdge{
 				from:           from,
@@ -189,12 +219,22 @@ func (g *Graph[S, T]) spanningTreeContext(ctx context.Context, seed S, maximize 
 		}
 	}
 
-	selected, err := minimumDirectedArborescence(ctx, len(vertices), root, edges)
+	selected, err := minimumDirectedArborescence(ctx, len(vertices), root, edges, workspace)
 	if err != nil {
 		return nil, err
 	}
+	// Only the selected edge objects, their array and the original keys
+	// are needed to assemble the result.
+	workspace.resetScratch(treeSliceBytes[S](cap(vertices)) +
+		treeSliceBytes[*directedArborescenceEdge](cap(selected)) +
+		treeSliceBytes[directedArborescenceEdge](len(selected)))
 	for _, edge := range selected {
-		mst.PutEdge(vertices[edge.from], vertices[edge.to], edge.originalWeight)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := mst.addTreeEdge(vertices[edge.from], vertices[edge.to], edge.originalWeight, workspace); err != nil {
+			return nil, err
+		}
 	}
 	return mst, nil
 }
@@ -212,11 +252,16 @@ type directedArborescenceEdge struct {
 // minimumDirectedArborescence returns a minimum-cost arborescence rooted at
 // root. Its callers only pass a root-reachable graph, so every non-root node
 // has an incoming edge at every contraction level.
-func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges []*directedArborescenceEdge) ([]*directedArborescenceEdge, error) {
+func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges []*directedArborescenceEdge, workspace *TreeWorkspace) ([]*directedArborescenceEdge, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
+	priorScratch := workspace.scratchBytes()
+	incomingBytes := treeSliceBytes[*directedArborescenceEdge](nodeCount)
+	if err := workspace.addScratch(incomingBytes); err != nil {
+		return nil, err
+	}
 	incoming := make([]*directedArborescenceEdge, nodeCount)
 	for _, edge := range edges {
 		if edge.to == root {
@@ -229,6 +274,10 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 
 	// Find all cycles formed by the selected incoming edges. component is the
 	// contracted node ID; -1 marks a node not yet assigned to a component.
+	componentBytes := treeSliceBytes[int](nodeCount)
+	if err := workspace.addScratch(2 * componentBytes); err != nil {
+		return nil, err
+	}
 	component := make([]int, nodeCount)
 	seen := make([]int, nodeCount)
 	for i := range component {
@@ -256,13 +305,8 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 	}
 
 	if componentCount == 0 {
-		selected := make([]*directedArborescenceEdge, 0, nodeCount-1)
-		for vertex, edge := range incoming {
-			if vertex != root {
-				selected = append(selected, edge)
-			}
-		}
-		return selected, nil
+		workspace.resetScratch(priorScratch + incomingBytes)
+		return treeEdgesWithoutRoot(incoming, root), nil
 	}
 
 	// Give each non-cycle vertex a distinct component after the contracted
@@ -274,8 +318,14 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 		}
 	}
 
-	contracted := make([]*directedArborescenceEdge, 0, len(edges))
+	// The cycle search's seen table is dead. The component table remains
+	// until all contracted edges and the new root are known.
+	workspace.resetScratch(priorScratch + incomingBytes + componentBytes)
+	var contracted []*directedArborescenceEdge
 	for _, edge := range edges {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if edge.to == root {
 			// Root has no selected incoming edge, and no arborescence edge
 			// may enter it.
@@ -285,6 +335,14 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 		if from == to {
 			continue
 		}
+		if err := workspace.addScratch(treeSliceBytes[directedArborescenceEdge](1)); err != nil {
+			return nil, err
+		}
+		var err error
+		contracted, err = growTreeSlice(contracted, workspace)
+		if err != nil {
+			return nil, err
+		}
 		contracted = append(contracted, &directedArborescenceEdge{
 			from:     from,
 			to:       to,
@@ -293,7 +351,9 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 		})
 	}
 
-	selectedContracted, err := minimumDirectedArborescence(ctx, componentCount, component[root], contracted)
+	contractedRoot := component[root]
+	workspace.releaseScratch(componentBytes)
+	selectedContracted, err := minimumDirectedArborescence(ctx, componentCount, contractedRoot, contracted, workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -305,13 +365,14 @@ func minimumDirectedArborescence(ctx context.Context, nodeCount, root int, edges
 		incoming[edge.original.to] = edge.original
 	}
 
-	selected := make([]*directedArborescenceEdge, 0, nodeCount-1)
-	for vertex, edge := range incoming {
-		if vertex != root {
-			selected = append(selected, edge)
-		}
-	}
-	return selected, nil
+	workspace.resetScratch(priorScratch + incomingBytes)
+	return treeEdgesWithoutRoot(incoming, root), nil
+}
+
+func treeEdgesWithoutRoot(incoming []*directedArborescenceEdge, root int) []*directedArborescenceEdge {
+	copy(incoming[root:], incoming[root+1:])
+	incoming[len(incoming)-1] = nil
+	return incoming[:len(incoming)-1]
 }
 
 // ShortestPathTree returns the shortest path tree from seed. The cost function
@@ -321,53 +382,63 @@ func (g *Graph[S, T]) ShortestPathTree(seed S, costFunc func(x float32) float32)
 }
 
 // ShortestPathTreeContext is the context-aware variant of ShortestPathTree.
+func (g *Graph[S, T]) ShortestPathTreeContext(ctx context.Context, seed S, costFunc func(x float32) float32) (*Graph[S, T], error) {
+	return g.ShortestPathTreeWithWorkspace(ctx, seed, costFunc, nil)
+}
+
+// ShortestPathTreeWithWorkspace admits the solver's live allocations when
+// a workspace is supplied.
 //
 // Implementation: classic Dijkstra with relaxation against the original
 // graph. A dist[v] table tracks the best known cost from seed; whenever a
 // shorter path is discovered, dist/prev are updated and a new PQ entry is
 // pushed. Stale entries (top.Priority worse than the current dist[u]) are
 // skipped on pop. Each vertex is therefore settled at most once and each
-// edge is relaxed at most once, giving O((V+E) log V) time and O(V) active
-// PQ entries.
-//
-// The previous implementation called ConnectedGraphContext first (an extra
-// O(V+E) walk plus a full subgraph copy) and used a pivot/position trick
-// without a distance table, which allowed the PQ to grow to O(E). Both are
-// avoided here.
+// edge is relaxed at most once, giving O((V+E) log E) time. The queue can
+// hold one entry per successful relaxation while stale entries await pop.
 //
 // PriorityQueue is a max-heap; priorities are negated so the smallest dist
 // surfaces first. costFunc must return finite, non-negative values (Dijkstra
 // precondition). Costs and candidate distances are validated before they enter
 // the queue: negative costs can otherwise make a reachable cycle relax
 // forever, while NaN/Inf makes priority ordering undefined.
-func (g *Graph[S, T]) ShortestPathTreeContext(ctx context.Context, seed S, costFunc func(x float32) float32) (*Graph[S, T], error) {
+func (g *Graph[S, T]) ShortestPathTreeWithWorkspace(ctx context.Context, seed S, costFunc func(x float32) float32, workspace *TreeWorkspace) (*Graph[S, T], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	defer workspace.resetScratch(0)
 	if _, ok := g.Vertices[seed]; !ok {
-		spt := NewGraph[S, T]()
-		spt.PutVertex(seed, g.Vertices[seed])
-		return spt, nil
+		return newTreeResult(g, seed, workspace)
 	}
 
+	distEntryBytes, prevEntryBytes := treeMapEntryBytes[S, float32](), treeMapEntryBytes[S, S]()
+	if err := workspace.addScratch(distEntryBytes); err != nil {
+		return nil, err
+	}
 	dist := map[S]float32{seed: 0}
 	prev := make(map[S]S)
 
 	q := make(pq.PriorityQueue[S, float32], 0)
 	heap.Init(&q)
-	heap.Push(&q, &pq.Item[S, float32]{Value: seed, Priority: 0})
+	if err := pushTreeCandidate(&q, seed, 0, workspace); err != nil {
+		return nil, err
+	}
 
 	for q.Len() > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		top := heap.Pop(&q).(*pq.Item[S, float32])
-		u := top.Value
+		u, priority := top.Value, top.Priority
+		workspace.releaseScratch(treeSliceBytes[pq.Item[S, float32]](1))
 		// max-heap: stored priority is -dist[u]; un-negate to compare.
-		if -top.Priority > dist[u] {
+		if -priority > dist[u] {
 			continue // stale
 		}
 		for v, w := range g.Edges[u] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			cost := costFunc(w)
 			if cost < 0 || math.IsNaN(float64(cost)) || math.IsInf(float64(cost), 0) {
 				return nil, &InvalidShortestPathCostError{Weight: w, Cost: cost}
@@ -377,18 +448,53 @@ func (g *Graph[S, T]) ShortestPathTreeContext(ctx context.Context, seed S, costF
 				return nil, &InvalidShortestPathCostError{Weight: w, Cost: cost, Distance: alt}
 			}
 			if d, ok := dist[v]; !ok || alt < d {
+				if !ok {
+					if err := workspace.addScratch(distEntryBytes + prevEntryBytes); err != nil {
+						return nil, err
+					}
+				}
 				dist[v] = alt
 				prev[v] = u
-				heap.Push(&q, &pq.Item[S, float32]{Value: v, Priority: -alt})
+				if err := pushTreeCandidate(&q, v, -alt, workspace); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 
-	spt := NewGraph[S, T]()
-	spt.PutVertex(seed, g.Vertices[seed])
+	workspace.resetScratch(uint64(len(prev)) * prevEntryBytes)
+	spt, err := newTreeResult(g, seed, workspace)
+	if err != nil {
+		return nil, err
+	}
+	for v := range prev {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := spt.addTreeVertex(v, g.Vertices[v], workspace); err != nil {
+			return nil, err
+		}
+	}
 	for v, u := range prev {
-		spt.PutVertex(v, g.Vertices[v])
-		spt.PutEdge(u, v, g.Edges[u][v])
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := spt.addTreeEdge(u, v, g.Edges[u][v], workspace); err != nil {
+			return nil, err
+		}
 	}
 	return spt, nil
+}
+
+func pushTreeCandidate[S comparable](q *pq.PriorityQueue[S, float32], key S, priority float32, workspace *TreeWorkspace) error {
+	if err := workspace.addScratch(treeSliceBytes[pq.Item[S, float32]](1)); err != nil {
+		return err
+	}
+	queued, err := growTreeSlice([]*pq.Item[S, float32](*q), workspace)
+	if err != nil {
+		return err
+	}
+	*q = queued
+	heap.Push(q, &pq.Item[S, float32]{Value: key, Priority: priority})
+	return nil
 }
