@@ -49,6 +49,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -64,6 +65,8 @@ import (
 // satisfies it (its ApplyMutation deliberately bypasses logMutation so
 // peer-applied writes are not re-broadcast).
 type MutationApplier interface {
+	// ApplyMutation borrows the frame for the call. Any pending or accepted
+	// work that survives the call must have its own owner.
 	ApplyMutation(ctx context.Context, m *pb.Mutation) error
 }
 
@@ -1326,7 +1329,11 @@ func (p *Pump) Run(ctx context.Context) error {
 		source = StaticSource{Peers: p.cfg.Peers}
 	}
 
-	sup := newPeerSupervisor(p.runPeer)
+	var workerLimit int
+	if p.cfg.PeerTransport != nil && p.cfg.PeerTransport.approvedOrigin != nil {
+		workerLimit = peerauth.MaxMembers
+	}
+	sup := newPeerSupervisor(ctx, p.runPeer, workerLimit)
 	defer sup.shutdown()
 
 	initial, err := source.Resolve(ctx)
@@ -1338,7 +1345,7 @@ func (p *Pump) Run(ctx context.Context) error {
 		p.cfg.Logger.Info("replication pump: no peers resolved and no discovery interval, running in single-instance mode")
 		return nil
 	}
-	sup.reconcile(ctx, initial)
+	sup.reconcile(initial)
 	p.cfg.Logger.Info("replication pump: starting",
 		slog.Int("peers", len(initial)),
 		slog.Duration("discovery_interval", p.cfg.DiscoveryInterval))
@@ -1363,13 +1370,13 @@ func (p *Pump) Run(ctx context.Context) error {
 					slog.Any("err", err))
 				continue
 			}
-			sup.reconcile(ctx, peers)
+			sup.reconcile(peers)
 		}
 	}
 }
 
 // runPeer is the per-peer reconnect loop. Each iteration represents
-// one Subscribe (and optional Snapshot) session. On session error,
+// one Subscribe (and optional Snapshot) session. On remote EOF or error,
 // the loop sleeps for the current backoff (doubling, capped at
 // BackoffMax) and retries until ctx is cancelled.
 //
@@ -1385,10 +1392,6 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 		p.tracker.setState(addr, PeerStateConnecting)
 		_, lastEvent := p.tracker.activity(addr)
 		err := p.session(ctx, addr)
-		if err == nil {
-			// session ended cleanly (ctx cancelled mid-stream).
-			return
-		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -1399,9 +1402,13 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 		if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
 			backoff = p.cfg.BackoffMin
 		}
-		p.tracker.recordError(addr, err)
-		log.Warn("replication pump: peer session error",
-			slog.Any("err", err), slog.Duration("backoff", backoff))
+		if err == nil {
+			p.tracker.setState(addr, PeerStateBackoff)
+		} else {
+			p.tracker.recordError(addr, err)
+			log.Warn("replication pump: peer session error",
+				slog.Any("err", err), slog.Duration("backoff", backoff))
+		}
 
 		t := time.NewTimer(backoff)
 		select {
@@ -1762,49 +1769,58 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 	if err != nil {
 		return &peerSubscribeError{err}
 	}
-	return p.applySubscribedMutations(ctx, addr, ordinaryMutationStream{stream}, skipSelf, tailToken != "")
+	return p.applySubscribedMutations(ctx, addr, stream, skipSelf, tailToken != "")
 }
 
 func (p *Pump) applySubscribedMutations(ctx context.Context, addr string, stream mutationReceiveStream, skipSelf, reserved bool) error {
 	defer func() { _ = stream.close() }()
 	for {
-		mu, err := stream.receiveMutation()
-		if errors.Is(err, io.EOF) {
+		recvErr, applyErr := stream.receiveMutation(func(m *pb.Mutation) error {
+			return p.applySubscribedMutation(ctx, addr, m, skipSelf, reserved)
+		})
+		if errors.Is(recvErr, io.EOF) {
 			return nil
 		}
-		if err != nil {
-			return &peerSubscribeError{err}
+		if recvErr != nil {
+			return &peerSubscribeError{recvErr}
 		}
-		if mu == nil {
-			continue
+		if applyErr != nil {
+			return applyErr
 		}
-		if err := validateDataMutation(mu, p.cfg.NamespaceFormat); err != nil {
-			return err
-		}
-		if p.isSelfEcho(mu) {
-			localSeq, hasLocalSeq, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
-			if err != nil {
-				return err
-			}
-			if hasLocalSeq && mu.GetSeq() > localSeq {
-				return connect.NewError(connect.CodeFailedPrecondition,
-					fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
-			}
-			p.cfg.Metrics.OnPumpDropSelfEcho(addr)
-			if !reserved && !skipSelf && hasLocalSeq &&
-				requiredSnapshotFormat(p.installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
-				if safe, ok := p.apply.(selfEchoSkipProvider); ok && safe.CanSkipSelfEcho(p.cfg.NodeID) {
-					return errSelfEchoUpgrade
-				}
-			}
-			continue
-		}
-		if err := p.apply.ApplyMutation(ctx, mu); err != nil {
-			return err
-		}
-		p.cfg.Metrics.OnPumpApply(addr)
-		p.tracker.recordEvent(addr, mu.GetSeq(), time.Now())
 	}
+}
+
+func (p *Pump) applySubscribedMutation(ctx context.Context, addr string, mu *pb.Mutation, skipSelf, reserved bool) error {
+	if mu == nil {
+		return nil
+	}
+	if err := validateDataMutation(mu, p.cfg.NamespaceFormat); err != nil {
+		return err
+	}
+	if p.isSelfEcho(mu) {
+		localSeq, hasLocalSeq, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
+		if err != nil {
+			return err
+		}
+		if hasLocalSeq && mu.GetSeq() > localSeq {
+			return connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
+		}
+		p.cfg.Metrics.OnPumpDropSelfEcho(addr)
+		if !reserved && !skipSelf && hasLocalSeq &&
+			requiredSnapshotFormat(p.installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
+			if safe, ok := p.apply.(selfEchoSkipProvider); ok && safe.CanSkipSelfEcho(p.cfg.NodeID) {
+				return errSelfEchoUpgrade
+			}
+		}
+		return nil
+	}
+	if err := p.apply.ApplyMutation(ctx, mu); err != nil {
+		return err
+	}
+	p.cfg.Metrics.OnPumpApply(addr)
+	p.tracker.recordEvent(addr, mu.GetSeq(), time.Now())
+	return nil
 }
 
 // snapshot opens a Snapshot stream and delegates its complete receive/install

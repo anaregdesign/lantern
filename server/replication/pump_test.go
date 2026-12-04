@@ -239,6 +239,40 @@ func TestPumpReconnectUsesCommittedOriginVector(t *testing.T) {
 	}
 }
 
+func TestPumpReconnectsAfterCleanSubscribeEOF(t *testing.T) {
+	peer := &installerTestPeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	server := startInstallerTestPeer(t, peer)
+	origin := hlc.NodeID{1}
+	cursor := map[string]uint64{hex.EncodeToString(origin[:]): 7}
+	state := &cursorTestState{cursor: cursor}
+	pump := NewPump(Config{
+		Peers: []string{server.URL}, HTTPClient: defaultH2CClient(),
+		BackoffMin: 10 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+	}, state, NewGraphOnlySnapshotInstaller(state, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- pump.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitFor(t, "reconnect after clean wire EOF", func() bool {
+		requests, _ := peer.requests()
+		return len(requests) >= 2
+	})
+	requests, snapshots := peer.requests()
+	if len(snapshots) != 0 {
+		t.Fatalf("clean EOF requested %d Snapshots", len(snapshots))
+	}
+	for _, request := range requests {
+		if !maps.Equal(request.GetFromSeqPerOrigin(), cursor) || request.GetFromLocalSeq() != 0 {
+			t.Fatalf("reconnect changed the committed cursor: %v", request)
+		}
+	}
+}
+
 func TestPumpCancelsOriginCursorBeforeSubscribe(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -439,12 +473,19 @@ type coldSelfEchoMetrics struct {
 	mu          sync.Mutex
 	disconnects []string
 	dropped     atomic.Int32
+	clean       chan struct{}
 }
 
 func (m *coldSelfEchoMetrics) OnPumpDisconnect(_ string, reason string) {
 	m.mu.Lock()
 	m.disconnects = append(m.disconnects, reason)
 	m.mu.Unlock()
+	if reason == "clean" {
+		select {
+		case m.clean <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (m *coldSelfEchoMetrics) OnPumpDropSelfEcho(string) { m.dropped.Add(1) }
@@ -469,7 +510,7 @@ func TestPumpColdSelfEchoUpgradesSourceFilterOnlyWhenSafe(t *testing.T) {
 			state := &coldSelfEchoState{origin: own, allowFilter: tc.allowFilter}
 			peer := &coldSelfEchoPeer{state: state, remote: remote, format: tc.format}
 			srv := startInstallerTestPeer(t, peer)
-			metrics := &coldSelfEchoMetrics{}
+			metrics := &coldSelfEchoMetrics{clean: make(chan struct{}, 1)}
 			cfg := Config{
 				NodeID: own, HTTPClient: defaultH2CClient(), Metrics: metrics,
 				BackoffMin: 5 * time.Second,
@@ -487,10 +528,12 @@ func TestPumpColdSelfEchoUpgradesSourceFilterOnlyWhenSafe(t *testing.T) {
 				close(done)
 			}()
 			select {
-			case <-done:
+			case <-metrics.clean:
 			case <-ctx.Done():
-				t.Fatal("Pump did not finish; source-filter upgrade may have backed off")
+				t.Fatal("Pump did not finish the stream after checking the source filter")
 			}
+			cancel()
+			<-done
 			peer.mu.Lock()
 			requests := append([]*pb.SubscribeRequest(nil), peer.requests...)
 			peer.mu.Unlock()

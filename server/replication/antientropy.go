@@ -480,11 +480,7 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 		if prepareErr != nil {
 			return 0, prepareErr
 		}
-		var ordinary *connect.ServerStreamForClient[pb.SubscribeResponse]
-		ordinary, err = a.cfg.PeerTransport.subscribe(tctx, cli, addr, request)
-		if err == nil {
-			stream = ordinaryMutationStream{ordinary}
-		}
+		stream, err = a.cfg.PeerTransport.subscribe(tctx, cli, addr, request)
 	}
 	if err != nil {
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
@@ -503,21 +499,30 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 	var applied uint64
 	var recvErr error
 	for {
-		var mu *pb.Mutation
-		mu, recvErr = stream.receiveMutation()
+		before := applied
+		var applyErr error
+		recvErr, applyErr = stream.receiveMutation(func(mu *pb.Mutation) error {
+			if mu == nil {
+				return nil
+			}
+			if err := validateDataMutation(mu, a.cfg.NamespaceFormat); err != nil {
+				return err
+			}
+			if err := a.apply.ApplyMutation(ctx, mu); err != nil {
+				return err
+			}
+			applied++
+			return nil
+		})
 		if recvErr != nil {
 			break
 		}
-		if mu == nil {
+		if applyErr != nil {
+			return applied, applyErr
+		}
+		if applied == before {
 			continue
 		}
-		if err := validateDataMutation(mu, a.cfg.NamespaceFormat); err != nil {
-			return applied, err
-		}
-		if err := a.apply.ApplyMutation(ctx, mu); err != nil {
-			return applied, err
-		}
-		applied++
 		if seq, _, err := localOriginSequence(tctx, a.local, peerNID); err != nil || seq >= target {
 			return applied, err
 		}
@@ -632,17 +637,23 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		return err
 	}
 	defer func() { _ = stream.Close() }()
-	hasFrame := stream.Receive()
-	if !hasFrame && stream.Err() != nil {
-		return stream.Err()
+	var through, remaining uint64
+	rangeKnown := false
+	readRange := func() error {
+		if rangeKnown {
+			return nil
+		}
+		last, valid := snapshotTailSequence(stream.ResponseHeader().Values(rpcwire.SnapshotTailThroughHeader))
+		if !valid || last < from-1 || last-(from-1) > rpcwire.SnapshotTailMaxFiniteSpan {
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail range"))
+		}
+		through, remaining, rangeKnown = last, last-(from-1), true
+		return nil
 	}
-	through, valid := snapshotTailSequence(stream.ResponseHeader().Values(rpcwire.SnapshotTailThroughHeader))
-	if !valid || through < from-1 || through-(from-1) > rpcwire.SnapshotTailMaxFiniteSpan {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail range"))
-	}
-	remaining := through - (from - 1)
-	for ; hasFrame; hasFrame = stream.Receive() {
-		mutation := stream.Msg().GetMutation()
+	apply := func(mutation *pb.Mutation) error {
+		if err := readRange(); err != nil {
+			return err
+		}
 		if remaining == 0 || len(mutation.GetOrigin()) != len(hlc.NodeID{}) ||
 			hlc.NodeID(mutation.GetOrigin()) == (hlc.NodeID{}) || mutation.GetSeq() == 0 {
 			return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail frame"))
@@ -661,9 +672,22 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 			return connect.NewError(connect.CodeUnavailable, errors.New("Snapshot tail Origin did not commit"))
 		}
 		remaining--
+		return nil
 	}
-	if err := stream.Err(); err != nil {
-		return err
+	for {
+		recvErr, applyErr := stream.receiveMutation(apply)
+		if errors.Is(recvErr, io.EOF) {
+			if err := readRange(); err != nil {
+				return err
+			}
+			break
+		}
+		if recvErr != nil {
+			return recvErr
+		}
+		if applyErr != nil {
+			return applyErr
+		}
 	}
 	completed, valid := snapshotTailSequence(stream.ResponseTrailer().Values(rpcwire.SnapshotTailCompleteTrailer))
 	if remaining != 0 || !valid || completed != through {

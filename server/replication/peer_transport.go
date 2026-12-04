@@ -21,6 +21,7 @@ type PeerTransport struct {
 	client                   *http.Client
 	approvedOrigin           func(string) bool
 	maxMutationResponseBytes int
+	activeMutationFrames     *peerMutationReceiveBudget
 	resume                   *nativeResumeTransport
 }
 
@@ -36,7 +37,10 @@ func NewVerifiedPeerTransportWithResume(client, resume *http.Client, approvedOri
 	}
 	// Pump and AntiEntropy share bounded capture space until the request
 	// half-closes. Live responses do not retain a sender-side spool.
-	transport.resume = &nativeResumeTransport{client: resume, maxBytes: maxResumeBytes, responseBytes: maxResponseBytes, captures: make(chan struct{}, 2)}
+	transport.resume = &nativeResumeTransport{
+		client: resume, maxBytes: maxResumeBytes, responseBytes: maxResponseBytes,
+		activeMutationFrames: transport.activeMutationFrames, captures: make(chan struct{}, 2),
+	}
 	return transport, nil
 }
 
@@ -56,16 +60,23 @@ func NewVerifiedPeerTransportWithMutationLimit(client *http.Client, approvedOrig
 	if maxResponseBytes < 0 {
 		return nil, errors.New("verified peer mutation response limit must be zero or positive")
 	}
-	return &PeerTransport{client: client, approvedOrigin: approvedOrigin, maxMutationResponseBytes: maxResponseBytes}, nil
+	return &PeerTransport{
+		client: client, approvedOrigin: approvedOrigin, maxMutationResponseBytes: maxResponseBytes,
+		activeMutationFrames: newPeerMutationReceiveBudget(maxResponseBytes),
+	}, nil
 }
 
-func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.LanternReplicationServiceClient, baseURL string, request *connect.Request[pb.SubscribeRequest]) (*connect.ServerStreamForClient[pb.SubscribeResponse], error) {
+func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.LanternReplicationServiceClient, baseURL string, request *connect.Request[pb.SubscribeRequest]) (ordinaryMutationStream, error) {
+	var codec *peerMutationCodec
 	if t != nil && t.maxMutationResponseBytes > 0 {
 		// Only mutation reads use the certified relay frame limit. PeerStatus
 		// and Snapshot use the client selected by their own workflows.
-		client = graphv1connect.NewLanternReplicationServiceClient(t.client, baseURL, connect.WithReadMaxBytes(t.maxMutationResponseBytes))
+		codec = &peerMutationCodec{budget: t.activeMutationFrames}
+		client = graphv1connect.NewLanternReplicationServiceClient(t.client, baseURL,
+			connect.WithReadMaxBytes(t.maxMutationResponseBytes), connect.WithCodec(codec))
 	}
-	return client.Subscribe(ctx, request)
+	stream, err := client.Subscribe(ctx, request)
+	return ordinaryMutationStream{ServerStreamForClient: stream, codec: codec}, err
 }
 
 func validatePeerDNSName(name string) error {

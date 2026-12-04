@@ -185,49 +185,70 @@ func LocalIPSet() (map[string]struct{}, error) {
 // peerSupervisor manages the dynamic set of per-peer pump
 // goroutines. One supervisor instance is created per Pump.Run call.
 type peerSupervisor struct {
-	run func(ctx context.Context, addr string)
+	ctx   context.Context
+	run   func(ctx context.Context, addr string)
+	limit int
 
 	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
+	wanted  map[string]struct{}
+	workers map[string]context.CancelFunc
+	closed  bool
 	wg      sync.WaitGroup
 }
 
-func newPeerSupervisor(run func(ctx context.Context, addr string)) *peerSupervisor {
-	return &peerSupervisor{run: run, cancels: make(map[string]context.CancelFunc)}
+func newPeerSupervisor(ctx context.Context, run func(ctx context.Context, addr string), limit int) *peerSupervisor {
+	return &peerSupervisor{
+		ctx: ctx, run: run, limit: limit, workers: make(map[string]context.CancelFunc),
+	}
 }
 
 // reconcile starts goroutines for any address in want that is not
-// currently active and cancels goroutines for any active address
-// missing from want. The parent ctx scopes all spawned per-peer
-// contexts.
-func (s *peerSupervisor) reconcile(parent context.Context, want []string) {
+// owned and cancels workers whose addresses were removed. A retiring worker
+// keeps its address and admission slot while its last apply unwinds.
+func (s *peerSupervisor) reconcile(want []string) {
 	wantSet := make(map[string]struct{}, len(want))
 	for _, a := range want {
 		wantSet[a] = struct{}{}
 	}
 
 	s.mu.Lock()
-	// stop departed peers
-	for addr, cancel := range s.cancels {
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.wanted = wantSet
+	for addr, cancel := range s.workers {
 		if _, keep := wantSet[addr]; !keep {
 			cancel()
-			delete(s.cancels, addr)
 		}
 	}
-	// start new peers
-	for _, addr := range want {
-		if _, running := s.cancels[addr]; running {
+	s.fillLocked()
+}
+
+func (s *peerSupervisor) fillLocked() {
+	if s.closed || s.ctx.Err() != nil {
+		return
+	}
+	for addr := range s.wanted {
+		if s.limit > 0 && len(s.workers) >= s.limit {
+			return
+		}
+		if _, running := s.workers[addr]; running {
 			continue
 		}
-		peerCtx, cancel := context.WithCancel(parent)
-		s.cancels[addr] = cancel
+		peerCtx, cancel := context.WithCancel(s.ctx)
+		s.workers[addr] = cancel
 		s.wg.Add(1)
-		go func(addr string) {
+		go func() {
 			defer s.wg.Done()
 			s.run(peerCtx, addr)
-		}(addr)
+			cancel()
+			s.mu.Lock()
+			delete(s.workers, addr)
+			s.fillLocked()
+			s.mu.Unlock()
+		}()
 	}
-	s.mu.Unlock()
 }
 
 // active returns a snapshot of the addresses with live goroutines.
@@ -235,20 +256,21 @@ func (s *peerSupervisor) reconcile(parent context.Context, want []string) {
 func (s *peerSupervisor) active() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]string, 0, len(s.cancels))
-	for a := range s.cancels {
+	out := make([]string, 0, len(s.workers))
+	for a := range s.workers {
 		out = append(out, a)
 	}
 	return out
 }
 
-// shutdown cancels every active peer goroutine and waits for them
-// to exit. Safe to call once after the supervisor loop has returned.
+// shutdown stops admission and joins every worker, including workers that
+// are already unwinding after a topology change.
 func (s *peerSupervisor) shutdown() {
 	s.mu.Lock()
-	for addr, cancel := range s.cancels {
+	s.closed = true
+	s.wanted = nil
+	for _, cancel := range s.workers {
 		cancel()
-		delete(s.cancels, addr)
 	}
 	s.mu.Unlock()
 	s.wg.Wait()

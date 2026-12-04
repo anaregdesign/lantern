@@ -50,6 +50,30 @@ func snapshotScratchTestConfig(t *testing.T, maxBytes uint64) GraphSnapshotSpool
 	return GraphSnapshotSpoolConfig{Directory: directory, MaxDiskBytes: maxBytes, MaxFrameBytes: int(min(maxBytes, 32<<20))}
 }
 
+func readTestMutation(stream mutationReceiveStream) (*pb.Mutation, error) {
+	var mutation *pb.Mutation
+	recvErr, _ := stream.receiveMutation(func(m *pb.Mutation) error {
+		if m != nil {
+			mutation = proto.Clone(m).(*pb.Mutation)
+		}
+		return nil
+	})
+	return mutation, recvErr
+}
+
+func requireActivePeerMutations(t *testing.T, b *peerMutationReceiveBudget, count int) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	denseCount := 0
+	if b.denseBytes != 0 {
+		denseCount = 1
+	}
+	if b.regularCount+denseCount != count || (b.regularBytes != 0) != (b.regularCount != 0) {
+		t.Fatalf("active regular frames=%d regular bytes=%d dense bytes=%d, expected %d frames", b.regularCount, b.regularBytes, b.denseBytes, count)
+	}
+}
+
 func snapshotScratchTestOwner(t *testing.T, ctx context.Context, config GraphSnapshotSpoolConfig) *snapshotScratch {
 	t.Helper()
 	scratch, err := newSnapshotScratch(ctx, config)

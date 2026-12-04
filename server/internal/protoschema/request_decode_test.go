@@ -18,6 +18,24 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
+func TestCheckedBinaryWireDecodeCharge(t *testing.T) {
+	message := &pb.SubscribeWithResumeResponse{Mutation: &pb.Mutation{Seq: 2, Origin: []byte{3}}}
+	raw, err := proto.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The response, its Mutation field, the nested message and its two
+	// populated fields each consume one structural credit.
+	want, certified := CheckedBinaryDecodeCharge(message, uint64(len(raw)), 5)
+	got, err := CheckedBinaryWireDecodeCharge(raw, &pb.SubscribeWithResumeResponse{})
+	if !certified || err != nil || got != want {
+		t.Fatalf("wire shape charge = %d/%v, expected %d", got, err, want)
+	}
+	if _, err := CheckedBinaryWireDecodeCharge(raw, &pb.SubscribeResponse{}); err != ErrUncertifiedRequestSchema {
+		t.Fatalf("identity map schema was certified for mutation decode: %v", err)
+	}
+}
+
 func TestRequestDecodeAllPublicSchemasCertified(t *testing.T) {
 	methods := 0
 	for _, path := range []string{"graph/v1/graph.proto", "graph/v1/security.proto", "graph/v1/native_auth.proto", "graph/v1/changes.proto", "connectext/grpc/health/v1/health.proto", "connectext/grpc/reflection/v1/reflection.proto"} {

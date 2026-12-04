@@ -156,12 +156,13 @@ func TestPeerSupervisor_Reconcile_AddsAndRemoves(t *testing.T) {
 		stoppedCh <- addr
 	}
 
-	sup := newPeerSupervisor(run)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sup := newPeerSupervisor(ctx, run, 0)
+	defer sup.shutdown()
 
 	// initial: {a, b}
-	sup.reconcile(ctx, []string{"a:1", "b:1"})
+	sup.reconcile([]string{"a:1", "b:1"})
 	waitFor(t, "started a+b", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -169,7 +170,7 @@ func TestPeerSupervisor_Reconcile_AddsAndRemoves(t *testing.T) {
 	})
 
 	// reconcile to {b, c}: a departs, c joins.
-	sup.reconcile(ctx, []string{"b:1", "c:1"})
+	sup.reconcile([]string{"b:1", "c:1"})
 	drainOne(t, stoppedCh, "a:1")
 	waitFor(t, "started c", func() bool {
 		mu.Lock()
@@ -177,14 +178,14 @@ func TestPeerSupervisor_Reconcile_AddsAndRemoves(t *testing.T) {
 		return started["c:1"] == 1
 	})
 
-	got := sup.active()
-	sort.Strings(got)
-	if len(got) != 2 || got[0] != "b:1" || got[1] != "c:1" {
-		t.Fatalf("active() = %v, want [b:1 c:1]", got)
-	}
+	waitFor(t, "retiring a relinquished ownership", func() bool {
+		got := sup.active()
+		sort.Strings(got)
+		return len(got) == 2 && got[0] == "b:1" && got[1] == "c:1"
+	})
 
 	// idempotent reconcile: no new spawns, no cancels.
-	sup.reconcile(ctx, []string{"b:1", "c:1"})
+	sup.reconcile([]string{"b:1", "c:1"})
 	mu.Lock()
 	if started["b:1"] != 1 || started["c:1"] != 1 {
 		mu.Unlock()
@@ -198,6 +199,87 @@ func TestPeerSupervisor_Reconcile_AddsAndRemoves(t *testing.T) {
 	defer mu.Unlock()
 	if stopped["b:1"] != 1 || stopped["c:1"] != 1 {
 		t.Fatalf("shutdown did not cancel all: stopped=%v", stopped)
+	}
+}
+
+func TestPeerSupervisorOwnsRetiringWorkerUntilApplyUnwinds(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan string, 8)
+	canceled := make(chan string, 8)
+	firstApply, nextApply := make(chan struct{}), make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(firstApply) })
+	releaseNext := sync.OnceFunc(func() { close(nextApply) })
+	var attempts atomic.Uint32
+	sup := newPeerSupervisor(ctx, func(ctx context.Context, addr string) {
+		var apply <-chan struct{}
+		if addr == "a" {
+			apply = nextApply
+			if attempts.Add(1) == 1 {
+				apply = firstApply
+			}
+		}
+		started <- addr
+		<-ctx.Done()
+		canceled <- addr
+		if apply != nil {
+			<-apply
+		}
+	}, 2)
+	defer func() {
+		cancel()
+		releaseFirst()
+		releaseNext()
+		sup.shutdown()
+	}()
+
+	sup.reconcile([]string{"a"})
+	drainOne(t, started, "a")
+	sup.reconcile(nil)
+	drainOne(t, canceled, "a")
+	if owned := sup.active(); len(owned) != 1 || owned[0] != "a" {
+		t.Fatalf("canceled worker lost its address during Apply: %v", owned)
+	}
+	sup.reconcile([]string{"a", "b"})
+	drainOne(t, started, "b")
+	sup.reconcile([]string{"a", "b", "c"})
+	if owned := sup.active(); len(owned) != 2 {
+		t.Fatalf("retiring workers did not consume their slots: %v", owned)
+	}
+	if attempts.Load() != 1 {
+		t.Fatal("re-added peer began before the old Apply unwound")
+	}
+	sup.reconcile([]string{"a", "b"})
+	releaseFirst()
+	drainOne(t, started, "a") // No discovery tick is needed to reuse the slot.
+
+	done := make(chan struct{})
+	go func() { sup.shutdown(); close(done) }()
+	stopped := make(map[string]bool)
+	for range 2 {
+		select {
+		case addr := <-canceled:
+			stopped[addr] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("shutdown did not cancel both workers")
+		}
+	}
+	if !stopped["a"] || !stopped["b"] {
+		t.Fatalf("shutdown canceled %v, want a and b", stopped)
+	}
+	select {
+	case <-done:
+		t.Fatal("shutdown returned before the replacement Apply unwound")
+	default:
+	}
+	releaseNext()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not join the retiring worker")
+	}
+	if owned := sup.active(); len(owned) != 0 {
+		t.Fatalf("shutdown retained workers: %v", owned)
 	}
 }
 

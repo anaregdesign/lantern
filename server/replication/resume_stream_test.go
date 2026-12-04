@@ -121,10 +121,10 @@ func TestNativeResumeReleasesCaptureBeforeReceivingLiveResponse(t *testing.T) {
 	if len(transport.captures) != 0 || resume.frontier != nil {
 		t.Fatal("upload did not release its scratch before receiving live")
 	}
-	if mutation, err := stream.receiveMutation(); mutation.GetSeq() != 42 || err != nil {
+	if mutation, err := readTestMutation(stream); mutation.GetSeq() != 42 || err != nil {
 		t.Fatal("missing the selected live mutation", mutation, err)
 	}
-	if _, err := stream.receiveMutation(); !errors.Is(err, io.EOF) {
+	if _, err := readTestMutation(stream); !errors.Is(err, io.EOF) {
 		t.Fatal("stream did not close", err)
 	}
 }
@@ -139,7 +139,10 @@ func TestNativeResumePreservesEarlyRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := &nativeResumeTransport{client: server.Client(), maxBytes: 4096, responseBytes: 128, captures: make(chan struct{}, 1)}
+	transport := &nativeResumeTransport{
+		client: server.Client(), maxBytes: 4096, responseBytes: 128,
+		activeMutationFrames: newPeerMutationReceiveBudget(128), captures: make(chan struct{}, 1),
+	}
 	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -147,11 +150,12 @@ func TestNativeResumePreservesEarlyRefusal(t *testing.T) {
 	stream, err := transport.open(ctx, server.URL, "test-v1", true, hlc.NodeID{}, resume)
 	if err == nil {
 		defer func() { _ = stream.close() }()
-		_, err = stream.receiveMutation()
+		_, err = readTestMutation(stream)
 	}
 	if connect.CodeOf(err) != connect.CodeResourceExhausted || len(transport.captures) != 0 || resume.frontier != nil {
 		t.Fatal("peer refusal was lost or capture was not released", err)
 	}
+	requireActivePeerMutations(t, transport.activeMutationFrames, 0)
 }
 
 func TestNativeResumeBoundsResponseFrame(t *testing.T) {
@@ -182,7 +186,7 @@ func TestNativeResumeBoundsResponseFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = stream.close() }()
-	if mutation, err := stream.receiveMutation(); mutation != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if mutation, err := readTestMutation(stream); mutation != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatal("oversized live frame reached the mutation consumer", err)
 	}
 }
