@@ -241,6 +241,34 @@ func TestReadCutDuringWritePreparation(t *testing.T) {
 	}
 }
 
+func TestStorageObservationReadsSnapshotReservationWhileWriterHeld(t *testing.T) {
+	db, err := Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	generation, err := db.BeginSnapshotGenerationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer generation.Abort()
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	reserved := make(chan uint64, 1)
+	go func() {
+		reserved <- db.StorageObservation().GraphSnapshotGenerationReservations
+	}()
+	select {
+	case got := <-reserved:
+		if got != 1 {
+			t.Fatalf("managed Snapshot reservations = %d, want 1", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("storage observation waited for the GraphStore writer gate")
+	}
+}
+
 func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 	db, err := Open(t.Context(), t.TempDir(), hlc.NodeID{1})
 	if err != nil {

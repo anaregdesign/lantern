@@ -143,7 +143,11 @@ func (r *tarpRelay) readCut(snap *tarp.Snapshot, gen uint64) (tarpRelayCut, erro
 }
 
 func readTarpRelayCut(snap *tarp.Snapshot, gen uint64, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
-	raw, err := snap.Get(tarpServiceKey(gen, tarpRelayManifest))
+	return readTarpRelayCutContext(context.Background(), snap, gen, namespace, node)
+}
+
+func readTarpRelayCutContext(ctx context.Context, snap *tarp.Snapshot, gen uint64, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
+	raw, err := snap.GetContext(ctx, tarpServiceKey(gen, tarpRelayManifest))
 	if err != nil {
 		return tarpRelayCut{}, err
 	}

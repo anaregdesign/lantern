@@ -236,6 +236,23 @@ func TestMetricsMuxExposesServingTarpHandles(t *testing.T) {
 			}
 		}
 	}
+	const reservationMetric = `lantern_tarp_graph_snapshot_generation_reservations`
+	const graphReservation = reservationMetric + `{store="graph"}`
+	if slots, present := got[graphReservation]; !present || slots != 0 {
+		t.Fatalf("initial Graph Snapshot reservations = %g (present=%t), want 0", slots, present)
+	}
+	if _, present := got[reservationMetric+`{store="search"}`]; present {
+		t.Fatal("Search exported a Graph Snapshot reservation")
+	}
+	reservation, err := runtime.GraphStore().BeginSnapshotGenerationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots := read()[graphReservation]
+	reservation.Abort()
+	if slots != 1 {
+		t.Fatalf("live Graph Snapshot reservations = %g, want 1", slots)
+	}
 	scraping := make(chan struct{})
 	scraped := make(chan error, 1)
 	go func() {

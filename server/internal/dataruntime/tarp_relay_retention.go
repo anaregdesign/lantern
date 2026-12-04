@@ -16,6 +16,33 @@ const (
 	relayReclaimPerTurn        = 1024
 )
 
+// MutationLogRetiredRowsPending counts positions outside replay that still
+// have rows in the selected generation. Both boundaries come from the same
+// immutable view. A runtime without durable relay returns zero.
+func (r *ServingRuntime) MutationLogRetiredRowsPending(ctx context.Context) (rows uint64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r == nil || r.tarp == nil {
+		return 0, nil
+	}
+	relay := r.tarp
+	view, err := relay.db.Read()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, view.Close()) }()
+	cut, err := readTarpRelayCutContext(ctx, view.Snapshot, view.Generation, relay.namespace, relay.db.NodeID())
+	if err != nil {
+		return 0, err
+	}
+	physicalFirst, err := readRelayPhysicalFirst(ctx, view.Snapshot, view.Generation, cut.first)
+	if err != nil {
+		return 0, err
+	}
+	return cut.first - physicalFirst, nil
+}
+
 // The cursor is present only while selected Tarp still holds a contiguous
 // obsolete prefix. The relay manifest's first position always governs replay.
 func readRelayPhysicalFirst(ctx context.Context, snap *tarp.Snapshot, gen, first uint64) (uint64, error) {

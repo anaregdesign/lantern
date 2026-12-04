@@ -56,6 +56,7 @@ func TestTarpRelayByteRetentionTightensBeforeReadiness(t *testing.T) {
 	if before.cut.first != 1 || before.cut.last != 4 {
 		t.Fatalf("count-only relay = %+v", before)
 	}
+	assertRelayRetiredRowsPending(t, rt, 0)
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +69,7 @@ func TestTarpRelayByteRetentionTightensBeforeReadiness(t *testing.T) {
 		after.cut.originWitness() != before.cut.originWitness() || assertPublishedRelayStorageBytes(t, rt) > opts.RetainedStorageByteLimit {
 		t.Fatalf("reopened with tightened retention = %+v, ring first %d", after, first)
 	}
+	assertRelayRetiredRowsPending(t, rt, 1)
 	origin, err := s.CommittedOriginSequence(ctx, rt.NodeID())
 	if err != nil || origin != 4 {
 		t.Fatalf("reopen changed the accepted Origin sequence: %d/%v", origin, err)
@@ -79,6 +81,7 @@ func TestTarpRelayByteRetentionTightensBeforeReadiness(t *testing.T) {
 	if drained.physicalFirst != first || drained.cut != after.cut {
 		t.Fatalf("scheduled cleanup changed the tightened logical cut: %+v", drained)
 	}
+	assertRelayRetiredRowsPending(t, rt, 0)
 }
 
 func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T) {
@@ -162,6 +165,7 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 				if !errors.Is(err, refused) || readTestRelayRetention(t, rt) != before || rt.MutationLogRetainedStorageBytes() != beforeBytes {
 					t.Fatalf("definite failure changed the selected suffix: %v", err)
 				}
+				assertRelayRetiredRowsPending(t, rt, 0)
 			}
 			if _, err := s.Public().PutVertices(ctx, req); err != nil {
 				t.Fatal(err)
@@ -172,6 +176,7 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 				after.cut.first <= after.physicalFirst {
 				t.Fatalf("retirement did not separate logical and physical cuts: ring=%d database=%+v", first, after)
 			}
+			assertRelayRetiredRowsPending(t, rt, first-after.physicalFirst)
 			charge := assertPublishedRelayStorageBytes(t, rt)
 			if charge > limit || charge+after.previousBytes <= limit {
 				t.Fatalf("suffix charge = %d with previous %d, want longest suffix under %d", charge, after.previousBytes, limit)
@@ -193,6 +198,7 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 				if idle.cut != after.cut || idle.physicalFirst != first || assertPublishedRelayStorageBytes(t, rt) != charge {
 					t.Fatalf("idle reclamation changed the selected suffix: %+v", idle)
 				}
+				assertRelayRetiredRowsPending(t, rt, 0)
 			}
 			stillPinned, err := pin.Snapshot.Get(initialKey)
 			if err != nil || !bytes.Equal(initial, stillPinned) {
@@ -220,9 +226,13 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 			if reopened.cut != after.cut || reopened.physicalFirst != expectedPhysical || assertPublishedRelayStorageBytes(t, rt) != charge {
 				t.Fatalf("count-only reopen changed the selected suffix: %+v", reopened)
 			}
+			assertRelayRetiredRowsPending(t, rt, first-expectedPhysical)
 			if receipt {
 				canceled, cancel := context.WithCancel(ctx)
 				cancel()
+				if _, err := rt.MutationLogRetiredRowsPending(canceled); !errors.Is(err, context.Canceled) {
+					t.Fatalf("interrupted observation = %v", err)
+				}
 				if err := s.reclaimRelayMaintenanceTurn(canceled); !errors.Is(err, context.Canceled) || readTestRelayRetention(t, rt) != reopened {
 					t.Fatalf("interrupted idle cleanup moved its debt: %v", err)
 				}
@@ -237,6 +247,7 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 				if drained.physicalFirst != first || drained.cut != after.cut || rt.tarp.reclaimPending.Load() != nil {
 					t.Fatalf("count-only resumed maintenance lost its exact debt: %+v", drained)
 				}
+				assertRelayRetiredRowsPending(t, rt, 0)
 			}
 			got, err := s.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "value"})
 			if err != nil || !bytes.Equal(got.GetVertex().GetBytes(), large) {
@@ -246,6 +257,18 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 				t.Fatalf("reopen or replay changed relay tip to %d", tip)
 			}
 		})
+	}
+}
+
+func assertRelayRetiredRowsPending(t *testing.T, rt *ServingRuntime, want uint64) {
+	t.Helper()
+	pins := rt.tarp.db.StorageObservation().GraphReadViews
+	rows, err := rt.MutationLogRetiredRowsPending(t.Context())
+	if err != nil || rows != want {
+		t.Fatalf("relay retired rows = %d/%v, want %d", rows, err, want)
+	}
+	if got := rt.tarp.db.StorageObservation().GraphReadViews; got != pins {
+		t.Fatalf("relay observation changed open pins from %d to %d", pins, got)
 	}
 }
 

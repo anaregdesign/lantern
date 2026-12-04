@@ -252,6 +252,11 @@ func newLanternService(
 	// the log/service and the DomainMetrics instance.
 	dm.BindMutationLogSampler(runtime.MutationLogStats)
 	dm.BindMutationLogStorageSampler(runtime.MutationLogRetainedStorageBytes)
+	dm.BindMutationLogRetiredRowsSampler(func(ctx context.Context) (uint64, error) {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return runtime.MutationLogRetiredRowsPending(ctx)
+	})
 	dm.BindOriginStatesSampler(svc.OriginStatesCount)
 	return svc
 }

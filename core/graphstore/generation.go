@@ -124,12 +124,12 @@ func (db *DB) checkGenerationAdmissionLocked(ctx context.Context, managedSnapsho
 	if db.head.allocated == math.MaxUint64 {
 		return errors.New("graphstore: exhausted generation IDs")
 	}
-	if managedSnapshot && db.snapshotGeneration != 0 {
+	if reserved := db.snapshotGeneration.Load(); managedSnapshot && reserved != 0 {
 		db.requestReclamation()
-		if _, err := db.reclaimChunk(ctx, db.snapshotGeneration); err != nil {
+		if _, err := db.reclaimChunk(ctx, reserved); err != nil {
 			return err
 		}
-		if db.snapshotGeneration != 0 {
+		if db.snapshotGeneration.Load() != 0 {
 			return ErrSnapshotReclaimPending
 		}
 	}
@@ -158,7 +158,7 @@ func (db *DB) beginGeneration(ctx context.Context, managedSnapshot bool) (*Gener
 		return nil, err
 	}
 	if managedSnapshot {
-		db.snapshotGeneration = next.allocated
+		db.snapshotGeneration.Store(next.allocated)
 	}
 	if err := ctx.Err(); err != nil {
 		db.requestReclamation()
@@ -415,7 +415,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	db.publishing = g.id
 	db.pinMu.Unlock()
 	var batch tarp.WriteBatch
-	managedSnapshot := db.snapshotGeneration == g.id
+	managedSnapshot := db.snapshotGeneration.Load() == g.id
 	if managedSnapshot {
 		batch.Put(generationMarker(g.id), nil)
 	}
@@ -430,7 +430,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 		return err
 	}
 	if managedSnapshot {
-		db.snapshotGeneration = 0
+		db.snapshotGeneration.Store(0)
 	}
 	db.staging = nil
 	db.requestReclamation()
@@ -538,8 +538,8 @@ scan:
 		batch.Delete(generationMarker(id))
 	}
 	err := db.apply(&batch)
-	if err == nil && complete && db.snapshotGeneration == id {
-		db.snapshotGeneration = 0
+	if err == nil && complete && db.snapshotGeneration.Load() == id {
+		db.snapshotGeneration.Store(0)
 	}
 	return complete, err
 }

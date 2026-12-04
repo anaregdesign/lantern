@@ -22,6 +22,7 @@ type peerMutationReceiveBudget struct {
 	regularBytes int64
 	regularCount int
 	denseBytes   int64
+	refused      uint64
 }
 
 func newPeerMutationReceiveBudget(frameBytes int) *peerMutationReceiveBudget {
@@ -44,12 +45,14 @@ func (b *peerMutationReceiveBudget) reserve(charge int64) bool {
 		// Leave one slot for a dense frame even when regular frames keep
 		// the receiver busy. Dense frames still compete for a single slot.
 		if b.denseBytes != 0 {
+			b.refused++
 			return false
 		}
 		b.denseBytes = charge
 		return true
 	}
 	if b.regularCount == peerauth.MaxMembers-1 || charge > b.limit-b.regularBytes {
+		b.refused++
 		return false
 	}
 	b.regularBytes += charge
@@ -66,6 +69,19 @@ func (b *peerMutationReceiveBudget) release(charge int64) {
 	}
 	b.regularBytes -= charge
 	b.regularCount--
+}
+
+// MutationReceiveSample observes the shared decoded-frame budget for ordinary
+// and counted Subscribe. Refused counts only denials by that budget. An absent
+// or uncapped transport reports zero.
+func (t *PeerTransport) MutationReceiveSample() (regularBytes int64, regularFrames int, denseBytes int64, refused uint64) {
+	if t == nil || t.activeMutationFrames == nil {
+		return 0, 0, 0, 0
+	}
+	budget := t.activeMutationFrames
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	return budget.regularBytes, budget.regularCount, budget.denseBytes, budget.refused
 }
 
 // A codec belongs to one mutation Subscribe stream. Connect serializes its

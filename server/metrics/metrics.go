@@ -8,6 +8,7 @@ import (
 	"context"
 	"runtime"
 	"runtime/debug"
+	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/concurrent/pubsub"
@@ -26,6 +27,29 @@ type Sampler func() (vertices int, edges int)
 // the number of entries resident; capacity is the configured ring size.
 // A nil sampler disables the lantern_mutation_log_fill_ratio gauge.
 type MutationLogSampler func() (fill int, capacity int, evicted uint64)
+
+// The collector publishes only completed samples. A scrape before the first
+// success has no series.
+type retiredRelayRowsGauge struct {
+	desc    *prometheus.Desc
+	rows    atomic.Uint64
+	sampled atomic.Bool
+}
+
+func (g *retiredRelayRowsGauge) set(rows uint64) {
+	g.rows.Store(rows)
+	g.sampled.Store(true)
+}
+
+func (g *retiredRelayRowsGauge) Describe(ch chan<- *prometheus.Desc) {
+	ch <- g.desc
+}
+
+func (g *retiredRelayRowsGauge) Collect(ch chan<- prometheus.Metric) {
+	if g.sampled.Load() {
+		ch <- prometheus.MustNewConstMetric(g.desc, prometheus.GaugeValue, float64(g.rows.Load()))
+	}
+}
 
 // OriginStatesSampler reports the current cardinality of the per-origin
 // watermark table maintained by the apply path. A nil sampler disables
@@ -93,6 +117,7 @@ type ReceiptSampler func() ReceiptSample
 type DomainMetrics struct {
 	publication         *publicationMeasurements
 	tarpStorage         *tarpStorageCollector
+	peerMutationReceive *peerMutationReceiveCollector
 	vertices            prometheus.Gauge
 	edges               prometheus.Gauge
 	expirations         *prometheus.CounterVec
@@ -122,16 +147,17 @@ type DomainMetrics struct {
 	searchConfigMismatch *prometheus.CounterVec
 
 	// Replication / mutation-log / back-pressure observability (#221).
-	peerConnected         *prometheus.GaugeVec
-	replicationApplyTotal *prometheus.CounterVec
-	snapshotReplayedTotal *prometheus.CounterVec
-	snapshotVertices      *prometheus.HistogramVec
-	snapshotEdges         *prometheus.HistogramVec
-	snapshotDuration      *prometheus.HistogramVec
-	mutationLogFillRatio  prometheus.Gauge
-	mutationLogEvicted    prometheus.Counter
-	mutationLogStorage    prometheus.Gauge
-	originStatesCount     prometheus.Gauge
+	peerConnected          *prometheus.GaugeVec
+	replicationApplyTotal  *prometheus.CounterVec
+	snapshotReplayedTotal  *prometheus.CounterVec
+	snapshotVertices       *prometheus.HistogramVec
+	snapshotEdges          *prometheus.HistogramVec
+	snapshotDuration       *prometheus.HistogramVec
+	mutationLogFillRatio   prometheus.Gauge
+	mutationLogEvicted     prometheus.Counter
+	mutationLogStorage     prometheus.Gauge
+	mutationLogRetiredRows *retiredRelayRowsGauge
+	originStatesCount      prometheus.Gauge
 
 	originRecoveryScratchBytes  prometheus.Gauge
 	originRecoveryScratchSample func() uint64
@@ -256,6 +282,7 @@ type DomainMetrics struct {
 	sample                   Sampler
 	mlogSample               MutationLogSampler
 	mlogStorageSample        func() uint64
+	mlogRetiredRowsSample    func(context.Context) (uint64, error)
 	originSample             OriginStatesSampler
 	searchIndexSample        SearchIndexSampler
 	vertexHLCSample          VertexHLCSampler
@@ -453,7 +480,8 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 	}
 
 	m := &DomainMetrics{
-		tarpStorage: newTarpStorageCollector(),
+		tarpStorage:         newTarpStorageCollector(),
+		peerMutationReceive: newPeerMutationReceiveCollector(),
 		vertices: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertices",
 			Help: "Number of vertices tracked by the node graph.",
@@ -775,6 +803,11 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 			Name: "lantern_mutation_log_retained_storage_bytes",
 			Help: "Logical application key and value bytes in the published durable relay suffix. Physical Tarp storage, retired pins, and queued or decoded entries are accounted for separately.",
 		}),
+		mutationLogRetiredRows: &retiredRelayRowsGauge{desc: prometheus.NewDesc(
+			"lantern_mutation_log_retired_rows_pending",
+			"Last successfully sampled count of relay rows outside replay still present in the selected generation.",
+			nil, nil,
+		)},
 		originStatesCount: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_origin_states_count",
 			Help: "Number of distinct origin NodeIDs recorded by the local apply path.",
@@ -806,7 +839,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		sampleInterval: opts.SampleInterval,
 	}
 
-	reg.MustRegister(m.tarpStorage, m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
+	reg.MustRegister(m.tarpStorage, m.peerMutationReceive, m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
 		m.mutationLogEntries, m.mutationLogCapacity, m.subscribeActive, m.subscribeDropped, m.changesActive, m.changesDropped,
 		m.pubsubQueueDepth, m.pubsubDropped, m.pubsubDispatchDuration,
 		m.replicationApplied, m.replicationDropped, m.replicationLag,
@@ -832,7 +865,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		m.receiptNoLongerProvable,
 		m.peerConnected, m.replicationApplyTotal, m.snapshotReplayedTotal,
 		m.snapshotVertices, m.snapshotEdges, m.snapshotDuration,
-		m.mutationLogFillRatio, m.mutationLogEvicted, m.mutationLogStorage, m.originStatesCount,
+		m.mutationLogFillRatio, m.mutationLogEvicted, m.mutationLogStorage, m.mutationLogRetiredRows, m.originStatesCount,
 		m.originRecoveryScratchBytes,
 		m.validationRejected, m.rateLimitRejected, m.tombstoneClampRejected,
 		m.mutationLogSubscriberDropped, m.capacityLimit)
@@ -1388,6 +1421,12 @@ func (m *DomainMetrics) BindMutationLogStorageSampler(s func() uint64) {
 	m.mlogStorageSample = s
 }
 
+// BindMutationLogRetiredRowsSampler installs the selected relay's pending row
+// sampler before Run. A failed sample leaves the last successful count intact.
+func (m *DomainMetrics) BindMutationLogRetiredRowsSampler(s func(context.Context) (uint64, error)) {
+	m.mlogRetiredRowsSample = s
+}
+
 // BindOriginStatesSampler installs the per-origin watermark cardinality
 // callback. Must be called before Run; safe to call exactly once during
 // wiring. A nil sampler leaves lantern_origin_states_count unsampled.
@@ -1447,7 +1486,7 @@ func (m *DomainMetrics) BindReceiptSampler(s ReceiptSampler) {
 // Safe to launch as a goroutine. A nil sampler is treated as a no-op so
 // tests can construct the collectors without wiring a cache.
 func (m *DomainMetrics) Run(ctx context.Context) {
-	if m.sample == nil && m.mlogSample == nil && m.originSample == nil &&
+	if m.sample == nil && m.mlogSample == nil && m.mlogRetiredRowsSample == nil && m.originSample == nil &&
 		m.searchIndexSample == nil && m.vertexHLCSample == nil &&
 		m.vertexHLCHighWaterSample == nil && m.causalBarrierSample == nil &&
 		m.causalMetadataSample == nil && m.receiptSample == nil {
@@ -1455,20 +1494,20 @@ func (m *DomainMetrics) Run(ctx context.Context) {
 		return
 	}
 	// Take an immediate sample so /metrics has live values before the first tick.
-	m.tick()
+	m.tick(ctx)
 	t := time.NewTicker(m.sampleInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-t.C:
-			m.tick()
+			m.tick(ctx)
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-func (m *DomainMetrics) tick() {
+func (m *DomainMetrics) tick(ctx context.Context) {
 	if m.sample != nil {
 		v, e := m.sample()
 		m.vertices.Set(float64(v))
@@ -1495,6 +1534,11 @@ func (m *DomainMetrics) tick() {
 	}
 	if m.mlogStorageSample != nil {
 		m.mutationLogStorage.Set(float64(m.mlogStorageSample()))
+	}
+	if m.mlogRetiredRowsSample != nil {
+		if rows, err := m.mlogRetiredRowsSample(ctx); err == nil {
+			m.mutationLogRetiredRows.set(rows)
+		}
 	}
 	if m.originSample != nil {
 		m.originStatesCount.Set(float64(m.originSample()))

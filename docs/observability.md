@@ -250,6 +250,11 @@ a leader. Grouped by concern:
   `lantern_mutationlog_subscriber_dropped_total{cause}`. Live-buffer loss ends
   delivery independently of queued entries. Revalidate the committed cursor:
   overflow alone does not require Snapshot while its history is retained.
+- **Retired relay rows.** `lantern_mutation_log_retired_rows_pending` reports
+  how many rows outside the replay window still remain in the selected
+  generation at the last successful periodic sample. The series appears on
+  the first success. Older pinned generations and Tarp disk allocation have
+  their own observations.
 - **Bootstrap / reseed (RCA).** `lantern_snapshot_replayed_total{peer}` and the
   `lantern_snapshot_{vertices,edges,duration_seconds}{peer}` histograms — how a
   fresh or gapped pod re-seeded, and how expensive it was. Replication Snapshot
@@ -267,6 +272,13 @@ a leader. Grouped by concern:
   (reasons: `self_echo`, `subscribe_failed`, `snapshot_failed`, `dial_failed`,
   `peerstatus_failed`, `catchup_failed`, `discovery_failed`, `ctx_cancel`, `clean`),
   `lantern_origin_states_count` (distinct retained writers, including historical origins).
+- **Active peer mutation receive.**
+  `lantern_peer_mutation_receive_decoded_logical_bytes{lane}` and
+  `lantern_peer_mutation_receive_active_frames{lane}` report one shared
+  budget for ordinary and counted Subscribe, with fixed `regular` and
+  `dense` lanes. The charge spans protobuf decode through Apply and excludes
+  Connect transport buffers. `lantern_peer_mutation_receive_refused_total`
+  counts admission denials by that budget.
 - **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
   counts the logical bytes reserved by active, staged, and retiring recovery
   files until cleanup is confirmed. Disk allocation and peer transfer scratch

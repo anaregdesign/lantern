@@ -51,6 +51,8 @@ func newTarpStorageCollector() *tarpStorageCollector {
 				func(s tarpstorage.Observation) uint64 { return s.GraphRetiredQueryReadViews }),
 			gauge("graph_retired_pinned_generations", "Distinct retired GraphStore physical generations held by open GraphStore read views.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphRetiredPinnedGenerations }),
+			gauge("graph_snapshot_generation_reservations", "Occupied logical GraphStore Snapshot generation slots (0 or 1), including abandoned generations until their reclamation completes.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphSnapshotGenerationReservations }),
 			gauge("graph_row_run_open_files", "Open GraphStore scratch run files for ordinary oversized updates.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunOpenFiles }),
 			gauge("graph_row_run_encoded_bytes", "Logical encoded bytes held by open GraphStore scratch runs for ordinary oversized updates.",

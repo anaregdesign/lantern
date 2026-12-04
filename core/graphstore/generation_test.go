@@ -308,6 +308,13 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	checkReservation := func(want uint64) {
+		t.Helper()
+		if got := db.StorageObservation().GraphSnapshotGenerationReservations; got != want {
+			t.Fatalf("managed Snapshot reservations = %d, want %d", got, want)
+		}
+	}
+	checkReservation(0)
 	key := func(id uint64, n uint32) []byte {
 		return binary.BigEndian.AppendUint32(append(ServicePrefix(id), 1), n)
 	}
@@ -326,6 +333,7 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkReservation(1)
 	const tail = 513
 	if err := abandoned.Apply(func(id uint64, w Writer) error {
 		for i := uint32(1); i <= tail; i++ {
@@ -339,6 +347,7 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 		t.Fatalf("concurrent managed generation = %v, %v", target, err)
 	}
 	abandoned.Abort()
+	checkReservation(1)
 	// The ordinary selector may advance past an abandoned Snapshot. Its
 	// marker still owns that debt, independent of the selected generation.
 	foreground, err := db.BeginGeneration()
@@ -369,6 +378,7 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 		if db.head.allocated != foreground.ID() || db.head.active != foreground.ID() || db.CommittedRevision() != original.Revision+1 {
 			t.Fatalf("reclaim changed reserved or selected state: %+v", db.head)
 		}
+		checkReservation(1)
 		checkRow(db.raw.Get, abandoned.ID(), deleted, "")
 		checkRow(db.raw.Get, abandoned.ID(), remaining, "abandoned")
 	}
@@ -385,6 +395,7 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 		t.Fatal(err)
 	}
 	db = reopened
+	checkReservation(1)
 	checkDeferred(512, 513)
 	current, err := db.Read()
 	if err != nil {
@@ -395,6 +406,7 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 	if err != nil || target.ID() != foreground.ID()+1 {
 		t.Fatalf("reservation after debt cleared = %v, %v", target, err)
 	}
+	checkReservation(1)
 	checkRow(db.raw.Get, abandoned.ID(), tail, "")
 	if _, err := db.raw.Get(generationMarker(abandoned.ID())); !errors.Is(err, tarp.ErrNotFound) {
 		t.Fatalf("completed reclaim still has a marker: %v", err)
@@ -402,12 +414,23 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 	if err := target.Publish(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if marker, err := db.raw.Get(generationMarker(target.ID())); err != nil || len(marker) != 0 || db.snapshotGeneration != 0 {
+	if marker, err := db.raw.Get(generationMarker(target.ID())); err != nil || len(marker) != 0 {
 		t.Fatalf("selection did not clear the managed reservation: %x, %v", marker, err)
 	}
+	checkReservation(0)
+	last, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last.Abort()
+	checkReservation(1)
 	if err := db.Reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.raw.Get(generationMarker(last.ID())); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("completed reclaim still has a marker: %v", err)
+	}
+	checkReservation(0)
 	checkRow(current.Snapshot.Get, current.Generation, 1, "selected")
 }
 
