@@ -319,14 +319,22 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 }
 
 // CheckReference runs after a successful write and before installing the ring entry.
-type interruptedRing struct{ cause error }
+type interruptedRing struct {
+	cause           error
+	verifiedThrough uint64
+}
 
 func (r interruptedRing) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry, _ mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 	return nil, wal.Write(entry)
 }
 
-func (r interruptedRing) CheckReference(mutationlog.Entry, mutationlog.MutationOp) { panic(r.cause) }
-func (r interruptedRing) Pin() (mutationlog.RetainedReader, error)                 { return nil, r.cause }
+func (r interruptedRing) CheckReference(entry mutationlog.Entry, _ mutationlog.MutationOp) {
+	if entry.Seq > r.verifiedThrough {
+		panic(r.cause)
+	}
+}
+
+func (r interruptedRing) Pin() (mutationlog.RetainedReader, error) { return nil, r.cause }
 
 func stagedPublicationAdapterCall(t *testing.T, f receiptEdgeDeleteFixture, runtime *ServingRuntime, operation string) (func() error, mutationreceipt.ID, *pb.MutateGraphRequest) {
 	t.Helper()
