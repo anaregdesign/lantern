@@ -1256,6 +1256,11 @@ func TestOnlineStorageExpiryErrorOutcomes(t *testing.T) {
 		fence bool
 	}{
 		{name: "busy staged admission", err: &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrBusy}},
+		{name: "space staged admission", err: &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}},
+		{name: "space without outcome", err: tarp.ErrNoSpace, fence: true},
+		{name: "unhealthy space failure", err: errors.Join(tarp.ErrUnhealthy, &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}), fence: true},
+		{name: "committed space failure", err: &tarp.OpError{Outcome: tarp.Committed, Err: tarp.ErrNoSpace}, fence: true},
+		{name: "uncertain space failure", err: &tarp.OpError{Outcome: tarp.Unknown, Err: tarp.ErrNoSpace}, fence: true},
 		{name: "healthy cancellation", err: ctx.Err()},
 		{name: "unhealthy cancellation", err: errors.Join(tarp.ErrUnhealthy, ctx.Err()), fence: true},
 		{name: "uncertain outcome", err: &tarp.OpError{Outcome: tarp.Unknown, Err: tarp.ErrBusy}, fence: true},
@@ -1270,6 +1275,90 @@ func TestOnlineStorageExpiryErrorOutcomes(t *testing.T) {
 			}
 		})
 	}
+}
+
+type expiryRetryKeyCodec struct {
+	tarp.StringCodec
+	encodeErr error
+}
+
+func (c *expiryRetryKeyCodec) Encode(key string) ([]byte, error) {
+	if c.encodeErr != nil {
+		return nil, c.encodeErr
+	}
+	return c.StringCodec.Encode(key)
+}
+
+func TestOnlineStorageExpiryResumesAfterDefiniteNoSpace(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	codec := new(expiryRetryKeyCodec)
+	rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(7000, 0).UTC()
+	deadline := now.Add(time.Minute)
+	vertex := graphstore.Vertex[string]{Value: "value", Expiration: deadline}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "finite", vertex); err != nil {
+			return err
+		}
+		return rows.PutVertex(w, gen, "permanent", graphstore.Vertex[string]{Value: "unaffected"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorage(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	checkVertex := func(view *graphstore.ReadView, present bool) {
+		t.Helper()
+		got, found, err := rows.GetVertex(view.Snapshot, view.Generation, "finite")
+		if err != nil || found != present || present && got != vertex {
+			t.Fatalf("finite Vertex = %+v/%t/%v, expected present=%t", got, found, err, present)
+		}
+	}
+	now = deadline
+	result, err := graph.reclaimOnlineStorageTurn(ctx, storageMaintenance{run: func(commit func() error) error {
+		// Inject the pre-publication storage result during expiry preparation.
+		codec.encodeErr = &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+		defer func() { codec.encodeErr = nil }()
+		return commit()
+	}}, now, onlineExpiryTurnPages)
+	if !errors.Is(err, tarp.ErrNoSpace) || result.vertices != 0 || graph.StorageError() != nil || db.CommittedRevision() != old.Revision {
+		t.Fatalf("rejected expiry = %+v/%v, fence=%v, revision=%d/%d", result, err, graph.StorageError(), db.CommittedRevision(), old.Revision)
+	}
+	checkVertex(old, true)
+	if got, found, err := graph.ReadVertex("permanent"); err != nil || !found || got != "unaffected" {
+		t.Fatalf("serving read after rejected expiry = %q/%t/%v", got, found, err)
+	}
+	maintenance := func(commit func() error) error { return commit() }
+	if expired, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, now); err != nil || expired != 1 {
+		t.Fatalf("retry expiry = %d/%v", expired, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		checkVertex(view, false)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkVertex(old, true)
 }
 
 func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {

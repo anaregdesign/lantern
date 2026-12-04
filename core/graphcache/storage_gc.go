@@ -714,9 +714,9 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		return err
 	}
-	// Key-order compaction can briefly reject a staged whole-Edge update.
-	// The next tick may safely retry a definite admission failure.
-	if op != nil && errors.Is(err, tarp.ErrBusy) {
+	// A definitely rejected maintenance write leaves the selected rows
+	// intact. Retry on the next tick after compaction or space pressure.
+	if op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(op, tarp.ErrNoSpace)) {
 		return err
 	}
 	return c.storage.fence(err)
