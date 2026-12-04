@@ -52,7 +52,7 @@ func NewWorkloadPeerTransport(peer *PeerIdentityRuntime, limits NetConfig) (*rep
 	client := peer.HTTPClient()
 	_, maxResumeBytes, enabled := peerResumeUploadBounds(limits.MaxRecvMsgBytes, peer.store.Domain().NamespaceFormat, false)
 	if !enabled || limits.MaxSendMsgBytes <= 0 {
-		return replication.NewVerifiedPeerTransport(client, approved)
+		return replication.NewVerifiedPeerTransportWithMutationLimit(client, approved, limits.MaxSendMsgBytes)
 	}
 	resume, err := peerauth.NewHTTP2ClientForProcedure(peer.store, peer.certificate, peer.roots, graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure)
 	if err != nil {

@@ -1758,7 +1758,7 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stream, err := cli.Subscribe(ctx, request)
+	stream, err := p.cfg.PeerTransport.subscribe(ctx, cli, addr, request)
 	if err != nil {
 		return &peerSubscribeError{err}
 	}

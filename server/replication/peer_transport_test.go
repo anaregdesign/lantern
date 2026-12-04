@@ -1,9 +1,21 @@
 package replication
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestVerifiedPeerTransportUsesOwnedClientAndCurrentMembership(t *testing.T) {
@@ -53,6 +65,182 @@ func TestVerifiedPeerTransportRequiresOwnedClientAndMembership(t *testing.T) {
 		if _, err := transport.BaseURL("https://localhost:6391"); err == nil {
 			t.Fatal("missing membership admitted an origin")
 		}
+	}
+}
+
+type mutationLimitPeer struct {
+	graphv1connect.UnimplementedLanternReplicationServiceHandler
+	frame *pb.SubscribeResponse
+}
+
+func (p mutationLimitPeer) PeerStatus(context.Context, *connect.Request[pb.PeerStatusRequest]) (*connect.Response[pb.PeerStatusResponse], error) {
+	return connect.NewResponse(&pb.PeerStatusResponse{
+		RequiredSnapshotFormat:  pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		SearchConfigFingerprint: strings.Repeat("status", 64),
+	}), nil
+}
+
+func (p mutationLimitPeer) Subscribe(_ context.Context, req *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
+	if strings.HasPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix) {
+		stream.ResponseHeader().Set(rpcwire.SnapshotTailThroughHeader, "1")
+		stream.ResponseTrailer().Set(rpcwire.SnapshotTailCompleteTrailer, "1")
+	}
+	return stream.Send(p.frame)
+}
+
+type mutationLimitApplier struct{ last *pb.Mutation }
+
+func (a *mutationLimitApplier) LocalSeq(origin hlc.NodeID) uint64 {
+	if bytes.Equal(a.last.GetOrigin(), origin[:]) {
+		return a.last.GetSeq()
+	}
+	return 0
+}
+
+func (a *mutationLimitApplier) ApplyMutation(_ context.Context, m *pb.Mutation) error {
+	a.last = m
+	return nil
+}
+
+func TestPeerMutationSubscribeUsesCertifiedResponseLimit(t *testing.T) {
+	origin := hlc.NodeID{1}
+	m := &pb.Mutation{Origin: origin[:], Seq: 1, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+		PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "next", Value: &pb.Vertex_String_{String_: strings.Repeat("a", 4096)}}},
+	}}}
+	frame := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{Mutation: m}}
+	size := proto.Size(frame)
+	for _, encoding := range []struct {
+		name        string
+		compressMin int
+	}{
+		{"uncompressed", size + 1},
+		{"gzip", 1},
+	} {
+		t.Run(encoding.name, func(t *testing.T) {
+			_, handler := graphv1connect.NewLanternReplicationServiceHandler(mutationLimitPeer{frame: frame},
+				connect.WithSendMaxBytes(size), connect.WithCompressMinBytes(encoding.compressMin))
+			server := httptest.NewTLSServer(handler)
+			t.Cleanup(server.Close)
+			client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
+			for _, limit := range []struct {
+				name string
+				max  int
+				code connect.Code
+			}{
+				{"matching", size, 0},
+				{"smaller receiver", 128, connect.CodeResourceExhausted},
+				{"zero", 0, 0},
+			} {
+				t.Run(limit.name, func(t *testing.T) {
+					transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(origin string) bool { return origin == server.URL }, limit.max)
+					if err != nil {
+						t.Fatal(err)
+					}
+					installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+					for _, route := range []string{"legacy", "live tail", "anti-entropy", "finite tail"} {
+						t.Run(route, func(t *testing.T) {
+							ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+							defer cancel()
+							sink := &mutationLimitApplier{}
+							pump := NewPump(Config{PeerTransport: transport}, sink, installer)
+							anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, sink, sink, installer)
+							var err error
+							switch route {
+							case "legacy":
+								err = pump.session(ctx, server.URL)
+							case "live tail":
+								err = pump.subscribeWithTail(ctx, client, server.URL, nil, 1, false, "reservation")
+							case "anti-entropy":
+								_, err = anti.catchUp(ctx, server.URL, client, origin, 1, 1, nil)
+							case "finite tail":
+								err = anti.catchUpSnapshotTail(ctx, server.URL, 1, "reservation")
+							}
+							if limit.code == 0 {
+								if err != nil || !proto.Equal(sink.last, m) {
+									t.Fatalf("receive did not apply the exact mutation: %v", err)
+								}
+							} else if connect.CodeOf(err) != limit.code || sink.last != nil {
+								t.Fatalf("receive applied an oversized mutation or returned the wrong status: %v", err)
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPeerMutationSubscribeRejectsBeforeProtobufDecode(t *testing.T) {
+	// The same malformed wire data reaches the protobuf decoder only when the
+	// certified transport limit is absent.
+	badProto := bytes.Repeat([]byte{0x80}, 256)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/connect+proto")
+		frame := binary.BigEndian.AppendUint32([]byte{0}, uint32(len(badProto)))
+		_, _ = w.Write(append(frame, badProto...))
+	}))
+	t.Cleanup(server.Close)
+	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
+	for _, test := range []struct {
+		limit int
+		want  connect.Code
+	}{{128, connect.CodeResourceExhausted}, {0, connect.CodeInvalidArgument}} {
+		transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(string) bool { return true }, test.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := transport.subscribe(t.Context(), client, server.URL, connect.NewRequest(&pb.SubscribeRequest{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutation, err := (ordinaryMutationStream{stream}).receiveMutation()
+		_ = stream.Close()
+		if mutation != nil || connect.CodeOf(err) != test.want {
+			t.Fatalf("receive limit %d got %v / %v, want %v", test.limit, mutation, err, test.want)
+		}
+	}
+}
+
+func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/connect+proto")
+		w.(http.Flusher).Flush()
+		close(started)
+		<-req.Context().Done()
+		close(stopped)
+	}))
+	t.Cleanup(server.Close)
+	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
+	transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(string) bool { return true }, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	stream, err := transport.subscribe(ctx, client, server.URL, connect.NewRequest(&pb.SubscribeRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := (ordinaryMutationStream{stream}).receiveMutation()
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("peer request had not started")
+	}
+	cancel()
+	if err := <-result; connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("canceled receive = %v", err)
+	}
+	_ = stream.Close()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("canceled receive retained the peer response")
 	}
 }
 
