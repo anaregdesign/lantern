@@ -66,7 +66,7 @@ func TestDeleteVerticesByPrefix_StoredCutFiltersAndPublishesExactOrderedVictims(
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = old.Close() }()
+	defer old.Close()
 	svc.WithScanLimits(ScanLimits{DeleteByPrefixDefaultLimit: 1, DeleteByPrefixMaxLimit: 2})
 	admitted, err := graphcache.NewQueryView([]graphcache.KeyRange{
 		{Lower: "p:a", Upper: "p:c"},
@@ -456,7 +456,7 @@ func TestStagedGraphOnlyPrefixDeletePublishesWhileSearchSidecarIsUnavailable(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	before, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
 	if err != nil {
 		t.Fatal(err)

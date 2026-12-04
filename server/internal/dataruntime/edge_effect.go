@@ -116,12 +116,11 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	receiptTopology := s.runtime.ReceiptsEnabled() && graph.UsesSettledUnprojectedEdgeHeaders()
 	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
 	if local && !overPending {
 		publication.applyWindow = s.replicationCutMu.priorGraphApplyWindow(s.runtime.GraphStore())
 	}
-	defer publication.failClosedOnPanic()
 	ctx = context.WithoutCancel(ctx)
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var err error
@@ -152,32 +151,36 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if stage == nil {
 		return nil, nil, nil
 	}
-	defer stage.Abort()
+	publication.graph = stage
 	results := stage.Result()
 	effect, err := buildGraphAddEffectEnvelope(m, results, local)
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
-	err = publication.publishStagedGraph(ctx, effect, ts, stage, nil, stage.Commit)
-	if err == nil {
+	disposition, err := publication.commitGraph(ctx, effect, effect.GraphMutation(), ts, stage, nil, stage.Commit)
+	if disposition == publicationPublished {
 		return results, nil, nil
 	}
-	if !publication.attempted || s.receiptCommitFaulted {
+	if !publication.attempted {
 		return nil, nil, err
 	}
-	// The rejected endpoint proof never authorized the staged Add. Let
-	// its deferred Abort restore the graph before a fresh attempt.
+	rpcErr := publicationRPCError(err, disposition)
+	// Only a definite WAL refusal can transfer an admitted Add to repair.
 	var refused *mutationlog.DefiniteWALAbort
-	if errors.As(err, &refused) && errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) {
-		return nil, nil, err
+	if disposition != publicationNotApplied || !errors.As(err, &refused) ||
+		errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) || diskSearchWriteRejection(err) != nil {
+		return nil, nil, rpcErr
 	}
-	scoped := receiptTopology || !s.runtime.ReceiptsEnabled()
+	graphOnly := !s.runtime.ReceiptsEnabled()
 	var retained bool
 	var retainErr error
-	if receiptTopology {
+	switch {
+	case receiptTopology:
 		retained, retainErr = stage.TryRetainScopedStoredEdgeAppend()
-	} else {
-		retainErr = stage.RetainStoredEdgeAppend(scoped)
+	case graphOnly:
+		retained, retainErr = stage.RetainGraphOnlyStoredEdgeAppend()
+	default:
+		retainErr = stage.RetainStoredEdgeAppend(false)
 		retained = retainErr == nil
 	}
 	if retainErr != nil {
@@ -185,13 +188,13 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(err, retainErr))
 	}
 	if !retained {
-		return nil, nil, err
+		return nil, nil, rpcErr
 	}
-	if scoped {
+	if receiptTopology || graphOnly {
 		effect.ownedRows = stage.StoredEdgeAddOwner()
 	}
 	stage.Commit()
-	return nil, effect, err
+	return nil, effect, rpcErr
 }
 
 func (s *Executor) pendingEffectsPreserveAppendEndpointsLocked(items []graphcache.EdgeItem[string]) bool {

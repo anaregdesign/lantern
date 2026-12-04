@@ -83,6 +83,15 @@ definite WAL refusal, repair uses the original keys and floor deadline.
 The prefix victim limit governs accepted work. Expired or unauthorized rows
 visited during selection have their own scan cost.
 
+On certified GraphOnly cuts, an ordinary Add on selected Edge headers with
+stable endpoints can renew a Contribution and retire expired Sources under
+one exact repair owner. The owner captures the original expiry cut and its
+row digest only after a definite WAL refusal. Repair verifies the selected
+rows and preserves the original Source order and deadlines. Receipt-bearing
+peer Add shares the queue-owned original Edge, Contribution IDs and Receipt
+data with its receiver decision. The receiver retains its own accepted
+positions and detaches outward wire messages.
+
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
 retains publication -> receipt-origin -> Store snapshot -> retired catalog ->

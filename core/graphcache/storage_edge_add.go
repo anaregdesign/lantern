@@ -989,6 +989,16 @@ func (tx *EdgeAddTransaction[S, T]) TryRetainScopedStoredEdgeAppend() (bool, err
 	return tx.retainStoredEdgeAppend(true, true)
 }
 
+// RetainGraphOnlyStoredEdgeAppend uses exact custody for a rejected selected
+// Source-only expiry edit, and the existing retained path for other shapes.
+// A false result leaves the transaction open for Abort.
+func (tx *EdgeAddTransaction[S, T]) RetainGraphOnlyStoredEdgeAppend() (bool, error) {
+	if tx == nil || tx.closed || tx.stage.storedAppend == nil {
+		return false, errStorageStageClosed
+	}
+	return tx.retainStoredEdgeAppend(true, tx.stage.ownsSelectedAppendExpiryScope())
+}
+
 func (tx *EdgeAddTransaction[S, T]) retainStoredEdgeAppend(scoped, requireOwner bool) (bool, error) {
 	if tx == nil || tx.closed || tx.stage.storedAppend == nil {
 		return false, errStorageStageClosed
@@ -1031,6 +1041,10 @@ func (tx *EdgeAddTransaction[S, T]) retainStoredEdgeAppend(scoped, requireOwner 
 		for _, row := range retained.sources {
 			bucket.changes[row.ID] = sourceChange{source: row.Source}
 		}
+		var expiryOwner *storedEdgeAddOwnership
+		if stage.storedOwner != nil && retained.pruneDigest != nil {
+			expiryOwner = stage.storedOwner.token
+		}
 		bucket.reader = &pendingStoredEdgeReader[S, T]{
 			base:            &storedEdgeReader[S, T]{store: stage.cache.storage, key: graphstore.EdgeKey[S](plan.key)},
 			generation:      stage.storedAppend.generation,
@@ -1040,6 +1054,7 @@ func (tx *EdgeAddTransaction[S, T]) retainStoredEdgeAppend(scoped, requireOwner 
 			appliedAt:       stage.storedAppend.appliedAt,
 			sources:         retained.sources,
 			pruneExpired:    retained.pruneExpired,
+			expiryOwner:     expiryOwner,
 			created:         retained.create,
 			sharedHeader:    retained.sharedHeader && stage.storedOwner != nil,
 			reelideAfterAck: unprojected || retained.create && stage.cache.usesSettledUnprojectedEdgeHeadersLocked(),

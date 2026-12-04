@@ -771,7 +771,14 @@ func TestReceiptEdgeAddFollowerUsesLocalProjectionAndRelaysEvidence(t *testing.T
 		t.Fatal(err)
 	}
 
-	follower := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x72}, 16, 1<<20)
+	refused := &mutationlog.DefiniteWALAbort{Cause: errors.New("refuse first follower Add")}
+	reject := true
+	follower := newReceiptEdgeDeleteFixtureWithLimits(t, receiptEdgeDeleteWALFunc(func(mutationlog.Entry) error {
+		if reject {
+			return refused
+		}
+		return nil
+	}), hlc.NodeID{0x72}, 16, 1<<20)
 	followerAdd := follower.coordinator
 	status, _, err := followerAdd.Lookup(call.Items[0].ID, time.Now())
 	if err != nil || status != mutationreceipt.NotYetObserved {
@@ -785,6 +792,31 @@ func TestReceiptEdgeAddFollowerUsesLocalProjectionAndRelaysEvidence(t *testing.T
 		newer,
 		time.Now().Add(time.Hour),
 	)
+	if err := follower.service.ApplyMutation(t.Context(), wire); !errors.Is(err, refused) {
+		t.Fatalf("first follower Add = %v", err)
+	}
+	pending := follower.service.pendingMutations[sourceEnvelope.Origin][sourceEnvelope.OriginSeq]
+	if pending == nil || pending.localReceipt == nil {
+		t.Fatal("refused follower Add lost its local decision")
+	}
+	original := pending.receipt.(*graphAddEffectEnvelope)
+	local := pending.localReceipt.(*graphAddEffectEnvelope)
+	if len(local.AcceptedIndexes) != 0 || len(original.AcceptedIndexes) != 1 ||
+		&local.Original[0] != &original.Original[0] || &local.Receipts[0] != &original.Receipts[0] ||
+		&local.ContribIDs[0] != &original.ContribIDs[0] {
+		t.Fatal("receiver decision lost its own acceptance or duplicated the immutable original")
+	}
+	detached, err := local.ReplicationMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := detached.GetOp().GetReplicatedReceiptEdgeAdd().GetItems()[0]
+	item.GetOriginal().Weight = 8
+	item.GetContribId()[0] ^= 1
+	if original.Original[0].GetWeight() != 4 || original.ContribIDs[0] != sourceEnvelope.ContribIDs[0] {
+		t.Fatal("wire projection mutated the queue-owned original")
+	}
+	reject = false
 	if err := follower.service.ApplyMutation(context.Background(), wire); err != nil {
 		t.Fatal(err)
 	}
