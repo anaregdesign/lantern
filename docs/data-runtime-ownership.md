@@ -74,6 +74,15 @@ refusal. An indeterminate write fences the runtime for durable recovery, as
 does an interruption between Tarp selection and visibility release. Pending
 GraphOnly effects with overlapping scope still use their ordered repair proof.
 
+Clean namespaced GraphOnly prefix Delete stages the ordered victims chosen
+from the authorized Graph cut. Its Relay mutation contains those exact
+Vertex keys. A peer exact Delete stages the original slots it accepts under
+replica ordering, including an empty Graph effect when all slots are
+superseded. Both publish through the same owner as Vertex Put. After a
+definite WAL refusal, repair uses the original keys and floor deadline.
+The prefix victim limit governs accepted work. Expired or unauthorized rows
+visited during selection have their own scan cost.
+
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
 retains publication -> receipt-origin -> Store snapshot -> retired catalog ->

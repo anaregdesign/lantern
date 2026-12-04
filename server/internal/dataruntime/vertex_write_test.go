@@ -213,6 +213,40 @@ func TestGraphFirstVertexWritesUseCommittedCut(t *testing.T) {
 	}
 }
 
+func TestStagedLocalVertexDeleteRollsBackWhenLogIsClosed(t *testing.T) {
+	for _, profile := range []struct {
+		name string
+		ttl  time.Duration
+	}{{"D4", time.Hour}, {"floor-free", 0}} {
+		t.Run(profile.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			service := runtime.Executor().WithTombstoneTTL(profile.ttl)
+			api := service.Public()
+			vertex := &pb.Vertex{Key: "retained", Value: &pb.Vertex_String_{String_: "original"}}
+			if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}); err != nil {
+				t.Fatal(err)
+			}
+			revision := runtime.GraphStore().CommittedRevision()
+			if err := runtime.log.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, err := api.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{vertex.Key}})
+			if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, mutationlog.ErrClosed) {
+				t.Fatalf("Delete with a closed Log = %v", err)
+			}
+			if service.pendingLocalMutation != nil || service.publicationFaultCount != 0 ||
+				runtime.GraphStore().CommittedRevision() != revision {
+				t.Fatal("Delete changed Graph publication or retained an unaccepted repair")
+			}
+			got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: vertex.Key})
+			if err != nil || !proto.Equal(got.GetVertex(), vertex) {
+				t.Fatalf("unchanged Vertex = %v/%v", got, err)
+			}
+		})
+	}
+}
+
 func TestGraphFirstVertexPutPreservesAppliedPendingEffect(t *testing.T) {
 	ctx := t.Context()
 	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)

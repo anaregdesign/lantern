@@ -36,6 +36,8 @@ type stagedPublication struct {
 	origin        hlc.NodeID
 	seq           uint64
 	peerFloor     hlc.Timestamp
+
+	requireExactVertexRepair bool
 }
 
 // Peer apply already owns replicationCutMu across its contiguous drain.

@@ -647,6 +647,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		return nil, err
 	}
+	// Only this fresh writer distinguishes a disproved preimage from an
+	// unreadable one. Repair is ineligible when the prepared scope failed.
+	if _, peerDelete := staged.(*graphcache.PeerVertexDeleteTransaction[string, *pb.Vertex]); peerDelete &&
+		errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) && !errors.Is(err, tarp.ErrUnhealthy) &&
+		!errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
+		return nil, abort(err)
+	}
 	if errors.Is(err, tarp.ErrTooLarge) {
 		return nil, abort(err)
 	}

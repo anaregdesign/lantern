@@ -362,6 +362,13 @@ func (r *pendingStoredEdgeReader[S, T]) validateRepairBase(ctx context.Context, 
 	})
 }
 
+// storedWritePreimageMismatch identifies a failed comparison against an
+// otherwise readable committed cut. Keep raw storage errors distinct.
+type storedWritePreimageMismatch struct{ cause error }
+
+func (e *storedWritePreimageMismatch) Error() string { return e.cause.Error() }
+func (e *storedWritePreimageMismatch) Unwrap() error { return e.cause }
+
 func (s *storageResidency[S, T]) withBorrowedRows(snapshot *tarp.Snapshot, generation uint64, visit func(*graphstore.ReadView) error) (err error) {
 	// UpdateRows holds the writer gate. Read pins the currently selected cut
 	// without taking that gate, so this certificate names the borrowed rows.
@@ -369,9 +376,13 @@ func (s *storageResidency[S, T]) withBorrowedRows(snapshot *tarp.Snapshot, gener
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, view.Close()) }()
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	if view.Generation != generation || view.Snapshot.Sequence() != snapshot.Sequence() {
-		return graphstore.ErrGenerationChanged
+		return &storedWritePreimageMismatch{cause: graphstore.ErrGenerationChanged}
 	}
 	return visit(view)
 }

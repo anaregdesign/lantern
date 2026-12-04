@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -194,10 +195,13 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		var owner *graphcache.StoredVertexAbsence[string, *pb.Vertex]
 		var handled bool
 		graph := s.cleanStoredGraphLocked()
-		if limit != 0 && s.sparseReceiptVertexGraph() != nil {
-			if graph == nil {
-				return nil, publicationGapError()
-			}
+		sparseReceipt := s.sparseReceiptVertexGraph()
+		if limit != 0 && sparseReceipt != nil && graph == nil {
+			return nil, publicationGapError()
+		}
+		cleanGraphOnly := graph != nil && !s.runtime.ReceiptsEnabled() &&
+			s.namespaceFormat == keyspace.Version && graph.UsesSettledUnprojectedEdgeHeaders()
+		if limit != 0 && (sparseReceipt != nil || cleanGraphOnly) {
 			deleted, err := s.commitStoredVertexPrefixDelete(ctx, graph, in.GetPrefix(), limit, ts, tombExp)
 			if err != nil {
 				return nil, err
@@ -274,15 +278,19 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time) (int, error) {
 	publication := stagedPublication{service: s}
 	defer publication.leave()
-	if err := publication.enterOrigin(ctx); err != nil {
-		return 0, err
+	begin := graph.BeginGraphOnlyVertexPrefixDelete
+	if s.runtime.ReceiptsEnabled() {
+		if err := publication.enterOrigin(ctx); err != nil {
+			return 0, err
+		}
+		begin = graph.BeginStoredVertexPrefixDelete
 	}
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {
 		op = vertexPrefixDeleteOp(keys)
 		return s.preflightLocalGraphDeleteLocked(op, ts, expiration)
 	}
-	keys, stage, err := graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+	keys, stage, err := begin(ctx, prefix, limit, ts, expiration, preflight)
 	if err != nil {
 		return 0, prefixDeleteError(err)
 	}
@@ -294,7 +302,14 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 	if err != nil {
 		return 0, err
 	}
-	if err := publication.publishLocalGraph(ctx, effect, ts, stage); err != nil {
+	if publication.originHeld {
+		err = publication.publishLocalGraph(ctx, effect, ts, stage)
+	} else {
+		publication.requireExactVertexRepair = true
+		effect.vertexAbsence = stage.StoredAbsence()
+		err = s.publishStagedLocalVertexWALLocked(ctx, effect, false, &publication)
+	}
+	if err != nil {
 		return 0, err
 	}
 	return len(keys), nil

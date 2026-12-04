@@ -441,14 +441,11 @@ func (s *Executor) putLocalVerticesLocked(
 	admission *graphcache.WriteAdmission,
 ) (*pb.PutVerticesResponse, error) {
 	graph := s.stagedLocalVertexGraphLocked()
-	publication, err := s.beginSparseReceiptLocalVertexLocked(ctx, graph)
+	publication, err := s.beginLocalVertexPublication(ctx, graph)
 	if err != nil {
 		return nil, err
 	}
 	if graph != nil {
-		if publication == nil {
-			publication = &stagedPublication{service: s}
-		}
 		defer publication.leave()
 		return s.putStagedLocalVerticesLocked(ctx, graph, items, ts, ifAbsent, admission, publication)
 	}
@@ -483,15 +480,15 @@ func (s *Executor) stagedLocalVertexGraphLocked() *graphcache.GraphCache[string,
 	return graph
 }
 
-func (s *Executor) beginSparseReceiptLocalVertexLocked(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex]) (*stagedPublication, error) {
+func (s *Executor) beginLocalVertexPublication(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex]) (*stagedPublication, error) {
+	publication := &stagedPublication{service: s}
 	sparse := s.sparseReceiptVertexGraph()
 	if sparse == nil {
-		return nil, nil
+		return publication, nil
 	}
 	if graph != sparse || s.cleanStoredGraphLocked() != sparse {
 		return nil, publicationGapError()
 	}
-	publication := &stagedPublication{service: s}
 	if err := publication.enterOrigin(ctx); err != nil {
 		publication.leave()
 		return nil, err
@@ -568,7 +565,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if _, err := s.pendingVertexPutCut(ctx, effect.Mutation, false); err != nil {
 		return nil, err
 	}
-	if err := s.publishStagedLocalVertexWALLocked(ctx, effect, stage, dirty, publication); err != nil {
+	if err := s.publishStagedLocalVertexWALLocked(ctx, effect, dirty, publication); err != nil {
 		return nil, err
 	}
 	return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
@@ -579,13 +576,11 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
 	graph := s.stagedLocalVertexGraphLocked()
-	publication, err := s.beginSparseReceiptLocalVertexLocked(ctx, graph)
+	publication, err := s.beginLocalVertexPublication(ctx, graph)
 	if err != nil {
 		return nil, err
 	}
-	if publication != nil {
-		defer publication.leave()
-	}
+	defer publication.leave()
 	if graph != nil && (cut == nil || graph.OmitsPermanentIsolatedVertices()) {
 		ctx = context.WithoutCancel(ctx)
 		dirty, err := s.localVertexStageUsesAppliedView(graph, keys)
@@ -596,7 +591,7 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		switch {
 		case dirty:
 			stage, err = graph.BeginVertexDeleteInAppliedViewContext(ctx, keys, ts, expiration)
-		case publication != nil:
+		case publication.originHeld:
 			stage, err = graph.BeginStoredVertexDeleteContext(ctx, keys, ts, expiration)
 		case s.canUseGraphOnlyConnectedVertexCutLocked(keys):
 			stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, ts, expiration)
@@ -604,11 +599,10 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 			stage, err = graph.BeginVertexDeleteContext(ctx, keys, ts, expiration)
 		}
 		if err == nil {
-			defer stage.Abort()
 			return s.deleteStagedLocalVerticesLocked(ctx, stage, op, ts, expiration, dirty, publication)
 		}
 		var limit *search.AnalysisLimitError
-		if publication != nil || !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
+		if publication.originHeld || !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
 			return nil, localVertexStageWriteError(err)
 		}
 		// Graph-first Delete can remove a document and recover the RAM index
@@ -638,6 +632,7 @@ func (s *Executor) deleteStagedLocalVerticesLocked(
 	ctx context.Context, stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex], op *pb.MutationOp, ts hlc.Timestamp,
 	expiration time.Time, dirty bool, publication *stagedPublication,
 ) (*pb.DeleteVerticesResponse, error) {
+	publication.graph = stage
 	result := stage.Result()
 	existed := result.Existed()
 	deleted, err := checkedDeleteOutcomes(existed, len(op.GetDeleteVertices().GetKeys()))
@@ -649,10 +644,10 @@ func (s *Executor) deleteStagedLocalVerticesLocked(
 	if err != nil {
 		return nil, err
 	}
-	if publication == nil {
+	if !publication.originHeld {
 		effect.vertexAbsence = stage.StoredAbsence()
 	}
-	if err := s.publishStagedLocalVertexWALLocked(ctx, effect, stage, dirty, publication); err != nil {
+	if err := s.publishStagedLocalVertexWALLocked(ctx, effect, dirty, publication); err != nil {
 		return nil, err
 	}
 	return &pb.DeleteVerticesResponse{Deleted: deleted, Existed: existed}, nil
@@ -663,26 +658,22 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
 	graph := s.stagedLocalVertexGraphLocked()
-	publication, err := s.beginSparseReceiptLocalVertexLocked(ctx, graph)
+	publication, err := s.beginLocalVertexPublication(ctx, graph)
 	if err != nil {
 		return nil, err
 	}
-	if publication != nil {
-		defer publication.leave()
-		stage, err := graph.BeginStoredReceiptVertexDeleteWithoutTombstones(ctx, keys)
-		if err != nil {
-			return nil, localVertexStageWriteError(err)
-		}
-		defer stage.Abort()
-		return s.deleteStagedLocalVerticesLocked(ctx, stage, op, stamp, time.Time{}, false, publication)
+	defer publication.leave()
+	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
+	if publication.originHeld {
+		stage, err = graph.BeginStoredReceiptVertexDeleteWithoutTombstones(ctx, keys)
+	} else {
+		stage, err = s.beginFloorFreeVertexDeleteLocked(ctx, keys)
 	}
-	stage, err := s.beginFloorFreeVertexDeleteLocked(ctx, keys)
 	if err != nil {
 		return nil, localVertexStageWriteError(err)
 	}
 	if stage != nil {
-		defer stage.Abort()
-		return s.deleteStagedLocalVerticesLocked(ctx, stage, op, stamp, time.Time{}, false, nil)
+		return s.deleteStagedLocalVerticesLocked(ctx, stage, op, stamp, time.Time{}, false, publication)
 	}
 	outcomes, err := s.deleteVerticesWithoutTombstonesLocked(ctx, keys)
 	if err != nil {
@@ -766,13 +757,10 @@ func (s *Executor) applyPeerFloorFreeVertexDelete(ctx context.Context, m *pb.Mut
 }
 
 func (s *Executor) publishStagedLocalVertexWALLocked(
-	ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, stage stagedGraph, dirty bool, publication *stagedPublication,
+	ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, dirty bool, publication *stagedPublication,
 ) error {
+	stage := publication.graph
 	writer := &localVertexWALWriter{StorageRowWriter: stage, effect: effect, dirtyCut: dirty}
-	if publication == nil {
-		publication = &stagedPublication{service: s}
-	}
-	publication.graph = stage
 	if publication.originHeld {
 		ts := hlcFromProto(effect.GraphMutation().GetHlc())
 		return publication.publishLocalGraph(ctx, effect, ts, writer)
@@ -789,20 +777,21 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		}
 		var abort *mutationlog.DefiniteWALAbort
 		var rejection interface{ graphWriteRejection() error }
-		if disposition == publicationNotApplied && errors.As(err, &abort) {
-			if errors.As(err, &rejection) {
-				return rejection.graphWriteRejection()
-			}
-			if errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) {
-				return connect.NewError(connect.CodeUnavailable, err)
-			}
+		if !errors.As(err, &abort) {
+			return publicationRPCError(err, disposition)
+		}
+		if errors.As(err, &rejection) {
+			return rejection.graphWriteRejection()
+		}
+		if errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) {
+			return connect.NewError(connect.CodeUnavailable, err)
 		}
 		if writer.search.required && !writer.search.approved {
 			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("local Vertex publication before Search admission: %w", err))
 		}
 		// Match graph-first semantics after admission. A definite write
 		// failure leaves the graph-applied candidate for append-only repair.
-		ownsDefiniteRejection := !dirty && abort != nil && !s.runtime.ReceiptsEnabled()
+		ownsDefiniteRejection := !dirty && !s.runtime.ReceiptsEnabled()
 		if ownsDefiniteRejection {
 			retainedExactScope := false
 			switch op := effect.(type) {
@@ -818,9 +807,9 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 				retainedExactScope = len(op.AcceptedIndexes) == 0 || op.vertexAbsence != nil ||
 					op.ownedVertices != nil && op.ownedVertices.absence != nil
 			}
-			if s.publicationFaultCount != 0 && !retainedExactScope {
-				// The caller rolls back the stage. Only a certified scoped
-				// owner can retain the effect alongside earlier rejected WALs.
+			if (publication.requireExactVertexRepair || s.publicationFaultCount != 0) && !retainedExactScope {
+				// The caller rolls back the stage unless the rejected effect
+				// obtained the exact repair scope this publication requires.
 				return connect.NewError(connect.CodeUnavailable, fmt.Errorf("local Vertex publication without retained scope: %w", err))
 			}
 		}

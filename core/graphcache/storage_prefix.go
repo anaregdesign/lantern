@@ -30,6 +30,22 @@ func (c *GraphCache[S, T]) DeleteByPrefixFromCommittedCut(ctx context.Context, p
 func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *VertexDeleteTransaction[S, T], error) {
+	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, false)
+}
+
+// BeginGraphOnlyVertexPrefixDelete stages the exact authorized victims of a
+// clean GraphOnly publication, including omitted connected Vertices. The caller
+// keeps the publication gate and may retain the original stage on a definite
+// WAL refusal.
+func (c *GraphCache[S, T]) BeginGraphOnlyVertexPrefixDelete(
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
+) ([]S, *VertexDeleteTransaction[S, T], error) {
+	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, true)
+}
+
+func (c *GraphCache[S, T]) beginStoredVertexPrefixDelete(
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error, graphOnly bool,
+) ([]S, *VertexDeleteTransaction[S, T], error) {
 	if c.publicationGate == nil || preflight == nil || limit == 0 {
 		return nil, nil, errors.New("graphcache: staged prefix Delete requires publication, preflight and a positive limit")
 	}
@@ -58,10 +74,12 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 	}
 	now := c.applicationTime()
 	omission := vertexOmissionIsolated
-	if c.storage.receiptVertexHeaders && c.usesSettledUnprojectedEdgeHeadersLocked() {
+	if graphOnly {
+		omission = vertexOmissionPermanentConnected
+	} else if c.storage.receiptVertexHeaders && c.usesSettledUnprojectedEdgeHeadersLocked() {
 		omission = vertexOmissionReceiptTopology
 	}
-	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight, omission)
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight, omission, graphOnly)
 	if err != nil || len(plan.keys) == 0 {
 		return nil, nil, err
 	}
@@ -86,20 +104,38 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 	if err != nil {
 		return nil, nil, err
 	}
-	stage.bindCheckedVertexPreimages(stage.keys, before, owner.lineage)
+	if graphOnly {
+		// The writer rechecks the ordered scan's selected primary identities
+		// and any incidence used to admit an omitted connected victim.
+		stage.checkedVertexLineage = owner.lineage
+		stage.checkedVertexBefore = make(map[S]storedVertexWriterPreimage, len(owner.before))
+		for key, row := range owner.before {
+			degree, checked := plan.checkedDegrees[key]
+			stage.checkedVertexBefore[key] = storedVertexWriterPreimage{row: row, degree: degree, checkDegree: checked}
+		}
+	} else {
+		stage.bindCheckedVertexPreimages(stage.keys, before, owner.lineage)
+	}
 	outcomes, indexes := c.planExactVertexDeleteLocked(plan.keys, stamp, before, causal == nil, now)
 	if len(indexes) != len(plan.keys) {
 		return nil, nil, graphstore.ErrInvalidRow
 	}
+	var terminal *storedVertexTerminalPreimage
 	if causal == nil {
 		if err := stage.applyStoredAbsenceLocked(owner); err != nil {
 			return nil, nil, err
 		}
 	} else {
+		if graphOnly {
+			terminal = stage.storedTerminalPreimage(plan.cut, before, graphstore.Floor{HLC: stamp, Expiration: expiration})
+			if terminal == nil {
+				return nil, nil, ErrStoredVertexPutPreimage
+			}
+		}
 		stage.applyDeleteLocked(plan.keys, indexes, stamp, expiration, before)
 	}
 	release = false
-	return plan.keys, &VertexDeleteTransaction[S, T]{stage: stage, result: outcomes}, nil
+	return plan.keys, &VertexDeleteTransaction[S, T]{stage: stage, result: outcomes, terminal: terminal}, nil
 }
 
 // TryOwnedPrefixDelete applies the selected prefix victims and
@@ -148,7 +184,7 @@ func (c *GraphCache[S, T]) tryOwnedPrefixDelete(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, true, err
 	}
-	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, time.Now(), causal, preflight, omission)
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, time.Now(), causal, preflight, omission, false)
 	if err != nil {
 		return nil, nil, true, err
 	}
@@ -176,7 +212,7 @@ func (c *GraphCache[S, T]) tryOwnedPrefixDelete(
 	return plan.keys, owner, true, nil
 }
 
-func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, causal *hlc.Timestamp, preflight func([]S) error, omission vertexOmissionScope) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
+func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, prefix string, limit uint32, now time.Time, causal *hlc.Timestamp, preflight func([]S) error, omission vertexOmissionScope, stageGraphOnly bool) (_ storedPrefixDeletePlan[S], _ *StoredVertexAbsence[S, T], err error) {
 	settledGraphOnly := !c.storage.receiptVertexHeaders && c.usesSettledUnprojectedEdgeHeadersLocked()
 	if omission == vertexOmissionReceiptTopology || settledGraphOnly {
 		incidence := &c.storage.pendingProtectedIncidence
@@ -229,6 +265,12 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 	if err := checkVertexPrefixDelete(ctx, plan.keys, preflight); err != nil || len(plan.keys) == 0 {
 		return plan, nil, err
 	}
+	if stageGraphOnly {
+		plan.cut = vertexCutOf(view)
+		if len(omitted) != 0 {
+			plan.checkedDegrees = make(map[S]graphstore.TopologyDegree, len(omitted))
+		}
+	}
 	if omission == vertexOmissionReceiptTopology && len(omitted) != 0 {
 		plan.checkedOmissions = make(map[S]storedVertexBefore, len(omitted))
 	}
@@ -266,6 +308,9 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 						return err
 					}
 				}
+				if stageGraphOnly {
+					plan.checkedDegrees[key] = degree
+				}
 			case !c.canOmitVertexDescriptorLocked(key, before.meta.Expiration, c.storage.omitsFiniteIsolatedVertices):
 				if !c.isGraphOnlyPermanentConnectedVertexLocked(key, before.meta.Expiration) {
 					return graphstore.ErrInvalidRow
@@ -277,6 +322,13 @@ func (c *GraphCache[S, T]) prepareOwnedPrefixDeleteLocked(ctx context.Context, p
 				// against this metadata on the same pin.
 				if err := c.checkConnectedVertexReadLocked(ctx, view, key); err != nil {
 					return err
+				}
+				if stageGraphOnly {
+					degree, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+					if err != nil {
+						return err
+					}
+					plan.checkedDegrees[key] = degree
 				}
 			}
 			plan.coldClocked[i] = before.meta.HLC != (hlc.Timestamp{})
@@ -346,6 +398,8 @@ type storedPrefixDeletePlan[S comparable] struct {
 	barriers         map[S]hlc.Timestamp
 	tombstones       map[S]graphstore.Floor
 	checkedOmissions map[S]storedVertexBefore
+	checkedDegrees   map[S]graphstore.TopologyDegree
+	cut              storedVertexCut
 	newIdentities    int
 	omittedCount     int
 	hadCandidates    bool

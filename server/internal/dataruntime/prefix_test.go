@@ -66,7 +66,7 @@ func TestDeleteVerticesByPrefix_StoredCutFiltersAndPublishesExactOrderedVictims(
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer old.Close()
+	defer func() { _ = old.Close() }()
 	svc.WithScanLimits(ScanLimits{DeleteByPrefixDefaultLimit: 1, DeleteByPrefixMaxLimit: 2})
 	admitted, err := graphcache.NewQueryView([]graphcache.KeyRange{
 		{Lower: "p:a", Upper: "p:c"},
@@ -425,6 +425,152 @@ func TestOwnedFloorFreePrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
 
 func TestOwnedD4PrefixDeletePublishesDiskSearchRemoval(t *testing.T) {
 	checkOwnedPrefixDeletePublishesDiskSearchRemoval(t, true)
+}
+
+func TestStagedGraphOnlyPrefixDeletePublishesWhileSearchSidecarIsUnavailable(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	executor.WithTombstoneTTL(time.Hour)
+	public := executor.Public()
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "prefix/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, config); err != nil {
+		t.Fatal(err)
+	}
+	runtime.tarp.diskAdmission = true
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: "p:a", Value: &pb.Vertex_String_{String_: "alpha"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	before, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := derived.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if response, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 1}); err != nil || response.GetDeleted() != 1 {
+		t.Fatalf("prefix Delete could not publish during Search outage: %v, %v", response, err)
+	}
+	if got, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "p:a"}); got != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("deleted Vertex remained visible: %v, %v", got, err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		witness, err := runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || witness.LocalSeq != 2 {
+			t.Fatalf("prefix Delete relay = %+v, %v", witness, err)
+		}
+		checkSearchJournalPublications(t, view, before, cut, searchJournalPublication{digest: witness.Digest, keys: []string{"data:p:a"}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cut, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || cut != before {
+		t.Fatalf("old pin changed its Search journal: %+v, %v", cut, err)
+	}
+}
+
+func TestStagedGraphOnlyPrefixDeleteDoesNotRetainClosedWALAttempt(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	executor.WithTombstoneTTL(time.Hour)
+	public := executor.Public()
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "p:a"}}); err != nil {
+		t.Fatal(err)
+	}
+	revision := runtime.GraphStore().CommittedRevision()
+	if err := runtime.log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if response, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 1}); response != nil || connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, mutationlog.ErrClosed) {
+		t.Fatalf("prefix Delete after WAL close = %v, %v", response, err)
+	}
+	if executor.pendingLocalMutation != nil || runtime.graph.VertexCount() != 1 || runtime.GraphStore().CommittedRevision() != revision {
+		t.Fatal("a write that did not reach the WAL retained or published its prefix victims")
+	}
+}
+
+func TestStagedGraphOnlyPrefixDeleteRollsBackWithoutExactRepairCut(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	executor.WithTombstoneTTL(time.Hour)
+	public := executor.Public()
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "p:a"}}); err != nil {
+		t.Fatal(err)
+	}
+	before := runtime.GraphStore().CommittedRevision()
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse prefix Delete WAL")}
+	write := runtime.tarp.stage
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return refusal
+	}
+	func() {
+		gate := executor.lockPublicationGate("test_prefix_repair_cut", false)
+		defer gate.Unlock()
+		if err := executor.prepareLocalMutationLocked(); err != nil {
+			t.Fatal(err)
+		}
+		stamp, expiration, err := executor.sampleDeleteStamp()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var op *pb.MutationOp
+		keys, stage, err := runtime.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "data:p:", 1, stamp, expiration, func(keys []string) error {
+			op = vertexPrefixDeleteOp(keys)
+			return executor.preflightLocalGraphDeleteLocked(op, stamp, expiration)
+		})
+		if err != nil || stage == nil || !slices.Equal(keys, []string{"data:p:a"}) {
+			t.Fatalf("staged prefix scope = %v, %v", keys, err)
+		}
+		publication := stagedPublication{service: executor, graph: stage, requireExactVertexRepair: true}
+		defer publication.leave()
+		effect, err := executor.newLocalGraphDeleteEffectLocked(op, stamp, expiration, stage.Result().AcceptedIndexes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Service-only maintenance may advance the revision independently of the
+		// staged Vertex. The original cut is then unavailable for repair transfer.
+		if err := runtime.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(append(tarpServiceKey(gen, 0xf0), 'x'), []byte("unrelated service row"))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var definite *mutationlog.DefiniteWALAbort
+		if err := executor.publishStagedLocalVertexWALLocked(ctx, effect, false, &publication); !errors.Is(err, refusal) || !errors.As(err, &definite) {
+			t.Fatalf("staged publication against changed repair cut = %v", err)
+		}
+	}()
+	if executor.pendingLocalMutation != nil || runtime.GraphStore().CommittedRevision() != before+1 || runtime.graph.VertexCount() != 1 {
+		t.Fatal("prefix effects outlived rejection without their original repair cut")
+	}
+	if got, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "p:a"}); err != nil || got.GetVertex().GetKey() != "p:a" {
+		t.Fatalf("rolled-back prefix victim = %v, %v", got, err)
+	}
 }
 
 func checkOwnedPrefixDeletePublishesDiskSearchRemoval(t *testing.T, causal bool) {
@@ -2970,8 +3116,12 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer,
 					keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 				) error {
-					if !slices.Equal(keys.Vertices, []string{edge.Tail}) || writer == nil {
+					local, ok := writer.(*localVertexWALWriter)
+					if !slices.Equal(keys.Vertices, []string{edge.Tail}) || !ok || local.repairing() || local.requiresSearchAdmission() {
 						t.Fatalf("finite prefix writer scope = %T %v", writer, keys.Vertices)
+					}
+					if _, ok := local.StorageRowWriter.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex]); !ok {
+						t.Fatalf("finite prefix Delete did not stage its exact rows: %T", local.StorageRowWriter)
 					}
 					if err := write(ctx, gen, snap, b, keys, writer); err != nil {
 						return err

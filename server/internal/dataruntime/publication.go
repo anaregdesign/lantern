@@ -1530,7 +1530,7 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			}
 		}
 		var err error
-		storedOperation, err = s.commitReplicatedGraphOnlyVertexPut(ctx, pending)
+		storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, pending)
 		if storedOperation == "" && err == nil {
 			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
 		}
