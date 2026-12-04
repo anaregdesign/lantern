@@ -11,23 +11,38 @@ import (
 // graph views. Only heads that can join this sweep need a retained boundary
 // weight; all other edges still contribute to the cut.
 func SweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]float64, volTouched float64, outgoing func(S) iter.Seq2[Edge[S], error]) ([]S, error) {
+	return SweepCommunityWithWorkspace(seed, maxSize, touched, p, dw, volTouched, outgoing, nil)
+}
+
+// SweepCommunityWithWorkspace admits the order backing and the bounded prefix
+// maps before each allocation. During prefix admission the order is still live.
+func SweepCommunityWithWorkspace[S comparable](seed S, maxSize int, touched []S, p, dw map[S]float64, volTouched float64,
+	outgoing func(S) iter.Seq2[Edge[S], error], reserve func(orderSlots, prefixEntries int) error,
+) ([]S, error) {
 	// Sweep order: p(v)/max(d_w(v),1) descending, ties by ascending key; the
 	// seed is forced to position 0 so it is a member of every prefix.
-	order := make([]S, 0, len(touched))
+	slots := len(touched) + 1
+	if reserve != nil {
+		if err := reserve(slots, 0); err != nil {
+			return nil, err
+		}
+	}
+	order := make([]S, 1, slots)
+	order[0] = seed
 	for _, v := range touched {
 		if v != seed {
 			order = append(order, v)
 		}
 	}
+	ranked := order[1:]
 	rate := func(v S) float64 { return p[v] / math.Max(dw[v], 1) }
-	sort.Slice(order, func(i, j int) bool {
-		ri, rj := rate(order[i]), rate(order[j])
+	sort.Slice(ranked, func(i, j int) bool {
+		ri, rj := rate(ranked[i]), rate(ranked[j])
 		if ri != rj {
 			return ri > rj
 		}
-		return LessKey(order[i], order[j])
+		return LessKey(ranked[i], ranked[j])
 	})
-	order = append([]S{seed}, order...)
 
 	// Incremental sweep. members is the growing prefix S; frontierWeight[x]
 	// aggregates Σ_{u∈S} w(u→x) for x∉S so admitting x later removes its
@@ -36,11 +51,16 @@ func SweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 	if maxSize > 0 && maxSize < limit {
 		limit = maxSize
 	}
-	prefixCandidates := make(map[S]bool, limit)
-	for _, key := range order[:limit] {
-		prefixCandidates[key] = true
+	if reserve != nil {
+		if err := reserve(slots, limit); err != nil {
+			return nil, err
+		}
 	}
+	// Presence identifies a candidate. Its boolean marks admitted members.
 	members := make(map[S]bool, limit)
+	for _, key := range order[:limit] {
+		members[key] = false
+	}
 	frontierWeight := make(map[S]float64, limit)
 	var cut, vol float64
 	bestPhi := math.Inf(1)
@@ -60,7 +80,7 @@ func SweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 				continue
 			}
 			cut += edge.Weight
-			if prefixCandidates[edge.Head] {
+			if _, candidate := members[edge.Head]; candidate {
 				frontierWeight[edge.Head] += edge.Weight
 			}
 		}
@@ -105,22 +125,21 @@ func SweepCommunity[S comparable](seed S, maxSize int, touched []S, p, dw map[S]
 		// breaks score ties arbitrarily, which would make tied memberships
 		// flap across runs — the sweep's determinism contract covers the
 		// fallback too.
-		byMass := make([]S, 0, len(touched))
+		// Restore the original input order before applying the alternative
+		// comparator on the same backing.
+		ranked = ranked[:0]
 		for _, v := range touched {
 			if v != seed {
-				byMass = append(byMass, v)
+				ranked = append(ranked, v)
 			}
 		}
-		sort.Slice(byMass, func(i, j int) bool {
-			if p[byMass[i]] != p[byMass[j]] {
-				return p[byMass[i]] > p[byMass[j]]
+		sort.Slice(ranked, func(i, j int) bool {
+			if p[ranked[i]] != p[ranked[j]] {
+				return p[ranked[i]] > p[ranked[j]]
 			}
-			return LessKey(byMass[i], byMass[j])
+			return LessKey(ranked[i], ranked[j])
 		})
-		if maxSize > 0 && maxSize-1 < len(byMass) {
-			byMass = byMass[:maxSize-1] // -1: the seed occupies one slot
-		}
-		selected = append([]S{seed}, byMass...)
+		selected = order[:limit]
 	}
 
 	return selected, nil

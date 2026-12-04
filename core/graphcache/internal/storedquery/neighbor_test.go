@@ -47,19 +47,19 @@ func TestStoredNeighborChargesActualWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = view.Close() })
-	initial := uint64(neighborGraphBytes + neighborVertexBytes + len("seed"))
-	frontier := uint64(neighborFrontierSlotBytes)
+	initial := uint64(traversalGraphBytes + traversalVertexBytes + len("seed"))
+	frontier := uint64(traversalKeySlotBytes)
 	heap := uint64(neighborSelectionSlotBytes)
-	row := uint64(neighborRowBytes + neighborEdgeBytes)
+	row := uint64(traversalRowBytes + traversalEdgeBytes)
 	head := uint64(len("head"))
 	want := []uint64{
 		initial, initial + frontier, initial + frontier + heap + head,
 		initial + frontier + heap + head + row,
-		initial + frontier + heap + head + row + neighborVertexBytes,
-		initial + 2*frontier + heap + head + row + neighborVertexBytes,
-		initial + 2*frontier + heap + 2*head + row + neighborVertexBytes,
-		initial + 2*frontier + heap + 2*head + 2*row + neighborVertexBytes,
-		initial + 2*frontier + heap + 2*head + 2*row + 2*neighborVertexBytes,
+		initial + frontier + heap + head + row + traversalVertexBytes,
+		initial + 2*frontier + heap + head + row + traversalVertexBytes,
+		initial + 2*frontier + heap + 2*head + row + traversalVertexBytes,
+		initial + 2*frontier + heap + 2*head + 2*row + traversalVertexBytes,
+		initial + 2*frontier + heap + 2*head + 2*row + 2*traversalVertexBytes,
 	}
 	newReader := func() *Traversal[string] { return NewTraversal(rows, view, now, nil, traversal.PPRWorkBudget{}) }
 	reader := newReader()

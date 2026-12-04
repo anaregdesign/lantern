@@ -29,7 +29,7 @@ func (r *Traversal[V]) Neighbor(ctx context.Context, seed, headPrefix string, st
 		return graph.NewGraph[string, V](), nil, nil
 	}
 	workspace := neighborWorkspace{ctx: ctx, reserve: r.reserveWork}
-	if err := workspace.addResult(neighborGraphBytes + neighborVertexBytes + uint64(len(seed))); err != nil {
+	if err := workspace.addResult(traversalGraphBytes + traversalVertexBytes + uint64(len(seed))); err != nil {
 		return nil, nil, err
 	}
 	g := graph.NewGraph[string, V]()
@@ -84,7 +84,7 @@ func (r *Traversal[V]) Neighbor(ctx context.Context, seed, headPrefix string, st
 				if len(g.Vertices) >= r.budget.MaxPushes {
 					return nil, nil, &storedTraversalBudgetError{storedTraversalVertices, r.budget.MaxPushes}
 				}
-				if err := workspace.addResult(neighborVertexBytes); err != nil {
+				if err := workspace.addResult(traversalVertexBytes); err != nil {
 					return nil, nil, err
 				}
 				value, present, err := r.vertex(head)
@@ -118,16 +118,7 @@ type neighborCandidate struct {
 	expiration time.Time
 }
 
-const (
-	neighborFrontierSlotBytes  = 16 // native string header on 64-bit builds
-	neighborSelectionSlotBytes = 48 // string, time.Time, float32 and padding
-	// Allow map entry/table overhead and growth. Decoded Vertex bodies are
-	// accounted for independently by the pinned Vertex reader.
-	neighborGraphBytes  = 256
-	neighborVertexBytes = 128
-	neighborRowBytes    = 256
-	neighborEdgeBytes   = 128 // weight and expiry entries share the head key
-)
+const neighborSelectionSlotBytes = 48 // string, time.Time, float32 and padding
 
 type neighborWorkspace struct {
 	ctx                               context.Context
@@ -136,13 +127,7 @@ type neighborWorkspace struct {
 }
 
 func (w *neighborWorkspace) charge(peak, retained uint64) error {
-	if w.reserve == nil {
-		return nil
-	}
-	if err := w.ctx.Err(); err != nil {
-		return err
-	}
-	return w.reserve(peak, retained)
+	return chargeWorkspace(w.ctx, w.reserve, peak, retained)
 }
 
 func (w *neighborWorkspace) bytes() uint64 {
@@ -164,7 +149,7 @@ func (w *neighborWorkspace) appendFrontier(frontier []string, key string) ([]str
 			return nil, &storedTraversalBudgetError{storedTraversalVertices, math.MaxInt}
 		}
 		slots := max(1, cap(frontier)*2)
-		oldBytes, newBytes := uint64(cap(frontier))*neighborFrontierSlotBytes, uint64(slots)*neighborFrontierSlotBytes
+		oldBytes, newBytes := uint64(cap(frontier))*traversalKeySlotBytes, uint64(slots)*traversalKeySlotBytes
 		peak := w.bytes() + newBytes
 		if err := w.charge(peak, peak-oldBytes); err != nil {
 			return nil, err
@@ -193,7 +178,7 @@ func (w *neighborWorkspace) selectEdge(candidate, evicted neighborCandidate, old
 }
 
 func (w *neighborWorkspace) addRow(edges int) error {
-	if err := w.addResult(neighborRowBytes + uint64(edges)*neighborEdgeBytes); err != nil {
+	if err := w.addResult(traversalRowBytes + uint64(edges)*traversalEdgeBytes); err != nil {
 		return err
 	}
 	// The two graphs keep the same immutable head strings already held by

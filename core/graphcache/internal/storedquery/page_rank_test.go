@@ -149,7 +149,7 @@ func TestStoredPushWorkspaceChargesOldAndNewFIFO(t *testing.T) {
 	}
 	seed := uint64(storedPPRStateBytes + len("seed"))
 	two := seed + storedPPRStateBytes + uint64(len("head"))
-	slot := uint64(storedPPRQueueKeyBytes)
+	slot := uint64(traversalKeySlotBytes)
 	want := [][2]uint64{{seed, seed}, {seed + slot, seed + slot}, {two + slot, two + slot}, {two + 3*slot, two + 2*slot}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("forward-push reservations = %v, want %v", got, want)

@@ -1,8 +1,10 @@
 package traversal
 
 import (
+	"errors"
 	"iter"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -40,5 +42,36 @@ func TestSweepCommunityConductance(t *testing.T) {
 				t.Fatalf("sweep = %v, %v, want %v", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestSweepCommunityAdmitsWorkspaceBeforeUsingIt(t *testing.T) {
+	touched := []string{"seed", "p:z", "p:a", "p:b"}
+	mass := map[string]float64{"seed": 2, "p:z": 1, "p:a": 1, "p:b": 1}
+	degree := map[string]float64{"seed": 1, "p:z": 1, "p:a": 2, "p:b": 1}
+	refused := errors.New("prefix workspace unavailable")
+	calls := 0
+	outgoing := func(string) iter.Seq2[Edge[string], error] {
+		calls++
+		return EdgesFromSlice[string](nil)
+	}
+	var admitted [][2]int
+	reserve := func(order, prefix int) error {
+		admitted = append(admitted, [2]int{order, prefix})
+		return nil
+	}
+	selected, err := SweepCommunityWithWorkspace("seed", 2, touched, mass, degree, 6, outgoing, reserve)
+	if err != nil || !slices.Equal(selected, []string{"seed", "p:a"}) || !slices.Equal(admitted, [][2]int{{5, 0}, {5, 2}}) || calls != 2 {
+		t.Fatalf("degenerate sweep = %v/%v, admitted %v, adjacency calls %d", selected, err, admitted, calls)
+	}
+	calls = 0
+	selected, err = SweepCommunityWithWorkspace("seed", 2, touched, mass, degree, 6, outgoing, func(_, prefix int) error {
+		if prefix != 0 {
+			return refused
+		}
+		return nil
+	})
+	if selected != nil || !errors.Is(err, refused) || calls != 0 {
+		t.Fatalf("refused sweep used the prefix maps: %v/%v, adjacency calls %d", selected, err, calls)
 	}
 }
