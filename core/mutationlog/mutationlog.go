@@ -309,9 +309,9 @@ func (l *Log) Len() int {
 	return l.size
 }
 
-// Evicted returns the cumulative count of entries dropped from the ring
-// buffer because Append at full capacity displaced the oldest entry. The
-// counter is monotonic for the lifetime of the Log.
+// Evicted returns the cumulative count of local positions retired from
+// replay through a retention limit or a Snapshot boundary. The counter is
+// monotonic for the lifetime of the Log.
 func (l *Log) Evicted() uint64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()

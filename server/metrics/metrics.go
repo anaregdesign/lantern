@@ -769,7 +769,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		}),
 		mutationLogEvicted: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lantern_mutation_log_evicted_total",
-			Help: "Total mutation-log entries dropped from the ring buffer because Append at full capacity displaced the oldest entry. A non-zero rate indicates subscribers cannot keep up with append throughput and risk hitting ErrGapped.",
+			Help: "Cumulative local mutation-log positions retired from replay through an entry or byte retention limit or a Snapshot boundary.",
 		}),
 		mutationLogStorage: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_mutation_log_retained_storage_bytes",
