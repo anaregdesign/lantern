@@ -23,6 +23,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -87,6 +88,85 @@ func TestGraphMutationDefiniteAbortThenOtherOrigin(t *testing.T) {
 		}
 		if weight, live := receiver.cache.GetWeight("a", "b"); !live || weight != 2 {
 			t.Fatal("missing or duplicated contribution", weight, live)
+		}
+	})
+}
+
+func TestGraphMutationPeerGapOwnsOnlyAdmittedOrigin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, _, origin := graphMutationCommittedFixture(t)
+		w := origin.GraphMutation()
+		w.Seq = 2
+		ts := hlcFromProto(w.GetHlc())
+		receiver := newReceiptEdgeDeleteFixtureWithLimits(t, nil, hlc.NodeID{0x57}, 16, 1<<20)
+		bindPublicReceiptFixtureForConcurrencyTest(t, receiver)
+		call := w.GetOp().GetGraphMutation()
+		original := call.Items[0].GetOriginal()
+		payload := bytes.Repeat([]byte{0x8b}, 64<<10)
+		original.GetPutVertex().Value = &pb.Vertex_Bytes{Bytes: payload}
+		live := call.Projection[0].GetPutVertex().GetLive()
+		live.Value = &pb.Vertex_Bytes{Bytes: bytes.Clone(payload)}
+		digest, _, err := graphMutationDigest(original, w.GetNamespaceFormat())
+		if err != nil {
+			t.Fatal(err)
+		}
+		call.Items[0].Receipt.IntentSha256 = digest[:]
+		apply := func() error { return receiver.service.ApplyMutation(t.Context(), w) }
+		assertUnqueued := func() {
+			t.Helper()
+			if receiver.service.pendingCount != 0 || len(receiver.service.pendingMutations) != 0 ||
+				receiver.log.Len() != 0 || receiver.service.LocalSeq(ts.NodeID) != 0 {
+				t.Fatal("pre-admission rejection created a pending or a published owner")
+			}
+		}
+		live.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 1))
+		if err := apply(); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("malformed projection accepted before gap: %v", err)
+		}
+		assertUnqueued()
+		live.ProtoReflect().SetUnknown(nil)
+		receiver.service.pendingBytes = maxPendingBytes
+		if err := apply(); connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("pending byte limit: %v", err)
+		}
+		assertUnqueued()
+		receiver.service.pendingBytes = 0
+		charge := 4*proto.Size(w) + 1024*len(call.Items)
+		want := proto.Clone(w).(*pb.Mutation)
+		if err := apply(); err != nil {
+			t.Fatal(err)
+		}
+		queued := receiver.service.pendingMutations[ts.NodeID][2]
+		intent := queued.receipt.(*graphMutationEnvelope)
+		if len(intent.Projection) != 0 || intent.Original[0] == original || queued.localReceipt != nil ||
+			queued.size != charge || receiver.service.pendingBytes != charge || receiver.log.Len() != 0 {
+			t.Fatal("gap retained anything beyond detached origin evidence or changed its charge")
+		}
+		payload[0] ^= 1
+		live.GetBytes()[0] ^= 1
+		if got := intent.Original[0].GetPutVertex().GetBytes()[0]; got != 0x8b {
+			t.Fatalf("queued original still borrowed caller DATA: %x", got)
+		}
+		duplicate := proto.Clone(want).(*pb.Mutation)
+		duplicate.GetOp().GetGraphMutation().Projection = nil
+		if err := receiver.service.ApplyMutation(t.Context(), duplicate); err != nil ||
+			receiver.service.pendingMutations[ts.NodeID][2] != queued || receiver.service.pendingBytes != charge {
+			t.Fatalf("same original with a different sender projection changed pending decision: %v", err)
+		}
+		predecessor := &pb.Mutation{Origin: bytes.Clone(w.GetOrigin()), Seq: 1, Hlc: proto.Clone(w.GetHlc()).(*pb.HLCTimestamp),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "predecessor"}}}}}
+		predecessor.Hlc.WallNs--
+		if err := receiver.service.ApplyMutation(t.Context(), predecessor); err != nil {
+			t.Fatal(err)
+		}
+		if receiver.service.pendingCount != 0 || receiver.service.pendingBytes != 0 || receiver.service.LocalSeq(ts.NodeID) != 2 {
+			t.Fatal("publication did not release pending charge while advancing original sequence")
+		}
+		local := mustRetainedPayloads(t, receiver.log)[1].Op.(*graphMutationEnvelope)
+		raw, err := encodeGraphMutationWAL(local)
+		wantRaw, marshalErr := (proto.MarshalOptions{Deterministic: true}).Marshal(want)
+		if err != nil || marshalErr != nil || !bytes.Equal(raw, wantRaw) {
+			t.Fatalf("receiver recomputation changed exact original and accepted WAL: %v/%v", err, marshalErr)
 		}
 	})
 }
@@ -411,6 +491,11 @@ func TestSparseReceiptGraphMutationPreservesMixedOriginAndColdEndpoints(t *testi
 	pending := sink.pendingMutations[cfg.NodeID][2]
 	if pending == nil || pending.localReceipt == nil {
 		t.Fatal("missing exact peer projection for retry")
+	}
+	intent := pending.receipt.(*graphMutationEnvelope)
+	decision := pending.localReceipt.(*graphMutationEnvelope)
+	if len(intent.Projection) != 0 || len(decision.Projection) != 1 || intent.Original[0] != decision.Original[0] {
+		t.Fatal("native retry did not retain one shared original and only the receiver projection")
 	}
 	wantRelay, err := encodeRelayRecord(pending.localReceipt, 0)
 	if err != nil {

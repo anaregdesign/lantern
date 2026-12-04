@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -128,6 +129,45 @@ func TestGraphMutationWireRejectsOriginProjectionDrift(t *testing.T) {
 				t.Fatal("drift accepted")
 			}
 		})
+	}
+}
+
+func TestGraphMutationWALPreservesDistinctProjectionBytes(t *testing.T) {
+	m := graphMutationEnvelopeFixture(t).GraphMutation()
+	call := m.GetOp().GetGraphMutation()
+	original := call.Items[0].GetOriginal()
+	original.GetPutVertex().Value = &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000001)}
+	live := call.Projection[0].GetPutVertex().GetLive()
+	live.Value = &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000002)}
+	digest, _, err := graphMutationDigest(original, m.GetNamespaceFormat())
+	if err != nil {
+		t.Fatal(err)
+	}
+	call.Items[0].Receipt.IntentSha256 = digest[:]
+	if !proto.Equal(original.GetPutVertex(), live) || bytes.Equal(mustMarshalGraphTest(t, original.GetPutVertex()), mustMarshalGraphTest(t, live)) {
+		t.Fatal("fixture does not distinguish protobuf equality from serialized equality")
+	}
+	borrowed, err := validateGraphMutationOrigin(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if borrowed.Original[0] != original || len(borrowed.Projection) != 0 {
+		t.Fatal("peer validation copied the input or retained its projection")
+	}
+	if _, err := encodeGraphMutationWAL(borrowed); !errors.Is(err, errGraphMutation) {
+		t.Fatalf("origin-only candidate encoded a durable decision: %v", err)
+	}
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeGraphMutationWAL(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reencoded, err := encodeGraphMutationWAL(decoded)
+	if err != nil || !bytes.Equal(raw, reencoded) {
+		t.Fatalf("full WAL decode changed serialized projection bits: %v", err)
 	}
 }
 

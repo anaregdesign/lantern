@@ -1288,8 +1288,9 @@ func (s *Executor) publishRemoteMutation(
 		}
 	} else {
 		size := proto.Size(m)
-		if mixed, ok := receipt.(*graphMutationEnvelope); ok {
-			// Own the wire manifest, parsed receipts, and a possible retained retry WAL.
+		mixed, _ := receipt.(*graphMutationEnvelope)
+		if mixed != nil {
+			// Charge for the complete frame, parsed receipts and a possible retry WAL.
 			size = 4*size + 1024*len(mixed.Receipts)
 		}
 		if s.pendingCount >= maxPendingMutations || size > maxPendingBytes-s.pendingBytes {
@@ -1302,6 +1303,9 @@ func (s *Executor) publishRemoteMutation(
 			// The decoded envelope owns the original Receipt intent. Its
 			// Origin and sequence are the queue key; only the admitted HLC
 			// is needed separately when the predecessor arrives.
+			if mixed != nil {
+				mixed.detachOriginals()
+			}
 			pending.receiptStamp = hlcFromProto(m.GetHlc())
 		}
 		if queue == nil {
