@@ -179,12 +179,11 @@ func (r *ServingRuntime) StartStorageMaintenance() {
 	if db == nil || r.closed.Load() {
 		return
 	}
-	if r.receipt == nil {
-		db.StartMaintenance()
-		return
-	}
 	executor := r.Executor()
 	db.StartMaintenanceWithApplicationTurn(func(ctx context.Context) {
+		if err := executor.reclaimSearchMaintenanceTurn(ctx); err != nil && ctx.Err() == nil && !r.closed.Load() {
+			slog.Default().WarnContext(ctx, "reclaim obsolete Tarp Search journal", "error", err)
+		}
 		err := executor.pruneReceiptMaintenanceTurn(ctx)
 		if err != nil && ctx.Err() == nil && !r.closed.Load() {
 			slog.Default().WarnContext(ctx, "prune expired Tarp receipts", "error", err)

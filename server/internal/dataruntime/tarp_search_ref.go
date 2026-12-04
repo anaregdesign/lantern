@@ -199,10 +199,13 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 				done = true
 				return nil
 			}
-			// Reserve one entry each for the Search source and Graph manifest.
-			cut.first, err = stageTarpSearchReclaim(ctx, snapshot, batch, gen, cut.first, activated.Source.Sequence, tarp.MaxWriteBatchEntries-2)
+			next, err := cut.reclaim(ctx, snapshot, batch, gen, cut.first, activated.Source.Sequence)
 			if err != nil {
 				return err
+			}
+			cut.first = next
+			if !cut.valid() {
+				return errTarpSearchCut
 			}
 			batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
 			done = cut.first > activated.Source.Sequence
@@ -215,37 +218,99 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 	}
 }
 
-// stageTarpSearchReclaim deletes a prefix of whole covered sequences. Every
-// delete key has a fixed size, so even a full batch fits the Graph segment.
-func stageTarpSearchReclaim(ctx context.Context, snapshot *tarp.Snapshot, batch *tarp.WriteBatch, gen, first, through uint64, maxRows int) (uint64, error) {
+// reclaimSearchMaintenanceTurn retires a suffix already invalidated on the
+// Graph cut, even when the Search sidecar cannot open. It neither selects a
+// derived base nor reads from the sidecar. Tarp keeps previously pinned cuts.
+func (s *Executor) reclaimSearchMaintenanceTurn(ctx context.Context) error {
+	r := s.runtime
+	if r == nil || r.tarp == nil || r.closed.Load() || !s.replicationCutMu.TryRLock() {
+		return nil
+	}
+	defer s.replicationCutMu.RUnlock()
+	if s.publicGraphFaultLocked() || s.snapshotInstallFaulted {
+		return nil
+	}
+	return r.tarp.db.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readTarpSearchCut(ctx, snapshot, gen)
+		if errors.Is(err, tarp.ErrNotFound) {
+			return nil
+		}
+		if err != nil || cut.retiring == 0 {
+			return err
+		}
+		next, err := cut.reclaim(ctx, snapshot, batch, gen, cut.retiring, cut.retiredLast)
+		if err != nil {
+			return err
+		}
+		cut.retiring = next
+		if cut.retiring > cut.retiredLast {
+			cut.retiring, cut.retiredLast = 0, 0
+		}
+		if !cut.valid() {
+			return errTarpSearchCut
+		}
+		batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
+		return ctx.Err()
+	})
+}
+
+func (c *tarpSearchCut) reclaim(ctx context.Context, snapshot *tarp.Snapshot, batch *tarp.WriteBatch, gen, first, through uint64) (uint64, error) {
+	next, removed, err := stageTarpSearchReclaim(ctx, snapshot, batch, gen, first, through, searchJournalMaxRows)
+	if err != nil {
+		return 0, err
+	}
+	if removed.bytes > c.usage.bytes || removed.keys > c.usage.keys {
+		return 0, errTarpSearchCut
+	}
+	c.usage.bytes -= removed.bytes
+	c.usage.keys -= removed.keys
+	return next, nil
+}
+
+// stageTarpSearchReclaim validates and deletes complete sequences in order.
+// The requested interval contains only actual journal rows.
+func stageTarpSearchReclaim(ctx context.Context, snapshot *tarp.Snapshot, batch *tarp.WriteBatch, gen, first, through uint64, maxRows int) (uint64, tarpSearchJournalUsage, error) {
 	lower := tarpSearchSequencePrefix(gen, first)
 	next := through + 1 // readTarpSearchCut rejects MaxUint64
 	upper := tarpSearchSequencePrefix(gen, next)
-	var keys [][]byte
-	var sequence uint64
-	var start int
+	sequence := first
+	var footer tarpSearchChangeFooter
+	var removed tarpSearchJournalUsage
+	var chunk uint32
+	rows := 0
 	for key, err := range snapshot.KeysRange(ctx, lower, upper) {
 		if err != nil {
-			return 0, err
+			return 0, tarpSearchJournalUsage{}, err
 		}
-		if len(key) != len(lower)+4 {
-			return 0, errTarpSearchCut
+		if len(key) != len(lower)+4 || binary.BigEndian.Uint64(key[len(lower)-8:]) != sequence ||
+			binary.BigEndian.Uint32(key[len(lower):]) != chunk {
+			return 0, tarpSearchJournalUsage{}, errTarpSearchCut
 		}
-		seq := binary.BigEndian.Uint64(key[len(lower)-8:])
-		if seq != sequence {
-			sequence, start = seq, len(keys)
-		}
-		if len(keys) == maxRows {
-			if start == 0 {
-				return 0, errTarpSearchCut // One sequence exceeds an entire batch.
+		if chunk == 0 {
+			footer, err = readTarpSearchChangeFooter(ctx, snapshot, gen, sequence)
+			if err != nil {
+				return 0, tarpSearchJournalUsage{}, err
 			}
-			next, keys = seq, keys[:start]
-			break
+			if int(footer.chunks)+1 > maxRows-rows {
+				if rows == 0 {
+					return 0, tarpSearchJournalUsage{}, errTarpSearchCut
+				}
+				return sequence, removed, ctx.Err()
+			}
 		}
-		keys = append(keys, key)
-	}
-	for _, key := range keys {
 		batch.Delete(key)
+		rows++
+		if chunk == footer.chunks {
+			removed.bytes += footer.usage.bytes
+			removed.keys += footer.usage.keys
+			sequence++
+			chunk = 0
+		} else {
+			chunk++
+		}
 	}
-	return next, ctx.Err()
+	if chunk != 0 || sequence != next {
+		return 0, tarpSearchJournalUsage{}, errTarpSearchCut
+	}
+	return next, removed, ctx.Err()
 }

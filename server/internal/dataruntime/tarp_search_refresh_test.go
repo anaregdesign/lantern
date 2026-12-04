@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
@@ -1003,4 +1005,181 @@ func TestSearchTarpBudgetAppliesToInitialAndDeferredOpen(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTarpSearchJournalDrainsWhileSidecarCannotOpen(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	runtime, executor := openTarpTestRuntime(t, filepath.Join(dir, "graph"), 16)
+	indexDir := filepath.Join(dir, "index")
+	blocker, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	project := func(_ string, vertex *pb.Vertex) search.Document { return search.Text(vertex.GetString_()) }
+	limits := search.SearchAnalysisLimits{}
+	if err := runtime.StartDiskSearch(ctx, indexDir, false, limits, project); err != nil {
+		t.Fatal(err)
+	}
+	worker := runtime.tarp.searchRefresh
+	worker.stop() // Drive deterministic maintenance turns while the sidecar is held elsewhere.
+	if worker.derived.Load() != nil {
+		t.Fatal("the fixture opened the blocked sidecar")
+	}
+	read := func(runtime *ServingRuntime) (*graphstore.ReadView, tarpSearchCut) {
+		t.Helper()
+		view, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		cut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view, cut
+	}
+	assertUsage := func(view *graphstore.ReadView, cut tarpSearchCut) {
+		t.Helper()
+		lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpSearchChange))
+		var actual uint64
+		for row, err := range view.Snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual += uint64(len(row.Key) + len(row.Value))
+		}
+		if actual != cut.usage.bytes || actual > searchJournalMaxBytes || cut.usage.keys > searchJournalMaxKeys {
+			t.Fatalf("selected journal budget disagrees with its rows: cut=%+v actual=%d", cut, actual)
+		}
+	}
+	peer := hlc.NodeID{2}
+	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: peer}
+	apply := func(seq uint64, vertices ...*pb.Vertex) {
+		t.Helper()
+		stamp.WallNs++
+		if err := executor.ApplyMutation(ctx, &pb.Mutation{
+			Origin: peer[:], Seq: seq, Hlc: prototime.EncodeHLC(stamp),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}},
+		}); err != nil {
+			t.Fatalf("accepted peer mutation %d: %v", seq, err)
+		}
+	}
+	assertValue := func(executor *Executor, key, value string) {
+		t.Helper()
+		res, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || res.GetVertex().GetString_() != value {
+			t.Fatalf("Graph forgot %s=%s: %v, %v", key, value, res, err)
+		}
+	}
+
+	_, baseline := read(runtime)
+	vertices := make([]*pb.Vertex, searchJournalMaxKeys)
+	for i := range vertices {
+		vertices[i] = &pb.Vertex{Key: fmt.Sprintf("corpus:%04d", i)}
+	}
+	apply(1, vertices...)
+	old, filled := read(runtime)
+	if filled.usage.keys != searchJournalMaxKeys || filled.last != 1 || filled.retiring != 0 {
+		t.Fatalf("the oldest cut must still have its complete suffix: %+v", filled)
+	}
+	assertUsage(old, filled)
+	apply(2, &pb.Vertex{Key: "target", Value: &pb.Vertex_String_{String_: "before"}})
+	apply(3, &pb.Vertex{Key: "target", Value: &pb.Vertex_String_{String_: "needle"}})
+	assertValue(executor, "target", "needle")
+	limitedView, limited := read(runtime)
+	if limited.last != 3 || limited.first != 4 || limited.retiring != filled.first || limited.retiredLast != filled.last || limited.usage != filled.usage {
+		t.Fatalf("continued accepted writes changed retiring bytes: %+v", limited)
+	}
+	assertUsage(limitedView, limited)
+	if err := visitTarpSearchChanges(ctx, limitedView.Snapshot, limitedView.Generation, limited, baseline.last, baseline.digest,
+		searchJournalMaxBytes, searchJournalMaxKeys, func(uint64, string) error {
+			t.Fatal("stale Search base emitted a partial history")
+			return nil
+		}); !errors.Is(err, errTarpSearchCut) {
+		t.Fatalf("stale Search base crossed a rebuild boundary: %v", err)
+	}
+
+	archive := filepath.Join(dir, "backup")
+	if _, err := runtime.GraphStore().Backup(ctx, archive, func(gen, _ uint64, snap *tarp.Snapshot) error {
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		if cut != limited {
+			return fmt.Errorf("in-flight retirement in Backup = %+v, want %+v", cut, limited)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.reclaimSearchMaintenanceTurn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	current, drained := read(runtime)
+	if drained.retiring != 0 || drained.usage != (tarpSearchJournalUsage{}) || drained.first != limited.first || drained.digest != limited.digest || worker.derived.Load() != nil {
+		t.Fatalf("independent reclamation changed the certified boundary or sidecar: %+v", drained)
+	}
+	assertUsage(current, drained)
+	seen := 0
+	if err := visitTarpSearchChanges(ctx, old.Snapshot, old.Generation, filled, baseline.last, baseline.digest,
+		searchJournalMaxBytes, searchJournalMaxKeys, func(uint64, string) error { seen++; return nil }); err != nil || seen != len(vertices) {
+		t.Fatalf("physical retirement changed an old pin: keys=%d err=%v", seen, err)
+	}
+
+	apply(4, &pb.Vertex{Key: "latest", Value: &pb.Vertex_String_{String_: "fresh"}})
+	resumedView, resumed := read(runtime)
+	if resumed.first != 4 || resumed.last != 4 || resumed.usage.keys != 1 || resumed.retiring != 0 {
+		t.Fatalf("drained journal did not restart while the sidecar was unavailable: %+v", resumed)
+	}
+	assertUsage(resumedView, resumed)
+	if err := blocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	result, err := (searchReader{service: executor}).Capture(ctx, query.Spec{Query: "needle", Limit: 5, FullVertex: true})
+	if err != nil || result.BackendError != nil || len(result.Hits) != 1 || result.Hits[0].GetKey() != "target" ||
+		result.Hits[0].GetVertex().GetString_() != "needle" {
+		t.Fatalf("Search rebuild did not read the exact Graph postimage: %+v %v", result, err)
+	}
+
+	restoredDir := filepath.Join(dir, "restored")
+	if err := graphstore.Restore(ctx, archive, restoredDir); err != nil {
+		t.Fatal(err)
+	}
+	restored, restoredExecutor := openTarpTestRuntime(t, restoredDir, 16)
+	assertValue(restoredExecutor, "target", "needle")
+	if pos := requireCommittedOriginSequence(t, restoredExecutor, peer); pos != 3 {
+		t.Fatalf("restored accepted Origin = %d", pos)
+	}
+	_, restoredCut := read(restored)
+	if restoredCut != limited {
+		t.Fatalf("Full reopen lost the durable retirement boundary: %+v", restoredCut)
+	}
+	if err := restored.ClearDiskSearchSelection(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoredExecutor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "target", Value: &pb.Vertex_String_{String_: "disabled"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoredExecutor.reclaimSearchMaintenanceTurn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, disabled := read(restored)
+	if !disabled.disabled || disabled.retiring != 0 || disabled.usage != (tarpSearchJournalUsage{}) {
+		t.Fatalf("disabled Search kept unreachable journal rows: %+v", disabled)
+	}
+	if err := restored.tarp.ensureTarpSearchSource(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, reenabled := read(restored)
+	if reenabled.disabled || reenabled.digest == disabled.digest || reenabled.last != disabled.last || reenabled.usage != disabled.usage {
+		t.Fatalf("re-enabled source was not rooted in the current Graph cut: %+v", reenabled)
+	}
+	assertValue(restoredExecutor, "target", "disabled")
 }

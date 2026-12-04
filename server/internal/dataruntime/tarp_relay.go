@@ -407,7 +407,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			if r.diskAdmission && id == r.db.NodeID() && (localVertex == nil || freshLocalVertex) {
 				// Graph-first Edge writes can implicitly create endpoints and
 				// historically converge even when indexing reaches a limit.
-				// Their accepted postimages are always in the Search journal.
+				// Their accepted postimages advance the journal or its rebuild boundary.
 				op := m.GetOp()
 				switch {
 				case stagedSearchAdmission:

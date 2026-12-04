@@ -63,8 +63,8 @@ func (r *ServingRuntime) StartDiskSearchWithBudgets(ctx context.Context, directo
 		analyzer:       search.NewScriptAwareAnalyzer(),
 		scorer:         search.DefaultLexicalScorer(),
 		options:        options,
-		maxChangeBytes: 8 << 20,
-		maxChangeKeys:  4096,
+		maxChangeBytes: searchJournalMaxBytes,
+		maxChangeKeys:  searchJournalMaxKeys,
 		lazyBoot:       true,
 	}
 	const startupAttempt = 2 * time.Second
