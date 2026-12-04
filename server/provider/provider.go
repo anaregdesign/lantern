@@ -156,6 +156,9 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	if err := operational.Validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.MutationLog.validateRetainedBytes(); err != nil {
+		return nil, err
+	}
 	if err := validateReceiptConfig(cfg.Receipts, cfg.Backup, cfg.Replication); err != nil {
 		return nil, err
 	}

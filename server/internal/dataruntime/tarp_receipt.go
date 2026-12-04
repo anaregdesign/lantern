@@ -407,7 +407,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	}
 	// Relay eviction also advances the application revision. Keep it after
 	// the private Graph recovery and certification above.
-	if err = rt.tarp.trimRelay(ctx); err != nil {
+	if err = rt.tarp.trimRelay(ctx, rt.log); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	ready = true

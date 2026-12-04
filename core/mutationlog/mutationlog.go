@@ -106,6 +106,10 @@ type Options struct {
 	WAL WAL
 	// Retained can write through WAL and resolve its compact ring references for replay.
 	Retained RetainedStore
+	// RetainedStorageByteLimit optionally limits the logical durable suffix.
+	// The retained store calls the append planner before writing and co-publishes
+	// the resulting floor with the entry. Zero leaves retention count-only.
+	RetainedStorageByteLimit uint64
 	// OnDrop, when non-nil, is invoked synchronously from the dispatcher
 	// goroutine each time a live fan-out drops an entry to a subscriber.
 	// The cause argument is one of the DropCause* constants in this
@@ -168,16 +172,17 @@ const (
 // subsMu, and Append only takes mu (the channel send happens under mu to
 // preserve global Seq ordering), so the two paths cannot deadlock.
 type Log struct {
-	mu          sync.RWMutex
-	capacity    int
-	subBuf      int
-	dispatchBuf int
-	retained    RetainedStore
-	replayPins  sync.WaitGroup
-	wal         WAL
+	mu           sync.RWMutex
+	capacity     int
+	subBuf       int
+	dispatchBuf  int
+	retained     RetainedStore
+	storageLimit uint64
+	replayPins   sync.WaitGroup
+	wal          WAL
 	// ring is a fixed-size circular buffer allocated once at construction.
 	// Valid entries occupy positions [head, head+size) modulo capacity.
-	// Append is O(1) at all fill levels; eviction is a single head bump.
+	// Count-only eviction is a single head bump.
 	ring          []Entry
 	head          int    // index of the oldest entry when size > 0
 	size          int    // number of valid entries; 0 <= size <= capacity
@@ -253,6 +258,7 @@ func newLog(opts Options) *Log {
 		dispatchBuf:    dispatchBuf,
 		wal:            wal,
 		retained:       opts.Retained,
+		storageLimit:   opts.RetainedStorageByteLimit,
 		tailGeneration: new(byte),
 		ring:           make([]Entry, capacity),
 		onDrop:         opts.OnDrop,
@@ -382,7 +388,7 @@ func (l *Log) Append(op MutationOp, ts hlc.Timestamp, stampers ...SeqStamper) (E
 		}
 	}
 	entry := Entry{Seq: seq, HLC: ts, Op: op}
-	reference, err := l.writeForRing(l.wal, entry)
+	reference, err := l.writeForRing(l.wal, entry, l.retentionPlanner(entry.Seq))
 	if err != nil {
 		if !definitelyAborted(err) {
 			l.legacyWALUncertain = true

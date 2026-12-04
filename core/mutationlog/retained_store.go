@@ -1,40 +1,89 @@
 package mutationlog
 
-import "math"
+import (
+	"errors"
+	"math"
+)
+
+// RetentionPlan binds the previous and next logical first retained positions.
+// An empty previous suffix has PreviousFirst equal to the new entry position.
+type RetentionPlan struct {
+	PreviousFirst, First uint64
+}
+
+// RetentionPlanner selects the exact suffix for an encoded row before the
+// store writes it. It borrows the Log mutex and may run synchronously only
+// inside that entry's write callback. Replanning the same width is stable.
+type RetentionPlanner func(rowBytes uint64) (RetentionPlan, error)
+
+var errRetainedStorageSize = errors.New("mutationlog: invalid retained storage row size")
 
 // RetainedStore shares the application's WAL commit. WriteReference writes
 // through the supplied WAL and returns the immutable identity from that commit.
+// It co-publishes the planned floor when maintaining durable retention.
 // CheckReference checks the entry against this result before ring publication.
 // It panics if the committed identity differs. During recovery both arguments
 // contain the verified reference. Pin samples the durable cut under the Log mutex.
 // An immutable reference may implement RetainedStorageBytes() uint64 to
 // account for its durable row in the selected suffix.
 type RetainedStore interface {
-	WriteReference(WAL, Entry) (MutationOp, error)
+	WriteReference(WAL, Entry, RetentionPlanner) (MutationOp, error)
 	CheckReference(Entry, MutationOp)
 	Pin() (RetainedReader, error)
 }
 
-func (l *Log) writeForRing(wal WAL, entry Entry) (MutationOp, error) {
+func (l *Log) writeForRing(wal WAL, entry Entry, plan RetentionPlanner) (MutationOp, error) {
 	if l.retained != nil {
-		return l.retained.WriteReference(wal, entry)
+		return l.retained.WriteReference(wal, entry, plan)
 	}
 	return nil, wal.Write(entry)
+}
+
+func (l *Log) retentionPlanner(seq uint64) RetentionPlanner {
+	return func(bytes uint64) (RetentionPlan, error) {
+		plan, _, err := l.planRetentionLocked(seq, bytes)
+		return plan, err
+	}
+}
+
+func (l *Log) planRetentionLocked(seq, bytes uint64) (RetentionPlan, uint64, error) {
+	plan := RetentionPlan{PreviousFirst: seq, First: seq}
+	if l.size != 0 {
+		plan.PreviousFirst, plan.First = l.firstSeq, l.firstSeq
+	}
+	if l.storageLimit != 0 && (bytes == 0 || bytes > l.storageLimit) {
+		return plan, 0, errRetainedStorageSize
+	}
+	remaining := l.retainedBytes
+	for drop := 0; drop < l.size; drop++ {
+		if l.size-drop < l.capacity && (l.storageLimit == 0 || remaining <= l.storageLimit-bytes) {
+			break
+		}
+		remaining -= retainedStorageBytes(l.ring[(l.head+drop)%l.capacity].Op)
+		plan.First++
+	}
+	if bytes > math.MaxUint64-remaining {
+		return plan, 0, errRetainedStorageSize
+	}
+	return plan, remaining + bytes, nil
 }
 
 func (l *Log) storeCommittedLocked(entry Entry, reference MutationOp) {
 	if l.retained != nil {
 		l.retained.CheckReference(entry, reference)
 		entry.Op = reference
-		total := l.retainedBytes
-		if l.size == l.capacity {
-			total -= retainedStorageBytes(l.ring[l.head].Op)
+		plan, total, err := l.planRetentionLocked(entry.Seq, retainedStorageBytes(reference))
+		if err != nil {
+			panic(err)
 		}
-		bytes := retainedStorageBytes(reference)
-		if bytes > math.MaxUint64-total {
-			panic("mutationlog: retained storage bytes overflow")
+		drop := int(plan.First - plan.PreviousFirst)
+		for range drop {
+			l.ring[l.head] = Entry{}
+			l.head = (l.head + 1) % l.capacity
 		}
-		l.retainedBytes = total + bytes
+		l.size -= drop
+		l.evicted += uint64(drop)
+		l.firstSeq, l.retainedBytes = plan.First, total
 	}
 	l.storeLocked(entry)
 }

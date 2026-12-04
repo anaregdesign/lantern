@@ -110,21 +110,25 @@ func TestDispatcherBufferBackpressuresWithoutLosingOwnedTailOrder(t *testing.T) 
 
 type testRingReferenceStore struct{ RetainedStore }
 
+type testSizedRingReferenceStore struct{ testRingReferenceStore }
+
 type testRingReference uint64
 
 func (r testRingReference) RetainedStorageBytes() uint64 { return 2 * uint64(r) }
 
-func (testRingReferenceStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
+func (testRingReferenceStore) WriteReference(wal WAL, entry Entry, _ RetentionPlanner) (MutationOp, error) {
 	return entry.Seq, wal.Write(entry)
 }
 
-func (testRingReferenceStore) CheckReference(Entry, MutationOp) {}
-
-type testSizedRingReferenceStore struct{ testRingReferenceStore }
-
-func (testSizedRingReferenceStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
-	return testRingReference(entry.Seq), wal.Write(entry)
+func (testSizedRingReferenceStore) WriteReference(wal WAL, entry Entry, plan RetentionPlanner) (MutationOp, error) {
+	ref := testRingReference(entry.Seq)
+	if _, err := plan(ref.RetainedStorageBytes()); err != nil {
+		return nil, &DefiniteWALAbort{Cause: err}
+	}
+	return ref, wal.Write(entry)
 }
+
+func (testRingReferenceStore) CheckReference(Entry, MutationOp) {}
 
 func TestRetainedReferencesBorrowWrappedRingWithoutPin(t *testing.T) {
 	// Pin is unavailable. Admission only needs the published ring references.
@@ -157,6 +161,26 @@ func TestRetainedReferencesBorrowWrappedRingWithoutPin(t *testing.T) {
 	}
 	if got := l.RetainedStorageBytes(); got != 0 {
 		t.Fatalf("boundary left %d retained bytes", got)
+	}
+}
+
+func TestRetainedStorageLimitFitsLongestSuffix(t *testing.T) {
+	l := New(Options{Capacity: 8, Retained: testSizedRingReferenceStore{}, RetainedStorageByteLimit: 10})
+	t.Cleanup(func() { _ = l.Close() })
+	for i, want := range []struct{ first, bytes uint64 }{{1, 2}, {1, 6}, {2, 10}, {4, 8}, {5, 10}} {
+		if _, err := l.Append(i, ts(int64(i))); err != nil {
+			t.Fatal(err)
+		}
+		first, _ := l.FirstSeq()
+		if got := l.RetainedStorageBytes(); got != want.bytes || first != want.first {
+			t.Fatalf("position %d: floor %d charge %d, want %+v", i+1, first, got, want)
+		}
+	}
+	if _, err := l.Append("oversized", ts(6)); !errors.Is(err, errRetainedStorageSize) {
+		t.Fatalf("oversized row = %v", err)
+	}
+	if last, _ := l.LastSeq(); last != 5 || l.RetainedStorageBytes() != 10 || l.Evicted() != 4 {
+		t.Fatal("definite refusal moved the committed suffix")
 	}
 }
 

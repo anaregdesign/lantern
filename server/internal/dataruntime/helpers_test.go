@@ -253,7 +253,12 @@ func assertPublishedRelayStorageBytes(t *testing.T, rt *ServingRuntime) uint64 {
 	t.Helper()
 	var expected uint64
 	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
+		cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		_, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
+		lo := tarpEntryKey(view.Generation, cut.first)
 		for row, err := range view.Snapshot.ScanRange(t.Context(), lo, hi) {
 			if err != nil {
 				return err

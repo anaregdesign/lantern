@@ -318,11 +318,11 @@ func (s *Executor) commitStagedMutationLocked(
 			return classifyPublication(openErr), openErr
 		}
 		defer func() { attempt.finish(err) }()
-		write := func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+		write := func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 			if wal != relay || rows == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return relay.writeWithApplyWindow(entry, rows, window, &attempt.prepared, scratchBytes)
+			return relay.writeWithApplyWindow(entry, rows, window, &attempt.prepared, scratchBytes, plan)
 		}
 		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))
 	}

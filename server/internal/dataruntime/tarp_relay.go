@@ -54,6 +54,7 @@ type tarpRelay struct {
 	stage               TarpGraphStager
 	namespace           string
 	capacity            uint64
+	retainedByteLimit   uint64
 }
 
 type tarpRelayCut struct {
@@ -199,19 +200,19 @@ func (r *tarpRelay) Write(entry mutationlog.Entry) error {
 	return err
 }
 
-func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 	if wal != r {
 		return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("relay reference requires its Tarp WAL owner")}
 	}
-	return r.write(entry, nil)
+	return r.writeWithApplyWindow(entry, nil, nil, nil, 0, plan)
 }
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
-	return r.writeWithApplyWindow(entry, staged, nil, nil, 0)
+	return r.writeWithApplyWindow(entry, staged, nil, nil, 0, nil)
 }
 
 func (r *tarpRelay) writeWithApplyWindow(
-	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins, scratchBytes uint64,
+	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins, scratchBytes uint64, plan mutationlog.RetentionPlanner,
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
@@ -266,6 +267,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 	}
 	if fault := r.replayReadFault.Load(); fault != nil {
 		return nil, *fault
+	}
+	if plan == nil && r.retainedByteLimit != 0 {
+		return nil, abort(errors.New("byte-bounded relay requires the published suffix planner"))
 	}
 	record, err := encodeRelayRecord(entry.Op, sha256.Size)
 	if err != nil {
@@ -366,6 +370,25 @@ func (r *tarpRelay) writeWithApplyWindow(
 		if cut.last == math.MaxUint64 || entry.Seq != cut.last+1 {
 			return errors.New("noncontiguous local Tarp relay position")
 		}
+		key := tarpEntryKey(gen, entry.Seq)
+		rowBytes := relayRecordBytes(key, record)
+		nextFirst := cut.first
+		if plan != nil {
+			retention, err := plan(rowBytes)
+			if err != nil {
+				return err
+			}
+			if retention.PreviousFirst != cut.first || retention.First < cut.first || retention.First > entry.Seq {
+				return errors.New("retained suffix differs from the Tarp relay cut")
+			}
+			nextFirst = retention.First
+		} else if entry.Seq-cut.first+1 > r.capacity {
+			nextFirst++
+		}
+		physicalFirst, err := readRelayPhysicalFirst(context.Background(), snap, gen, cut.first)
+		if err != nil {
+			return err
+		}
 		acknowledged := r.acknowledgedOrigins.Load()
 		if acknowledged == nil || acknowledged.tarpOriginWitness != cut.originWitness() {
 			return errInvalidTarpOriginProof
@@ -451,17 +474,12 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		cut.originProof = originPath.stage(batch, gen, id, encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
-		key := tarpEntryKey(gen, entry.Seq)
 		batch.Put(key, record)
 		cut.digest = publication
-		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: relayRecordBytes(key, record)}
+		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: rowBytes}
 		cut.last = entry.Seq
-		if cut.last-cut.first+1 > r.capacity {
-			// Normal writes drop one row. A lowered runtime limit was already
-			// applied in bounded chunks at startup.
-			batch.Delete(tarpEntryKey(gen, cut.first))
-			cut.first++
-		}
+		stageRelayReclaim(gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
 		return nil

@@ -83,6 +83,7 @@ var (
 	MaxVertices                     = setting[int]("LANTERN_MAX_VERTICES", 0, (*Reader).Int)
 	MetricsAddr                     = setting[string]("LANTERN_METRICS_ADDR", ":9090", (*Reader).String)
 	MutationLogCapacity             = setting[int]("LANTERN_MUTATION_LOG_CAPACITY", 100_000, (*Reader).Int)
+	MutationLogRetainedBytes        = setting[int]("LANTERN_MUTATION_LOG_RETAINED_BYTES", 0, (*Reader).Int)
 	MutationLogSubscriberBuffer     = setting[int]("LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER", 512, (*Reader).Int)
 	MutexProfileFraction            = setting[int]("LANTERN_MUTEX_PROFILE_FRACTION", 0, (*Reader).Int)
 	NodeID                          = setting[string]("LANTERN_NODE_ID", "", (*Reader).String)
@@ -290,6 +291,7 @@ var descriptions = map[string]string{
 	SearchCompactionMinRetired.Key(): "Minimum retired term/ordinal slots before ratio-triggered compaction.",
 
 	MutationLogCapacity.Key():             "Replication mutation-log ring capacity in entries; size for peak_cluster_rps x retention_seconds.",
+	MutationLogRetainedBytes.Key():        "Logical key and value byte cap for the selected durable relay suffix. Zero uses only the entry limit. Positive values must be at least 33 MiB.",
 	MutationLogSubscriberBuffer.Key():     "Per-subscriber outbound channel depth; a subscriber that falls further behind is gapped.",
 	GraphSnapshotSpoolDir.Key():           "Canonical resolved absolute path to a pre-existing private 0700 directory owned by the server identity for graph-only Snapshot staging; symlink components are rejected. Required with the private peer plane in graph-only mode; configure a dedicated spool path. Pump and anti-entropy share one installer; each attempt takes the directory owner lease.",
 	GraphSnapshotSpoolMaxDiskBytes.Key():  "Positive logical disk budget for graph-only Snapshot frame, index, sort and merge files, charged in 4096-byte extents plus 4096 bytes per file including the owner lease. Required with the spool directory; zero/empty settings disable staging only when graph-only HA is disabled. Staged data remains invisible until the active Tarp generation changes.",

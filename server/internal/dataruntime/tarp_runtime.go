@@ -49,7 +49,7 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	}
 	// Trimming application records advances the selected revision without
 	// changing the certified Graph. Finish the private Graph handoff first.
-	if err = r.tarp.trimRelay(ctx); err != nil {
+	if err = r.tarp.trimRelay(ctx, r.log); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
 	ready = true
@@ -64,6 +64,9 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		return nil, err
 	}
 	capacity := opts.EffectiveCapacity()
+	if opts.RetainedStorageByteLimit != 0 && opts.RetainedStorageByteLimit < tarpstorage.GraphMaxRecordBytes {
+		return nil, fmt.Errorf("relay retained storage byte limit must accommodate a %d-byte Graph record", tarpstorage.GraphMaxRecordBytes)
+	}
 	if uint64(capacity) > math.MaxUint64/tarpstorage.GraphMaxRecordBytes {
 		return nil, errors.New("relay capacity overflows retained storage bytes")
 	}
@@ -80,7 +83,8 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
-		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
+		capacity: uint64(capacity), retainedByteLimit: opts.RetainedStorageByteLimit,
+		receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
 		publicLiveQueues: publicQueues, peerLiveQueues: peerQueues, relayDeliveryBudget: newRelayDeliveryBudget()}
 	opts.WAL = relay
 	opts.Retained = relay
@@ -308,9 +312,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	}
 	origins := restored.origins.m
 	var unmatchedRelayOrigins uint64
+	physicalFirst, err := readRelayPhysicalFirst(ctx, view.Snapshot, view.Generation, cut.first)
+	if err != nil {
+		return tarpRelayStartup{}, err
+	}
 	scanRelay := func(add func([]byte) error) error {
 		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
-		pos := cut.first - 1
+		pos := physicalFirst - 1
 		var digest [32]byte
 		for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
 			if scanErr != nil {
@@ -320,10 +328,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				return errors.New("invalid or noncontiguous Tarp relay entry")
 			}
 			pos++
-			if pos != cut.first && !bytes.Equal(digest[:], item.Value[:32]) {
+			if pos != physicalFirst && !bytes.Equal(digest[:], item.Value[:32]) {
 				return errors.New("relay history chain differs")
 			}
 			digest = tarpEntryDigest([32]byte(item.Value[:32]), pos, item.Value[32:])
+			if pos < cut.first {
+				continue
+			}
 			op, err := decodeReceiptWALUnion(item.Value[32:])
 			if err != nil {
 				return err
@@ -370,7 +381,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				}
 			}
 		}
-		if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
+		if pos != cut.last || (physicalFirst <= cut.last && digest != cut.digest) {
 			return errors.New("relay tip differs from manifest")
 		}
 		return nil
@@ -491,40 +502,6 @@ func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView
 	return check()
 }
 
-// Trim only after the entire startup cut passes graph, relay and receipt
-// validation. Failed validation never discards an existing relay suffix.
-func (r *tarpRelay) trimRelay(ctx context.Context) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		done := false
-		err := r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
-			cut, err := r.readCut(snap, gen)
-			if err != nil {
-				return err
-			}
-			count := cut.last - (cut.first - 1)
-			if count <= r.capacity {
-				done = true
-				return nil
-			}
-			drop := min(count-r.capacity, 1024)
-			end := cut.first + drop
-			for seq := cut.first; seq < end; seq++ {
-				b.Delete(tarpEntryKey(gen, seq))
-			}
-			cut.first = end
-			b.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
-			done = count-drop <= r.capacity
-			return ctx.Err()
-		})
-		if err != nil || done {
-			return err
-		}
-	}
-}
-
 // The historical Append path may retry an uncertain WAL append. A Tarp write
 // is immediately durable or indeterminate and may never reuse its sequence
 // until the persisted cut has been reopened and reconciled.
@@ -548,11 +525,11 @@ func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) (
 			panic(recovered)
 		}
 	}()
-	_, err = s.log.CommitPrepared(op, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+	_, err = s.log.CommitPrepared(op, ts, func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 		if wal != relay {
 			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("graph publication requires the serving Tarp owner")}
 		}
-		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared, 0)
+		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared, 0, plan)
 	}, nil)
 	if stagedPublicationRequiresRecovery(err) {
 		s.markReceiptCommitFaultLocked()

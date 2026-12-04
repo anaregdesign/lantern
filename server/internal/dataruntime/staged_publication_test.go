@@ -321,7 +321,7 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 // CheckReference runs after a successful write and before installing the ring entry.
 type interruptedRing struct{ cause error }
 
-func (r interruptedRing) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+func (r interruptedRing) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry, _ mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 	return nil, wal.Write(entry)
 }
 
