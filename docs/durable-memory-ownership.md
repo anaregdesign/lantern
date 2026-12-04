@@ -46,6 +46,12 @@ The application LRU can share typed eviction, cost accounting and metrics. Each 
 
 GraphStore admits one managed Snapshot generation at a time, including an abandoned candidate recovered after reopen. Its existing generation marker owns reclamation in bounded row-deletion batches. A retry can advance one batch before deferring admission. The selected Graph, replay scratch, foreground repair and pinned retired generations follow their own lifetimes. The managed Snapshot limit counts indexed candidates. Physical file size and time to reuse depend on Tarp reclamation, compaction and the release of reader pins.
 
+Graph Backup discovery keeps one candidate when it needs the newest point.
+Finite retention seals the canonical IDs from one directory scan in fixed-size
+sort runs. The owned attempt holds those keys through publication and cleanup,
+and releases its scratch on exit. Each deletion verifies the point and syncs
+the destination directory before advancing in descending ID order.
+
 ## Responsibility and dependency map
 
 | Module and normal entry point | Current dependency and owner | Migration boundary |
