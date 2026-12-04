@@ -226,6 +226,9 @@ func TestLogPolicyNativePartialPreparationCannotBlockRevocation(t *testing.T) {
 	if lineage != 2 {
 		t.Fatal("revocation did not advance lineage", lineage)
 	}
+	// Status resolves a stale operation against the revocation. Join the
+	// authenticated revocation prefix before asking peers to decide its rejection.
+	authorityTestConvergeContext(t, revokeCtx, owners)
 
 	// Resolve the original in one independent status window. Hold the drive
 	// slot for the first lookup to exercise the transient scheduling refusal.
