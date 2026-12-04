@@ -1649,14 +1649,27 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) 
 	})
 }
 
+type snapshotSeedPinContext struct {
+	context.Context
+	onCheck func()
+}
+
+func (c snapshotSeedPinContext) Err() error {
+	c.onCheck()
+	return c.Context.Err()
+}
+
 func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		floor  bool
-		drifts int
+		name        string
+		floor       bool
+		missInitial bool
+		drifts      int
 	}{
 		{name: "Edge floor recaptured", floor: true, drifts: 1},
 		{name: "Edge floor refuses second drift", floor: true, drifts: 2},
+		{name: "Edge floor recaptured after initial proof misses", floor: true, missInitial: true, drifts: 1},
+		{name: "Edge floor refuses drift after initial proof misses", floor: true, missInitial: true, drifts: 2},
 		{name: "finite Vertex recaptured", drifts: 1},
 		{name: "finite Vertex refuses second drift", drifts: 2},
 	} {
@@ -1714,7 +1727,7 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 			receiver.publicationClock = func() time.Time {
 				if receiver.publicationWaiting.count("snapshot") != 0 && drifts < tc.drifts {
 					samples++
-					if samples%2 == 1 {
+					if samples%2 == 1 && (!tc.missInitial || samples > 2) {
 						advanceSnapshotTestServiceRevision(t, db)
 						drifts++
 					}
@@ -1725,18 +1738,36 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 			if err := os.Chmod(scratch, 0700); err != nil {
 				t.Fatal(err)
 			}
+			var rebuilds int
+			if tc.missInitial {
+				receiver.WithLogger(slog.New(selectedGraphOnlySnapshotTestHandler{
+					Handler: slog.Default().Handler(), selected: func() { rebuilds++ },
+				}))
+			}
 			probe := &initialSnapshotTargetProbe{Executor: receiver}
 			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
 				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 1 << 20, MaxFrameBytes: 64 << 10})
+			installCtx := ctx
+			if tc.missInitial {
+				pins := db.StorageObservation().GraphReadViews
+				installCtx = snapshotSeedPinContext{Context: ctx, onCheck: func() {
+					// The first new pin belongs to the cold census. Advance the
+					// active cut before it can certify that pinned revision.
+					if drifts == 0 && db.StorageObservation().GraphReadViews > pins {
+						advanceSnapshotTestServiceRevision(t, db)
+						drifts++
+					}
+				}}
+			}
 			install := func() (replication.SnapshotInstallResult, error) {
-				return installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+				return installer.Install(installCtx, &initialSnapshotTestStream{frames: sink.frames})
 			}
 			outcome, err := install()
 			if drifts != tc.drifts {
 				t.Fatalf("advanced %d healthy cuts, want %d", drifts, tc.drifts)
 			}
 			if tc.drifts == 2 {
-				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || receiver.SnapshotRepairRequired() ||
+				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || rebuilds != 0 || receiver.SnapshotRepairRequired() ||
 					db.CommittedRevision() != old.Revision+2 || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
 					t.Fatalf("second stale reservation was not a temporary refusal: %+v/%v", outcome, err)
 				}
@@ -1748,6 +1779,9 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 			if err != nil || !probe.installed || outcome.Graph != want ||
 				receiver.SnapshotRepairRequired() || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 1 {
 				t.Fatalf("never selected the sealed body on its certified cut: direct=%t %+v/%v", probe.installed, outcome, err)
+			}
+			if tc.missInitial && rebuilds != 1 {
+				t.Fatalf("expected exactly one selected storage rebuild after a missing certificate, got %d", rebuilds)
 			}
 			rows, err := diskRows()
 			if err != nil {

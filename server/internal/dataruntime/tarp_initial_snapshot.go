@@ -278,10 +278,12 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
+	// A healthy publication can move the active cut while the first census
+	// is pinned, leaving the attempt without a preliminary certificate.
+	// The certified profile recaptures once in either case.
 	initial.recaptureSeed = initial.seededMerge &&
 		header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
-		header.GetNamespaceFormat() != "" && initial.coldBase != nil &&
-		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
+		header.GetNamespaceFormat() != "" && s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
 	if len(initial.pendingAdds) != 0 {
 		if initial.coldBase == nil {
 			return false, nil, publicationGapError()
