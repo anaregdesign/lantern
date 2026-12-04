@@ -105,7 +105,9 @@ type DB struct {
 	edgeFloorReplay      uint64
 	edgeFloorReplayPin   *ReadView
 
-	snapshotGeneration uint64 // live or abandoned managed Snapshot reservation, guarded by mu
+	// Live or abandoned managed Snapshot reservation. Writes hold mu after
+	// open. Storage observations load it without entering the writer gate.
+	snapshotGeneration atomic.Uint64
 }
 
 type generationReadPins struct {
@@ -221,12 +223,12 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	rowRunLevels := bits.Len(uint(tarp.MaxStagedApplyEntries))
 	db := &DB{
 		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head,
-		snapshotGeneration:     snapshotGeneration,
 		rowRunFiles:            rowrun.NewWorkspace(rowRunLevels, uint64(rowRunLevels)+4),
 		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
 		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),
 	}
 	db.revision.Store(head.revision)
+	db.snapshotGeneration.Store(snapshotGeneration)
 	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
 	}
@@ -242,6 +244,9 @@ func (db *DB) Directory() string { return db.planDir }
 // StorageObservation returns the Tarp accounting for this Graph handle.
 func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
+	if db.snapshotGeneration.Load() != 0 {
+		observation.GraphSnapshotGenerationReservations = 1
+	}
 	rowRuns := db.rowRunFiles.Observe()
 	observation.GraphRowRunOpenFiles = rowRuns.OpenFiles
 	observation.GraphRowRunEncodedBytes = rowRuns.EncodedBytes

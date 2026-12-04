@@ -232,6 +232,7 @@ health metrics to track readiness.
 | `lantern_tarp_graph_retired_read_views` / `lantern_tarp_graph_retired_pinned_generations` | gauge | Open GraphStore read views and distinct pinned physical generations older than the last acknowledged selection. Counts update on selection and view release, even before reclamation runs. |
 | `lantern_tarp_graph_retired_query_read_views` | gauge | The ordinary point, scan, and count views on physical generations older than the acknowledged selection. |
 | `lantern_tarp_graph_oldest_retired_pin_age_seconds` | gauge | Seconds since the oldest continuously pinned retired graph generation acquired its first view. Zero when no retired generation is pinned. |
+| `lantern_tarp_graph_snapshot_generation_reservations` | gauge | Acknowledged occupancy of the logical GraphStore Snapshot generation slot. It is 1 during staging and after abandonment until logical reclamation completes, including across restart. Successful selection releases the slot. |
 | `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
 
 Each scrape reads one engine snapshot and the latest cleaner observation per

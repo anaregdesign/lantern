@@ -24,7 +24,8 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 			Engine:                         tarp.Stats{ValueCache: tarp.ValueCacheStats{UsedBytes: 789, Hits: 5}},
 			GraphOldestPinnedGenerationAge: 1500 * time.Millisecond,
 			GraphRetiredReadViews:          2, GraphRetiredPinnedGenerations: 1, GraphOldestRetiredPinAge: 1250 * time.Millisecond,
-			GraphRowRunOpenFiles: 2, GraphRowRunEncodedBytes: 120, GraphRowRunPeakOpenFiles: 4, GraphRowRunPeakEncodedBytes: 321,
+			GraphSnapshotGenerationReservations: 1,
+			GraphRowRunOpenFiles:                2, GraphRowRunEncodedBytes: 120, GraphRowRunPeakOpenFiles: 4, GraphRowRunPeakEncodedBytes: 321,
 		}, tarpstorage.Observation{}
 	})
 	families, err := reg.Gather()
@@ -65,6 +66,7 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		"lantern_tarp_graph_retired_query_read_views/graph":             1,
 		"lantern_tarp_graph_retired_pinned_generations/graph":           1,
 		"lantern_tarp_graph_oldest_retired_pin_age_seconds/graph":       1.25,
+		"lantern_tarp_graph_snapshot_generation_reservations/graph":     1,
 		"lantern_tarp_graph_row_run_open_files/graph":                   2,
 		"lantern_tarp_graph_row_run_encoded_bytes/graph":                120,
 		"lantern_tarp_graph_row_run_peak_open_files/graph":              4,
@@ -97,11 +99,12 @@ func TestTarpStorageCollectorUsesEachStoreDataAndCleanerSample(t *testing.T) {
 		t.Fatalf("samples=%d, err=%v", samples, err)
 	}
 	want := map[string]map[string]float64{
-		"lantern_tarp_obsolete_put_bytes":         {"graph": 41, "search": 51},
-		"lantern_tarp_tombstone_bytes":            {"graph": 42, "search": 52},
-		"lantern_tarp_pending_reclaim_data_bytes": {"graph": 43, "search": 53},
-		"lantern_tarp_pinned_reclaim_data_bytes":  {"graph": 44, "search": 54},
-		"lantern_tarp_pinned_retired_data_bytes":  {"graph": 45, "search": 55},
+		"lantern_tarp_obsolete_put_bytes":                     {"graph": 41, "search": 51},
+		"lantern_tarp_tombstone_bytes":                        {"graph": 42, "search": 52},
+		"lantern_tarp_pending_reclaim_data_bytes":             {"graph": 43, "search": 53},
+		"lantern_tarp_pinned_reclaim_data_bytes":              {"graph": 44, "search": 54},
+		"lantern_tarp_pinned_retired_data_bytes":              {"graph": 45, "search": 55},
+		"lantern_tarp_graph_snapshot_generation_reservations": {"graph": 0},
 	}
 	for _, family := range families {
 		expected, ok := want[family.GetName()]
