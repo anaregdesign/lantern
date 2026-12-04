@@ -12,8 +12,8 @@ import (
 // changed before the write. The caller must abort rather than retain it.
 var ErrStoredEdgeResetPreimage = errors.New("graphcache: stored Edge reset preimage changed")
 
-// EdgeResetTransaction holds the final effects of an ordered Put batch.
-// It keeps a bounded plan while StoreRows streams the committed Sources.
+// EdgeResetTransaction holds the final effects of an ordered Put batch or
+// a point Delete over retained Add owners. StoreRows streams committed Sources.
 // The caller owns the serving publication cut until Commit or Abort.
 type EdgeResetTransaction[S comparable, T any] struct {
 	cache    *GraphCache[S, T]
@@ -24,7 +24,8 @@ type EdgeResetTransaction[S comparable, T any] struct {
 	stagedMutationLifecycle
 }
 
-// Result returns detached decisions in request order.
+// Result returns detached Put decisions in request order. Point Deletes are
+// admitted as a whole and have no Put decisions.
 func (tx *EdgeResetTransaction[S, T]) Result() []PutOutcome {
 	return append([]PutOutcome(nil), tx.outcomes...)
 }

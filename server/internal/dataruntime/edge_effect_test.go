@@ -2080,27 +2080,58 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 			if !errors.Is(err, reject) || service.LocalSeq(addOrigin) != 0 {
 				t.Fatalf("original Add = %v, progress %d", err, service.LocalSeq(addOrigin))
 			}
-			if !tc.reopen {
+			addRecord := pendingEdgeRelayRecord(t, service, addOrigin)
+			putEffect, err := newOwnedGraphPutEffectEnvelope(put, []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			putRecord, err := encodeRelayRecord(putEffect, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var priorRelay uint64
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				witness, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+				priorRelay = witness.LocalSeq
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			applyPut := func(initial bool, failure error) error {
+				t.Helper()
 				stage := rt.tarp.stage
+				called := false
 				rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 					keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 				) error {
-					if owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex]); !ok || len(owners) != 1 {
-						t.Fatalf("delayed Put writer = %T", writer)
+					if initial {
+						tx, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
+						if !ok || !slices.Equal(tx.Result(), []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive}) {
+							t.Fatalf("fresh delayed Put writer = %T, want staged live Reset", writer)
+						}
+					} else if owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex]); !ok || len(owners) != 1 {
+						t.Fatalf("retained delayed Put writer = %T, want one exact Reset owner", writer)
 					}
+					called = true
 					if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
-						t.Fatalf("exact Put row planner: %v", err)
+						return err
 					}
-					return reject
+					return failure
 				}
+				defer func() { rt.tarp.stage = stage }()
 				err := service.ApplyMutation(ctx, put)
-				rt.tarp.stage = stage
+				if !called {
+					t.Fatalf("delayed Put bypassed the selected writer: %v", err)
+				}
+				return err
+			}
+			if !tc.reopen {
+				err := applyPut(true, reject)
 				if !errors.Is(err, reject) || service.LocalSeq(putOrigin) != 0 {
 					t.Fatalf("original Put = %v, progress %d", err, service.LocalSeq(putOrigin))
 				}
-				pending := service.pendingMutations[putOrigin][1].walOp.(*graphPutEffectEnvelope)
-				if len(pending.Accepted) != 1 || pending.Accepted[0] != (graphPutAcceptedEffect{Index: 1, Kind: graphPutEffectLive}) {
-					t.Fatalf("retained Put acceptance = %+v", pending.Accepted)
+				if got := pendingEdgeRelayRecord(t, service, putOrigin); !bytes.Equal(got, putRecord) {
+					t.Fatal("retained Put changed its wire slot or acceptance")
 				}
 			}
 			rows, err := graphstorage.Rows()
@@ -2134,7 +2165,7 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 					t.Fatalf("unscoped Put against remaining owner = %v", err)
 				}
 			}
-			if err := service.ApplyMutation(ctx, put); err != nil || service.LocalSeq(putOrigin) != 1 {
+			if err := applyPut(tc.reopen, nil); err != nil || service.LocalSeq(putOrigin) != 1 {
 				t.Fatalf("owned Put = %v, progress %d", err, service.LocalSeq(putOrigin))
 			}
 			check(5, tc.addFirst && !tc.masksAdd)
@@ -2155,7 +2186,19 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 			if err := rt.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_, service = newStagedGraphFirstVertexRuntime(t, directory)
+			rt, service = newStagedGraphFirstVertexRuntime(t, directory)
+			ordered := [2][]byte{putRecord, addRecord}
+			if tc.addFirst {
+				ordered = [2][]byte{addRecord, putRecord}
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				for i, want := range ordered {
+					assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, priorRelay+uint64(i)+1, want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			got, err := service.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
 			want := float32(12)
 			if tc.masksAdd {
@@ -2165,6 +2208,27 @@ func TestGraphOnlyDelayedPutAndAddRepairIndependently(t *testing.T) {
 				t.Fatalf("reopened Edge = %v, %v, want weight %g", got, err, want)
 			}
 		})
+	}
+}
+
+func pendingEdgeRelayRecord(t *testing.T, service *Executor, origin hlc.NodeID) []byte {
+	t.Helper()
+	pending := service.pendingMutations[origin][1]
+	if pending == nil || !pending.applied || pending.walOp == nil {
+		t.Fatalf("Origin %x did not retain the original accepted effect", origin)
+	}
+	raw, err := encodeRelayRecord(pending.walOp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func assertSelectedEdgeRelayRecord(t *testing.T, snap *tarp.Snapshot, generation, seq uint64, want []byte) {
+	t.Helper()
+	raw, err := snap.Get(tarpEntryKey(generation, seq))
+	if err != nil || len(raw) <= sha256.Size || !bytes.Equal(raw[sha256.Size:], want) {
+		t.Fatalf("selected Relay entry %d changed the original accepted effect: %v", seq, err)
 	}
 }
 
@@ -2520,8 +2584,8 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 				}}}
 			stage := rt.tarp.stage
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-				if owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex]); !ok || len(owners) != 1 {
-					t.Fatal("masking Delete bypassed the scoped row owner")
+				if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
+					t.Fatalf("fresh masking Delete writer = %T, want staged Reset", writer)
 				}
 				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
 					return err
@@ -2538,14 +2602,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 			}
 			var wal [2][]byte
 			for i := range wal {
-				effect := s.pendingMutations[origins[i]][1]
-				if effect == nil || !effect.applied {
-					t.Fatalf("owner %d did not retain its accepted operation", i)
-				}
-				wal[i], err = encodeRelayRecord(effect.walOp, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
+				wal[i] = pendingEdgeRelayRecord(t, s, origins[i])
 			}
 
 			expiry := time.NewTimer(time.Until(deadline))
@@ -2594,10 +2651,7 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 						if err != nil {
 							return err
 						}
-						raw, err := snap.Get(tarpEntryKey(gen, cut.last))
-						if err != nil || len(raw) <= sha256.Size || !slices.Equal(raw[sha256.Size:], wal[last]) {
-							t.Fatalf("repaired owner %d changed original WAL bytes: %v", last, err)
-						}
+						assertSelectedEdgeRelayRecord(t, snap, gen, cut.last, wal[last])
 					}
 					return nil
 				}); err != nil {
@@ -2630,8 +2684,21 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 				checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept)
 				check(published, -1)
 			}
+			repairedDelete := false
+			repairStage := func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex]); !ok || len(owners) != 1 {
+					t.Fatalf("retained masking Delete writer = %T, want one exact Reset owner", writer)
+				}
+				repairedDelete = true
+				return stage(ctx, gen, snap, batch, keys, writer)
+			}
 			for _, i := range order {
-				if err := s.ApplyMutation(ctx, mutations[i]); err != nil {
+				if i == 1 {
+					rt.tarp.stage = repairStage
+				}
+				err := s.ApplyMutation(ctx, mutations[i])
+				rt.tarp.stage = stage
+				if err != nil {
 					t.Fatalf("repair owner %d after its D4 deadline: %v", i, err)
 				}
 				published[i] = true
@@ -2640,6 +2707,9 @@ func TestGraphOnlyMaskedAddAndDeleteRepairAfterD4Expiry(t *testing.T) {
 					checkDetachedEdgeThirdWrites(t, rt, s, key, original, deletion, kept)
 					check(published, -1)
 				}
+			}
+			if !repairedDelete {
+				t.Fatal("retained Delete bypassed the exact writer")
 			}
 			if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found {
 				t.Fatalf("old pinned Edge = present %t/%v", found, err)
@@ -2806,8 +2876,37 @@ func TestGraphOnlyDelayedBarrierAndDeleteOwnOnlyCommittedRows(t *testing.T) {
 					Edge: &pb.Edge{Tail: tail, Head: head, Weight: 99, Expiration: timestamppb.New(time.Unix(0, stamp).Add(-time.Second))},
 				}}}
 			}
+			stage := rt.tarp.stage
+			attempts := 0
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
+					t.Fatalf("fresh terminal peer writer = %T, want staged Reset", writer)
+				}
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				attempts++
+				if attempts == 1 {
+					return graphcache.ErrStoredEdgeResetPreimage
+				}
+				return nil
+			}
+			revision := rt.GraphStore().CommittedRevision()
+			err = service.ApplyMutation(ctx, reset)
+			queued := service.pendingMutations[owners[2]][1]
+			if !errors.Is(err, graphcache.ErrStoredEdgeResetPreimage) || attempts != 1 || queued == nil || queued.applied || queued.walOp != nil ||
+				service.LocalSeq(owners[2]) != 0 || service.publicationFaultCount != 1 || rt.GraphStore().CommittedRevision() != revision {
+				t.Fatalf("preimage failure did not leave only the original Add pending: %v, reset=%+v, attempts=%d", err, queued, attempts)
+			}
+			if weight, found := rt.graph.GetWeight(tail, head); !found || weight != 12 {
+				t.Fatalf("aborted terminal operation changed the applied Add weight: %g/%t", weight, found)
+			}
 			if err := service.ApplyMutation(ctx, reset); err != nil || service.LocalSeq(owners[2]) != 1 || service.LocalSeq(owners[0]) != 0 {
 				t.Fatalf("scoped reset = %v, reset and Add frontiers %d/%d", err, service.LocalSeq(owners[2]), service.LocalSeq(owners[0]))
+			}
+			rt.tarp.stage = stage
+			if attempts != 2 {
+				t.Fatalf("terminal retry did not stage a fresh plan: attempts=%d", attempts)
 			}
 			rows, err := graphstorage.Rows()
 			if err != nil {
@@ -3903,13 +4002,12 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets in
 	putFailure := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject the Put batch")}
 	writeStage := rt.tarp.stage
 	rt.tarp.stage = func(ctx context.Context, generation uint64, snap *tarp.Snapshot, writer graphstore.Writer, sk graphcache.StorageKeys[string], candidate graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		batch, ok := candidate.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex])
-		if !ok || len(batch) != 2 {
-			t.Fatal("Put batch did not use two scoped reset rows")
+		tx, ok := candidate.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
+		if !ok {
+			t.Fatalf("fresh peer Reset batch writer = %T, want staged Reset", candidate)
 		}
-		if !deleting && (!batch.TouchesProtectedEndpoints(func(key string) bool { return key == "a" }) ||
-			batch.TouchesProtectedEndpoints(func(key string) bool { return key == "c" })) {
-			t.Fatal("scoped reset did not restrict the Vertex proof to its live replacement")
+		if !deleting && !slices.Equal(tx.Result(), []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive, graphcache.PutOutcomeExpired}) {
+			t.Fatalf("ordered staged Put results = %v, want live then terminal", tx.Result())
 		}
 		if err := writeStage(ctx, generation, snap, writer, sk, candidate); err != nil {
 			return err
@@ -3921,6 +4019,8 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets in
 	if !errors.Is(err, putFailure) || service.LocalSeq(putOrigin) != 0 {
 		t.Fatalf("Put result = %v, frontier %d", err, service.LocalSeq(putOrigin))
 	}
+	resetRecord := pendingEdgeRelayRecord(t, service, putOrigin)
+	addRecord := pendingEdgeRelayRecord(t, service, addOrigin)
 	if pendingVertexDelete != nil {
 		implicitOrigin := hlc.NodeID{0x65}
 		implicitID := graphcache.ContribID{0x65}
@@ -3971,7 +4071,22 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets in
 		}
 	}
 	check(false, false)
-	if err := service.ApplyMutation(ctx, putBatch); err != nil || service.LocalSeq(putOrigin) != 1 || service.LocalSeq(addOrigin) != 0 {
+	repairedReset := false
+	rt.tarp.stage = func(ctx context.Context, generation uint64, snap *tarp.Snapshot, writer graphstore.Writer, sk graphcache.StorageKeys[string], candidate graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		owners, ok := candidate.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex])
+		if !ok || len(owners) != 2 {
+			t.Fatalf("retained peer Reset batch writer = %T, want two exact Reset owners", candidate)
+		}
+		if !deleting && (!owners.TouchesProtectedEndpoints(func(key string) bool { return key == "a" }) ||
+			owners.TouchesProtectedEndpoints(func(key string) bool { return key == "c" })) {
+			t.Fatal("scoped Reset did not restrict the Vertex proof to its live replacement")
+		}
+		repairedReset = true
+		return writeStage(ctx, generation, snap, writer, sk, candidate)
+	}
+	err = service.ApplyMutation(ctx, putBatch)
+	rt.tarp.stage = writeStage
+	if err != nil || !repairedReset || service.LocalSeq(putOrigin) != 1 || service.LocalSeq(addOrigin) != 0 {
 		t.Fatalf("Put repair = %v, frontiers %d/%d", err, service.LocalSeq(putOrigin), service.LocalSeq(addOrigin))
 	}
 	check(true, false)
@@ -3979,6 +4094,14 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets in
 		t.Fatalf("Add repair = %v, frontier %d", err, service.LocalSeq(addOrigin))
 	}
 	check(true, true)
+	var addRelaySeq uint64
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		witness, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		addRelaySeq = witness.LocalSeq
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if pendingVertexDelete != nil {
 		if err := service.ApplyMutation(ctx, pendingVertexDelete); err != nil || service.LocalSeq(declinedOrigin) != 1 {
 			t.Fatalf("disjoint Vertex owner could not repair after the reset: %v", err)
@@ -3989,6 +4112,13 @@ func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets in
 	}
 	rt, service = newStagedGraphFirstVertexRuntime(t, dir)
 	check(true, true)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, addRelaySeq-1, resetRecord)
+		assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, addRelaySeq, addRecord)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if service.LocalSeq(putOrigin) != 1 || service.LocalSeq(addOrigin) != 1 {
 		t.Fatalf("reopened frontiers = %d/%d", service.LocalSeq(putOrigin), service.LocalSeq(addOrigin))
 	}

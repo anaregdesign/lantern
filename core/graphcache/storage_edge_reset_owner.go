@@ -390,20 +390,6 @@ func (owners StoredEdgeResetBatch[S, T]) StoreRows(
 	return nil
 }
 
-func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
-	for _, owner := range owners {
-		owner.StoragePublished()
-	}
-}
-
-// StorageEdgeResetsPublished advances the Edge floor census and retires only
-// the floor edits of the resets written by this WAL operation.
-func (c *GraphCache[S, T]) StorageEdgeResetsPublished(previous, published graphstore.EdgeTombstoneWitness, owners StoredEdgeResetBatch[S, T]) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.storageEdgeResetsPublishedLocked(previous, published, owners)
-}
-
 // StorageRetainedEdgeResetsPublished acknowledges the selected floor,
 // topology and endpoint rows of an original retained WAL owner.
 func (c *GraphCache[S, T]) StorageRetainedEdgeResetsPublished(previous, published graphstore.EdgeTombstoneWitness, owners StoredEdgeResetBatch[S, T]) error {
@@ -527,38 +513,29 @@ func (c *GraphCache[S, T]) tryApplyStoredPeerEdgePut(
 	return plan.reader.reset, PutOutcomeExpired, nil
 }
 
-// TryApplyStoredEdgePutOverPending applies live and born-expired Puts to
-// distinct existing buckets when at least one has independently owned Adds.
-// All plans use one committed cut. A nil batch declines before application.
-func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPending(
-	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
-) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
-	return c.tryApplyStoredEdgePutOverPending(ctx, items, stamp, false)
-}
-
-// TryApplyStoredEdgePutOverPendingFromCommittedEndpoints uses the same
-// pinned cut for endpoint liveness and reset planning. The serving owner
-// must exclude concurrent graph writes and prove that no applied, unpublished
-// effect changes the relevant Vertex rows.
-func (c *GraphCache[S, T]) TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(
-	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
-) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
-	return c.tryApplyStoredEdgePutOverPending(ctx, items, stamp, true)
-}
-
-func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
+// BeginStoredPeerEdgePutsOverPending prepares live and nonterminal expired
+// Puts across distinct existing Edges with independently retained Adds.
+// The serving caller proves the pending owners under its publication cut.
+// A nil transaction declines the request without applying it.
+// committedEndpoints additionally proves that pending effects leave the
+// relevant Vertex rows unchanged, allowing reads from the selected cut.
+func (c *GraphCache[S, T]) BeginStoredPeerEdgePutsOverPending(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, committedEndpoints bool,
-) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
+) (*EdgeResetTransaction[S, T], error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.publicationGate.Lock()
-	defer c.publicationGate.Unlock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			c.releaseStagedEdges()
+		}
+	}()
 	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
-		return nil, nil, err
+		return nil, err
 	}
 	now := c.applicationTime()
 	var endpointPreimages map[S]storedEdgeEndpointBefore
@@ -568,7 +545,7 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 	}
 	if certifyEndpoints {
 		if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
-			return nil, nil, errors.Join(err, view.Close())
+			return nil, errors.Join(err, view.Close())
 		}
 	}
 	seen := make(map[EdgeKey[S]]struct{}, len(items))
@@ -577,10 +554,10 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 	for _, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		if item.DerivedAggregate {
-			return nil, nil, view.Close()
+			return nil, view.Close()
 		}
 		if _, duplicate := seen[key]; duplicate {
-			return nil, nil, view.Close()
+			return nil, view.Close()
 		}
 		seen[key] = struct{}{}
 		op := putWriteAt(item.Expiration, item.CausalBarrier, now)
@@ -588,15 +565,15 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 		if op == resetWrite {
 			live, err := c.storedResetEndpointsLive(ctx, view, key, now, endpointPreimages, certifyEndpoints)
 			if err != nil || !live {
-				return nil, nil, errors.Join(err, view.Close())
+				return nil, errors.Join(err, view.Close())
 			}
 			reset.hasReplacement = true
 			reset.replacement = weightValue{value: item.Weight, expiration: item.Expiration, hlc: stamp}
 		}
 		plan, err := c.planStoredEdgeResetOverPending(ctx, view, key, reset, op, now, time.Time{})
 		if err != nil || plan.reader == nil || plan.reader.reset.effect.removeHeader {
-			// Terminal D3 is owned only by the clean singleton lane.
-			return nil, nil, errors.Join(err, view.Close())
+			// A D3 reset over pending Adds must keep a committed Source.
+			return nil, errors.Join(err, view.Close())
 		}
 		if certifyEndpoints && op == resetWrite {
 			plan.reader.reset.protectedEndpoints = &[2]storedEdgeEndpointBefore{endpointPreimages[key.Tail], endpointPreimages[key.Head]}
@@ -605,19 +582,18 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 		plans = append(plans, plan)
 	}
 	if err := errors.Join(ctx.Err(), view.Close()); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if !hasPendingAdds {
-		return nil, nil, nil
+		return nil, nil
 	}
-	owners := make(StoredEdgeResetBatch[S, T], len(plans))
 	outcomes := make([]PutOutcome, len(plans))
 	for i, plan := range plans {
-		c.applyStoredEdgeResetPlan(plan, false)
-		owners[i] = plan.reader.reset
 		outcomes[i] = plan.effect.putOutcome()
 	}
-	return owners, outcomes, nil
+	tx := c.newPendingEdgeResetTransaction(plans, outcomes)
+	transferred = true
+	return tx, nil
 }
 
 func (c *GraphCache[S, T]) storedResetEndpointsLive(
@@ -666,20 +642,23 @@ func (c *GraphCache[S, T]) readStoredResetEndpoint(
 	return storedEdgeEndpointBefore{meta: meta, present: present}, err
 }
 
-// TryApplyStoredEdgeDeleteOverPending applies delayed Deletes to distinct
-// existing buckets with live D4. A terminal Delete removes the header only
-// if it masks all of the committed and pending Sources. A nonnil batch
-// means every Delete was accepted under the caller's serving cut.
-func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
+// BeginStoredPeerEdgeDeletesOverPending prepares point Deletes with live D4.
+// A terminal Delete is eligible only when it masks all committed and pending
+// Sources. A nonnil transaction accepts every requested Edge, in order.
+func (c *GraphCache[S, T]) BeginStoredPeerEdgeDeletesOverPending(
 	ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time,
-) (StoredEdgeResetBatch[S, T], error) {
+) (*EdgeResetTransaction[S, T], error) {
 	if len(keys) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.publicationGate.Lock()
-	defer c.publicationGate.Unlock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			c.releaseStagedEdges()
+		}
+	}()
 	now := c.applicationTime()
 	if !now.Before(expiration) {
 		return nil, nil
@@ -709,12 +688,19 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 	if !hasPendingAdds {
 		return nil, nil
 	}
+	tx := c.newPendingEdgeResetTransaction(plans, nil)
+	transferred = true
+	return tx, nil
+}
+
+func (c *GraphCache[S, T]) newPendingEdgeResetTransaction(plans []plannedStoredEdgeReset[S, T], outcomes []PutOutcome) *EdgeResetTransaction[S, T] {
 	owners := make(StoredEdgeResetBatch[S, T], len(plans))
 	for i, plan := range plans {
-		c.applyStoredEdgeResetPlan(plan, false)
-		owners[i] = plan.reader.reset
+		owner := plan.reader.reset
+		owner.cache = c
+		owners[i] = owner
 	}
-	return owners, nil
+	return &EdgeResetTransaction[S, T]{cache: c, plans: plans, owners: owners, outcomes: outcomes}
 }
 
 func (c *GraphCache[S, T]) storedEdgeResetView(ctx context.Context) (*graphstore.ReadView, error) {
@@ -958,22 +944,8 @@ func (r *pendingStoredEdgeReader[S, T]) walkReset(ctx context.Context, view *gra
 	})
 }
 
-// StoragePublished acknowledges only this reset. Any pending Add keeps the
-// reset's before/after proof until its own WAL has been repaired. The caller
-// holds its serving publication cut.
-func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
-	if o == nil || o.cache == nil {
-		return
-	}
-	if (o.unprojected || o.reelideAfterAck) && !o.effect.removeHeader {
-		o.cache.mu.Lock()
-		defer o.cache.mu.Unlock()
-		o.cache.publicationGate.Lock()
-		defer o.cache.publicationGate.Unlock()
-	}
-	_ = o.storagePublishedLocked()
-}
-
+// Pending Adds retain the reset's before/after proof until their WAL
+// publications finish.
 func (o *StoredEdgeResetOwner[S, T]) storagePublishedLocked() (err error) {
 	var bucket *weight
 	if o.effect.removeHeader {

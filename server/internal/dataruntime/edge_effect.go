@@ -330,7 +330,8 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
 	}
 	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
-		if retained {
+		if retained != nil {
+			effect.ownedReset = retained
 			return nil, s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
 		}
 		return nil, err
@@ -343,6 +344,10 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 
 func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *pendingMutation) (string, error) {
 	graph := s.storedEdgeGraphLocked()
+	overPending := graph == nil
+	if overPending {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	}
 	if graph == nil {
 		return "", nil
 	}
@@ -353,11 +358,22 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	}
 	publication := stagedPublication{service: s}
 	defer publication.leave()
-	if err := publication.enterOrigin(ctx); err != nil {
+	if overPending {
+		if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+			return "", err
+		}
+		s.receiptOriginCutMu.Lock()
+		publication.originHeld = true
+	} else if err := publication.enterOrigin(ctx); err != nil {
 		return "", err
 	}
 	stamp := hlcFromProto(m.GetHlc())
-	stage, err := graph.BeginStoredPeerEdgePuts(ctx, items, stamp)
+	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
+	if overPending {
+		stage, err = graph.BeginStoredPeerEdgePutsOverPending(ctx, items, stamp, s.pendingEffectsPreserveResetEndpointsLocked(items))
+	} else {
+		stage, err = graph.BeginStoredPeerEdgePuts(ctx, items, stamp)
+	}
 	if err != nil {
 		return "", writeError(err)
 	}
@@ -371,9 +387,9 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 	}
 	if retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp); err != nil {
-		if retained {
-			pending.applied, pending.opName, pending.walOp = true, name, effect
-			s.markGraphWALPublicationFault(pending, err)
+		if retained != nil {
+			effect.ownedReset = retained
+			s.retainReplicatedEdgeReset(pending, name, effect, err)
 			s.observeReplicatedEdgePut(outcomes)
 		}
 		return "", err
@@ -382,22 +398,28 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	return name, nil
 }
 
-func (p *stagedPublication) commitEdgeReset(ctx context.Context, stage *graphcache.EdgeResetTransaction[string, *pb.Vertex], effect *graphPutEffectEnvelope, ts hlc.Timestamp) (bool, error) {
+func (p *stagedPublication) commitEdgeReset(ctx context.Context, stage *graphcache.EdgeResetTransaction[string, *pb.Vertex],
+	effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp,
+) (graphcache.StoredEdgeResetBatch[string, *pb.Vertex], error) {
 	disposition, err := p.commitGraph(ctx, effect, effect.GraphMutation(), ts, stage, nil, stage.Commit)
 	if !p.attempted || disposition == publicationPublished {
-		return false, err
+		return nil, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
 	if !canRetainStagedGraphWAL(disposition, err) || errors.Is(err, graphstore.ErrInvalidRow) {
-		return false, rpcErr
+		return nil, rpcErr
 	}
 	owners := stage.RetainForRepair()
 	if len(owners) == 0 {
-		return false, rpcErr
+		return nil, rpcErr
 	}
-	effect.ownedReset = owners
 	stage.Commit()
-	return true, rpcErr
+	return owners, rpcErr
+}
+
+func (s *Executor) retainReplicatedEdgeReset(pending *pendingMutation, name string, effect mutationlog.MutationOp, err error) {
+	pending.applied, pending.opName, pending.walOp = true, name, effect
+	s.markGraphWALPublicationFault(pending, err)
 }
 
 func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, strict bool) ([]graphcache.PutOutcome, graphcache.EdgePutStorageEffects[string], error) {
@@ -505,17 +527,7 @@ func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, 
 	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	var outcomes []graphcache.PutOutcome
 	var effects graphcache.EdgePutStorageEffects[string]
-	if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
-		var err error
-		if s.pendingEffectsPreserveResetEndpointsLocked(items) {
-			owner, outcomes, err = graph.TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(ctx, items, ts)
-		} else {
-			owner, outcomes, err = graph.TryApplyStoredEdgePutOverPending(ctx, items, ts)
-		}
-		if err != nil {
-			return graphApplyResult{}, writeError(err)
-		}
-	} else if graph := s.storedEdgeGraphLocked(); graph != nil && len(items) == 1 && !s.runtime.ReceiptsEnabled() {
+	if graph := s.storedEdgeGraphLocked(); graph != nil && len(items) == 1 && !s.runtime.ReceiptsEnabled() {
 		// The singleton can also own a cold terminal reset outside the
 		// certified batch path.
 		reset, outcome, err := graph.TryApplyStoredPeerEdgePut(ctx, items[0], ts)
@@ -621,45 +633,26 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 	if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
 		return graphApplyResult{}, err
 	}
-	var owner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
-	if s.tombstoneTTL > 0 {
-		if graph := s.dirtyGraphOnlyStoredEdgeGraphLocked(); graph != nil {
-			var err error
-			owner, err = graph.TryApplyStoredEdgeDeleteOverPending(ctx, keys, ts, expiration)
-			if err != nil {
-				return graphApplyResult{}, writeError(err)
-			}
-		}
+	if s.needsSettledEdgeDeletePreimage() {
+		return graphApplyResult{}, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+	}
+	if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
+		return graphApplyResult{}, err
+	}
+	rows, removals, err := s.applyGraphFirstEdgeDeletes(ctx, keys, ts, expiration, false)
+	if err != nil {
+		return graphApplyResult{}, writeError(err)
 	}
 	var accepted []int
-	var removals graphcache.AppliedEdgeRemovals[string]
-	switch {
-	case owner != nil:
+	if s.tombstoneTTL > 0 {
+		accepted = rows.AcceptedIndexes()
+	} else {
 		accepted = allAcceptedIndexes(len(keys))
-	default:
-		if s.needsSettledEdgeDeletePreimage() {
-			return graphApplyResult{}, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
-		}
-		if err := s.checkUnscopedOwnedEdgeOverlap(m); err != nil {
-			return graphApplyResult{}, err
-		}
-		var rows graphcache.DeleteOutcomes
-		var err error
-		rows, removals, err = s.applyGraphFirstEdgeDeletes(ctx, keys, ts, expiration, false)
-		if err != nil {
-			return graphApplyResult{}, writeError(err)
-		}
-		if s.tombstoneTTL > 0 {
-			accepted = rows.AcceptedIndexes()
-		} else {
-			accepted = allAcceptedIndexes(len(keys))
-		}
 	}
 	effect, err := newOwnedGraphDeleteEffectEnvelope(m, accepted)
 	if err != nil {
 		return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 	}
-	effect.ownedReset = owner
 	effect.edgeRemovals = removals
 	return graphApplyResult{opName: name, walOp: effect}, nil
 }

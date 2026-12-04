@@ -172,7 +172,7 @@ func TestStoredPutRepairsAnUnprojectedEdge(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				return graph.StorageEdgeResetsPublished(expected.Edge, published.Edge, batch)
+				return graph.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, batch)
 			}
 			checkCut := func(view *graphstore.ReadView, published bool) {
 				t.Helper()
@@ -252,7 +252,6 @@ func TestStoredPutRepairsAnUnprojectedEdge(t *testing.T) {
 			if err := write(nil); err != nil {
 				t.Fatalf("original reset repair: %v", err)
 			}
-			batch.StoragePublished()
 			if graph.edges.bucket(key.Tail, key.Head) != nil || graph.storage.detachedReset(key) != nil ||
 				graph.storage.hasPendingEdgeFloor(key) || graph.EdgeCount() != wantCount || graph.storage.unprojectedEdgeCount != wantCount {
 				t.Fatal("exact acknowledgment retained the settled reset")
@@ -268,7 +267,6 @@ func TestStoredPutRepairsAnUnprojectedEdge(t *testing.T) {
 				if err := write(nil); err != nil {
 					t.Fatalf("publish identical equal-HLC local Put: %v", err)
 				}
-				batch.StoragePublished()
 				if graph.edges.bucket(key.Tail, key.Head) != nil {
 					t.Fatal("exact acknowledgment retained the equal reset")
 				}
@@ -348,7 +346,11 @@ func TestCertifiedTerminalResetOwnsItsFloorAndCensusThroughRepair(t *testing.T) 
 		if err != nil {
 			return err
 		}
-		return graph.StorageEdgeResetsPublished(expected.Edge, published.Edge, batch)
+		if !graph.storage.hasPendingEdgeFloor(key) || graph.storage.detachedReset(key) == nil ||
+			graph.storage.edgeFloors.Load().census.Tombstones != 2 {
+			t.Fatal("selection changed the applied owners before acknowledgment")
+		}
+		return graph.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, batch)
 	}
 	refused := errors.New("definite reset WAL refusal")
 	if err := write(refused); !errors.Is(err, refused) || !graph.storage.hasPendingEdgeFloor(key) ||
@@ -359,12 +361,8 @@ func TestCertifiedTerminalResetOwnsItsFloorAndCensusThroughRepair(t *testing.T) 
 		t.Fatal(err)
 	}
 	if graph.storage.hasPendingEdgeFloor(key) || graph.storage.pendingEdgeDeadlines != nil ||
-		graph.storage.detachedReset(key) == nil || graph.storage.edgeFloors.Load().census != want {
-		t.Fatal("floor acknowledgement released the wrong pending state")
-	}
-	batch.StoragePublished()
-	if graph.storage.detachedReset(key) != nil {
-		t.Fatal("reset Source owner was not released")
+		graph.storage.detachedReset(key) != nil || graph.storage.edgeFloors.Load().census != want {
+		t.Fatal("atomic acknowledgment did not release the selected floor and Source owners")
 	}
 	if got, err := pinned.EdgeFloorCensus(ctx); err != nil || got != (graphstore.EdgeFloorCensus{Tombstones: 2, OldestDeadline: first}) {
 		t.Fatalf("old pin census changed: %+v/%v", got, err)
@@ -841,29 +839,24 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 							putItems[0].Expiration = now
 						}
 					}
-					apply := func(ts hlc.Timestamp) (*StoredEdgeResetOwner[string, string], error) {
+					prepare := func(ts hlc.Timestamp) (*EdgeResetTransaction[string, string], error) {
+						t.Helper()
 						if mode.op == deleteWrite {
-							owners, err := c.TryApplyStoredEdgeDeleteOverPending(ctx, keys.Edges, ts, resetDeadline)
-							if len(owners) == 0 {
-								return nil, err
-							}
-							if len(owners) != 1 {
-								t.Fatalf("accepted Delete has %d owners, want one", len(owners))
-							}
-							return owners[0], err
+							return c.BeginStoredPeerEdgeDeletesOverPending(ctx, keys.Edges, ts, resetDeadline)
 						}
-						owners, outcomes, err := c.TryApplyStoredEdgePutOverPending(ctx, putItems, ts)
-						if len(owners) == 0 {
-							return nil, err
+						tx, err := c.BeginStoredPeerEdgePutsOverPending(ctx, putItems, ts, false)
+						if err != nil || tx == nil {
+							return tx, err
 						}
 						want := PutOutcomeAppliedAndLive
 						if mode.op == barrierWrite {
 							want = PutOutcomeExpired
 						}
-						if len(owners) != 1 || len(outcomes) != 1 || outcomes[0] != want {
-							t.Fatalf("accepted Put outcomes = %v with %d owners, want one %v", outcomes, len(owners), want)
+						if outcomes := tx.Result(); len(outcomes) != 1 || outcomes[0] != want {
+							tx.Abort()
+							t.Fatalf("accepted Put outcomes = %v, want one %v", outcomes, want)
 						}
-						return owners[0], err
+						return tx, nil
 					}
 					rejection := errors.New("definite WAL rejection")
 					write := func(owner StorageRowWriter[string, string], reject error) error {
@@ -892,17 +885,47 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 						t.Fatal("original Add did not supply an unarmed owner")
 					}
 					if mode.op == barrierWrite || mode.op == deleteWrite && !mode.masksAdd {
-						if owner, err := apply(keep.HLC); err != nil || owner != nil {
-							t.Fatalf("reset without a committed survivor returned %v/%v", owner, err)
+						if tx, err := prepare(keep.HLC); err != nil || tx != nil {
+							tx.Abort()
+							t.Fatalf("reset without a committed survivor returned %v/%v", tx, err)
 						}
 					}
 					bucket := c.edges.bucket(key.Tail, key.Head)
 					if got, _, _ := bucket.snapshotAt(now, c.edges.edgeReader(key.Tail, key.Head).load); got != 25 {
 						t.Fatalf("declined Put changed the applied fold to %g", got)
 					}
-					resetOwner, err := apply(replacement.HLC)
-					if err != nil || resetOwner == nil || !addOwner.RequiresIsolatedStorage() {
-						t.Fatalf("reset did not apply with an exact owner: %v/%v", resetOwner, err)
+					originalReader, revision := bucket.reader, db.CommittedRevision()
+					checkPrepared := func() {
+						t.Helper()
+						if bucket.reader != originalReader || bucket.lastHLC != header.HLC || addOwner.RequiresIsolatedStorage() ||
+							c.storage.detachedReset(key) != nil || db.CommittedRevision() != revision {
+							t.Fatal("a prepared or aborted reset changed the original Add owner")
+						}
+					}
+					prepareReset := func() *EdgeResetTransaction[string, string] {
+						t.Helper()
+						tx, err := prepare(replacement.HLC)
+						if err != nil || tx == nil {
+							t.Fatalf("prepare exact reset = %v/%v", tx, err)
+						}
+						t.Cleanup(tx.Abort)
+						if len(tx.owners) != 1 {
+							t.Fatalf("prepared reset has %d owners, want one", len(tx.owners))
+						}
+						checkPrepared()
+						if err := write(tx, rejection); !errors.Is(err, rejection) {
+							t.Fatalf("prepared reset rejection = %v", err)
+						}
+						checkPrepared()
+						return tx
+					}
+					prepareReset().Abort()
+					checkPrepared()
+					resetTx := prepareReset()
+					resetOwners := resetTx.RetainForRepair()
+					resetTx.Commit()
+					if !addOwner.RequiresIsolatedStorage() {
+						t.Fatal("retaining the reset did not isolate the referenced Add owner")
 					}
 					usage := c.CausalMetadataStats()
 					deadline := time.Time{}
@@ -912,7 +935,7 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					if usage.EdgeEntries != 1 || usage.EdgeEntriesHighWater != 1 || !usage.OldestEdgeRetentionDeadline.Equal(deadline) {
 						t.Fatalf("reset must account for the watermark, D3 and D4 as one Edge slot: %+v", usage)
 					}
-					if err := write(resetOwner, rejection); !errors.Is(err, rejection) {
+					if err := write(resetOwners, rejection); !errors.Is(err, rejection) {
 						t.Fatalf("reset rejection = %v", err)
 					}
 					checkVisible := func() {
@@ -1000,10 +1023,16 @@ func TestStoredEdgeResetOverPendingAddKeepsBothOwners(t *testing.T) {
 					}
 					publishReset := func() {
 						t.Helper()
-						if err := write(resetOwner, nil); err != nil {
+						expected := c.AppliedTombstoneWitnesses()
+						published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+							return resetOwners.StoreRows(ctx, rows, snap, w, gen, keys)
+						}, nil, expected)
+						if err != nil {
 							t.Fatal(err)
 						}
-						resetOwner.StoragePublished()
+						if err := c.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, resetOwners); err != nil {
+							t.Fatal(err)
+						}
 					}
 					publishAdd := func() {
 						t.Helper()
@@ -1154,8 +1183,9 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 				if !c.vertices.Detach(key.Tail) {
 					t.Fatal("missing test descriptor")
 				}
-				if reset, outcomes, err := c.TryApplyStoredEdgePutOverPending(ctx, put, stamp(3)); err != nil || reset != nil || outcomes != nil {
-					t.Fatalf("ordinary applied path ignored absence: %v/%v/%v", reset, outcomes, err)
+				if tx, err := c.BeginStoredPeerEdgePutsOverPending(ctx, put, stamp(3), false); err != nil || tx != nil {
+					tx.Abort()
+					t.Fatalf("ordinary applied path ignored absence: %v/%v", tx, err)
 				}
 			case "expiry-equal":
 				now = deadline
@@ -1170,35 +1200,40 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			reset, outcomes, err := c.TryApplyStoredEdgePutOverPendingFromCommittedEndpoints(ctx, put, stamp(3))
+			reset, err := c.BeginStoredPeerEdgePutsOverPending(ctx, put, stamp(3), true)
+			defer reset.Abort()
 			if mode != "elided-slot" {
 				var wantErr error
 				if mode == "malformed-metadata" || mode == "malformed-primary" {
 					wantErr = graphstore.ErrInvalidRow
 				}
-				if !errors.Is(err, wantErr) || !errors.Is(c.StorageError(), wantErr) || reset != nil || outcomes != nil || owner.RequiresIsolatedStorage() {
-					t.Fatalf("endpoint refusal changed ownership: %v/%v/%v, fence %v", reset, outcomes, err, c.StorageError())
+				if !errors.Is(err, wantErr) || !errors.Is(c.StorageError(), wantErr) || reset != nil || owner.RequiresIsolatedStorage() {
+					t.Fatalf("endpoint refusal changed ownership: %v/%v, fence %v", reset, err, c.StorageError())
 				}
 				return
 			}
-			if err != nil || len(reset) != 1 || len(outcomes) != 1 || outcomes[0] != PutOutcomeAppliedAndLive {
-				t.Fatalf("committed reset ignored selected liveness: %v/%v/%v", reset, outcomes, err)
+			if err != nil || reset == nil {
+				t.Fatalf("committed reset ignored selected liveness: %v/%v", reset, err)
+			}
+			if outcomes := reset.Result(); len(reset.owners) != 1 || len(outcomes) != 1 || outcomes[0] != PutOutcomeAppliedAndLive {
+				t.Fatalf("committed reset accepted the wrong scope: %v/%v", reset.owners, outcomes)
 			}
 			keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true}
-			writeReset := func(refuse error) error {
-				return db.UpdateRows(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			expected := c.AppliedTombstoneWitnesses()
+			writeReset := func(refuse error) (graphstore.TombstoneWitnesses, error) {
+				return db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 					if err := reset.StoreRows(ctx, rows, snap, w, g, keys); err != nil {
 						return err
 					}
 					return refuse
-				})
+				}, nil, expected)
 			}
-			if !reset.TouchesProtectedEndpoints(func(k string) bool { return k == key.Tail }) {
+			if !reset.owners.TouchesProtectedEndpoints(func(k string) bool { return k == key.Tail }) {
 				t.Fatal("live protected reset did not retain its admitted endpoint scope")
 			}
 			refused := errors.New("selector refused protected reset")
-			if err := writeReset(refused); !errors.Is(err, refused) {
-				t.Fatalf("selector refusal lost the original reset: %v", err)
+			if _, err := writeReset(refused); !errors.Is(err, refused) || owner.RequiresIsolatedStorage() {
+				t.Fatalf("selector refusal changed the original Add owner: %v", err)
 			}
 			writeEndpoint := func(row graphstore.Vertex[string]) {
 				t.Helper()
@@ -1211,17 +1246,27 @@ func TestStoredEdgeResetUsesCommittedEndpointCut(t *testing.T) {
 			changed := endpoint
 			changed.Expiration = deadline.Add(time.Hour)
 			writeEndpoint(changed)
-			var opErr *tarp.OpError
-			if err := writeReset(nil); !errors.Is(err, graphstore.ErrGenerationChanged) || !errors.As(err, &opErr) ||
-				opErr.Outcome != tarp.NotApplied || c.StorageError() != nil {
+			revision := db.CommittedRevision()
+			if _, err := writeReset(nil); !errors.Is(err, ErrStoredEdgeResetPreimage) || !errors.Is(err, graphstore.ErrGenerationChanged) ||
+				db.CommittedRevision() != revision || c.StorageError() != nil {
 				t.Fatalf("stale endpoint did not refuse the exact writer: %v", err)
 			}
 			writeEndpoint(endpoint)
 			now = deadline
-			if err := writeReset(nil); err != nil {
+			published, err := writeReset(nil)
+			if err != nil {
 				t.Fatal(err)
 			}
-			reset.StoragePublished()
+			if owner.RequiresIsolatedStorage() {
+				t.Fatal("selecting the reset rows changed the Add before acknowledgment")
+			}
+			if err := reset.StorageEdgeResetsPublished(expected.Edge, published.Edge); err != nil {
+				t.Fatal(err)
+			}
+			reset.Commit()
+			if !owner.RequiresIsolatedStorage() {
+				t.Fatal("selected reset did not isolate the referenced Add owner")
+			}
 			if err := db.WithReadView(func(v *graphstore.ReadView) error {
 				got, found, err := rows.GetVertex(v.Snapshot, v.Generation, key.Tail)
 				if err != nil || !found || got != endpoint {

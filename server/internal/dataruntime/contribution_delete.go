@@ -225,7 +225,8 @@ func edgeContributionDeleteMutationKeys(op *pb.MutationOp) ([]graphcache.EdgeCon
 
 // An empty name leaves an unsupported mutation or dirty cut on the existing
 // path. An admitted durable stage only advances the origin after WAL success.
-func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutation) (string, error) {
+func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, pending *pendingMutation) (string, error) {
+	m := pending.mutation
 	var name string
 	switch m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_DeleteEdge:
@@ -240,6 +241,8 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 		return "", nil
 	}
 	var graph *graphcache.GraphCache[string, *pb.Vertex]
+	var edgeKeys []graphcache.EdgeKey[string]
+	var overPending bool
 	if name == "DeleteEdgeContribution" || name == "DeleteEdgeContributions" {
 		if s.tombstoneTTL <= 0 {
 			return "", nil
@@ -250,7 +253,12 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 		}
 		graph = s.storedContributionDeleteGraphLocked(keys)
 	} else {
-		graph = s.storedExactEdgeDeleteGraphLocked(exactEdgeDeleteMutationKeys(m.GetOp()))
+		edgeKeys = exactEdgeDeleteMutationKeys(m.GetOp())
+		graph = s.storedExactEdgeDeleteGraphLocked(edgeKeys)
+		if graph == nil && s.tombstoneTTL > 0 {
+			graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+			overPending = graph != nil
+		}
 	}
 	if graph == nil {
 		if s.receiptUsesDurableEdgeTopology() {
@@ -262,16 +270,42 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 	if err != nil {
 		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
+	if overPending {
+		if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+			return "", err
+		}
+	}
 	ts := hlcFromProto(m.GetHlc())
 	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	if overPending {
+		stage, err := graph.BeginStoredPeerEdgeDeletesOverPending(ctx, edgeKeys, ts, expiration)
+		if err != nil {
+			return "", writeError(err)
+		}
+		if stage == nil {
+			return "", nil
+		}
+		publication.graph = stage
+		effect, err := newOwnedGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(edgeKeys)))
+		if err != nil {
+			return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
+		}
+		if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
+			if retained != nil {
+				effect.ownedReset = retained
+				s.retainReplicatedEdgeReset(pending, name, effect, err)
+			}
+			return "", err
+		}
+		return name, nil
+	}
 	stage, err := prepareStoredDelete(ctx, graph, m.GetOp(), ts, expiration, false)
 	if err != nil {
 		return "", err
 	}
-	defer stage.Abort()
+	publication.graph = stage
 	effect, err := newOwnedGraphDeleteEffectEnvelope(m, stage.Result().AcceptedIndexes())
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))

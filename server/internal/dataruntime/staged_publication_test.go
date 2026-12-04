@@ -160,7 +160,7 @@ func TestNativeStagedEdgeResetReopensAfterInterruptedSelection(t *testing.T) {
 			}
 		}
 		retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp)
-		t.Fatalf("interrupted Edge Reset returned %t, %v", retained, err)
+		t.Fatalf("interrupted Edge Reset returned %d owners, %v", len(retained), err)
 	}()
 	if !s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.LocalSeq(rt.NodeID()) != 1 {
 		t.Fatal("interrupted Edge Reset acknowledged Origin or was retained for append-only repair")

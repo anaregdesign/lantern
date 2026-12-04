@@ -479,7 +479,7 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 		if err != nil {
 			return err
 		}
-		return graph.StorageEdgeResetsPublished(expected.Edge, published.Edge, owners)
+		return graph.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, owners)
 	}
 	check := func(view *graphstore.ReadView, selected bool) error {
 		t.Helper()
@@ -551,7 +551,6 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 	if err := write(nil); err != nil {
 		t.Fatalf("original mixed Put repair: %v", err)
 	}
-	owners.StoragePublished()
 	if graph.edges.bucket(keys[0].Tail, keys[0].Head) != nil || graph.edges.bucket(keys[1].Tail, keys[1].Head) != nil ||
 		graph.edges.bucket(keys[2].Tail, keys[2].Head) == nil || graph.edges.bucket(keys[3].Tail, keys[3].Head) != nil {
 		t.Fatal("exact ack did not retire only the intended Edge projections")

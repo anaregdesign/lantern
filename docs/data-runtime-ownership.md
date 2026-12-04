@@ -103,6 +103,13 @@ Edge and endpoint plans to original-owner repair. A changed preimage discards
 the plan, and a failure after selection fences serving until recovery. An
 older peer Put can advance Origin and Relay with no Edge writes.
 
+Eligible peer Put and exact Delete can use that same writer while an earlier
+Edge Add awaits WAL repair. The reset borrows its committed predecessor and
+keeps the Add's original Source owner. An aborted stage leaves the Add
+untouched. An eligible definite refusal retains the accepted reset for
+repair. Each operation publishes its own Origin and Relay record in either
+repair order.
+
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
 retains publication -> receipt-origin -> Store snapshot -> retired catalog ->
