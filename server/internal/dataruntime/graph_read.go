@@ -39,6 +39,18 @@ type graphRead struct {
 	now                   time.Time
 	scope                 *graphcache.QueryView
 	vertexMaterialization *vertexMaterialization
+	projectedPage         *projectedPageMaterialization
+}
+
+// Ordinary graph queries annotate the borrow at their common application
+// boundary. Both optimistic and certified-prior attempts carry the same mark.
+type ordinaryGraphQueryKey struct{}
+
+func openGraphRowsCut(ctx context.Context, db *graphstore.DB) (*graphstore.ReadView, error) {
+	if _, ordinary := ctx.Value(ordinaryGraphQueryKey{}).(struct{}); ordinary {
+		return db.ReadForQuery()
+	}
+	return db.Read()
 }
 
 func graphReadError(err error) error {
@@ -94,7 +106,7 @@ func (s *Executor) capturePriorGraphRowsLocked(ctx context.Context, window *prio
 	if err != nil {
 		return false, nil
 	}
-	cut, err := window.db.Read()
+	cut, err := openGraphRowsCut(ctx, window.db)
 	if err != nil {
 		return false, nil
 	}
@@ -137,7 +149,7 @@ func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead)
 	if err != nil {
 		return graphReadError(err)
 	}
-	cut, err := db.Read()
+	cut, err := openGraphRowsCut(ctx, db)
 	if err != nil {
 		return graphReadError(err)
 	}
@@ -149,12 +161,14 @@ func (s *Executor) captureGraphRows(ctx context.Context, capture func(graphRead)
 // Each caller selects its current or certified-prior publication policy.
 func borrowVertexRead(capture func(context.Context, func(graphRead) error) error) graphread.BorrowVertices[*pb.Vertex] {
 	return func(ctx context.Context, visit func(graphread.VertexView[*pb.Vertex]) error) error {
+		ctx = context.WithValue(ctx, ordinaryGraphQueryKey{}, struct{}{})
 		return capture(ctx, func(read graphRead) error { return visit(read) })
 	}
 }
 
 func borrowEdgeRead(capture func(context.Context, func(graphRead) error) error) graphread.BorrowEdges {
 	return func(ctx context.Context, visit func(graphread.EdgeView) error) error {
+		ctx = context.WithValue(ctx, ordinaryGraphQueryKey{}, struct{}{})
 		return capture(ctx, func(read graphRead) error { return visit(read) })
 	}
 }
@@ -327,6 +341,11 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 			if n == limit {
 				return true, nil
 			}
+			if keysOnly {
+				if err := r.projectedPage.retain(len(row.Key)); err != nil {
+					return false, err
+				}
+			}
 			emit(row.Key, row.Vertex.Value)
 			n++
 		}
@@ -350,6 +369,9 @@ func (r graphRead) VisitEdgePage(ctx context.Context, page graphread.EdgePage, v
 		}
 		if n == page.Limit {
 			return true, nil
+		}
+		if err := r.projectedPage.retain(len(e.Key.Tail) + len(e.Key.Head)); err != nil {
+			return false, err
 		}
 		visit(e.Key, e.Detail)
 		n++

@@ -8,7 +8,7 @@ import (
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
 const (
@@ -26,22 +26,47 @@ const (
 
 type vertexMaterialization struct {
 	reserve  func(uint64) error
+	finish   func(uint64) error
 	base     uint64
 	retained uint64
 }
 
 func (s *Executor) readVertexResults(ctx context.Context, keys []string) ([]*pb.Vertex, []string, error) {
-	borrow := borrowVertexRead(s.withPriorGraphRows)
-	copyValue := func(vertex *pb.Vertex) (*pb.Vertex, error) { return detachedGraphVertex(vertex), nil }
-	if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
-		materialization := vertexMaterialization{reserve: reserve, base: vertexPositionBytes * uint64(len(keys))}
-		if err := reserve(materialization.base); err != nil {
-			return nil, nil, err
-		}
-		borrow = materialization.borrow(s.withPriorGraphRows)
-		copyValue = materialization.copyValue
+	reserve := requestbudget.ResponseMaterializationFrom(ctx)
+	if reserve == nil || s.runtime.GraphStore() == nil {
+		copyValue := func(vertex *pb.Vertex) (*pb.Vertex, error) { return detachedGraphVertex(vertex), nil }
+		return graphread.GetVertices(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult, copyValue)
 	}
-	return graphread.GetVertices(ctx, borrow, keys, vertexReadResult, copyValue)
+	materialization := newVertexMaterialization(ctx, reserve, vertexPositionBytes*uint64(len(keys)))
+	defer func() { _ = materialization.settle(0) }()
+	if err := materialization.reserve(materialization.base); err != nil {
+		return nil, nil, err
+	}
+	vertices, missing, err := graphread.GetVertices(ctx, materialization.borrow(s.withPriorGraphRows), keys, vertexReadResult, materialization.copyValue)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := materialization.settle(materialization.retained); err != nil {
+		return nil, nil, err
+	}
+	return vertices, missing, nil
+}
+
+func newVertexMaterialization(ctx context.Context, reserve requestbudget.ResponseMaterialization, base uint64) vertexMaterialization {
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	if workspace.Reserve != nil && workspace.Finish != nil {
+		return vertexMaterialization{reserve: workspace.Reserve, finish: workspace.Finish, base: base}
+	}
+	return vertexMaterialization{reserve: reserve, base: base}
+}
+
+func (b *vertexMaterialization) settle(retained uint64) error {
+	finish := b.finish
+	b.finish = nil
+	if finish == nil {
+		return nil
+	}
+	return finish(retained)
 }
 
 func (b *vertexMaterialization) borrow(capture func(context.Context, func(graphRead) error) error) graphread.BorrowVertices[*pb.Vertex] {
@@ -93,25 +118,34 @@ func (b *vertexMaterialization) reserveAttachment(key string, header graphstore.
 }
 
 func (s *Executor) readVertexPage(ctx context.Context, page graphread.KeyPage) ([]*pb.Vertex, string, error) {
-	reserve := rpcwire.ResponseMaterializationFrom(ctx)
+	reserve := requestbudget.ResponseMaterializationFrom(ctx)
 	if reserve == nil || s.runtime.GraphStore() == nil {
 		return graphread.ScanVertices(ctx, borrowVertexRead(s.withGraphRows), page, vertexReadResult)
 	}
-	materialization := vertexMaterialization{reserve: reserve, base: vertexPositionBytes}
-	if err := reserve(materialization.base); err != nil {
+	materialization := newVertexMaterialization(ctx, reserve, vertexPositionBytes)
+	defer func() { _ = materialization.settle(0) }()
+	if err := materialization.reserve(materialization.base); err != nil {
 		return nil, "", err
 	}
 	vertices, after, err := graphread.ScanVertices(ctx, materialization.borrow(s.withGraphRows), page, vertexReadResult)
 	if err != nil {
 		return nil, "", err
 	}
+	retained := materialization.retained
 	if after != "" {
 		// The cursor briefly owns escaped JSON, base64 and the public
 		// namespace envelope for the same last key.
 		cursorScratch := 64 * uint64(len(after)+32)
-		if err := reserve(materialization.retained + cursorScratch); err != nil {
+		retained += cursorScratch
+		if err := materialization.reserve(retained); err != nil {
 			return nil, "", err
 		}
+	}
+	// The final cut is closed and no later attachment or replay can grow
+	// this read's workspace. Namespace mapping and encoding still own the
+	// detached response and the pending cursor.
+	if err := materialization.settle(retained); err != nil {
+		return nil, "", err
 	}
 	return vertices, after, nil
 }

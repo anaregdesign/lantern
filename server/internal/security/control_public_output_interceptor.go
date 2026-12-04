@@ -7,12 +7,38 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // ResponseMaterialization borrows the admitted request's byte reservation.
 // Lending this reservation does not grant authority to publish a response.
 func (p *CurrentOutput) ResponseMaterialization(ctx context.Context) (func(uint64) error, error) {
+	request, err := p.materializationRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func(bytes uint64) error {
+		return request.reserveMaterialization(ctx, bytes)
+	}, nil
+}
+
+// ResponseMaterializationWithWorkspace lends the same admitted request its
+// ordinary response reservation and an optional read-scoped workspace.
+func (p *CurrentOutput) ResponseMaterializationWithWorkspace(ctx context.Context) (func(uint64) error, requestbudget.ResponseWorkspace, error) {
+	request, err := p.materializationRequest(ctx)
+	if err != nil {
+		return nil, requestbudget.ResponseWorkspace{}, err
+	}
+	return func(bytes uint64) error {
+		return request.reserveMaterialization(ctx, bytes)
+	}, requestbudget.ResponseWorkspace{
+		Reserve: func(bytes uint64) error { return request.reserveResponseBytes(ctx, bytes, true) },
+		Finish:  request.finishWorkspace,
+	}, nil
+}
+
+func (p *CurrentOutput) materializationRequest(ctx context.Context) (*currentOutputRequest, error) {
 	request, err := currentRequest(ctx, p.owner)
 	if err != nil || request.owner != p {
 		if canceled := ctx.Err(); canceled != nil {
@@ -20,9 +46,7 @@ func (p *CurrentOutput) ResponseMaterialization(ctx context.Context) (func(uint6
 		}
 		return nil, connect.NewError(connect.CodeUnavailable, errCurrentOutput)
 	}
-	return func(bytes uint64) error {
-		return request.reserveMaterialization(ctx, bytes)
-	}, nil
+	return request, nil
 }
 
 type currentOutputInterceptor struct{ output *CurrentOutput }

@@ -75,7 +75,7 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 				{Tail: key.Tail, Head: key.Head, ContribID: masked, Weight: 8},
 				{Tail: key.Tail, Head: key.Head, ContribID: surviving, Weight: 7},
 			}
-			outcomes, effects, err := c.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, initial, stamp(3), nil)
+			outcomes, effects, err := c.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, initial, stamp(3), nil, nil)
 			if err != nil || len(outcomes) != 2 || !outcomes[0].Accepted || !outcomes[1].Accepted {
 				t.Fatalf("ordinary Add = %v/%v", outcomes, err)
 			}
@@ -233,9 +233,9 @@ func TestTerminalContributionDeleteAcknowledgesOriginalAddWithoutGraphRows(t *te
 			t.Cleanup(func() { _ = old.Close() })
 			prepareTestUnprojectedEdges(t, c, old, key)
 			c.applicationClock = func() time.Time { return now }
-			outcomes, add, err := c.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, []EdgeItem[string]{
+			outcomes, add, err := c.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, []EdgeItem[string]{
 				{Tail: key.Tail, Head: key.Head, ContribID: pending, Weight: 7},
-			}, stamp(3), nil)
+			}, stamp(3), nil, nil)
 			want := float32(9)
 			if tc.elapsed {
 				want += 5

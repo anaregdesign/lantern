@@ -675,7 +675,9 @@ func TestDomainMetrics_ReplicationObservabilityFamilies(t *testing.T) {
 
 	// Periodic tick should pick up bound samplers.
 	m.BindMutationLogSampler(func() (int, int, uint64) { return 750, 1000, 42 })
+	m.BindMutationLogStorageSampler(func() uint64 { return 95_234 })
 	m.BindOriginStatesSampler(func() int { return 3 })
+	m.BindOriginRecoveryScratchSampler(func() uint64 { return 336 })
 	m.tick()
 
 	mfs, err := reg.Gather()
@@ -695,7 +697,9 @@ func TestDomainMetrics_ReplicationObservabilityFamilies(t *testing.T) {
 		"lantern_snapshot_duration_seconds",
 		"lantern_mutation_log_fill_ratio",
 		"lantern_mutation_log_evicted_total",
+		"lantern_mutation_log_retained_storage_bytes",
 		"lantern_origin_states_count",
+		"lantern_origin_recovery_scratch_reserved_bytes",
 	} {
 		if !names[want] {
 			t.Errorf("metric family %q not registered", want)
@@ -759,8 +763,14 @@ func TestDomainMetrics_ReplicationObservabilityFamilies(t *testing.T) {
 	if got := testutil.ToFloat64(m.mutationLogEvicted); got != 42 {
 		t.Errorf("mutation_log_evicted_total = %v, want 42", got)
 	}
+	if got := testutil.ToFloat64(m.mutationLogStorage); got != 95_234 {
+		t.Errorf("mutation_log_retained_storage_bytes = %v, want 95234", got)
+	}
 	if got := testutil.ToFloat64(m.originStatesCount); got != 3 {
 		t.Errorf("origin_states_count = %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(m.originRecoveryScratchBytes); got != 336 {
+		t.Errorf("origin_recovery_scratch_reserved_bytes = %v, want 336", got)
 	}
 }
 

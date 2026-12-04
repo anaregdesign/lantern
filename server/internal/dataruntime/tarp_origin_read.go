@@ -269,6 +269,21 @@ func (state *tarpSnapshotOriginCut) adopt(cut tarpPublishedOriginCut) error {
 	return nil
 }
 
+// matchesDetachedRetryBase proves that the receiver still selects the cut
+// pinned before a detached install. A released pin cannot certify a retry.
+func (state *tarpSnapshotOriginCut) matchesDetachedRetryBase(ctx context.Context, view *graphstore.ReadView, cut tarpRelayCut) (bool, error) {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	prior := state.prior
+	if state.closed || state.selected || prior.view == nil || prior.view.Database() != view.Database() ||
+		prior.view.Generation != view.Generation || prior.view.Revision != view.Revision || prior.view.Lineage() != view.Lineage() ||
+		prior.acknowledged != prior.relay.acknowledgedOrigins.Load() {
+		return false, nil
+	}
+	manifest, err := prior.manifest(ctx)
+	return err == nil && manifest == cut, err
+}
+
 func (state *tarpSnapshotOriginCut) publish() {
 	state.mu.Lock()
 	defer state.mu.Unlock()

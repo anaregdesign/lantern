@@ -20,6 +20,7 @@ import (
 type GCSweepStats struct {
 	ScannedTails                        int
 	ScannedEdges                        int
+	DeferredStructuralEdges             int // Buckets left for a later pass after reaching the Source row limit.
 	ExpiredContributions                int
 	CompactedContributionsInLiveBuckets int
 	ZeroRemoved                         int

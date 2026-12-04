@@ -8,6 +8,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -21,7 +22,7 @@ func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequ
 	var reserveOutput func(uint64) error
 	if rt := s.runtime; in.GetProjection() == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX &&
 		rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil {
-		if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil {
+		if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil {
 			reserveOutput = func(bytes uint64) error { return searchOutputRefusal(reserve(bytes)) }
 		}
 	}

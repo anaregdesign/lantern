@@ -130,7 +130,11 @@ type DomainMetrics struct {
 	snapshotDuration      *prometheus.HistogramVec
 	mutationLogFillRatio  prometheus.Gauge
 	mutationLogEvicted    prometheus.Counter
+	mutationLogStorage    prometheus.Gauge
 	originStatesCount     prometheus.Gauge
+
+	originRecoveryScratchBytes  prometheus.Gauge
+	originRecoveryScratchSample func() uint64
 
 	// Validation / back-pressure rejection counters (#222). Bumped on
 	// every InvalidArgument / ResourceExhausted / tombstone-clamp drop
@@ -251,6 +255,7 @@ type DomainMetrics struct {
 	sampleInterval           time.Duration
 	sample                   Sampler
 	mlogSample               MutationLogSampler
+	mlogStorageSample        func() uint64
 	originSample             OriginStatesSampler
 	searchIndexSample        SearchIndexSampler
 	vertexHLCSample          VertexHLCSampler
@@ -764,11 +769,19 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		}),
 		mutationLogEvicted: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lantern_mutation_log_evicted_total",
-			Help: "Total mutation-log entries dropped from the ring buffer because Append at full capacity displaced the oldest entry. A non-zero rate indicates subscribers cannot keep up with append throughput and risk hitting ErrGapped.",
+			Help: "Cumulative local mutation-log positions retired from replay through an entry or byte retention limit or a Snapshot boundary.",
+		}),
+		mutationLogStorage: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lantern_mutation_log_retained_storage_bytes",
+			Help: "Logical application key and value bytes in the published durable relay suffix. Physical Tarp storage, retired pins, and queued or decoded entries are accounted for separately.",
 		}),
 		originStatesCount: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_origin_states_count",
-			Help: "Number of distinct origin NodeIDs the local apply path has recorded in its per-origin watermark table.",
+			Help: "Number of distinct origin NodeIDs recorded by the local apply path.",
+		}),
+		originRecoveryScratchBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lantern_origin_recovery_scratch_reserved_bytes",
+			Help: "Logical record bytes reserved by Origin recovery images through preparation, selection and retirement until cleanup is confirmed.",
 		}),
 		validationRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lantern_validation_rejected_total",
@@ -819,7 +832,8 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		m.receiptNoLongerProvable,
 		m.peerConnected, m.replicationApplyTotal, m.snapshotReplayedTotal,
 		m.snapshotVertices, m.snapshotEdges, m.snapshotDuration,
-		m.mutationLogFillRatio, m.mutationLogEvicted, m.originStatesCount,
+		m.mutationLogFillRatio, m.mutationLogEvicted, m.mutationLogStorage, m.originStatesCount,
+		m.originRecoveryScratchBytes,
 		m.validationRejected, m.rateLimitRejected, m.tombstoneClampRejected,
 		m.mutationLogSubscriberDropped, m.capacityLimit)
 
@@ -1368,11 +1382,23 @@ func (m *DomainMetrics) BindMutationLogSampler(s MutationLogSampler) {
 	m.mlogSample = s
 }
 
+// BindMutationLogStorageSampler installs the durable suffix byte sampler.
+// It must be called before Run.
+func (m *DomainMetrics) BindMutationLogStorageSampler(s func() uint64) {
+	m.mlogStorageSample = s
+}
+
 // BindOriginStatesSampler installs the per-origin watermark cardinality
 // callback. Must be called before Run; safe to call exactly once during
 // wiring. A nil sampler leaves lantern_origin_states_count unsampled.
 func (m *DomainMetrics) BindOriginStatesSampler(s OriginStatesSampler) {
 	m.originSample = s
+}
+
+// BindOriginRecoveryScratchSampler installs the serving runtime's scratch
+// sampler before the metrics loop starts.
+func (m *DomainMetrics) BindOriginRecoveryScratchSampler(sample func() uint64) {
+	m.originRecoveryScratchSample = sample
 }
 
 // BindSearchIndexSampler installs the search-index size callback.
@@ -1467,8 +1493,14 @@ func (m *DomainMetrics) tick() {
 		}
 		m.lastEvicted = evicted
 	}
+	if m.mlogStorageSample != nil {
+		m.mutationLogStorage.Set(float64(m.mlogStorageSample()))
+	}
 	if m.originSample != nil {
 		m.originStatesCount.Set(float64(m.originSample()))
+	}
+	if m.originRecoveryScratchSample != nil {
+		m.originRecoveryScratchBytes.Set(float64(m.originRecoveryScratchSample()))
 	}
 	if m.searchIndexSample != nil {
 		stats := m.searchIndexSample()

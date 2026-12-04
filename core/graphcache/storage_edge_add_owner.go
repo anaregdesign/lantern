@@ -959,6 +959,34 @@ func (o *StoredEdgeAddOwner[S, T]) StorageRepairPublished() error {
 	return o.publishRows(true)
 }
 
+// StorageFiniteEndpointsSettled rechecks the endpoints of this original's
+// accepted buckets after the publisher acknowledges all floor witnesses.
+func (o *StoredEdgeAddOwner[S, T]) StorageFiniteEndpointsSettled(ctx context.Context) error {
+	if o == nil || o.WALOnly() || len(o.buckets) == 0 || !o.storage.requestsFiniteConnectedOmission {
+		return nil
+	}
+	c := o.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage != o.storage || (o.storage.receiptVertexHeaders && o.lineage != o.storage.settledEdgeHeaderLineage) ||
+		!c.releasesFiniteConnectedVerticesLocked() {
+		return nil
+	}
+	// A different original may have promoted the endpoint while both
+	// owners were pending. The last acknowledgement can settle it using
+	// the bucket it already owns.
+	var keys []S
+	for _, bucket := range o.buckets {
+		for _, key := range [...]S{bucket.key.Tail, bucket.key.Head} {
+			_, expiry, present, cold := c.vertices.PeekResident(key)
+			if present && cold && !expiry.IsZero() {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return c.storageVerticesSettledLocked(ctx, uniqueVertexKeys(keys), nil)
+}
+
 // StorageScopedAppendPublished releases a successfully published overlapping
 // append while its stage still owns both graph locks.
 func (tx *EdgeAddTransaction[S, T]) StorageScopedAppendPublished() error {

@@ -54,12 +54,22 @@ func TestTraversalReductionKeepsCommunityMembersAndDeadlines(t *testing.T) {
 	input := TraversalResult[string]{Graph: initial, Expirations: map[string]map[string]time.Time{
 		"seed": {"member": deadline},
 	}}
-	result, err := input.Reduce(t.Context(), "seed", func(_ context.Context, _ *graph.Graph[string, string], seed string) (*graph.Graph[string, string], error) {
+	reduce := func(_ context.Context, _ *graph.Graph[string, string], seed string, _ *graph.TreeWorkspace) (*graph.Graph[string, string], error) {
 		reduced := graph.NewGraph[string, string]()
 		reduced.Vertices[seed] = initial.Vertices[seed]
 		return reduced, nil
-	}, true)
+	}
+	workspace := graph.NewTreeWorkspace(func(uint64) error { return nil })
+	result, err := input.Reduce(t.Context(), "seed", reduce, true, workspace)
 	if err != nil || result.Graph.Vertices["member"] != "b" || len(result.Graph.Edges) != 0 || !result.Expirations["seed"]["member"].Equal(deadline) {
 		t.Fatalf("reduced Community = %+v, %v", result, err)
+	}
+	if workspace.ResultBytes() == 0 {
+		t.Fatal("the isolated member was retained without a charge")
+	}
+	refusal := errors.New("workspace exhausted")
+	workspace = graph.NewTreeWorkspace(func(uint64) error { return refusal })
+	if result, err := input.Reduce(t.Context(), "seed", reduce, true, workspace); !errors.Is(err, refusal) || result.Graph != nil {
+		t.Fatalf("isolated member refusal returned a partial graph: %+v, %v", result, err)
 	}
 }

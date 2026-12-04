@@ -24,7 +24,7 @@ func TestResolveOptimizer_ShortestPathTreeRejectsNegativeCosts(t *testing.T) {
 			if opt == nil {
 				t.Fatal("resolveOptimizer returned nil")
 			}
-			_, err := opt(context.Background(), g, "a")
+			_, err := opt(context.Background(), g, "a", nil)
 			if !errors.Is(err, coregraph.ErrInvalidShortestPathCost) {
 				t.Fatalf("errors.Is(err, ErrInvalidShortestPathCost) = false; err = %v", err)
 			}

@@ -23,6 +23,8 @@ type BorrowDegree func(context.Context, func(DegreeView) error) error
 func TopVerticesByDegree(ctx context.Context, borrow BorrowDegree, query DegreeQuery) ([]graph.DegreeEntry[string], error) {
 	var ranked []graph.DegreeEntry[string]
 	err := borrow(ctx, func(view DegreeView) error {
+		// Release a discarded cut's ranking before building its replacement.
+		ranked = nil
 		var err error
 		ranked, err = view.Degree(ctx, query)
 		return err

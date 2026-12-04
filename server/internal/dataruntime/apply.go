@@ -97,7 +97,7 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	case *pb.MutationOp_ReplicatedReceiptEdgeContributionDelete:
 		receiptEnvelope, receiptErr = decodeReceiptEdgeContributionDeleteMutation(m)
 	case *pb.MutationOp_GraphMutation:
-		receiptEnvelope, receiptErr = decodeGraphMutation(m)
+		receiptEnvelope, receiptErr = validateGraphMutationOrigin(m)
 	case *pb.MutationOp_ReplicatedReceiptVertexPut:
 		receiptEnvelope, receiptErr = decodeReceiptVertexPutMutation(m)
 	case *pb.MutationOp_ReplicatedReceiptVertexDelete:

@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ func TestTarpSearchChangesFollowAtomicGraphCut(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	baseline := tarpSearchCut{epoch: 17, first: 1, digest: sha256.Sum256([]byte("base"))}
 	var next tarpSearchCut
-	keys := []string{"data:b", "data:a", "data:b", "data:" + strings.Repeat("a", 70_000), "data:" + strings.Repeat("b", 40_000)}
+	keys := []string{"data:a", "data:" + strings.Repeat("a", 70_000), "data:b", "data:" + strings.Repeat("b", 40_000)}
 	const journalBytes = 128 << 10
 	before, err := db.Read()
 	if err != nil {
@@ -81,9 +82,7 @@ func TestTarpSearchChangesFollowAtomicGraphCut(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	want := slices.Clone(keys)
-	slices.Sort(want)
-	if !slices.Equal(seen, slices.Compact(want)) {
+	if !slices.Equal(seen, keys) {
 		t.Fatalf("unexpected changed identities: %d", len(seen))
 	}
 
@@ -187,5 +186,30 @@ func TestTarpSearchChangesTrackAcceptedGraphPostimages(t *testing.T) {
 	recent := view()
 	if after, err := readTarpSearchCut(ctx, recent.Snapshot, recent.Generation); err != nil || after != cut {
 		t.Fatalf("pure Edge update advanced the Search source: %v, %v", after, err)
+	}
+}
+
+func TestTarpSearchJournalExactByteLimit(t *testing.T) {
+	var batch tarp.WriteBatch
+	const gen = 1
+	keyBytes := uint64(len(tarpSearchChangeKey(gen, 1, 0)))
+	publication := sha256.Sum256([]byte("first"))
+	keyPrefix := strings.Repeat("n", searchChangeMaxKeyBytes-1)
+	keys := make([]string, 7)
+	for i := range keys {
+		keys[i] = keyPrefix + string(rune('a'+i))
+	}
+	cut, err := stageTarpSearchChanges(&batch, gen, tarpSearchCut{epoch: gen, first: 1}, publication, keys)
+	var scratch [binary.MaxVarintLen64]byte
+	payloadBytes := searchChangeMaxKeyBytes + binary.PutUvarint(scratch[:], searchChangeMaxKeyBytes)
+	want := keyBytes + searchChangeFooterBytes + uint64(len(keys))*(keyBytes+uint64(payloadBytes))
+	if err != nil || cut.usage.keys != uint64(len(keys)) || cut.usage.bytes != want || batch.Len() != len(keys)+2 {
+		t.Fatalf("exact retention usage = %+v, writes=%d, err=%v", cut, batch.Len(), err)
+	}
+	batch.Reset()
+	next, err := stageTarpSearchChanges(&batch, gen, cut, sha256.Sum256([]byte("second")), []string{keyPrefix + "z"})
+	if err != nil || next.last != 2 || next.first != 3 || next.retiring != 1 || next.usage != cut.usage ||
+		next.digest == cut.digest || batch.Len() != 1 {
+		t.Fatalf("byte overflow must replace the suffix with one marker: %+v, writes=%d, err=%v", next, batch.Len(), err)
 	}
 }

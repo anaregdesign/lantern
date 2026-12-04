@@ -31,10 +31,11 @@ type graphMutationEnvelope struct {
 	OriginEdgeAccepted []bool
 	Receipts           []mutationreceipt.Receipt
 	Projection         []*pb.GraphMutationProjection
+	originOnly         bool // verified peer intent; the receiver has yet to choose a projection
 }
 
 func (e *graphMutationEnvelope) wire() (*pb.Mutation, error) {
-	if e == nil || len(e.Original) == 0 || len(e.Receipts) != len(e.Original) || len(e.OriginEdgeAccepted) != len(e.Original) {
+	if e == nil || e.originOnly || len(e.Original) == 0 || len(e.Receipts) != len(e.Original) || len(e.OriginEdgeAccepted) != len(e.Original) {
 		return nil, errGraphMutation
 	}
 	call := &pb.ReplicatedGraphMutation{
@@ -152,7 +153,23 @@ func graphMutationResource(item *pb.GraphMutationItem, namespace string) (mutati
 	return receiptResourceIdentity(namespace, edge.GetTail(), edge.GetHead())
 }
 
-func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
+// takeGraphMutation validates an owned input and transfers its originals and
+// recorded projection to the immutable envelope. The caller must relinquish
+// any mutable references to the message on success.
+func takeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
+	e, err := validateGraphMutationOrigin(m)
+	if err != nil {
+		return nil, err
+	}
+	e.Projection = m.GetOp().GetGraphMutation().GetProjection()
+	e.originOnly = false
+	return e, nil
+}
+
+// validateGraphMutationOrigin verifies the complete incoming frame. The intent
+// borrows the original items until a new pending slot owns them; the sender's
+// projection is only used for validation and never becomes a receiver decision.
+func validateGraphMutationOrigin(m *pb.Mutation) (*graphMutationEnvelope, error) {
 	if m == nil || m.GetOp() == nil || protoschema.IsNilPointer(m.GetOp().GetOp()) || m.GetOp().GetNoEndpointCreation() || m.GetTombstoneExpiration() != nil ||
 		protoschema.RejectUnknownFields(m.ProtoReflect()) != nil || validateDataFormat(m.GetNamespaceFormat()) != nil ||
 		proto.Size(m) > graphMutationMaxBytes-walwire.RecordHeaderSize || m.GetSeq() == 0 || len(m.GetOrigin()) != 16 ||
@@ -193,6 +210,7 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 		Original:           original,
 		OriginEdgeAccepted: make([]bool, len(original)),
 		Receipts:           receipts,
+		originOnly:         true,
 	}
 
 	var group mutationreceipt.GroupID
@@ -260,15 +278,13 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 	if err := e.validateProjection(call.GetProjection()); err != nil {
 		return nil, err
 	}
-	// Detach only the accepted envelope after all input and projection checks.
+	return e, nil
+}
+
+func (e *graphMutationEnvelope) detachOriginals() {
 	for i, item := range e.Original {
 		e.Original[i] = proto.Clone(item).(*pb.GraphMutationItem)
 	}
-	e.Projection = make([]*pb.GraphMutationProjection, len(call.GetProjection()))
-	for i, v := range call.GetProjection() {
-		e.Projection[i] = proto.Clone(v).(*pb.GraphMutationProjection)
-	}
-	return e, nil
 }
 
 func (e *graphMutationEnvelope) validateProjection(projection []*pb.GraphMutationProjection) error {
@@ -322,6 +338,7 @@ func (e *graphMutationEnvelope) withProjection(projection []*pb.GraphMutationPro
 	}
 	local := *e
 	local.Projection = projection
+	local.originOnly = false
 	m, err := local.wire()
 	if err != nil {
 		return nil, err
@@ -357,7 +374,7 @@ func decodeGraphMutationWAL(raw []byte) (mutationlog.MutationOp, error) {
 	if err := (proto.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
-	e, err := decodeGraphMutation(&m)
+	e, err := takeGraphMutation(&m)
 	if err != nil {
 		return nil, err
 	}

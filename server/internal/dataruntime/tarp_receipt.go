@@ -401,12 +401,13 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, retiredSpoolPath: retiredSpoolPath, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
+	rt.receipt.mixedRowRunScratchBytes = config.MixedRowRunScratchBytes
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}
-	// Relay eviction also advances the application revision. Keep it after
+	// A tighter relay suffix also advances the application revision. Keep it after
 	// the private Graph recovery and certification above.
-	if err = rt.tarp.trimRelay(ctx); err != nil {
+	if err = rt.tarp.selectStartupRelayRetention(ctx, rt.log); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	ready = true

@@ -4,13 +4,21 @@ import (
 	"testing"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 func TestGraphMutationIdentitySingleFinalBoundary(t *testing.T) {
 	e := graphMutationEnvelopeFixture(t)
+	m := e.GraphMutation()
 	var frames []*pb.SubscribeResponse
-	if err := projectMutationIdentities(e.GraphMutation(), func(f *pb.SubscribeResponse) error { frames = append(frames, f); return nil }); err != nil {
+	if err := projectMutationIdentities(m, func(f *pb.SubscribeResponse) error {
+		frames = append(frames, f)
+		if len(frames) == 1 {
+			m.GetOp().GetGraphMutation().GetItems()[2].GetOriginal().GetAddEdge().GetEdge().Tail = "changed by caller"
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if len(frames) != 2 {
@@ -20,7 +28,10 @@ func TestGraphMutationIdentitySingleFinalBoundary(t *testing.T) {
 	if first.IsLast || !last.IsLast || first.Operation != pb.IdentityOperation_IDENTITY_OPERATION_PUT_VERTEX || last.Operation != pb.IdentityOperation_IDENTITY_OPERATION_ADD_EDGE || last.ChunkIndex != 1 || last.FirstItemIndex != 2 || first.Seq != last.Seq {
 		t.Fatal(first, last)
 	}
-	m := proto.Clone(e.GraphMutation()).(*pb.Mutation)
+	if keys := last.GetEdgeKeys(); len(keys) != 1 || keys[0].GetTail() != "a" || keys[0].GetHead() != "b" {
+		t.Fatalf("sender saw caller changes after identity extraction: %v", keys)
+	}
+	m = e.GraphMutation()
 	m.GetOp().GetGraphMutation().Projection = nil
 	frames = nil
 	if err := projectMutationIdentities(m, func(f *pb.SubscribeResponse) error { frames = append(frames, f); return nil }); err != nil {
@@ -28,6 +39,25 @@ func TestGraphMutationIdentitySingleFinalBoundary(t *testing.T) {
 	}
 	if len(frames) != 1 || !frames[0].GetIdentityChunk().IsLast || frames[0].GetIdentityChunk().Operation != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY {
 		t.Fatal(frames)
+	}
+}
+
+func TestGraphMutationReadersRejectUnknownProjectionBeforeSending(t *testing.T) {
+	m := graphMutationEnvelopeFixture(t).GraphMutation()
+	live := m.GetOp().GetGraphMutation().GetProjection()[0].GetPutVertex().GetLive()
+	valid := proto.Clone(m).(*pb.Mutation)
+	if receipt, err := validateSubscribeReceiptEnvelope(m); !receipt || err != nil || !proto.Equal(m, valid) {
+		t.Fatalf("receipt validation changed its borrowed input: receipt=%t, err=%v", receipt, err)
+	}
+	live.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 1))
+	if _, err := validateSubscribeReceiptEnvelope(m); err == nil {
+		t.Fatal("receipt validation accepted unknown projection fields")
+	}
+	if err := projectMutationIdentities(m, func(*pb.SubscribeResponse) error {
+		t.Fatal("sent an identity from an invalid projection")
+		return nil
+	}); err == nil {
+		t.Fatal("identity projection accepted unknown projection fields")
 	}
 }
 

@@ -137,9 +137,13 @@ func NewServingRuntime(
 	if err := validateReceiptConfig(config, backups, replicationConfig); err != nil {
 		return nil, nil, err
 	}
+	if err := logConfig.validateRetainedBytes(); err != nil {
+		return nil, nil, err
+	}
 	options := mutationlog.Options{
-		Capacity:         logConfig.Capacity,
-		SubscriberBuffer: logConfig.SubscriberBuffer,
+		Capacity:                 logConfig.Capacity,
+		SubscriberBuffer:         logConfig.SubscriberBuffer,
+		RetainedStorageByteLimit: uint64(logConfig.RetainedBytes),
 	}
 	if metrics != nil {
 		options.OnDrop = metrics.OnMutationLogSubscriberDropped

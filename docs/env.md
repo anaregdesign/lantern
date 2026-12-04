@@ -35,12 +35,15 @@ VALUE streams also reserve before fetching each stored Vertex attachment.
 Their existing 28-second limit also bounds stalled native reads and writes.
 Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before
 fetching Vertex attachments. Point reads also reserve before making
-duplicate result copies. On stored full-Vertex Search, the request reserves
+duplicate result copies. In both OFF and OIDC, these point and scan reads return
+their fetch and decode workspace after the winning cut closes and response
+assembly finishes. Detached results and cursors retain their credit through HTTP
+handler return. On stored full-Vertex Search, the request reserves
 before loading ranked attachments and cloning a retained cursor page.
 Stored Illuminate reserves during Vertex loads and before constructing its
 reduced Graph response.
 Each response reserves credit based on its uncompressed encoding size before
-encoding starts. The request retains its largest reservations through HTTP
+encoding starts. The request retains its largest encoding reservation through HTTP
 handler return. If Connect compresses a message, the configured send limit
 applies to the compressed bytes. A full reservation pool returns
 `ResourceExhausted`. Compression, payload bytes and decoded structures have
@@ -82,6 +85,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_DRAIN_DELAY_SECONDS` | int | `0` | Zero-drop rolling-update window: keep serving this long after readiness flips NOT_SERVING (0 = disabled). |
 | `LANTERN_GC_EDGE_BUDGET` | int | `0` | Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Tarp TTL reclamation uses its own row and byte batches. |
 | `LANTERN_GC_INTERVAL_SECONDS` | int | `60` | Interval in seconds for online TTL reclamation and the Edge cleanup sweep. |
+| `LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES` | int | `0` | Optional logical byte limit for overlapping GraphStore sort-run files of a new local receipt-backed MutateGraph. Zero disables the limit. Applies to serving after fresh initialization or restart; ordinary in-memory coalescing remains available. |
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR` | string | (empty) | Canonical resolved absolute path to a pre-existing private 0700 directory owned by the server identity for graph-only Snapshot staging; symlink components are rejected. Required with the private peer plane in graph-only mode; configure a dedicated spool path. Pump and anti-entropy share one installer; each attempt takes the directory owner lease. |
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES` | string | `0` | Positive logical disk budget for graph-only Snapshot frame, index, sort and merge files, charged in 4096-byte extents plus 4096 bytes per file including the owner lease. Required with the spool directory; zero/empty settings disable staging only when graph-only HA is disabled. Staged data remains invisible until the active Tarp generation changes. |
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES` | string | `0` | Positive finite graph-only Snapshot protobuf frame limit, no larger than the configured disk allowance, required with an explicit spool directory and disk budget. Decoded frame, contribution rows and per-frame maps consume additional memory; this is not a whole-heap quota. Independent of public request/send caps. |
@@ -113,6 +117,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_MAX_VERTICES` | int | `0` | Soft local-admission cap on the conservative vertex footprint: live vertices plus retained Put barriers (0 = unlimited). Charging born-expired Put barriers prevents a cap bypass. This intentionally overlaps the separate causal-identity budget; replication apply and backup restore bypass it, and edge admission conservatively assumes both endpoints may be new. |
 | `LANTERN_METRICS_ADDR` | string | `:9090` | host:port for the /metrics + /healthz + /readyz HTTP listener (empty disables it). |
 | `LANTERN_MUTATION_LOG_CAPACITY` | int | `100000` | Replication mutation-log ring capacity in entries; size for peak_cluster_rps x retention_seconds. |
+| `LANTERN_MUTATION_LOG_RETAINED_BYTES` | int | `0` | Logical key and value byte cap for the selected durable relay suffix. Zero uses only the entry limit. Positive values must be at least 33 MiB. |
 | `LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER` | int | `512` | Per-subscriber outbound channel depth; a subscriber that falls further behind is gapped. |
 | `LANTERN_MUTEX_PROFILE_FRACTION` | int | `0` | runtime.SetMutexProfileFraction sampling rate (0 = disabled; has runtime cost). |
 | `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) node identity for HLC/replication; generated and persisted on first open in graph-only mode. Receipt-enabled nodes require an explicit matching identity. |

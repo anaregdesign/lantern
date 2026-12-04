@@ -25,11 +25,12 @@ type tarpSearchRefresh struct {
 	directory      string
 	storageOptions tarp.Options
 
-	active       uint64
-	pending      uint64                      // one unconfirmed build or obsolete base awaiting proof
-	advanceRetry *tarpSearchAdvanceSelection // one confirmed same-ID footer waiting for Graph
-	cleanupAfter uint64
-	cleanupDone  bool
+	active          uint64
+	pending         uint64                      // one unconfirmed build or obsolete base awaiting proof
+	advanceRetry    *tarpSearchAdvanceSelection // one confirmed same-ID footer waiting for Graph
+	cleanupAfter    uint64
+	cleanupDone     bool
+	startupSelected uint64 // protected by the sweep until a replacement is confirmed
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -63,8 +64,8 @@ func (r *ServingRuntime) StartDiskSearchWithBudgets(ctx context.Context, directo
 		analyzer:       search.NewScriptAwareAnalyzer(),
 		scorer:         search.DefaultLexicalScorer(),
 		options:        options,
-		maxChangeBytes: 8 << 20,
-		maxChangeKeys:  4096,
+		maxChangeBytes: searchJournalMaxBytes,
+		maxChangeKeys:  searchJournalMaxKeys,
 		lazyBoot:       true,
 	}
 	const startupAttempt = 2 * time.Second
@@ -118,6 +119,7 @@ func (r *ServingRuntime) startSearchWorker(derived *tarp.DB, config tarpSearchSt
 		directory: directory, storageOptions: storageOptions, cancel: cancel, done: make(chan struct{}),
 	}
 	worker.derived.Store(derived)
+	r.tarp.diskSearch.commitGraph = r.Executor().commitTarpSearchGraphRows
 	r.tarp.searchRefresh = worker
 	go worker.run(workerCtx, interval, attempt)
 }
@@ -143,7 +145,7 @@ func (w *tarpSearchRefresh) run(ctx context.Context, interval, attempt time.Dura
 				lastFailure = ""
 				delay = interval
 			} else {
-				if failure := err.Error(); failure != lastFailure {
+				if failure := err.Error(); failure != lastFailure && !errors.Is(err, errTarpSearchGraphCommitDeferred) {
 					slog.Warn("Tarp Search refresh deferred", "error", err)
 					lastFailure = failure
 				}
@@ -195,7 +197,7 @@ func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView
 		return nil, err
 	}
 	defer release()
-	if err := w.relay.ensureTarpSearchSource(ctx); err != nil {
+	if err := w.relay.diskSearch.commitGraph.run(ctx, func() error { return w.relay.ensureTarpSearchSource(ctx) }); err != nil {
 		return nil, err
 	}
 	return w.relay.db.Read()
@@ -220,7 +222,10 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			w.advanceRetry = nil
 			slog.Info("Tarp Search resumed committed advance", "base_id", retry.after.ID,
 				"previous_sequence", retry.before.Source.Sequence, "selected_sequence", retry.after.Source.Sequence)
-			return w.relay.diskSearch.reclaimChanges(ctx, w.relay.db, retry.after)
+			if err := w.relay.diskSearch.reclaimChanges(ctx, w.relay.db, retry.after); err != nil {
+				return err
+			}
+			return w.reclaimAbandonedBase(ctx)
 		}
 		if ctx.Err() != nil || errors.Is(err, tarp.ErrUnhealthy) ||
 			(!errors.Is(err, errTarpSearchCut) && !errors.Is(err, search.ErrBudgetExceeded)) {
@@ -230,6 +235,10 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		// Continue through ordinary certification and replacement.
 		w.advanceRetry = nil
 	}
+	return w.refreshSelectedGraph(ctx, rebuildCtx)
+}
+
+func (w *tarpSearchRefresh) refreshSelectedGraph(ctx, rebuildCtx context.Context) error {
 	view, err := w.readGraph(ctx)
 	if err != nil {
 		return err
@@ -246,6 +255,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, errTarpSearchCut) {
 		return err
 	}
+	derived := w.derived.Load()
 	reader := w.relay.diskSearch
 	selected := reader.base.Load()
 	if selected == nil && w.active == 0 && ref.ID != 0 {
@@ -261,13 +271,20 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	}
 	certified := selected != nil && selected.BaseID() == ref.ID && sameTarpDiskSource(selected.Source(), ref.Source) &&
 		ref.Source.Epoch == input.source.Epoch
-	if certified && reader.badBase.Load() == selected {
-		reader.base.CompareAndSwap(selected, nil)
-		reader.badBase.CompareAndSwap(selected, nil)
-		return w.rebuild(rebuildCtx, view, input, ref.ID)
-	}
-	if !certified {
+	if !certified || reader.badBase.Load() == selected {
 		reader.base.Store(nil)
+		if certified {
+			reader.badBase.CompareAndSwap(selected, nil)
+		}
+		if !w.cleanupDone {
+			// Release the Graph pin while retiring an abandoned base. Once
+			// cleanup completes, recapture the cut before building from it.
+			_ = view.Close()
+			if err := w.reclaimAbandonedBase(ctx); err != nil || !w.cleanupDone {
+				return err
+			}
+			return w.refreshSelectedGraph(ctx, rebuildCtx)
+		}
 		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	// The incremental publisher will admit its own cut. Do not retain
@@ -293,7 +310,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		}
 		return w.reclaimAbandonedBase(ctx)
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || errors.Is(err, errTarpSearchGraphCommitDeferred) {
 		return err
 	}
 	// The same immutable base cannot advance through a suffix exceeding
@@ -311,6 +328,9 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 // An advance can fail after a new Graph revision is selected. Rebuild from
 // a fresh immutable cut only if it still names the base whose advance failed.
 func (w *tarpSearchRefresh) rebuildSelected(ctx context.Context, expected tarpSearchBaseRef) error {
+	if err := w.reclaimAbandonedBase(ctx); err != nil || !w.cleanupDone {
+		return err
+	}
 	view, err := w.relay.db.Read()
 	if err != nil {
 		return err
@@ -350,7 +370,7 @@ func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearch
 			return err
 		}
 		defer func() { _ = pin.Close() }()
-		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived.Load(), retry.after, retry,
+		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived.Load(), retry.after, retry, reader.commitGraph,
 			w.config.analyzer, w.config.scorer, w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
 			return err
 		}
@@ -362,29 +382,53 @@ func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearch
 	})
 }
 
-// Sweep abandoned startup/refresh generations one base at a time. In-process
-// replacement already retires its previous base through pending; the sweep
-// also handles artifacts left before a crash. The worker owns all selectors.
+// Retire abandoned startup bases one at a time before allocating another.
+// Only this worker can select a base. Graph replacement can discard a
+// selector while retirement runs but cannot select an abandoned base.
 func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 	if w.cleanupDone {
 		return nil
 	}
 	derived := w.derived.Load()
-	id, err := search.NextDiskBase(ctx, derived, w.cleanupAfter)
-	if err != nil {
-		return err
-	}
-	if id == 0 {
-		w.cleanupDone = true
-		return nil
-	}
-	if id != w.active && id != w.pending {
+	for {
+		id, resume, err := search.ScanDiskBases(ctx, derived, w.cleanupAfter)
+		if err != nil {
+			return err
+		}
+		if resume != 0 {
+			w.cleanupAfter = resume
+			return nil
+		}
+		if id == 0 {
+			w.cleanupDone = true
+			return nil
+		}
+		if id == w.active || id == w.pending {
+			w.cleanupAfter = id
+			continue
+		}
+		view, err := w.relay.db.Read()
+		if err != nil {
+			return err
+		}
+		ref, err := readTarpSearchBaseRef(ctx, view)
+		if errors.Is(err, tarp.ErrNotFound) {
+			err = nil
+		}
+		if err := errors.Join(err, view.Close()); err != nil {
+			return err
+		}
+		if id == ref.ID {
+			w.startupSelected = id
+			w.cleanupAfter = id
+			continue
+		}
 		if err := search.RetireDiskBase(ctx, derived, id); err != nil {
 			return err
 		}
+		w.cleanupAfter = id
+		return nil
 	}
-	w.cleanupAfter = id
-	return nil
 }
 
 func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstore.ReadView) error {
@@ -429,6 +473,11 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadVi
 	if err != nil {
 		return err
 	}
+	if w.active == 0 {
+		// A Graph replacement can drop the startup selector before this build
+		// captures its source. The sweep protected that old base either way.
+		w.active = w.startupSelected
+	}
 	w.pending = id
 	err = input.build(ctx, derived, id, w.config.analyzer, w.config.options...)
 	// The build has consumed its source. Selector admission can wait, and
@@ -440,7 +489,7 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadVi
 	reader := w.relay.diskSearch
 	ref := tarpSearchBaseRef{ID: id, Source: input.source}
 	if err := reader.publishBase(ctx, func() error {
-		if err := selectTarpSearchBase(ctx, w.relay.db, derived, ref, w.config.analyzer, w.config.scorer,
+		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, derived, ref, nil, reader.commitGraph, w.config.analyzer, w.config.scorer,
 			w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
 			return err
 		}

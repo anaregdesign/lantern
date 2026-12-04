@@ -47,9 +47,9 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
-	// Trimming application records advances the selected revision without
-	// changing the certified Graph. Finish the private Graph handoff first.
-	if err = r.tarp.trimRelay(ctx); err != nil {
+	// Selecting tighter relay retention advances the application revision
+	// without changing the certified Graph. Finish the Graph handoff first.
+	if err = r.tarp.selectStartupRelayRetention(ctx, r.log); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
 	ready = true
@@ -64,6 +64,12 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		return nil, err
 	}
 	capacity := opts.EffectiveCapacity()
+	if opts.RetainedStorageByteLimit != 0 && opts.RetainedStorageByteLimit < tarpstorage.GraphMaxRecordBytes {
+		return nil, fmt.Errorf("relay retained storage byte limit must accommodate a %d-byte Graph record", tarpstorage.GraphMaxRecordBytes)
+	}
+	if uint64(capacity) > math.MaxUint64/tarpstorage.GraphMaxRecordBytes {
+		return nil, errors.New("relay capacity overflows retained storage bytes")
+	}
 	replay, err := newNativeReplayBudget(capacity)
 	if err != nil {
 		return nil, err
@@ -77,7 +83,8 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
-		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
+		capacity: uint64(capacity), retainedByteLimit: opts.RetainedStorageByteLimit,
+		receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
 		publicLiveQueues: publicQueues, peerLiveQueues: peerQueues, relayDeliveryBudget: newRelayDeliveryBudget()}
 	opts.WAL = relay
 	opts.Retained = relay
@@ -103,6 +110,10 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	acknowledged := tarpAcknowledgedOrigins{tarpOriginWitness: resumed.cut.originWitness(), localSeq: resumed.localSeq}
 	relay.acknowledgedOrigins.Store(&acknowledged)
+	relay.startupFirst = resumed.cut.first
+	if resumed.retiring {
+		relay.reclaimPending.Store(new(byte))
+	}
 	rt, err := newGraphRuntime(graph, log, clock, namespace)
 	if err != nil {
 		return nil, errors.Join(err, log.Close())
@@ -146,6 +157,15 @@ func (r *ServingRuntime) TarpStorageObservations() (graph, search tarpstorage.Ob
 		search = tarpstorage.Observe(worker.derived.Load(), worker.storageOptions.BTreeMemoryBudgetBytes)
 	}
 	return graph, search
+}
+
+// OriginRecoveryScratchBytes reports the reserved logical bytes of Origin recovery
+// images through preparation, retirement and cleanup.
+func (r *ServingRuntime) OriginRecoveryScratchBytes() uint64 {
+	if r == nil || r.tarp == nil {
+		return 0
+	}
+	return r.tarp.recoveryOrigins.scratch.reserved.Load()
 }
 
 // TarpBackupWitness binds an independently captured application history to a
@@ -208,6 +228,7 @@ type tarpRelayStartup struct {
 	origins  *originStateTracker
 	recovery *originRecoveryImage
 	localSeq uint64
+	retiring bool
 }
 
 // resume always validates before enabling writes. A changed replay capacity
@@ -233,7 +254,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	}()
 	if view.Revision == 0 {
 		if r.requiresOriginRecovery() {
-			initialImage, err = buildOriginRecoveryImage(ctx, r.db.Directory(), tarpOriginWitness{}, func(func(OriginState) error) error {
+			initialImage, err = r.recoveryOrigins.scratch.build(ctx, r.db.Directory(), tarpOriginWitness{}, func(func(OriginState) error) error {
 				return nil
 			})
 			if err != nil {
@@ -296,9 +317,14 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	}
 	origins := restored.origins.m
 	var unmatchedRelayOrigins uint64
+	physicalFirst, err := readRelayPhysicalFirst(ctx, view.Snapshot, view.Generation, cut.first)
+	if err != nil {
+		return tarpRelayStartup{}, err
+	}
+	restored.retiring = physicalFirst < cut.first
 	scanRelay := func(add func([]byte) error) error {
 		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
-		pos := cut.first - 1
+		pos := physicalFirst - 1
 		var digest [32]byte
 		for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
 			if scanErr != nil {
@@ -308,10 +334,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				return errors.New("invalid or noncontiguous Tarp relay entry")
 			}
 			pos++
-			if pos != cut.first && !bytes.Equal(digest[:], item.Value[:32]) {
+			if pos != physicalFirst && !bytes.Equal(digest[:], item.Value[:32]) {
 				return errors.New("relay history chain differs")
 			}
 			digest = tarpEntryDigest([32]byte(item.Value[:32]), pos, item.Value[32:])
+			if pos < cut.first {
+				continue
+			}
 			op, err := decodeReceiptWALUnion(item.Value[32:])
 			if err != nil {
 				return err
@@ -352,13 +381,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				origins[id] = originRow{seq: seq, hlc: entry.HLC}
 			}
 			if cut.last-pos < r.capacity {
-				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest}
+				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest, bytes: relayRecordBytes(item.Key, item.Value)}
 				if err := visit(entry); err != nil {
 					return err
 				}
 			}
 		}
-		if pos != cut.last || (cut.first <= cut.last && digest != cut.digest) {
+		if pos != cut.last || (physicalFirst <= cut.last && digest != cut.digest) {
 			return errors.New("relay tip differs from manifest")
 		}
 		return nil
@@ -377,7 +406,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	var builder *originRecoveryImageBuilder
 	var scratchErr error
 	if initialImage == nil {
-		builder, scratchErr = newOriginRecoveryImageBuilder(r.db.Directory(), cut.originWitness())
+		builder, scratchErr = r.recoveryOrigins.scratch.newBuilder(ctx, r.db.Directory(), cut.originWitness())
 		if builder != nil {
 			defer builder.close()
 		}
@@ -479,40 +508,6 @@ func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView
 	return check()
 }
 
-// Trim only after the entire startup cut passes graph, relay and receipt
-// validation. Failed validation never discards an existing relay suffix.
-func (r *tarpRelay) trimRelay(ctx context.Context) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		done := false
-		err := r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
-			cut, err := r.readCut(snap, gen)
-			if err != nil {
-				return err
-			}
-			count := cut.last - (cut.first - 1)
-			if count <= r.capacity {
-				done = true
-				return nil
-			}
-			drop := min(count-r.capacity, 1024)
-			end := cut.first + drop
-			for seq := cut.first; seq < end; seq++ {
-				b.Delete(tarpEntryKey(gen, seq))
-			}
-			cut.first = end
-			b.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
-			done = count-drop <= r.capacity
-			return ctx.Err()
-		})
-		if err != nil || done {
-			return err
-		}
-	}
-}
-
 // The historical Append path may retry an uncertain WAL append. A Tarp write
 // is immediately durable or indeterminate and may never reuse its sequence
 // until the persisted cut has been reopened and reconciled.
@@ -536,11 +531,11 @@ func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) (
 			panic(recovered)
 		}
 	}()
-	_, err = s.log.CommitPrepared(op, ts, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+	_, err = s.log.CommitPrepared(op, ts, func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 		if wal != relay {
 			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("graph publication requires the serving Tarp owner")}
 		}
-		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared)
+		return relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared, 0, plan)
 	}, nil)
 	if stagedPublicationRequiresRecovery(err) {
 		s.markReceiptCommitFaultLocked()

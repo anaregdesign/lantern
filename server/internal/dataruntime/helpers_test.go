@@ -249,6 +249,32 @@ func mustRetainedPayloads(t testing.TB, log *mutationlog.Log) []mutationlog.Entr
 	return result
 }
 
+func assertPublishedRelayStorageBytes(t *testing.T, rt *ServingRuntime) uint64 {
+	t.Helper()
+	var expected uint64
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		_, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
+		lo := tarpEntryKey(view.Generation, cut.first)
+		for row, err := range view.Snapshot.ScanRange(t.Context(), lo, hi) {
+			if err != nil {
+				return err
+			}
+			expected += uint64(len(row.Key) + len(row.Value))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.MutationLogRetainedStorageBytes(); got != expected {
+		t.Fatalf("published relay storage = %d bytes, durable suffix has %d bytes", got, expected)
+	}
+	return expected
+}
+
 func mustMutationLogEntry(t *testing.T, log *mutationlog.Log, seq uint64) mutationlog.Entry {
 	t.Helper()
 	entries, cancel, err := log.Subscribe(seq)
@@ -580,7 +606,7 @@ func graphMutationEnvelopeFixture(t testing.TB) *graphMutationEnvelope {
 		Hlc: prototime.EncodeHLC(hlc.Timestamp{WallNs: issued.Add(time.Second).UnixNano(), NodeID: origin}),
 		Op:  &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}},
 	}
-	e, err := decodeGraphMutation(m)
+	e, err := takeGraphMutation(m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,6 +669,22 @@ func requireCommittedOriginSequence(t *testing.T, executor *Executor, origin hlc
 // publishing a replacement Vertex row or materializing a cold descriptor.
 func repairProtectedAddsConnectingFiniteTestVertex(t *testing.T, runtime *ServingRuntime, executor *Executor, original *pb.Vertex) (graphstore.EdgeKey[string], graphstore.SourceID, hlc.Timestamp) {
 	t.Helper()
+	second := holdProtectedAddConnectingFiniteTestVertex(t, runtime, executor, original)
+	if err := executor.ApplyMutation(t.Context(), second); err != nil {
+		t.Fatalf("repair protected Add: %v", err)
+	}
+	add := second.GetOp().GetAddEdge()
+	edge := graphstore.EdgeKey[string]{Tail: add.GetEdge().GetTail(), Head: add.GetEdge().GetHead()}
+	for _, vertex := range runtime.graph.SnapshotVertices() {
+		if vertex.Key == edge.Tail {
+			t.Fatal("repair promoted the finite endpoint descriptor")
+		}
+	}
+	return edge, graphstore.SourceID{ContribID: graphcache.ContribID(add.GetContribId())}, hlcFromProto(second.GetHlc())
+}
+
+func holdProtectedAddConnectingFiniteTestVertex(t *testing.T, runtime *ServingRuntime, executor *Executor, original *pb.Vertex) *pb.Mutation {
+	t.Helper()
 	ctx := t.Context()
 	if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
 		t.Fatal("fixture did not elect settled topology")
@@ -678,15 +720,8 @@ func repairProtectedAddsConnectingFiniteTestVertex(t *testing.T, runtime *Servin
 			t.Fatalf("protected original %d did not remain accepted and unpublished: %v", i, err)
 		}
 	}
-	for _, op := range []*pb.Mutation{first, second} {
-		if err := executor.ApplyMutation(ctx, op); err != nil {
-			t.Fatalf("repair protected Add: %v", err)
-		}
+	if err := executor.ApplyMutation(ctx, first); err != nil {
+		t.Fatalf("repair protected Add: %v", err)
 	}
-	for _, vertex := range runtime.graph.SnapshotVertices() {
-		if vertex.Key == edge.Tail {
-			t.Fatal("repair promoted the finite endpoint descriptor")
-		}
-	}
-	return edge, graphstore.SourceID{ContribID: id}, hlcFromProto(second.GetHlc())
+	return second
 }

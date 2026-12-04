@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -43,7 +45,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	phase = "traversal"
 	started := time.Now()
 	var materialization *illuminateMaterialization
-	if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
+	if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
 		materialization = &illuminateMaterialization{reserve: reserve}
 	}
 	borrow := s.borrowTraversalRead(weightingToCore(request.GetWeighting()), policy.Traversal.WorkBudget, materialization)
@@ -57,10 +59,17 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	if plan.reduce != nil {
 		phase = "reduction"
 		started = time.Now()
-		result, err = result.Reduce(ctx, request.GetSeed(), graphread.Reduction[*pb.Vertex](plan.reduce), plan.keepUnreachable)
+		var workspace *graph.TreeWorkspace
+		if materialization != nil {
+			workspace = graph.NewTreeWorkspace(materialization.reserveReduction)
+		}
+		result, err = result.Reduce(ctx, request.GetSeed(), plan.reduce, plan.keepUnreachable, workspace)
 		reductionDuration = time.Since(started)
 		if err != nil {
 			return nil, optimizerToConnect(err)
+		}
+		if materialization != nil {
+			materialization.reductionBytes = workspace.ResultBytes()
 		}
 	}
 	phase = "response"
@@ -95,7 +104,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 
 type illuminatePlan struct {
 	walk            graphread.Walk[*pb.Vertex]
-	reduce          optimizer
+	reduce          graphread.Reduction[*pb.Vertex]
 	keepUnreachable bool
 }
 

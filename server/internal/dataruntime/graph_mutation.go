@@ -91,7 +91,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 			return nil, invalidReceiptRequest(err)
 		}
 	}
-	pub := stagedPublication{service: s, observe: observation.mark}
+	pub := stagedPublication{service: s, observe: observation.mark, scratchBytes: runtime.mixedRowRunScratchBytes}
 	defer pub.leave()
 	prior, err := pub.admitLocal(ctx, runtime.store, intents, len(vertices), len(edges))
 	if err != nil {
@@ -161,7 +161,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 		return nil, err
 	}
 	mutation := &pb.Mutation{NamespaceFormat: s.namespaceFormat, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: prototime.EncodeHLC(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}}}
-	envelope, err := decodeGraphMutation(mutation)
+	envelope, err := takeGraphMutation(mutation)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}

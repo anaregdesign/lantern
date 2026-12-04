@@ -2,10 +2,12 @@ package provider
 
 import (
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
@@ -21,6 +23,8 @@ import (
 //     replicas at sustained write rates should size capacity as
 //     roughly `peak_cluster_rps × retention_seconds × safety_margin`
 //     and watch `lantern_mutation_log_fill_ratio` for headroom.
+//   - LANTERN_MUTATION_LOG_RETAINED_BYTES adds a logical byte limit to the
+//     durable replay suffix. Zero leaves retention count-only.
 //   - LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER  per-subscriber outbound
 //     channel depth. Each Subscribe stream owns a buffered channel of this
 //     size; the fan-out path uses a non-blocking send and tears the
@@ -29,6 +33,7 @@ import (
 //     (see issue #258). Default 512.
 type MutationLogConfig struct {
 	Capacity         int
+	RetainedBytes    int
 	SubscriberBuffer int
 }
 
@@ -60,8 +65,16 @@ func NewReplicationConfig(c *Config) ReplicationConfig { return c.Replication }
 func loadMutationLogConfig(reader *envconfig.Reader) MutationLogConfig {
 	return MutationLogConfig{
 		Capacity:         envconfig.MutationLogCapacity.Read(reader),
+		RetainedBytes:    envconfig.MutationLogRetainedBytes.Read(reader),
 		SubscriberBuffer: envconfig.MutationLogSubscriberBuffer.Read(reader),
 	}
+}
+
+func (c MutationLogConfig) validateRetainedBytes() error {
+	if c.RetainedBytes != 0 && c.RetainedBytes < tarpstorage.GraphMaxRecordBytes {
+		return fmt.Errorf("%s must be zero or at least %d", envconfig.MutationLogRetainedBytes.Key(), tarpstorage.GraphMaxRecordBytes)
+	}
+	return nil
 }
 
 // loadReplicationConfig reads ReplicationConfig from the environment. Called

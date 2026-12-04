@@ -747,6 +747,176 @@ func TestSparseStoredGraphMutationKeepsTerminalEndpointAbsent(t *testing.T) {
 	}
 }
 
+func TestStoredMixedChecksOmittedFiniteEndpoint(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		peer, graphOnly bool
+	}{
+		{name: "Receipt local"},
+		{name: "Receipt peer", peer: true},
+		{name: "GraphOnly local", graphOnly: true},
+		{name: "GraphOnly peer", graphOnly: true, peer: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, node := t.Context(), hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1700000000, 0).UTC()
+			prior := graphstore.Vertex[string]{Value: "finite", HLC: hlc.Timestamp{WallNs: 1, NodeID: node}, Expiration: now.Add(time.Hour)}
+			anchor := graphstore.EdgeKey[string]{Tail: "finite", Head: "permanent"}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(rows.PutVertex(w, gen, anchor.Tail, prior), rows.PutVertex(w, gen, anchor.Head, graphstore.Vertex[string]{}),
+					putTestResetEdge(rows, w, gen, anchor, graphstore.Edge{HLC: prior.HLC}, graphstore.Source{HLC: prior.HLC, Weight: 5}))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			var graph *GraphCache[string, string]
+			if test.graphOnly {
+				graph = NewGraphCacheWithStaging[string, string](0)
+				graph.applicationClock = func() time.Time { return now }
+				graph.RetainDanglingEdgeHistory()
+				if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := graph.CompleteStorageRecovery(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, found, _ := graph.vertices.PeekResident(anchor.Tail); found || !graph.UsesSettledUnprojectedEdgeHeaders() {
+					t.Fatal("GraphOnly did not omit the finite Vertex on its certified startup cut")
+				}
+			} else {
+				graph = recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+				if _, _, found, _ := graph.vertices.PeekResident(anchor.Tail); found {
+					t.Fatal("certified Receipt restore retained the finite connected descriptor")
+				}
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			stamp := hlc.Timestamp{WallNs: 2, NodeID: node}
+			pair := EdgeKey[string]{Tail: anchor.Head, Head: anchor.Tail}
+			id := ContribID{8}
+			vertices := []VertexItem[string, string]{{Key: "independent", Value: "replacement"}}
+			edges := []EdgeItem[string]{{Tail: pair.Tail, Head: pair.Head, Weight: 7, ContribID: id}}
+			begin := func() *GraphMutationTransaction[string, string] {
+				t.Helper()
+				var tx *GraphMutationTransaction[string, string]
+				var err error
+				if test.peer {
+					tx, err = graph.BeginStoredReplicatedGraphMutation(ctx, vertices, edges, stamp, 0)
+				} else {
+					tx, err = graph.BeginStoredGraphMutation(ctx, vertices, edges, stamp, 0, nil)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(tx.Abort)
+				got := tx.Result()
+				preimage := tx.vertex.stage.checkedVertexBefore[anchor.Tail]
+				if !slices.Equal(got.Vertices.Outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) ||
+					!slices.Equal(got.Edges, []EdgeAddOutcome{{Accepted: true, Effective: 7}}) ||
+					!preimage.checkDegree || preimage.degree.Out != 1 || preimage.receiptHeader == nil ||
+					len(tx.edge.promotedEndpoints) != 0 {
+					t.Fatalf("mixed result or finite preimage = %+v, %+v, %v", got, preimage, tx.edge.promotedEndpoints)
+				}
+				return tx
+			}
+			keys := StorageKeys[string]{Vertices: []string{"independent"}, Edges: []EdgeKey[string]{pair}, SkipImplicitVertices: true}
+			tx := begin()
+			refusal := errors.New("refuse mixed WAL")
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				if err := tx.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+					return err
+				}
+				return refusal
+			}); !errors.Is(err, refusal) {
+				t.Fatalf("refused mixed write = %v", err)
+			}
+			tx.Abort()
+			if _, _, found, _ := graph.vertices.PeekResident(anchor.Tail); found || graph.VertexCount() != 2 || graph.EdgeCount() != 1 {
+				t.Fatal("refusal changed the applied cut or retained a finite descriptor")
+			}
+			writeFinite := func(value string) {
+				t.Helper()
+				row := prior
+				row.Value = value
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutVertex(w, gen, anchor.Tail, row)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx = begin()
+			writeFinite("updated finite payload")
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}); !errors.Is(err, ErrStoredVertexWriterPreimage) {
+				t.Fatalf("mixed writer accepted a changed finite payload with the original metadata: %v", err)
+			}
+			tx.Abort()
+			writeFinite(prior.Value)
+			tx = begin()
+			expected := graph.AppliedTombstoneWitnesses()
+			committed, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}, nil, expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			graph.StoragePublished(keys)
+			if err := errors.Join(graph.StorageVertexTombstonesPublished(expected.Vertex, committed.Vertex),
+				graph.StorageEdgeWritePublished(expected.Edge, committed.Edge, keys),
+				graph.StorageContributionTombstonesPublished(expected.Contribution, committed.Contribution, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.StorageNewEdgesSettled(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tx.Commit()
+			if _, _, found, _ := graph.vertices.PeekResident(anchor.Tail); found || graph.VertexCount() != 3 || graph.EdgeCount() != 2 {
+				t.Fatal("mixed acknowledgement lost the applied census or retained a finite descriptor")
+			}
+			if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string](pair)); err != nil || found {
+				t.Fatalf("old read pin acquired the new Edge: %t/%v", found, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				row, found, err := rows.GetVertex(view.Snapshot, view.Generation, anchor.Tail)
+				if err != nil || !found || row != prior {
+					t.Fatalf("selected finite Vertex = %+v/%t/%v", row, found, err)
+				}
+				source, found, err := rows.GetSource(view.Snapshot, view.Generation, graphstore.EdgeKey[string](pair), graphstore.SourceID{ContribID: id})
+				if err != nil || !found || source.Weight != 7 || source.HLC != stamp {
+					t.Fatalf("selected Source = %+v/%t/%v", source, found, err)
+				}
+				return view.Rows().VerifyGraphMetadata(ctx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -878,7 +1048,11 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 				proof := tx.vertex.stage.checkedVertexBefore
 				wantProofs := 2
 				if test.durable {
-					wantProofs++
+					wantProofs += 2
+					preimage := proof[finite]
+					if !preimage.checkDegree || preimage.degree != (graphstore.TopologyDegree{In: 3}) || preimage.receiptHeader == nil {
+						t.Fatalf("omitted finite endpoint lacks exact physical proof: %+v", preimage)
+					}
 				}
 				if len(proof) != wantProofs || proof[putKey].degree.Out != 1 || proof[endpoint].degree.Out != 1 ||
 					len(tx.edge.promotedEndpoints) != 0 || graph.vertexCountLocked() != 4 {

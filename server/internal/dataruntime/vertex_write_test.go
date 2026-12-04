@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -153,13 +154,16 @@ func newStagedGraphFirstVertexRuntime(t testing.TB, dir string) (*ServingRuntime
 }
 
 func TestSparseLocalVerticesOwnDisjointRowsDuringPeerAddRejection(t *testing.T) {
-	t.Run("Put and repair", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, false) })
-	t.Run("Put with Disk Search", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, true) })
-	t.Run("D4 Delete", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, false, true, false) })
-	t.Run("floor-free Delete", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, false, false, false) })
+	t.Run("Put and repair", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, false, 0) })
+	t.Run("Put with Disk Search", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, true, 0) })
+	t.Run("D4 Delete", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, false, true, false, 0) })
+	t.Run("floor-free Delete", func(t *testing.T) { checkSparseLocalVertexWritesDuringPeerAddRejection(t, false, false, false, 0) })
+	t.Run("Put and repair with byte eviction", func(t *testing.T) {
+		checkSparseLocalVertexWritesDuringPeerAddRejection(t, true, true, false, tarpstorage.GraphMaxRecordBytes)
+	})
 }
 
-func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, diskSearch bool) {
+func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, diskSearch bool, relayBytes uint64) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	open := func() (*ServingRuntime, *Executor) {
@@ -175,7 +179,7 @@ func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, d
 			_ = db.Close()
 			t.Fatal(err)
 		}
-		rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, "")
+		rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16, RetainedStorageByteLimit: relayBytes}, stage, "")
 		if err != nil {
 			_ = db.Close()
 			t.Fatal(err)
@@ -200,8 +204,12 @@ func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, d
 	vertex := func(key, value string) *pb.Vertex {
 		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
 	}
+	targetBefore, targetAfter := "before", "after"
+	if relayBytes != 0 {
+		targetBefore, targetAfter = strings.Repeat("a", 26<<20), strings.Repeat("b", 10<<20)
+	}
 	rt, s := open()
-	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex("target", "before"), vertex("repair", "before")}}); err != nil {
+	if _, err := s.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex("target", targetBefore), vertex("repair", "before")}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Close(); err != nil {
@@ -249,7 +257,11 @@ func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, d
 	apply := func(key string, wantErr connect.Code) {
 		t.Helper()
 		if put {
-			reply, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "after")})
+			value := "after"
+			if key == "target" {
+				value = targetAfter
+			}
+			reply, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, value)})
 			if wantErr != 0 {
 				if connect.CodeOf(err) != wantErr {
 					t.Fatalf("rejected local Put %q = %v/%v", key, reply, err)
@@ -276,8 +288,15 @@ func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, d
 			if i < selected {
 				wantPresent, wantValue = put, "after"
 			}
+			if key == "target" {
+				if i < selected {
+					wantValue = targetAfter
+				} else {
+					wantValue = targetBefore
+				}
+			}
 			if err != nil || present != wantPresent || present && value.Value.GetString_() != wantValue {
-				t.Fatalf("Vertex %q after %d local selections = %+v/%t/%v", key, selected, value, present, err)
+				t.Fatalf("Vertex %q after %d local selections = %t/%v, length %d", key, selected, present, err, len(value.Value.GetString_()))
 			}
 			floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: key})
 			if err != nil || found != (d4 && !put && i < selected) || found && floor.Expiration.IsZero() {
@@ -305,6 +324,15 @@ func checkSparseLocalVertexWritesDuringPeerAddRejection(t *testing.T, put, d4, d
 	checkActive(0, false)
 	apply("target", 0)
 	checkActive(1, false)
+	if relayBytes != 0 {
+		cut := readTestRelayRetention(t, rt)
+		if cut.cut.first != start+1 || cut.cut.last != start+1 || assertPublishedRelayStorageBytes(t, rt) > relayBytes {
+			t.Fatalf("disjoint local publication did not evict the oversized combined suffix: %+v", cut)
+		}
+		if _, err := old.Snapshot.Get(tarpEntryKey(old.Generation, start)); err != nil {
+			t.Fatalf("disjoint local publication invalidated the older relay pin: %v", err)
+		}
+	}
 	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(edge.Tail, "must wait")}); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("overlapping Vertex Put did not defer: %v", err)
 	}
@@ -946,6 +974,7 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
+		oldRelayBytes := assertPublishedRelayStorageBytes(t, rt)
 		stage := rt.tarp.stage
 		rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject accepted live Put")}
 		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
@@ -967,6 +996,9 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		pending := executor.pendingLocalMutation
 		if pending == nil {
 			t.Fatal("the original accepted Put was not retained")
+		}
+		if got := assertPublishedRelayStorageBytes(t, rt); got != oldRelayBytes {
+			t.Fatalf("pending original changed committed relay charge from %d to %d", oldRelayBytes, got)
 		}
 		effect, ok := pending.walOp.(*graphPutEffectEnvelope)
 		if !ok || effect.ownedVertices == nil || !effect.ownedVertices.items[0].expiration.Equal(deadline) {
@@ -997,6 +1029,10 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		}(); err != nil || executor.LocalSeq(origin) != 2 || executor.publicationFaultCount != 0 {
 			t.Fatalf("elapsed owner repair = %v, seq=%d, faults=%d", err, executor.LocalSeq(origin), executor.publicationFaultCount)
 		}
+		repairedRelayBytes := assertPublishedRelayStorageBytes(t, rt)
+		if repairedRelayBytes <= oldRelayBytes {
+			t.Fatalf("repair charged %d bytes, want more than prior %d", repairedRelayBytes, oldRelayBytes)
+		}
 		rows, err := graphstorage.Rows()
 		if err != nil {
 			t.Fatal(err)
@@ -1023,6 +1059,9 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		rt, executor = newStagedGraphFirstVertexRuntime(t, dir)
 		if executor.LocalSeq(origin) != 2 {
 			t.Fatal("recovery lost the accepted Put's origin position")
+		}
+		if got := assertPublishedRelayStorageBytes(t, rt); got != repairedRelayBytes {
+			t.Fatalf("reopen charged %d bytes, want exact repaired %d", got, repairedRelayBytes)
 		}
 		stale := hlc.NodeID{9}
 		old := &pb.Mutation{Origin: stale[:], Seq: 1, Hlc: newHLC(stamp.WallNs-1, stale), Op: &pb.MutationOp{

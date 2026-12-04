@@ -70,6 +70,8 @@ type storageResidency[S comparable, T any] struct {
 
 	// Requested GraphOnly policy. Each cut still needs its own proof.
 	omitsPermanentConnectedVertices bool
+	// Set before serving. Each publication still needs exact incidence.
+	requestsFiniteConnectedOmission bool
 	// Startup has validated elapsed Vertex payloads and will install their D3
 	// transitions from committed chunks after the serving owner's admission.
 	recoveryVertexFloorsPending bool
@@ -111,6 +113,19 @@ func (s *storageResidency[S, T]) detachedReset(key graphstore.EdgeKey[S]) *weigh
 	s.detachedMu.RLock()
 	defer s.detachedMu.RUnlock()
 	return s.detachedResets[key]
+}
+
+// The Graph latch excludes new detached owners while a point cut checks
+// their existing admitted keys. An original ACK may retire an owner.
+func (s *storageResidency[S, T]) detachedResetTouchesVertex(key S) bool {
+	s.detachedMu.RLock()
+	defer s.detachedMu.RUnlock()
+	for edge := range s.detachedResets {
+		if edge.Tail == key || edge.Head == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *storageResidency[S, T]) retainDetachedReset(key graphstore.EdgeKey[S], bucket *weight) {

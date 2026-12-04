@@ -251,6 +251,7 @@ func newLanternService(
 	// because newLanternService is the only provider with access to both
 	// the log/service and the DomainMetrics instance.
 	dm.BindMutationLogSampler(runtime.MutationLogStats)
+	dm.BindMutationLogStorageSampler(runtime.MutationLogRetainedStorageBytes)
 	dm.BindOriginStatesSampler(svc.OriginStatesCount)
 	return svc
 }

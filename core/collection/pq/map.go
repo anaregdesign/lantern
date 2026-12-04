@@ -87,17 +87,56 @@ func NewSelection[S comparable, T Number](limit int, smallest bool, less func(a,
 }
 
 func (s *Selection[S, T]) Add(candidate S, priority T) {
+	_ = s.AddAdmitted(candidate, priority, nil)
+}
+
+// AddAdmitted checks admission before retaining an accepted candidate. A
+// replacement reports the evicted candidate, and growth reports both heap
+// backing sizes in slots. Refusal leaves every selected entry unchanged.
+func (s *Selection[S, T]) AddAdmitted(candidate S, priority T, admit func(evicted S, replaced bool, oldSlots, newSlots int) error) error {
 	if s.limit <= 0 {
-		return
+		return nil
 	}
 	if s.h.Len() < s.limit {
+		if admit != nil {
+			oldSlots := cap(s.h.entries)
+			newSlots := oldSlots
+			if s.h.Len() == oldSlots {
+				newSlots = oldSlots + max(1, min(oldSlots, s.limit-oldSlots))
+			}
+			var zero S
+			if err := admit(zero, false, oldSlots, newSlots); err != nil {
+				return err
+			}
+			if newSlots != oldSlots {
+				entries := make([]kEntry[S, T], s.h.Len(), newSlots)
+				copy(entries, s.h.entries)
+				s.h.entries = entries
+			}
+		}
 		heap.Push(&s.h, kEntry[S, T]{value: candidate, priority: priority})
-		return
+		return nil
 	}
 	if s.h.replaces(candidate, priority, s.h.entries[0]) {
+		if admit != nil {
+			slots := cap(s.h.entries)
+			if err := admit(s.h.entries[0].value, true, slots, slots); err != nil {
+				return err
+			}
+		}
 		s.h.entries[0] = kEntry[S, T]{value: candidate, priority: priority}
 		heap.Fix(&s.h, 0)
 	}
+	return nil
+}
+
+// Len reports the number of retained candidates.
+func (s *Selection[S, T]) Len() int { return s.h.Len() }
+
+// Clear releases retained candidates and keeps the backing for the next scan.
+func (s *Selection[S, T]) Clear() {
+	clear(s.h.entries)
+	s.h.entries = s.h.entries[:0]
 }
 
 // Visit visits the retained entries in heap order. Do not change the selection

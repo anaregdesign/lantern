@@ -53,6 +53,14 @@ func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarp.DB, config
 	}
 	if base == nil {
 		if config.lazyBoot {
+			// Only a fresh sidecar can build an empty base before starting
+			// the worker that resolves and retires abandoned bases.
+			if _, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter)); !errors.Is(err, tarp.ErrNotFound) {
+				if err == nil {
+					err = search.ErrIndexIncomplete
+				}
+				return 0, err
+			}
 			for _, err := range source.documents(ctx) {
 				if err != nil {
 					return 0, err
@@ -144,12 +152,23 @@ func (r *ServingRuntime) ClearDiskSearchSelection(ctx context.Context) error {
 	}
 	return r.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
 		key := tarpServiceKey(gen, tarpSearchBase)
-		if _, err := snap.GetContext(ctx, key); errors.Is(err, tarp.ErrNotFound) {
-			return nil
-		} else if err != nil {
+		if _, err := snap.GetContext(ctx, key); err == nil {
+			batch.Delete(key)
+		} else if !errors.Is(err, tarp.ErrNotFound) {
 			return err
 		}
-		batch.Delete(key)
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if errors.Is(err, tarp.ErrNotFound) {
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if !cut.disabled {
+			cut.discard()
+			cut.disabled = true
+			batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
+		}
 		return ctx.Err()
 	})
 }
@@ -158,7 +177,11 @@ func (r *ServingRuntime) ClearDiskSearchSelection(ctx context.Context) error {
 // receiver-local relay cut. A graph generation replacement omits this row.
 func (r *tarpRelay) ensureTarpSearchSource(ctx context.Context) error {
 	return r.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
-		if _, err := readTarpSearchCut(ctx, snap, gen); !errors.Is(err, tarp.ErrNotFound) {
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if err == nil && !cut.disabled {
+			return nil
+		}
+		if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 			return err
 		}
 		relay, err := r.readCut(snap, gen)
@@ -167,12 +190,14 @@ func (r *tarpRelay) ensureTarpSearchSource(ctx context.Context) error {
 		}
 		node := r.db.NodeID()
 		digest := sha256.New()
-		digest.Write([]byte("Lantern disk Search source 1"))
+		digest.Write([]byte("Lantern disk Search source 2"))
 		digest.Write(node[:])
 		digest.Write(binary.BigEndian.AppendUint64(nil, gen))
 		digest.Write(relay.digest[:])
-		var cut tarpSearchCut
-		cut.epoch, cut.first = gen, 1
+		digest.Write(cut.digest[:])
+		cut.epoch = gen
+		cut.first = cut.last + 1
+		cut.disabled = false
 		copy(cut.digest[:], digest.Sum(nil))
 		batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
 		return ctx.Err()

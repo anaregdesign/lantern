@@ -74,7 +74,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}}},
 		}}
 		var acknowledged tarpAcknowledgedOrigins
-		if _, err := r.writeWithApplyWindow(entry, tx, nil, &acknowledged); err != nil {
+		if _, err := r.writeWithApplyWindow(entry, tx, nil, &acknowledged, 0, nil); err != nil {
 			return err
 		}
 		tx.Commit()
@@ -315,6 +315,7 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 		t.Fatal(err)
 	}
 	reader := relay.diskSearch
+	reader.commitGraph = executor.commitTarpSearchGraphRows
 	base := reader.base.Load()
 
 	// Retain the Graph writer gate while refresh commits the newer footer

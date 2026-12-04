@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -65,8 +66,8 @@ type currentOutputRequest struct {
 	writer       *currentOutputWriter
 
 	// The output owner's mutex protects this charge and request lifetime.
-	materializationCharge uint64
-	released              bool
+	materialization requestbudget.MaterializationBudget
+	released        bool
 }
 
 // ConfigurePublicOutput runs once, before Serve, on the real public server.
@@ -153,6 +154,10 @@ func (p *CurrentOutput) RequestCapacityRefusals() uint64 {
 }
 
 func (r *currentOutputRequest) reserveMaterialization(ctx context.Context, bytes uint64) error {
+	return r.reserveResponseBytes(ctx, bytes, false)
+}
+
+func (r *currentOutputRequest) reserveResponseBytes(ctx context.Context, bytes uint64, workspace bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -162,12 +167,26 @@ func (r *currentOutputRequest) reserveMaterialization(ctx context.Context, bytes
 	if r.released || p.closed || r.connection.closed {
 		return connect.NewError(connect.CodeUnavailable, errCurrentOutput)
 	}
-	growth := max(bytes, r.materializationCharge) - r.materializationCharge
-	if growth > currentOutputPoolBytes-p.bytes {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data Vertex materialization capacity is saturated"))
+	growth, ok := r.materialization.Reserve(bytes, currentOutputPoolBytes-p.bytes, workspace)
+	if !ok {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data response materialization capacity is saturated"))
 	}
 	p.bytes += growth
-	r.materializationCharge += growth
+	return nil
+}
+
+func (r *currentOutputRequest) finishWorkspace(retained uint64) error {
+	p := r.owner
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r.released {
+		return nil
+	}
+	refund, ok := r.materialization.Finish(retained)
+	if !ok {
+		return connect.NewError(connect.CodeInternal, errors.New("retained response bytes were not reserved"))
+	}
+	p.bytes -= refund
 	return nil
 }
 
@@ -177,7 +196,7 @@ func (p *CurrentOutput) release(r *currentOutputRequest) {
 	c := r.connection
 	c.active--
 	p.active--
-	p.bytes -= p.requestCharge + r.materializationCharge
+	p.bytes -= p.requestCharge + r.materialization.Bytes()
 	r.released = true
 	if c.closed && c.active == 0 {
 		delete(p.connections, c.conn)

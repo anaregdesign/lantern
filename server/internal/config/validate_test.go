@@ -35,6 +35,7 @@ func TestValidateOperationalValues(t *testing.T) {
 		{"vertex causal budget", func(c *Config) { c.Cache.MaxVertexCausalEntries = -1 }, "LANTERN_MAX_VERTEX_CAUSAL_ENTRIES"},
 		{"edge causal budget", func(c *Config) { c.Cache.MaxEdgeCausalEntries = -1 }, "LANTERN_MAX_EDGE_CAUSAL_ENTRIES"},
 		{"GC edge budget", func(c *Config) { c.Cache.GCEdgeBudget = -1 }, "LANTERN_GC_EDGE_BUDGET"},
+		{"mixed graph scratch budget", func(c *Config) { c.Cache.MixedRowRunScratchBytes = -1 }, envconfig.GraphMixedRowRunScratchBytes.Key()},
 		{"default search limit", func(c *Config) { c.Search.DefaultLimit = 0 }, "search limits"},
 		{"maximum search limit", func(c *Config) { c.Search.MaxLimit = 0 }, "search limits"},
 		{"inverted search limits", func(c *Config) { c.Search.DefaultLimit = c.Search.MaxLimit + 1 }, "search limits"},

@@ -162,23 +162,27 @@ func isTrustedReceiptBackupDirectoryRootAlias(path, target string) bool {
 	}
 }
 
-func (b *Backupper) scanReceiptBackupDirectory(visit func(os.DirEntry) error) (err error) {
+func (b *Backupper) scanReceiptBackupDirectory(visit func(os.DirEntry) error) error {
 	dir, err := b.fs.openDir(b.cfg.Dir)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		err = errors.Join(err, dir.Close())
-	}()
-
 	scanned := 0
+	return scanBackupDirectory(dir, receiptBackupDirectoryReadBatch, func(entry os.DirEntry) error {
+		if scanned == receiptBackupDirectoryMaxEntries {
+			return errReceiptBackupDirectoryLimit
+		}
+		scanned++
+		return visit(entry)
+	})
+}
+
+// scanBackupDirectory owns the open directory until the last borrowed batch.
+func scanBackupDirectory(dir receiptBackupReadDir, batch int, visit func(os.DirEntry) error) (err error) {
+	defer func() { err = errors.Join(err, dir.Close()) }()
 	for {
-		entries, readErr := dir.ReadDir(receiptBackupDirectoryReadBatch)
+		entries, readErr := dir.ReadDir(batch)
 		for _, entry := range entries {
-			if scanned == receiptBackupDirectoryMaxEntries {
-				return errReceiptBackupDirectoryLimit
-			}
-			scanned++
 			if err := visit(entry); err != nil {
 				return err
 			}

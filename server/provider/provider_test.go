@@ -89,6 +89,21 @@ func TestNewConfigOperationalComposition(t *testing.T) {
 // failure happens inside NewConfig — the first provider wire constructs — so
 // a refused boot never reaches listener construction.
 func TestNewConfigValidation(t *testing.T) {
+	t.Run("relay byte limit accommodates any legal Graph record", func(t *testing.T) {
+		const name = "LANTERN_MUTATION_LOG_RETAINED_BYTES"
+		for _, arg := range []string{"-1", "34603007"} {
+			t.Setenv(name, arg)
+			if _, err := NewConfig(os.Environ()); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%s: %v", name, arg, err)
+			}
+		}
+		t.Setenv(name, "34603008")
+		cfg, err := NewConfig(os.Environ())
+		if err != nil || cfg.MutationLog.RetainedBytes != 33<<20 {
+			t.Fatalf("minimum relay byte limit did not load: %v", err)
+		}
+	})
+
 	t.Run("GC edge budget loads and rejects a negative value", func(t *testing.T) {
 
 		t.Setenv("LANTERN_GC_EDGE_BUDGET", "5000")

@@ -141,8 +141,8 @@ func TestTarpSearchReclaimBatchesWholeCoveredSequences(t *testing.T) {
 		{8, 5, 8},
 	} {
 		var batch tarp.WriteBatch
-		next, err := stageTarpSearchReclaim(ctx, before.Snapshot, &batch, before.Generation, 1, 4, tc.rows)
-		if next != tc.next || batch.Len() != tc.count || (err != nil) != (tc.next == 0) {
+		next, removed, err := stageTarpSearchReclaim(ctx, before.Snapshot, &batch, before.Generation, 1, 4, tc.rows)
+		if next != tc.next || batch.Len() != tc.count || removed.keys != uint64(tc.count/2) || (err != nil) != (tc.next == 0) {
 			t.Fatalf("maxRows=%d: next=%d, rows=%d, err=%v", tc.rows, next, batch.Len(), err)
 		}
 	}

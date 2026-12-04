@@ -35,6 +35,7 @@ const (
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
 	ordinaryReplay      *mutationlog.ReplayBudget
+	reclaimPending      atomic.Pointer[byte]
 	relayDeliveryBudget *relayDeliveryBudget
 	publicLiveQueues    *mutationlog.LiveQueueBudget
 	peerLiveQueues      *mutationlog.LiveQueueBudget
@@ -54,6 +55,8 @@ type tarpRelay struct {
 	stage               TarpGraphStager
 	namespace           string
 	capacity            uint64
+	retainedByteLimit   uint64
+	startupFirst        uint64
 }
 
 type tarpRelayCut struct {
@@ -199,19 +202,19 @@ func (r *tarpRelay) Write(entry mutationlog.Entry) error {
 	return err
 }
 
-func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+func (r *tarpRelay) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 	if wal != r {
 		return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("relay reference requires its Tarp WAL owner")}
 	}
-	return r.write(entry, nil)
+	return r.writeWithApplyWindow(entry, nil, nil, nil, 0, plan)
 }
 
 func (r *tarpRelay) write(entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex]) (mutationlog.MutationOp, error) {
-	return r.writeWithApplyWindow(entry, staged, nil, nil)
+	return r.writeWithApplyWindow(entry, staged, nil, nil, 0, nil)
 }
 
 func (r *tarpRelay) writeWithApplyWindow(
-	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins,
+	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins, scratchBytes uint64, plan mutationlog.RetentionPlanner,
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
@@ -266,6 +269,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 	}
 	if fault := r.replayReadFault.Load(); fault != nil {
 		return nil, *fault
+	}
+	if plan == nil && r.retainedByteLimit != 0 {
+		return nil, abort(errors.New("byte-bounded relay requires the published suffix planner"))
 	}
 	record, err := encodeRelayRecord(entry.Op, sha256.Size)
 	if err != nil {
@@ -348,6 +354,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 	var nextOrigins tarpAcknowledgedOrigins
 	var publication [sha256.Size]byte
 	var publicationReady bool
+	var retiring bool
 	var admissionIndex *search.DiskIndex
 	var admissionView *search.DiskAdmission
 	defer func() {
@@ -365,6 +372,25 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		if cut.last == math.MaxUint64 || entry.Seq != cut.last+1 {
 			return errors.New("noncontiguous local Tarp relay position")
+		}
+		key := tarpEntryKey(gen, entry.Seq)
+		rowBytes := relayRecordBytes(key, record)
+		nextFirst := cut.first
+		if plan != nil {
+			retention, err := plan(rowBytes)
+			if err != nil {
+				return err
+			}
+			if retention.PreviousFirst != cut.first || retention.First < cut.first || retention.First > entry.Seq {
+				return errors.New("retained suffix differs from the Tarp relay cut")
+			}
+			nextFirst = retention.First
+		} else if entry.Seq-cut.first+1 > r.capacity {
+			nextFirst++
+		}
+		physicalFirst, err := readRelayPhysicalFirst(context.Background(), snap, gen, cut.first)
+		if err != nil {
+			return err
 		}
 		acknowledged := r.acknowledgedOrigins.Load()
 		if acknowledged == nil || acknowledged.tarpOriginWitness != cut.originWitness() {
@@ -407,7 +433,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			if r.diskAdmission && id == r.db.NodeID() && (localVertex == nil || freshLocalVertex) {
 				// Graph-first Edge writes can implicitly create endpoints and
 				// historically converge even when indexing reaches a limit.
-				// Their accepted postimages are always in the Search journal.
+				// Their accepted postimages advance the journal or its rebuild boundary.
 				op := m.GetOp()
 				switch {
 				case stagedSearchAdmission:
@@ -451,28 +477,29 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		cut.originProof = originPath.stage(batch, gen, id, encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
-		batch.Put(tarpEntryKey(gen, entry.Seq), record)
+		batch.Put(key, record)
 		cut.digest = publication
-		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest}
+		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: rowBytes}
 		cut.last = entry.Seq
-		if cut.last-cut.first+1 > r.capacity {
-			// Normal writes drop one row. A lowered runtime limit was already
-			// applied in bounded chunks at startup.
-			batch.Delete(tarpEntryKey(gen, cut.first))
-			cut.first++
-		}
+		retiring = stageRelayReclaim(gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
 		return nil
 	}
 	expectedD4 := r.graph.AppliedTombstoneWitnesses()
 	var publishedD4 graphstore.TombstoneWitnesses
-	if expectedD4.Certified() {
+	if scratchBytes != 0 {
+		publishedD4, err = r.db.UpdateRowsWithScratchBudget(context.Background(), prepare, window, expectedD4, scratchBytes)
+	} else if expectedD4.Certified() {
 		publishedD4, err = r.db.UpdateRowsWithTombstoneWitnesses(context.Background(), prepare, window, expectedD4)
 	} else {
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
 	}
 	if err == nil {
+		if retiring {
+			r.reclaimPending.Store(new(byte))
+		}
 		var vertexSettlement interface {
 			StorageVerticesSettled(context.Context, []string) error
 		}
@@ -572,9 +599,24 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
 			}
 		}
-		if add, ok := entry.Op.(*graphAddEffectEnvelope); staged == nil && ok && add.addStorage.Floors.HasWriteScope() {
-			if err := r.graph.StorageImplicitAddEndpointsSettled(context.Background(), keys); err != nil {
-				return nil, &tarp.OpError{Operation: "settle implicit Add endpoints", Outcome: tarp.Committed, Err: err}
+		if retainedAdd, ok := staged.(*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]); ok {
+			if err := retainedAdd.StorageFiniteEndpointsSettled(context.Background()); err != nil {
+				return nil, &tarp.OpError{Operation: "settle repaired Add endpoints", Outcome: tarp.Committed, Err: err}
+			}
+		}
+		if staged == nil {
+			switch effect := entry.Op.(type) {
+			case *graphAddEffectEnvelope:
+				if effect.addStorage.Floors.HasWriteScope() {
+					err = r.graph.StorageImplicitAddEndpointsSettled(context.Background(), keys)
+				}
+			case *graphPutEffectEnvelope:
+				if effect.edgeRemovals.HasWriteScope() {
+					err = r.graph.StorageImplicitPutEndpointsSettled(context.Background(), keys)
+				}
+			}
+			if err != nil {
+				return nil, &tarp.OpError{Operation: "settle implicit Edge endpoints", Outcome: tarp.Committed, Err: err}
 			}
 		}
 		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {

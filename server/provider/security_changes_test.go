@@ -259,7 +259,7 @@ func TestSecurityChangesShareOFFDataBytesOverHTTP2(t *testing.T) {
 			t.Fatal("refused attachment reached the stream")
 		}
 	}
-	if err := limited.Err(); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if err := limited.Err(); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("attachment was not refused before encoding: %v", err)
 	}
 	waitReturn("value refused")

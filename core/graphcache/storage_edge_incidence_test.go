@@ -156,9 +156,9 @@ func TestReceiptTopologyFollowsOriginalStructuralAddWALOwner(t *testing.T) {
 	})
 	accept := func(key EdgeKey[string], id byte) StorageKeys[string] {
 		t.Helper()
-		outcomes, add, err := graph.AddEdgesCapturingStorageEffectsOnDisjointCut(ctx, []EdgeItem[string]{{
+		outcomes, add, err := graph.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, []EdgeItem[string]{{
 			Tail: key.Tail, Head: key.Head, NoEndpointCreation: true, ContribID: ContribID{id}, Weight: 2,
-		}}, hlc.Timestamp{WallNs: int64(id) + 1}, &WriteAdmission{RequireLiveEndpoints: true})
+		}}, hlc.Timestamp{WallNs: int64(id) + 1}, &WriteAdmission{RequireLiveEndpoints: true}, nil)
 		if err != nil || len(outcomes) != 1 || !outcomes[0].Accepted {
 			t.Fatalf("accept structural Add %v: %v/%v", key, outcomes, err)
 		}

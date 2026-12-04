@@ -53,6 +53,16 @@ const (
 	maxStoredPPRBytes     = 256 << 10
 )
 
+const (
+	traversalKeySlotBytes = 16 // native string header on 64-bit builds
+	// Allow map entry/table overhead and growth. Decoded Vertex bodies are
+	// accounted for independently by the pinned Vertex reader.
+	traversalGraphBytes  = 256
+	traversalVertexBytes = 128
+	traversalRowBytes    = 256
+	traversalEdgeBytes   = 128 // weight and expiry entries share the head key
+)
+
 // Traversal reads one admitted immutable cut. Its caller owns the view
 // and uses one reader per attempt. Traversals retain no rows across calls.
 type Traversal[V any] struct {
@@ -71,6 +81,8 @@ type Traversal[V any] struct {
 
 	reserveVertexRead func(uint64) error
 	retainVertexRead  func(uint64)
+	reserveWork       func(peak, retained uint64) error
+	retainWorkResult  func(uint64)
 }
 
 // NewTraversal binds traversal to the caller-owned cut and admitted scope.
@@ -142,6 +154,23 @@ func (r *Traversal[V]) loadTopology() error {
 // Reads still use the same row budget, attachment verification and liveness.
 func (r *Traversal[V]) WithVertexMaterialization(reserve func(uint64) error, retain func(uint64)) {
 	r.reserveVertexRead, r.retainVertexRead = reserve, retain
+}
+
+// WithWorkspace lends the caller's aggregate admission to this walk. A
+// growth can temporarily hold both backings. Retain receives the workspace
+// still held by the result after the temporary traversal state is released.
+func (r *Traversal[V]) WithWorkspace(reserve func(peak, retained uint64) error, retain func(uint64)) {
+	r.reserveWork, r.retainWorkResult = reserve, retain
+}
+
+func chargeWorkspace(ctx context.Context, reserve func(peak, retained uint64) error, peak, retained uint64) error {
+	if reserve == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return reserve(peak, retained)
 }
 
 func (r *Traversal[V]) vertex(key string) (V, bool, error) {

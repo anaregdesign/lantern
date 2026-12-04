@@ -57,9 +57,9 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 	return c.restoreGraphOnlyStorageForServing(ctx, rows, view, false)
 }
 
-// RestoreGraphOnlyStorageWithConnectedOmission serves certified connected
-// Vertex primaries and settled Edge topology from durable rows after verifying
-// the private startup cut and completing any required expiry normalization.
+// RestoreGraphOnlyStorageWithConnectedOmission serves live Vertex primaries,
+// including finite connected Vertices, and settled Edge topology from a
+// certified durable cut. Startup owns any required expiry normalization.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
 	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, true)
 }
@@ -67,16 +67,17 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx cont
 func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, durableTopology bool) error {
 	var mode storageRestoreMode
 	if durableTopology {
-		mode |= restoreStorageOmitStartupEdgeHeaders
+		mode |= restoreStorageOmitStartupEdgeHeaders | restoreStorageOmitFiniteConnected
 	}
 	return c.restoreConnectedStorage(ctx, rows, view, mode)
 }
 
 // RestoreReceiptStorageWithConnectedOmission qualifies durable Edge topology
-// and canonical Vertex header proof independently on one private startup cut.
+// and canonical Vertex headers, including finite connected Vertices, on one private startup cut.
 // An existing cut must already have the supporting durable projections.
 func (c *GraphCache[S, T]) RestoreReceiptStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreConnectedStorage(ctx, rows, view, restoreStorageReceiptVertexHeaders|restoreStorageOmitStartupEdgeHeaders)
+	return c.restoreConnectedStorage(ctx, rows, view,
+		restoreStorageReceiptVertexHeaders|restoreStorageOmitStartupEdgeHeaders|restoreStorageOmitFiniteConnected)
 }
 
 func (c *GraphCache[S, T]) restoreConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, mode storageRestoreMode) error {
@@ -139,6 +140,8 @@ const (
 	restoreStorageOmitSelectedEdgeHeaders
 	// Startup qualification remains private until the serving owner elects it.
 	restoreStorageOmitStartupEdgeHeaders
+	// Serving policy for finite Vertices on a certified topology.
+	restoreStorageOmitFiniteConnected
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -166,6 +169,9 @@ func (s *storageResidency[S, T]) vertexOmissionPolicy() storageRestoreMode {
 		}
 		if s.receiptVertexHeaders {
 			mode |= restoreStorageReceiptVertexHeaders
+		}
+		if s.requestsFiniteConnectedOmission {
+			mode |= restoreStorageOmitFiniteConnected
 		}
 	}
 	return mode
@@ -434,6 +440,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 	}
 	c.storage.recoveryAt = now
 	c.storage.receiptVertexHeaders = mode&restoreStorageReceiptVertexHeaders != 0
+	c.storage.requestsFiniteConnectedOmission = mode&restoreStorageOmitFiniteConnected != 0
 	startup := mode.startup()
 	if startup || c.storage.expectedGeneration != 0 {
 		c.vertexDeadlinesOwnMembership = true
@@ -541,7 +548,7 @@ func (c *GraphCache[S, T]) restoreStorageRowsFromCut(
 		key := entry.Key
 		var omit bool
 		if omitEdgeHeaders {
-			omit = v.Expiration.IsZero()
+			omit = v.Expiration.IsZero() || c.storage.requestsFiniteConnectedOmission
 			if !omit {
 				degree, err := recovery.GetTopologyDegree(key)
 				if err != nil {

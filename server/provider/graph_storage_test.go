@@ -221,6 +221,10 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		Expiration: timestamppb.New(time.Now().UTC().Add(time.Hour)),
 	}
 	edge := &pb.Edge{Tail: "tail", Head: "head", Weight: 7}
+	connected := &pb.Vertex{
+		Key: edge.GetTail(), Value: &pb.Vertex_String_{String_: "connected finite"},
+		Expiration: timestamppb.New(time.Now().UTC().Add(30 * time.Minute)),
+	}
 	physical := graphcache.EdgeKey[string]{Tail: keyspace.DataPrefix + edge.GetTail(), Head: keyspace.DataPrefix + edge.GetHead()}
 	for _, mode := range []ReceiptMode{ReceiptModeFresh, ReceiptModeRestart} {
 		receipt := validReceiptProviderConfig(mode)
@@ -239,7 +243,7 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		public := runtime.Executor().Public()
 		if mode == ReceiptModeFresh {
 			if _, err := public.PutVertices(t.Context(), &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
-				vertex, {Key: edge.GetTail()}, {Key: edge.GetHead()},
+				vertex, connected, {Key: edge.GetHead()},
 			}}); err != nil {
 				t.Fatal(err)
 			}
@@ -255,6 +259,10 @@ func TestGraphStoreReceiptReopensSparseNamespacedVertexProjection(t *testing.T) 
 		got, err := public.GetVertex(t.Context(), &pb.GetVertexRequest{Key: vertex.GetKey()})
 		if err != nil || !proto.Equal(got.GetVertex(), vertex) || runtime.Executor().LocalSeq(replication.NodeID) != 2 {
 			t.Fatalf("Receipt mode %v changed the exact namespaced cut: %v, %v", mode, got, err)
+		}
+		got, err = public.GetVertex(t.Context(), &pb.GetVertexRequest{Key: connected.GetKey()})
+		if err != nil || !proto.Equal(got.GetVertex(), connected) {
+			t.Fatalf("Receipt mode %v changed the finite connected Vertex: %v, %v", mode, got, err)
 		}
 		visible, err := public.GetEdge(t.Context(), &pb.GetEdgeRequest{Tail: edge.GetTail(), Head: edge.GetHead()})
 		if err != nil || visible.GetEdge().GetWeight() != edge.GetWeight() {
@@ -386,4 +394,121 @@ func TestGraphStoreProductionSearchReopensWithoutRAMPostings(t *testing.T) {
 	if err != nil || vertex.GetVertex().GetString_() != "zebra" {
 		t.Fatalf("derived Search failure affected Graph reads: %v, %v", vertex, err)
 	}
+}
+
+func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t *testing.T) {
+	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	t.Setenv("LANTERN_NODE_ID", "")
+	config, err := NewConfig(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		open := func() (*dataruntime.ServingRuntime, func()) {
+			t.Helper()
+			runtime, closeRuntime, err := NewServingRuntime(config.Receipts, config.Cache, SearchConfig{}, config.MutationLog, config.Replication, backup.Config{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeRuntime)
+			if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || !runtime.GraphCache().AppliedTombstoneWitnesses().Certified() {
+				t.Fatal("provider did not select the certified GraphOnly cut")
+			}
+			return runtime, closeRuntime
+		}
+		runtime, closeRuntime := open()
+		executor := runtime.Executor().WithTombstoneTTL(time.Hour)
+		public := executor.Public()
+		vertex := &pb.Vertex{Key: "finite", Value: &pb.Vertex_String_{String_: "exact retained value"}, Expiration: timestamppb.New(time.Now().Add(time.Hour))}
+		if _, err := public.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+			vertex, {Key: "anchor"}, {Key: "delete"}, {Key: "reset"}, {Key: "source"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, head := range []string{"anchor", "delete", "reset"} {
+			out, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: vertex.Key, Head: head, Weight: 5}})
+			if err != nil || out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("seed Edge %q = %v/%v", head, out, err)
+			}
+		}
+		id := graphcache.ContribID{1}
+		if out, err := public.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: vertex.Key, Head: "source", Weight: 7}, ContribId: id[:]}); err != nil || out.GetEffectiveWeight() != 7 {
+			t.Fatalf("seed Source = %v/%v", out, err)
+		}
+		physical := func(key string) string { return keyspace.DataPrefix + key }
+		check := func(runtime *dataruntime.ServingRuntime, wantDegree uint64) {
+			t.Helper()
+			graph := runtime.GraphCache()
+			for _, slot := range graph.SnapshotVertices() {
+				if slot.Key == physical(vertex.Key) {
+					t.Fatalf("provider retained finite connected descriptor: %+v", slot)
+				}
+			}
+			if got, err := runtime.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: vertex.Key}); err != nil || !proto.Equal(got.GetVertex(), vertex) {
+				t.Fatalf("provider finite Vertex = %v/%v", got, err)
+			}
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				rows, err := graphstorage.Rows()
+				if err != nil {
+					return err
+				}
+				degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, physical(vertex.Key))
+				if err != nil || degree != (graphstore.TopologyDegree{Out: wantDegree}) {
+					t.Fatalf("provider finite endpoint degree = %+v/%v, want %d", degree, err, wantDegree)
+				}
+				return view.Rows().VerifyGraphMetadata(ctx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(runtime, 4)
+		old, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = old.Close() })
+		if got, err := public.DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: vertex.Key, Head: "delete"}); err != nil || !got.GetExisted() {
+			t.Fatalf("ordinary terminal Delete = %v/%v", got, err)
+		}
+		peer := hlc.NodeID{0xfa}
+		if err := executor.ApplyMutation(ctx, &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1,
+			Hlc: &pb.HLCTimestamp{WallNs: time.Now().Add(time.Nanosecond).UnixNano(), NodeId: peer[:]},
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{
+				Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{
+					CausalBarrier: &pb.EdgeCausalBarrier{Tail: physical(vertex.Key), Head: physical("reset")},
+				}}},
+			}}},
+		}); err != nil {
+			t.Fatalf("protected terminal Reset = %v", err)
+		}
+		if got, err := public.DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{Tail: vertex.Key, Head: "source", ContribId: id[:]}); err != nil || !got.GetExisted() {
+			t.Fatalf("terminal Contribution Delete = %v/%v", got, err)
+		}
+		check(runtime, 1)
+		before := runtime.GraphStore().CommittedRevision()
+		origin := runtime.NodeID()
+		rows, err := graphstorage.Rows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, head := range []string{"anchor", "delete", "reset", "source"} {
+			key := graphstore.EdgeKey[string]{Tail: physical(vertex.Key), Head: physical(head)}
+			if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, key); err != nil || !found {
+				t.Fatalf("terminal write changed old pinned Edge %v: %t/%v", key, found, err)
+			}
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+		closeRuntime()
+		runtime, _ = open()
+		if runtime.NodeID() != origin || runtime.GraphStore().CommittedRevision() != before {
+			t.Fatal("unchanged Full reopen did not restore the acknowledged GraphOnly cut")
+		}
+		check(runtime, 1)
+	})
 }

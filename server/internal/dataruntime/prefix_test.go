@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -20,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -586,6 +588,83 @@ func openNamespacedStoredPrefixRuntime(t *testing.T, dir string) (*ServingRuntim
 	}
 	t.Cleanup(func() { _ = rt.Close() })
 	return rt, rt.Executor()
+}
+
+func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	public := executor.Public()
+	second := "scan:b" + strings.Repeat("b", 4<<10)
+	if _, err := public.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "tail", Head: "scan:a", Weight: 1},
+		{Tail: "tail", Head: second, Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "scan:a", Value: &pb.Vertex_Bytes{Bytes: make([]byte, 32<<10)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		scan func(*testing.T, context.Context, uint32, []byte) ([]string, []byte, error)
+	}{
+		{"vertex keys", func(_ *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+			page, err := public.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "scan:", Limit: limit, Cursor: cursor})
+			return page.GetKeys(), page.GetNextCursor(), err
+		}},
+		{"edge keys", func(t *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+			t.Helper()
+			page, err := public.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: "tail", HeadPrefix: "scan:", Limit: limit, Cursor: cursor})
+			var heads []string
+			for _, edge := range page.GetEdges() {
+				if edge.GetTail() != "tail" || edge.GetWeight() != 1 {
+					t.Fatalf("invalid detached Edge %q/%v", edge.GetTail(), edge.GetWeight())
+				}
+				heads = append(heads, edge.GetHead())
+			}
+			return heads, page.GetNextCursor(), err
+		}},
+	}
+	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("test response reservation"))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, limit := range []uint32{1, 2} {
+				var calls int
+				limited := requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
+					calls++
+					if calls == 2 {
+						return refused
+					}
+					return nil
+				})
+				keys, cursor, err := tc.scan(t, limited, limit, nil)
+				if len(keys) != 0 || len(cursor) != 0 || calls != 2 || !errors.Is(err, refused) {
+					t.Fatalf("limit %d published past the reservation (%d keys, %d cursor bytes, %d charges): %v", limit, len(keys), len(cursor), calls, err)
+				}
+				if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+					t.Fatalf("refusal kept %d GraphStore pins", pins)
+				}
+			}
+			var charges []uint64
+			admitted := requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
+				charges = append(charges, bytes)
+				return nil
+			})
+			keys, cursor, err := tc.scan(t, admitted, 1, nil)
+			if err != nil || !slices.Equal(keys, []string{"scan:a"}) || len(cursor) == 0 ||
+				len(charges) != 2 || charges[0] >= charges[1] || charges[1] >= 32<<10 {
+				t.Fatalf("first page must only retain one key and its cursor, got %v/%d/%v: %v", keys, len(cursor), charges, err)
+			}
+			charges = nil
+			keys, cursor, err = tc.scan(t, admitted, 1, cursor)
+			if err != nil || !slices.Equal(keys, []string{second}) || len(cursor) != 0 ||
+				len(charges) != 1 || charges[0] <= uint64(len(second)) {
+				t.Fatalf("final page returned %d keys, %d cursor bytes, charges %v: %v", len(keys), len(cursor), charges, err)
+			}
+		})
+	}
 }
 
 func TestStoredEdgePrefixDeleteWithoutTombstoneRetention(t *testing.T) {
@@ -2618,7 +2697,7 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 			excluded, victim, beyond := prefix+"0", prefix+"a", prefix+"b"
 			items := []*pb.Vertex{{Key: excluded}, {Key: victim}, {Key: beyond}}
 			var expires time.Time
-			if !profile.connected {
+			if !profile.connected || !profile.corrupt {
 				expires = time.Now().Add(30 * time.Minute)
 				items[1].Expiration = timestamppb.New(expires)
 			}
@@ -2953,6 +3032,146 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 			if v, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "p:a", Head: "head"}); v != nil || connect.CodeOf(err) != connect.CodeNotFound {
 				t.Fatalf("prefix Delete exposed a dangling protected Source: %v/%v", v, err)
 			}
+		})
+	}
+}
+
+func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
+	for _, trial := range []struct {
+		name       string
+		resetFirst bool
+	}{{name: "prefix repairs first"}, {name: "Reset repairs first", resetFirst: true}} {
+		t.Run(trial.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+				service := rt.Executor()
+				public := service.Public()
+				deadline := timestamppb.New(time.Now().Add(time.Hour))
+				for _, key := range []string{"reset-tail", "prefix-victim"} {
+					vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}, Expiration: deadline}
+					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				resetKey := graphstore.EdgeKey[string]{Tail: "data:reset-tail", Head: "data:reset-head"}
+				if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "reset-tail", Head: "reset-head", Weight: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				victimEdge := graphstore.EdgeKey[string]{Tail: "data:prefix-victim", Head: "data:kept-head"}
+				id := graphcache.ContribID{9}
+				if _, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: "prefix-victim", Head: "kept-head", Weight: 3, Expiration: deadline}, ContribId: id[:],
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for _, slot := range rt.graph.SnapshotVertices() {
+					if slot.Key == victimEdge.Tail || slot.Key == resetKey.Tail {
+						t.Fatalf("fixture requires omitted finite endpoints: %+v", slot)
+					}
+				}
+				rows, err := diskRows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				old, err := rt.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = old.Close() }()
+				origin := hlc.NodeID{3}
+				reset := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs+1, origin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{
+						Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{
+							CausalBarrier: &pb.EdgeCausalBarrier{Tail: resetKey.Tail, Head: resetKey.Head},
+						}}},
+					}}},
+				}
+				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("hold original WAL")}
+				refuse := func(operation func() error) error {
+					t.Helper()
+					stage := rt.tarp.stage
+					defer func() { rt.tarp.stage = stage }()
+					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+						if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
+							return err
+						}
+						return refusal
+					}
+					return operation()
+				}
+				if err := refuse(func() error { return service.ApplyMutation(ctx, reset) }); !errors.Is(err, refusal) {
+					t.Fatalf("protected Reset refusal = %v", err)
+				}
+				pending := service.provedPeerGraphOwner(origin)
+				if pending == nil || len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || requireCommittedOriginSequence(t, service, origin) != 0 {
+					t.Fatal("Reset did not retain its detached original owner")
+				}
+				local := service.LocalSeq(rt.NodeID())
+				if _, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "reset-tail", Limit: 1}); connect.CodeOf(err) != connect.CodeUnavailable || service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local {
+					t.Fatalf("overlapping finite prefix escaped its Reset owner: %v", err)
+				}
+				if err := refuse(func() error {
+					_, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "prefix-", Limit: 1})
+					return err
+				}); !errors.Is(err, refusal) || rt.GraphStore().CommittedRevision() != old.Revision ||
+					service.LocalSeq(rt.NodeID()) != local || requireCommittedOriginSequence(t, service, origin) != 0 {
+					t.Fatalf("disjoint prefix refusal = %v", err)
+				}
+				original := service.pendingLocalMutation
+				if original == nil || !original.applied || original.walOp.(*graphDeleteEffectEnvelope).vertexAbsence == nil {
+					t.Fatal("the admitted prefix did not retain its exact absence owner")
+				}
+				repairReset := func() {
+					t.Helper()
+					if err := service.ApplyMutation(ctx, reset); err != nil || requireCommittedOriginSequence(t, service, origin) != 1 {
+						t.Fatalf("repair original Reset = %v", err)
+					}
+				}
+				repairDelete := func() {
+					t.Helper()
+					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); err != nil ||
+						service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local+2 {
+						t.Fatalf("repair original prefix Delete = %v", err)
+					}
+				}
+				if trial.resetFirst {
+					repairReset()
+					if service.pendingLocalMutation != original || service.LocalSeq(rt.NodeID()) != local {
+						t.Fatal("repairing Reset changed the prefix owner")
+					}
+					repairDelete()
+				} else {
+					repairDelete()
+					if service.provedPeerGraphOwner(origin) != pending || requireCommittedOriginSequence(t, service, origin) != 0 {
+						t.Fatal("prefix repair acknowledged the unrelated Reset")
+					}
+					repairReset()
+				}
+				oldVertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, victimEdge.Tail)
+				if err != nil || !found || oldVertex.Value.GetString_() != "prefix-victim" || !oldVertex.Expiration.Equal(deadline.AsTime()) {
+					t.Fatalf("old pinned victim = %+v/%t/%v", oldVertex, found, err)
+				}
+				oldSource, found, err := rows.GetSource(old.Snapshot, old.Generation, victimEdge, graphstore.SourceID{ContribID: id})
+				if err != nil || !found || oldSource.Weight != 3 {
+					t.Fatalf("old pinned Source = %+v/%t/%v", oldSource, found, err)
+				}
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, victimEdge.Tail); err != nil || found {
+						t.Fatalf("prefix victim selected after Delete = %t/%v", found, err)
+					}
+					if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, resetKey); err != nil || found {
+						t.Fatalf("terminal Reset header selected = %t/%v", found, err)
+					}
+					got, found, err := rows.GetSource(view.Snapshot, view.Generation, victimEdge, graphstore.SourceID{ContribID: id})
+					if err != nil || !found || !got.Equal(oldSource) {
+						t.Fatalf("unchanged dangling Source = %+v/%t/%v", got, found, err)
+					}
+					return view.Rows().VerifyGraphMetadata(ctx)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
 		})
 	}
 }

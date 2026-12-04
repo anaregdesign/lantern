@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -8,20 +9,25 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"connectrpc.com/connect"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 // PeerTransport binds a certified workload client to current membership.
 // Workload TLS and request admission remain owned by that client.
 type PeerTransport struct {
-	client         *http.Client
-	approvedOrigin func(string) bool
-	resume         *nativeResumeTransport
+	client                   *http.Client
+	approvedOrigin           func(string) bool
+	maxMutationResponseBytes int
+	resume                   *nativeResumeTransport
 }
 
 // NewVerifiedPeerTransportWithResume adds a procedure-scoped duplex client and
 // the per-capture scratch limit. Signed capability status selects its use.
 func NewVerifiedPeerTransportWithResume(client, resume *http.Client, approvedOrigin func(string) bool, maxResumeBytes uint64, maxResponseBytes int) (*PeerTransport, error) {
-	transport, err := NewVerifiedPeerTransport(client, approvedOrigin)
+	transport, err := NewVerifiedPeerTransportWithMutationLimit(client, approvedOrigin, maxResponseBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -38,10 +44,28 @@ func NewVerifiedPeerTransportWithResume(client, resume *http.Client, approvedOri
 // current operator membership. It never attaches a public credential or turns
 // an arbitrary resolved address into an eligible peer.
 func NewVerifiedPeerTransport(client *http.Client, approvedOrigin func(string) bool) (*PeerTransport, error) {
+	return NewVerifiedPeerTransportWithMutationLimit(client, approvedOrigin, 0)
+}
+
+// NewVerifiedPeerTransportWithMutationLimit binds the certified receive limit
+// for full Mutation Subscribe responses. Zero leaves those responses uncapped.
+func NewVerifiedPeerTransportWithMutationLimit(client *http.Client, approvedOrigin func(string) bool, maxResponseBytes int) (*PeerTransport, error) {
 	if client == nil || client.Transport == nil || approvedOrigin == nil {
 		return nil, errors.New("verified peer transport requires owned client and current membership")
 	}
-	return &PeerTransport{client: client, approvedOrigin: approvedOrigin}, nil
+	if maxResponseBytes < 0 {
+		return nil, errors.New("verified peer mutation response limit must be zero or positive")
+	}
+	return &PeerTransport{client: client, approvedOrigin: approvedOrigin, maxMutationResponseBytes: maxResponseBytes}, nil
+}
+
+func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.LanternReplicationServiceClient, baseURL string, request *connect.Request[pb.SubscribeRequest]) (*connect.ServerStreamForClient[pb.SubscribeResponse], error) {
+	if t != nil && t.maxMutationResponseBytes > 0 {
+		// Only mutation reads use the certified relay frame limit. PeerStatus
+		// and Snapshot use the client selected by their own workflows.
+		client = graphv1connect.NewLanternReplicationServiceClient(t.client, baseURL, connect.WithReadMaxBytes(t.maxMutationResponseBytes))
+	}
+	return client.Subscribe(ctx, request)
 }
 
 func validatePeerDNSName(name string) error {

@@ -1995,6 +1995,119 @@ func TestPublishRemoteMutation_GlobalPendingBudgetRejectsBeforeApply(t *testing.
 	}
 }
 
+func TestPublishRemoteMutation_ReservesPredecessorSlotAtPendingCountLimit(t *testing.T) {
+	ctx := t.Context()
+	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+	wal := &failOncePublicationWAL{}
+	log := mutationlog.New(mutationlog.Options{Capacity: 8, WAL: wal})
+	t.Cleanup(func() { _ = log.Close() })
+	svc := NewExecutor(cache).WithReplication(log, hlc.New(bytes16("local"), hlc.Options{}), nil)
+	apply := func(origin hlc.NodeID, seq uint64, key string) error {
+		return svc.ApplyMutation(ctx, &pb.Mutation{Seq: seq, Origin: origin[:], Hlc: newHLC(int64(seq), origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}}}})
+	}
+	longGap, waiting := bytes16("long gap"), bytes16("waiting")
+	for seq := uint64(2); seq < maxPendingMutations; seq++ {
+		if err := apply(longGap, seq, "long-gap"); err != nil {
+			t.Fatalf("queue seq %d: %v", seq, err)
+		}
+	}
+	if err := apply(waiting, 2, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if svc.pendingCount != maxPendingMutations-1 || log.Len() != 0 {
+		t.Fatalf("future queue count=%d log=%d", svc.pendingCount, log.Len())
+	}
+	if err := apply(longGap, maxPendingMutations, "rejected"); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("future frame spent predecessor slot: %v", err)
+	}
+	if err := apply(waiting, 2, "second"); err != nil {
+		t.Fatalf("existing future owner was readmitted: %v", err)
+	}
+	if err := apply(waiting, 1, "first"); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("the predecessor should reach the injected WAL failure: %v", err)
+	}
+	pending := svc.pendingMutations[waiting][1]
+	if pending == nil || !pending.applied || svc.pendingCount != maxPendingMutations || svc.LocalSeq(waiting) != 0 || wal.writes != 1 {
+		t.Fatalf("predecessor lost its graph-first original: pending=%v count=%d seq=%d writes=%d", pending != nil, svc.pendingCount, svc.LocalSeq(waiting), wal.writes)
+	}
+	if err := apply(waiting, 1, "different"); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("different predecessor changed the exact original: %v", err)
+	}
+	if err := apply(waiting, 1, "first"); err != nil {
+		t.Fatalf("exact predecessor retry was blocked at the hard limit: %v", err)
+	}
+	if svc.pendingCount != maxPendingMutations-2 || svc.LocalSeq(waiting) != 2 || svc.LocalSeq(longGap) != 0 || log.Len() != 2 || wal.writes != 3 {
+		t.Fatalf("drain count=%d owners=%d/%d log=%d writes=%d", svc.pendingCount, svc.LocalSeq(waiting), svc.LocalSeq(longGap), log.Len(), wal.writes)
+	}
+	if _, found := cache.GetVertex("different"); found {
+		t.Fatal("conflicting predecessor changed the graph")
+	}
+}
+
+func TestPublishRemoteMutation_ReservesPredecessorBytesWithCertifiedFrames(t *testing.T) {
+	ctx := t.Context()
+	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+	svc := NewExecutor(cache)
+	origin := bytes16("byte budget")
+	makeMutation := func(seq uint64, key string) *pb.Mutation {
+		return &pb.Mutation{Seq: seq, Origin: origin[:], Hlc: newHLC(int64(seq), origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}}}}
+	}
+	future := makeMutation(2, "second")
+	svc.frames = &certifiedReplicationFrames{maxBytes: maxPendingBytes - proto.Size(future)}
+	if err := svc.ApplyMutation(ctx, future); err != nil {
+		t.Fatal(err)
+	}
+	if svc.pendingBytes != proto.Size(future) || svc.pendingCount != 1 {
+		t.Fatalf("future queue bytes=%d count=%d", svc.pendingBytes, svc.pendingCount)
+	}
+	if err := svc.ApplyMutation(ctx, makeMutation(3, "rejected")); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("future frame spent predecessor bytes: %v", err)
+	}
+	if err := svc.ApplyMutation(ctx, makeMutation(1, "first")); err != nil {
+		t.Fatalf("missing predecessor did not get reserved bytes: %v", err)
+	}
+	if svc.pendingBytes != 0 || svc.pendingCount != 0 || svc.LocalSeq(origin) != 2 {
+		t.Fatalf("drain bytes=%d count=%d seq=%d", svc.pendingBytes, svc.pendingCount, svc.LocalSeq(origin))
+	}
+	if _, found := cache.GetVertex("second"); !found {
+		t.Fatal("the retained future frame did not publish")
+	}
+}
+
+func TestPendingPredecessorBytes(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		frame    *certifiedReplicationFrames
+		receipts bool
+		want     int
+	}{
+		{name: "manual"},
+		{name: "uncapped", frame: &certifiedReplicationFrames{}},
+		{name: "graph only", frame: &certifiedReplicationFrames{maxBytes: 1 << 19}, want: 1 << 19},
+		{name: "mixed charge", frame: &certifiedReplicationFrames{maxBytes: 1 << 19}, receipts: true, want: (4 << 19) + (64 << 10)},
+		{name: "full allowance", frame: &certifiedReplicationFrames{maxBytes: maxPendingBytes}, receipts: true, want: maxPendingBytes},
+		{name: "above pending allowance", frame: &certifiedReplicationFrames{maxBytes: maxPendingBytes + 1}, want: maxPendingBytes},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc := &Executor{frames: test.frame}
+			if test.receipts {
+				svc.receipts = &receiptCoordinator{}
+			}
+			if got := svc.pendingPredecessorBytes(); got != test.want {
+				t.Fatalf("predecessor bytes=%d, want %d", got, test.want)
+			}
+			if !svc.canAdmitPendingMutation(maxPendingBytes, false) || svc.canAdmitPendingMutation(maxPendingBytes+1, false) {
+				t.Fatal("contiguous admission changed the hard pending byte limit")
+			}
+			if svc.canAdmitPendingMutation(1, true) != (test.want < maxPendingBytes) {
+				t.Fatal("future admission did not observe the remaining pending bytes")
+			}
+		})
+	}
+}
+
 func TestColdEdgePutRepairDefersOverlappingPeerAdd(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

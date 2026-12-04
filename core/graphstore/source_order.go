@@ -368,24 +368,80 @@ func (r *Rows[K, V]) SummarizeEdgeWithAdd(ctx context.Context, view *ReadView, k
 // pinned Edge header, including sources accepted by keep (all if nil). The cut must have
 // a verified Source order. Endpoint liveness is independent of retained rows.
 func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, keep func(SourceID, Source) bool) (EdgeRecoverySummary[K], error) {
-	var zero EdgeRecoverySummary[K]
+	var stats edgeRecoveryStats
+	fold := edgeSourceFold{now: now, recovery: &stats, keep: keep}
+	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, key, edge, &fold); err != nil {
+		return EdgeRecoverySummary[K]{}, err
+	}
+	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, fold.live, stats), nil
+}
+
+// EdgeSourcesReclaimable checks the exact live fold at now. A caller that
+// retains dangling history may stop at the first verified live explicit
+// Source, which proves the bucket must stay regardless of its full weight.
+func (r *Rows[K, V]) EdgeSourcesReclaimable(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, stopOnLiveExplicit bool) (bool, error) {
+	fold := edgeSourceFold{now: now, stopOnLiveExplicit: stopOnLiveExplicit}
+	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
+		return false, err
+	}
+	return fold.live.Reclaimable(), nil
+}
+
+// CheckBoundedEdgeSourceRetirement checks a bucket with no local ordinals on
+// a verified Source order. A live explicit Source proves retention. Otherwise,
+// the next row after the expiry chunk limit defers the decision until Source
+// expiry can make progress. When writer is non-nil, stage the verified Source
+// deletions only after a complete, reclaimable fold on its preimage.
+func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimable, deferred bool, err error) {
+	if entry.Edge.LastOrdinal != 0 {
+		return false, false, fmt.Errorf("%w: bounded Source retirement requires a bucket without local ordinals", ErrInvalidRow)
+	}
+	retirement := edgeSourceRetirementScan{remaining: expiryChunkRows, capture: writer != nil}
+	fold := edgeSourceFold{now: now, stopOnLiveExplicit: true, retirement: &retirement}
+	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
+		return false, false, err
+	}
+	if retirement.deferred || !fold.live.Reclaimable() {
+		return false, retirement.deferred, nil
+	}
+	if writer != nil {
+		// Each captured row already matched its unique canonical primary.
+		// Rule out an uncovered primary before removing the Edge header.
+		count, err := r.countEdgeSourcesUpTo(ctx, snap, gen, entry.Key, len(retirement.retained)+1)
+		if err != nil {
+			return false, false, err
+		}
+		if count != len(retirement.retained) {
+			return false, false, fmt.Errorf("%w: Source missing from retirement order", ErrInvalidRow)
+		}
+	}
+	for _, row := range retirement.retained {
+		if err := r.ReplaceSource(writer, gen, entry.Key, row.ID, &row.Source, nil); err != nil {
+			return false, false, err
+		}
+	}
+	return true, false, ctx.Err()
+}
+
+type edgeSourceRetirementScan struct {
+	remaining int
+	deferred  bool
+	capture   bool
+	retained  []SourceEntry
+}
+
+func (r *Rows[K, V]) scanVerifiedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, fold *edgeSourceFold) error {
 	if err := ctx.Err(); err != nil {
-		return zero, err
+		return err
 	}
 	ready, err := hasSourceOrder(snap, gen)
 	if err != nil {
-		return zero, err
+		return err
 	}
 	if !ready {
-		return zero, fmt.Errorf("%w: Source order missing at Edge summary cut", ErrInvalidRow)
+		return fmt.Errorf("%w: Source order missing at Edge summary cut", ErrInvalidRow)
 	}
-	var stats edgeRecoveryStats
-	fold := edgeSourceFold{now: now, recovery: &stats, keep: keep}
-	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, nil, &fold); err != nil {
-		return zero, err
-	}
-	detail := fold.live
-	return orderedEdgeSummary(EdgeEntry[K]{Key: key, Edge: edge}, detail, stats), nil
+	return r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, nil, fold)
 }
 
 // CountEdgeSourcesUpTo counts canonical Source keys, including expired
@@ -394,12 +450,16 @@ func (r *Rows[K, V]) CountEdgeSourcesUpTo(ctx context.Context, view GenerationRo
 	if limit <= 0 {
 		return 0, ctx.Err()
 	}
-	prefix, err := r.edgeKey(view.generation, rowcodec.SourceFamily, key)
+	return r.countEdgeSourcesUpTo(ctx, view.snapshot, view.generation, key, limit)
+}
+
+func (r *Rows[K, V]) countEdgeSourcesUpTo(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], limit int) (int, error) {
+	prefix, err := r.edgeKey(gen, rowcodec.SourceFamily, key)
 	if err != nil {
 		return 0, err
 	}
 	count := 0
-	for _, err := range view.snapshot.KeysPrefix(ctx, prefix) {
+	for _, err := range snap.KeysPrefix(ctx, prefix) {
 		if err != nil {
 			return 0, err
 		}
@@ -477,19 +537,31 @@ func (f *edgeSourceFold) scanRange(ctx context.Context, snap *tarp.Snapshot, pre
 		if err != nil {
 			return err
 		}
+		if scan := f.retirement; scan != nil {
+			if scan.remaining == 0 {
+				scan.deferred = true
+				break
+			}
+			scan.remaining--
+		}
 		if err := f.add(snap, primary, physical[len(prefix):], lastOrdinal, charge); err != nil {
 			return err
+		}
+		if f.stopOnLiveExplicit && f.live.Explicit {
+			break
 		}
 	}
 	return ctx.Err()
 }
 
 type edgeSourceFold struct {
-	now      time.Time
-	live     graph.EdgeSummary
-	recovery *edgeRecoveryStats
-	keep     func(SourceID, Source) bool
-	visit    func(SourceID, Source) error
+	now                time.Time
+	live               graph.EdgeSummary
+	recovery           *edgeRecoveryStats
+	keep               func(SourceID, Source) bool
+	visit              func(SourceID, Source) error
+	stopOnLiveExplicit bool
+	retirement         *edgeSourceRetirementScan
 }
 
 // sourceKeyBuffer reuses the encoded endpoints and reserves the canonical
@@ -528,6 +600,9 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOr
 	}
 	if f.keep == nil || f.keep(id, source) {
 		f.addSource(source, id.ContribID != ([24]byte{}))
+	}
+	if scan := f.retirement; scan != nil && scan.capture {
+		scan.retained = append(scan.retained, SourceEntry{ID: id, Source: source})
 	}
 	return nil
 }

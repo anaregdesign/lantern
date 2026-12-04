@@ -34,6 +34,36 @@ const (
 	maxPendingSeqGap    = 4096
 )
 
+func mixedPendingCharge(wireBytes, items int) int {
+	// Charge the complete frame, parsed receipts and a possible retry WAL.
+	return 4*wireBytes + 1024*items
+}
+
+func (s *Executor) canAdmitPendingMutation(size int, future bool) bool {
+	countLimit, byteLimit := maxPendingMutations, maxPendingBytes
+	if future {
+		// The missing next sequence must be able to enter and drain future
+		// entries. Keep its allowance inside the same global envelope.
+		countLimit--
+		byteLimit -= s.pendingPredecessorBytes()
+	}
+	return s.pendingCount < countLimit && size <= byteLimit-s.pendingBytes
+}
+
+func (s *Executor) pendingPredecessorBytes() int {
+	if s.frames == nil || s.frames.maxBytes <= 0 {
+		// An uncapped caller has no certified wire bound. Its existing byte
+		// allowance remains shared between contiguous and future entries.
+		return 0
+	}
+	frameBytes := min(s.frames.maxBytes, maxPendingBytes)
+	if s.receipts != nil {
+		maxMixedWire := min(frameBytes, graphMutationMaxBytes-walwire.RecordHeaderSize)
+		frameBytes = max(frameBytes, mixedPendingCharge(maxMixedWire, graphcache.GraphMutationMaxItems))
+	}
+	return frameBytes
+}
+
 type pendingMutation struct {
 	mutation       *pb.Mutation // graph-only input owned through publication
 	receipt        receiptMutationEnvelope
@@ -195,8 +225,9 @@ func completeSelectedGraphRebuild(rebuild func(context.Context) error) error {
 }
 
 type snapshotInstallCompletion struct {
-	done       chan struct{}
-	watermarks *graphSnapshotWatermarks // replicationCutMu
+	done                        chan struct{}
+	watermarks                  *graphSnapshotWatermarks // replicationCutMu
+	searchCommitOnSelectedGraph bool                     // snapshotReadCutMu
 }
 
 // Wait for only the currently admitted attempt, without retaining any service
@@ -277,8 +308,13 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		s.snapshotInstallMu.Unlock()
 		return nil, err
 	}
+	var preSelectorRetry bool
+	if initial != nil {
+		initial.retryRevision = 0
+	}
 	if s.runtime != nil && s.runtime.tarp != nil && (s.snapshotInstallFaulted || s.receiptCommitFaulted || s.publicationFaultCount != 0) {
-		retryable, err := s.canRetryTarpSnapshot(ctx)
+		retryable, err := s.canRetryTarpSnapshot(ctx, initial)
+		preSelectorRetry = retryable && initial != nil && initial.retryRevision != 0
 		if !retryable && err == nil && initial != nil &&
 			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) {
 			var owners snapshotAddOwners
@@ -314,9 +350,9 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
-		if s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
+		if initial.retryRevision == 0 && s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
 			s.publicationFaultCount == 1 && !initial.supersedesAdds {
-			initial.refusedRevision = s.snapshotRefusedRevision
+			initial.retryRevision = s.snapshotRefusedRevision
 		}
 		ownerFaults := s.publicationFaultCount
 		if s.snapshotInstallFaulted {
@@ -337,6 +373,14 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial == nil && s.runtime != nil && s.runtime.tarp != nil {
+		// The Snapshot installer retains custody until it stages the complete
+		// replay. Drain or defer abandoned staging before touching live state.
+		if err := s.runtime.tarp.db.PrepareSnapshotGeneration(ctx); err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
+		}
 		beginReplay := s.runtime.graph.BeginStorageGraphSnapshotReplay
 		if replication.SnapshotReplayEdgeFloorsOnly(ctx) {
 			beginReplay = s.runtime.graph.BeginStorageGraphSnapshotFloorReplay
@@ -361,6 +405,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 	s.snapshotGenerationAttempted = false
 	s.snapshotRefusedRevision = 0
 	s.snapshotDetachedStaging = initial != nil
+	s.snapshotDetachedBeforeSelector = initial != nil && initial.recaptureSeed &&
+		(preSelectorRetry || s.publicationFaultCount == 0 && s.pendingLocalMutation == nil && len(s.pendingGraphOwners) == 0)
 	s.snapshotInstallSequence++
 	attemptID := s.snapshotInstallSequence
 	// This names the Snapshot latch, not the first global publication fault.
@@ -490,6 +536,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					prepared.walOnlyAddRepairs = initial.walOnlyAddRepairs
 				}
 				s.snapshotGenerationAttempted = true
+				s.snapshotDetachedBeforeSelector = false
 				rebuild, err := s.publishTarpGraphSnapshot(ctx, prepared, validate)
 				if err != nil {
 					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
@@ -506,6 +553,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					// The durable selector succeeded and the install still
 					// owns the fault. Committed-view callers can observe it
 					// while recovery builds the projection under the Core cut.
+					completion.searchCommitOnSelectedGraph = s.publicationFaultCount == 1 && !s.receiptCommitFaulted
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()
 					logger.Warn("publication fault transition",
@@ -1288,11 +1336,11 @@ func (s *Executor) publishRemoteMutation(
 		}
 	} else {
 		size := proto.Size(m)
-		if mixed, ok := receipt.(*graphMutationEnvelope); ok {
-			// Own the wire manifest, parsed receipts, and a possible retained retry WAL.
-			size = 4*size + 1024*len(mixed.Receipts)
+		mixed, _ := receipt.(*graphMutationEnvelope)
+		if mixed != nil {
+			size = mixedPendingCharge(size, len(mixed.Receipts))
 		}
-		if s.pendingCount >= maxPendingMutations || size > maxPendingBytes-s.pendingBytes {
+		if !s.canAdmitPendingMutation(size, m.GetSeq()-committed > 1) {
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
 		pending := &pendingMutation{receipt: receipt, size: size}
@@ -1302,6 +1350,9 @@ func (s *Executor) publishRemoteMutation(
 			// The decoded envelope owns the original Receipt intent. Its
 			// Origin and sequence are the queue key; only the admitted HLC
 			// is needed separately when the predecessor arrives.
+			if mixed != nil {
+				mixed.detachOriginals()
+			}
 			pending.receiptStamp = hlcFromProto(m.GetHlc())
 		}
 		if queue == nil {

@@ -17,6 +17,16 @@ type relayOrigin struct {
 	Digest [32]byte
 	Origin hlc.NodeID
 	Seq    uint64
+	bytes  uint64
+}
+
+func (r relayOrigin) RetainedStorageBytes() uint64 { return r.bytes }
+
+// Charge the exact application key and value, including the relay chain
+// prefix and union envelope. Tarp metadata, retiring data and old pins have
+// separate owners.
+func relayRecordBytes(key, value []byte) uint64 {
+	return uint64(len(key)) + uint64(len(value))
 }
 
 func retainedOrigin(entry mutationlog.Entry) (hlc.NodeID, uint64, bool) {
@@ -33,8 +43,8 @@ func retainedOrigin(entry mutationlog.Entry) (hlc.NodeID, uint64, bool) {
 func (r *tarpRelay) CheckReference(entry mutationlog.Entry, ringOp mutationlog.MutationOp) {
 	ref, ok := ringOp.(relayOrigin)
 	id, seq, valid := retainedOrigin(entry)
-	if !ok || !valid || ref.Origin != id || ref.Seq != seq {
-		panic("dataruntime: committed Tarp relay lost its validated origin")
+	if !ok || !valid || ref.Origin != id || ref.Seq != seq || ref.bytes == 0 {
+		panic("dataruntime: committed Tarp relay lost its validated reference")
 	}
 }
 
@@ -79,7 +89,8 @@ func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry)
 			r.owner.replayReadFault.CompareAndSwap(nil, &readErr)
 		}
 	}()
-	raw, err := r.view.Snapshot.GetContext(ctx, tarpEntryKey(r.view.Generation, ref.Seq))
+	key := tarpEntryKey(r.view.Generation, ref.Seq)
+	raw, err := r.view.Snapshot.GetContext(ctx, key)
 	if err != nil {
 		return mutationlog.Entry{}, err
 	}
@@ -87,8 +98,9 @@ func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry)
 		return mutationlog.Entry{}, fmt.Errorf("%w: truncated Tarp replay entry", errInvalidRetainedRelay)
 	}
 	identity, ok := ref.Op.(relayOrigin)
-	if !ok || tarpEntryDigest([32]byte(raw[:32]), ref.Seq, raw[32:]) != identity.Digest {
-		return mutationlog.Entry{}, fmt.Errorf("%w: Tarp replay payload differs from committed digest", errInvalidRetainedRelay)
+	if !ok || identity.bytes != relayRecordBytes(key, raw) ||
+		tarpEntryDigest([32]byte(raw[:32]), ref.Seq, raw[32:]) != identity.Digest {
+		return mutationlog.Entry{}, fmt.Errorf("%w: Tarp replay payload differs from committed size or digest", errInvalidRetainedRelay)
 	}
 	op, err := decodeReceiptWALUnionForDelivery(raw[32:], delivery)
 	if err != nil {

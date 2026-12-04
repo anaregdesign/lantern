@@ -11,6 +11,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -88,7 +89,10 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		// Connect's codecs and buffer pools belong to this HTTP request's
 		// handler, as does the reservation they borrow.
 		if usesStoredReadMaterialization(req.URL.Path) {
-			req = req.WithContext(rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization))
+			req = req.WithContext(requestbudget.WithResponseWorkspace(req.Context(), request.reserveMaterialization, requestbudget.ResponseWorkspace{
+				Reserve: request.reserveWorkspace,
+				Finish:  request.finishWorkspace,
+			}))
 		}
 		newDataRPCHandler(req.URL.Path, svc, owned...).ServeHTTP(w, req)
 	})
@@ -104,11 +108,11 @@ type publicDataRequest struct {
 
 	// The admission mutex protects both the aggregate and this owner's
 	// encoding high-water and one pending handoff to the codec.
-	encodingCharge        uint64
-	materializationCharge uint64
-	approved              proto.Message
-	approvedBinary        bool
-	released              bool
+	encodingCharge  uint64
+	materialization requestbudget.MaterializationBudget
+	approved        proto.Message
+	approvedBinary  bool
+	released        bool
 }
 
 func (a *publicDataAdmission) reserveRequest(req *http.Request) (*publicDataRequest, int) {
@@ -154,24 +158,47 @@ func (r *publicDataRequest) release() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.active--
-	a.bytes -= r.input + r.encodingCharge + r.materializationCharge
+	a.bytes -= r.input + r.encodingCharge + r.materialization.Bytes()
 	r.approved = nil
 	r.released = true
 }
 
 func (r *publicDataRequest) reserveMaterialization(bytes uint64) error {
+	return r.reserveResponseBytes(bytes, false)
+}
+
+func (r *publicDataRequest) reserveWorkspace(bytes uint64) error {
+	return r.reserveResponseBytes(bytes, true)
+}
+
+func (r *publicDataRequest) reserveResponseBytes(bytes uint64, workspace bool) error {
 	if err := r.request.Context().Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	growth := max(bytes, r.materializationCharge) - r.materializationCharge
-	if r.released || growth > a.maxBytes-a.bytes {
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data Vertex materialization capacity is saturated"))
+	if !r.released {
+		if growth, ok := r.materialization.Reserve(bytes, a.maxBytes-a.bytes, workspace); ok {
+			a.bytes += growth
+			return nil
+		}
 	}
-	a.bytes += growth
-	r.materializationCharge += growth
+	return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data response materialization capacity is saturated"))
+}
+
+func (r *publicDataRequest) finishWorkspace(retained uint64) error {
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.released {
+		return nil
+	}
+	refund, ok := r.materialization.Finish(retained)
+	if !ok {
+		return connect.NewError(connect.CodeInternal, errors.New("retained response bytes were not reserved"))
+	}
+	a.bytes -= refund
 	return nil
 }
 

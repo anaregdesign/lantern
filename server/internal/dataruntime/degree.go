@@ -10,8 +10,13 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
+
+// Allow the selected protobuf entry and its namespace envelope copy. Both
+// share the key bytes already charged by the ranker.
+const degreeWireEntryBytes = 256
 
 // TopVerticesByDegree ranks the most-connected live vertices whose key starts
 // with the request prefix by their degree, returning the top k in descending
@@ -47,13 +52,24 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	start := time.Now()
 	k := clampLimit(in.GetK(), scan.ScanDefaultLimit, scan.ScanMaxLimit)
 
-	ranked, err := graphread.TopVerticesByDegree(ctx, s.borrowDegreeRead(policy.Traversal.WorkBudget), graphread.DegreeQuery{
+	var reserve requestbudget.ResponseMaterialization
+	if s.runtime.GraphStore() != nil {
+		reserve = requestbudget.ResponseMaterializationFrom(ctx)
+	}
+	var rankingBytes uint64
+	borrow := s.borrowDegreeRead(policy.Traversal.WorkBudget, reserve, func(bytes uint64) { rankingBytes = bytes })
+	ranked, err := graphread.TopVerticesByDegree(ctx, borrow, graphread.DegreeQuery{
 		Prefix: in.GetPrefix(), Limit: int(k), Direction: degreeDirection(in.GetDirection()), Weighted: in.GetWeighted(),
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	if reserve != nil {
+		if err := reserve(rankingBytes + uint64(len(ranked))*degreeWireEntryBytes); err != nil {
+			return nil, err
+		}
+	}
 	entries := make([]*pb.TopVerticesByDegreeResponse_Entry, len(ranked))
 	for i, e := range ranked {
 		entries[i] = &pb.TopVerticesByDegreeResponse_Entry{

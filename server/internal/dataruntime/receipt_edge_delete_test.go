@@ -1782,7 +1782,11 @@ func TestStoredEdgeDeleteReceiptSurvivesInterruptedPublication(t *testing.T) {
 	// At this point the graph, receipt and origin rows already share a commit.
 	tip, _ := runtime.log.LastSeq()
 	fault := errors.New("interrupted after graph commit")
-	log, err := mutationlog.ResumeRetained(mutationlog.Options{WAL: runtime.tarp, Retained: interruptedRing{cause: fault}}, tip, nil)
+	log, err := mutationlog.ResumeRetained(mutationlog.Options{
+		Capacity: config.Log.Capacity,
+		WAL:      runtime.tarp,
+		Retained: interruptedRing{cause: fault, verifiedThrough: tip},
+	}, tip, runtime.log.RetainedEntries())
 	if err != nil {
 		t.Fatal(err)
 	}

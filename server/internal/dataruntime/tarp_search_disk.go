@@ -141,6 +141,7 @@ type tarpDiskSearchReader struct {
 	project         func(string, *pb.Vertex) search.Document
 	maxChangeBytes  int
 	maxChangeKeys   int
+	commitGraph     tarpSearchGraphCommit
 }
 
 var errDiskSearchPublishing = errors.New("disk Search publication in progress")
@@ -395,7 +396,8 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 				defer cancel()
 			}
 		}
-		if err := selectTarpSearchBase(selectionCtx, graph, derived, ref, analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
+		if err := selectTarpSearchBaseWithRetry(selectionCtx, graph, derived, ref, nil, reader.commitGraph,
+			analyzer, scorer, reader.maxChangeBytes, reader.maxChangeKeys, opts...); err != nil {
 			return err
 		}
 		reader.base.Store(current)

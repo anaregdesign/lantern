@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -115,6 +116,184 @@ func TestSourceAbsentAtOrderChecksBothPhysicalRows(t *testing.T) {
 			cancel()
 			if absent, err := rows.SourceAbsentAtOrder(canceled, cut.Snapshot, cut.Generation, key, id, stamp); absent || !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled absence check = %t/%v", absent, err)
+			}
+		})
+	}
+}
+
+func TestEdgeSourcesReclaimableStopsAtVerifiedLiveExplicitSource(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	explicit := SourceID{ContribID: [24]byte{1}}
+	ordinal := SourceID{Ordinal: 1}
+	trailing := SourceID{ContribID: [24]byte{2}}
+	cases := []struct {
+		name          string
+		first         SourceID
+		expiration    time.Time
+		missingBefore bool
+		earlyProof    bool
+	}{
+		{name: "live explicit", first: explicit, earlyProof: true},
+		{name: "expires at observation", first: explicit, expiration: now},
+		{name: "live zero-ID ordinal", first: ordinal},
+		{name: "live reset zero-ID", first: SourceID{}},
+		{name: "unverified row before live explicit", first: explicit, missingBefore: true},
+	}
+	header := Edge{LastOrdinal: 1}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for _, tc := range cases {
+			key := EdgeKey[string]{Tail: "tail", Head: tc.name}
+			if err := errors.Join(
+				rows.PutEdge(w, gen, key, header),
+				rows.ReplaceSource(w, gen, key, tc.first, nil, &Source{HLC: hlc.Timestamp{WallNs: 2}, Expiration: tc.expiration}),
+				rows.ReplaceSource(w, gen, key, trailing, nil, &Source{HLC: hlc.Timestamp{WallNs: 3}}),
+			); err != nil {
+				return err
+			}
+			if tc.missingBefore {
+				if err := rows.ReplaceSource(w, gen, key, ordinal, nil, &Source{HLC: hlc.Timestamp{WallNs: 1}}); err != nil {
+					return err
+				}
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A missing primary is an oracle for whether the iterator looked beyond
+	// a positive proof. Its order row remains present on the marked cut.
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		for _, tc := range cases {
+			key := EdgeKey[string]{Tail: "tail", Head: tc.name}
+			broken := trailing
+			if tc.missingBefore {
+				broken = ordinal
+			}
+			physical, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, broken)
+			if err != nil {
+				return err
+			}
+			w.Delete(physical)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(cut *ReadView) error {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				key := EdgeKey[string]{Tail: "tail", Head: tc.name}
+				edge := EdgeEntry[string]{Key: key, Edge: header}
+				got, err := rows.EdgeSourcesReclaimable(ctx, cut.Snapshot, cut.Generation, edge, now, true)
+				if got || tc.earlyProof && err != nil || !tc.earlyProof && !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("early retain proof = %t/%v, proof present %t", got, err, tc.earlyProof)
+				}
+				if got, err := rows.EdgeSourcesReclaimable(ctx, cut.Snapshot, cut.Generation, edge, now, false); got || !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("full scan skipped a Source = %t/%v", got, err)
+				}
+			})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	cases := []struct {
+		head                string
+		count               int
+		liveFirst, reclaim  bool
+		breakLast, deferred bool
+		missingOrder        bool
+	}{
+		{head: "at limit", count: expiryChunkRows, reclaim: true},
+		{head: "over limit", count: expiryChunkRows + 1, breakLast: true, deferred: true},
+		{head: "leading live explicit", count: 2, liveFirst: true, breakLast: true},
+		{head: "primary missing from order", count: 2, missingOrder: true},
+	}
+	idFor := func(i int) SourceID { return SourceID{ContribID: [24]byte{byte(i >> 8), byte(i)}} }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for _, tc := range cases {
+			key := EdgeKey[string]{Tail: "tail", Head: tc.head}
+			if err := rows.PutEdge(w, gen, key, Edge{}); err != nil {
+				return err
+			}
+			for i := 1; i <= tc.count; i++ {
+				source := Source{HLC: hlc.Timestamp{WallNs: int64(i)}, Expiration: now}
+				if tc.liveFirst && i == 1 {
+					source.Expiration = time.Time{}
+				}
+				if tc.missingOrder && i == tc.count {
+					if err := rows.PutSource(w, gen, key, idFor(i), source); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := rows.ReplaceSource(w, gen, key, idFor(i), nil, &source); err != nil {
+					return err
+				}
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Missing primaries show that the bound and the positive proof do not
+	// decode the trailing Source rows. Each order key remains present.
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		for _, tc := range cases {
+			if tc.breakLast {
+				key := EdgeKey[string]{Tail: "tail", Head: tc.head}
+				physical, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, idFor(tc.count))
+				if err != nil {
+					return err
+				}
+				w.Delete(physical)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.head, func(t *testing.T) {
+			key := EdgeKey[string]{Tail: "tail", Head: tc.head}
+			before := db.CommittedRevision()
+			err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+				edge := EdgeEntry[string]{Key: key}
+				reclaim, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, edge, now, w)
+				if err == nil && (reclaim != tc.reclaim || deferred != tc.deferred) {
+					return fmt.Errorf("retirement = %t/%t, want %t/%t", reclaim, deferred, tc.reclaim, tc.deferred)
+				}
+				return err
+			})
+			if tc.missingOrder && !errors.Is(err, ErrInvalidRow) || !tc.missingOrder && err != nil {
+				t.Fatalf("retirement error = %v, missing order = %t", err, tc.missingOrder)
+			}
+			if advanced := db.CommittedRevision() > before; advanced != tc.reclaim {
+				t.Fatalf("revision advanced = %t, reclaimable = %t", advanced, tc.reclaim)
 			}
 		})
 	}

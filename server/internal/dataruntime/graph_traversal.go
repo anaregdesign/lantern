@@ -9,6 +9,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -16,12 +17,14 @@ type degreeRead struct {
 	graph      graphRead
 	budget     graphcache.PPRWorkBudget
 	redactWork bool
+	reserve    requestbudget.ResponseMaterialization
+	retain     func(uint64)
 }
 
-func (s *Executor) borrowDegreeRead(budget graphcache.PPRWorkBudget) graphread.BorrowDegree {
+func (s *Executor) borrowDegreeRead(budget graphcache.PPRWorkBudget, reserve requestbudget.ResponseMaterialization, retain func(uint64)) graphread.BorrowDegree {
 	return func(ctx context.Context, visit func(graphread.DegreeView) error) error {
 		return s.withGraphRows(ctx, func(read graphRead) error {
-			return visit(degreeRead{graph: read, budget: budget, redactWork: s.dataAuthorization})
+			return visit(degreeRead{graph: read, budget: budget, redactWork: s.dataAuthorization, reserve: reserve, retain: retain})
 		})
 	}
 }
@@ -31,7 +34,11 @@ func (r degreeRead) Degree(ctx context.Context, query graphread.DegreeQuery) ([]
 		ranked := r.graph.backend.TopVerticesByDegreeContext(ctx, query.Prefix, query.Limit, query.Direction, query.Weighted)
 		return ranked, rpcwire.ContextError(ctx.Err())
 	}
-	ranked, err := r.graph.traversal(r.budget).Degree(ctx, query.Prefix, query.Limit, query.Direction, query.Weighted)
+	reader := r.graph.traversal(r.budget)
+	if r.reserve != nil {
+		reader.WithWorkspace(func(peak, _ uint64) error { return r.reserve(peak) }, r.retain)
+	}
+	ranked, err := reader.Degree(ctx, query.Prefix, query.Limit, query.Direction, query.Weighted)
 	return ranked, storedTraversalError(err, r.redactWork)
 }
 
@@ -55,8 +62,9 @@ func (s *Executor) borrowTraversalRead(weighting graphcache.EdgeWeighting, budge
 				if materialization != nil {
 					// Traverse drops a discarded attempt before rebuilding.
 					// The transport keeps its request high-water.
-					materialization.vertexBytes = 0
+					materialization.vertexBytes, materialization.workspaceBytes, materialization.resultBytes = 0, 0, 0
 					view.stored.WithVertexMaterialization(materialization.reserveVertex, materialization.retainVertex)
+					view.stored.WithWorkspace(materialization.reserveWorkspace, materialization.retainWorkspaceResult)
 				}
 			} else if materialization != nil {
 				return graphReadError(graphstore.ErrGenerationChanged)

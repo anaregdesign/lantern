@@ -14,6 +14,7 @@ import (
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -323,7 +324,7 @@ func TestCurrentPublicOutputHTTP2RequestsCannotShareFinalEvent(t *testing.T) {
 			if err != nil || a.BindCurrentSelfOutput(ctx) != nil {
 				return nil, connect.NewError(connect.CodeUnavailable, errors.New("current admission unavailable"))
 			}
-			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			reserve := requestbudget.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
 				return nil, connect.NewError(connect.CodeInternal, errors.New("missing request reservation"))
 			}
@@ -480,6 +481,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 	holdCtx, stopHold := context.WithCancel(ctx)
 	defer stopHold()
 	entered := make(chan struct{})
+	finishWorkspace, workspaceFinished := make(chan struct{}), make(chan struct{})
 	finished := make(chan string, 8)
 	// Leave room for both existing request reservations and only 1 KiB of
 	// further materialization on their shared HTTP/2 connection.
@@ -503,18 +505,32 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 	mux := http.NewServeMux()
 	mux.Handle(path, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
-			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			reserve := requestbudget.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
 				return nil, connect.NewError(connect.CodeInternal, errors.New("missing request reservation"))
 			}
 			if req.Header().Get(operation) == "hold" {
-				if err := reserve(heldBytes); err != nil {
+				workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+				if workspace.Reserve == nil || workspace.Finish == nil {
+					return nil, connect.NewError(connect.CodeInternal, errors.New("missing workspace reservation"))
+				}
+				defer func() { _ = workspace.Finish(0) }()
+				if err := workspace.Reserve(heldBytes); err != nil {
 					return nil, err
 				}
-				if err := reserve(1); err != nil {
+				if err := workspace.Reserve(1); err != nil {
 					return nil, err
 				}
 				close(entered)
+				select {
+				case <-finishWorkspace:
+					if err := workspace.Finish(512); err != nil {
+						return nil, err
+					}
+					close(workspaceFinished)
+				case <-ctx.Done():
+					return nil, rpcwire.ContextError(ctx.Err())
+				}
 				<-ctx.Done()
 				return nil, rpcwire.ContextError(ctx.Err())
 			}
@@ -531,7 +547,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 				return nil, status
 			}
 			return connect.NewResponse(&pb.GetVerticesResponse{Vertices: []*pb.Vertex{{Key: "authenticated"}}}), nil
-		}, testCurrentOutputOptions(limits, guard, connect.WithInterceptors(authenticate), rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithInterceptors(authenticate), rpcwire.ResponseWorkspaceOption(p.ResponseMaterializationWithWorkspace))...)
 	}))
 	mux.Handle(streamPath, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewServerStreamHandler(streamPath, func(ctx context.Context, _ *connect.Request[pb.WatchChangesRequest], stream *connect.ServerStream[pb.WatchChangesResponse]) error {
@@ -539,7 +555,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 			if err != nil {
 				return err
 			}
-			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			reserve := requestbudget.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
 				return connect.NewError(connect.CodeInternal, errors.New("missing streaming request reservation"))
 			}
@@ -581,7 +597,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 			t.Fatal("missing authorized bootstrap output", stream.Err())
 		}
 		if want != 0 {
-			if stream.Receive() || connect.CodeOf(stream.Err()) != want || !strings.Contains(stream.Err().Error(), "Vertex materialization") {
+			if stream.Receive() || connect.CodeOf(stream.Err()) != want || !strings.Contains(stream.Err().Error(), "response materialization") {
 				t.Fatal("refused stream materialization did not preserve terminal status", stream.Err())
 			}
 			return
@@ -627,12 +643,22 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if response, err := call(ctx, "refused"); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if response, err := call(ctx, "refused"); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("second request bypassed the existing pool: %t/%v", response != nil, err)
 	}
 	waitReleased("refused", 1, p.requestCharge+heldBytes)
 	watch("stream refused", connect.CodeResourceExhausted)
 	waitReleased("stream refused", 1, p.requestCharge+heldBytes)
+	close(finishWorkspace)
+	select {
+	case <-workspaceFinished:
+	case <-ctx.Done():
+		t.Fatal("holder did not return its working bytes", ctx.Err())
+	}
+	if response, err := call(ctx, "reuse"); err != nil || len(response.Msg.GetVertices()) != 1 {
+		t.Fatalf("disjoint request did not borrow returned workspace: %v/%v", response, err)
+	}
+	waitReleased("reuse", 1, p.requestCharge+512)
 	stopHold()
 	waitReleased("hold", 0, 0)
 	select {

@@ -39,6 +39,7 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	defer func() { _ = before.Close() }()
 	pinned := s.publishedOriginsOn(before)
 	beforeSeq, _ := rt.log.LastSeq()
+	beforeBytes := assertPublishedRelayStorageBytes(t, rt)
 	s.origins.mu.Lock()
 	s.origins.m[peer] = originRow{seq: 7, hlc: priorStamp}
 	s.origins.mu.Unlock()
@@ -80,6 +81,9 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	if after, _ := rt.log.LastSeq(); after != beforeSeq || s.LocalSeq(peer) != 7 || s.LocalSeq(added) != 0 {
 		t.Fatal("uncertified Snapshot changed the selected cut or recovery projection")
 	}
+	if got := assertPublishedRelayStorageBytes(t, rt); got != beforeBytes {
+		t.Fatalf("refused selector reported %d bytes, want %d", got, beforeBytes)
+	}
 	for _, row := range s.OriginStates() {
 		if row.Origin == added {
 			t.Fatal("refused Snapshot retained a reserved Origin cell")
@@ -108,6 +112,12 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	s.replicationCutMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := assertPublishedRelayStorageBytes(t, rt); got != 0 {
+		t.Fatalf("selected boundary retained %d relay bytes", got)
+	}
+	if _, err := before.Snapshot.Get(tarpEntryKey(before.Generation, beforeSeq)); err != nil {
+		t.Fatalf("original pinned relay row disappeared at selection: %v", err)
 	}
 	selected := rt.tarp.acknowledgedOrigins.Load()
 	if owned, seq, err := owner.point(ctx, selected, peer); !owned || seq != 3 || err != nil {

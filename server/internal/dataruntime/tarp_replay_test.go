@@ -41,11 +41,15 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 		}
 	}
 	checkRefs()
+	before := assertPublishedRelayStorageBytes(t, r)
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	r, s = openTarpTestRuntime(t, dir, 2)
 	checkRefs()
+	if got := assertPublishedRelayStorageBytes(t, r); got != before || got < 2*uint64(len(payload)) {
+		t.Fatalf("reopened relay charge = %d, want %d including both values", got, before)
+	}
 	refBytes := uint64(unsafe.Sizeof(relayOrigin{}))
 	budget, err := mutationlog.NewReplayBudget(2*(uint64(unsafe.Sizeof(mutationlog.Entry{}))+refBytes), refBytes)
 	if err != nil {
@@ -68,6 +72,9 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 		if _, err := s.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: k}}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if got := assertPublishedRelayStorageBytes(t, r); got == 0 || got >= before {
+		t.Fatalf("current suffix = %d bytes while old %d-byte suffix is pinned", got, before)
 	}
 	for i, key := range []string{"a", "b"} {
 		select {
@@ -180,6 +187,9 @@ func TestNativeOrdinaryTicketsResolveExactGraphAndReceipt(t *testing.T) {
 			}
 			if _, err := executor.Public().PutVertices(ctx, req); err != nil {
 				t.Fatal(err)
+			}
+			if got := assertPublishedRelayStorageBytes(t, runtime); got < uint64(len(value)) {
+				t.Fatalf("native durable row was undercharged: %d bytes for %d payload bytes", got, len(value))
 			}
 			var ticket mutationlog.Entry
 			select {
@@ -426,6 +436,7 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := runtime.log.RetainedEntries()
+	beforeBytes := assertPublishedRelayStorageBytes(t, runtime)
 	if len(before) != 1 || revision() != base+1 {
 		t.Fatalf("prepared write retained %d entries at revision %d", len(before), revision())
 	}
@@ -446,11 +457,15 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 	if got := runtime.log.RetainedEntries(); !slices.Equal(before, got) || revision() != base+1 {
 		t.Fatalf("failed append changed ring or revision: %v, %d", got, revision())
 	}
+	if got := assertPublishedRelayStorageBytes(t, runtime); got != beforeBytes {
+		t.Fatalf("failed append reported %d bytes, want prior %d", got, beforeBytes)
+	}
 	runtime.tarp.stage = stage
 	if err := executor.ApplyMutation(t.Context(), remote); err != nil {
 		t.Fatal(err)
 	}
 	refs := runtime.log.RetainedEntries()
+	afterBytes := assertPublishedRelayStorageBytes(t, runtime)
 	if len(refs) != 2 || refs[0] != before[0] || revision() != base+2 {
 		t.Fatalf("retry retained %v at revision %d", refs, revision())
 	}
@@ -481,7 +496,7 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 			if err != nil || !bytes.HasSuffix(footer, digest[:]) {
 				t.Fatalf("Search change at position %d lost the relay digest: %v", entry.Seq, err)
 			}
-			want := relayOrigin{Origin: origin, Seq: 1, Digest: digest}
+			want := relayOrigin{Origin: origin, Seq: 1, Digest: digest, bytes: uint64(len(tarpEntryKey(view.Generation, entry.Seq)) + len(record))}
 			if refs[i].Op != want || entry.Seq != uint64(i+1) || refs[i].Seq != entry.Seq || !refs[i].HLC.Equal(entry.HLC) {
 				t.Fatalf("reference at position %d = %+v, want %+v", entry.Seq, refs[i], want)
 			}
@@ -498,5 +513,8 @@ func TestTarpRetainedRelayReferencesAcrossFailedAppendAndRetry(t *testing.T) {
 	runtime, _ = openTarpTestRuntime(t, dir, 3)
 	if got := runtime.log.RetainedEntries(); !slices.Equal(refs, got) || revision() != base+2 {
 		t.Fatalf("restored references = %v, revision %d", got, revision())
+	}
+	if got := assertPublishedRelayStorageBytes(t, runtime); got != afterBytes {
+		t.Fatalf("restored suffix = %d bytes, want %d", got, afterBytes)
 	}
 }

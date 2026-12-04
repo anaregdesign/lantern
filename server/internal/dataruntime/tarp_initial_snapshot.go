@@ -15,6 +15,7 @@ import (
 )
 
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
+var errGraphSnapshotBaseChanged = errors.New("GraphOnly Snapshot seed changed")
 
 type initialTarpGraphSnapshot struct {
 	at                   time.Time
@@ -36,7 +37,8 @@ type initialTarpGraphSnapshot struct {
 	supersedesAdds       bool
 	walOnlyAddRepairs    int
 	allowDescriptorReuse bool
-	refusedRevision      uint64
+	recaptureSeed        bool
+	retryRevision        uint64
 	searchIndexErr       error
 }
 
@@ -90,13 +92,20 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		return err
 	}
+	retriesExactCut := i.retryRevision != 0 && i.retryRevision == view.Revision
+	requiresCertifiedSeed := i.recaptureSeed && (i.allowDescriptorReuse || i.retryRevision != 0) && !i.supersedesAdds
+	if requiresCertifiedSeed && (!i.coldBase.CanRebuildSelectedProjection(view) || i.retryRevision != 0 && !retriesExactCut) {
+		if err := view.Close(); err != nil {
+			return err
+		}
+		return errGraphSnapshotBaseChanged
+	}
 	empty, err := view.Rows().EmptyGraph(ctx)
 	eligible := empty
 	var cold *graphcache.ColdVertexSnapshotBase
 	if err == nil && i.wireOrderMerge {
 		cold = i.coldBase
-		refused := i.refusedRevision != 0 && i.refusedRevision == view.Revision
-		eligible = cold.CanRebuildSelectedProjection(view) && (i.allowDescriptorReuse || refused)
+		eligible = cold.CanRebuildSelectedProjection(view) && (i.allowDescriptorReuse || retriesExactCut)
 	} else if err == nil && !empty && i.seededMerge {
 		if i.coldBase.Matches(view) {
 			cold, eligible = i.coldBase, true
@@ -113,7 +122,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if !eligible {
 		return errGraphSnapshotNeedsMerge
 	}
-	target, err := db.BeginGenerationContext(ctx)
+	target, err := db.BeginSnapshotGenerationContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -126,6 +135,9 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	}
 	if err != nil || !eligible {
 		target.Abort()
+		if requiresCertifiedSeed && (err == nil || errors.Is(err, graphstore.ErrGenerationChanged)) {
+			return errGraphSnapshotBaseChanged
+		}
 		if err != nil {
 			return err
 		}
@@ -169,10 +181,10 @@ func (i *initialTarpGraphSnapshot) replay(
 // projectionEvidence checks the exact reserved old cut. Descriptor reuse
 // keeps its own shape proof. A covered WAL-only Add changes no rows, so its
 // fully certified old Graph can be retired after the selector as well.
-// A definitely refused selector can reuse this route only at the same clean
-// published revision, with a new reservation and its own staged proof.
+// A checked detached retry can rebuild at its proved prior revision, with a
+// new reservation and its own staged proof.
 func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (compareGraph bool, covered *graphcache.CoveredSnapshotAddReuse, rebuild bool, err error) {
-	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 && i.refusedRevision == 0 {
+	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 && i.retryRevision == 0 {
 		return false, nil, false, nil
 	}
 	base, err := i.target.PinBase(ctx)
@@ -181,8 +193,8 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 	}
 	clean := i.coldBase.CanReuseDescriptors(base)
 	canRebuild := i.coldBase.CanRebuildSelectedProjection(base)
-	if i.refusedRevision != 0 {
-		return false, nil, canRebuild && base.Revision == i.refusedRevision && len(i.pendingAdds) == 0, base.Close()
+	if i.retryRevision != 0 {
+		return false, nil, canRebuild && base.Revision == i.retryRevision && len(i.pendingAdds) == 0, base.Close()
 	}
 	if i.wireOrderMerge {
 		return false, nil, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
@@ -200,7 +212,7 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 // without claiming that any old descriptor or Source fold is reusable.
 func (i *initialTarpGraphSnapshot) recertifySelectedRebuildBase(ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex]) (_ bool, err error) {
 	if i.stage == nil && i.vertexMerge == nil || i.graph != nil || !i.allowDescriptorReuse ||
-		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.refusedRevision != 0 || len(i.pendingAdds) != 0 ||
+		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.retryRevision != 0 || len(i.pendingAdds) != 0 ||
 		i.header.GetNamespaceFormat() == "" ||
 		!live.OmitsPermanentIsolatedVertices() {
 		return false, nil
@@ -266,6 +278,12 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
+	// A healthy publication can move the active cut while the first census
+	// is pinned, leaving the attempt without a preliminary certificate.
+	// The certified profile recaptures once in either case.
+	initial.recaptureSeed = initial.seededMerge &&
+		header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
+		header.GetNamespaceFormat() != "" && s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
 	if len(initial.pendingAdds) != 0 {
 		if initial.coldBase == nil {
 			return false, nil, publicationGapError()
@@ -284,6 +302,23 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		}
 	}
 	finish, err := s.beginSnapshotInstallChecked(ctx, source.Check, initial)
+	if errors.Is(err, errGraphSnapshotBaseChanged) {
+		// Begin failed before replay and released both latches. Certify the
+		// current bounded seed on a new pin using the original sealed source.
+		if err := source.Check(); err != nil {
+			return false, nil, err
+		}
+		if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
+			return false, nil, err
+		}
+		if initial.coldBase == nil {
+			return false, nil, publicationGapError()
+		}
+		finish, err = s.beginSnapshotInstallChecked(ctx, source.Check, initial)
+		if errors.Is(err, errGraphSnapshotBaseChanged) || errors.Is(err, errGraphSnapshotNeedsMerge) {
+			return false, nil, publicationGapError()
+		}
+	}
 	if errors.Is(err, errGraphSnapshotNeedsMerge) {
 		return false, nil, nil
 	}

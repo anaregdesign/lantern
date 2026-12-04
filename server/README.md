@@ -188,6 +188,18 @@ allows 4 MiB records and uses Indexed reopen for rebuildable data. Use the
 Graph settings with serving, `restore-graph-store`, and `compact-graph-store`.
 Generation installation retains its own bounded staging chunks.
 
+`LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES` optionally bounds the overlapping
+GraphStore sort-run files of a new local receipt-backed `MutateGraph`. It
+applies to serving after both fresh initialization and restart. Zero leaves
+the limit unset by default. The writer charges the actual prepared keys and
+values, derived rows, and merge overlap before opening a sort-run file.
+A small request can retire many retained Source rows, which count toward
+the reservation. A spill above the configured limit returns
+`ResourceExhausted` before Graph, Receipt, Origin, or relay publication.
+Ordinary batches and in-memory coalescing remain available at every setting.
+The limit uses logical encoded file lengths. Filesystem allocation, Tarp
+DATA, Tarp staging, and Snapshot workspaces have separate ownership.
+
 Each handle also uses Tarp's default 256 MiB segment target, up to 256
 reusable DATA file handles, and 16 concurrent BatchGet reads. Budget both
 handles together and allow memory for Go heap overhead, concurrent work,
@@ -215,13 +227,17 @@ health metrics to track readiness.
 | `lantern_tarp_pinned_reclaim_data_bytes` | gauge | Portion of the reclaim estimate deferred by the cleaner because of retention pins under disk pressure. |
 | `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
 | `lantern_tarp_graph_read_views` / `lantern_tarp_graph_pinned_generations` | gauge | Open GraphStore read views and their distinct physical generations, including older selected cuts. Only the graph store exports these gauges. |
+| `lantern_tarp_graph_query_read_views` | gauge | Open GraphStore read views borrowed by ordinary Vertex or Edge point reads, scans, and counts. |
 | `lantern_tarp_graph_oldest_pinned_generation_age_seconds` | gauge | Seconds since the oldest continuously pinned physical graph generation acquired its first view. Closing some of that generation's views leaves its age running. Zero when no graph views are open. |
 | `lantern_tarp_graph_retired_read_views` / `lantern_tarp_graph_retired_pinned_generations` | gauge | Open GraphStore read views and distinct pinned physical generations older than the last acknowledged selection. Counts update on selection and view release, even before reclamation runs. |
+| `lantern_tarp_graph_retired_query_read_views` | gauge | The ordinary point, scan, and count views on physical generations older than the acknowledged selection. |
 | `lantern_tarp_graph_oldest_retired_pin_age_seconds` | gauge | Seconds since the oldest continuously pinned retired graph generation acquired its first view. Zero when no retired generation is pinned. |
 | `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
 
 Each scrape reads one engine snapshot and the latest cleaner observation per
-open handle. Counters start at handle open. The value LRU counters cover Tarp's
+open handle. Query view gauges follow the storage borrow through release of
+the read cut. The cleaner gauges report Tarp DATA retirement separately.
+Counters start at handle open. The value LRU counters cover Tarp's
 counted point lookups and BatchGet calls. Ordered scans and reads from older
 pinned cuts can do work outside those counters. A staged Apply can clear the
 value LRU without increasing capacity evictions. The reclaim estimates can lag
@@ -389,7 +405,8 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_snapshot_duration_seconds` | histogram | `peer` | Wall-clock from `Snapshot()` RPC start to last-frame applied (exp buckets `(0.001, 4, 9)`). |
 | `lantern_mutation_log_fill_ratio` | gauge | — | `len(log) / cap(log)` in `[0, 1]`. ≥ 0.8 sustained means peers risk needing a Snapshot reseed. |
 | `lantern_mutation_log_evicted_total` | counter | — | Ring-buffer evictions since process start. Monotonic; sampler resets are tolerated. |
-| `lantern_origin_states_count` | gauge | — | Distinct origins tracked in `originStateTracker` (1 per writer ever observed). Steady-state ≈ peer-set size. |
+| `lantern_origin_states_count` | gauge | — | Distinct origins retained by the local apply path, including historical writers. |
+| `lantern_origin_recovery_scratch_reserved_bytes` | gauge | — | Logical Origin recovery image bytes reserved through preparation, selection and retirement. Includes overlapping images and charges awaiting confirmed cleanup. |
 | `lantern_illuminate_visited_vertices` | histogram | `algorithm`, `reduction`, `objective`, `weighting` | Vertices visited per `Illuminate` call. Per #410/#963 the labels are the orthogonal axes: `algorithm` is the traversal family (`bfs`/`ppr`/`community`) and `reduction` is the post-traversal tree reduction (`none`/`mst`/`spt`). |
 | `lantern_illuminate_visited_edges` | histogram | `algorithm`, `reduction`, `objective`, `weighting` | Edges visited per `Illuminate` call. Same labels as above. |
 | `lantern_illuminate_duration_seconds` | histogram | `algorithm`, `reduction`, `objective`, `weighting`, `phase` | Per-phase (`traversal`, `optimize`) wall-clock; `optimize` only emitted when a reduction actually ran (i.e. `reduction != none`, for the `bfs` and `community` families). |

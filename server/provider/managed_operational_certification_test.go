@@ -112,6 +112,11 @@ func operationalPublicTestCertification(t *testing.T, runtime *SecurityRuntime, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return operationalPublicTestCertificationWithConfig(t, runtime, primary, slow, dataCertified, cfg)
+}
+
+func operationalPublicTestCertificationWithConfig(t *testing.T, runtime *SecurityRuntime, primary *dataruntime.Executor, slow *SlowRPCInterceptor, dataCertified runtimeCertified, cfg *Config) managedOperationalCertified {
+	t.Helper()
 	manager, err := NewManagedOperationalRuntime(t.Context(), runtime, NewOperationalBootstrapConfig(cfg))
 	if err != nil {
 		t.Fatal(err)

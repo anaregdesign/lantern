@@ -633,7 +633,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContrib(items []EdgeItem[S]) Ed
 func (c *GraphCache[S, T]) addEdges(items []EdgeItem[S], outcomes EdgeAddOutcomes) {
 	for _, item := range items {
 		if item.NoEndpointCreation {
-			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil, false)
+			_ = c.addEdgesHLC(context.Background(), items, hlc.Timestamp{}, nil, outcomes, nil, false, nil)
 			return
 		}
 	}
@@ -1115,7 +1115,7 @@ func (c *GraphCache[S, T]) PutVerticesWithExpirationIfAbsentHLC(items []VertexIt
 // rejected item with unchanged meaning. ContribID dedup never contributes
 // here (that is AddEdgesWithExpirationContribHLC's separate count).
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc.Timestamp) (rejected int) {
-	rejected, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, nil, nil, nil, nil, edgePutAppliedCut)
+	rejected, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, nil, nil, nil, nil, edgePutAppliedCut, nil)
 	return rejected
 }
 
@@ -1123,7 +1123,7 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLC(items []EdgeItem[S], ts hlc
 // exact result per item. All accepted items share one final-lock liveness sample.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S], ts hlc.Timestamp) []PutOutcome {
 	outcomes := make([]PutOutcome, len(items))
-	_, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, outcomes, nil, nil, nil, edgePutAppliedCut)
+	_, _ = c.putEdgesWithExpirationHLC(context.Background(), items, ts, false, outcomes, nil, nil, nil, edgePutAppliedCut, nil)
 	return outcomes
 }
 
@@ -1132,7 +1132,7 @@ func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomes(items []EdgeItem[S]
 // overflow before changing either graph or retained causal state.
 func (c *GraphCache[S, T]) PutEdgesWithExpirationHLCOutcomesChecked(items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) ([]PutOutcome, error) {
 	outcomes := make([]PutOutcome, len(items))
-	_, err := c.putEdgesWithExpirationHLC(context.Background(), items, ts, true, outcomes, admission, nil, nil, edgePutAppliedCut)
+	_, err := c.putEdgesWithExpirationHLC(context.Background(), items, ts, true, outcomes, admission, nil, nil, edgePutAppliedCut, nil)
 	return outcomes, err
 }
 
@@ -1154,7 +1154,7 @@ const (
 // PutEdgesCapturingStorageEffects also returns the physical effects of the
 // accepted Put batch, sampled under the same lock as its outcomes.
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
-	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutAppliedCut)
+	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutAppliedCut, nil)
 }
 
 // PutEdgesCapturingStorageEffectsOnCleanCut also qualifies protected
@@ -1162,28 +1162,27 @@ func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffects(ctx context.Context, 
 // touched settled headers for the ordinary ordered reducer. The serving caller
 // excludes other publications and proves no graph-first effect awaits repair.
 func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsOnCleanCut(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
-	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutCleanCut)
+	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutCleanCut, nil)
 }
 
 // PutEdgesCapturingStorageEffectsWithPendingOwners keeps the ordered Put and
 // its original WAL owner. The caller excludes competing publication and
-// proves that all pending Graph WAL owners are disjoint from these Edges and
-// endpoints. A protected Put may share endpoints with an owner proved to
-// preserve their Vertex rows. An implicit Put additionally requires the
-// shared owner to preserve the existing physical incidence.
-func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsWithPendingOwners(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool) ([]PutOutcome, EdgePutStorageEffects[S], error) {
-	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutPendingCut)
+// proves all pending Graph WAL owners are disjoint from the target Edges.
+// Shared owners must preserve Vertex rows. An implicit Put also checks any
+// supplied protected Add incidence on the same cut as the physical preimage.
+func (c *GraphCache[S, T]) PutEdgesCapturingStorageEffectsWithPendingOwners(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool, owners []*StoredEdgeAddOwner[S, T]) ([]PutOutcome, EdgePutStorageEffects[S], error) {
+	return c.captureEdgePutStorageEffects(ctx, items, ts, admission, strict, edgePutPendingCut, owners)
 }
 
-func (c *GraphCache[S, T]) captureEdgePutStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool, cut edgePutCut) ([]PutOutcome, EdgePutStorageEffects[S], error) {
+func (c *GraphCache[S, T]) captureEdgePutStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, strict bool, cut edgePutCut, owners []*StoredEdgeAddOwner[S, T]) ([]PutOutcome, EdgePutStorageEffects[S], error) {
 	outcomes := make([]PutOutcome, len(items))
 	effects := EdgePutStorageEffects[S]{Removals: EdgeWritesWithoutRemovals[S]()}
 	effects.Removals.floorOwner = &edgeFloorPublication{}
-	_, err := c.putEdgesWithExpirationHLC(ctx, items, ts, strict, outcomes, admission, &effects.EndpointRevivals, &effects.Removals, cut)
+	_, err := c.putEdgesWithExpirationHLC(ctx, items, ts, strict, outcomes, admission, &effects.EndpointRevivals, &effects.Removals, cut, owners)
 	return outcomes, effects, err
 }
 
-func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission, revivals *EdgeEndpointRevivals[S], removals *AppliedEdgeRemovals[S], cut edgePutCut) (rejected int, err error) {
+func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, strict bool, outcomes []PutOutcome, admission *WriteAdmission, revivals *EdgeEndpointRevivals[S], removals *AppliedEdgeRemovals[S], cut edgePutCut, owners []*StoredEdgeAddOwner[S, T]) (rejected int, err error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -1210,14 +1209,14 @@ func (c *GraphCache[S, T]) putEdgesWithExpirationHLC(ctx context.Context, items 
 			removals.protectedEndpoints, omitted, err = c.prepareStoredProtectedEdgePutEndpointsLocked(ctx, view, items, now, admission)
 			return err
 		}
-	} else if checkedPending || promotesStoredEdges && !c.storage.receiptVertexHeaders {
+	} else if checkedPending || promotesStoredEdges {
 		prepare = func(view *graphstore.ReadView) error {
 			var err error
 			var endpointPreimages *map[S]storedVertexPhysicalRow
-			if checkedPending {
+			if checkedPending || c.storage.receiptVertexHeaders {
 				endpointPreimages = &removals.disjointEndpointPreimages
 			}
-			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, endpointPreimages)
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, endpointPreimages, owners)
 			if err != nil {
 				return err
 			}
@@ -1293,7 +1292,7 @@ func (c *GraphCache[S, T]) AddEdgesWithExpirationContribHLC(items []EdgeItem[S],
 		return nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil, false)
+	_ = c.addEdgesHLC(context.Background(), items, ts, nil, results, nil, false, nil)
 	return results
 }
 
@@ -1307,7 +1306,7 @@ func (c *GraphCache[S, T]) AddEdgesWithAdmission(items []EdgeItem[S], ts hlc.Tim
 		return nil, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil, false); err != nil {
+	if err := c.addEdgesHLC(context.Background(), items, ts, admission, results, nil, false, nil); err != nil {
 		return nil, err
 	}
 	return results, nil
@@ -1325,21 +1324,22 @@ type EdgeAddStorageEffects[S comparable] struct {
 // After selecting a certified write, the publisher acknowledges that scope
 // with StorageEdgeWritePublished using the writer's before and after witnesses.
 func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffects(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
-	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, false)
+	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, false, nil)
 }
 
-// AddEdgesCapturingStorageEffectsOnDisjointCut checks existing and newly
+// AddEdgesCapturingStorageEffectsOnCheckedCut checks existing and newly
 // created Edge headers for the ordinary WAL owner. The serving caller
-// excludes other publications and proves that pending Graph WAL owners do
-// not touch any endpoint in the request.
-func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffectsOnDisjointCut(
-	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission,
+// excludes other publications. Pending Graph WAL owners must be disjoint
+// from target Edges. The ordinary Add checks any supplied protected endpoint
+// incidence on the same cut as the physical preimage.
+func (c *GraphCache[S, T]) AddEdgesCapturingStorageEffectsOnCheckedCut(
+	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, owners []*StoredEdgeAddOwner[S, T],
 ) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
-	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, true)
+	return c.captureEdgeAddStorageEffects(ctx, items, ts, admission, true, owners)
 }
 
 func (c *GraphCache[S, T]) captureEdgeAddStorageEffects(
-	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, disjoint bool,
+	ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, checked bool, owners []*StoredEdgeAddOwner[S, T],
 ) (EdgeAddOutcomes, EdgeAddStorageEffects[S], error) {
 	effects := EdgeAddStorageEffects[S]{Floors: EdgeAppendsPreservingCausalFloors[S]()}
 	effects.Floors.floorOwner = &edgeFloorPublication{}
@@ -1347,7 +1347,7 @@ func (c *GraphCache[S, T]) captureEdgeAddStorageEffects(
 		return nil, effects, nil
 	}
 	results := make(EdgeAddOutcomes, len(items))
-	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects, disjoint); err != nil {
+	if err := c.addEdgesHLC(ctx, items, ts, admission, results, &effects, checked, owners); err != nil {
 		return nil, EdgeAddStorageEffects[S]{}, err
 	}
 	return results, effects, nil
@@ -1364,13 +1364,13 @@ func (c *GraphCache[S, T]) prepareAddCausalReadsLocked(ctx context.Context, item
 	return c.prepareAppliedEdgeCausalEditsLocked(ctx, keys, owner)
 }
 
-func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S], disjoint bool) (err error) {
+func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission, outcomes EdgeAddOutcomes, effects *EdgeAddStorageEffects[S], checked bool, owners []*StoredEdgeAddOwner[S, T]) (err error) {
 	if len(items) == 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	projectsStoredEdges := disjoint && effects != nil && c.usesSettledUnprojectedEdgeHeadersLocked()
+	projectsStoredEdges := checked && effects != nil && c.usesSettledUnprojectedEdgeHeadersLocked()
 	if c.publicationGate != nil && c.storage != nil && (c.storage.omitsPermanentIsolatedVertices || projectsStoredEdges) {
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
@@ -1382,7 +1382,7 @@ func (c *GraphCache[S, T]) addEdgesHLC(ctx context.Context, items []EdgeItem[S],
 		!slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.NoEndpointCreation }) {
 		prepareEndpoints = func(view *graphstore.ReadView) error {
 			var err error
-			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, &effects.Floors.disjointEndpointPreimages)
+			omitted, err = c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, &effects.Floors.disjointEndpointPreimages, owners)
 			if err != nil {
 				return err
 			}

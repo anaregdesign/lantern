@@ -638,6 +638,38 @@ func TestPublicDataDecodeAndResponseShareOnePoolUntilHTTPReturn(t *testing.T) {
 	}
 }
 
+func TestPublicDataWorkspaceRefundPreservesOtherRequests(t *testing.T) {
+	admission := &publicDataAdmission{maxBytes: 100}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/rpc", nil)
+	first, second := admission.reserve(req, 4, 0), admission.reserve(req, 4, 0)
+	if first == nil || second == nil {
+		t.Fatal("tiny requests were not admitted")
+	}
+	if err := first.reserveWorkspace(90); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.reserveWorkspace(3); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("disjoint request spent a still-active loan: %v", err)
+	}
+	if err := first.finishWorkspace(14); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.reserveWorkspace(79); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("refund returned the first request's retained bytes: %v", err)
+	}
+	if err := second.reserveWorkspace(78); err != nil {
+		t.Fatalf("refunded working bytes were unavailable: %v", err)
+	}
+	first.release()
+	second.release() // outer completion owns any unfinished loan
+	if err := second.finishWorkspace(0); err != nil {
+		t.Fatal(err)
+	}
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("request completion retained credit: %d requests, %d bytes", admission.active, admission.bytes)
+	}
+}
+
 func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -657,6 +689,7 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
 	small := bytes.Repeat([]byte{3}, 32<<10)
+	longKey := "charged:a" + strings.Repeat("x", 52<<10)
 	if _, err := runtime.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "small", Value: &pb.Vertex_Bytes{Bytes: small}},
 		{Key: "tiny", Value: &pb.Vertex_String_{String_: "tiny"}},
@@ -666,6 +699,12 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 		{Key: "scan:a", Value: &pb.Vertex_String_{String_: "a"}},
 		{Key: "scan:b", Value: &pb.Vertex_String_{String_: "b"}},
 		{Key: "scan:c", Value: &pb.Vertex_String_{String_: "c"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Executor().Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "charged-tail", Head: longKey, Weight: 1},
+		{Tail: "charged-tail", Head: "charged:b", Weight: 1},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +732,7 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 	}
 	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON(), connect.WithSendGzip())
 	large, err := client.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "large"}))
-	if large != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if large != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("oversized singular attachment started encoding: %v", err)
 	}
 	waitReleased()
@@ -702,7 +741,7 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 		many[i] = "small"
 	}
 	duplicated, err := client.GetVertices(ctx, connect.NewRequest(&pb.GetVerticesRequest{Keys: many}))
-	if duplicated != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if duplicated != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("duplicate copies escaped materialization admission: %v", err)
 	}
 	waitReleased()
@@ -723,13 +762,28 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 	}
 	waitReleased()
 	refusedPage, err := client.ScanVertices(ctx, connect.NewRequest(&pb.ScanVerticesRequest{Prefix: "window:", Limit: 1}))
-	if refusedPage != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if refusedPage != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("oversized look-ahead produced a partial or uncharged page: %t/%v", refusedPage != nil, err)
 	}
 	waitReleased()
 	keys, err := client.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "window:", Limit: 1}))
 	if err != nil || !slices.Equal(keys.Msg.GetKeys(), []string{"window:a"}) || len(keys.Msg.GetNextCursor()) == 0 {
 		t.Fatalf("keys-only scan did not get its original continuation: %v, %v", keys, err)
+	}
+	waitReleased()
+	keyPage, err := client.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "charged:", Limit: 1}))
+	if keyPage != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("keys-only cursor reached encoding without credit: %t/%v", keyPage != nil, err)
+	}
+	waitReleased()
+	edgePage, err := client.ScanEdges(ctx, connect.NewRequest(&pb.ScanEdgesRequest{TailPrefix: "charged-tail", Limit: 1}))
+	if edgePage != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("Edge cursor reached encoding without credit: %t/%v", edgePage != nil, err)
+	}
+	waitReleased()
+	edgePage, err = client.ScanEdges(ctx, connect.NewRequest(&pb.ScanEdgesRequest{TailPrefix: "charged-tail", HeadPrefix: "charged:a", Limit: 1}))
+	if err != nil || len(edgePage.Msg.GetEdges()) != 1 || edgePage.Msg.GetEdges()[0].GetHead() != longKey || len(edgePage.Msg.GetNextCursor()) != 0 {
+		t.Fatalf("admitted long Edge key did not reuse returned credit: %v", err)
 	}
 	waitReleased()
 	for _, order := range []pb.ScanOrder{pb.ScanOrder_SCAN_ORDER_ASC, pb.ScanOrder_SCAN_ORDER_DESC} {
@@ -840,7 +894,7 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	}
 	full := pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX
 	request := &pb.SearchVerticesRequest{Query: "huge", Prefix: "huge:", Limit: 1, Projection: full}
-	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("oversized stored result bypassed hydration admission: %t/%v", response != nil, err)
 	}
 	request.Projection = pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE
@@ -857,7 +911,7 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 		t.Fatal(err)
 	}
 	headroom(32 << 10)
-	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("held cursor bypassed clone admission: %t/%v", response != nil, err)
 	}
 	headroom(3 << 20)
@@ -943,7 +997,7 @@ func TestPublicDataStoredIlluminateMaterializationSharesHTTPReservation(t *testi
 		{Seed: "large", Params: &pb.IlluminateRequest_Ppr{Ppr: &pb.PprParams{TopN: 1}}},
 		{Seed: "large", Params: &pb.IlluminateRequest_Community{Community: &pb.LocalCommunityParams{MaxSize: 2}}},
 	} {
-		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 			t.Fatalf("%T bypassed stored seed admission: %t/%v", request.GetParams(), response != nil, err)
 		}
 	}
@@ -951,7 +1005,7 @@ func TestPublicDataStoredIlluminateMaterializationSharesHTTPReservation(t *testi
 		Bfs: &pb.BfsParams{Step: 2, FanOut: 2, Objective: pb.Objective_OBJECTIVE_MINIMIZE, Reduction: pb.Reduction_REDUCTION_SHORTEST_PATH_TREE},
 	}}
 	headroom(8 << 10)
-	if response, err := call(reduced); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "Vertex materialization") {
+	if response, err := call(reduced); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
 		t.Fatalf("detached Graph assembly bypassed the request reservation: %t/%v", response != nil, err)
 	}
 	headroom(3 << 20)
@@ -973,5 +1027,70 @@ func TestPublicDataStoredIlluminateMaterializationSharesHTTPReservation(t *testi
 			t.Fatalf("weighted shortest-path Edge or TTL changed: %v", edge)
 		}
 		delete(heads, edge.GetTail())
+	}
+}
+
+func TestPublicDataStoredDegreeMaterializationSharesHTTPReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	api := runtime.Executor().Public()
+	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "n:b"}, {Key: "n:a"}, {Key: "n:c"}}}); err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	headroom := func(bytes uint64) {
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		admission.maxBytes = admission.decodeCharge + bytes
+	}
+	handler := admission.handler(service.NewLanternServiceConnectHandler(runtime.Executor()))
+	finished := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON(), connect.WithSendGzip())
+	call := func() (*connect.Response[pb.TopVerticesByDegreeResponse], error) {
+		response, err := client.TopVerticesByDegree(ctx, connect.NewRequest(&pb.TopVerticesByDegreeRequest{Prefix: "n:", K: 2}))
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("Degree request did not return its reservation", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.active != 0 || admission.bytes != 0 {
+			t.Fatalf("Degree ended with %d active requests and %d reserved bytes", admission.active, admission.bytes)
+		}
+		return response, err
+	}
+	headroom(256)
+	if response, err := call(); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "materialization") {
+		t.Fatalf("Degree HTTP ownership refusal = %v/%v", response, err)
+	}
+	headroom(3 << 20)
+	response, err := call()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := response.Msg.GetEntries()
+	if len(entries) != 2 || entries[0].GetKey() != "n:a" || entries[1].GetKey() != "n:b" {
+		t.Fatalf("Degree wire ties changed: %v", entries)
 	}
 }

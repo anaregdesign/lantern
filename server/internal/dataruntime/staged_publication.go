@@ -24,6 +24,7 @@ import (
 type stagedPublication struct {
 	service       *Executor
 	applyWindow   graphstore.RowApplyWindow
+	scratchBytes  uint64 // only a fresh local MutateGraph can refuse a sort-run reservation
 	attempted     bool
 	observe       func(context.Context, string)
 	local         bool
@@ -286,7 +287,7 @@ func (p *stagedPublication) commit(
 		releaseGraph()
 		origin.Commit()
 	}
-	disposition, err := p.service.commitStagedMutationLocked(op, ts, rows, p.applyWindow, release)
+	disposition, err := p.service.commitStagedMutationLocked(op, ts, rows, p.applyWindow, p.scratchBytes, release)
 	return publicationRPCError(err, disposition)
 }
 
@@ -298,7 +299,7 @@ func (p *stagedPublication) commit(
 // matching entry. The caller retains its publication gate through return.
 func (s *Executor) commitStagedMutationLocked(
 	op mutationlog.MutationOp, ts hlc.Timestamp,
-	rows graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow,
+	rows graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, scratchBytes uint64,
 	release func(mutationlog.Entry),
 ) (publicationDisposition, error) {
 	defer func() {
@@ -317,11 +318,11 @@ func (s *Executor) commitStagedMutationLocked(
 			return classifyPublication(openErr), openErr
 		}
 		defer func() { attempt.finish(err) }()
-		write := func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+		write := func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 			if wal != relay || rows == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return relay.writeWithApplyWindow(entry, rows, window, &attempt.prepared)
+			return relay.writeWithApplyWindow(entry, rows, window, &attempt.prepared, scratchBytes, plan)
 		}
 		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))
 	}
@@ -380,7 +381,8 @@ func publicationRPCError(err error, disposition publicationDisposition) error {
 		if rejection := diskSearchWriteRejection(err); rejection != nil {
 			return rejection
 		}
-		if errors.Is(err, mutationlog.ErrSeqExhausted) || errors.Is(err, errReceiptEdgeDeleteWALCapacity) ||
+		if errors.Is(err, mutationlog.ErrSeqExhausted) || errors.Is(err, graphstore.ErrRowRunScratchBudget) ||
+			errors.Is(err, errReceiptEdgeDeleteWALCapacity) ||
 			errors.Is(err, errReceiptEdgeContributionDeleteWALCapacity) {
 			return connect.NewError(connect.CodeResourceExhausted, err)
 		}

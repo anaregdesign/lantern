@@ -26,7 +26,8 @@ func TestGraphLoading(t *testing.T) {
 	}
 	for key, value := range map[string]string{
 		"LANTERN_DATA_DIR": "/data/node", "LANTERN_DEFAULT_TTL_SECONDS": "4", "LANTERN_GC_INTERVAL_SECONDS": "5", "LANTERN_GC_EDGE_BUDGET": "6",
-		"LANTERN_MAX_VERTICES": "7", "LANTERN_MAX_EDGES": "8", "LANTERN_MAX_VERTEX_CAUSAL_ENTRIES": "9", "LANTERN_MAX_EDGE_CAUSAL_ENTRIES": "10",
+		"LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES": "335544320",
+		"LANTERN_MAX_VERTICES":                      "7", "LANTERN_MAX_EDGES": "8", "LANTERN_MAX_VERTEX_CAUSAL_ENTRIES": "9", "LANTERN_MAX_EDGE_CAUSAL_ENTRIES": "10",
 		"LANTERN_TRAVERSAL_TIMEOUT_MS": "0", "LANTERN_TRAVERSAL_MAX_PUSHES": "11", "LANTERN_TRAVERSAL_MAX_TOUCHED_EDGES": "12", "LANTERN_TRAVERSAL_MAX_RESULTS": "13",
 		"LANTERN_SCAN_DEFAULT_LIMIT": "14", "LANTERN_SCAN_MAX_LIMIT": "15", "LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT": "16", "LANTERN_DELETE_BY_PREFIX_MAX_LIMIT": "17",
 		"LANTERN_MAX_KEY_LEN": "18", "LANTERN_MAX_BATCH_SIZE": "19", "LANTERN_ILLUMINATE_MAX_STEP": "20", "LANTERN_ILLUMINATE_MAX_K": "21",
@@ -35,7 +36,7 @@ func TestGraphLoading(t *testing.T) {
 	}
 	reader = envconfig.NewReader(os.Environ())
 	cfg = Load(reader, false)
-	if cfg.Cache != (CacheConfig{DataDir: "/data/node", TTL: 4 * time.Second, GCInterval: 5 * time.Second, GCEdgeBudget: 6, MaxVertices: 7, MaxEdges: 8, MaxVertexCausalEntries: 9, MaxEdgeCausalEntries: 10}) {
+	if cfg.Cache != (CacheConfig{DataDir: "/data/node", TTL: 4 * time.Second, GCInterval: 5 * time.Second, GCEdgeBudget: 6, MaxVertices: 7, MaxEdges: 8, MaxVertexCausalEntries: 9, MaxEdgeCausalEntries: 10, MixedRowRunScratchBytes: 335544320}) {
 		t.Fatalf("cache overrides = %+v", cfg.Cache)
 	}
 	if cfg.Traversal != (TraversalConfig{MaxPushes: 11, MaxTouchedEdges: 12, MaxResults: 13}) ||

@@ -177,7 +177,7 @@ type replayBudgetTestStore struct {
 	beforePin func() error
 }
 
-func (*replayBudgetTestStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
+func (*replayBudgetTestStore) WriteReference(wal WAL, entry Entry, _ RetentionPlanner) (MutationOp, error) {
 	return entry.Op, wal.Write(entry)
 }
 

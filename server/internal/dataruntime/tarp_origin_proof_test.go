@@ -427,14 +427,14 @@ func TestTarpOriginAcknowledgementWaitsForPostRingRelease(t *testing.T) {
 					recovered = recover()
 					attempt.finish(err)
 				}()
-				_, err = s.log.CommitPrepared(result.walOp, stamp, func(wal mutationlog.WAL, entry mutationlog.Entry) (mutationlog.MutationOp, error) {
+				_, err = s.log.CommitPrepared(result.walOp, stamp, func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 					if wal != relay {
 						t.Fatal("test did not use the real Tarp WAL")
 					}
 					if name == "refused" {
 						return nil, &mutationlog.DefiniteWALAbort{Cause: refusal}
 					}
-					reference, err := relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared)
+					reference, err := relay.writeWithApplyWindow(entry, nil, nil, &attempt.prepared, 0, plan)
 					if err != nil {
 						return nil, err
 					}

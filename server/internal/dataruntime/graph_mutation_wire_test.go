@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -12,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestGraphMutationWireRoundTrip(t *testing.T) {
@@ -21,7 +23,7 @@ func TestGraphMutationWireRoundTrip(t *testing.T) {
 	}
 	typedNil := proto.Clone(e.GraphMutation()).(*pb.Mutation)
 	typedNil.Op.Op = (*pb.MutationOp_GraphMutation)(nil)
-	if _, err := decodeGraphMutation(typedNil); err == nil {
+	if _, err := takeGraphMutation(typedNil); err == nil {
 		t.Fatal("typed nil arm accepted")
 	}
 	raw, err := encodeReceiptWALUnion(e)
@@ -124,10 +126,81 @@ func TestGraphMutationWireRejectsOriginProjectionDrift(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := proto.Clone(e.GraphMutation()).(*pb.Mutation)
 			tc.edit(m.GetOp().GetGraphMutation())
-			if _, err := decodeGraphMutation(m); err == nil {
+			if _, err := takeGraphMutation(m); err == nil {
 				t.Fatal("drift accepted")
 			}
 		})
+	}
+}
+
+func TestGraphMutationTakesOwnedInput(t *testing.T) {
+	m := graphMutationEnvelopeFixture(t).GraphMutation()
+	call := m.GetOp().GetGraphMutation()
+	originals, projection := call.GetItems(), call.GetProjection()
+	originals[1].GetOriginal().GetPutVertex().Expiration = &timestamppb.Timestamp{Seconds: 5}
+	projection[1].GetPutVertex().Outcome = &pb.ReplicatedPutVertex_CausalBarrier{
+		CausalBarrier: &pb.VertexCausalBarrier{Key: "b"},
+	}
+	digest, _, err := graphMutationDigest(originals[1].GetOriginal(), m.GetNamespaceFormat())
+	if err != nil {
+		t.Fatal(err)
+	}
+	originals[1].GetReceipt().IntentSha256 = digest[:]
+	want, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := takeGraphMutation(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Original[0] != originals[0].GetOriginal() || e.Projection[0] != projection[0] || e.Projection[1] != projection[1] {
+		t.Fatal("owned input did not transfer its original and projection")
+	}
+	got, err := encodeGraphMutationWAL(e)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("ownership transfer changed WAL bytes: %v", err)
+	}
+}
+
+func TestGraphMutationWALPreservesDistinctProjectionBytes(t *testing.T) {
+	m := graphMutationEnvelopeFixture(t).GraphMutation()
+	call := m.GetOp().GetGraphMutation()
+	original := call.Items[0].GetOriginal()
+	original.GetPutVertex().Value = &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000001)}
+	live := call.Projection[0].GetPutVertex().GetLive()
+	live.Value = &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000002)}
+	digest, _, err := graphMutationDigest(original, m.GetNamespaceFormat())
+	if err != nil {
+		t.Fatal(err)
+	}
+	call.Items[0].Receipt.IntentSha256 = digest[:]
+	if !proto.Equal(original.GetPutVertex(), live) || bytes.Equal(mustMarshalGraphTest(t, original.GetPutVertex()), mustMarshalGraphTest(t, live)) {
+		t.Fatal("fixture does not distinguish protobuf equality from serialized equality")
+	}
+	borrowed, err := validateGraphMutationOrigin(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if borrowed.Original[0] != original || len(borrowed.Projection) != 0 {
+		t.Fatal("peer validation copied the input or retained its projection")
+	}
+	if _, err := encodeGraphMutationWAL(borrowed); !errors.Is(err, errGraphMutation) {
+		t.Fatalf("origin-only candidate encoded a durable decision: %v", err)
+	}
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeGraphMutationWAL(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Clone(raw)
+	clear(raw)
+	reencoded, err := encodeGraphMutationWAL(decoded)
+	if err != nil || !bytes.Equal(want, reencoded) {
+		t.Fatalf("full WAL decode changed serialized projection bits: %v", err)
 	}
 }
 
@@ -158,11 +231,11 @@ func TestGraphMutationWireRechecksOriginalsAndOrderOnReplay(t *testing.T) {
 			m := graphMutationEnvelopeFixture(t).GraphMutation()
 			call := m.GetOp().GetGraphMutation()
 			call.Projection = nil
-			if _, err := decodeGraphMutation(m); err != nil {
+			if _, err := takeGraphMutation(m); err != nil {
 				t.Fatal(err)
 			}
 			tc.edit(call.Items)
-			if _, err := decodeGraphMutation(m); !errors.Is(err, errGraphMutation) {
+			if _, err := takeGraphMutation(m); !errors.Is(err, errGraphMutation) {
 				t.Fatalf("wire decode = %v", err)
 			}
 			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
@@ -176,7 +249,7 @@ func TestGraphMutationWireRechecksOriginalsAndOrderOnReplay(t *testing.T) {
 	}
 }
 
-func BenchmarkDecodeGraphMutationLargeVertex(b *testing.B) {
+func BenchmarkDecodeGraphMutationWALLargeVertex(b *testing.B) {
 	m := graphMutationEnvelopeFixture(b).GraphMutation()
 	call := m.GetOp().GetGraphMutation()
 	item := call.Items[0]
@@ -188,10 +261,14 @@ func BenchmarkDecodeGraphMutationLargeVertex(b *testing.B) {
 		b.Fatal(err)
 	}
 	item.Receipt.IntentSha256 = digest[:]
-	b.SetBytes(payloadSize)
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(raw)))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := decodeGraphMutation(m); err != nil {
+		if _, err := decodeGraphMutationWAL(raw); err != nil {
 			b.Fatal(err)
 		}
 	}

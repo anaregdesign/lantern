@@ -106,6 +106,10 @@ type Options struct {
 	WAL WAL
 	// Retained can write through WAL and resolve its compact ring references for replay.
 	Retained RetainedStore
+	// RetainedStorageByteLimit optionally limits the logical durable suffix.
+	// The retained store calls the append planner before writing and co-publishes
+	// the resulting floor with the entry. Zero leaves retention count-only.
+	RetainedStorageByteLimit uint64
 	// OnDrop, when non-nil, is invoked synchronously from the dispatcher
 	// goroutine each time a live fan-out drops an entry to a subscriber.
 	// The cause argument is one of the DropCause* constants in this
@@ -168,24 +172,26 @@ const (
 // subsMu, and Append only takes mu (the channel send happens under mu to
 // preserve global Seq ordering), so the two paths cannot deadlock.
 type Log struct {
-	mu          sync.RWMutex
-	capacity    int
-	subBuf      int
-	dispatchBuf int
-	retained    RetainedStore
-	replayPins  sync.WaitGroup
-	wal         WAL
+	mu           sync.RWMutex
+	capacity     int
+	subBuf       int
+	dispatchBuf  int
+	retained     RetainedStore
+	storageLimit uint64
+	replayPins   sync.WaitGroup
+	wal          WAL
 	// ring is a fixed-size circular buffer allocated once at construction.
 	// Valid entries occupy positions [head, head+size) modulo capacity.
-	// Append is O(1) at all fill levels; eviction is a single head bump.
-	ring       []Entry
-	head       int    // index of the oldest entry when size > 0
-	size       int    // number of valid entries; 0 <= size <= capacity
-	firstSeq   uint64 // seq of ring[head] when size > 0; meaningless otherwise
-	lastSeq    uint64 // seq of last appended entry; 0 means none appended yet
-	evicted    uint64 // total entries dropped by ring-buffer eviction
-	hasEntries bool
-	closed     bool
+	// Count-only eviction is a single head bump.
+	ring          []Entry
+	head          int    // index of the oldest entry when size > 0
+	size          int    // number of valid entries; 0 <= size <= capacity
+	firstSeq      uint64 // seq of ring[head] when size > 0; meaningless otherwise
+	lastSeq       uint64 // seq of last appended entry; 0 means none appended yet
+	evicted       uint64 // total entries dropped by ring-buffer eviction
+	retainedBytes uint64 // committed durable row bytes of the current suffix
+	hasEntries    bool
+	closed        bool
 	// unusableErr records an indeterminate WAL failure or an interrupted
 	// publication after WAL success. The next seq may already exist in
 	// durable storage, so neither Append nor CommitWithPublication may reuse it.
@@ -252,6 +258,7 @@ func newLog(opts Options) *Log {
 		dispatchBuf:    dispatchBuf,
 		wal:            wal,
 		retained:       opts.Retained,
+		storageLimit:   opts.RetainedStorageByteLimit,
 		tailGeneration: new(byte),
 		ring:           make([]Entry, capacity),
 		onDrop:         opts.OnDrop,
@@ -302,9 +309,9 @@ func (l *Log) Len() int {
 	return l.size
 }
 
-// Evicted returns the cumulative count of entries dropped from the ring
-// buffer because Append at full capacity displaced the oldest entry. The
-// counter is monotonic for the lifetime of the Log.
+// Evicted returns the cumulative count of local positions retired from
+// replay through a retention limit or a Snapshot boundary. The counter is
+// monotonic for the lifetime of the Log.
 func (l *Log) Evicted() uint64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -381,7 +388,7 @@ func (l *Log) Append(op MutationOp, ts hlc.Timestamp, stampers ...SeqStamper) (E
 		}
 	}
 	entry := Entry{Seq: seq, HLC: ts, Op: op}
-	reference, err := l.writeForRing(l.wal, entry)
+	reference, err := l.writeForRing(l.wal, entry, l.retentionPlanner(entry.Seq))
 	if err != nil {
 		if !definitelyAborted(err) {
 			l.legacyWALUncertain = true

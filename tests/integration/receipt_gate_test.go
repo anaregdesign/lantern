@@ -1076,10 +1076,13 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 		t.Fatal(err)
 	}
 	installer := newDurableReceiptSnapshotInstaller(t, target.config, target.server)
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: expires}
+	}
+	wantEdge := &pb.Edge{Tail: left, Head: right, Weight: 2, Expiration: expires}
 	put := func(key, value string, receipt *pb.MutationReceiptContext) {
 		t.Helper()
-		vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: expires}
-		if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex, ReceiptContext: receipt})); err != nil {
+		if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex(key, value), ReceiptContext: receipt})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1138,23 +1141,26 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 			t.Fatal(err)
 		}
 	}
-	check := func(wire receiptProtocolWireServer, value string, vertexCount int) {
+	check := func(wire receiptProtocolWireServer, value string, extra ...*pb.Vertex) {
 		t.Helper()
+		wantVertices := append([]*pb.Vertex{vertex(island, value), vertex(left, left), vertex(right, right)}, extra...)
 		graph := wire.runtime.GraphCache()
-		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != vertexCount {
-			t.Fatalf("signed sparse cut has %d physical Vertices, want %d", graph.VertexCount(), vertexCount)
+		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != len(wantVertices) {
+			t.Fatalf("signed sparse cut has %d physical Vertices, want %d", graph.VertexCount(), len(wantVertices))
 		}
-		projection := graph.SnapshotVertices()
-		if len(projection) != 2 {
-			t.Fatalf("signed cut retained %d descriptors, want two Edge endpoints", len(projection))
+		if projection := graph.SnapshotVertices(); len(projection) != 0 {
+			t.Fatalf("signed cut retained %d finite Vertex descriptors, want none", len(projection))
 		}
 		physical := graphcache.EdgeKey[string]{Tail: "data:" + left, Head: "data:" + right}
-		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{physical}) {
-			t.Fatal("signed cut retained an Edge descriptor")
+		if graph.ResidentEdgeCount() != 0 || !graph.UsesSettledUnprojectedEdgeHeaders() ||
+			!graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{physical}) {
+			t.Fatal("signed cut did not keep the Edge in durable rows only")
 		}
-		got, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: island}))
-		if err != nil || got.Msg.GetVertex().GetString_() != value || !proto.Equal(got.Msg.GetVertex().GetExpiration(), expires) {
-			t.Fatalf("finite isolated Vertex = %v, %v", got, err)
+		for _, want := range wantVertices {
+			got, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: want.GetKey()}))
+			if err != nil || !proto.Equal(got.Msg.GetVertex(), want) {
+				t.Fatalf("finite Vertex %q = %v, %v, want %v", want.GetKey(), got, err, want)
+			}
 		}
 		wait, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
@@ -1167,13 +1173,16 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 				t.Fatalf("Search could not qualify the selected signed cut: %+v", stats)
 			}
 		}
-		hits, err := wire.raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{Query: value, Limit: 5}))
-		if err != nil || len(hits.Msg.GetHits()) != 1 || hits.Msg.GetHits()[0].GetKey() != island {
+		hits, err := wire.raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{
+			Query: value, Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+		}))
+		if err != nil || len(hits.Msg.GetHits()) != 1 || hits.Msg.GetHits()[0].GetKey() != island ||
+			!proto.Equal(hits.Msg.GetHits()[0].GetVertex(), wantVertices[0]) {
 			t.Fatalf("Search of the isolated Vertex = %v, %v", hits, err)
 		}
 		edge, err := wire.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: left, Head: right}))
-		if err != nil || edge.Msg.GetEdge().GetWeight() != 2 || !proto.Equal(edge.Msg.GetEdge().GetExpiration(), expires) {
-			t.Fatalf("retained Edge = %v, %v", edge, err)
+		if err != nil || !proto.Equal(edge.Msg.GetEdge(), wantEdge) {
+			t.Fatalf("retained Edge = %v, %v, want %v", edge, err, wantEdge)
 		}
 	}
 	capability := receiptProtocolCapability(t, source)
@@ -1181,7 +1190,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	put(island, original, identity)
 	put(left, left, nil)
 	put(right, right, nil)
-	if _, err := source.raw.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{Edge: &pb.Edge{Tail: left, Head: right, Weight: 2, Expiration: expires}})); err != nil {
+	if _, err := source.raw.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{Edge: wantEdge})); err != nil {
 		t.Fatal(err)
 	}
 	status := func(wire receiptProtocolWireServer) *pb.MutationReceipt {
@@ -1194,20 +1203,22 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	}
 	sentReceipt := status(source)
 	applySnapshot()
-	check(target, original, 3)
+	check(target, original)
 	if !proto.Equal(status(target), sentReceipt) {
 		t.Fatal("fresh signed Snapshot changed the original receipt")
 	}
 
 	finishBackup := pinNativeSnapshotBackup(t, ctx, target.server.svc.Public().BackupSnapshot)
 	put(island, changed, nil)
-	put("detached-first", "kiwi", nil)
-	put("detached-second", "pear", nil)
+	detached := []*pb.Vertex{vertex("detached-first", "kiwi"), vertex("detached-second", "pear")}
+	for _, row := range detached {
+		put(row.GetKey(), row.GetString_(), nil)
+	}
 	// The installed receipt stream cannot regress the target's clock after
 	// the status probe above observed the first receipt.
 	_ = receiptProtocolCapability(t, source)
 	applySnapshot()
-	check(target, changed, 5)
+	check(target, changed, detached...)
 	if !proto.Equal(status(target), sentReceipt) {
 		t.Fatal("changed signed Snapshot altered the original receipt")
 	}
@@ -1233,7 +1244,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	}
 	t.Cleanup(cleanup)
 	reopenedWire := mount(reopened, 1, provider.ReceiptModeRestart)
-	check(reopenedWire, changed, 5)
+	check(reopenedWire, changed, detached...)
 	if !proto.Equal(status(reopenedWire), sentReceipt) {
 		t.Fatal("Full provider restart altered the original receipt")
 	}

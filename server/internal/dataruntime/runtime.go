@@ -62,6 +62,7 @@ type receiptServingRuntime struct {
 	baselineCodec           ReceiptBaselineArchiveCodec
 	retiredSpoolPath        string
 	defaultTTL              time.Duration
+	mixedRowRunScratchBytes uint64
 	configureGraph          func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	installFault            func(receiptBaselineInstallFaultPoint) error
 	backupSource            *ReceiptWholeStateSource
@@ -82,6 +83,9 @@ type ReceiptDatabaseConfig struct {
 	NodeID          hlc.NodeID
 	Now             time.Time
 	BaselineCodec   ReceiptBaselineArchiveCodec
+
+	// Zero disables the sort-run limit for new local mixed writes.
+	MixedRowRunScratchBytes uint64
 }
 
 // newGraphRuntime assembles the shared graph, clock and origin tracker.
@@ -199,6 +203,11 @@ func (r *ServingRuntime) ReceiptsEnabled() bool {
 // MutationLogStats samples the exact Log installed into both execution surfaces.
 func (r *ServingRuntime) MutationLogStats() (length, capacity int, evicted uint64) {
 	return r.log.Len(), r.log.Cap(), r.log.Evicted()
+}
+
+// MutationLogRetainedStorageBytes samples the published durable suffix.
+func (r *ServingRuntime) MutationLogRetainedStorageBytes() uint64 {
+	return r.log.RetainedStorageBytes()
 }
 
 // ReceiptStats samples the selected durable ledger with its Store counters.

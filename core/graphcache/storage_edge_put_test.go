@@ -11,6 +11,111 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestCertifiedReceiptOrdinaryEdgePutUsesOmittedFiniteEndpoint(t *testing.T) {
+	t.Run("live", func(t *testing.T) { testCertifiedReceiptOrdinaryEdgePutUsesOmittedFiniteEndpoint(t, false) })
+	t.Run("elapsed", func(t *testing.T) { testCertifiedReceiptOrdinaryEdgePutUsesOmittedFiniteEndpoint(t, true) })
+}
+
+func testCertifiedReceiptOrdinaryEdgePutUsesOmittedFiniteEndpoint(t *testing.T, elapsed bool) {
+	t.Helper()
+	ctx, now := t.Context(), time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	prior := graphstore.Vertex[string]{Value: "previous", Expiration: deadline, HLC: hlc.Timestamp{WallNs: 1, NodeID: hlc.NodeID{1}}}
+	_, db, rows := newStoredEdgeReadTestGraph(t, deadline, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
+		return rows.PutVertex(w, gen, key.Tail, prior)
+	})
+	if err := errors.Join(rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	applicationTime := now
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return applicationTime })
+	if _, _, resident, _ := graph.vertices.PeekResident("a"); resident {
+		t.Fatal("certified Receipt restore retained the finite connected descriptor")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	item := EdgeItem[string]{Tail: "b", Head: "a", Weight: 7}
+	key := EdgeKey[string]{Tail: item.Tail, Head: item.Head}
+	stamp := hlc.Timestamp{WallNs: 2}
+	wantDeadline, wantRevivals := deadline, 0
+	if elapsed {
+		applicationTime = deadline
+		item.Expiration = deadline.Add(time.Hour)
+		wantDeadline, wantRevivals = item.Expiration, 1
+	}
+	outcomes, effects, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, []EdgeItem[string]{item}, stamp, nil, true)
+	if err != nil || !slices.Equal(outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) || len(effects.EndpointRevivals) != wantRevivals {
+		t.Fatalf("ordinary Receipt Edge Put = %v/%v, revivals %v", outcomes, err, effects.EndpointRevivals)
+	}
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{key}, EdgeRemovals: effects.Removals}
+	expected := graph.AppliedTombstoneWitnesses()
+	publish := func(refusal error) (graphstore.TombstoneWitnesses, error) {
+		return db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			if err := graph.StoreRows(ctx, rows, snap, writer, gen, scope); err != nil {
+				return err
+			}
+			return refusal
+		}, nil, expected)
+	}
+	refused := errors.New("ordinary Receipt Put WAL refused")
+	if _, err := publish(refused); !errors.Is(err, refused) || db.CommittedRevision() != old.Revision {
+		t.Fatalf("original Put refusal = %v, revision %d/%d", err, db.CommittedRevision(), old.Revision)
+	}
+	writeEndpoint := func(row graphstore.Vertex[string]) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.PutVertex(w, gen, "a", row)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := prior
+	changed.Value = "another payload"
+	writeEndpoint(changed)
+	if _, err := publish(nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("original Put accepted a different endpoint attachment: %v", err)
+	}
+	writeEndpoint(prior)
+	published, err := publish(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, scope); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed {
+		graph.StorageEdgeEndpointRevivalsPublished(scope, effects.EndpointRevivals)
+	} else {
+		graph.StoragePublished(scope)
+	}
+	if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string](key)); err != nil || found {
+		t.Fatalf("prior pin acquired the new Edge: %t/%v", found, err)
+	}
+	if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, "a"); err != nil || !found || row != prior {
+		t.Fatalf("prior pin's finite endpoint = %+v/%t/%v", row, found, err)
+	}
+	wantVertex := prior
+	if elapsed {
+		wantVertex.Value, wantVertex.Expiration = "", wantDeadline
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		row, found, err := rows.GetVertex(view.Snapshot, view.Generation, "a")
+		if err != nil || !found || row != wantVertex {
+			t.Fatalf("selected finite endpoint = %+v/%t/%v", row, found, err)
+		}
+		source, found, err := rows.GetSource(view.Snapshot, view.Generation, graphstore.EdgeKey[string](key), graphstore.SourceID{})
+		if err != nil || !found || source.HLC != stamp || source.Weight != item.Weight {
+			t.Fatalf("selected original Reset Source = %+v/%t/%v", source, found, err)
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCertifiedProtectedEdgePutUsesLogicalEndpoints(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

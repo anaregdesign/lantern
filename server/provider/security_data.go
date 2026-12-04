@@ -54,7 +54,7 @@ func (r *SecurityRuntime) dataHTTPHandler(svc *dataruntime.Executor, ingress *pu
 			return graphv1connect.NewLanternServiceHandler(typed, options...)
 		}
 		if r.output != nil && usesStoredReadMaterialization(procedure) {
-			options = append(options, rpcwire.ResponseMaterializationOption(r.output.ResponseMaterialization))
+			options = append(options, rpcwire.ResponseWorkspaceOption(r.output.ResponseMaterializationWithWorkspace))
 		}
 		return servicePath, newDataRPCHandler(procedure, typed, options...)
 	}, options...)
@@ -67,8 +67,10 @@ func (r *SecurityRuntime) dataHTTPHandler(svc *dataruntime.Executor, ingress *pu
 func usesStoredReadMaterialization(procedure string) bool {
 	switch procedure {
 	case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure,
-		graphv1connect.LanternServiceScanVerticesProcedure, graphv1connect.LanternServiceSearchVerticesProcedure,
-		graphv1connect.LanternServiceIlluminateProcedure:
+		graphv1connect.LanternServiceGetEdgeProcedure, graphv1connect.LanternServiceGetEdgesProcedure,
+		graphv1connect.LanternServiceScanVerticesProcedure, graphv1connect.LanternServiceScanVertexKeysProcedure,
+		graphv1connect.LanternServiceScanEdgesProcedure, graphv1connect.LanternServiceSearchVerticesProcedure,
+		graphv1connect.LanternServiceIlluminateProcedure, graphv1connect.LanternServiceTopVerticesByDegreeProcedure:
 		return true
 	default:
 		return false

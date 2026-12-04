@@ -36,6 +36,7 @@ func (p *rowUpdate) finishSpilledTopology(ctx context.Context, snap *tarp.Snapsh
 		incoming
 	)
 	deltas := rowrun.New(ctx, planDir, maxRecordBytes, p.workspace)
+	deltas.UseByteLease(p.byteLease)
 	defer func() { result = errors.Join(result, deltas.Close()) }()
 	var stats, initial TopologyStats
 	var loaded bool

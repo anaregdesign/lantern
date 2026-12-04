@@ -63,6 +63,33 @@ func TestTarpSearchStartupReopensSelectedBaseAndReplaysAcceptedSuffix(t *testing
 	}
 }
 
+func TestTarpSearchEmptyStartupDefersAbandonedAllocation(t *testing.T) {
+	ctx := t.Context()
+	runtime, _ := openTarpTestRuntime(t, t.TempDir(), 16)
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derived.Close()
+	abandoned, err := reserveTarpSearchBase(ctx, derived, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "empty-startup/v1", lazyBoot: true,
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewScriptAwareAnalyzer(),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	if id, err := runtime.tarp.openDiskSearch(ctx, derived, config); id != 0 || !errors.Is(err, search.ErrIndexIncomplete) {
+		t.Fatalf("empty startup bypassed deferred cleanup: %d, %v", id, err)
+	}
+	counter, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter))
+	if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned {
+		t.Fatalf("empty startup changed the durable allocator: %x, %v", counter, err)
+	}
+}
+
 func TestReserveTarpSearchBaseSkipsOnlyTheSelectedIDAndNeverWraps(t *testing.T) {
 	ctx := t.Context()
 	derived, err := tarp.Open(t.TempDir(), tarp.Options{})

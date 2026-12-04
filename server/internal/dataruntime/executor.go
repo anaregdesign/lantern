@@ -25,6 +25,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
@@ -94,16 +95,17 @@ type Executor struct {
 	// cannot clear another install's CDC gap while it is still applying.
 	snapshotInstallMu sync.Mutex
 	// Held under installer custody until the next admitted attempt.
-	snapshotReplayStarted       func() bool
-	snapshotGenerationAttempted bool
-	snapshotDetachedStaging     bool
-	snapshotRefusedRevision     uint64
+	snapshotReplayStarted          func() bool
+	snapshotGenerationAttempted    bool
+	snapshotDetachedStaging        bool
+	snapshotDetachedBeforeSelector bool // exact prior-cut proof is eligible until we enter selection
+	snapshotRefusedRevision        uint64
 	// Completion belongs to one admitted live install. Public unary callers
 	// may wait for that attempt, then run their original admission checks.
 	activeSnapshotInstall atomic.Pointer[snapshotInstallCompletion]
 	// Readers hold the shared side while accessing GraphCache and detaching
-	// results. Snapshot admission and verified fault-clear take the exclusive
-	// side without blocking unrelated WAL publication for a long graph read.
+	// results. Search uses it for Graph service-row commits. Snapshot admission
+	// and the selected Graph transition take the exclusive side.
 	snapshotReadCutMu sync.RWMutex
 	// pendingMutations and its accounting are guarded by replicationCutMu.
 	pendingMutations   map[hlc.NodeID]map[uint64]*pendingMutation
@@ -118,7 +120,7 @@ type Executor struct {
 	// subscribers attached to the old generation cannot silently resume.
 	publicationFaultCh     chan struct{}
 	publicationFaultCount  int
-	snapshotInstallFaulted bool
+	snapshotInstallFaulted bool // written under both replicationCutMu and snapshotReadCutMu
 	// snapshotInstallSequence correlates local live-install diagnostics only.
 	// It is advanced under replicationCutMu after checked admission succeeds.
 	snapshotInstallSequence uint64
@@ -1330,6 +1332,22 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("GetEdges", len(in))
+	if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
+		// Edge bodies retain request key strings. The indexed result,
+		// distinct-pair plan, response shells and mapped copies grow by
+		// position. One ordered fold owns the encoded endpoint and
+		// Source keys at a time, including tuple escaping and seeks.
+		var longestPair uint64
+		for _, key := range in {
+			longestPair = max(longestPair, uint64(len(key.GetTail()))+uint64(len(key.GetHead())))
+		}
+		const edgePositionBytes = 1 << 10
+		const foldKeyCopies = 12
+		charge := edgePositionBytes*(1+uint64(len(in))) + foldKeyCopies*longestPair
+		if err := s.captureGraphStorage(func() error { return reserve(charge) }); err != nil {
+			return nil, err
+		}
+	}
 	keys := make([]coregraph.EdgeKey[string], len(in))
 	for i, key := range in {
 		keys[i] = coregraph.EdgeKey[string]{Tail: key.GetTail(), Head: key.GetHead()}

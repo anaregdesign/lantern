@@ -481,7 +481,7 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 			return 0, prepareErr
 		}
 		var ordinary *connect.ServerStreamForClient[pb.SubscribeResponse]
-		ordinary, err = cli.Subscribe(tctx, request)
+		ordinary, err = a.cfg.PeerTransport.subscribe(tctx, cli, addr, request)
 		if err == nil {
 			stream = ordinaryMutationStream{ordinary}
 		}
@@ -627,7 +627,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
 	})
 	request.Header().Set(snapshotTailHeader, rpcwire.SnapshotTailFinitePrefix+token)
-	stream, err := client.Subscribe(ctx, request)
+	stream, err := a.cfg.PeerTransport.subscribe(ctx, client, baseURL, request)
 	if err != nil {
 		return err
 	}

@@ -26,6 +26,9 @@ func (c Config) Validate() error {
 	if c.Cache.GCEdgeBudget < 0 {
 		return fmt.Errorf("LANTERN_GC_EDGE_BUDGET must be zero (full sweep) or positive")
 	}
+	if c.Cache.MixedRowRunScratchBytes < 0 {
+		return fmt.Errorf("%s must be zero (unlimited) or positive", envconfig.GraphMixedRowRunScratchBytes.Key())
+	}
 	if _, err := c.Cache.TarpBudgets.GraphOptions(); err != nil {
 		return fmt.Errorf("%s / %s: %w", envconfig.GraphTarpBTreeBudget.Key(), envconfig.GraphTarpValueBudget.Key(), err)
 	}

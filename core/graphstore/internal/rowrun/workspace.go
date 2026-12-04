@@ -7,6 +7,31 @@ import (
 
 var errWorkspaceOpenFiles = errors.New("rowrun: open file budget exhausted")
 
+// ErrByteLease means a plan may use only the resident coalescer.
+var ErrByteLease = errors.New("rowrun: logical scratch byte budget exhausted")
+
+// ErrByteLeaseExceeded means the producer underestimated its complete plan.
+var ErrByteLeaseExceeded = errors.New("rowrun: write exceeds reserved scratch bytes")
+
+// ByteLease owns live encoded bytes across one serial sort plan. The writer
+// grants a complete upper bound before writing. A zero limit forbids a spill.
+type ByteLease struct {
+	Limit uint64
+	used  uint64
+}
+
+func (l *ByteLease) reserve(n uint64) error {
+	if n > l.Limit-l.used {
+		return ErrByteLeaseExceeded
+	}
+	l.used += n
+	return nil
+}
+
+func (l *ByteLease) release(n uint64) {
+	l.used -= n
+}
+
 // Workspace tracks the open sort-run descriptors and encoded bytes owned
 // by the sorters sharing it. Bytes are logical file lengths.
 type Workspace struct {

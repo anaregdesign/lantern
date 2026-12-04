@@ -24,6 +24,8 @@ var (
 	ErrGenerationChanged = errors.New("graphstore: active state changed during generation install")
 	// ErrGenerationBusy means another install owns this DB's staging slot.
 	ErrGenerationBusy = errors.New("graphstore: generation install in progress")
+	// ErrSnapshotReclaimPending means a previous Snapshot still owns the managed staging range.
+	ErrSnapshotReclaimPending = errors.New("graphstore: Snapshot generation reclamation in progress")
 	// ErrGenerationClosed means the staging handle was published or aborted.
 	ErrGenerationClosed = errors.New("graphstore: generation install is closed")
 	// ErrGenerationGraphSealed means verification has frozen the hidden Graph.
@@ -59,6 +61,28 @@ func generationMarker(id uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{'M'}, id)
 }
 
+const snapshotGenerationMarker = "S"
+
+func readSnapshotGeneration(ctx context.Context, snap *tarp.Snapshot, head manifest) (uint64, error) {
+	var managed uint64
+	for row, err := range snap.ScanPrefix(ctx, []byte{'M'}) {
+		if err != nil {
+			return 0, err
+		}
+		if len(row.Value) == 0 {
+			continue
+		}
+		if string(row.Value) != snapshotGenerationMarker || managed != 0 || len(row.Key) != 9 {
+			return 0, ErrInvalidManifest
+		}
+		managed = binary.BigEndian.Uint64(row.Key[1:])
+		if managed <= 1 || managed == head.active || managed > head.allocated {
+			return 0, ErrInvalidManifest
+		}
+	}
+	return managed, ctx.Err()
+}
+
 // BeginGeneration durably reserves a fresh key range. A crash leaves an
 // unreferenced range for Reclaim; its identifier will never be reused.
 func (db *DB) BeginGeneration() (*Generation, error) {
@@ -69,30 +93,72 @@ func (db *DB) BeginGeneration() (*Generation, error) {
 // cancellation arrives during the durable marker write, reclamation owns the
 // unused range and the caller never acquires the staging slot.
 func (db *DB) BeginGenerationContext(ctx context.Context) (*Generation, error) {
+	return db.beginGeneration(ctx, false)
+}
+
+// BeginSnapshotGenerationContext reserves one managed replacement range. A
+// prior abandoned Snapshot must finish its ordinary generation reclamation
+// before another can allocate, even across reopen or an unrelated selector.
+func (db *DB) BeginSnapshotGenerationContext(ctx context.Context) (*Generation, error) {
+	return db.beginGeneration(ctx, true)
+}
+
+// PrepareSnapshotGeneration checks admission before a replay that can change
+// its live projection. It retries one reclaim chunk and reserves no range.
+func (db *DB) PrepareSnapshotGeneration(ctx context.Context) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.checkGenerationAdmissionLocked(ctx, true)
+}
+
+func (db *DB) checkGenerationAdmissionLocked(ctx context.Context, managedSnapshot bool) error {
+	if err := db.available(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db.staging != nil {
+		return ErrGenerationBusy
+	}
+	if db.head.allocated == math.MaxUint64 {
+		return errors.New("graphstore: exhausted generation IDs")
+	}
+	if managedSnapshot && db.snapshotGeneration != 0 {
+		db.requestReclamation()
+		if _, err := db.reclaimChunk(ctx, db.snapshotGeneration); err != nil {
+			return err
+		}
+		if db.snapshotGeneration != 0 {
+			return ErrSnapshotReclaimPending
+		}
+	}
+	return ctx.Err()
+}
+
+func (db *DB) beginGeneration(ctx context.Context, managedSnapshot bool) (*Generation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if err := db.available(); err != nil {
+	if err := db.checkGenerationAdmissionLocked(ctx, managedSnapshot); err != nil {
 		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if db.staging != nil {
-		return nil, ErrGenerationBusy
-	}
-	if db.head.allocated == math.MaxUint64 {
-		return nil, errors.New("graphstore: exhausted generation IDs")
 	}
 	db.interruptKeyOrder()
 	next := db.head
 	next.allocated++
 	var batch tarp.WriteBatch
-	batch.Put(generationMarker(next.allocated), nil)
+	var marker []byte
+	if managedSnapshot {
+		marker = []byte(snapshotGenerationMarker)
+	}
+	batch.Put(generationMarker(next.allocated), marker)
 	if err := db.commit(next, &batch); err != nil {
 		return nil, err
+	}
+	if managedSnapshot {
+		db.snapshotGeneration = next.allocated
 	}
 	if err := ctx.Err(); err != nil {
 		db.requestReclamation()
@@ -348,7 +414,12 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	db.pinMu.Lock()
 	db.publishing = g.id
 	db.pinMu.Unlock()
-	err = db.commit(next, &tarp.WriteBatch{})
+	var batch tarp.WriteBatch
+	managedSnapshot := db.snapshotGeneration == g.id
+	if managedSnapshot {
+		batch.Put(generationMarker(g.id), nil)
+	}
+	err = db.commit(next, &batch)
 	db.pinMu.Lock()
 	if err == nil {
 		db.lineage = g.id
@@ -357,6 +428,9 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	db.pinMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if managedSnapshot {
+		db.snapshotGeneration = 0
 	}
 	db.staging = nil
 	db.requestReclamation()
@@ -463,7 +537,11 @@ scan:
 	if complete {
 		batch.Delete(generationMarker(id))
 	}
-	return complete, db.apply(&batch)
+	err := db.apply(&batch)
+	if err == nil && complete && db.snapshotGeneration == id {
+		db.snapshotGeneration = 0
+	}
+	return complete, err
 }
 
 // StartMaintenance starts generation cleanup and idle key-ordered compaction

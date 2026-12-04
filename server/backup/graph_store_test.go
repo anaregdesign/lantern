@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -362,5 +363,52 @@ func TestGraphStoreRecoveryPointPreservesVertexDeleteFloor(t *testing.T) {
 	assertAbsent(reopened.Executor())
 	if got, gotRevision := readFloor(destination); got.HLC != floor.HLC || !got.Expiration.Equal(floor.Expiration) || gotRevision != revision {
 		t.Fatalf("reopened floor = %+v at D4 revision %d, want %+v at %d", got, gotRevision, floor, revision)
+	}
+}
+
+func TestGraphPointBytesCountsMultiBatchNativeImage(t *testing.T) {
+	ctx := t.Context()
+	point := t.TempDir()
+	image := filepath.Join(point, nativeImage)
+	if err := os.Mkdir(image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cut := []byte("fake cut for the byte census")
+	if err := os.WriteFile(filepath.Join(point, cutFile), cut, 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := int64(len(cut))
+	for i := range 2*receiptBackupDirectoryReadBatch + 7 {
+		data := make([]byte, i%17)
+		if err := os.WriteFile(filepath.Join(image, fmt.Sprintf("file-%03d", i)), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		want += int64(len(data))
+	}
+	if got, err := graphPointBytes(ctx, point); err != nil || got != want {
+		t.Fatalf("graph recovery point bytes = %d, %v, want %d", got, err, want)
+	}
+	t.Run("no symbolic member traversal", func(t *testing.T) {
+		if err := os.Symlink(filepath.Join(point, cutFile), filepath.Join(image, "symbolic")); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+		if _, err := graphPointBytes(t.Context(), point); err == nil {
+			t.Fatal("the byte census accepted a symbolic member")
+		}
+	})
+}
+
+func TestLoadGraphPointRejectsExtraTopLevelMember(t *testing.T) {
+	point := t.TempDir()
+	for _, name := range []string{"extra", cutFile} {
+		if err := os.WriteFile(filepath.Join(point, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(point, nativeImage), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := loadGraphPoint(t.Context(), point, "test", 1, keyspace.Version); !errors.Is(err, errGraphPointMembers) {
+		t.Fatalf("graph recovery point with extra member = %v, want %v", err, errGraphPointMembers)
 	}
 }

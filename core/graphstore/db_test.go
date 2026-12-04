@@ -247,16 +247,16 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	read := func() *ReadView {
+	read := func(open func() (*ReadView, error)) *ReadView {
 		t.Helper()
-		view, err := db.Read()
+		view, err := open()
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = view.Close() })
 		return view
 	}
-	check := func(views, generations, retiredViews, retiredGenerations uint64) time.Duration {
+	check := func(views, generations, retiredViews, retiredGenerations, queries, retiredQueries uint64) time.Duration {
 		t.Helper()
 		got := db.StorageObservation()
 		if got.GraphReadViews != views || got.GraphPinnedGenerations != generations {
@@ -267,15 +267,19 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 			t.Fatalf("retired Graph views and generations = %d, %d, want %d, %d",
 				got.GraphRetiredReadViews, got.GraphRetiredPinnedGenerations, retiredViews, retiredGenerations)
 		}
+		if got.GraphQueryReadViews != queries || got.GraphRetiredQueryReadViews != retiredQueries {
+			t.Fatalf("open query views and retired query views = %d, %d, want %d, %d",
+				got.GraphQueryReadViews, got.GraphRetiredQueryReadViews, queries, retiredQueries)
+		}
 		if retiredViews == 0 && got.GraphOldestRetiredPinAge != 0 || retiredViews != 0 && got.GraphOldestRetiredPinAge != got.GraphOldestPinnedGenerationAge {
 			t.Fatalf("retired Graph pin age = %v, all views age %v", got.GraphOldestRetiredPinAge, got.GraphOldestPinnedGenerationAge)
 		}
 		return got.GraphOldestPinnedGenerationAge
 	}
-	if age := check(0, 0, 0, 0); age != 0 {
+	if age := check(0, 0, 0, 0, 0, 0); age != 0 {
 		t.Fatalf("empty graph read pin age = %v", age)
 	}
-	oldFirst := read()
+	oldFirst := read(db.ReadForQuery)
 	// Age this generation without sleeping, then verify that overlapping
 	// views and selection preserve its original continuous pin.
 	db.pinMu.Lock()
@@ -287,8 +291,8 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 	pin.since = time.Now().Add(-2 * time.Hour)
 	db.pins[oldFirst.Generation] = pin
 	db.pinMu.Unlock()
-	oldSecond := read()
-	if age := check(2, 1, 0, 0); age < 2*time.Hour {
+	oldSecond := read(db.Read)
+	if age := check(2, 1, 0, 0, 1, 0); age < 2*time.Hour {
 		t.Fatalf("overlapping view reset oldest pin age: %v", age)
 	}
 	image, err := db.BeginGeneration()
@@ -300,7 +304,7 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 	if err := image.Publish(t.Context(), func(uint64, uint64, *tarp.Snapshot) error { return refusal }); !errors.Is(err, refusal) {
 		t.Fatal(err)
 	}
-	check(2, 1, 0, 0)
+	check(2, 1, 0, 0, 1, 0)
 	canceled, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if err := image.Publish(canceled, func(uint64, uint64, *tarp.Snapshot) error {
@@ -309,40 +313,40 @@ func TestStorageObservationCountsOpenReadViewsAcrossSelection(t *testing.T) {
 	}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	check(2, 1, 0, 0)
+	check(2, 1, 0, 0, 1, 0)
 	if err := image.Publish(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
-	current := read()
+	current := read(db.ReadForQuery)
 	if current.Generation == oldFirst.Generation {
 		t.Fatal("generation was not selected")
 	}
-	if age := check(3, 2, 2, 1); age < 2*time.Hour {
+	if age := check(3, 2, 2, 1, 2, 1); age < 2*time.Hour {
 		t.Fatalf("selection reset oldest pin age: %v", age)
 	}
 	if err := oldFirst.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if age := check(2, 2, 1, 1); age < 2*time.Hour {
+	if age := check(2, 2, 1, 1, 1, 0); age < 2*time.Hour {
 		t.Fatalf("closing the oldest view reset its generation's still-live pin: %v", age)
 	}
 	if err := oldSecond.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if age := check(1, 1, 0, 0); age <= 0 || age >= time.Hour {
+	if age := check(1, 1, 0, 0, 1, 0); age <= 0 || age >= time.Hour {
 		t.Fatalf("new generation did not become oldest: %v", age)
 	}
 	if err := current.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if age := check(0, 0, 0, 0); age != 0 {
+	if age := check(0, 0, 0, 0, 0, 0); age != 0 {
 		t.Fatalf("unpin left a stale age: %v", age)
 	}
-	reopened := read()
+	reopened := read(db.Read)
 	if reopened.Generation != current.Generation {
 		t.Fatal("read after an unpinned interval did not keep the same physical generation")
 	}
-	if age := check(1, 1, 0, 0); age <= 0 || age >= time.Hour {
+	if age := check(1, 1, 0, 0, 0, 0); age <= 0 || age >= time.Hour {
 		t.Fatalf("new pin age after an unpinned interval = %v", age)
 	}
 	if err := reopened.Close(); err != nil {

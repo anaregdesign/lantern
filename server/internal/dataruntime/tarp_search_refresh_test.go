@@ -2,7 +2,9 @@ package dataruntime
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
@@ -787,6 +790,219 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 	}
 }
 
+func TestTarpSearchRefreshAdvancesSelectedBaseDuringStartupCleanup(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derived.Close()
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "advance-with-cleanup/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	selected, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := runtime.tarp.diskSearch
+	reader.commitGraph = executor.commitTarpSearchGraphRows
+	previous := reader.base.Load().Source()
+	var abandoned [2]uint64
+	for i := range abandoned {
+		abandoned[i], err = reserveTarpSearchBase(ctx, derived, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := search.BuildDiskBase(ctx, derived, abandoned[i], previous, func(yield func(search.DiskDocument, error) bool) {
+			yield(search.DiskDocument{Key: "orphan", Document: search.Text("never-selected")}, nil)
+		}, config.analyzer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "docs:current", Value: &pb.Vertex_String_{String_: "current"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: selected}
+	worker.derived.Store(derived)
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if worker.cleanupDone || worker.cleanupAfter != abandoned[0] {
+		t.Fatal("first refresh should retire only the first abandoned base")
+	}
+	current := reader.base.Load()
+	if current == nil {
+		t.Fatal("startup cleanup cleared the selected base")
+	}
+	if current.BaseID() != selected || current.Source().Sequence != previous.Sequence+1 {
+		t.Fatalf("selected base and sequence = %d/%d, want %d/%d", current.BaseID(), current.Source().Sequence, selected, previous.Sequence+1)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		ref, err := readTarpSearchBaseRef(ctx, view)
+		if err != nil || ref.ID != selected || !sameTarpDiskSource(ref.Source, current.Source()) {
+			return fmt.Errorf("Graph did not select the advanced footer: %+v, %v", ref, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if worker.cleanupAfter != abandoned[1] || reader.base.Load() != current {
+		t.Fatal("a no-op refresh should retire the next abandoned base without publishing a new footer")
+	}
+	counter, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter))
+	if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned[1] {
+		t.Fatalf("same-ID advance changed the durable allocator: %x, %v", counter, err)
+	}
+}
+
+func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	graphDir, indexDir := filepath.Join(dir, "graph"), filepath.Join(dir, "search")
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "restart-debt/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 1,
+	}
+	open := func() (*ServingRuntime, *tarp.DB) {
+		t.Helper()
+		runtime, _ := openTarpTestRuntime(t, graphDir, 16)
+		derived, err := tarp.Open(indexDir, tarp.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = derived.Close() })
+		return runtime, derived
+	}
+	close := func(runtime *ServingRuntime, derived *tarp.DB) {
+		t.Helper()
+		if err := errors.Join(runtime.Close(), derived.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(runtime *ServingRuntime, keys []string, value string) {
+		t.Helper()
+		var vertices []*pb.Vertex
+		for _, key := range keys {
+			vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}})
+		}
+		if _, err := runtime.Executor().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime, derived := open()
+	put(runtime, []string{"docs:one"}, "before")
+	selectedID, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := tarpSearchBaseRef{ID: selectedID, Source: runtime.tarp.diskSearch.base.Load().Source()}
+	var abandoned [2]uint64
+	for slot := range abandoned {
+		id, err := reserveTarpSearchBase(ctx, derived, selectedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		abandoned[slot] = id
+		if err := search.BuildDiskBase(ctx, derived, id, original.Source, func(yield func(search.DiskDocument, error) bool) {
+			yield(search.DiskDocument{Key: "orphan", Document: search.Text("never-selected")}, nil)
+		}, config.analyzer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(runtime, []string{"docs:one", "docs:two"}, "after")
+	close(runtime, derived)
+
+	reopen := func() (*ServingRuntime, *tarp.DB, *tarpSearchRefresh) {
+		t.Helper()
+		runtime, derived := open()
+		startup := config
+		startup.lazyBoot = true
+		if _, err := runtime.tarp.openDiskSearch(ctx, derived, startup); !errors.Is(err, search.ErrIndexIncomplete) {
+			t.Fatalf("restart should wait for a new base: %v", err)
+		}
+		runtime.tarp.diskSearch = &tarpDiskSearchReader{
+			project: config.project, maxChangeBytes: config.maxChangeBytes, maxChangeKeys: config.maxChangeKeys,
+			commitGraph: runtime.Executor().commitTarpSearchGraphRows,
+		}
+		worker := &tarpSearchRefresh{relay: runtime.tarp, config: config}
+		worker.derived.Store(derived)
+		return runtime, derived, worker
+	}
+	checkDebt := func(db *tarp.DB, wantBase uint64) {
+		t.Helper()
+		counter, err := db.GetContext(ctx, []byte(diskSearchBaseCounter))
+		if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned[1] {
+			t.Fatalf("replacement reserved an ID before cleanup: %x, %v", counter, err)
+		}
+		id, err := search.NextDiskBase(ctx, db, selectedID)
+		if err != nil || id != wantBase {
+			t.Fatalf("remaining abandoned base = %d, %v, want %d", id, err, wantBase)
+		}
+	}
+	runtime, derived, worker := reopen()
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkDebt(derived, abandoned[1])
+	close(runtime, derived)
+
+	runtime, derived, worker = reopen()
+	oldGraph, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldGraph.Close()
+	oldIndex, err := search.OpenDiskIndex(ctx, derived, original.ID, original.Source, config.analyzer, nil)
+	if err != nil {
+		t.Fatalf("restarted cleanup retired the selected base: %v", err)
+	}
+	oldDerived, err := oldIndex.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldDerived.Close()
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkDebt(derived, 0)
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if worker.active != abandoned[1]+1 || worker.pending != original.ID {
+		t.Fatalf("replacement did not take ownership of the old selector: %d, %d", worker.active, worker.pending)
+	}
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := search.OpenDiskIndex(ctx, derived, original.ID, original.Source, config.analyzer, nil); !errors.Is(err, search.ErrDiskIndex) {
+		t.Fatalf("old selected base remained live after replacement: %v", err)
+	}
+	if got, err := readTarpSearchBaseRef(ctx, oldGraph); err != nil || got != original {
+		t.Fatalf("old Graph pin changed through cleanup: %+v, %v", got, err)
+	}
+	if err := oldDerived.Validate(ctx, original.Source.Watermark, nil, func(yield func(search.DiskDocument, error) bool) {
+		yield(search.DiskDocument{Key: "docs:one"}, nil)
+	}, search.Budget{}); err != nil {
+		t.Fatalf("old derived pin lost its selected rows: %v", err)
+	}
+	result, err := (searchReader{service: runtime.Executor()}).Capture(ctx, query.Spec{Query: "after", Limit: 10})
+	if err != nil || result.BackendError != nil || len(result.Hits) != 2 ||
+		result.Hits[0].GetKey() != "docs:one" || result.Hits[1].GetKey() != "docs:two" {
+		t.Fatalf("rebuilt Search did not serve the current Graph: %+v, %v", result, err)
+	}
+}
+
 func TestTarpSearchFallbackRebuildRecapturesOnlyTheSelectedCut(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
@@ -1003,4 +1219,181 @@ func TestSearchTarpBudgetAppliesToInitialAndDeferredOpen(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTarpSearchJournalDrainsWhileSidecarCannotOpen(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	runtime, executor := openTarpTestRuntime(t, filepath.Join(dir, "graph"), 16)
+	indexDir := filepath.Join(dir, "index")
+	blocker, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	project := func(_ string, vertex *pb.Vertex) search.Document { return search.Text(vertex.GetString_()) }
+	limits := search.SearchAnalysisLimits{}
+	if err := runtime.StartDiskSearch(ctx, indexDir, false, limits, project); err != nil {
+		t.Fatal(err)
+	}
+	worker := runtime.tarp.searchRefresh
+	worker.stop() // Drive deterministic maintenance turns while the sidecar is held elsewhere.
+	if worker.derived.Load() != nil {
+		t.Fatal("the fixture opened the blocked sidecar")
+	}
+	read := func(runtime *ServingRuntime) (*graphstore.ReadView, tarpSearchCut) {
+		t.Helper()
+		view, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		cut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view, cut
+	}
+	assertUsage := func(view *graphstore.ReadView, cut tarpSearchCut) {
+		t.Helper()
+		lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpSearchChange))
+		var actual uint64
+		for row, err := range view.Snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual += uint64(len(row.Key) + len(row.Value))
+		}
+		if actual != cut.usage.bytes || actual > searchJournalMaxBytes || cut.usage.keys > searchJournalMaxKeys {
+			t.Fatalf("selected journal budget disagrees with its rows: cut=%+v actual=%d", cut, actual)
+		}
+	}
+	peer := hlc.NodeID{2}
+	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: peer}
+	apply := func(seq uint64, vertices ...*pb.Vertex) {
+		t.Helper()
+		stamp.WallNs++
+		if err := executor.ApplyMutation(ctx, &pb.Mutation{
+			Origin: peer[:], Seq: seq, Hlc: prototime.EncodeHLC(stamp),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}},
+		}); err != nil {
+			t.Fatalf("accepted peer mutation %d: %v", seq, err)
+		}
+	}
+	assertValue := func(executor *Executor, key, value string) {
+		t.Helper()
+		res, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || res.GetVertex().GetString_() != value {
+			t.Fatalf("Graph forgot %s=%s: %v, %v", key, value, res, err)
+		}
+	}
+
+	_, baseline := read(runtime)
+	vertices := make([]*pb.Vertex, searchJournalMaxKeys)
+	for i := range vertices {
+		vertices[i] = &pb.Vertex{Key: fmt.Sprintf("corpus:%04d", i)}
+	}
+	apply(1, vertices...)
+	old, filled := read(runtime)
+	if filled.usage.keys != searchJournalMaxKeys || filled.last != 1 || filled.retiring != 0 {
+		t.Fatalf("the oldest cut must still have its complete suffix: %+v", filled)
+	}
+	assertUsage(old, filled)
+	apply(2, &pb.Vertex{Key: "target", Value: &pb.Vertex_String_{String_: "before"}})
+	apply(3, &pb.Vertex{Key: "target", Value: &pb.Vertex_String_{String_: "needle"}})
+	assertValue(executor, "target", "needle")
+	limitedView, limited := read(runtime)
+	if limited.last != 3 || limited.first != 4 || limited.retiring != filled.first || limited.retiredLast != filled.last || limited.usage != filled.usage {
+		t.Fatalf("continued accepted writes changed retiring bytes: %+v", limited)
+	}
+	assertUsage(limitedView, limited)
+	if err := visitTarpSearchChanges(ctx, limitedView.Snapshot, limitedView.Generation, limited, baseline.last, baseline.digest,
+		searchJournalMaxBytes, searchJournalMaxKeys, func(uint64, string) error {
+			t.Fatal("stale Search base emitted a partial history")
+			return nil
+		}); !errors.Is(err, errTarpSearchCut) {
+		t.Fatalf("stale Search base crossed a rebuild boundary: %v", err)
+	}
+
+	archive := filepath.Join(dir, "backup")
+	if _, err := runtime.GraphStore().Backup(ctx, archive, func(gen, _ uint64, snap *tarp.Snapshot) error {
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		if cut != limited {
+			return fmt.Errorf("in-flight retirement in Backup = %+v, want %+v", cut, limited)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.reclaimSearchMaintenanceTurn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	current, drained := read(runtime)
+	if drained.retiring != 0 || drained.usage != (tarpSearchJournalUsage{}) || drained.first != limited.first || drained.digest != limited.digest || worker.derived.Load() != nil {
+		t.Fatalf("independent reclamation changed the certified boundary or sidecar: %+v", drained)
+	}
+	assertUsage(current, drained)
+	seen := 0
+	if err := visitTarpSearchChanges(ctx, old.Snapshot, old.Generation, filled, baseline.last, baseline.digest,
+		searchJournalMaxBytes, searchJournalMaxKeys, func(uint64, string) error { seen++; return nil }); err != nil || seen != len(vertices) {
+		t.Fatalf("physical retirement changed an old pin: keys=%d err=%v", seen, err)
+	}
+
+	apply(4, &pb.Vertex{Key: "latest", Value: &pb.Vertex_String_{String_: "fresh"}})
+	resumedView, resumed := read(runtime)
+	if resumed.first != 4 || resumed.last != 4 || resumed.usage.keys != 1 || resumed.retiring != 0 {
+		t.Fatalf("drained journal did not restart while the sidecar was unavailable: %+v", resumed)
+	}
+	assertUsage(resumedView, resumed)
+	if err := blocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	result, err := (searchReader{service: executor}).Capture(ctx, query.Spec{Query: "needle", Limit: 5, FullVertex: true})
+	if err != nil || result.BackendError != nil || len(result.Hits) != 1 || result.Hits[0].GetKey() != "target" ||
+		result.Hits[0].GetVertex().GetString_() != "needle" {
+		t.Fatalf("Search rebuild did not read the exact Graph postimage: %+v %v", result, err)
+	}
+
+	restoredDir := filepath.Join(dir, "restored")
+	if err := graphstore.Restore(ctx, archive, restoredDir); err != nil {
+		t.Fatal(err)
+	}
+	restored, restoredExecutor := openTarpTestRuntime(t, restoredDir, 16)
+	assertValue(restoredExecutor, "target", "needle")
+	if pos := requireCommittedOriginSequence(t, restoredExecutor, peer); pos != 3 {
+		t.Fatalf("restored accepted Origin = %d", pos)
+	}
+	_, restoredCut := read(restored)
+	if restoredCut != limited {
+		t.Fatalf("Full reopen lost the durable retirement boundary: %+v", restoredCut)
+	}
+	if err := restored.ClearDiskSearchSelection(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoredExecutor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "target", Value: &pb.Vertex_String_{String_: "disabled"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoredExecutor.reclaimSearchMaintenanceTurn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, disabled := read(restored)
+	if !disabled.disabled || disabled.retiring != 0 || disabled.usage != (tarpSearchJournalUsage{}) {
+		t.Fatalf("disabled Search kept unreachable journal rows: %+v", disabled)
+	}
+	if err := restored.tarp.ensureTarpSearchSource(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, reenabled := read(restored)
+	if reenabled.disabled || reenabled.digest == disabled.digest || reenabled.last != disabled.last || reenabled.usage != disabled.usage {
+		t.Fatalf("re-enabled source was not rooted in the current Graph cut: %+v", reenabled)
+	}
+	assertValue(restoredExecutor, "target", "disabled")
 }

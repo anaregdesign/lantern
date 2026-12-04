@@ -795,3 +795,227 @@ func TestStagedVertexReleaseWithUnprojectedEdgeTopology(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReceiptFiniteConnectedPublicationSettlement(t *testing.T) {
+	for _, trial := range []struct {
+		name   string
+		enable bool
+		order  [2]int
+	}{
+		{name: "default", order: [2]int{0, 1}},
+		{name: "promoting owner first", enable: true, order: [2]int{0, 1}},
+		{name: "promoting owner last", enable: true, order: [2]int{1, 0}},
+	} {
+		t.Run(trial.name, func(t *testing.T) { testReceiptFiniteConnectedPublicationSettlement(t, trial.enable, trial.order) })
+	}
+}
+
+func testReceiptFiniteConnectedPublicationSettlement(t *testing.T, enable bool, order [2]int) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const left, point, dormant, protected, clean = "left", "point", "dormant", "protected", "clean"
+	now := time.Now().UTC().Truncate(time.Second)
+	deadline := now.Add(2 * time.Hour)
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n, NodeID: hlc.NodeID{2}} }
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, left, graphstore.Vertex[string]{HLC: stamp(1)}); err != nil {
+			return err
+		}
+		for _, key := range []string{point, protected, clean} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key, HLC: stamp(1), Expiration: deadline}); err != nil {
+				return err
+			}
+		}
+		for _, key := range []string{point, dormant} {
+			if err := putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: left, Head: key},
+				graphstore.Edge{HLC: stamp(1)}, graphstore.Source{Weight: 1, HLC: stamp(1)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	EnableStorageKeyPrefixIndex(graph)
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if enable {
+			return graph.RestoreReceiptStorageWithConnectedOmission(ctx, rows, view)
+		}
+		return graph.restoreConnectedStorage(ctx, rows, view, restoreStorageReceiptVertexHeaders|restoreStorageOmitStartupEdgeHeaders)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.storage.requestsFiniteConnectedOmission != enable {
+		t.Fatal("Receipt restore did not select the requested policy")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	checkResident := func(key string, want bool) {
+		t.Helper()
+		_, _, resident, cold := graph.vertices.PeekResident(key)
+		if resident != want || resident && !cold || graph.StorageError() != nil {
+			t.Fatalf("%q descriptor present=%t cold=%t, want present=%t, fault=%v", key, resident, cold, want, graph.StorageError())
+		}
+	}
+	write := func(writer StorageRowWriter[string, string], keys StorageKeys[string], beforeFloors func() error, refused error) error {
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := writer.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			return refused
+		}, nil, expected)
+		if err != nil {
+			return err
+		}
+		if err := beforeFloors(); err != nil {
+			return err
+		}
+		return errors.Join(graph.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex),
+			graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys),
+			graph.StorageContributionTombstonesPublished(expected.Contribution, published.Contribution, nil))
+	}
+	put, err := graph.BeginStoredVertexPutContext(ctx, []VertexItem[string, string]{{Key: point, Value: "updated", Expiration: deadline}}, stamp(2), false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(put.Abort)
+	putKeys := StorageKeys[string]{Vertices: []string{point}}
+	if err := write(put, putKeys, func() error { put.StorageVerticesPublished(putKeys); return nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkResident(point, true)
+	if err := put.StorageVerticesSettled(ctx, putKeys.Vertices); err != nil {
+		t.Fatal(err)
+	}
+	put.Commit()
+	checkResident(point, !enable)
+	beginAdd := func(key string, i int64, protected, overlap bool) (*EdgeAddTransaction[string, string], StorageKeys[string]) {
+		t.Helper()
+		item := EdgeItem[string]{Tail: left, Head: key, ContribID: ContribID{byte(i)}, Weight: 2, NoEndpointCreation: protected}
+		if key == dormant {
+			item.Expiration = now.Add(time.Hour)
+		}
+		var tx *EdgeAddTransaction[string, string]
+		var err error
+		if overlap {
+			tx, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, []EdgeItem[string]{item}, stamp(i))
+		} else {
+			tx, err = graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp(i), nil)
+		}
+		if err != nil || tx == nil {
+			t.Fatalf("stage Add to %q = %v/%v", key, tx, err)
+		}
+		t.Cleanup(tx.Abort)
+		if got := tx.Result(); len(got) != 1 || !got[0].Accepted {
+			t.Fatalf("stage Add to %q did not accept its original: %+v", key, got)
+		}
+		return tx, StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: left, Head: key}}, SkipImplicitVertices: protected}
+	}
+	for _, key := range []string{dormant, clean} {
+		tx, keys := beginAdd(key, 3, key == clean, false)
+		if err := write(tx, keys, func() error {
+			tx.StorageVerticesPublished(keys)
+			ack := keys
+			ack.SkipImplicitVertices = true
+			graph.StoragePublished(ack)
+			return nil
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		checkResident(key, true)
+		if err := tx.StorageNewEdgesSettled(ctx); err != nil {
+			t.Fatal(err)
+		}
+		tx.Commit()
+		checkResident(key, !enable)
+	}
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse original protected Add")}
+	var owners [2]*StoredEdgeAddOwner[string, string]
+	var keys StorageKeys[string]
+	for i := range owners {
+		var tx *EdgeAddTransaction[string, string]
+		tx, keys = beginAdd(protected, int64(4+i), true, i != 0)
+		if err := write(tx, keys, func() error { t.Fatal("refused WAL reached acknowledgement"); return nil }, refusal); !errors.Is(err, refusal) {
+			t.Fatalf("original %d refusal = %v", i, err)
+		}
+		if err := tx.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		owners[i] = tx.StoredEdgeAddOwner()
+		if owners[i] == nil || !owners[i].RequiresIsolatedStorage() {
+			t.Fatalf("original %d lost its independent row owner", i)
+		}
+		tx.Commit()
+		checkResident(protected, true)
+	}
+	for step, which := range order {
+		owner := owners[which]
+		if err := write(owner, keys, owner.StorageRepairPublished, nil); err != nil {
+			t.Fatal(err)
+		}
+		checkResident(protected, true)
+		if err := owner.StorageFiniteEndpointsSettled(ctx); err != nil {
+			t.Fatal(err)
+		}
+		checkResident(protected, step == 0 || !enable)
+	}
+	if graph.VertexCount() != 5 || graph.EdgeCount() != 4 || graph.ResidentEdgeCount() != 0 {
+		t.Fatal("descriptor release changed logical occupancy")
+	}
+	for key, want := range map[string]string{point: "updated", dormant: "", protected: protected, clean: clean} {
+		if got, found, err := graph.ReadVertex(key); err != nil || !found || got != want {
+			t.Fatalf("Vertex %q = %q/%t/%v, want %q", key, got, found, err, want)
+		}
+	}
+	if before, found, err := rows.GetVertex(old.Snapshot, old.Generation, point); err != nil || !found || before.Value != point || !before.Expiration.Equal(deadline) {
+		t.Fatalf("old explicit Vertex = %+v/%t/%v", before, found, err)
+	}
+	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, dormant); err != nil || found {
+		t.Fatalf("old pin acquired the revived Vertex: %t/%v", found, err)
+	}
+	if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string]{Tail: left, Head: protected}); err != nil || found {
+		t.Fatalf("old pin acquired the protected Edge: %t/%v", found, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, key := range []string{point, dormant, protected, clean} {
+			header, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+			want := deadline
+			if key == dormant {
+				want = now.Add(time.Hour)
+			}
+			if err != nil || !found || !header.Metadata.Expiration.Equal(want) {
+				t.Fatalf("selected Vertex %q = %+v/%t/%v, want expiry %v", key, header, found, err, want)
+			}
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

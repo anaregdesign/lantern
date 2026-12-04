@@ -1,8 +1,10 @@
 package pq
 
 import (
+	"errors"
 	"math/rand"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -342,4 +344,52 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+func TestSelectionAdmitsOnlyRetainedCandidates(t *testing.T) {
+	selected := NewSelection[string, int](2, false, func(a, b string) bool { return a < b })
+	refused := errors.New("heap capacity refused")
+	type change struct {
+		evicted    string
+		replaced   bool
+		old, newer int
+	}
+	var changes []change
+	admit := func(evicted string, replaced bool, old, newer int) error {
+		changes = append(changes, change{evicted, replaced, old, newer})
+		return nil
+	}
+	if err := selected.AddAdmitted("b", 2, admit); err != nil {
+		t.Fatal(err)
+	}
+	if err := selected.AddAdmitted("d", 1, func(_ string, _ bool, old, newer int) error {
+		if old != 1 || newer != 2 || selected.Len() != 1 || cap(selected.h.entries) != 1 {
+			t.Fatalf("admission observed a modified heap: %+v", selected.h.entries)
+		}
+		return refused
+	}); !errors.Is(err, refused) || selected.Len() != 1 || cap(selected.h.entries) != 1 {
+		t.Fatalf("rejection grew the heap: %+v/%v", selected.h.entries, err)
+	}
+	for _, item := range []struct {
+		key    string
+		weight int
+	}{{"d", 1}, {"z", 0}, {"a", 1}} {
+		if err := selected.AddAdmitted(item.key, item.weight, admit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(changes, []change{{old: 0, newer: 1}, {old: 1, newer: 2}, {evicted: "d", replaced: true, old: 2, newer: 2}}) {
+		t.Fatalf("admitted changes = %+v", changes)
+	}
+	var keys []string
+	selected.Visit(func(key string, _ int) { keys = append(keys, key) })
+	slices.Sort(keys)
+	if !slices.Equal(keys, []string{"a", "b"}) {
+		t.Fatalf("retained stable selection = %v", keys)
+	}
+	backing := selected.h.entries
+	selected.Clear()
+	if selected.Len() != 0 || cap(selected.h.entries) != 2 || backing[0].value != "" || backing[1].value != "" {
+		t.Fatalf("Clear did not release selected keys and keep the backing: %v", backing)
+	}
 }

@@ -34,6 +34,8 @@ const nativeImage = "image"
 // the parent directory failed. Inspect the returned point ID before retrying.
 var ErrPublicationUncertain = errors.New("backup: recovery point publication is uncertain")
 
+var errGraphPointMembers = errors.New("backup: unexpected private backup members")
+
 type graphStoreCut struct {
 	Format          string
 	Instance        string
@@ -264,50 +266,85 @@ func (b *Backupper) pruneGraphPoints(ctx context.Context, points []graphPoint, k
 	return ctx.Err()
 }
 
-func graphPointBytes(ctx context.Context, root string) (int64, error) {
-	var size int64
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+// validateGraphPointMembers checks the fixed outer shape without materializing
+// the directory. Directory order does not determine which members are valid.
+func validateGraphPointMembers(dir string) error {
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !dirInfo.IsDir() {
+		return errors.New("backup: private backup is not a directory")
+	}
+	root, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	var cut bool
+	var image bool
+	if err := scanBackupDirectory(root, 3, func(entry os.DirEntry) error {
+		switch {
+		case entry.Name() == cutFile && entry.Type().IsRegular() && !cut:
+			cut = true
+		case entry.Name() == nativeImage && entry.IsDir() && !image:
+			image = true
+		default:
+			return errGraphPointMembers
 		}
-		if err = ctx.Err(); err != nil {
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !cut || !image {
+		return errGraphPointMembers
+	}
+	return nil
+}
+
+func graphPointBytes(ctx context.Context, root string) (int64, error) {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return 0, err
+	}
+	var size int64
+	var count func(string, fs.DirEntry) error
+	count = func(path string, entry fs.DirEntry) error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if entry.IsDir() {
-			return nil
+			dir, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			return scanBackupDirectory(dir, receiptBackupDirectoryReadBatch, func(child os.DirEntry) error {
+				return count(filepath.Join(path, child.Name()), child)
+			})
 		}
 		if !entry.Type().IsRegular() {
 			return errors.New("backup: unexpected non-regular private backup member")
 		}
-		info, e := entry.Info()
-		if e != nil {
-			return e
+		info, err := entry.Info()
+		if err != nil {
+			return err
 		}
 		if info.Size() < 0 || info.Size() > math.MaxInt64-size {
 			return errors.New("backup: invalid private backup size")
 		}
 		size += info.Size()
 		return nil
-	})
+	}
+	// Malformed points still count against retention review's byte allowance
+	// before validation. A valid Tarp point has only two directory levels.
+	err = count(root, fs.FileInfoToDirEntry(info))
 	return size, err
 }
 
 func loadGraphPoint(ctx context.Context, dir, instance string, id uint64, namespace string) (graphStoreCut, []byte, tarp.BackupInfo, error) {
 	var cut graphStoreCut
 	var empty tarp.BackupInfo
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
+	if err := validateGraphPointMembers(dir); err != nil {
 		return cut, nil, empty, err
-	}
-	if !dirInfo.IsDir() {
-		return cut, nil, empty, errors.New("backup: private backup is not a directory")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return cut, nil, empty, err
-	}
-	if len(entries) != 2 || entries[0].Name() != cutFile || !entries[0].Type().IsRegular() || entries[1].Name() != nativeImage || !entries[1].IsDir() {
-		return cut, nil, empty, errors.New("backup: unexpected private backup members")
 	}
 	f, err := os.Open(filepath.Join(dir, cutFile))
 	if err != nil {

@@ -79,8 +79,9 @@ func (s *InitialGraphSnapshotSource) HasTombstones() bool {
 }
 
 func (c SnapshotGraphCounts) vertexOnly() bool {
-	return c != (SnapshotGraphCounts{}) &&
-		c == (SnapshotGraphCounts{Vertices: c.Vertices, VertexCausalBarriers: c.VertexCausalBarriers, VertexTombstones: c.VertexTombstones})
+	// An empty donor can still advance Origin progress. Seed from the
+	// certified receiver so that the Snapshot preserves its Graph.
+	return c == (SnapshotGraphCounts{Vertices: c.Vertices, VertexCausalBarriers: c.VertexCausalBarriers, VertexTombstones: c.VertexTombstones})
 }
 
 // Check verifies the original request's cancellation and captured authority.
@@ -322,7 +323,7 @@ func (s *initialGraphSnapshotEligibility) wireOrderMerge(capture SnapshotInstall
 	}
 	// Wire-order replay accepts the full validated V1 body on a certified
 	// receiver seed, including Vertex-only and floor-only effects.
-	return capture.Graph.Edges != 0 || format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
+	return capture.Graph.Edges != 0 || capture.Graph.edgesOnlyFloors() || format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
 		capture.Graph != (SnapshotGraphCounts{})
 }
 

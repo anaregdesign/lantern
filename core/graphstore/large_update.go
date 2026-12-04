@@ -35,7 +35,7 @@ type RowApplyWindow func(generation, revision uint64, active bool)
 // UpdateRowsWithApplyWindow has UpdateRows' publication semantics and exposes
 // its ordinary synchronous Apply window without acquiring another read pin.
 func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow) error {
-	return db.updateRows(ctx, prepare, window, TombstoneWitnesses{}, nil)
+	return db.updateRows(ctx, prepare, window, TombstoneWitnesses{}, nil, 0)
 }
 
 // UpdateRowsWithVertexTombstoneWitness couples the selected D4 postimage to
@@ -55,14 +55,32 @@ func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
 	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses,
 ) (TombstoneWitnesses, error) {
 	var published TombstoneWitnesses
-	if err := db.updateRows(ctx, prepare, window, expected, &published); err != nil {
+	if err := db.updateRows(ctx, prepare, window, expected, &published, 0); err != nil {
+		return TombstoneWitnesses{}, err
+	}
+	return published, nil
+}
+
+// UpdateRowsWithScratchBudget bounds the encoded sort-run bytes for a reversible
+// writer. The ordinary batch and in-memory coalescer consume no scratch.
+// Zero disables the limit. A certified expected cut also returns its postimage.
+func (db *DB) UpdateRowsWithScratchBudget(ctx context.Context,
+	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses, scratchBytes uint64,
+) (TombstoneWitnesses, error) {
+	var published TombstoneWitnesses
+	var witness *TombstoneWitnesses
+	if expected.Certified() {
+		witness = &published
+	}
+	err := db.updateRows(ctx, prepare, window, expected, witness, scratchBytes)
+	if err != nil {
 		return TombstoneWitnesses{}, err
 	}
 	return published, nil
 }
 
 func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow,
-	expected TombstoneWitnesses, published *TombstoneWitnesses,
+	expected TombstoneWitnesses, published *TombstoneWitnesses, scratchBytes uint64,
 ) (result error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -82,6 +100,10 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap}
+	var charge rowRunCharge
+	if scratchBytes != 0 {
+		batch.charge = &charge
+	}
 	if published != nil {
 		revision, err := readVertexTombstoneRevision(ctx, snap, db.head.active)
 		if err != nil {
@@ -118,6 +140,9 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err := prepare(db.head.active, snap, &batch); err != nil {
 		return err
 	}
+	// The exact first preparation was charged through its last primary edit.
+	// The lease's derived bound already covers the following output families.
+	batch.charge = nil
 	if !batch.oversized && batch.err == nil {
 		if err := batch.finishTombstoneDeadlines(ctx, snap); err != nil {
 			return err
@@ -152,6 +177,16 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	batch.topology = topology.Changes{}
 	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
 	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
+	if scratchBytes != 0 {
+		// This writer gate covers every user of rowRunFiles. One lease
+		// covers the primary sorter, both derived sorters and merge overlap.
+		// A denied lease still permits coalescing entirely in memory.
+		allowance := charge.finish()
+		if charge.overflow || allowance > scratchBytes {
+			allowance = 0
+		}
+		plan.useByteLease(&rowrun.ByteLease{Limit: allowance})
+	}
 	defer func() {
 		if err := plan.sorter.Close(); err != nil {
 			if result == nil && db.head.revision == next.revision {
@@ -159,6 +194,9 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			} else {
 				result = errors.Join(result, err)
 			}
+		}
+		if errors.Is(result, ErrRowRunScratchBudget) || errors.Is(result, rowrun.ErrByteLeaseExceeded) {
+			result = &tarp.OpError{Operation: "update graph rows", Phase: "scratch", Outcome: tarp.NotApplied, Err: result}
 		}
 	}()
 	if err := prepare(db.head.active, snap, &plan); err != nil {
@@ -338,6 +376,7 @@ type boundedUpdate struct {
 	ctx        context.Context
 	snapshot   *tarp.Snapshot
 	graphBytes uint64
+	charge     *rowRunCharge
 	oversized  bool
 	err        error
 }
@@ -449,12 +488,18 @@ func (b *boundedUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp
 }
 
 func (b *boundedUpdate) fits(k, v []byte) bool {
-	if b.err != nil || b.oversized {
+	if b.err != nil || b.oversized && b.charge == nil {
 		return false
 	}
 	cost, err := rowSize(b.generation, k, v)
 	if err != nil {
 		b.err = err
+		return false
+	}
+	if b.charge != nil {
+		b.charge.note(k, v)
+	}
+	if b.oversized {
 		return false
 	}
 	if err := b.sizer.Add(uint64(len(k)), uint64(len(v))); err != nil {
@@ -485,6 +530,7 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 type rowUpdate struct {
 	sorter            *rowrun.Sorter
 	workspace         *rowrun.Workspace
+	byteLease         *rowrun.ByteLease
 	generation        uint64
 	deadlineRevisions [len(tombstoneDeadlineIndexes)]uint64
 	edgeCensus        EdgeFloorCensus
@@ -495,6 +541,11 @@ func newRowUpdate(ctx context.Context, generation uint64, directory string, work
 	return rowUpdate{
 		generation: generation, sorter: rowrun.New(ctx, directory, maxRecordBytes, workspace), workspace: workspace,
 	}
+}
+
+func (p *rowUpdate) useByteLease(lease *rowrun.ByteLease) {
+	p.byteLease = lease
+	p.sorter.UseByteLease(lease)
 }
 
 func (p *rowUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp.Snapshot, dir string) (result error) {
@@ -517,6 +568,7 @@ func (p *rowUpdate) finishTombstoneDeadlines(ctx context.Context, snap *tarp.Sna
 		return nil
 	}
 	deltas := newRowUpdate(ctx, p.generation, dir, p.workspace)
+	deltas.useByteLease(p.byteLease)
 	defer func() { result = errors.Join(result, deltas.sorter.Close()) }()
 	graphPrefix := string(deadlineRowPrefix(p.generation, 0)[:9])
 	var changed [len(tombstoneDeadlineIndexes)]bool

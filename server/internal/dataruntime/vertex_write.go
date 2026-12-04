@@ -433,7 +433,7 @@ func (s *Executor) commitLocalVertexWALLocked(
 	if !writer.repairing() && writer.requiresSearchAdmission() {
 		window = s.replicationCutMu.priorGraphApplyWindow(s.runtime.tarp.db)
 	}
-	_, err := s.commitStagedMutationLocked(effect, ts, writer, window, release)
+	_, err := s.commitStagedMutationLocked(effect, ts, writer, window, 0, release)
 	return err
 }
 

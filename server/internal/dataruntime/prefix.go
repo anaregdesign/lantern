@@ -118,7 +118,8 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("scan vertex keys: cursor order does not match request order"))
 	}
-	keys, after, err := graphread.ScanVertexKeys(ctx, borrowVertexRead(s.withGraphRows), graphread.KeyPage{
+	capture, materialization := s.projectedPageRead(ctx)
+	keys, after, err := graphread.ScanVertexKeys(ctx, borrowVertexRead(capture), graphread.KeyPage{
 		Prefix: in.GetPrefix(), After: cursor.LastKey, Limit: int(limit), Reverse: order == scanOrderDesc,
 	})
 	if err != nil {
@@ -127,6 +128,9 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 
 	resp := &pb.ScanVertexKeysResponse{Keys: keys}
 	if after != "" {
+		if err := materialization.reserveCursor(len(after)); err != nil {
+			return nil, err
+		}
 		resp.NextCursor = encodeKeysCursor(scanKeysCursor{LastKey: after, Order: order})
 	}
 	s.metrics.OnScan("ScanVertexKeys", len(keys), time.Since(start))
@@ -725,10 +729,8 @@ func cursorOrder(o uint8) uint8 {
 // encodes (LastTail, LastHead) — wire-incompatible with the vertex
 // cursor on purpose so the two pagination streams cannot be swapped.
 //
-// Implementation note: v1 walks the vertex-side prefix index for the
-// tail dimension and applies HeadPrefix as a post-filter. AddEdge /
-// PutEdge auto-create both endpoints as vertices, so the radix already
-// covers every live tail; no parallel edge index exists today.
+// Durable serving seeks tail and head ranges on the selected Edge rows
+// and verifies endpoint liveness and the ordered Source fold there.
 func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.ScanEdgesResponse, error) {
 	ctx = s.captureRequestPolicy(ctx)
 	scan := s.requestPolicy(ctx).Scan
@@ -746,7 +748,8 @@ func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	edges, after, err := graphread.ScanEdges(ctx, borrowEdgeRead(s.withGraphRows), graphread.EdgePage{
+	capture, materialization := s.projectedPageRead(ctx)
+	edges, after, err := graphread.ScanEdges(ctx, borrowEdgeRead(capture), graphread.EdgePage{
 		TailPrefix: in.GetTailPrefix(),
 		HeadPrefix: in.GetHeadPrefix(),
 		After:      graphcache.EdgeKey[string]{Tail: cursor.LastTail, Head: cursor.LastHead},
@@ -757,6 +760,9 @@ func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.
 	}
 	resp := &pb.ScanEdgesResponse{Edges: edges}
 	if after.Tail != "" || after.Head != "" {
+		if err := materialization.reserveCursor(len(after.Tail) + len(after.Head)); err != nil {
+			return nil, err
+		}
 		resp.NextCursor = encodeEdgesCursor(scanEdgesCursor{LastTail: after.Tail, LastHead: after.Head})
 	}
 	s.metrics.OnScan("ScanEdges", len(edges), time.Since(start))

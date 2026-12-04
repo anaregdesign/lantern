@@ -1093,6 +1093,135 @@ func openDurableD3SnapshotTestRuntime(t *testing.T, dir string, node byte) *Serv
 	return runtime
 }
 
+func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
+	ctx := t.Context()
+	donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	path := t.TempDir()
+	receiver := openDurableD3SnapshotTestRuntime(t, path, 2)
+	public := receiver.Executor().Public()
+	expiration := timestamppb.New(time.Now().Add(time.Hour))
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "tail", Value: &pb.Vertex_String_{String_: "receiver"}, Expiration: expiration,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	wantEdge := &pb.Edge{Tail: "tail", Head: "head", Weight: 3}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: wantEdge}); err != nil {
+		t.Fatal(err)
+	}
+	if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("receiver does not have certified durable topology")
+	}
+	old, err := receiver.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+
+	sink := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.frames) != 2 || sink.frames[0].GetHeader() == nil || sink.frames[1].GetFooter() == nil {
+		t.Fatalf("expected only a header and footer from empty donor, got %d frames", len(sink.frames))
+	}
+	origin := hlc.NodeID{3}
+	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: origin}
+	header := sink.frames[0].GetHeader()
+	header.CutoffHlc = prototime.EncodeHLC(stamp)
+	header.CutoffSeqPerOrigin = map[string]uint64{hex.EncodeToString(origin[:]): 7}
+	sink.frames[1].GetFooter().OriginCount = 1
+	scratch := t.TempDir()
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	probe := &initialSnapshotTargetProbe{Executor: receiver.Executor()}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver.Executor(), receiver.graph, probe,
+		replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+	if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{}) {
+		t.Fatalf("empty donor over populated cut: installed=%t, graph=%+v, err=%v", probe.installed, result.Graph, err)
+	}
+	if err := receiver.GraphStore().WithReadView(func(selected *graphstore.ReadView) error {
+		same, err := selected.Rows().EqualGraph(ctx, old.Rows())
+		if err != nil || !same || selected.Generation == old.Generation {
+			return fmt.Errorf("old and selected Graph rows: equal=%t generations=%d/%d error=%v", same, old.Generation, selected.Generation, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compare := func(rt *ServingRuntime) {
+		t.Helper()
+		if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.VertexCount() != 2 || rt.graph.EdgeCount() != 1 {
+			t.Fatal("Snapshot changed the graph authority or counts")
+		}
+		if seq, err := rt.Executor().CommittedOriginSequence(ctx, origin); err != nil || seq != 7 {
+			t.Fatalf("origin-only Snapshot advanced to %d/%v, want 7", seq, err)
+		}
+		vertex, err := rt.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "tail"})
+		if err != nil || vertex.GetVertex().GetString_() != "receiver" || !proto.Equal(vertex.GetVertex().GetExpiration(), expiration) {
+			t.Fatalf("origin-only Snapshot changed finite endpoint: %v/%v", vertex, err)
+		}
+		edge, err := rt.Executor().Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+		if err != nil || !proto.Equal(edge.GetEdge(), wantEdge) {
+			t.Fatalf("origin-only Snapshot changed Edge: %v/%v", edge, err)
+		}
+	}
+	compare(receiver)
+
+	// A sealed legacy body containing only Edge floors can use the same
+	// detached target; its prior replay path hydrated the Vertex dictionary.
+	legacyHeader := proto.CloneOf(header)
+	legacyHeader.Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+	barrier := &pb.SnapshotEdgeCausalBarrier{
+		Tail: "data:other-tail", Head: "data:other-head", Hlc: prototime.EncodeHLC(stamp),
+	}
+	frames := []*pb.SnapshotResponse{
+		{Entry: &pb.SnapshotResponse_Header{Header: legacyHeader}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: barrier}},
+		{Entry: &pb.SnapshotResponse_Footer{Footer: &pb.SnapshotFooter{OriginCount: 1, EdgeCausalBarrierCount: 1}}},
+	}
+	probe.installed = false
+	result, err = installer.Install(ctx, &initialSnapshotTestStream{frames: frames})
+	if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}) {
+		t.Fatalf("Edge-floor Snapshot over populated cut: installed=%t, graph=%+v, err=%v", probe.installed, result.Graph, err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := graphstore.EdgeKey[string]{Tail: barrier.GetTail(), Head: barrier.GetHead()}
+	if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+		t.Fatalf("Edge-floor Snapshot changed old pin: %+v/%v", prior, err)
+	}
+	checkFloor := func(rt *ServingRuntime) {
+		t.Helper()
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
+			if err != nil || floors.Barrier != stamp {
+				return fmt.Errorf("selected Edge floor: %+v/%v", floors, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compare(receiver)
+	checkFloor(receiver)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openDurableD3SnapshotTestRuntime(t, path, 2)
+	compare(reopened)
+	checkFloor(reopened)
+}
+
 func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	ctx := t.Context()
 	donor, receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1), openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
@@ -1202,11 +1331,12 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 		ctx := t.Context()
 		dir := t.TempDir()
 		receiver := openDurableD3SnapshotTestRuntime(t, dir, 2)
+		finite := timestamppb.New(time.Now().Add(time.Hour))
 		putVertices := func(rt *ServingRuntime, value string) {
 			t.Helper()
 			if _, err := rt.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 				{Key: "head", Value: &pb.Vertex_String_{String_: value}},
-				{Key: "tail", Value: &pb.Vertex_String_{String_: value}},
+				{Key: "tail", Value: &pb.Vertex_String_{String_: value}, Expiration: finite},
 			}}); err != nil {
 				t.Fatal(err)
 			}
@@ -1221,7 +1351,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 			t.Fatal(err)
 		}
 		receiver = openDurableD3SnapshotTestRuntime(t, dir, 2)
-		if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+		if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 || len(receiver.graph.SnapshotVertices()) != 0 {
 			t.Fatal("receiver lacks a certified live durable Edge seed")
 		}
 		old, err := receiver.GraphStore().Read()
@@ -1278,7 +1408,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 			t.Helper()
 			for _, want := range []struct{ key, value string }{{pair.Tail, tail}, {pair.Head, head}} {
 				vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, want.key)
-				if err != nil || !found || vertex.Value.GetString_() != want.value {
+				if err != nil || !found || vertex.Value.GetString_() != want.value || want.key == pair.Tail && !vertex.Expiration.Equal(finite.AsTime()) {
 					t.Fatalf("Vertex %q = %+v/%t/%v, want %q", want.key, vertex, found, err, want.value)
 				}
 			}
@@ -1296,7 +1426,7 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedVerticesOverDurableEdges(t *test
 			t.Fatal(err)
 		}
 		if err := receiver.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-			if view.Generation == old.Generation || !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+			if view.Generation == old.Generation || !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 || len(receiver.graph.SnapshotVertices()) != 0 {
 				t.Fatal("hidden replay did not select the certified replacement topology")
 			}
 			return check(view, "last at same HLC", "incoming")
@@ -1517,6 +1647,389 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) 
 			t.Fatalf("old pinned Edge cut changed: %+v/%v", prior, err)
 		}
 	})
+}
+
+type snapshotSeedPinContext struct {
+	context.Context
+	onCheck func()
+}
+
+func (c snapshotSeedPinContext) Err() error {
+	c.onCheck()
+	return c.Context.Err()
+}
+
+func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		floor       bool
+		missInitial bool
+		drifts      int
+	}{
+		{name: "Edge floor recaptured", floor: true, drifts: 1},
+		{name: "Edge floor refuses second drift", floor: true, drifts: 2},
+		{name: "Edge floor recaptured after initial proof misses", floor: true, missInitial: true, drifts: 1},
+		{name: "Edge floor refuses drift after initial proof misses", floor: true, missInitial: true, drifts: 2},
+		{name: "finite Vertex recaptured", drifts: 1},
+		{name: "finite Vertex refuses second drift", drifts: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			target := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+			receiver := target.Executor()
+			if reply, err := receiver.Public().PutEdge(ctx, &pb.PutEdgeRequest{
+				Edge: &pb.Edge{Tail: "keep", Head: "connected", Weight: 7},
+			}); err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("populate receiver: %v/%v", reply, err)
+			}
+			if !target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
+				t.Fatal("receiver lacks a certified durable Edge")
+			}
+			imported := &pb.Vertex{Key: "incoming", Value: &pb.Vertex_String_{String_: "sealed"}, Expiration: timestamppb.New(time.Now().Add(time.Hour))}
+			if tc.floor {
+				if reply, err := donor.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{
+					Edge: &pb.Edge{Tail: "floor", Head: "only", Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+				}); err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+					t.Fatalf("populate donor floor: %v/%v", reply, err)
+				}
+			} else if reply, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: imported}); err != nil ||
+				reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("populate donor Vertex: %v/%v", reply, err)
+			}
+			sink := new(snapshotFrameSink)
+			if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+				NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+			}, sink); err != nil {
+				t.Fatal(err)
+			}
+			if len(sink.frames) != 3 {
+				t.Fatalf("producer did not emit a single native effect: %v", sink.frames)
+			}
+			wireFloor := sink.frames[1].GetEdgeCausalBarrier()
+			want := replication.SnapshotGraphCounts{Vertices: 1}
+			if tc.floor {
+				want = replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}
+			}
+			if tc.floor != (wireFloor != nil) || !tc.floor && sink.frames[1].GetVertex() == nil {
+				t.Fatalf("producer emitted the wrong Snapshot effect: %v", sink.frames[1])
+			}
+			db := target.GraphStore()
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			// The request sample follows its cold census and precedes the
+			// publication gate. A Service commit advances the healthy cut.
+			receiver.WithHotPathMetrics(&testPublicationObserver{})
+			drifts, samples := 0, 0
+			receiver.publicationClock = func() time.Time {
+				if receiver.publicationWaiting.count("snapshot") != 0 && drifts < tc.drifts {
+					samples++
+					if samples%2 == 1 && (!tc.missInitial || samples > 2) {
+						advanceSnapshotTestServiceRevision(t, db)
+						drifts++
+					}
+				}
+				return time.Now()
+			}
+			scratch := t.TempDir()
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var rebuilds int
+			if tc.missInitial {
+				receiver.WithLogger(slog.New(selectedGraphOnlySnapshotTestHandler{
+					Handler: slog.Default().Handler(), selected: func() { rebuilds++ },
+				}))
+			}
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
+				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 1 << 20, MaxFrameBytes: 64 << 10})
+			installCtx := ctx
+			if tc.missInitial {
+				pins := db.StorageObservation().GraphReadViews
+				installCtx = snapshotSeedPinContext{Context: ctx, onCheck: func() {
+					// The first new pin belongs to the cold census. Advance the
+					// active cut before it can certify that pinned revision.
+					if drifts == 0 && db.StorageObservation().GraphReadViews > pins {
+						advanceSnapshotTestServiceRevision(t, db)
+						drifts++
+					}
+				}}
+			}
+			install := func() (replication.SnapshotInstallResult, error) {
+				return installer.Install(installCtx, &initialSnapshotTestStream{frames: sink.frames})
+			}
+			outcome, err := install()
+			if drifts != tc.drifts {
+				t.Fatalf("advanced %d healthy cuts, want %d", drifts, tc.drifts)
+			}
+			if tc.drifts == 2 {
+				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || rebuilds != 0 || receiver.SnapshotRepairRequired() ||
+					db.CommittedRevision() != old.Revision+2 || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
+					t.Fatalf("second stale reservation was not a temporary refusal: %+v/%v", outcome, err)
+				}
+				if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 1 || entries[0].Name() != ".lantern-snapshot-owner" {
+					t.Fatalf("refused Snapshot held scratch: %v/%v", entries, err)
+				}
+				outcome, err = install()
+			}
+			if err != nil || !probe.installed || outcome.Graph != want ||
+				receiver.SnapshotRepairRequired() || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 1 {
+				t.Fatalf("never selected the sealed body on its certified cut: direct=%t %+v/%v", probe.installed, outcome, err)
+			}
+			if tc.missInitial && rebuilds != 1 {
+				t.Fatalf("expected exactly one selected storage rebuild after a missing certificate, got %d", rebuilds)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.floor {
+				pair := graphstore.EdgeKey[string]{Tail: wireFloor.GetTail(), Head: wireFloor.GetHead()}
+				if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+					t.Fatalf("old pin changed: %+v/%v", prior, err)
+				}
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
+					if err != nil || got.Barrier != hlcFromProto(wireFloor.GetHlc()) || view.Lineage() == old.Lineage() {
+						t.Fatalf("selected floor/cut: %+v/%v", got, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:incoming"); err != nil || found {
+					t.Fatalf("old pin changed: %t/%v", found, err)
+				}
+				if got, err := receiver.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: imported.GetKey()}); err != nil ||
+					!proto.Equal(got.GetVertex(), imported) {
+					t.Fatalf("selected finite Vertex: %v/%v", got, err)
+				}
+			}
+			if edge, err := receiver.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "keep", Head: "connected"}); err != nil ||
+				edge.GetEdge().GetWeight() != 7 || !target.graph.UsesSettledUnprojectedEdgeHeaders() ||
+				target.graph.ResidentEdgeCount() != 0 || len(target.graph.SnapshotVertices()) != 0 {
+				t.Fatalf("install changed receiver topology: %v/%v", edge, err)
+			}
+		})
+	}
+}
+
+func leaveAbandonedManagedSnapshot(t *testing.T, db *graphstore.DB) {
+	t.Helper()
+	target, err := db.BeginSnapshotGenerationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		for i := range 257 {
+			key := fmt.Appendf(append(graphstore.ServicePrefix(gen), 1), "/abandoned/%03d", i)
+			w.Put(key, []byte("unselected"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		touched bool
+		search  bool
+		debt    bool
+	}{
+		{name: "untouched active cut"},
+		{name: "changed active cut", touched: true},
+		{name: "Search waits for Snapshot publication", search: true},
+		{name: "definite managed reservation refusal", debt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			target := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+			receiver, db := target.Executor(), target.GraphStore()
+			const tail, head = "kept", "connected"
+			if _, err := receiver.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 7}}); err != nil {
+				t.Fatal(err)
+			}
+			if !target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
+				t.Fatal("receiver must have a populated durable topology and no resident Edge bucket")
+			}
+			if resp, err := donor.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+				Tail: "floor", Head: "only", Weight: 3, Expiration: timestamppb.New(time.Now().Add(-time.Minute)),
+			}}); err != nil || resp.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+				t.Fatalf("prepare donor Edge floor: %v/%v", resp, err)
+			}
+			sink := new(snapshotFrameSink)
+			if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+				NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+			}, sink); err != nil {
+				t.Fatal(err)
+			}
+			if len(sink.frames) != 3 || sink.frames[1].GetEdgeCausalBarrier() == nil {
+				t.Fatalf("wanted a native floor-only Snapshot: %v", sink.frames)
+			}
+			incoming := sink.frames[1].GetEdgeCausalBarrier()
+			var worker *tarpSearchRefresh
+			var covered tarpSearchBaseRef
+			if tc.search {
+				derived, err := tarp.OpenContext(ctx, t.TempDir(), searchStorageOptions(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = derived.Close() })
+				config := tarpSearchStartup{
+					corpus: "vertices", fingerprint: "detached retry",
+					project:  func(_ string, vertex *pb.Vertex) search.Document { return search.Text(vertex.GetString_()) },
+					analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
+					maxChangeBytes: searchJournalMaxBytes, maxChangeKeys: searchJournalMaxKeys,
+				}
+				if err := target.startOwnedDiskSearch(ctx, derived, config, time.Hour, 10*time.Second); err != nil {
+					t.Fatal(err)
+				}
+				worker = target.tarp.searchRefresh
+				put := func(key, value string) {
+					t.Helper()
+					if _, err := receiver.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+						Key: key, Value: &pb.Vertex_String_{String_: value},
+					}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				put("covered", "coveredword")
+				covered, _, err = target.tarp.diskSearch.advance(ctx, db, derived, worker.active, config.analyzer, config.scorer, search.Budget{})
+				if err != nil || covered.ID == 0 || covered.Source.Sequence == 0 {
+					t.Fatalf("prepare a covered journal awaiting reclaim: %+v/%v", covered, err)
+				}
+				put("pending", "pendingword")
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			beforeRelay, err := target.tarp.readCut(old.Snapshot, old.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			localSeq := requireCommittedOriginSequence(t, receiver, target.NodeID())
+			scratch := t.TempDir()
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
+				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 1 << 20, MaxFrameBytes: 64 << 10})
+			install := func(ctx context.Context) (replication.SnapshotInstallResult, error) {
+				return installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+			}
+			if tc.debt {
+				leaveAbandonedManagedSnapshot(t, db)
+				if _, err := install(ctx); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) || probe.installed ||
+					receiver.SnapshotRepairRequired() || receiver.activeSnapshotInstall.Load() != nil || db.CommittedRevision() != old.Revision {
+					t.Fatalf("managed detached reservation refusal changed the active cut: %v", err)
+				}
+			} else {
+				cancelCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				interrupted := false
+				_, err = install(snapshotSeedPinContext{Context: cancelCtx, onCheck: func() {
+					if !interrupted && receiver.activeSnapshotInstall.Load() != nil {
+						interrupted = true
+						cancel()
+					}
+				}})
+				if !errors.Is(err, context.Canceled) || !interrupted || probe.installed || !receiver.SnapshotRepairRequired() ||
+					!receiver.snapshotDetachedStaging || receiver.snapshotGenerationAttempted || receiver.activeSnapshotInstall.Load() != nil {
+					t.Fatalf("expected a cancelled detached attempt before the selector: %t/%t/%v", interrupted, probe.installed, err)
+				}
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				relay, err := target.tarp.readCut(view.Snapshot, view.Generation)
+				if err != nil || relay != beforeRelay || view.Revision != old.Revision || view.Lineage() != old.Lineage() {
+					t.Fatalf("refused attempt changed the active Graph/relay cut: %+v/%v", relay, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if requireCommittedOriginSequence(t, receiver, target.NodeID()) != localSeq || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
+				t.Fatal("refused attempt changed the acknowledged Origin progress")
+			}
+			if worker != nil {
+				reader := target.tarp.diskSearch
+				if err := reader.reclaimChanges(ctx, db, covered); !errors.Is(err, errTarpSearchGraphCommitDeferred) || db.CommittedRevision() != old.Revision {
+					t.Fatalf("covered journal reclaimed across a detached Snapshot fault: old=%d current=%d err=%v", old.Revision, db.CommittedRevision(), err)
+				}
+				published, retry, err := reader.advance(ctx, db, worker.derived.Load(), worker.active, worker.config.analyzer, worker.config.scorer, search.Budget{})
+				if !errors.Is(err, errTarpSearchGraphCommitDeferred) || retry == nil || published.ID != 0 || db.CommittedRevision() != old.Revision {
+					t.Fatalf("Search selector crossed the detached Snapshot fault: published=%+v retry=%t revision=%d err=%v", published, retry != nil, db.CommittedRevision(), err)
+				}
+				worker.advanceRetry = retry
+			}
+			if tc.touched {
+				advanceSnapshotTestServiceRevision(t, db)
+			}
+			var selected int
+			receiver.WithLogger(slog.New(selectedGraphOnlySnapshotTestHandler{
+				Handler: slog.Default().Handler(), selected: func() { selected++ },
+			}))
+			result, err := install(ctx)
+			if tc.touched {
+				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || selected != 0 ||
+					!receiver.SnapshotRepairRequired() || db.CommittedRevision() != old.Revision+1 ||
+					requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
+					t.Fatalf("changed active cut escaped the detached retry gate: %+v/%v", result, err)
+				}
+				return
+			}
+			if err != nil || !probe.installed || selected != 1 || receiver.SnapshotRepairRequired() ||
+				result.Graph != (replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}) ||
+				requireCommittedOriginSequence(t, receiver, target.NodeID()) != localSeq ||
+				requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 1 {
+				t.Fatalf("untouched cut did not retry with a selected durable rebuild: %+v selected=%d/%v", result, selected, err)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := graphstore.EdgeKey[string]{Tail: incoming.GetTail(), Head: incoming.GetHead()}
+			if before, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || before != (graphstore.EdgeCausalFloors{}) {
+				t.Fatalf("the retained old cut changed: %+v/%v", before, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
+				if err != nil || got.Barrier != hlcFromProto(incoming.GetHlc()) || view.Lineage() == old.Lineage() {
+					t.Fatalf("new cut did not keep the donor floor: %+v/%v", got, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if edge, err := receiver.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); err != nil || edge.GetEdge().GetWeight() != 7 ||
+				!target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
+				t.Fatalf("retry changed or materialized the receiver topology: %v/%v", edge, err)
+			}
+			if worker != nil {
+				if err := worker.refreshWithin(ctx, ctx); err != nil || worker.advanceRetry != nil {
+					t.Fatalf("Search did not rebuild after the new Graph was selected: %v", err)
+				}
+				result, err := (searchReader{service: receiver}).Capture(ctx, query.Spec{
+					Query: "pendingword", Prefix: keyspace.DataPrefix + "pending", Limit: 3, FullVertex: true,
+				})
+				if err != nil || result.BackendError != nil || len(result.Hits) != 1 ||
+					result.Hits[0].GetKey() != keyspace.DataPrefix+"pending" || result.Hits[0].GetVertex().GetString_() != "pendingword" {
+					t.Fatalf("resumed Search did not read the selected Graph: %+v/%v", result, err)
+				}
+			}
+		})
+	}
 }
 
 func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
@@ -4946,6 +5459,11 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	applier := &sparseLegacySnapshotReceiver{Executor: target.Executor()}
 	probe := &initialSnapshotTargetProbe{Executor: target.Executor()}
 	installer := replication.NewStoredGraphOnlySnapshotInstaller(applier, target.graph, probe, replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	leaveAbandonedManagedSnapshot(t, target.GraphStore())
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) ||
+		probe.installed || target.Executor().SnapshotRepairRequired() || target.GraphStore().CommittedRevision() != old.Revision {
+		t.Fatalf("managed replay reservation refusal changed the active cut: %v", err)
+	}
 	canceled, cancel := context.WithCancel(ctx)
 	defer cancel()
 	applier.onBegin = cancel
