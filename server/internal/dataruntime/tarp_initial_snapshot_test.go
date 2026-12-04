@@ -1819,15 +1819,35 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 	}
 }
 
+func leaveAbandonedManagedSnapshot(t *testing.T, db *graphstore.DB) {
+	t.Helper()
+	target, err := db.BeginSnapshotGenerationContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w graphstore.Writer) error {
+		for i := range 257 {
+			key := fmt.Appendf(append(graphstore.ServicePrefix(gen), 1), "/abandoned/%03d", i)
+			w.Put(key, []byte("unselected"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		touched bool
 		search  bool
+		debt    bool
 	}{
 		{name: "untouched active cut"},
 		{name: "changed active cut", touched: true},
 		{name: "Search waits for Snapshot publication", search: true},
+		{name: "definite managed reservation refusal", debt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1909,31 +1929,38 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 			install := func(ctx context.Context) (replication.SnapshotInstallResult, error) {
 				return installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
 			}
-
-			cancelCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			interrupted := false
-			_, err = install(snapshotSeedPinContext{Context: cancelCtx, onCheck: func() {
-				if !interrupted && receiver.activeSnapshotInstall.Load() != nil {
-					interrupted = true
-					cancel()
+			if tc.debt {
+				leaveAbandonedManagedSnapshot(t, db)
+				if _, err := install(ctx); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) || probe.installed ||
+					receiver.SnapshotRepairRequired() || receiver.activeSnapshotInstall.Load() != nil || db.CommittedRevision() != old.Revision {
+					t.Fatalf("managed detached reservation refusal changed the active cut: %v", err)
 				}
-			}})
-			if !errors.Is(err, context.Canceled) || !interrupted || probe.installed || !receiver.SnapshotRepairRequired() ||
-				!receiver.snapshotDetachedStaging || receiver.snapshotGenerationAttempted || receiver.activeSnapshotInstall.Load() != nil {
-				t.Fatalf("expected a cancelled detached attempt before the selector: %t/%t/%v", interrupted, probe.installed, err)
+			} else {
+				cancelCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				interrupted := false
+				_, err = install(snapshotSeedPinContext{Context: cancelCtx, onCheck: func() {
+					if !interrupted && receiver.activeSnapshotInstall.Load() != nil {
+						interrupted = true
+						cancel()
+					}
+				}})
+				if !errors.Is(err, context.Canceled) || !interrupted || probe.installed || !receiver.SnapshotRepairRequired() ||
+					!receiver.snapshotDetachedStaging || receiver.snapshotGenerationAttempted || receiver.activeSnapshotInstall.Load() != nil {
+					t.Fatalf("expected a cancelled detached attempt before the selector: %t/%t/%v", interrupted, probe.installed, err)
+				}
 			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
 				relay, err := target.tarp.readCut(view.Snapshot, view.Generation)
 				if err != nil || relay != beforeRelay || view.Revision != old.Revision || view.Lineage() != old.Lineage() {
-					t.Fatalf("cancellation changed the active Graph/relay cut: %+v/%v", relay, err)
+					t.Fatalf("refused attempt changed the active Graph/relay cut: %+v/%v", relay, err)
 				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
 			if requireCommittedOriginSequence(t, receiver, target.NodeID()) != localSeq || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
-				t.Fatal("cancellation changed the acknowledged Origin progress")
+				t.Fatal("refused attempt changed the acknowledged Origin progress")
 			}
 			if worker != nil {
 				reader := target.tarp.diskSearch
@@ -5432,6 +5459,11 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	applier := &sparseLegacySnapshotReceiver{Executor: target.Executor()}
 	probe := &initialSnapshotTargetProbe{Executor: target.Executor()}
 	installer := replication.NewStoredGraphOnlySnapshotInstaller(applier, target.graph, probe, replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	leaveAbandonedManagedSnapshot(t, target.GraphStore())
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) ||
+		probe.installed || target.Executor().SnapshotRepairRequired() || target.GraphStore().CommittedRevision() != old.Revision {
+		t.Fatalf("managed replay reservation refusal changed the active cut: %v", err)
+	}
 	canceled, cancel := context.WithCancel(ctx)
 	defer cancel()
 	applier.onBegin = cancel

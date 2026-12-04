@@ -301,6 +301,163 @@ func TestGenerationReclaimRejectsInvalidMarkers(t *testing.T) {
 	}
 }
 
+func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	key := func(id uint64, n uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(id), 1), n)
+	}
+	if err := db.Update(func(id uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(key(id, 1), []byte("original"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = original.Close() })
+	abandoned, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail = 513
+	if err := abandoned.Apply(func(id uint64, w Writer) error {
+		for i := uint32(1); i <= tail; i++ {
+			w.Put(key(id, i), []byte("abandoned"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := db.BeginSnapshotGenerationContext(ctx); target != nil || !errors.Is(err, ErrGenerationBusy) {
+		t.Fatalf("concurrent managed generation = %v, %v", target, err)
+	}
+	abandoned.Abort()
+	// The ordinary selector may advance past an abandoned Snapshot. Its
+	// marker still owns that debt, independent of the selected generation.
+	foreground, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := foreground.Apply(func(id uint64, w Writer) error {
+		w.Put(key(id, 1), []byte("selected"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := foreground.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkRow := func(get func([]byte) ([]byte, error), id uint64, n uint32, want string) {
+		t.Helper()
+		got, err := get(key(id, n))
+		if want == "" && !errors.Is(err, tarp.ErrNotFound) || want != "" && (err != nil || string(got) != want) {
+			t.Fatalf("generation %d row %d = %q, %v, want %q", id, n, got, err, want)
+		}
+	}
+	checkDeferred := func(deleted, remaining uint32) {
+		t.Helper()
+		if target, err := db.BeginSnapshotGenerationContext(ctx); target != nil || !errors.Is(err, ErrSnapshotReclaimPending) {
+			t.Fatalf("replacement reservation = %v, %v", target, err)
+		}
+		if db.head.allocated != foreground.ID() || db.head.active != foreground.ID() || db.CommittedRevision() != original.Revision+1 {
+			t.Fatalf("reclaim changed reserved or selected state: %+v", db.head)
+		}
+		checkRow(db.raw.Get, abandoned.ID(), deleted, "")
+		checkRow(db.raw.Get, abandoned.ID(), remaining, "abandoned")
+	}
+	checkDeferred(256, 257)
+	checkRow(original.Snapshot.Get, original.Generation, 1, "original")
+	if err := original.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	checkDeferred(512, 513)
+	current, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	target, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil || target.ID() != foreground.ID()+1 {
+		t.Fatalf("reservation after debt cleared = %v, %v", target, err)
+	}
+	checkRow(db.raw.Get, abandoned.ID(), tail, "")
+	if _, err := db.raw.Get(generationMarker(abandoned.ID())); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("completed reclaim still has a marker: %v", err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if marker, err := db.raw.Get(generationMarker(target.ID())); err != nil || len(marker) != 0 || db.snapshotGeneration != 0 {
+		t.Fatalf("selection did not clear the managed reservation: %x, %v", marker, err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkRow(current.Snapshot.Get, current.Generation, 1, "selected")
+}
+
+func TestManagedSnapshotGenerationRejectsCorruptReservationOnOpen(t *testing.T) {
+	for _, name := range []string{"duplicate", "unknown value", "future ID", "malformed ID", "selected"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+			db, err := Open(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ordinary, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ordinary.Abort()
+			snapshot, err := db.BeginSnapshotGenerationContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, value := generationMarker(snapshot.ID()), []byte(snapshotGenerationMarker)
+			switch name {
+			case "duplicate":
+				key = generationMarker(ordinary.ID())
+			case "unknown value":
+				value = []byte("unknown")
+			case "future ID":
+				key = generationMarker(snapshot.ID() + 1)
+			case "malformed ID":
+				key = append(key, 0)
+			case "selected":
+				key = generationMarker(db.head.active)
+			}
+			if err := db.raw.Put(key, value); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if reopened, err := OpenExisting(ctx, dir, node); !errors.Is(err, ErrInvalidManifest) {
+				if reopened != nil {
+					_ = reopened.Close()
+				}
+				t.Fatalf("corrupt managed reservation reopened as %v, %v", reopened, err)
+			}
+		})
+	}
+}
+
 func TestGenerationInterruptedAndStale(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	ctx := t.Context()

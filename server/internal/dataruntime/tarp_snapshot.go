@@ -288,7 +288,7 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 		return nil, errors.New("receipt database requires a whole-state Snapshot")
 	}
 	r := s.runtime.tarp
-	target, err := r.db.BeginGenerationContext(ctx)
+	target, err := r.db.BeginSnapshotGenerationContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -934,7 +934,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		return nil, fmt.Errorf("service: stage active receipt evidence: %w", err)
 	}
 	var cut tarpReceiptCut
-	target, err := s.runtime.tarp.db.BeginGenerationContext(ctx)
+	target, err := s.runtime.tarp.db.BeginSnapshotGenerationContext(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -42,6 +42,8 @@ An Edge D4 floor has a certified ordered deadline row. Stored admission reads D3
 
 The application LRU can share typed eviction, cost accounting and metrics. Each consumer owns its key's store and revision provenance, its observation-time validity and authorization checks, plus any pending load reservations. Compare reuse of decoded values, ordered adjacency pages, exact folds and Receipt results under comparable total budgets. An eviction releases optional reuse; authoritative existence and accepted-operation repair remain defined by their owners.
 
+GraphStore admits one managed Snapshot generation at a time, including an abandoned candidate recovered after reopen. Its existing generation marker owns reclamation in bounded row-deletion batches. A retry can advance one batch before deferring admission. The selected Graph, replay scratch, foreground repair and pinned retired generations follow their own lifetimes. The managed Snapshot limit counts indexed candidates. Physical file size and time to reuse depend on Tarp reclamation, compaction and the release of reader pins.
+
 ## Responsibility and dependency map
 
 | Module and normal entry point | Current dependency and owner | Migration boundary |

@@ -373,6 +373,14 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial == nil && s.runtime != nil && s.runtime.tarp != nil {
+		// The Snapshot installer retains custody until it stages the complete
+		// replay. Drain or defer abandoned staging before touching live state.
+		if err := s.runtime.tarp.db.PrepareSnapshotGeneration(ctx); err != nil {
+			gate.Unlock()
+			s.snapshotReadCutMu.Unlock()
+			s.snapshotInstallMu.Unlock()
+			return nil, err
+		}
 		beginReplay := s.runtime.graph.BeginStorageGraphSnapshotReplay
 		if replication.SnapshotReplayEdgeFloorsOnly(ctx) {
 			beginReplay = s.runtime.graph.BeginStorageGraphSnapshotFloorReplay

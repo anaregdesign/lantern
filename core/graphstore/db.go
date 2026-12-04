@@ -104,6 +104,8 @@ type DB struct {
 	vertexFloorReplayPin *ReadView
 	edgeFloorReplay      uint64
 	edgeFloorReplayPin   *ReadView
+
+	snapshotGeneration uint64 // live or abandoned managed Snapshot reservation, guarded by mu
 }
 
 type generationReadPins struct {
@@ -207,6 +209,10 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
+	snapshotGeneration, err := readSnapshotGeneration(ctx, snap, head)
+	if err != nil {
+		return nil, err
+	}
 	// Keep the binary stack deep enough for one flush per staged input.
 	// Above that size the top level folds additional carries. The writer
 	// gate allows one growing sorter at a time. Its prior sealed run, the
@@ -215,6 +221,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	rowRunLevels := bits.Len(uint(tarp.MaxStagedApplyEntries))
 	db := &DB{
 		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head,
+		snapshotGeneration:     snapshotGeneration,
 		rowRunFiles:            rowrun.NewWorkspace(rowRunLevels, uint64(rowRunLevels)+4),
 		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
 		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),
