@@ -477,12 +477,24 @@ func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
 // The caller serializes derived writers and proves an ID is unselected
 // before retiring it.
 func NextDiskBase(ctx context.Context, db *tarp.DB, after uint64) (uint64, error) {
+	id, _, err := nextDiskBase(ctx, db, after, math.MaxUint64)
+	return id, err
+}
+
+// ScanDiskBases finds the next non-retired base, or returns a cursor after a
+// bounded number of retired markers. If both results are zero the scan ended.
+func ScanDiskBases(ctx context.Context, db *tarp.DB, after uint64) (id, resume uint64, err error) {
+	const retiredMarkersPerScan = 64
+	return nextDiskBase(ctx, db, after, retiredMarkersPerScan)
+}
+
+func nextDiskBase(ctx context.Context, db *tarp.DB, after, retiredLimit uint64) (id, resume uint64, err error) {
 	if after == math.MaxUint64 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	snap, err := db.Snapshot()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer func() { _ = snap.Close() }()
 	lower := diskBasePrefix(after + 1)
@@ -490,22 +502,26 @@ func NextDiskBase(ctx context.Context, db *tarp.DB, after uint64) (uint64, error
 	_, upper := tarp.PrefixRange(domain)
 	for key, err := range snap.KeysRange(ctx, lower, upper) {
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if len(key) <= len(lower) || !bytes.HasPrefix(key, domain) {
-			return 0, diskInvalid("malformed base key")
+			return 0, 0, diskInvalid("malformed base key")
 		}
 		id := binary.BigEndian.Uint64(key[len(domain):len(lower)])
 		if bytes.Equal(key, diskKey(id, diskMarker)) {
 			marker, err := snap.GetContext(ctx, key)
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			if string(marker) == retiredDiskBase {
+				retiredLimit--
+				if retiredLimit == 0 {
+					return 0, id, nil
+				}
 				continue
 			}
 		}
-		return id, nil
+		return id, 0, nil
 	}
-	return 0, nil
+	return 0, 0, nil
 }

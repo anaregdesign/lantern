@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -786,6 +787,145 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 	result, err := (searchReader{service: executor}).Capture(ctx, query.Spec{Query: "lagged", Limit: 10})
 	if err != nil || result.BackendError != nil || len(result.Hits) != 2 {
 		t.Fatalf("rebuild lost authoritative rows: %+v, %v", result, err)
+	}
+}
+
+func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	graphDir, indexDir := filepath.Join(dir, "graph"), filepath.Join(dir, "search")
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "restart-debt/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 1,
+	}
+	open := func() (*ServingRuntime, *tarp.DB) {
+		t.Helper()
+		runtime, _ := openTarpTestRuntime(t, graphDir, 16)
+		derived, err := tarp.Open(indexDir, tarp.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = derived.Close() })
+		return runtime, derived
+	}
+	close := func(runtime *ServingRuntime, derived *tarp.DB) {
+		t.Helper()
+		if err := errors.Join(runtime.Close(), derived.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(runtime *ServingRuntime, keys []string, value string) {
+		t.Helper()
+		var vertices []*pb.Vertex
+		for _, key := range keys {
+			vertices = append(vertices, &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}})
+		}
+		if _, err := runtime.Executor().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime, derived := open()
+	put(runtime, []string{"docs:one"}, "before")
+	selectedID, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := tarpSearchBaseRef{ID: selectedID, Source: runtime.tarp.diskSearch.base.Load().Source()}
+	var abandoned [2]uint64
+	for slot := range abandoned {
+		id, err := reserveTarpSearchBase(ctx, derived, selectedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		abandoned[slot] = id
+		if err := search.BuildDiskBase(ctx, derived, id, original.Source, func(yield func(search.DiskDocument, error) bool) {
+			yield(search.DiskDocument{Key: "orphan", Document: search.Text("never-selected")}, nil)
+		}, config.analyzer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(runtime, []string{"docs:one", "docs:two"}, "after")
+	close(runtime, derived)
+
+	reopen := func() (*ServingRuntime, *tarp.DB, *tarpSearchRefresh) {
+		t.Helper()
+		runtime, derived := open()
+		startup := config
+		startup.lazyBoot = true
+		if _, err := runtime.tarp.openDiskSearch(ctx, derived, startup); !errors.Is(err, search.ErrIndexIncomplete) {
+			t.Fatalf("restart should wait for a new base: %v", err)
+		}
+		runtime.tarp.diskSearch = &tarpDiskSearchReader{
+			project: config.project, maxChangeBytes: config.maxChangeBytes, maxChangeKeys: config.maxChangeKeys,
+			commitGraph: runtime.Executor().commitTarpSearchGraphRows,
+		}
+		worker := &tarpSearchRefresh{relay: runtime.tarp, config: config}
+		worker.derived.Store(derived)
+		return runtime, derived, worker
+	}
+	checkDebt := func(db *tarp.DB, wantBase uint64) {
+		t.Helper()
+		counter, err := db.GetContext(ctx, []byte(diskSearchBaseCounter))
+		if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned[1] {
+			t.Fatalf("replacement reserved an ID before cleanup: %x, %v", counter, err)
+		}
+		id, err := search.NextDiskBase(ctx, db, selectedID)
+		if err != nil || id != wantBase {
+			t.Fatalf("remaining abandoned base = %d, %v, want %d", id, err, wantBase)
+		}
+	}
+	runtime, derived, worker := reopen()
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkDebt(derived, abandoned[1])
+	close(runtime, derived)
+
+	runtime, derived, worker = reopen()
+	oldGraph, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldGraph.Close()
+	oldIndex, err := search.OpenDiskIndex(ctx, derived, original.ID, original.Source, config.analyzer, nil)
+	if err != nil {
+		t.Fatalf("restarted cleanup retired the selected base: %v", err)
+	}
+	oldDerived, err := oldIndex.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldDerived.Close()
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkDebt(derived, 0)
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if worker.active != abandoned[1]+1 || worker.pending != original.ID {
+		t.Fatalf("replacement did not take ownership of the old selector: %d, %d", worker.active, worker.pending)
+	}
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := search.OpenDiskIndex(ctx, derived, original.ID, original.Source, config.analyzer, nil); !errors.Is(err, search.ErrDiskIndex) {
+		t.Fatalf("old selected base remained live after replacement: %v", err)
+	}
+	if got, err := readTarpSearchBaseRef(ctx, oldGraph); err != nil || got != original {
+		t.Fatalf("old Graph pin changed through cleanup: %+v, %v", got, err)
+	}
+	if err := oldDerived.Validate(ctx, original.Source.Watermark, nil, func(yield func(search.DiskDocument, error) bool) {
+		yield(search.DiskDocument{Key: "docs:one"}, nil)
+	}, search.Budget{}); err != nil {
+		t.Fatalf("old derived pin lost its selected rows: %v", err)
+	}
+	result, err := (searchReader{service: runtime.Executor()}).Capture(ctx, query.Spec{Query: "after", Limit: 10})
+	if err != nil || result.BackendError != nil || len(result.Hits) != 2 ||
+		result.Hits[0].GetKey() != "docs:one" || result.Hits[1].GetKey() != "docs:two" {
+		t.Fatalf("rebuilt Search did not serve the current Graph: %+v, %v", result, err)
 	}
 }
 

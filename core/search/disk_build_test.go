@@ -87,3 +87,32 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 		t.Fatalf("retirement kept %d live rows; want only the ID reservation", stats.LiveKeys)
 	}
 }
+
+func TestScanDiskBasesResumesPastRetiredMarkers(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const available = 130
+	var batch tarp.WriteBatch
+	for id := uint64(1); id < available; id++ {
+		batch.Put(diskKey(id, diskMarker), []byte(retiredDiskBase))
+	}
+	batch.Put(diskKey(available, diskMarker), nil)
+	if err := db.Apply(&batch); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ after, id, resume uint64 }{
+		{after: 0, resume: 64},
+		{after: 64, resume: 128},
+		{after: 128, id: available},
+		{after: available},
+	} {
+		id, resume, err := ScanDiskBases(ctx, db, want.after)
+		if err != nil || id != want.id || resume != want.resume {
+			t.Fatalf("scan after %d = %d/%d/%v, want %d/%d", want.after, id, resume, err, want.id, want.resume)
+		}
+	}
+}

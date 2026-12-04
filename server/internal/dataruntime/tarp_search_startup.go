@@ -53,6 +53,14 @@ func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarp.DB, config
 	}
 	if base == nil {
 		if config.lazyBoot {
+			// Only a fresh sidecar can build an empty base before starting
+			// the worker that resolves and retires abandoned bases.
+			if _, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter)); !errors.Is(err, tarp.ErrNotFound) {
+				if err == nil {
+					err = search.ErrIndexIncomplete
+				}
+				return 0, err
+			}
 			for _, err := range source.documents(ctx) {
 				if err != nil {
 					return 0, err

@@ -25,11 +25,12 @@ type tarpSearchRefresh struct {
 	directory      string
 	storageOptions tarp.Options
 
-	active       uint64
-	pending      uint64                      // one unconfirmed build or obsolete base awaiting proof
-	advanceRetry *tarpSearchAdvanceSelection // one confirmed same-ID footer waiting for Graph
-	cleanupAfter uint64
-	cleanupDone  bool
+	active          uint64
+	pending         uint64                      // one unconfirmed build or obsolete base awaiting proof
+	advanceRetry    *tarpSearchAdvanceSelection // one confirmed same-ID footer waiting for Graph
+	cleanupAfter    uint64
+	cleanupDone     bool
+	startupSelected uint64 // protected by the sweep until a replacement is confirmed
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -231,6 +232,9 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		// Continue through ordinary certification and replacement.
 		w.advanceRetry = nil
 	}
+	if err := w.reclaimAbandonedBase(ctx); err != nil || !w.cleanupDone {
+		return err
+	}
 	view, err := w.readGraph(ctx)
 	if err != nil {
 		return err
@@ -292,7 +296,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 				return err
 			}
 		}
-		return w.reclaimAbandonedBase(ctx)
+		return nil
 	}
 	if ctx.Err() != nil || errors.Is(err, errTarpSearchGraphCommitDeferred) {
 		return err
@@ -312,6 +316,9 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 // An advance can fail after a new Graph revision is selected. Rebuild from
 // a fresh immutable cut only if it still names the base whose advance failed.
 func (w *tarpSearchRefresh) rebuildSelected(ctx context.Context, expected tarpSearchBaseRef) error {
+	if err := w.reclaimAbandonedBase(ctx); err != nil || !w.cleanupDone {
+		return err
+	}
 	view, err := w.relay.db.Read()
 	if err != nil {
 		return err
@@ -363,29 +370,53 @@ func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearch
 	})
 }
 
-// Sweep abandoned startup/refresh generations one base at a time. In-process
-// replacement already retires its previous base through pending; the sweep
-// also handles artifacts left before a crash. The worker owns all selectors.
+// Retire abandoned startup bases one at a time before allocating another.
+// Only this worker can select a base. Graph replacement can discard a
+// selector while retirement runs but cannot select an abandoned base.
 func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 	if w.cleanupDone {
 		return nil
 	}
 	derived := w.derived.Load()
-	id, err := search.NextDiskBase(ctx, derived, w.cleanupAfter)
-	if err != nil {
-		return err
-	}
-	if id == 0 {
-		w.cleanupDone = true
-		return nil
-	}
-	if id != w.active && id != w.pending {
+	for {
+		id, resume, err := search.ScanDiskBases(ctx, derived, w.cleanupAfter)
+		if err != nil {
+			return err
+		}
+		if resume != 0 {
+			w.cleanupAfter = resume
+			return nil
+		}
+		if id == 0 {
+			w.cleanupDone = true
+			return nil
+		}
+		if id == w.active || id == w.pending {
+			w.cleanupAfter = id
+			continue
+		}
+		view, err := w.relay.db.Read()
+		if err != nil {
+			return err
+		}
+		ref, err := readTarpSearchBaseRef(ctx, view)
+		if errors.Is(err, tarp.ErrNotFound) {
+			err = nil
+		}
+		if err := errors.Join(err, view.Close()); err != nil {
+			return err
+		}
+		if id == ref.ID {
+			w.startupSelected = id
+			w.cleanupAfter = id
+			continue
+		}
 		if err := search.RetireDiskBase(ctx, derived, id); err != nil {
 			return err
 		}
+		w.cleanupAfter = id
+		return nil
 	}
-	w.cleanupAfter = id
-	return nil
 }
 
 func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstore.ReadView) error {
@@ -429,6 +460,11 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadVi
 	id, err := reserveTarpSearchBase(ctx, derived, selectedID)
 	if err != nil {
 		return err
+	}
+	if w.active == 0 {
+		// A Graph replacement can drop the startup selector before this build
+		// captures its source. The sweep protected that old base either way.
+		w.active = w.startupSelected
 	}
 	w.pending = id
 	err = input.build(ctx, derived, id, w.config.analyzer, w.config.options...)
