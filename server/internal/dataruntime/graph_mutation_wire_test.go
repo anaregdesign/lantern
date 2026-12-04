@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestGraphMutationWireRoundTrip(t *testing.T) {
@@ -132,6 +133,54 @@ func TestGraphMutationWireRejectsOriginProjectionDrift(t *testing.T) {
 	}
 }
 
+func TestGraphMutationInputOwnership(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		read func(*pb.Mutation) (*graphMutationEnvelope, error)
+		take bool
+	}{
+		{name: "borrowed", read: decodeGraphMutation},
+		{name: "owned", read: takeGraphMutation, take: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := graphMutationEnvelopeFixture(t).GraphMutation()
+			call := m.GetOp().GetGraphMutation()
+			originals, projection := call.GetItems(), call.GetProjection()
+			originals[1].GetOriginal().GetPutVertex().Expiration = &timestamppb.Timestamp{Seconds: 5}
+			projection[1].GetPutVertex().Outcome = &pb.ReplicatedPutVertex_CausalBarrier{
+				CausalBarrier: &pb.VertexCausalBarrier{Key: "b"},
+			}
+			digest, _, err := graphMutationDigest(originals[1].GetOriginal(), m.GetNamespaceFormat())
+			if err != nil {
+				t.Fatal(err)
+			}
+			originals[1].GetReceipt().IntentSha256 = digest[:]
+			want, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := test.read(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (e.Original[0] == originals[0].GetOriginal()) != test.take ||
+				(e.Projection[0].GetPutVertex().GetLive() == projection[0].GetPutVertex().GetLive()) != test.take ||
+				(e.Projection[1].GetPutVertex().GetCausalBarrier() == projection[1].GetPutVertex().GetCausalBarrier()) != test.take {
+				t.Fatal("original and projection ownership did not match the input contract")
+			}
+			if !test.take {
+				originals[0].GetOriginal().GetPutVertex().Key = "caller changed original"
+				projection[0].GetPutVertex().GetLive().Key = "caller changed live projection"
+				projection[1].GetPutVertex().GetCausalBarrier().Key = "caller changed barrier"
+			}
+			got, err := encodeGraphMutationWAL(e)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("ownership transfer changed WAL bytes: %v", err)
+			}
+		})
+	}
+}
+
 func TestGraphMutationWALPreservesDistinctProjectionBytes(t *testing.T) {
 	m := graphMutationEnvelopeFixture(t).GraphMutation()
 	call := m.GetOp().GetGraphMutation()
@@ -165,8 +214,10 @@ func TestGraphMutationWALPreservesDistinctProjectionBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := bytes.Clone(raw)
+	clear(raw)
 	reencoded, err := encodeGraphMutationWAL(decoded)
-	if err != nil || !bytes.Equal(raw, reencoded) {
+	if err != nil || !bytes.Equal(want, reencoded) {
 		t.Fatalf("full WAL decode changed serialized projection bits: %v", err)
 	}
 }

@@ -161,7 +161,7 @@ func (s *Executor) MutateGraph(ctx context.Context, request *pb.MutateGraphReque
 		return nil, err
 	}
 	mutation := &pb.Mutation{NamespaceFormat: s.namespaceFormat, Origin: append([]byte(nil), origin[:]...), Seq: seq, Hlc: prototime.EncodeHLC(ts), Op: &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}}}
-	envelope, err := decodeGraphMutation(mutation)
+	envelope, err := takeGraphMutation(mutation)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}

@@ -168,6 +168,19 @@ func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
 	return e, nil
 }
 
+// takeGraphMutation validates an owned input and transfers its originals and
+// recorded projection to the immutable envelope. The caller must relinquish
+// any mutable references to the message on success.
+func takeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
+	e, err := validateGraphMutationOrigin(m)
+	if err != nil {
+		return nil, err
+	}
+	e.Projection = m.GetOp().GetGraphMutation().GetProjection()
+	e.originOnly = false
+	return e, nil
+}
+
 // validateGraphMutationOrigin verifies the complete incoming frame. The intent
 // borrows the original items until a new pending slot owns them; the sender's
 // projection is only used for validation and never becomes a receiver decision.
@@ -376,7 +389,7 @@ func decodeGraphMutationWAL(raw []byte) (mutationlog.MutationOp, error) {
 	if err := (proto.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
-	e, err := decodeGraphMutation(&m)
+	e, err := takeGraphMutation(&m)
 	if err != nil {
 		return nil, err
 	}
