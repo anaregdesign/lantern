@@ -16,6 +16,35 @@ import (
 
 const tarpSearchBase byte = 26
 
+var errTarpSearchGraphCommitDeferred = errors.New("Tarp Search Graph commit deferred by publication")
+
+// tarpSearchGraphCommit fences selected Graph service rows only. Startup and
+// detached tools can use the zero value before they expose a serving cut.
+type tarpSearchGraphCommit func(context.Context, func() error) error
+
+func (commit tarpSearchGraphCommit) run(ctx context.Context, write func() error) error {
+	if commit != nil {
+		return commit(ctx, write)
+	}
+	return write()
+}
+
+func (s *Executor) commitTarpSearchGraphRows(ctx context.Context, write func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The refresh may already own Search admission. Defer instead of
+	// waiting behind a graph writer, and keep sidecar work outside the gate.
+	if !s.replicationCutMu.TryRLock() {
+		return errTarpSearchGraphCommitDeferred
+	}
+	defer s.replicationCutMu.RUnlock()
+	if s.snapshotInstallFaulted {
+		return errTarpSearchGraphCommitDeferred
+	}
+	return write()
+}
+
 type tarpSearchBaseRef struct {
 	ID     uint64
 	Source search.DiskSource
@@ -48,7 +77,7 @@ func readTarpSearchBaseRefAt(ctx context.Context, snap *tarp.Snapshot, generatio
 // after verifying its identity and all intervening Graph changes. The graph
 // head remains authoritative even if the detached index cannot reopen.
 func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
-	return selectTarpSearchBaseWithRetry(ctx, graph, derived, ref, nil, analyzer, scorer, maxBytes, maxKeys, options...)
+	return selectTarpSearchBaseWithRetry(ctx, graph, derived, ref, nil, nil, analyzer, scorer, maxBytes, maxKeys, options...)
 }
 
 // The committed advance can finish during shutdown under a detached context.
@@ -64,7 +93,7 @@ func tarpSearchSelectorContextError(ctx context.Context) error {
 	return nil
 }
 
-func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, retry *tarpSearchAdvanceSelection, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
+func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, retry *tarpSearchAdvanceSelection, commit tarpSearchGraphCommit, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
 	if err := tarpSearchSelectorContextError(ctx); err != nil {
 		return err
 	}
@@ -88,7 +117,7 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 	if len(encoded) > 8<<10 {
 		return errTarpSearchCut
 	}
-	return graph.UpdateWithLineage(func(gen, lineage uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	prepare := func(gen, lineage uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
 		if err := tarpSearchSelectorContextError(ctx); err != nil {
 			return err
 		}
@@ -119,7 +148,8 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 			batch.Put(tarpServiceKey(gen, tarpSearchBase), encoded)
 		}
 		return nil
-	})
+	}
+	return commit.run(ctx, func() error { return graph.UpdateWithLineage(prepare) })
 }
 
 // checkGraph compares the admitted lineage and selector on the same writer cut.
@@ -180,7 +210,7 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 			return err
 		}
 		done := false
-		err = graph.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		prepare := func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
 			selected, err := snapshot.GetContext(ctx, tarpServiceKey(gen, tarpSearchBase))
 			if err != nil {
 				return err
@@ -210,7 +240,8 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 			batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
 			done = cut.first > activated.Source.Sequence
 			return ctx.Err()
-		})
+		}
+		err = reader.commitGraph.run(ctx, func() error { return graph.Update(prepare) })
 		release()
 		if err != nil || done {
 			return err

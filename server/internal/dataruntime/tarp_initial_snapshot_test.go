@@ -1820,8 +1820,16 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 }
 
 func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *testing.T) {
-	for _, touched := range []bool{false, true} {
-		t.Run(fmt.Sprintf("active cut changed=%t", touched), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		touched bool
+		search  bool
+	}{
+		{name: "untouched active cut"},
+		{name: "changed active cut", touched: true},
+		{name: "Search waits for Snapshot publication", search: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
 			target := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
@@ -1848,6 +1856,39 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 				t.Fatalf("wanted a native floor-only Snapshot: %v", sink.frames)
 			}
 			incoming := sink.frames[1].GetEdgeCausalBarrier()
+			var worker *tarpSearchRefresh
+			var covered tarpSearchBaseRef
+			if tc.search {
+				derived, err := tarp.OpenContext(ctx, t.TempDir(), searchStorageOptions(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = derived.Close() })
+				config := tarpSearchStartup{
+					corpus: "vertices", fingerprint: "detached retry",
+					project:  func(_ string, vertex *pb.Vertex) search.Document { return search.Text(vertex.GetString_()) },
+					analyzer: search.NewScriptAwareAnalyzer(), scorer: search.DefaultLexicalScorer(),
+					maxChangeBytes: searchJournalMaxBytes, maxChangeKeys: searchJournalMaxKeys,
+				}
+				if err := target.startOwnedDiskSearch(ctx, derived, config, time.Hour, 10*time.Second); err != nil {
+					t.Fatal(err)
+				}
+				worker = target.tarp.searchRefresh
+				put := func(key, value string) {
+					t.Helper()
+					if _, err := receiver.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+						Key: key, Value: &pb.Vertex_String_{String_: value},
+					}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				put("covered", "coveredword")
+				covered, _, err = target.tarp.diskSearch.advance(ctx, db, derived, worker.active, config.analyzer, config.scorer, search.Budget{})
+				if err != nil || covered.ID == 0 || covered.Source.Sequence == 0 {
+					t.Fatalf("prepare a covered journal awaiting reclaim: %+v/%v", covered, err)
+				}
+				put("pending", "pendingword")
+			}
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
@@ -1894,7 +1935,18 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 			if requireCommittedOriginSequence(t, receiver, target.NodeID()) != localSeq || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
 				t.Fatal("cancellation changed the acknowledged Origin progress")
 			}
-			if touched {
+			if worker != nil {
+				reader := target.tarp.diskSearch
+				if err := reader.reclaimChanges(ctx, db, covered); !errors.Is(err, errTarpSearchGraphCommitDeferred) || db.CommittedRevision() != old.Revision {
+					t.Fatalf("covered journal reclaimed across a detached Snapshot fault: old=%d current=%d err=%v", old.Revision, db.CommittedRevision(), err)
+				}
+				published, retry, err := reader.advance(ctx, db, worker.derived.Load(), worker.active, worker.config.analyzer, worker.config.scorer, search.Budget{})
+				if !errors.Is(err, errTarpSearchGraphCommitDeferred) || retry == nil || published.ID != 0 || db.CommittedRevision() != old.Revision {
+					t.Fatalf("Search selector crossed the detached Snapshot fault: published=%+v retry=%t revision=%d err=%v", published, retry != nil, db.CommittedRevision(), err)
+				}
+				worker.advanceRetry = retry
+			}
+			if tc.touched {
 				advanceSnapshotTestServiceRevision(t, db)
 			}
 			var selected int
@@ -1902,7 +1954,7 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 				Handler: slog.Default().Handler(), selected: func() { selected++ },
 			}))
 			result, err := install(ctx)
-			if touched {
+			if tc.touched {
 				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || selected != 0 ||
 					!receiver.SnapshotRepairRequired() || db.CommittedRevision() != old.Revision+1 ||
 					requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
@@ -1936,6 +1988,18 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 			if edge, err := receiver.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); err != nil || edge.GetEdge().GetWeight() != 7 ||
 				!target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
 				t.Fatalf("retry changed or materialized the receiver topology: %v/%v", edge, err)
+			}
+			if worker != nil {
+				if err := worker.refreshWithin(ctx, ctx); err != nil || worker.advanceRetry != nil {
+					t.Fatalf("Search did not rebuild after the new Graph was selected: %v", err)
+				}
+				result, err := (searchReader{service: receiver}).Capture(ctx, query.Spec{
+					Query: "pendingword", Prefix: keyspace.DataPrefix + "pending", Limit: 3, FullVertex: true,
+				})
+				if err != nil || result.BackendError != nil || len(result.Hits) != 1 ||
+					result.Hits[0].GetKey() != keyspace.DataPrefix+"pending" || result.Hits[0].GetVertex().GetString_() != "pendingword" {
+					t.Fatalf("resumed Search did not read the selected Graph: %+v/%v", result, err)
+				}
 			}
 		})
 	}

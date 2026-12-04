@@ -118,6 +118,7 @@ func (r *ServingRuntime) startSearchWorker(derived *tarp.DB, config tarpSearchSt
 		directory: directory, storageOptions: storageOptions, cancel: cancel, done: make(chan struct{}),
 	}
 	worker.derived.Store(derived)
+	r.tarp.diskSearch.commitGraph = r.Executor().commitTarpSearchGraphRows
 	r.tarp.searchRefresh = worker
 	go worker.run(workerCtx, interval, attempt)
 }
@@ -143,7 +144,7 @@ func (w *tarpSearchRefresh) run(ctx context.Context, interval, attempt time.Dura
 				lastFailure = ""
 				delay = interval
 			} else {
-				if failure := err.Error(); failure != lastFailure {
+				if failure := err.Error(); failure != lastFailure && !errors.Is(err, errTarpSearchGraphCommitDeferred) {
 					slog.Warn("Tarp Search refresh deferred", "error", err)
 					lastFailure = failure
 				}
@@ -195,7 +196,7 @@ func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView
 		return nil, err
 	}
 	defer release()
-	if err := w.relay.ensureTarpSearchSource(ctx); err != nil {
+	if err := w.relay.diskSearch.commitGraph.run(ctx, func() error { return w.relay.ensureTarpSearchSource(ctx) }); err != nil {
 		return nil, err
 	}
 	return w.relay.db.Read()
@@ -293,7 +294,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		}
 		return w.reclaimAbandonedBase(ctx)
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || errors.Is(err, errTarpSearchGraphCommitDeferred) {
 		return err
 	}
 	// The same immutable base cannot advance through a suffix exceeding
@@ -350,7 +351,7 @@ func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearch
 			return err
 		}
 		defer func() { _ = pin.Close() }()
-		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived.Load(), retry.after, retry,
+		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, w.derived.Load(), retry.after, retry, reader.commitGraph,
 			w.config.analyzer, w.config.scorer, w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
 			return err
 		}
@@ -440,7 +441,7 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadVi
 	reader := w.relay.diskSearch
 	ref := tarpSearchBaseRef{ID: id, Source: input.source}
 	if err := reader.publishBase(ctx, func() error {
-		if err := selectTarpSearchBase(ctx, w.relay.db, derived, ref, w.config.analyzer, w.config.scorer,
+		if err := selectTarpSearchBaseWithRetry(ctx, w.relay.db, derived, ref, nil, reader.commitGraph, w.config.analyzer, w.config.scorer,
 			w.config.maxChangeBytes, w.config.maxChangeKeys, w.config.options...); err != nil {
 			return err
 		}
