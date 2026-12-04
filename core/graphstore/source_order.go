@@ -387,15 +387,25 @@ func (r *Rows[K, V]) EdgeSourcesReclaimable(ctx context.Context, snap *tarp.Snap
 	return fold.live.Reclaimable(), nil
 }
 
-// CheckBoundedEdgeSourceRetirement checks a bucket with no local ordinals on
-// a verified Source order. A live explicit Source proves retention. Otherwise,
+// HasLocalEdgeSources checks the physical local ordinal prefix without decoding
+// any Source. The Edge header's high-water may outlive the local rows.
+func (r *Rows[K, V]) HasLocalEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (bool, error) {
+	prefix, err := r.edgeKey(gen, rowcodec.SourceFamily, key)
+	if err != nil {
+		return false, err
+	}
+	for _, err := range snap.KeysPrefix(ctx, append(prefix, rowcodec.LocalSource)) {
+		return err == nil, err
+	}
+	return false, ctx.Err()
+}
+
+// CheckBoundedEdgeSourceRetirement checks a bucket proved to have no local
+// Source rows on this cut. A live explicit Source proves retention. Otherwise,
 // the next row after the expiry chunk limit defers the decision until Source
 // expiry can make progress. When writer is non-nil, stage the verified Source
 // deletions only after a complete, reclaimable fold on its preimage.
 func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimable, deferred bool, err error) {
-	if entry.Edge.LastOrdinal != 0 {
-		return false, false, fmt.Errorf("%w: bounded Source retirement requires a bucket without local ordinals", ErrInvalidRow)
-	}
 	retirement := edgeSourceRetirementScan{remaining: expiryChunkRows, capture: writer != nil}
 	fold := edgeSourceFold{now: now, stopOnLiveExplicit: true, retirement: &retirement}
 	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
@@ -586,6 +596,9 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOr
 	}
 	if id.Ordinal > lastOrdinal {
 		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
+	}
+	if f.retirement != nil && id.Ordinal != 0 {
+		return fmt.Errorf("%w: bounded Source retirement encountered a local ordinal", ErrInvalidRow)
 	}
 	primary = append(primary, identity...)
 	source, found, err := rowcodec.ReadCharged(snap, primary, id.decode, charge)

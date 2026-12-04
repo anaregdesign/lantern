@@ -619,10 +619,18 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 			w.mu.Unlock()
 		}
 	}
-	// The selected header rules out local ordinals on a verified cut. With
-	// dangling history retained, an oversized bucket either holds a live
-	// identified Add or can shrink through the preceding Source expiry pass.
-	if !known && retainDangling && ownsSettledGraph && entry.Edge.LastOrdinal == 0 && c.storage.sourceOrderVerified.Load() {
+	// With dangling history retained, an oversized bucket without local
+	// ordinals either holds a live identified Add or can shrink through the
+	// preceding Source expiry pass. A nonzero high-water alone is historical.
+	bounded := !known && retainDangling && ownsSettledGraph && c.storage.sourceOrderVerified.Load()
+	if bounded && entry.Edge.LastOrdinal != 0 {
+		hasLocal, err := c.storage.rows.HasLocalEdgeSources(ctx, snap, gen, entry.Key)
+		if err != nil {
+			return structuralEdgeLive, err
+		}
+		bounded = !hasLocal
+	}
+	if bounded {
 		zero, deferred, err := c.storage.rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer)
 		if err != nil {
 			return structuralEdgeLive, err

@@ -2313,7 +2313,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 					}
 				}
 				for _, key := range []graphstore.EdgeKey[string]{oversized, later} {
-					if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{}); err != nil {
+					if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{LastOrdinal: 42}, graphstore.Source{}); err != nil {
 						return err
 					}
 				}
@@ -2346,6 +2346,11 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {
 				t.Fatal(err)
 			}
+			pin, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pin.Close()
 			now = deadline
 			grew := false
 			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
@@ -2383,7 +2388,8 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 				if err == nil && count != largeCount+1 {
 					return fmt.Errorf("deferred bucket has %d Sources, want %d", count, largeCount+1)
 				}
-				return errors.Join(err, rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, later))
+				return errors.Join(err, rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, later),
+					rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, legacy))
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -2404,6 +2410,10 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 				return errors.Join(err, rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, oversized))
 			}); err != nil {
 				t.Fatal(err)
+			}
+			count, err := rows.CountEdgeSourcesUpTo(ctx, pin.Rows(), oversized, largeCount+2)
+			if err != nil || count != largeCount+1 {
+				t.Fatalf("pinned pre-expiry bucket has %d Sources, want %d: %v", count, largeCount+1, err)
 			}
 		})
 	}
