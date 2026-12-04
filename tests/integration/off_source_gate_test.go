@@ -83,7 +83,7 @@ func TestOFFSourceCollectorOfflineContract(t *testing.T) {
 		command.Env = environment[:len(environment)-1] // No child-entry nonce.
 		output, err = command.CombinedOutput()
 		if err != nil {
-			t.Fatalf("controlled OFF App lifecycle: %v\n%s", err, output)
+			t.Fatalf("controlled OFF App lifecycle: %v (context: %v)\n%s", err, controlled.Err(), output)
 		}
 		executed := false
 		for line := range strings.SplitSeq(string(output), "\n") {
