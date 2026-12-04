@@ -638,6 +638,38 @@ func TestPublicDataDecodeAndResponseShareOnePoolUntilHTTPReturn(t *testing.T) {
 	}
 }
 
+func TestPublicDataWorkspaceRefundPreservesOtherRequests(t *testing.T) {
+	admission := &publicDataAdmission{maxBytes: 100}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/rpc", nil)
+	first, second := admission.reserve(req, 4, 0), admission.reserve(req, 4, 0)
+	if first == nil || second == nil {
+		t.Fatal("tiny requests were not admitted")
+	}
+	if err := first.reserveWorkspace(90); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.reserveWorkspace(3); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("disjoint request spent a still-active loan: %v", err)
+	}
+	if err := first.finishWorkspace(14); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.reserveWorkspace(79); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("refund returned the first request's retained bytes: %v", err)
+	}
+	if err := second.reserveWorkspace(78); err != nil {
+		t.Fatalf("refunded working bytes were unavailable: %v", err)
+	}
+	first.release()
+	second.release() // outer completion owns any unfinished loan
+	if err := second.finishWorkspace(0); err != nil {
+		t.Fatal(err)
+	}
+	if admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("request completion retained credit: %d requests, %d bytes", admission.active, admission.bytes)
+	}
+}
+
 func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

@@ -54,7 +54,7 @@ func (r *SecurityRuntime) dataHTTPHandler(svc *dataruntime.Executor, ingress *pu
 			return graphv1connect.NewLanternServiceHandler(typed, options...)
 		}
 		if r.output != nil && usesStoredReadMaterialization(procedure) {
-			options = append(options, rpcwire.ResponseMaterializationOption(r.output.ResponseMaterialization))
+			options = append(options, rpcwire.ResponseWorkspaceOption(r.output.ResponseMaterializationWithWorkspace))
 		}
 		return servicePath, newDataRPCHandler(procedure, typed, options...)
 	}, options...)

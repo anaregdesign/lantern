@@ -35,12 +35,15 @@ VALUE streams also reserve before fetching each stored Vertex attachment.
 Their existing 28-second limit also bounds stalled native reads and writes.
 Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before
 fetching Vertex attachments. Point reads also reserve before making
-duplicate result copies. On stored full-Vertex Search, the request reserves
+duplicate result copies. In both OFF and OIDC, these point and scan reads return
+their fetch and decode workspace after the winning cut closes and response
+assembly finishes. Detached results and cursors retain their credit through HTTP
+handler return. On stored full-Vertex Search, the request reserves
 before loading ranked attachments and cloning a retained cursor page.
 Stored Illuminate reserves during Vertex loads and before constructing its
 reduced Graph response.
 Each response reserves credit based on its uncompressed encoding size before
-encoding starts. The request retains its largest reservations through HTTP
+encoding starts. The request retains its largest encoding reservation through HTTP
 handler return. If Connect compresses a message, the configured send limit
 applies to the compressed bytes. A full reservation pool returns
 `ResourceExhausted`. Compression, payload bytes and decoded structures have

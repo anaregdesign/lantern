@@ -258,9 +258,22 @@ func TestVertexPageMaterializationCountsOnlyRetainedRows(t *testing.T) {
 	}
 	want = append(want, retained+64*uint64(len(keys[2])+32)) // final cursor
 	var requests []uint64
-	ctx = rpcwire.WithResponseMaterialization(ctx, func(request uint64) error {
-		requests = append(requests, request)
+	var finished []uint64
+	ctx = rpcwire.WithResponseWorkspace(ctx, func(uint64) error {
+		t.Fatal("Vertex page used the request-lifetime workspace")
 		return nil
+	}, rpcwire.ResponseWorkspace{
+		Reserve: func(request uint64) error {
+			requests = append(requests, request)
+			return nil
+		},
+		Finish: func(retained uint64) error {
+			if pins := db.StorageObservation().GraphReadViews; pins != 0 {
+				t.Fatalf("page returned the loan with %d open graph views", pins)
+			}
+			finished = append(finished, retained)
+			return nil
+		},
 	})
 	executor := NewExecutor(nil)
 	executor.runtime = &ServingRuntime{tarp: &tarpRelay{db: db}}
@@ -275,6 +288,9 @@ func TestVertexPageMaterializationCountsOnlyRetainedRows(t *testing.T) {
 	}
 	if !slices.Equal(requests, want) {
 		t.Fatalf("retained and scratch charges = %v, want %v", requests, want)
+	}
+	if !slices.Equal(finished, want[len(want)-1:]) || finished[0] >= slices.Max(requests) {
+		t.Fatalf("workspace retained more than the completed page and cursor: finished %v, requested %v", finished, requests)
 	}
 }
 
@@ -337,19 +353,87 @@ func TestVertexPageMaterializationValidatesDiscardedAttachments(t *testing.T) {
 			}
 			calls := 0
 			refused := connect.NewError(connect.CodeResourceExhausted, errors.New("no room for the second attachment"))
-			limited := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
-				calls++
-				if calls == 3 { // response shell, first row, then the second header
-					return refused
-				}
+			closed := false
+			limited := rpcwire.WithResponseWorkspace(ctx, func(uint64) error {
+				t.Fatal("read bypassed the scoped reservation")
 				return nil
+			}, rpcwire.ResponseWorkspace{
+				Reserve: func(uint64) error {
+					calls++
+					if calls == 3 { // response shell, first row, then the second header
+						return refused
+					}
+					return nil
+				},
+				Finish: func(retained uint64) error {
+					if closed || retained != 0 || db.StorageObservation().GraphReadViews != 0 {
+						t.Fatal("refused page did not return its entire workspace after closing its cut")
+					}
+					closed = true
+					return nil
+				},
 			})
-			if response, err := executor.ScanVertices(limited, request); response != nil || err != refused {
+			if response, err := executor.ScanVertices(limited, request); response != nil || err != refused || !closed {
 				t.Fatalf("refusal competed with attachment validation: %t/%v", response != nil, err)
 			}
 			if response, err := executor.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "data:", Limit: 1}); err != nil || !slices.Equal(response.GetKeys(), []string{first}) {
 				t.Fatalf("keys-only scan read the attachment: %v/%v", response, err)
 			}
 		})
+	}
+}
+
+func TestVertexPointWorkspaceKeepsDuplicateOutputAfterCut(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openStoredPrefixRuntime(t, t.TempDir())
+	const key = "vertex"
+	value := bytes.Repeat([]byte{7}, 32<<10)
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: value}}}); err != nil {
+		t.Fatal(err)
+	}
+	db := runtime.GraphStore()
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encoded uint64
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		header, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("missing stored header: %v", err)
+		}
+		encoded = header.PayloadBytes
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := 2*vertexPositionBytes + vertexRetainedFactor*(encoded+uint64(len(value)))
+	var peak, kept uint64
+	var returned int
+	borrowed := rpcwire.WithResponseWorkspace(ctx, func(uint64) error {
+		t.Fatal("point read bypassed the scoped reservation")
+		return nil
+	}, rpcwire.ResponseWorkspace{
+		Reserve: func(required uint64) error {
+			peak = max(peak, required)
+			return nil
+		},
+		Finish: func(retained uint64) error {
+			if pins := db.StorageObservation().GraphReadViews; pins != 0 {
+				t.Fatalf("point read returned the workspace with %d graph views", pins)
+			}
+			returned++
+			kept = retained
+			return nil
+		},
+	})
+	response, err := executor.GetVertices(borrowed, &pb.GetVerticesRequest{Keys: []string{key, key}})
+	if err != nil || len(response.GetVertices()) != 2 || returned != 1 || kept != want || peak <= kept {
+		t.Fatalf("point result: %d vertices, %d releases, retained=%d (want %d) peak=%d, err=%v",
+			len(response.GetVertices()), returned, kept, want, peak, err)
+	}
+	response.GetVertices()[0].GetBytes()[0] = 0
+	if !bytes.Equal(response.GetVertices()[1].GetBytes(), value) {
+		t.Fatal("releasing working credit changed duplicate response ownership")
 	}
 }
