@@ -2270,6 +2270,145 @@ func (w *incomingOnlyEdgeDelete) Delete(key []byte) {
 	w.Writer.Delete(key)
 }
 
+func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		growWriter bool
+	}{
+		{name: "source expiry retires deferred bucket"},
+		{name: "writer rechecks grown bucket", growWriter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1000, 0)
+			deadline := now.Add(time.Second)
+			oversized := graphstore.EdgeKey[string]{Tail: "a-large", Head: "head"}
+			later := graphstore.EdgeKey[string]{Tail: "b-small", Head: "head"}
+			legacy := graphstore.EdgeKey[string]{Tail: "c-ordinal", Head: "head"}
+			live := graphstore.EdgeKey[string]{Tail: "d-live", Head: "head"}
+			const largeCount = 256
+			putIdentified := func(gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string], expires time.Time) error {
+				for i := 1; i <= largeCount; i++ {
+					id := graphstore.SourceID{ContribID: [24]byte{byte(i >> 8), byte(i)}}
+					source := graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(i)}, Expiration: expires}
+					if err := rows.ReplaceSource(w, gen, key, id, nil, &source); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				for _, key := range []string{"head", oversized.Tail, later.Tail, legacy.Tail, live.Tail} {
+					if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+						return err
+					}
+				}
+				for _, key := range []graphstore.EdgeKey[string]{oversized, later} {
+					if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{}); err != nil {
+						return err
+					}
+				}
+				if !tc.growWriter {
+					if err := rows.PutEdge(w, gen, legacy, graphstore.Edge{LastOrdinal: largeCount}); err != nil {
+						return err
+					}
+					for i := 1; i <= largeCount; i++ {
+						weight := float32(2*(i%2) - 1)
+						if err := rows.ReplaceSource(w, gen, legacy, graphstore.SourceID{Ordinal: uint64(i)}, nil, &graphstore.Source{Weight: weight}); err != nil {
+							return err
+						}
+					}
+					if err := errors.Join(rows.PutEdge(w, gen, live, graphstore.Edge{}), putIdentified(gen, w, live, time.Time{}), putIdentified(gen, w, oversized, deadline)); err != nil {
+						return err
+					}
+				}
+				return rows.MarkSourceOrder(w, gen)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.applicationClock = func() time.Time { return now }
+			graph.RetainDanglingEdgeHistory()
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			now = deadline
+			grew := false
+			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
+				if tc.growWriter && !grew {
+					grew = true
+					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return putIdentified(gen, w, oversized, deadline)
+					}); err != nil {
+						return err
+					}
+				}
+				return commit()
+			}}
+			var stats GCSweepStats
+			var retired int
+			for {
+				zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, maintenance, now, &stats)
+				if err != nil || dangling != 0 {
+					t.Fatalf("structural turn = %d/%d/%t/%v", zero, dangling, more, err)
+				}
+				retired += zero
+				if !more {
+					break
+				}
+			}
+			wantRetired := 2
+			if tc.growWriter {
+				wantRetired = 1
+			}
+			if retired != wantRetired || stats.DeferredStructuralEdges != 1 {
+				t.Fatalf("retired %d, deferred %d, want %d and 1", retired, stats.DeferredStructuralEdges, wantRetired)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				count, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), oversized, largeCount+2)
+				if err == nil && count != largeCount+1 {
+					return fmt.Errorf("deferred bucket has %d Sources, want %d", count, largeCount+1)
+				}
+				return errors.Join(err, rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, later))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.growWriter {
+				return
+			}
+			if _, zero, dangling, err := graph.reclaimOnlineStorageWithOwner(ctx, maintenance, deadline); err != nil || zero != 1 || dangling != 0 {
+				t.Fatalf("expiry and structural retirement = %d/%d/%v", zero, dangling, err)
+			}
+			if stats := graph.LastGCSweepStats(); stats.ExpiredContributions != largeCount || stats.DeferredStructuralEdges != 0 {
+				t.Fatalf("post-expiry stats = %+v", stats)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				count, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), live, largeCount+1)
+				if err == nil && count != largeCount {
+					return fmt.Errorf("live explicit bucket has %d Sources, want %d", count, largeCount)
+				}
+				return errors.Join(err, rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, oversized))
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

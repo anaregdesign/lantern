@@ -97,6 +97,7 @@ const (
 	structuralEdgeLive structuralEdgeExpiry = iota
 	structuralEdgeZero
 	structuralEdgeDangling
+	structuralEdgeDeferred
 )
 
 // CompleteStorageRecovery makes observed expiry durable in bounded chunks
@@ -526,9 +527,13 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				visited++
 				stats.ScannedEdges++
 				cursor.after, cursor.hasAfter = entry.Key, true
-				reason, err := c.storedStructuralReason(ctx, snap, gen, entry, now, retainDangling, true)
+				reason, err := c.storedStructuralReason(ctx, snap, gen, entry, now, retainDangling, maintenance.ownsSettledGraph, nil)
 				if err != nil {
 					return err
+				}
+				if reason == structuralEdgeDeferred {
+					stats.DeferredStructuralEdges++
+					continue
 				}
 				if reason != structuralEdgeLive {
 					candidate, pending = entry.Key, true
@@ -568,6 +573,8 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				zero++
 			case structuralEdgeDangling:
 				dangling++
+			case structuralEdgeDeferred:
+				stats.DeferredStructuralEdges++
 			}
 			return err
 		})
@@ -597,9 +604,11 @@ func (c *GraphCache[S, T]) structuralTailCount(snap *tarp.Snapshot, gen uint64) 
 	return len(c.edges.tf), nil
 }
 
-func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry graphstore.EdgeEntry[S], now time.Time, retainDangling, useMirror bool) (structuralEdgeExpiry, error) {
+// When writer is present, stage the Source deletions for the exact predicate
+// on that cut. The caller still owns the header, topology and floor effects.
+func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry graphstore.EdgeEntry[S], now time.Time, retainDangling, ownsSettledGraph bool, writer graphstore.Writer) (structuralEdgeExpiry, error) {
 	var zero, known bool
-	if useMirror {
+	if writer == nil {
 		c.mu.RLock()
 		w := c.edges.bucket(entry.Key.Tail, entry.Key.Head)
 		c.mu.RUnlock()
@@ -610,6 +619,22 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 			w.mu.Unlock()
 		}
 	}
+	// The selected header rules out local ordinals on a verified cut. With
+	// dangling history retained, an oversized bucket either holds a live
+	// identified Add or can shrink through the preceding Source expiry pass.
+	if !known && retainDangling && ownsSettledGraph && entry.Edge.LastOrdinal == 0 && c.storage.sourceOrderVerified.Load() {
+		zero, deferred, err := c.storage.rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer)
+		if err != nil {
+			return structuralEdgeLive, err
+		}
+		if deferred {
+			return structuralEdgeDeferred, nil
+		}
+		if zero {
+			return structuralEdgeZero, nil
+		}
+		return structuralEdgeLive, nil
+	}
 	if !known {
 		var err error
 		zero, err = c.storage.rows.EdgeSourcesReclaimable(ctx, snap, gen, entry, now, retainDangling)
@@ -617,21 +642,27 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 			return structuralEdgeLive, err
 		}
 	}
+	reason := structuralEdgeLive
 	if zero {
-		return structuralEdgeZero, nil
-	}
-	if !retainDangling {
+		reason = structuralEdgeZero
+	} else if !retainDangling {
 		for _, endpoint := range [...]S{entry.Key.Tail, entry.Key.Head} {
 			meta, found, err := c.storage.rows.GetVertexMetadata(snap, gen, endpoint)
 			if err != nil {
 				return structuralEdgeLive, err
 			}
 			if !found || !cache.IsLiveAt(meta.Expiration, now) {
-				return structuralEdgeDangling, nil
+				reason = structuralEdgeDangling
+				break
 			}
 		}
 	}
-	return structuralEdgeLive, nil
+	if reason != structuralEdgeLive && writer != nil {
+		if err := c.storage.rows.DeleteSources(ctx, snap, writer, gen, entry.Key); err != nil {
+			return structuralEdgeLive, err
+		}
+	}
+	return reason, nil
 }
 
 // Caller owns the publication gate and c.mu.
@@ -650,11 +681,8 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		if err != nil || !found {
 			return err
 		}
-		reason, err = c.storedStructuralReason(ctx, snap, gen, graphstore.EdgeEntry[S]{Key: key, Edge: edge}, now, c.retainDanglingEdgeHistory, false)
-		if err != nil || reason == structuralEdgeLive {
-			return err
-		}
-		if err := rows.DeleteSources(ctx, snap, b, gen, key); err != nil {
+		reason, err = c.storedStructuralReason(ctx, snap, gen, graphstore.EdgeEntry[S]{Key: key, Edge: edge}, now, c.retainDanglingEdgeHistory, ownsSettledGraph, b)
+		if err != nil || reason == structuralEdgeLive || reason == structuralEdgeDeferred {
 			return err
 		}
 		effect, err := rows.StageEdgeRetirement(ctx, snap, b, gen, key, edge)
@@ -685,7 +713,7 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 	if err != nil {
 		return structuralEdgeLive, c.onlineStorageError(ctx, err)
 	}
-	if reason != structuralEdgeLive {
+	if reason == structuralEdgeZero || reason == structuralEdgeDangling {
 		if err := c.installEdgeExpiryLocked(retirement); err != nil {
 			return structuralEdgeLive, c.storage.fence(err)
 		}
