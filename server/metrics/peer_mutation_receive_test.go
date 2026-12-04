@@ -35,6 +35,7 @@ lantern_peer_mutation_receive_refused_total %d
 			t.Fatal(err)
 		}
 	}
+	m.BindPeerMutationReceiveSampler(nil)
 	check(0, 0, 0, 0, 0)
 	samples := 0
 	active := true
@@ -50,6 +51,7 @@ lantern_peer_mutation_receive_refused_total %d
 		t.Fatalf("got %d samples for one scrape", samples)
 	}
 	active = false
+	m.BindPeerMutationReceiveSampler(nil)
 	check(0, 0, 0, 0, 7)
 	if samples != 2 {
 		t.Fatalf("got %d samples for two scrapes", samples)

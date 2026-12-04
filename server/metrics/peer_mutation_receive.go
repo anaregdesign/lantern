@@ -51,7 +51,11 @@ func (c *peerMutationReceiveCollector) Collect(ch chan<- prometheus.Metric) {
 
 // BindPeerMutationReceiveSampler installs the serving transport's scrape
 // source. Each scrape reads both lanes and the refusal count in one sample.
+// A nil sampler leaves the current source in place.
 func (m *DomainMetrics) BindPeerMutationReceiveSampler(sample func() (regularBytes int64, regularFrames int, denseBytes int64, refused uint64)) {
+	if sample == nil {
+		return
+	}
 	source := peerMutationReceiveSampler(sample)
 	m.peerMutationReceive.sample.Store(&source)
 }
