@@ -95,10 +95,11 @@ type Executor struct {
 	// cannot clear another install's CDC gap while it is still applying.
 	snapshotInstallMu sync.Mutex
 	// Held under installer custody until the next admitted attempt.
-	snapshotReplayStarted       func() bool
-	snapshotGenerationAttempted bool
-	snapshotDetachedStaging     bool
-	snapshotRefusedRevision     uint64
+	snapshotReplayStarted          func() bool
+	snapshotGenerationAttempted    bool
+	snapshotDetachedStaging        bool
+	snapshotDetachedBeforeSelector bool // exact prior-cut proof is eligible until we enter selection
+	snapshotRefusedRevision        uint64
 	// Completion belongs to one admitted live install. Public unary callers
 	// may wait for that attempt, then run their original admission checks.
 	activeSnapshotInstall atomic.Pointer[snapshotInstallCompletion]

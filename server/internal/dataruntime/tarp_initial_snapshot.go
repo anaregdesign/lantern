@@ -38,7 +38,7 @@ type initialTarpGraphSnapshot struct {
 	walOnlyAddRepairs    int
 	allowDescriptorReuse bool
 	recaptureSeed        bool
-	refusedRevision      uint64
+	retryRevision        uint64
 	searchIndexErr       error
 }
 
@@ -92,8 +92,9 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		return err
 	}
-	requiresCertifiedSeed := i.recaptureSeed && i.allowDescriptorReuse && !i.supersedesAdds
-	if requiresCertifiedSeed && !i.coldBase.CanRebuildSelectedProjection(view) {
+	retriesExactCut := i.retryRevision != 0 && i.retryRevision == view.Revision
+	requiresCertifiedSeed := i.recaptureSeed && (i.allowDescriptorReuse || i.retryRevision != 0) && !i.supersedesAdds
+	if requiresCertifiedSeed && (!i.coldBase.CanRebuildSelectedProjection(view) || i.retryRevision != 0 && !retriesExactCut) {
 		if err := view.Close(); err != nil {
 			return err
 		}
@@ -104,8 +105,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	var cold *graphcache.ColdVertexSnapshotBase
 	if err == nil && i.wireOrderMerge {
 		cold = i.coldBase
-		refused := i.refusedRevision != 0 && i.refusedRevision == view.Revision
-		eligible = cold.CanRebuildSelectedProjection(view) && (i.allowDescriptorReuse || refused)
+		eligible = cold.CanRebuildSelectedProjection(view) && (i.allowDescriptorReuse || retriesExactCut)
 	} else if err == nil && !empty && i.seededMerge {
 		if i.coldBase.Matches(view) {
 			cold, eligible = i.coldBase, true
@@ -181,10 +181,10 @@ func (i *initialTarpGraphSnapshot) replay(
 // projectionEvidence checks the exact reserved old cut. Descriptor reuse
 // keeps its own shape proof. A covered WAL-only Add changes no rows, so its
 // fully certified old Graph can be retired after the selector as well.
-// A definitely refused selector can reuse this route only at the same clean
-// published revision, with a new reservation and its own staged proof.
+// A checked detached retry can rebuild at its proved prior revision, with a
+// new reservation and its own staged proof.
 func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (compareGraph bool, covered *graphcache.CoveredSnapshotAddReuse, rebuild bool, err error) {
-	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 && i.refusedRevision == 0 {
+	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 && i.retryRevision == 0 {
 		return false, nil, false, nil
 	}
 	base, err := i.target.PinBase(ctx)
@@ -193,8 +193,8 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 	}
 	clean := i.coldBase.CanReuseDescriptors(base)
 	canRebuild := i.coldBase.CanRebuildSelectedProjection(base)
-	if i.refusedRevision != 0 {
-		return false, nil, canRebuild && base.Revision == i.refusedRevision && len(i.pendingAdds) == 0, base.Close()
+	if i.retryRevision != 0 {
+		return false, nil, canRebuild && base.Revision == i.retryRevision && len(i.pendingAdds) == 0, base.Close()
 	}
 	if i.wireOrderMerge {
 		return false, nil, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
@@ -212,7 +212,7 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 // without claiming that any old descriptor or Source fold is reusable.
 func (i *initialTarpGraphSnapshot) recertifySelectedRebuildBase(ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex]) (_ bool, err error) {
 	if i.stage == nil && i.vertexMerge == nil || i.graph != nil || !i.allowDescriptorReuse ||
-		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.refusedRevision != 0 || len(i.pendingAdds) != 0 ||
+		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.retryRevision != 0 || len(i.pendingAdds) != 0 ||
 		i.header.GetNamespaceFormat() == "" ||
 		!live.OmitsPermanentIsolatedVertices() {
 		return false, nil

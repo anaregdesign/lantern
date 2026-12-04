@@ -27,7 +27,7 @@ import (
 // graph or origin rows. Retry only after proving the still-fenced live state
 // equals the active durable cut. Partial merges and uncertain commits stay
 // unavailable until the process reopens the durable generation.
-func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
+func (s *Executor) canRetryTarpSnapshot(ctx context.Context, initial *initialTarpGraphSnapshot) (bool, error) {
 	if !s.snapshotInstallFaulted || s.receiptCommitFaulted || s.publicationFaultCount != 1 || s.snapshotGenerationAttempted || s.storageFault() != nil {
 		return false, nil
 	}
@@ -57,6 +57,20 @@ func (s *Executor) canRetryTarpSnapshot(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 		return false, err
+	}
+	if s.snapshotDetachedBeforeSelector && initial != nil && initial.recaptureSeed {
+		if s.pendingLocalMutation != nil || len(s.pendingGraphOwners) != 0 || !initial.coldBase.CanRebuildSelectedProjection(view) {
+			return false, nil
+		}
+		// The new certificate compares the live Graph with this exact cut.
+		// The previous attempt still owns the original pin and never entered
+		// selection. Both the relay manifest and acknowledged Origins agree.
+		matches, err := r.snapshotOrigins.matchesDetachedRetryBase(ctx, view, cut)
+		if err != nil || !matches {
+			return false, err
+		}
+		initial.retryRevision = view.Revision
+		return true, nil
 	}
 	rows, err := diskRows()
 	if err != nil {

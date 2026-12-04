@@ -1819,6 +1819,128 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 	}
 }
 
+func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *testing.T) {
+	for _, touched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active cut changed=%t", touched), func(t *testing.T) {
+			ctx := t.Context()
+			donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			target := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+			receiver, db := target.Executor(), target.GraphStore()
+			const tail, head = "kept", "connected"
+			if _, err := receiver.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: 7}}); err != nil {
+				t.Fatal(err)
+			}
+			if !target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
+				t.Fatal("receiver must have a populated durable topology and no resident Edge bucket")
+			}
+			if resp, err := donor.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+				Tail: "floor", Head: "only", Weight: 3, Expiration: timestamppb.New(time.Now().Add(-time.Minute)),
+			}}); err != nil || resp.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+				t.Fatalf("prepare donor Edge floor: %v/%v", resp, err)
+			}
+			sink := new(snapshotFrameSink)
+			if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+				NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+			}, sink); err != nil {
+				t.Fatal(err)
+			}
+			if len(sink.frames) != 3 || sink.frames[1].GetEdgeCausalBarrier() == nil {
+				t.Fatalf("wanted a native floor-only Snapshot: %v", sink.frames)
+			}
+			incoming := sink.frames[1].GetEdgeCausalBarrier()
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			beforeRelay, err := target.tarp.readCut(old.Snapshot, old.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			localSeq := requireCommittedOriginSequence(t, receiver, target.NodeID())
+			scratch := t.TempDir()
+			if err := os.Chmod(scratch, 0700); err != nil {
+				t.Fatal(err)
+			}
+			probe := &initialSnapshotTargetProbe{Executor: receiver}
+			installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe,
+				replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 1 << 20, MaxFrameBytes: 64 << 10})
+			install := func(ctx context.Context) (replication.SnapshotInstallResult, error) {
+				return installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+			}
+
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			interrupted := false
+			_, err = install(snapshotSeedPinContext{Context: cancelCtx, onCheck: func() {
+				if !interrupted && receiver.activeSnapshotInstall.Load() != nil {
+					interrupted = true
+					cancel()
+				}
+			}})
+			if !errors.Is(err, context.Canceled) || !interrupted || probe.installed || !receiver.SnapshotRepairRequired() ||
+				!receiver.snapshotDetachedStaging || receiver.snapshotGenerationAttempted || receiver.activeSnapshotInstall.Load() != nil {
+				t.Fatalf("expected a cancelled detached attempt before the selector: %t/%t/%v", interrupted, probe.installed, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				relay, err := target.tarp.readCut(view.Snapshot, view.Generation)
+				if err != nil || relay != beforeRelay || view.Revision != old.Revision || view.Lineage() != old.Lineage() {
+					t.Fatalf("cancellation changed the active Graph/relay cut: %+v/%v", relay, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if requireCommittedOriginSequence(t, receiver, target.NodeID()) != localSeq || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
+				t.Fatal("cancellation changed the acknowledged Origin progress")
+			}
+			if touched {
+				advanceSnapshotTestServiceRevision(t, db)
+			}
+			var selected int
+			receiver.WithLogger(slog.New(selectedGraphOnlySnapshotTestHandler{
+				Handler: slog.Default().Handler(), selected: func() { selected++ },
+			}))
+			result, err := install(ctx)
+			if touched {
+				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || selected != 0 ||
+					!receiver.SnapshotRepairRequired() || db.CommittedRevision() != old.Revision+1 ||
+					requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 0 {
+					t.Fatalf("changed active cut escaped the detached retry gate: %+v/%v", result, err)
+				}
+				return
+			}
+			if err != nil || !probe.installed || selected != 1 || receiver.SnapshotRepairRequired() ||
+				result.Graph != (replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}) ||
+				requireCommittedOriginSequence(t, receiver, target.NodeID()) != localSeq ||
+				requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 1 {
+				t.Fatalf("untouched cut did not retry with a selected durable rebuild: %+v selected=%d/%v", result, selected, err)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := graphstore.EdgeKey[string]{Tail: incoming.GetTail(), Head: incoming.GetHead()}
+			if before, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || before != (graphstore.EdgeCausalFloors{}) {
+				t.Fatalf("the retained old cut changed: %+v/%v", before, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
+				if err != nil || got.Barrier != hlcFromProto(incoming.GetHlc()) || view.Lineage() == old.Lineage() {
+					t.Fatalf("new cut did not keep the donor floor: %+v/%v", got, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if edge, err := receiver.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head}); err != nil || edge.GetEdge().GetWeight() != 7 ||
+				!target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
+				t.Fatalf("retry changed or materialized the receiver topology: %v/%v", edge, err)
+			}
+		})
+	}
+}
+
 func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
 	ctx := t.Context()
 	local, remote := hlc.NodeID{1}, hlc.NodeID{2}

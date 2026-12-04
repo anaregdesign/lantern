@@ -277,8 +277,13 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		s.snapshotInstallMu.Unlock()
 		return nil, err
 	}
+	var preSelectorRetry bool
+	if initial != nil {
+		initial.retryRevision = 0
+	}
 	if s.runtime != nil && s.runtime.tarp != nil && (s.snapshotInstallFaulted || s.receiptCommitFaulted || s.publicationFaultCount != 0) {
-		retryable, err := s.canRetryTarpSnapshot(ctx)
+		retryable, err := s.canRetryTarpSnapshot(ctx, initial)
+		preSelectorRetry = retryable && initial != nil && initial.retryRevision != 0
 		if !retryable && err == nil && initial != nil &&
 			(!s.snapshotInstallFaulted || s.snapshotDetachedStaging && !s.snapshotGenerationAttempted) {
 			var owners snapshotAddOwners
@@ -314,9 +319,9 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 	}
 	if initial != nil {
-		if s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
+		if initial.retryRevision == 0 && s.snapshotInstallFaulted && s.snapshotDetachedStaging && !s.snapshotGenerationAttempted &&
 			s.publicationFaultCount == 1 && !initial.supersedesAdds {
-			initial.refusedRevision = s.snapshotRefusedRevision
+			initial.retryRevision = s.snapshotRefusedRevision
 		}
 		ownerFaults := s.publicationFaultCount
 		if s.snapshotInstallFaulted {
@@ -361,6 +366,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 	s.snapshotGenerationAttempted = false
 	s.snapshotRefusedRevision = 0
 	s.snapshotDetachedStaging = initial != nil
+	s.snapshotDetachedBeforeSelector = initial != nil && initial.recaptureSeed &&
+		(preSelectorRetry || s.publicationFaultCount == 0 && s.pendingLocalMutation == nil && len(s.pendingGraphOwners) == 0)
 	s.snapshotInstallSequence++
 	attemptID := s.snapshotInstallSequence
 	// This names the Snapshot latch, not the first global publication fault.
@@ -490,6 +497,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					prepared.walOnlyAddRepairs = initial.walOnlyAddRepairs
 				}
 				s.snapshotGenerationAttempted = true
+				s.snapshotDetachedBeforeSelector = false
 				rebuild, err := s.publishTarpGraphSnapshot(ctx, prepared, validate)
 				if err != nil {
 					if initial != nil && !errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
