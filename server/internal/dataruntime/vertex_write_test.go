@@ -38,6 +38,10 @@ func TestVertexPutPublishesOneCutThroughTarpStagedApply(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			cfg := durableRuntimeTestConfig(dir)
 			cfg.NamespaceFormat = keyspace.Version
+			cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+				graph.RetainDanglingEdgeHistory()
+				return nil
+			}
 			open := func(fresh bool) *ServingRuntime {
 				if receipt {
 					runtime, _ := openTarpReceiptTestRuntime(t, dir, cfg, fresh)
