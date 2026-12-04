@@ -3,8 +3,10 @@ import { readFileSync } from "node:fs";
 
 import {
   CONTRIB_ID_BYTES,
+  type ChangeFrame,
   InvalidArgumentError,
   LanternError,
+  ResourceExhaustedError,
   connectWeb,
   mintReceiptOperationContext,
 } from "lantern-sdk/web";
@@ -14,6 +16,7 @@ const nanFixtureEndpoint = process.env.LANTERN_NODE_NAN_FIXTURE_ENDPOINT;
 const tokenFile = process.env.LANTERN_NODE_RECEIPT_TOKEN_FILE;
 const token = tokenFile ? readFileSync(tokenFile, "utf8").trim() : undefined;
 const caFile = process.env.LANTERN_NODE_RECEIPT_CA_FILE;
+const changeFrameTimeoutMs = 10_000;
 const transportOptions = caFile
   ? {
       fetch: (input: RequestInfo | URL, init?: RequestInit) =>
@@ -29,7 +32,7 @@ function randomContribId(): Uint8Array {
 
 async function nextWithin<T>(
   iterator: AsyncIterator<T>,
-  timeoutMs = 10_000,
+  timeoutMs = changeFrameTimeoutMs,
 ): Promise<IteratorResult<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -61,12 +64,13 @@ if (endpoint && token) {
           ttlSeconds: 3600,
         })),
       );
-      const frames = client.watchChanges({ bootstrap: true, prefix: key });
-      const stream = frames[Symbol.asyncIterator]();
+      let stream = client.watchChanges({ bootstrap: true, prefix: key })[Symbol.asyncIterator]();
       try {
         const first = await nextWithin(stream);
         expect(first.done).toBe(false);
         expect(first.value?.bootstrap).toBe(true);
+        let cursor = first.value?.cursor;
+        if (!cursor) throw new Error("public CDC bootstrap did not provide a cursor");
 
         const context = mintReceiptOperationContext(capability, 1);
         const put = await client.putVertexWithReceipt(
@@ -209,11 +213,31 @@ if (endpoint && token) {
         ).toEqual({ kind: "addEdge", effectiveWeight: Number.NEGATIVE_INFINITY });
 
         let selectiveInvalidation = false;
+        const deadline = performance.now() + changeFrameTimeoutMs;
         for (let count = 0; count < 10_000; count++) {
-          const next = await nextWithin(stream);
+          const remaining = deadline - performance.now();
+          if (remaining <= 0)
+            throw new Error("timed out waiting for the selected Edge invalidation");
+          let next: IteratorResult<ChangeFrame>;
+          try {
+            next = await nextWithin(stream, remaining);
+          } catch (error) {
+            if (
+              !(error instanceof ResourceExhaustedError) ||
+              error.message !== "change stream capacity exhausted"
+            )
+              throw error;
+            // The signed peer may be delivering the same Receipt at this
+            // point. Continue from the last fully observed scoped frame.
+            await stream.return?.();
+            await Bun.sleep(Math.min(10, Math.max(0, deadline - performance.now())));
+            stream = client.watchChanges({ cursor, prefix: key })[Symbol.asyncIterator]();
+            continue;
+          }
           if (next.done) throw new Error("public CDC ended before the selected Edge invalidation");
           expect(next.value?.bootstrap).toBe(false);
           expect(next.value?.invalidations.every((item) => item.current === undefined)).toBe(true);
+          if (next.value.cursor) cursor = next.value.cursor;
           if (
             next.value?.invalidations.some(
               (item) =>
