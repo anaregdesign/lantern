@@ -19,10 +19,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestCountedNativeReceiptResumeValidatesAndSendsOriginalEnvelope(t *testing.T) {
-	fixture := newSnapshotTailAdmissionFixture(t, 1)
-	ctx, cancel := fixture.context(t, 0, 10*time.Second)
-	defer cancel()
+func openCountedResumeReceipt(t *testing.T) (*ServingRuntime, *Executor, *Replication) {
+	t.Helper()
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "receipt"))
 	config.NamespaceFormat = keyspace.Version
 	rt, err := OpenReceiptDatabase(t.Context(), config, true)
@@ -40,6 +38,14 @@ func TestCountedNativeReceiptResumeValidatesAndSendsOriginalEnvelope(t *testing.
 	if err := rt.ActivatePublicReceipts(owner, replication); err != nil {
 		t.Fatal(err)
 	}
+	return rt, owner, replication
+}
+
+func TestCountedNativeReceiptResumeValidatesAndSendsOriginalEnvelope(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	rt, owner, replication := openCountedResumeReceipt(t)
 	third := hlc.NodeID{7}
 	commitResumeTarget(t, owner, third, 1)
 	for digit, key := range []string{"already-covered", "new-original"} {
@@ -109,6 +115,159 @@ func TestCountedNativeReceiptResumeValidatesAndSendsOriginalEnvelope(t *testing.
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Receipt stream shutdown = %v", err)
+	}
+}
+
+func TestCountedNativeResumeReleasesSingleAheadUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		donorLast     uint64
+		multipleAhead bool
+	}{
+		{name: "donor behind", donorLast: 1},
+		{name: "origin absent"},
+		{name: "two ahead", donorLast: 1, multipleAhead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newSnapshotTailAdmissionFixture(t, 1)
+			ctx, cancel := fixture.context(t, 0, 10*time.Second)
+			defer cancel()
+			_, owner, replication := openCountedResumeReceipt(t)
+			first, ahead, otherAhead, covered := hlc.NodeID{3}, hlc.NodeID{7}, hlc.NodeID{8}, hlc.NodeID{9}
+			if tc.donorLast != 0 {
+				commitResumeTarget(t, owner, ahead, tc.donorLast)
+			}
+			commitResumeTarget(t, owner, first, 1)
+			commitResumeTarget(t, owner, covered, 1)
+			commitResumeTarget(t, owner, covered, 2)
+
+			raw := snapshotorigin.AppendGraphRow(nil, ahead, 2)
+			if tc.multipleAhead {
+				raw = snapshotorigin.AppendGraphRow(raw, otherAhead, 2)
+			}
+			raw = snapshotorigin.AppendGraphRow(raw, covered, 1)
+			released := make(chan struct{})
+			upload := countedResumeTestUpload(t, ctx, raw, true, func() { close(released) })
+			replies := make(chan *pb.Mutation, 1)
+			done := make(chan error, 1)
+			go func() {
+				err := replication.SubscribeCounted(ctx, upload, func(m *pb.Mutation) error {
+					if m == nil {
+						return nil
+					}
+					if hlc.NodeID(m.GetOrigin()) == covered && m.GetSeq() == 2 {
+						select {
+						case <-released:
+							return errors.New("released upload before delivering the historical suffix")
+						default:
+						}
+					}
+					select {
+					case replies <- m:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+				done <- errors.Join(err, upload.Close())
+			}()
+			read := func(origin hlc.NodeID, seq uint64) {
+				t.Helper()
+				select {
+				case m := <-replies:
+					if hlc.NodeID(m.GetOrigin()) != origin || m.GetSeq() != seq {
+						t.Fatalf("got %x/%d, want %x/%d", m.GetOrigin(), m.GetSeq(), origin, seq)
+					}
+				case err := <-done:
+					t.Fatalf("counted stream stopped before %x/%d: %v", origin, seq, err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			read(first, 1)
+			read(covered, 2)
+			if !tc.multipleAhead {
+				select {
+				case <-released:
+				case err := <-done:
+					t.Fatalf("counted stream stopped before releasing the upload: %v", err)
+				case <-ctx.Done():
+					t.Fatal("live stream retained the full single-ahead upload")
+				}
+			}
+			for seq := tc.donorLast + 1; seq <= 3; seq++ {
+				commitResumeTarget(t, owner, ahead, seq)
+			}
+			read(ahead, 3)
+			if tc.multipleAhead {
+				for seq := uint64(1); seq <= 3; seq++ {
+					commitResumeTarget(t, owner, otherAhead, seq)
+				}
+				read(otherAhead, 3)
+				select {
+				case <-released:
+					t.Fatal("released upload with two ahead Origins")
+				default:
+				}
+			}
+			commitResumeTarget(t, owner, covered, 3)
+			read(covered, 3)
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("counted stream shutdown = %v", err)
+			}
+			select {
+			case <-released:
+			default:
+				t.Fatal("counted stream shutdown retained the upload")
+			}
+		})
+	}
+}
+
+func TestCountedNativeReceiptResumeValidatesSuppressedLiveEnvelope(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	rt, owner, replication := openCountedResumeReceipt(t)
+	raw := snapshotorigin.AppendGraphRow(nil, rt.NodeID(), 1)
+	header := resumeTestHeader(raw)
+	header.Options.AcceptReceiptEnvelopes = true
+	header.Options.AcceptGraphMutations = false
+	released := make(chan struct{})
+	limits := resumeTestLimits(t, func(uint64) func() { return func() { close(released) } })
+	limits.RequireReceiptEnvelopes = true
+	upload, err := ReceiveResumeUpload(ctx, limits, resumeTestFrames(header, &ResumeUploadChunk{Rows: raw}, &ResumeUploadSeal{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := replication.SubscribeCounted(ctx, upload, func(m *pb.Mutation) error {
+			if m != nil {
+				return errors.New("delivered a suppressed live mutation")
+			}
+			return nil
+		})
+		done <- errors.Join(err, upload.Close())
+	}()
+	select {
+	case <-released:
+	case err := <-done:
+		t.Fatalf("counted Receipt stream stopped before releasing the upload: %v", err)
+	case <-ctx.Done():
+		t.Fatal("counted Receipt stream did not release the upload")
+	}
+	if _, err := owner.Public().MutateGraph(t.Context(), graphMutationTestRequest(t, rt, 1)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("suppressed live Graph envelope ignored the admitted Receipt options: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("suppressed live Graph envelope bypassed validation")
 	}
 }
 

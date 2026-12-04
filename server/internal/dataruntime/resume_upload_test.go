@@ -102,12 +102,22 @@ func TestReceiveResumeUploadSealsExactRequestOwnedCursor(t *testing.T) {
 	if err := u.Close(); err != nil || released != 1 || used != 0 {
 		t.Fatalf("close after cancellation = %v, used %d, released %d", err, used, released)
 	}
+	if err := u.Check(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled request after spool release = %v", err)
+	}
 	retry, err := ReceiveResumeUpload(anotherRequest, limits, resumeTestFrames(frames...))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := retry.Close(); err != nil || released != 2 || used != 0 {
 		t.Fatalf("close after retry = %v, used %d, released %d", err, used, released)
+	}
+	if err := retry.checkRequestOwner(anotherRequest); err != nil {
+		t.Fatalf("original owner after spool release = %v", err)
+	}
+	differentAdmission, _ := fixture.context(t, 0, 10*time.Second)
+	if err := retry.checkRequestOwner(differentAdmission); !errors.Is(err, peerauth.ErrMembership) {
+		t.Fatalf("different admission after spool release = %v", err)
 	}
 	requireNoResumeScratch(t, limits.ScratchDirectory)
 }

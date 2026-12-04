@@ -215,6 +215,10 @@ anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
 stream. The responder separately accounts for upload decoding, member-owned
 scratch, the retained-history proof and delivered response bytes. It proves
 continuity against a committed cut before emitting mutations in relay order.
+At the end of the captured relay suffix, a stream with at most one ahead
+Origin releases the upload file and member scratch reservation. It keeps a
+single admitted position when needed to suppress earlier live sequences.
+Requests with several ahead Origins retain their charged upload until closing.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
 
