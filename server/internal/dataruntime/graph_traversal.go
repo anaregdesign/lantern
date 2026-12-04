@@ -55,9 +55,9 @@ func (s *Executor) borrowTraversalRead(weighting graphcache.EdgeWeighting, budge
 				if materialization != nil {
 					// Traverse drops a discarded attempt before rebuilding.
 					// The transport keeps its request high-water.
-					materialization.vertexBytes, materialization.pushBytes = 0, 0
+					materialization.vertexBytes, materialization.workspaceBytes, materialization.resultBytes = 0, 0, 0
 					view.stored.WithVertexMaterialization(materialization.reserveVertex, materialization.retainVertex)
-					view.stored.WithPushWorkspace(materialization.reservePushWorkspace)
+					view.stored.WithWorkspace(materialization.reserveWorkspace, materialization.retainWorkspaceResult)
 				}
 			} else if materialization != nil {
 				return graphReadError(graphstore.ErrGenerationChanged)

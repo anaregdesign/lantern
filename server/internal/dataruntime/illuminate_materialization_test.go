@@ -51,13 +51,15 @@ func TestStoredIlluminateMaterializationUsesWinningAttempt(t *testing.T) {
 	}), request); err != nil {
 		t.Fatal(err)
 	}
-	if len(reservations) != 3 || reservations[1] <= reservations[0] || !slices.Equal(reservations[1:], fresh) {
+	if len(fresh) != 4 || len(reservations) <= len(fresh) || fresh[0] <= reservations[0] ||
+		!slices.Equal(reservations[len(reservations)-len(fresh):], fresh) {
 		t.Fatalf("discarded attempt leaked working bytes: retry %v fresh %v", reservations, fresh)
 	}
-	encoded := (reservations[1] - illuminateDecodedVertexShellBytes) / (vertexRetainedFactor + vertexFetchFactor)
-	want := illuminateDecodedVertexShellBytes + vertexRetainedFactor*encoded + vertexPositionBytes + illuminateWireItemShellBytes
-	if reservations[2] != want {
-		t.Fatalf("response assembly recharged the payload or missed its shell: got %d, want %d", reservations[2], want)
+	// The second amount holds the retained seed and result map; the
+	// frontier is charged separately and is gone before protobuf assembly.
+	want := fresh[1] + vertexPositionBytes + illuminateWireItemShellBytes
+	if fresh[len(fresh)-1] != want {
+		t.Fatalf("response assembly did not inherit the detached graph: got %d, want %d", fresh[len(fresh)-1], want)
 	}
 }
 

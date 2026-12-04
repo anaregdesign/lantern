@@ -14,26 +14,31 @@ const (
 // Illuminate keeps the live decoded Vertex values on the traversal result.
 // The reduction and namespace boundary share their scalar payload bytes.
 type illuminateMaterialization struct {
-	reserve     rpcwire.ResponseMaterialization
-	vertexBytes uint64
-	pushBytes   uint64
+	reserve        rpcwire.ResponseMaterialization
+	vertexBytes    uint64
+	workspaceBytes uint64
+	resultBytes    uint64
 }
 
 func (m *illuminateMaterialization) reserveVertex(encodedBytes uint64) error {
 	const factor = vertexRetainedFactor + vertexFetchFactor
-	return m.reserve(m.vertexBytes + m.pushBytes + illuminateDecodedVertexShellBytes + factor*encodedBytes)
+	return m.reserve(m.vertexBytes + m.workspaceBytes + illuminateDecodedVertexShellBytes + factor*encodedBytes)
 }
 
 func (m *illuminateMaterialization) retainVertex(encodedBytes uint64) {
 	m.vertexBytes += illuminateDecodedVertexShellBytes + vertexRetainedFactor*encodedBytes
 }
 
-func (m *illuminateMaterialization) reservePushWorkspace(peak, retained uint64) error {
+func (m *illuminateMaterialization) reserveWorkspace(peak, retained uint64) error {
 	if err := m.reserve(m.vertexBytes + peak); err != nil {
 		return err
 	}
-	m.pushBytes = retained
+	m.workspaceBytes = retained
 	return nil
+}
+
+func (m *illuminateMaterialization) retainWorkspaceResult(bytes uint64) {
+	m.workspaceBytes, m.resultBytes = bytes, bytes
 }
 
 func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb.Vertex]) error {
@@ -43,5 +48,5 @@ func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb
 	}
 	// This is the reduced shape's protobuf and namespace shell/slice
 	// allowance. Owned Vertex bodies are already counted once above.
-	return m.reserve(m.vertexBytes + vertexPositionBytes + illuminateWireItemShellBytes*items)
+	return m.reserve(m.vertexBytes + m.resultBytes + vertexPositionBytes + illuminateWireItemShellBytes*items)
 }

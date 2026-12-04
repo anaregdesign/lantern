@@ -71,7 +71,8 @@ type Traversal[V any] struct {
 
 	reserveVertexRead func(uint64) error
 	retainVertexRead  func(uint64)
-	reservePushWork   func(peak, retained uint64) error
+	reserveWork       func(peak, retained uint64) error
+	retainWorkResult  func(uint64)
 }
 
 // NewTraversal binds traversal to the caller-owned cut and admitted scope.
@@ -145,11 +146,11 @@ func (r *Traversal[V]) WithVertexMaterialization(reserve func(uint64) error, ret
 	r.reserveVertexRead, r.retainVertexRead = reserve, retain
 }
 
-// WithPushWorkspace lends the caller's aggregate admission to the shared
-// forward-push solver. A growth can temporarily hold both FIFO backings.
-// The caller retains its high water after that allocation stops being live.
-func (r *Traversal[V]) WithPushWorkspace(reserve func(peak, retained uint64) error) {
-	r.reservePushWork = reserve
+// WithWorkspace lends the caller's aggregate admission to this walk. A
+// growth can temporarily hold both backings. Retain receives the workspace
+// still held by the result after the temporary traversal state is released.
+func (r *Traversal[V]) WithWorkspace(reserve func(peak, retained uint64) error, retain func(uint64)) {
+	r.reserveWork, r.retainWorkResult = reserve, retain
 }
 
 func (r *Traversal[V]) vertex(key string) (V, bool, error) {

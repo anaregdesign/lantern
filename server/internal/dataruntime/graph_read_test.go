@@ -313,8 +313,8 @@ func TestStoredIlluminateUsesPriorCutDuringLocalEdgeAdd(t *testing.T) {
 	select {
 	case got := <-walked:
 		check(got.response, got.err, second, 4)
-		if len(reservations) != 3 {
-			t.Fatalf("inherited cut did not reserve seed, neighbor and Graph assembly: %v", reservations)
+		if len(reservations) < 7 {
+			t.Fatalf("inherited cut did not reserve the selected adjacency, vertices and Graph assembly: %v", reservations)
 		}
 	case <-ctx.Done():
 		t.Fatal("stored Illuminate waited for the stopped Edge writer", ctx.Err())

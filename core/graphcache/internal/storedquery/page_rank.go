@@ -207,7 +207,7 @@ func (r *Traversal[V]) pageRankMass(ctx context.Context, seed, headPrefix string
 	cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}
 	mass, err := traversal.PushPageRankWithWorkspace(ctx, seed, alpha, epsilon, r.budget, r.budget.MaxPushes, func(tail string, visit func(uint64) error) (traversal.Row[string], error) {
 		return r.readPageRankRow(ctx, tail, headPrefix, visit, &cache)
-	}, storedPushWorkspace(ctx, r.reservePushWork))
+	}, storedPushWorkspace(ctx, r.reserveWork))
 	if err == traversal.ErrRetainedStateLimit {
 		err = &storedTraversalBudgetError{storedTraversalVertices, r.budget.MaxPushes}
 	}
