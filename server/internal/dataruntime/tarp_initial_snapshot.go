@@ -15,6 +15,7 @@ import (
 )
 
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
+var errGraphSnapshotFloorBaseChanged = errors.New("GraphOnly Edge floor Snapshot base changed")
 
 type initialTarpGraphSnapshot struct {
 	at                   time.Time
@@ -36,6 +37,7 @@ type initialTarpGraphSnapshot struct {
 	supersedesAdds       bool
 	walOnlyAddRepairs    int
 	allowDescriptorReuse bool
+	recaptureFloorBase   bool
 	refusedRevision      uint64
 	searchIndexErr       error
 }
@@ -90,6 +92,13 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		return err
 	}
+	requiresFloorBase := i.recaptureFloorBase && i.allowDescriptorReuse && !i.supersedesAdds
+	if requiresFloorBase && !i.coldBase.CanRebuildSelectedProjection(view) {
+		if err := view.Close(); err != nil {
+			return err
+		}
+		return errGraphSnapshotFloorBaseChanged
+	}
 	empty, err := view.Rows().EmptyGraph(ctx)
 	eligible := empty
 	var cold *graphcache.ColdVertexSnapshotBase
@@ -126,6 +135,9 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	}
 	if err != nil || !eligible {
 		target.Abort()
+		if requiresFloorBase && (err == nil || err == graphstore.ErrGenerationChanged) {
+			return errGraphSnapshotFloorBaseChanged
+		}
 		if err != nil {
 			return err
 		}
@@ -266,6 +278,10 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
+	initial.recaptureFloorBase = source.EdgeFloorsOnly() &&
+		header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
+		header.GetNamespaceFormat() != "" && initial.coldBase != nil &&
+		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
 	if len(initial.pendingAdds) != 0 {
 		if initial.coldBase == nil {
 			return false, nil, publicationGapError()
@@ -284,6 +300,23 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		}
 	}
 	finish, err := s.beginSnapshotInstallChecked(ctx, source.Check, initial)
+	if errors.Is(err, errGraphSnapshotFloorBaseChanged) {
+		// Begin failed before replay and released both latches. Certify the
+		// current bounded seed on a new pin using the original sealed source.
+		if err := source.Check(); err != nil {
+			return false, nil, err
+		}
+		if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
+			return false, nil, err
+		}
+		if initial.coldBase == nil {
+			return false, nil, publicationGapError()
+		}
+		finish, err = s.beginSnapshotInstallChecked(ctx, source.Check, initial)
+		if errors.Is(err, errGraphSnapshotFloorBaseChanged) || errors.Is(err, errGraphSnapshotNeedsMerge) {
+			return false, nil, publicationGapError()
+		}
+	}
 	if errors.Is(err, errGraphSnapshotNeedsMerge) {
 		return false, nil, nil
 	}
