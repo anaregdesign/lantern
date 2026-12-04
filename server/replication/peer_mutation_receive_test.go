@@ -26,21 +26,33 @@ import (
 
 func TestPeerMutationReceiveBudget(t *testing.T) {
 	budget := &peerMutationReceiveBudget{limit: peerauth.MaxMembers * 2}
-	for range peerauth.MaxMembers {
+	for range peerauth.MaxMembers - 1 {
 		if !budget.reserve(1) {
 			t.Fatal("capacity denied a slot below the membership bound")
 		}
 	}
 	if budget.reserve(1) {
-		t.Fatal("admitted more active frames than signed members")
-	}
-	for range peerauth.MaxMembers {
-		budget.release(1)
+		t.Fatal("regular frame took the dense slot")
 	}
 	large := budget.limit + 1
-	if !budget.reserve(large) || budget.reserve(1) {
-		t.Fatal("a dense frame did not exclusively own the active budget")
+	if !budget.reserve(large) || budget.reserve(large) {
+		t.Fatal("dense frames did not get one slot while all regular slots were active")
 	}
+	requireActivePeerMutations(t, budget, peerauth.MaxMembers)
+	budget.release(1)
+	if !budget.reserve(1) {
+		t.Fatal("dense frame consumed regular capacity")
+	}
+	budget.release(large)
+	for range peerauth.MaxMembers - 1 {
+		budget.release(1)
+	}
+	requireActivePeerMutations(t, budget, 0)
+
+	if !budget.reserve(budget.limit) || budget.reserve(1) || !budget.reserve(large) {
+		t.Fatal("regular charge limit blocked dense admission or was bypassed")
+	}
+	budget.release(budget.limit)
 	budget.release(large)
 	requireActivePeerMutations(t, budget, 0)
 }

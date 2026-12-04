@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 )
 
 func graphPutEffectTestMutation(op *pb.MutationOp) *pb.Mutation {
@@ -118,6 +121,61 @@ func TestGraphPutEffectWALRoundTripPreservesReceiverDecision(t *testing.T) {
 				t.Fatalf("mismatched FileWAL HLC accepted: %v", err)
 			}
 		})
+	}
+}
+
+func TestGraphPutEffectWALForwardsOpaqueVertexBytes(t *testing.T) {
+	// These bytes resemble deeply nested protobuf groups. The declared
+	// Vertex bytes field owns the entire payload as an opaque value.
+	var payload []byte
+	for range 120 {
+		payload = protowire.AppendTag(payload, 456, protowire.StartGroupType)
+	}
+	for range 120 {
+		payload = protowire.AppendTag(payload, 456, protowire.EndGroupType)
+	}
+	vertex := &pb.Vertex{Key: keyspace.DataPrefix + "opaque", Value: &pb.Vertex_Bytes{Bytes: payload}}
+	m := graphPutEffectTestMutation(&pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{
+		ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
+			{Outcome: &pb.ReplicatedPutVertex_Live{Live: vertex}},
+		}},
+	}})
+	m.NamespaceFormat = keyspace.Version
+	outcomes := []graphcache.PutOutcome{graphcache.PutOutcomeAppliedAndLive}
+	envelope, err := newGraphPutEffectEnvelope(m, outcomes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := encodeReceiptWALUnion(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := decodeReceiptWALUnion(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := subscribeMutationFrame(selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := proto.Marshal(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received pb.SubscribeWithResumeResponse
+	if _, err := protoschema.CheckedBinaryWireDecodeCharge(wire, &received); err != nil {
+		t.Fatalf("peer admission rejected a certified opaque Vertex value: %v", err)
+	}
+	if err := proto.Unmarshal(wire, &received); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(received.GetMutation(), frame.GetMutation()) ||
+		!bytes.Equal(received.GetMutation().GetOp().GetReplicatedPutVertices().GetEntries()[0].GetLive().GetBytes(), payload) {
+		t.Fatal("peer decode changed the forwarded Vertex value")
+	}
+	vertex.ProtoReflect().SetUnknown(payload)
+	if _, err := newGraphPutEffectEnvelope(m, outcomes); !errors.Is(err, walwire.ErrInvalidRecord) {
+		t.Fatalf("producer admitted protobuf groups as unknown Vertex fields: %v", err)
 	}
 }
 

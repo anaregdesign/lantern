@@ -17,10 +17,11 @@ var errPeerMutationReceiveCapacity = errors.New("active peer mutation receive ca
 // peerMutationReceiveBudget covers decoded frames and their synchronous
 // consumers. Connect owns the raw and decompressed bytes before codec entry.
 type peerMutationReceiveBudget struct {
-	mu    sync.Mutex
-	limit int64
-	bytes int64
-	count int
+	mu           sync.Mutex
+	limit        int64
+	regularBytes int64
+	regularCount int
+	denseBytes   int64
 }
 
 func newPeerMutationReceiveBudget(frameBytes int) *peerMutationReceiveBudget {
@@ -39,21 +40,32 @@ func newPeerMutationReceiveBudget(frameBytes int) *peerMutationReceiveBudget {
 func (b *peerMutationReceiveBudget) reserve(charge int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// One structurally dense legal frame can use the entire owner. Acquiring
-	// its credits exclusively keeps that case separate from concurrent reads.
-	if b.count == peerauth.MaxMembers || b.count != 0 && charge > b.limit-b.bytes {
+	if charge > b.limit {
+		// Leave one slot for a dense frame even when regular frames keep
+		// the receiver busy. Dense frames still compete for a single slot.
+		if b.denseBytes != 0 {
+			return false
+		}
+		b.denseBytes = charge
+		return true
+	}
+	if b.regularCount == peerauth.MaxMembers-1 || charge > b.limit-b.regularBytes {
 		return false
 	}
-	b.bytes += charge
-	b.count++
+	b.regularBytes += charge
+	b.regularCount++
 	return true
 }
 
 func (b *peerMutationReceiveBudget) release(charge int64) {
 	b.mu.Lock()
-	b.bytes -= charge
-	b.count--
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	if charge > b.limit {
+		b.denseBytes = 0
+		return
+	}
+	b.regularBytes -= charge
+	b.regularCount--
 }
 
 // A codec belongs to one mutation Subscribe stream. Connect serializes its

@@ -65,8 +65,12 @@ func requireActivePeerMutations(t *testing.T, b *peerMutationReceiveBudget, coun
 	t.Helper()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.count != count || (b.bytes != 0) != (count != 0) {
-		t.Fatalf("active peer frames=%d logical bytes=%d, expected %d frames", b.count, b.bytes, count)
+	denseCount := 0
+	if b.denseBytes != 0 {
+		denseCount = 1
+	}
+	if b.regularCount+denseCount != count || (b.regularBytes != 0) != (b.regularCount != 0) {
+		t.Fatalf("active regular frames=%d regular bytes=%d dense bytes=%d, expected %d frames", b.regularCount, b.regularBytes, b.denseBytes, count)
 	}
 }
 
