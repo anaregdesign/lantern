@@ -2272,12 +2272,14 @@ func (w *incomingOnlyEdgeDelete) Delete(key []byte) {
 
 func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		want string
+		name   string
+		want   string
+		retain bool
 	}{
 		{name: "adjacent incidence"},
 		{name: "missing incoming", want: "retained Edge has no incoming row"},
 		{name: "endpoint descriptor drift", want: "terminal endpoint descriptor differs from the writer cut"},
+		{name: "live explicit zero-weight Source", retain: true},
 		{name: "protected Add owner"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2336,6 +2338,7 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 			var pending *StoredEdgeAddOwner[string, string]
 			pendingEdge := graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Tail}
 			id := ContribID{8}
+			explicit := graphstore.Source{HLC: hlc.Timestamp{WallNs: 4}, Expiration: now.Add(time.Minute)}
 			if tc.name == "protected Add owner" {
 				stage, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{{
 					Tail: pendingEdge.Tail, Head: pendingEdge.Head, ContribID: id, Weight: 3, NoEndpointCreation: true,
@@ -2378,6 +2381,8 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 						return rows.DeleteEdge(&incomingOnlyEdgeDelete{Writer: w}, gen, key)
 					case "endpoint descriptor drift":
 						return rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{Value: "tail", Expiration: now.Add(time.Minute)})
+					case "live explicit zero-weight Source":
+						return rows.ReplaceSource(w, gen, key, graphstore.SourceID{ContribID: id}, nil, &explicit)
 					default:
 						return putTestResetEdge(rows, w, gen, neighbor, graphstore.Edge{}, graphstore.Source{Weight: 4})
 					}
@@ -2395,6 +2400,10 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 				}
 				if graph.edges.bucket(key.Tail, key.Head) != before {
 					t.Fatal("refused terminal GC changed the applied bucket")
+				}
+			} else if tc.retain {
+				if err != nil || zero != 0 || dangling != 0 || more || graph.edges.bucket(key.Tail, key.Head) != before {
+					t.Fatalf("new explicit Source changed the structural cut: %d/%d/%t/%v", zero, dangling, more, err)
 				}
 			} else {
 				if err != nil || zero != 1 || dangling != 0 || more || graph.edges.bucket(key.Tail, key.Head) != nil {
@@ -2434,8 +2443,13 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 				t.Fatalf("old pin Source = %+v/%t/%v", got, found, err)
 			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{}); err != nil || found != (tc.want != "") {
+				if _, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{}); err != nil || found != (tc.want != "" || tc.retain) {
 					t.Fatalf("selected Source = %t/%v", found, err)
+				}
+				if tc.retain {
+					if got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: id}); err != nil || !found || !got.Equal(explicit) {
+						t.Fatalf("writer revalidation lost the live explicit Source: %+v/%t/%v", got, found, err)
+					}
 				}
 				if pending != nil {
 					if got, found, err := rows.GetSource(view.Snapshot, view.Generation, pendingEdge, graphstore.SourceID{ContribID: id}); err != nil || !found || got.Weight != 3 {

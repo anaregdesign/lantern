@@ -611,11 +611,11 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		}
 	}
 	if !known {
-		summary, err := c.storage.rows.SummarizeEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, now, nil)
+		var err error
+		zero, err = c.storage.rows.EdgeSourcesReclaimable(ctx, snap, gen, entry, now, retainDangling)
 		if err != nil {
 			return structuralEdgeLive, err
 		}
-		zero = summary.Reclaimable()
 	}
 	if zero {
 		return structuralEdgeZero, nil
