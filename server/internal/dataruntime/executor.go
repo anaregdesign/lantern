@@ -1588,7 +1588,10 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		outcomes, effects, resets, err := s.applyLocalGraphEdgePutsLocked(ctx, items, ts, admission)
+		if response, err := s.commitLocalStoredEdgePutsLocked(ctx, in, items, ts, admission); response != nil || err != nil {
+			return response, err
+		}
+		outcomes, effects, err := s.applyGraphFirstEdgePuts(ctx, items, ts, admission, true)
 		if err != nil {
 			return nil, writeError(err)
 		}
@@ -1597,7 +1600,7 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 			return nil, err
 		}
 		if mutation := replicatedPutEdgesMutation(in, outcomes, s.dataAuthorization); mutation != nil {
-			if err := s.publishLocalGraphPutLocked(mutation, ts, acceptedPutOutcomes(outcomes), effects, resets); err != nil {
+			if err := s.publishLocalGraphPutLocked(mutation, ts, acceptedPutOutcomes(outcomes), effects); err != nil {
 				return nil, err
 			}
 		}

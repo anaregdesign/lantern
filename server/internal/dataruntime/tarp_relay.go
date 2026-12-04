@@ -245,10 +245,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 		resetOwner = effect.ownedReset
 		staged = resetOwner
 	}
+	stagedReset, _ := staged.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
 	// A selected absence can remove Search documents and still contributes to
 	// the journal. It cannot introduce a document that requires admission.
 	_, appliedVertexAbsence := staged.(*graphcache.StoredVertexAbsence[string, *pb.Vertex])
-	stagedSearchAdmission := staged != nil && contributionDelete == nil && !appliedVertexAbsence && addOwner == nil && resetOwner == nil
+	// Both reset writers own only Edge and Source rows. Keep journal
+	// tracking, without borrowing the Search admission view for these writes.
+	stagedSearchAdmission := staged != nil && contributionDelete == nil && !appliedVertexAbsence && addOwner == nil && resetOwner == nil && stagedReset == nil
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
 		if edgeAdd.OverlapsStoredEdgeAddOwner() {
@@ -501,6 +504,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
 	}
 	if err == nil {
+		if stagedReset != nil && (len(keys.Contributions) != 0 || expectedD4.Contribution != publishedD4.Contribution) {
+			// The staged Reset holds the graph lock and owns no Contribution
+			// tombstones. Recovery must settle any unexpected witness change.
+			return nil, &tarp.OpError{Operation: "acknowledge Edge reset Contribution witness", Outcome: tarp.Committed, Err: graphstore.ErrInvalidRow}
+		}
 		if retiring {
 			r.reclaimPending.Store(new(byte))
 		}
@@ -521,8 +529,8 @@ func (r *tarpRelay) writeWithApplyWindow(
 			if ackErr != nil {
 				return nil, &tarp.OpError{Operation: "acknowledge Edge Add publication", Outcome: tarp.Committed, Err: ackErr}
 			}
-		case resetOwner != nil:
-			// The Edge floor acknowledgement below still needs this owner.
+		case resetOwner != nil || stagedReset != nil:
+			// The Edge acknowledgement below settles only the reset's rows.
 		case vertexWrite != nil:
 			owner := vertexWrite.owner
 			if owner.absence != nil {
@@ -571,6 +579,8 @@ func (r *tarpRelay) writeWithApplyWindow(
 			return nil, &tarp.OpError{Operation: "acknowledge Vertex tombstone publication", Outcome: tarp.Committed, Err: err}
 		}
 		switch {
+		case stagedReset != nil:
+			err = stagedReset.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge)
 		case resetOwner != nil:
 			err = r.graph.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge, resetOwner)
 		case contributionDelete != nil:
@@ -647,10 +657,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		return nil, err
 	}
-	// Only this fresh writer distinguishes a disproved preimage from an
+	// These fresh writers distinguish a disproved preimage from an
 	// unreadable one. Repair is ineligible when the prepared scope failed.
-	if _, peerDelete := staged.(*graphcache.PeerVertexDeleteTransaction[string, *pb.Vertex]); peerDelete &&
-		errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) && !errors.Is(err, tarp.ErrUnhealthy) &&
+	_, peerDelete := staged.(*graphcache.PeerVertexDeleteTransaction[string, *pb.Vertex])
+	if (peerDelete && errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) ||
+		stagedReset != nil && errors.Is(err, graphcache.ErrStoredEdgeResetPreimage)) && !errors.Is(err, tarp.ErrUnhealthy) &&
 		!errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
 		return nil, abort(err)
 	}

@@ -25,7 +25,7 @@ func (s *storageResidency[S, T]) hasPendingEdgeFloor(key EdgeKey[S]) bool {
 	return s.pendingEdgeFloors[key].owner != nil
 }
 
-func (s *storageResidency[S, T]) retainEdgeFloorEditLocked(key EdgeKey[S], owner *edgeFloorPublication, change edgeCausalOverlay) {
+func (s *storageResidency[S, T]) retainEdgeFloorEditLocked(key EdgeKey[S], owner *edgeFloorPublication, change edgeCausalOverlay, selected bool) {
 	old := s.pendingEdgeFloors[key]
 	if old.owner != nil && old.owner != owner {
 		panic("graphcache: accepted Edge floor overlaps a pending WAL owner")
@@ -40,7 +40,9 @@ func (s *storageResidency[S, T]) retainEdgeFloorEditLocked(key EdgeKey[S], owner
 		s.pendingEdgeFloors = make(map[EdgeKey[S]]pendingEdgeFloorEdit)
 	}
 	s.pendingEdgeFloors[key] = pendingEdgeFloorEdit{owner: owner, edgeCausalOverlay: change}
-	s.trackPendingEdgeDeadline(key, change, false)
+	if !selected {
+		s.trackPendingEdgeDeadline(key, change, false)
+	}
 }
 
 func (s *storageResidency[S, T]) releaseEdgeFloorEditLocked(key EdgeKey[S], committed bool) {

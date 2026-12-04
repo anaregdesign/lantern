@@ -13,79 +13,77 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// TryApplyStoredLocalEdgePuts applies distinct existing Edge resets on one
-// certified publication cut. A nil outcome declines before applying any item.
-func (c *GraphCache[S, T]) TryApplyStoredLocalEdgePuts(
+// BeginStoredLocalEdgePuts prepares distinct existing Edge resets. Nil
+// declines the whole request without changing the graph.
+func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, admission *WriteAdmission,
-) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
-	return c.tryApplyStoredSettledEdgePuts(ctx, items, stamp, true, admission)
+) (*EdgeResetTransaction[S, T], error) {
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission)
 }
 
-// TryApplyStoredPeerEdgePuts proves a peer's existing Edge resets on the
-// same committed cut. Peer replay keeps its own admission and equality rules.
-func (c *GraphCache[S, T]) TryApplyStoredPeerEdgePuts(
+// BeginStoredPeerEdgePuts prepares existing Edge resets under peer replay
+// rules. A supported batch with no accepted effects still has a transaction.
+func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
-) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
-	return c.tryApplyStoredSettledEdgePuts(ctx, items, stamp, false, nil)
+) (*EdgeResetTransaction[S, T], error) {
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil)
 }
 
-func (c *GraphCache[S, T]) tryApplyStoredSettledEdgePuts(
+func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
-) (StoredEdgeResetBatch[S, T], []PutOutcome, error) {
+) (*EdgeResetTransaction[S, T], error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	store := c.storage
 	if store == nil || store.expectedGeneration != 0 || store.graphSnapshotReplay {
-		return nil, nil, nil
+		c.mu.Unlock()
+		return nil, nil
 	}
 	durableHeaders := c.usesSettledUnprojectedEdgeHeadersLocked()
 	receipt := store.receiptVertexHeaders && store.topologyRequired && store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
 	if !durableHeaders && !receipt {
-		return nil, nil, nil
+		c.mu.Unlock()
+		return nil, nil
 	}
 	c.publicationGate.Lock()
-	defer c.publicationGate.Unlock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			c.releaseStagedEdges()
+		}
+	}()
 	hasMissingBucket := slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return c.edges.bucket(item.Tail, item.Head) == nil })
 	if durableHeaders && !hasMissingBucket || !durableHeaders && hasMissingBucket {
-		return nil, nil, nil
+		return nil, nil
 	}
 	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
-		return nil, nil, err
+		return nil, err
 	}
 	now := c.applicationTime()
-	// Receipt serving first adopts the existing-bucket live Reset. Terminal
-	// effects still use its established membership and publication owners.
-	if receipt && !durableHeaders && slices.ContainsFunc(items, func(item EdgeItem[S]) bool {
-		return putWriteAt(item.Expiration, item.CausalBarrier, now) != resetWrite
-	}) {
-		return nil, nil, view.Close()
-	}
 	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission)
 	if err := errors.Join(err, ctx.Err(), view.Close()); err != nil || outcomes == nil {
-		return nil, nil, err
-	}
-	if len(plans) == 0 {
-		return nil, outcomes, nil
+		return nil, err
 	}
 	unprojected := 0
+	var owners StoredEdgeResetBatch[S, T]
+	if len(plans) != 0 {
+		owners = make(StoredEdgeResetBatch[S, T], 0, len(plans))
+	}
 	for _, plan := range plans {
 		if plan.bucket == nil {
 			unprojected++
 		}
-	}
-	if err := c.checkUnprojectedEdgeRetirementsLocked(unprojected); err != nil {
-		return nil, nil, c.storage.fence(err)
-	}
-	owners := make(StoredEdgeResetBatch[S, T], 0, len(plans))
-	for _, plan := range plans {
-		c.applyStoredEdgeResetPlan(plan)
+		plan.reader.reset.cache = c
 		owners = append(owners, plan.reader.reset)
 	}
-	return owners, outcomes, nil
+	if err := c.checkUnprojectedEdgeRetirementsLocked(unprojected); err != nil {
+		return nil, c.storage.fence(err)
+	}
+	transferred = true
+	return &EdgeResetTransaction[S, T]{cache: c, plans: plans, outcomes: outcomes, owners: owners}, nil
 }
 
 type localStoredEdgePutAdmission struct {
@@ -369,13 +367,22 @@ func (c *GraphCache[S, T]) checkStoredProtectedEdgePutEndpoints(
 func checkStoredProtectedEdgeEndpointPreimage[S comparable, T any](
 	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key S, before storedEdgeEndpointBefore, checkPrimary bool,
 ) error {
+	err := verifyStoredProtectedEdgeEndpointPreimage(ctx, rows, view, key, before, checkPrimary)
+	if _, mismatch := err.(*storedWritePreimageMismatch); mismatch {
+		return &tarp.OpError{Operation: "stage protected Edge Put", Phase: "prepare", Outcome: tarp.NotApplied, Err: err}
+	}
+	return err
+}
+
+func verifyStoredProtectedEdgeEndpointPreimage[S comparable, T any](
+	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, key S, before storedEdgeEndpointBefore, checkPrimary bool,
+) error {
 	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 	if err != nil {
 		return err
 	}
 	if !before.matches(meta, present) {
-		return &tarp.OpError{Operation: "stage protected Edge Put", Phase: "prepare", Outcome: tarp.NotApplied,
-			Err: fmt.Errorf("%w: protected Edge Put endpoint changed", graphstore.ErrGenerationChanged)}
+		return &storedWritePreimageMismatch{cause: fmt.Errorf("%w: protected Edge Put endpoint changed", graphstore.ErrGenerationChanged)}
 	}
 	if before.receiptHeader != nil {
 		_, err = readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, key, before)

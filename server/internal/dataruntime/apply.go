@@ -338,62 +338,12 @@ func (s *Executor) applyOwnedMutationGraph(ctx context.Context, m *pb.Mutation) 
 		effect.addStorage = effects
 		return graphApplyResult{opName: name, walOp: effect}, nil
 
-	case *pb.MutationOp_PutEdge:
-		e := op.PutEdge.GetEdge()
-		if e == nil {
-			return graphApplyResult{}, nil
+	case *pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges:
+		name, items, err := replicatedEdgePutItems(m.GetOp())
+		if err != nil || name == "" {
+			return graphApplyResult{}, err
 		}
-		return s.applyReplicatedEdgePuts(ctx, m, []graphcache.EdgeItem[string]{{
-			NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
-			Tail:               e.GetTail(), Head: e.GetHead(), Weight: e.GetWeight(),
-			Expiration: prototime.Expiration(e.GetExpiration()),
-		}}, ts, "PutEdge")
-
-	case *pb.MutationOp_PutEdges:
-		// Batch-routed (#840): one lock cycle; rejected counts tombstone-
-		// fenced and LWW-lost items, matching the singular applied=false set.
-		in := op.PutEdges.GetEdges()
-		items := make([]graphcache.EdgeItem[string], 0, len(in))
-		for _, e := range in {
-			if e == nil {
-				continue
-			}
-			items = append(items, graphcache.EdgeItem[string]{
-				NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
-				Tail:               e.GetTail(),
-				Head:               e.GetHead(),
-				Weight:             e.GetWeight(),
-				Expiration:         prototime.Expiration(e.GetExpiration()),
-			})
-		}
-		return s.applyReplicatedEdgePuts(ctx, m, items, ts, "PutEdges")
-
-	case *pb.MutationOp_ReplicatedPutEdges:
-		entries := op.ReplicatedPutEdges.GetEntries()
-		items := make([]graphcache.EdgeItem[string], 0, len(entries))
-		for _, entry := range entries {
-			if entry == nil {
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: nil ReplicatedPutEdge entry"))
-			}
-			switch outcome := entry.GetOutcome().(type) {
-			case *pb.ReplicatedPutEdge_Live:
-				e := outcome.Live
-				if e == nil {
-					return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: nil ReplicatedPutEdge live payload"))
-				}
-				items = append(items, graphcache.EdgeItem[string]{NoEndpointCreation: m.GetOp().GetNoEndpointCreation(),
-					Tail: e.GetTail(), Head: e.GetHead(), Weight: e.GetWeight(), Expiration: prototime.Expiration(e.GetExpiration())})
-			case *pb.ReplicatedPutEdge_CausalBarrier:
-				barrier := outcome.CausalBarrier
-				if barrier == nil {
-					return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: nil ReplicatedPutEdge causal barrier"))
-				}
-				items = append(items, graphcache.EdgeItem[string]{NoEndpointCreation: m.GetOp().GetNoEndpointCreation(), Tail: barrier.GetTail(), Head: barrier.GetHead(), CausalBarrier: true})
-			default:
-				return graphApplyResult{}, connect.NewError(connect.CodeInternal, fmt.Errorf("replication: ReplicatedPutEdge entry has no outcome"))
-			}
-		}
-		return s.applyReplicatedEdgePuts(ctx, m, items, ts, "ReplicatedPutEdges")
+		return s.applyReplicatedEdgePuts(ctx, m, items, ts, name)
 
 	case *pb.MutationOp_DeleteEdge:
 		k := op.DeleteEdge

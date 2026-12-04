@@ -8,11 +8,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
-	"github.com/anaregdesign/tarp"
 )
 
 // commitReplicatedGraphOnlyVertex selects the shared staged owner on a
@@ -82,7 +80,7 @@ func (s *Executor) commitReplicatedGraphOnlyVertexPut(
 		return name, nil
 	}
 
-	if !canRetainPeerVertexWAL(disposition, err) {
+	if !canRetainStagedGraphWAL(disposition, err) {
 		return "", publicationRPCError(err, disposition)
 	}
 
@@ -146,7 +144,7 @@ func (s *Executor) commitReplicatedGraphOnlyVertexDelete(
 	if disposition == publicationPublished {
 		return name, nil
 	}
-	if !canRetainPeerVertexWAL(disposition, err) {
+	if !canRetainStagedGraphWAL(disposition, err) {
 		return "", publicationRPCError(err, disposition)
 	}
 
@@ -164,11 +162,4 @@ func (s *Executor) commitReplicatedGraphOnlyVertexDelete(
 	pending.applied, pending.opName, pending.walOp = true, name, effect
 	s.markGraphWALPublicationFault(pending, err)
 	return "", publicationRPCError(err, disposition)
-}
-
-func canRetainPeerVertexWAL(disposition publicationDisposition, err error) bool {
-	var definite *mutationlog.DefiniteWALAbort
-	return disposition == publicationNotApplied && errors.As(err, &definite) &&
-		!errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) && !errors.Is(err, graphstore.ErrRowRunScratchBudget) &&
-		!errors.Is(err, tarp.ErrTooLarge) && diskSearchWriteRejection(err) == nil
 }

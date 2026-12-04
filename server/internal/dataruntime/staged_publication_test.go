@@ -104,6 +104,92 @@ func TestStagedPublicationRecoveryClassification(t *testing.T) {
 	}
 }
 
+func TestNativeStagedEdgeResetReopensAfterInterruptedSelection(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt, s := openNamespacedStoredPrefixRuntime(t, dir)
+	if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "a", Head: keyspace.DataPrefix + "b"}
+	interrupt := errors.New("interrupt Edge Reset after Tarp selection")
+	var original []byte
+	func() {
+		defer func() {
+			if got := recover(); got != interrupt {
+				t.Fatalf("publication panic = %v, want %v", got, interrupt)
+			}
+		}()
+		gate := s.lockPublicationGate("test_interrupted_edge_reset", false)
+		defer gate.Unlock()
+		if err := s.prepareLocalMutationLocked(); err != nil {
+			t.Fatal(err)
+		}
+		stamp := s.clock.Now()
+		publication := stagedPublication{service: s}
+		defer publication.leave()
+		if err := publication.enterOrigin(ctx); err != nil {
+			t.Fatal(err)
+		}
+		stage, err := rt.graph.BeginStoredLocalEdgePuts(ctx, []graphcache.EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 7}}, stamp, nil)
+		if err != nil || stage == nil {
+			t.Fatalf("staged Edge Reset = %v, %v", stage, err)
+		}
+		publication.graph = stage
+		outcomes := stage.Result()
+		op := replicatedPutEdgesMutation([]*pb.Edge{{Tail: key.Tail, Head: key.Head, Weight: 7}}, outcomes)
+		if op == nil {
+			t.Fatalf("Edge Reset outcomes = %v", outcomes)
+		}
+		effect, err := newGraphPutEffectEnvelope(s.newLocalMutationLocked(op, stamp), acceptedPutOutcomes(outcomes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, err = encodeRelayRecord(effect, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication.applyWindow = func(_, _ uint64, active bool) {
+			if !active && db.CommittedRevision() == old.Revision+1 {
+				panic(interrupt)
+			}
+		}
+		retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp)
+		t.Fatalf("interrupted Edge Reset returned %t, %v", retained, err)
+	}()
+	if !s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.LocalSeq(rt.NodeID()) != 1 {
+		t.Fatal("interrupted Edge Reset acknowledged Origin or was retained for append-only repair")
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{}); err != nil || !found || source.Weight != 2 {
+		t.Fatalf("old pin Source = %v, %t, %v", source, found, err)
+	}
+	if err := errors.Join(old.Close(), rt.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, service := openNamespacedStoredPrefixRuntime(t, dir)
+	edge, err := service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"})
+	if err != nil || edge.GetEdge().GetWeight() != 7 || service.LocalSeq(reopened.NodeID()) != 2 {
+		t.Fatalf("reopened Edge Reset = %v, %v", edge, err)
+	}
+	entries := mustRetainedPayloads(t, reopened.log)
+	if len(entries) != 2 {
+		t.Fatalf("reopened Relay count = %d", len(entries))
+	}
+	actual, err := encodeRelayRecord(entries[1].Op, 0)
+	if err != nil || !bytes.Equal(original, actual) {
+		t.Fatalf("reopened Relay changed the original Edge Reset: %v", err)
+	}
+}
+
 func TestNativeStagedGraphPublicationReopensAfterInterruptedRelease(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	rt := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)

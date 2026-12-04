@@ -111,8 +111,9 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	}
 
 	now = endpoint.Expiration
-	if owners, outcomes, err := graph.TryApplyStoredLocalEdgePuts(ctx, []EdgeItem[string]{items[3]}, stamp(5), nil); err != nil || owners != nil || outcomes != nil {
-		t.Fatalf("implicit endpoint write did not use the ordinary owner: %v/%v/%v", owners, outcomes, err)
+	if tx, err := graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{items[3]}, stamp(5), nil); err != nil || tx != nil {
+		tx.Abort()
+		t.Fatalf("implicit endpoint write did not use the ordinary owner: %v/%v", tx, err)
 	}
 	outcomes, effects, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, stamp(5), nil, true)
 	want := []PutOutcome{
