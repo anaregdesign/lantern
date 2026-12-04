@@ -211,8 +211,9 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 			after.originWitness() != before.originWitness() || !rt.tarp.acknowledgesOrigins(after) {
 			t.Fatalf("trimmed relay = %+v/%v", after, err)
 		}
-		if _, err := view.Snapshot.Get(tarpEntryKey(view.Generation, 1)); !errors.Is(err, tarp.ErrNotFound) {
-			t.Fatalf("evicted relay record is still selected: %v", err)
+		physicalFirst, err := readRelayPhysicalFirst(ctx, view.Snapshot, view.Generation, after.first)
+		if err != nil || physicalFirst != 1 {
+			t.Fatalf("reopen did physical cleanup before readiness: %d/%v", physicalFirst, err)
 		}
 		for seq := after.first; seq <= after.last; seq++ {
 			prior, err := old.Snapshot.Get(tarpEntryKey(old.Generation, seq))
@@ -242,6 +243,17 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rt.ActivatePublicReceipts(s, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reclaimRelayMaintenanceTurn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if _, err := view.Snapshot.Get(tarpEntryKey(view.Generation, 1)); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("scheduled maintenance did not reclaim the obsolete row: %v", err)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s.CommittedOriginStates(ctx); err != nil || !slices.Equal(got, origins) {

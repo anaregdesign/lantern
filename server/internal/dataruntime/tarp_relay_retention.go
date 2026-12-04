@@ -47,34 +47,59 @@ func stageRelayReclaim(gen uint64, batch graphstore.Writer, physicalFirst, prior
 	for seq := physicalFirst; seq < through; seq++ {
 		batch.Delete(tarpEntryKey(gen, seq))
 	}
-	key := tarpServiceKey(gen, tarpRelayRetiring)
 	if through < first {
-		batch.Put(key, binary.BigEndian.AppendUint64(nil, through))
+		markRelayRetirement(gen, batch, through)
 	} else if physicalFirst < priorFirst {
-		batch.Delete(key)
+		batch.Delete(tarpServiceKey(gen, tarpRelayRetiring))
 	}
 	return through < first
 }
 
+func markRelayRetirement(gen uint64, batch graphstore.Writer, physicalFirst uint64) {
+	batch.Put(tarpServiceKey(gen, tarpRelayRetiring), binary.BigEndian.AppendUint64(nil, physicalFirst))
+}
+
 // Startup installs the exact suffix already validated into the private Log.
 // Only tighten the previously selected floor; a loose configuration never
-// resurrects records awaiting physical reclamation.
-func (r *tarpRelay) trimRelay(ctx context.Context, log *mutationlog.Log) error {
+// resurrects obsolete rows. Physical cleanup is owned by serving maintenance.
+func (r *tarpRelay) selectStartupRelayRetention(ctx context.Context, log *mutationlog.Log) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	first, ok := log.FirstSeq()
 	if !ok {
 		first = 1
 	}
-	for {
-		more, err := r.reclaimRelayTurn(ctx, first)
-		if err != nil || !more {
+	if first == r.startupFirst {
+		return nil
+	}
+	tip, _ := log.LastSeq()
+	err := r.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := r.readCut(snap, gen)
+		if err != nil {
 			return err
 		}
+		if cut.first != r.startupFirst || first <= cut.first || cut.last != tip || first-1 > cut.last {
+			return errors.New("recovered relay suffix differs from durable Tarp cut")
+		}
+		physicalFirst, err := readRelayPhysicalFirst(ctx, snap, gen, cut.first)
+		if err != nil {
+			return err
+		}
+		cut.first = first
+		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
+		markRelayRetirement(gen, batch, physicalFirst)
+		return ctx.Err()
+	})
+	if err == nil {
+		r.reclaimPending.Store(new(byte))
 	}
+	return err
 }
 
-// A nonzero first belongs to the private startup handoff. Serving maintenance
-// only reclaims already retired rows and leaves the public cut unchanged.
-func (r *tarpRelay) reclaimRelayTurn(ctx context.Context, first uint64) (more bool, err error) {
+// Serving maintenance only reclaims already retired rows and leaves the
+// logical cut unchanged.
+func (r *tarpRelay) reclaimRelayTurn(ctx context.Context) (more bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -83,32 +108,30 @@ func (r *tarpRelay) reclaimRelayTurn(ctx context.Context, first uint64) (more bo
 		if err != nil {
 			return err
 		}
-		if first != 0 && (first < cut.first || first-1 > cut.last) {
-			return errors.New("recovered relay suffix differs from durable Tarp cut")
-		}
 		physicalFirst, err := readRelayPhysicalFirst(ctx, snap, gen, cut.first)
 		if err != nil {
 			return err
 		}
-		priorFirst := cut.first
-		if first != 0 && first > cut.first {
-			cut.first = first
-			batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
-		}
-		more = stageRelayReclaim(gen, batch, physicalFirst, priorFirst, cut.first, relayReclaimPerTurn)
+		more = stageRelayReclaim(gen, batch, physicalFirst, cut.first, cut.first, relayReclaimPerTurn)
 		return ctx.Err()
 	})
 	return more, err
 }
 
 func (s *Executor) reclaimRelayMaintenanceTurn(ctx context.Context) error {
-	if !s.replicationCutMu.TryRLock() {
+	relay := s.runtime.tarp
+	hint := relay.reclaimPending.Load()
+	if hint == nil || !s.replicationCutMu.TryRLock() {
 		return nil
 	}
 	defer s.replicationCutMu.RUnlock()
 	if s.runtime.closed.Load() || s.publicGraphFaultLocked() || s.snapshotInstallFaulted {
 		return nil
 	}
-	_, err := s.runtime.tarp.reclaimRelayTurn(ctx, 0)
+	more, err := relay.reclaimRelayTurn(ctx)
+	if err == nil && !more {
+		// Keep a notification that raced this cut and may name new debt.
+		relay.reclaimPending.CompareAndSwap(hint, nil)
+	}
 	return err
 }

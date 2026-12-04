@@ -405,9 +405,9 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}
-	// Relay eviction also advances the application revision. Keep it after
+	// A tighter relay suffix also advances the application revision. Keep it after
 	// the private Graph recovery and certification above.
-	if err = rt.tarp.trimRelay(ctx, rt.log); err != nil {
+	if err = rt.tarp.selectStartupRelayRetention(ctx, rt.log); err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
 	ready = true

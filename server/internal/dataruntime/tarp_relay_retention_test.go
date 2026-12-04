@@ -63,7 +63,7 @@ func TestTarpRelayByteRetentionTightensBeforeReadiness(t *testing.T) {
 	rt, s = openByteBoundRelayGraph(t, dir, opts)
 	after := readTestRelayRetention(t, rt)
 	first, _ := rt.log.FirstSeq()
-	if after.cut.first != 2 || first != after.cut.first || after.physicalFirst != after.cut.first ||
+	if after.cut.first != 2 || first != after.cut.first || after.physicalFirst != before.physicalFirst ||
 		after.cut.last != before.cut.last || after.cut.digest != before.cut.digest ||
 		after.cut.originWitness() != before.cut.originWitness() || assertPublishedRelayStorageBytes(t, rt) > opts.RetainedStorageByteLimit {
 		t.Fatalf("reopened with tightened retention = %+v, ring first %d", after, first)
@@ -71,6 +71,13 @@ func TestTarpRelayByteRetentionTightensBeforeReadiness(t *testing.T) {
 	origin, err := s.CommittedOriginSequence(ctx, rt.NodeID())
 	if err != nil || origin != 4 {
 		t.Fatalf("reopen changed the accepted Origin sequence: %d/%v", origin, err)
+	}
+	if err := s.reclaimRelayMaintenanceTurn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	drained := readTestRelayRetention(t, rt)
+	if drained.physicalFirst != first || drained.cut != after.cut {
+		t.Fatalf("scheduled cleanup changed the tightened logical cut: %+v", drained)
 	}
 }
 
@@ -206,13 +213,29 @@ func TestTarpRelayByteRetentionPreservesPinnedHistoryAndExactReplay(t *testing.T
 				rt, s = openByteBoundRelayGraph(t, dir, opts)
 			}
 			reopened := readTestRelayRetention(t, rt)
-			if reopened.cut != after.cut || reopened.physicalFirst != first || assertPublishedRelayStorageBytes(t, rt) != charge {
+			expectedPhysical := first
+			if receipt {
+				expectedPhysical = after.physicalFirst
+			}
+			if reopened.cut != after.cut || reopened.physicalFirst != expectedPhysical || assertPublishedRelayStorageBytes(t, rt) != charge {
 				t.Fatalf("count-only reopen changed the selected suffix: %+v", reopened)
 			}
 			if receipt {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				if err := s.reclaimRelayMaintenanceTurn(canceled); !errors.Is(err, context.Canceled) || readTestRelayRetention(t, rt) != reopened {
+					t.Fatalf("interrupted idle cleanup moved its debt: %v", err)
+				}
 				got, err := s.Public().PutVertices(ctx, original)
 				if err != nil || !proto.Equal(got, originalResult) {
 					t.Fatalf("original Receipt after byte eviction = %v/%v", got, err)
+				}
+				if err := s.reclaimRelayMaintenanceTurn(ctx); err != nil {
+					t.Fatal(err)
+				}
+				drained := readTestRelayRetention(t, rt)
+				if drained.physicalFirst != first || drained.cut != after.cut || rt.tarp.reclaimPending.Load() != nil {
+					t.Fatalf("count-only resumed maintenance lost its exact debt: %+v", drained)
 				}
 			}
 			got, err := s.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "value"})

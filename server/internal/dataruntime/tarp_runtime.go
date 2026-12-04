@@ -47,9 +47,9 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	if err = graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
-	// Trimming application records advances the selected revision without
-	// changing the certified Graph. Finish the private Graph handoff first.
-	if err = r.tarp.trimRelay(ctx, r.log); err != nil {
+	// Selecting tighter relay retention advances the application revision
+	// without changing the certified Graph. Finish the Graph handoff first.
+	if err = r.tarp.selectStartupRelayRetention(ctx, r.log); err != nil {
 		return nil, errors.Join(err, r.log.Close())
 	}
 	ready = true
@@ -110,6 +110,10 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	acknowledged := tarpAcknowledgedOrigins{tarpOriginWitness: resumed.cut.originWitness(), localSeq: resumed.localSeq}
 	relay.acknowledgedOrigins.Store(&acknowledged)
+	relay.startupFirst = resumed.cut.first
+	if resumed.retiring {
+		relay.reclaimPending.Store(new(byte))
+	}
 	rt, err := newGraphRuntime(graph, log, clock, namespace)
 	if err != nil {
 		return nil, errors.Join(err, log.Close())
@@ -224,6 +228,7 @@ type tarpRelayStartup struct {
 	origins  *originStateTracker
 	recovery *originRecoveryImage
 	localSeq uint64
+	retiring bool
 }
 
 // resume always validates before enabling writes. A changed replay capacity
@@ -316,6 +321,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	if err != nil {
 		return tarpRelayStartup{}, err
 	}
+	restored.retiring = physicalFirst < cut.first
 	scanRelay := func(add func([]byte) error) error {
 		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
 		pos := physicalFirst - 1

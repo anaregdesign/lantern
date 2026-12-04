@@ -35,6 +35,7 @@ const (
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
 	ordinaryReplay      *mutationlog.ReplayBudget
+	reclaimPending      atomic.Pointer[byte]
 	relayDeliveryBudget *relayDeliveryBudget
 	publicLiveQueues    *mutationlog.LiveQueueBudget
 	peerLiveQueues      *mutationlog.LiveQueueBudget
@@ -55,6 +56,7 @@ type tarpRelay struct {
 	namespace           string
 	capacity            uint64
 	retainedByteLimit   uint64
+	startupFirst        uint64
 }
 
 type tarpRelayCut struct {
@@ -352,6 +354,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 	var nextOrigins tarpAcknowledgedOrigins
 	var publication [sha256.Size]byte
 	var publicationReady bool
+	var retiring bool
 	var admissionIndex *search.DiskIndex
 	var admissionView *search.DiskAdmission
 	defer func() {
@@ -478,7 +481,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 		cut.digest = publication
 		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: rowBytes}
 		cut.last = entry.Seq
-		stageRelayReclaim(gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		retiring = stageRelayReclaim(gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
 		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
@@ -494,6 +497,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
 	}
 	if err == nil {
+		if retiring {
+			r.reclaimPending.Store(new(byte))
+		}
 		var vertexSettlement interface {
 			StorageVerticesSettled(context.Context, []string) error
 		}

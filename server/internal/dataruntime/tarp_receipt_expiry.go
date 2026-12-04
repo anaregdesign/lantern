@@ -184,10 +184,8 @@ func (r *ServingRuntime) StartStorageMaintenance() {
 		if err := executor.reclaimSearchMaintenanceTurn(ctx); err != nil && ctx.Err() == nil && !r.closed.Load() {
 			slog.Default().WarnContext(ctx, "reclaim obsolete Tarp Search journal", "error", err)
 		}
-		if r.tarp.retainedByteLimit != 0 {
-			if err := executor.reclaimRelayMaintenanceTurn(ctx); err != nil && ctx.Err() == nil && !r.closed.Load() {
-				slog.Default().WarnContext(ctx, "reclaim retired Tarp relay", "error", err)
-			}
+		if err := executor.reclaimRelayMaintenanceTurn(ctx); err != nil && ctx.Err() == nil && !r.closed.Load() {
+			slog.Default().WarnContext(ctx, "reclaim retired Tarp relay", "error", err)
 		}
 		if r.receipt != nil {
 			if err := executor.pruneReceiptMaintenanceTurn(ctx); err != nil && ctx.Err() == nil && !r.closed.Load() {
