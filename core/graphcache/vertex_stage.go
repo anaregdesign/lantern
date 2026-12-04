@@ -321,6 +321,11 @@ func (s *stagedVertexMutation[S, T]) applyStoredAbsenceLocked(owner *StoredVerte
 		return err
 	}
 	s.absence = owner
+	s.applyPreparedFloorFreeVertexDeleteLocked(owner)
+	return nil
+}
+
+func (s *stagedVertexMutation[S, T]) applyPreparedFloorFreeVertexDeleteLocked(owner *StoredVertexAbsence[S, T]) {
 	s.applyLocked(func() {
 		c := s.cache
 		for _, key := range s.keys {
@@ -332,7 +337,6 @@ func (s *stagedVertexMutation[S, T]) applyStoredAbsenceLocked(owner *StoredVerte
 			c.releaseVertexBarrierPreimageLocked()
 		}
 	})
-	return nil
 }
 
 func (s *stagedVertexMutation[S, T]) upsertVertexLocked(

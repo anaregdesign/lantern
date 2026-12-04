@@ -41,17 +41,17 @@ func RestoreGraphStoreOnStartupWithBudgets(ctx context.Context, target string, e
 		return err
 	}
 	b := &Backupper{cfg: cfg, fs: newReceiptBackupFS()}
-	points, err := b.graphPoints(ctx)
+	latest, err := b.latestGraphPoint(ctx)
 	if err != nil {
 		return err
 	}
-	if len(points) == 0 {
+	if latest.id == 0 {
 		if cfg.RestoreRequired {
 			return errors.New("backup: no private graph storage recovery point")
 		}
 		return nil
 	}
-	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, points[0].name), target, cfg.InstanceID, points[0].id, cfg.NamespaceFormat, expected, [32]byte{}, budgets)
+	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, latest.name), target, cfg.InstanceID, latest.id, cfg.NamespaceFormat, expected, [32]byte{}, budgets)
 }
 
 // RestoreGraphStore restores an explicitly chosen private point into a new

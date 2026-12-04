@@ -21,6 +21,102 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	graph := runtime.GraphStore()
+	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	const key = "docs:pinned"
+	put := func(text string) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: key, Value: &pb.Vertex_String_{String_: text},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("original")
+	old, err := graph.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	put("current")
+	if err := runtime.tarp.ensureTarpSearchSource(ctx); err != nil {
+		t.Fatal(err)
+	}
+	readBuildInput := func(t *testing.T) tarpDiskSearchInput {
+		t.Helper()
+		view, err := graph.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		input, err := captureTarpDiskSearchInput(ctx, view, "vertices", "build-release/v1", time.Now(), func(_ string, vertex *pb.Vertex) search.Document {
+			return search.Text(vertex.GetString_())
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return input
+	}
+	requireOnlyOldView := func(t *testing.T, input tarpDiskSearchInput) {
+		t.Helper()
+		if pins := graph.StorageObservation().GraphReadViews; pins != 1 {
+			t.Fatalf("retained %d Graph read views, want just the independent reader", pins)
+		}
+		vertex, found, err := input.rows.GetVertex(old.Snapshot, old.Generation, key)
+		if err != nil || !found || vertex.Value.GetString_() != "original" {
+			t.Fatalf("independent reader lost the original row: %+v, %t, %v", vertex, found, err)
+		}
+	}
+	analyzer := search.NewScriptAwareAnalyzer()
+	t.Run("before derived verification", func(t *testing.T) {
+		input := readBuildInput(t)
+		documents := input.buildDocuments(ctx)
+		visited := false
+		err := search.BuildDiskBase(ctx, derived, 1, input.source, func(yield func(search.DiskDocument, error) bool) {
+			documents(func(document search.DiskDocument, err error) bool {
+				visited = true
+				if pins := graph.StorageObservation().GraphReadViews; pins != 2 {
+					t.Fatalf("consuming a borrowed document with %d Graph read views", pins)
+				}
+				return yield(document, err)
+			})
+			// BuildDiskBase still has to flush, construct terms, and verify the
+			// derived base once its document iterator returns to it.
+			requireOnlyOldView(t, input)
+		}, analyzer)
+		if err != nil || !visited {
+			t.Fatalf("build completed with document visited=%t, err=%v", visited, err)
+		}
+		if _, err := search.OpenDiskIndex(ctx, derived, 1, input.source, analyzer, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("stopped document iteration", func(t *testing.T) {
+		input := readBuildInput(t)
+		for _, err := range input.buildDocuments(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		requireOnlyOldView(t, input)
+	})
+	t.Run("failure before documents", func(t *testing.T) {
+		input := readBuildInput(t)
+		if err := input.build(ctx, derived, 1, analyzer); !errors.Is(err, search.ErrDiskIndex) {
+			t.Fatalf("reusing the existing base ID = %v", err)
+		}
+		requireOnlyOldView(t, input)
+	})
+}
+
 func TestTarpDiskSearchPublicationWaitIgnoresMutationAdmission(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()

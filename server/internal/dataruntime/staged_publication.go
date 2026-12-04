@@ -20,7 +20,8 @@ import (
 // stagedPublication holds the service's publication gates from origin
 // admission through WAL and visibility release. It unwinds the graph, Search
 // and Store stages under the gates and fences a panic during publication.
-// Graph-first writes and SystemMetadata use their own publication ordering.
+// Graph-first writes without a prepared writer and SystemMetadata use
+// their own publication ordering.
 type stagedPublication struct {
 	service       *Executor
 	applyWindow   graphstore.RowApplyWindow
@@ -35,6 +36,8 @@ type stagedPublication struct {
 	origin        hlc.NodeID
 	seq           uint64
 	peerFloor     hlc.Timestamp
+
+	requireExactVertexRepair bool
 }
 
 // Peer apply already owns replicationCutMu across its contiguous drain.
@@ -267,10 +270,6 @@ func (p *stagedPublication) recordResults(results [][]byte, reductions []bool) (
 	return rows, nil
 }
 
-// commit releases already-staged visibility after ring/sequence installation,
-// while Log.mu still excludes log readers. Store -> Graph -> origin release
-// precedes dispatcher backpressure; the executor publication gates remain held.
-// releaseGraph must only release a successfully staged graph transaction.
 func (p *stagedPublication) commit(
 	op mutationlog.MutationOp,
 	ts hlc.Timestamp,
@@ -279,16 +278,32 @@ func (p *stagedPublication) commit(
 	origin *originRowStage,
 	rows graphcache.StorageRowWriter[string, *pb.Vertex],
 ) error {
-	p.attempted = true
+	disposition, err := p.commitDisposition(op, ts, store, releaseGraph, origin, rows)
+	return publicationRPCError(err, disposition)
+}
+
+// commitDisposition releases already-staged visibility after ring/sequence installation,
+// while Log.mu still excludes log readers. Store -> Graph -> origin release
+// precedes dispatcher backpressure; the executor publication gates remain held.
+// releaseGraph must only release a successfully staged graph transaction.
+func (p *stagedPublication) commitDisposition(
+	op mutationlog.MutationOp,
+	ts hlc.Timestamp,
+	store *mutationreceipt.Tx,
+	releaseGraph func(),
+	origin *originRowStage,
+	rows graphcache.StorageRowWriter[string, *pb.Vertex],
+) (publicationDisposition, error) {
 	release := func(mutationlog.Entry) {
 		if store != nil {
 			store.Commit()
 		}
-		releaseGraph()
+		if releaseGraph != nil {
+			releaseGraph()
+		}
 		origin.Commit()
 	}
-	disposition, err := p.service.commitStagedMutationLocked(op, ts, rows, p.applyWindow, p.scratchBytes, release)
-	return publicationRPCError(err, disposition)
+	return p.commitStagedMutationLocked(op, ts, rows, release)
 }
 
 // commitStagedMutationLocked is the shared physical commit boundary for
@@ -297,33 +312,31 @@ func (p *stagedPublication) commit(
 // adapter stages all physical families against one writer cut. The callback
 // releases already-staged application state only after the log installs the
 // matching entry. The caller retains its publication gate through return.
-func (s *Executor) commitStagedMutationLocked(
+func (p *stagedPublication) commitStagedMutationLocked(
 	op mutationlog.MutationOp, ts hlc.Timestamp,
-	rows graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, scratchBytes uint64,
+	rows graphcache.StorageRowWriter[string, *pb.Vertex],
 	release func(mutationlog.Entry),
 ) (publicationDisposition, error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			s.markReceiptCommitFaultLocked()
-			panic(recovered)
-		}
-	}()
+	s := p.service
+	defer p.failClosedOnPanic()
 	var err error
 	if s.runtime == nil || s.runtime.tarp == nil {
+		p.attempted = true
 		_, err = s.log.CommitWithPostRingPublication(op, ts, release)
 	} else {
 		relay := s.runtime.tarp
 		attempt, openErr := s.beginNativeOriginWALAttempt(context.Background(), op)
 		if openErr != nil {
-			return classifyPublication(openErr), openErr
+			return publicationNotApplied, openErr
 		}
 		defer func() { attempt.finish(err) }()
 		write := func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 			if wal != relay || rows == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return relay.writeWithApplyWindow(entry, rows, window, &attempt.prepared, scratchBytes, plan)
+			return relay.writeWithApplyWindow(entry, rows, p.applyWindow, &attempt.prepared, p.scratchBytes, plan)
 		}
+		p.attempted = true
 		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))
 	}
 	disposition := classifyPublication(err)
@@ -370,6 +383,8 @@ func stagedPublicationRequiresRecovery(err error) bool {
 	return classifyPublication(err).requiresRecovery()
 }
 
+var errMutationOriginGap = errors.New("mutation origin is not contiguous")
+
 // Only a proven nonexecution can report a capacity or admission rejection.
 // An uncertain WAL result and a failed post-WAL publication both fence the
 // runtime and report Unavailable, irrespective of any nested sentinel.
@@ -402,7 +417,7 @@ type stagedGraph interface {
 func (s *Executor) stagePublicationOrigin(ctx context.Context, id hlc.NodeID, seq uint64, ts hlc.Timestamp) (*originRowStage, error) {
 	native := s.runtime != nil && s.runtime.tarp != nil
 	refused := func() error {
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("could not stage contiguous origin %x seq %d", id, seq))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x seq %d", errMutationOriginGap, id, seq))
 	}
 	if native {
 		if err := ctx.Err(); err != nil {
@@ -435,19 +450,28 @@ func (p *stagedPublication) publishGraph(ctx context.Context, effect interface{ 
 // publishStagedGraph owns Origin admission through the physical commit. A
 // stage with deferred apply only changes its projection after that admission.
 func (p *stagedPublication) publishStagedGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex], apply, release func()) error {
-	m := effect.GraphMutation()
+	disposition, err := p.commitGraph(ctx, effect, effect.GraphMutation(), ts, writer, apply, release)
+	if !p.attempted {
+		return err
+	}
+	return publicationRPCError(err, disposition)
+}
+
+// commitGraph is also used by original-owner repair. Its caller decides how
+// to handle a definite refusal, with the raw WAL evidence still available.
+func (p *stagedPublication) commitGraph(ctx context.Context, effect mutationlog.MutationOp, m *pb.Mutation, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex], apply, release func()) (publicationDisposition, error) {
 	origin, err := p.service.stagePublicationOrigin(ctx, hlc.NodeID(m.GetOrigin()), m.GetSeq(), ts)
 	if err != nil {
-		return err
+		return publicationNotApplied, err
 	}
 	defer origin.Abort()
 	if err := ctx.Err(); err != nil {
-		return rpcwire.ContextError(err)
+		return publicationNotApplied, rpcwire.ContextError(err)
 	}
 	if apply != nil {
 		apply()
 	}
-	return p.commit(effect, ts, nil, release, origin, writer)
+	return p.commitDisposition(effect, ts, nil, release, origin, writer)
 }
 
 func (p *stagedPublication) publishLocalGraph(ctx context.Context, effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {

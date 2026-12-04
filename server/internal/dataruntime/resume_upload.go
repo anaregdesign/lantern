@@ -208,11 +208,20 @@ func validResumeUploadChunk(rows []byte, maxBytes int) bool {
 // Check revalidates the original request. A new admission, even for the same
 // workload, cannot claim this upload.
 func (u *StagedResumeUpload) Check(ctx context.Context) error {
+	if u.spool != nil {
+		return u.checkRequestOwner(ctx)
+	}
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	if u.spool == nil {
-		return connect.NewError(connect.CodeUnavailable, errors.New("resume upload has been released"))
+	return connect.NewError(connect.CodeUnavailable, errors.New("resume upload has been released"))
+}
+
+// checkRequestOwner also applies after delivery has released the spool and
+// kept only the ahead position proved for this request.
+func (u *StagedResumeUpload) checkRequestOwner(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return rpcwire.ContextError(err)
 	}
 	if admitted, _ := peerauth.AdmissionFromContext(ctx); admitted != u.admission {
 		return connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership)

@@ -1,9 +1,11 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -19,10 +21,80 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestVertexPutIntentDigestCanonicalVectors(t *testing.T) {
+	// These digests also pass against the original contiguous canonical encoder.
+	for _, tc := range []struct {
+		name     string
+		vertex   *pb.Vertex
+		ifAbsent bool
+		want     string
+	}{
+		{name: "unset", want: "a7f2bee72c7f88a84b9b62ccaf1d505470aeba3ca67043a62014bc8e5e03239f"},
+		{name: "float64 NaN", vertex: &pb.Vertex{Value: &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000042)}},
+			want: "47972fcaa0983098e236ea9625156565e279fa3fe904fcc83726a08f5012d617"},
+		{name: "float32 NaN", vertex: &pb.Vertex{Value: &pb.Vertex_Float32{Float32: math.Float32frombits(0xffc00042)}},
+			want: "ba973269b0da09e40dca337a8fe41e638d1146777a6140865db82a1778219657"},
+		{name: "int32", vertex: &pb.Vertex{Value: &pb.Vertex_Int32{Int32: -42}},
+			want: "2506bfa984b42ac5d06a9289e4acf4c6ce93689feddb3f747d3c814cde7c622b"},
+		{name: "int64", vertex: &pb.Vertex{Value: &pb.Vertex_Int64{Int64: -0x102030405060708}},
+			want: "832d679c02cd7c515f63cdbe3865cd263dbb30b7872b1a5b87ad96957aa35225"},
+		{name: "uint32", vertex: &pb.Vertex{Value: &pb.Vertex_Uint32{Uint32: 0xf1020304}},
+			want: "fb0e856e718a1fb276ed4aebc0869ff4b1a497ed630e3d8d30f41d5535965212"},
+		{name: "uint64", vertex: &pb.Vertex{Value: &pb.Vertex_Uint64{Uint64: 0xf102030405060708}},
+			want: "948826e07c332b5b6fffc6609c2bb9885e51e70bba9e0516cd960777e24da5a9"},
+		{name: "bool false", vertex: &pb.Vertex{Value: &pb.Vertex_Bool{}},
+			want: "cd57154fdb52dffb413e495aba8cde5018a2f13cb1cf19739c8ed9def4b251de"},
+		{name: "bool true", vertex: &pb.Vertex{Value: &pb.Vertex_Bool{Bool: true}},
+			want: "7a848d62b721d95a81c835b38467146650fb07bbacd5c6921fb5285f00816479"},
+		{name: "string empty", vertex: &pb.Vertex{Value: &pb.Vertex_String_{}},
+			want: "1b0a49e52a99697e158a1209070b474fc1d954d0f973c9cc06de2639d17968ba"},
+		{name: "string long", vertex: &pb.Vertex{Value: &pb.Vertex_String_{String_: strings.Repeat("abc界🙂\x00", 2049)}},
+			want: "a37fb03bb482ee342b04f3ff83d6a09ee15b7b497e33b3e26c171b063ccce297"},
+		{name: "bytes empty", vertex: &pb.Vertex{Value: &pb.Vertex_Bytes{}},
+			want: "ef9404494377a0aaaf2f571d37b3cd7267fa4f07b7fba23d7b1af06162d27a08"},
+		{name: "bytes long", vertex: &pb.Vertex{Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0, 255, 128, 127, 34}, 2049)}},
+			want: "c30bc0a07f0a4a193867a8dc380041395f7e398d3e91368682842acbe6665336"},
+		{name: "timestamp", vertex: &pb.Vertex{Value: &pb.Vertex_Timestamp{Timestamp: &timestamppb.Timestamp{Seconds: -123456, Nanos: 987654321}}},
+			want: "9688d1a3593c86f15ac033cb8234a3cb65d5e78c35354903ea2e2f37ba05b03d"},
+		{name: "duration", vertex: &pb.Vertex{Value: &pb.Vertex_Duration{Duration: &durationpb.Duration{Seconds: -123456, Nanos: -987654321}}},
+			want: "aad85117a95a8a71bbc722857cf4eb249ed72f8f0842b393d926ea18c511b3b1"},
+		{name: "explicit nil", vertex: &pb.Vertex{Value: &pb.Vertex_Nil{Nil: true}},
+			want: "12a70fdd1862f0f6f33acc201d6cc5d334bed7d4df1a8741befd8f818e556bf9"},
+		{name: "expiration and condition", vertex: &pb.Vertex{Expiration: &timestamppb.Timestamp{Seconds: 1800000000, Nanos: 123456789}}, ifAbsent: true,
+			want: "48a15fc650146d7953938a4ef5a5ab7bb6e6ad9c84945519329140ff858d25b9"},
+		{name: "long key", vertex: &pb.Vertex{Key: strings.Repeat("鍵🥝", 257)},
+			want: "43323a1fc9602c634f85a2f103a0ddb5345b3e4e6bbc6abf7435d82793c3cbde"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.vertex == nil {
+				tc.vertex = &pb.Vertex{}
+			}
+			if tc.vertex.Key == "" {
+				tc.vertex.Key = "ref/鍵"
+			}
+			got, err := vertexPutDigest(tc.vertex, tc.ifAbsent)
+			if err != nil || fmt.Sprintf("%x", got) != tc.want {
+				t.Fatalf("logical digest = %x, %v, want %s", got, err, tc.want)
+			}
+			physical, err := keyspace.LogicalKey(tc.vertex.Key).Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.vertex.Key = string(physical)
+			namespaced, err := vertexPutDigest(tc.vertex, tc.ifAbsent, keyspace.Version)
+			if err != nil || namespaced != got {
+				t.Fatalf("namespaced digest = %x, %v, want %x", namespaced, err, got)
+			}
+		})
+	}
+}
 
 func BenchmarkPublicReceiptVertexPutAdmission(b *testing.B) {
 	for _, withReceipt := range []bool{false, true} {
@@ -366,6 +438,8 @@ func TestVertexPutReceiptCoordinatorPreservesExactOutcomesAndRetry(t *testing.T)
 	if !ok || len(envelope.Accepted) != 2 ||
 		envelope.Accepted[0].Index != 0 ||
 		envelope.Accepted[0].Outcome != graphcache.PutOutcomeAppliedAndLive ||
+		envelope.Accepted[0].Item.Value != envelope.Original[0] ||
+		envelope.Original[0] == first ||
 		envelope.Accepted[1].Index != 2 ||
 		envelope.Accepted[1].Outcome != graphcache.PutOutcomeExpired {
 		t.Fatalf("accepted projection = %#v", envelope)
@@ -699,12 +773,13 @@ func TestVertexPutReceiptMultiHopReconstructsOriginEffects(t *testing.T) {
 
 func TestSparseReceiptVertexPutRollsBackDefiniteWALRefusal(t *testing.T) {
 	ctx := t.Context()
+	dir := t.TempDir()
 	cfg := durableRuntimeTestConfig("")
 	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
 		graphcache.EnableStorageKeyPrefixIndex(graph)
 		return nil
 	}
-	rt, executor := openTarpReceiptTestRuntimeWithStoragePolicy(t, t.TempDir(), cfg, true, true)
+	rt, executor := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, true, true)
 	const key, peer = "connected", "neighbor"
 	original := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "original"}}
 	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{original, {Key: peer}}}); err != nil {
@@ -771,5 +846,23 @@ func TestSparseReceiptVertexPutRollsBackDefiniteWALRefusal(t *testing.T) {
 	res, err = executor.PutVertices(ctx, input)
 	if err != nil || !slices.Equal(res.GetOutcomes(), wanted) || executor.LocalSeq(cfg.NodeID) != seq+1 {
 		t.Fatalf("durable Receipt replay changed the original outcomes: %v, %v", res, err)
+	}
+	entry := mustMutationLogEntry(t, rt.log, seq+1)
+	wire, err := encodeReceiptVertexPutWAL(entry.Op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, executor = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
+	res, err = executor.PutVertices(ctx, input)
+	if err != nil || !slices.Equal(res.GetOutcomes(), wanted) || executor.LocalSeq(cfg.NodeID) != seq+1 {
+		t.Fatalf("Receipt replay after reopen changed the original outcomes: %v, %v", res, err)
+	}
+	restored := mustMutationLogEntry(t, rt.log, seq+1)
+	gotWire, err := encodeReceiptVertexPutWAL(restored.Op)
+	if err != nil || !bytes.Equal(gotWire, wire) || restored.HLC != entry.HLC {
+		t.Fatalf("Receipt reopen changed original relay bytes or HLC: %v", err)
 	}
 }

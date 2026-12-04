@@ -437,13 +437,7 @@ func graphMutationProjection(result graphcache.GraphMutationResult, vertices []g
 	}
 	out := make([]*pb.GraphMutationProjection, 0, len(accepted)+len(result.Edges))
 	for _, v := range accepted {
-		effect := &pb.ReplicatedPutVertex{}
-		if v.Item.CausalBarrier {
-			effect.Outcome = &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: v.Item.Key}}
-		} else {
-			effect.Outcome = &pb.ReplicatedPutVertex_Live{Live: v.Item.Value}
-		}
-		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(v.Index), Effect: &pb.GraphMutationProjection_PutVertex{PutVertex: effect}})
+		out = append(out, &pb.GraphMutationProjection{ItemIndex: uint32(v.Index), Effect: &pb.GraphMutationProjection_PutVertex{PutVertex: v.replicationEffect(false)}})
 	}
 	if len(result.Edges) != len(ei) {
 		return nil, fmt.Errorf("%w: Edge projection alignment", errGraphMutation)

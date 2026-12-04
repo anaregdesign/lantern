@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -184,6 +185,7 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 	}
 	cut, durable, revision := witness()
 	proposed := request(0x31, "second", "beta")
+	proposed.IfAbsent = true
 	result, err := executor.PutVertices(ctx, proposed)
 	if result != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("receipt Put admission = %v, %v", result, err)
@@ -220,9 +222,39 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 	if _, err := executor.PutVertices(ctx, request(0x41, "first", "beta")); err != nil {
 		t.Fatal(err)
 	}
+	beforeRetry, beforeRelay, _ := witness()
 	accepted, err := executor.PutVertices(ctx, proposed)
 	if err != nil || len(accepted.GetOutcomes()) != 1 || accepted.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
 		t.Fatalf("retry = %v, %v", accepted, err)
+	}
+	var acceptedCut tarpSearchCut
+	var acceptedRelay TarpBackupWitness
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		var err error
+		acceptedCut, err = readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		acceptedRelay, err = runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		if acceptedRelay.LocalSeq != beforeRelay.LocalSeq+1 || acceptedRelay.ReceiptCount != beforeRelay.ReceiptCount+1 {
+			t.Fatalf("Receipt retry did not advance the durable relay and ledger once: %v", acceptedRelay)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			return err
+		}
+		row, found, err := rows.GetVertex(view.Snapshot, view.Generation, "second")
+		if err != nil || !found || !proto.Equal(row.Value, proposed.GetVertices()[0]) {
+			t.Fatalf("Receipt journal cut lost the accepted Vertex: %v, %t, %v", row.Value, found, err)
+		}
+		checkSearchJournalPublications(t, view, beforeRetry, acceptedCut,
+			searchJournalPublication{digest: acceptedRelay.Digest, keys: []string{"second"}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
@@ -243,6 +275,24 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 	repeated, err := executor.PutVertices(ctx, proposed)
 	if err != nil || !proto.Equal(accepted, repeated) || executor.LocalSeq(cfg.NodeID) != 3 {
 		t.Fatalf("reopen changed receipt retry: %v, %v", repeated, err)
+	}
+	repeatedCut, repeatedRelay, _ := witness()
+	if repeatedRelay.ReceiptHighWaterMillis < acceptedRelay.ReceiptHighWaterMillis {
+		t.Fatal("Receipt replay after reopen decreased the durable high-water")
+	}
+	repeatedRelay.ReceiptHighWaterMillis = acceptedRelay.ReceiptHighWaterMillis
+	if repeatedCut != acceptedCut || repeatedRelay != acceptedRelay {
+		t.Fatal("Receipt replay after reopen advanced Search or changed the original durable relay and receipt cut")
+	}
+	blocked := request(0x51, "second", "gamma")
+	blocked.IfAbsent = true
+	notApplied, err := executor.PutVertices(ctx, blocked)
+	if err != nil || !slices.Equal(notApplied.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET}) {
+		t.Fatalf("all-skipped Receipt Put = %v, %v", notApplied, err)
+	}
+	blockedCut, blockedRelay, _ := witness()
+	if blockedCut != acceptedCut || blockedRelay.LocalSeq != acceptedRelay.LocalSeq+1 || blockedRelay.ReceiptCount != acceptedRelay.ReceiptCount+1 {
+		t.Fatal("all-skipped Receipt did not publish its outcome without a Search change")
 	}
 	vertex, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "second"})
 	if err != nil || vertex.GetVertex().GetString_() != "beta" {
@@ -268,6 +318,35 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 		t.Fatalf("over-budget peer cut emitted Search results: %+v, %v", captured, err)
 	}
 
+}
+
+type searchJournalPublication struct {
+	digest [32]byte
+	keys   []string
+}
+
+func checkSearchJournalPublications(t *testing.T, view *graphstore.ReadView, before, after tarpSearchCut, want ...searchJournalPublication) {
+	t.Helper()
+	ctx := t.Context()
+	if after.last != before.last+uint64(len(want)) {
+		t.Fatalf("Search journal advanced from %d to %d, want %d new publications", before.last, after.last, len(want))
+	}
+	changed := make([][]string, len(want))
+	if err := visitTarpSearchChanges(ctx, view.Snapshot, view.Generation, after, before.last, before.digest,
+		searchJournalMaxBytes, searchJournalMaxKeys, func(seq uint64, key string) error {
+			changed[seq-before.last-1] = append(changed[seq-before.last-1], key)
+			return nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+	for i, publication := range want {
+		seq := before.last + uint64(i) + 1
+		footer, err := readTarpSearchChangeFooter(ctx, view.Snapshot, view.Generation, seq)
+		if err != nil || footer.publication != publication.digest || !slices.Equal(changed[i], publication.keys) {
+			t.Fatalf("Search publication %d = %x, %v, %v, want relay digest %x and keys %v",
+				seq, footer.publication, changed[i], err, publication.digest, publication.keys)
+		}
+	}
 }
 
 func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T) {

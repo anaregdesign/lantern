@@ -25,6 +25,31 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestPeerMutationReceivePreservesCancellationAcrossResponseClosure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	truncated := connect.NewError(connect.CodeInternal, io.ErrUnexpectedEOF)
+	if got := peerMutationReceiveError(ctx, truncated); got != truncated {
+		t.Fatalf("live truncated stream = %v", got)
+	}
+	cancel()
+	for _, closed := range []error{io.EOF, truncated} {
+		if got := peerMutationReceiveError(ctx, closed); connect.CodeOf(got) != connect.CodeCanceled ||
+			!errors.Is(got, context.Canceled) {
+			t.Fatalf("canceled response closure = %v", got)
+		}
+	}
+	peerStatus := connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))
+	if got := peerMutationReceiveError(ctx, peerStatus); got != peerStatus {
+		t.Fatalf("typed peer status = %v", got)
+	}
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	if got := peerMutationReceiveError(expired, truncated); connect.CodeOf(got) != connect.CodeDeadlineExceeded {
+		t.Fatalf("expired response closure = %v", got)
+	}
+}
+
 func TestPeerMutationReceiveBudget(t *testing.T) {
 	requirePeerMutationReceiveSample(t, nil, 0, 0, 0, 0)
 	requirePeerMutationReceiveSample(t, &PeerTransport{}, 0, 0, 0, 0)

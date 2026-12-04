@@ -15,6 +15,14 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 	if tx == nil || tx.closed {
 		return errStorageStageClosed
 	}
+	if tx.peer != nil {
+		if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || tx.peer.plan.stage != nil && !tx.stage.applied {
+			return ErrStoredVertexWriterPreimage
+		}
+		// The Original includes every request slot. The row writer owns only
+		// the keys accepted by this exact prepared decision.
+		keys.Vertices = tx.stage.keys
+	}
 	if err := tx.stage.checkStoredVertexPreimages(ctx, snapshot, generation); err != nil {
 		return err
 	}

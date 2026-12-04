@@ -7,6 +7,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 type peerVertexDeletePlan[S comparable, T any] struct {
@@ -15,6 +16,158 @@ type peerVertexDeletePlan[S comparable, T any] struct {
 	outcomes  DeleteOutcomes
 	indexes   []int
 	appliedAt time.Time
+}
+
+// PeerVertexDeleteTransaction owns the exact accepted replica rows until
+// Commit, Abort, or transfer to the Original's append-only repair.
+type PeerVertexDeleteTransaction[S comparable, T any] struct {
+	stage      *stagedVertexMutation[S, T]
+	plan       peerVertexDeletePlan[S, T]
+	keys       []S
+	stamp      hlc.Timestamp
+	expiration time.Time
+	stagedMutationLifecycle
+}
+
+// BeginStoredGraphOnlyPeerVertexDelete prepares the non-strict receiver
+// decision without changing the graph or registering a pending absence.
+// The caller holds the serving publication gate and keeps keys immutable.
+func (c *GraphCache[S, T]) BeginStoredGraphOnlyPeerVertexDelete(
+	ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time,
+) (*PeerVertexDeleteTransaction[S, T], error) {
+	if len(keys) == 0 || !expiration.IsZero() && stamp == (hlc.Timestamp{}) {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	c.mu.Lock()
+	if c.publicationGate == nil || !c.supportsStagedVertexTerminalLocked() || !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		c.mu.Unlock()
+		return nil, ErrStoredVertexPutPreimage
+	}
+	c.publicationGate.Lock()
+	c.searchCommitMu.Lock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			c.unlockStagedVertexBegin()
+		}
+	}()
+	plan, err := c.prepareOwnedPeerVertexDeletesLocked(ctx, keys, stamp, expiration.IsZero(), vertexOmissionPermanentConnected)
+	if err != nil {
+		return nil, err
+	}
+	if plan.outcomes == nil {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	stage := &stagedVertexMutation[S, T]{cache: c}
+	if plan.owner != nil {
+		if !expiration.IsZero() {
+			plan.owner.terminal = tombstoneEntry{ts: stamp, expiration: expiration}
+		}
+		stage, err = c.prepareStagedVertexMutationLocked(vertexKeysAtIndexes(keys, plan.indexes), nil, nil, plan.appliedAt, plan.before)
+		if err != nil {
+			return nil, err
+		}
+	}
+	transferred = true
+	return &PeerVertexDeleteTransaction[S, T]{
+		stage: stage, plan: plan, keys: keys, stamp: stamp, expiration: expiration,
+	}, nil
+}
+
+// Result returns detached, request-aligned acceptance and existence decisions.
+func (tx *PeerVertexDeleteTransaction[S, T]) Result() DeleteOutcomes {
+	return append(DeleteOutcomes{}, tx.plan.outcomes...)
+}
+
+// Commit releases the already applied stage after publication or retention.
+func (tx *PeerVertexDeleteTransaction[S, T]) Commit() {
+	if tx.closed || tx.plan.owner != nil && !tx.stage.applied {
+		panic("graphcache: prepared peer Vertex Delete committed in invalid state")
+	}
+	tx.commit(tx.stage.release)
+}
+
+// Abort restores the original projection if the stage has been applied.
+func (tx *PeerVertexDeleteTransaction[S, T]) Abort() {
+	if tx != nil && !tx.closed {
+		tx.abort(tx.stage.rollbackLocked, tx.stage.release)
+	}
+}
+
+// ApplyPreparedPeerDelete installs the accepted effects under the same cut
+// after the exact WAL envelope has been admitted.
+func (tx *PeerVertexDeleteTransaction[S, T]) ApplyPreparedPeerDelete() {
+	if tx == nil || tx.closed || tx.stage.applied {
+		panic("graphcache: prepared peer Vertex Delete applied in invalid state")
+	}
+	if tx.plan.owner == nil {
+		return
+	}
+	if tx.expiration.IsZero() {
+		tx.stage.applyPreparedFloorFreeVertexDeleteLocked(tx.plan.owner)
+		return
+	}
+	tx.stage.applyDeleteLocked(tx.keys, tx.plan.indexes, tx.stamp, tx.expiration, tx.plan.before)
+}
+
+// RetainForRepair binds the checked absence to the already-applied Original
+// after a definite WAL refusal. Commit releases the stage locks.
+func (tx *PeerVertexDeleteTransaction[S, T]) RetainForRepair() (*StoredVertexAbsence[S, T], error) {
+	if tx == nil || tx.closed {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	owner := tx.plan.owner
+	if owner == nil {
+		return nil, nil
+	}
+	if !tx.stage.applied {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	if err := owner.registerLocked(); err != nil {
+		return nil, err
+	}
+	tx.stage.absence = owner
+	return owner, nil
+}
+
+// StoreRows uses the prepared accepted keys rather than the Original scope.
+// An all-superseded Delete has no graph rows but still selects Origin and Relay.
+func (tx *PeerVertexDeleteTransaction[S, T]) StoreRows(
+	ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, keys StorageKeys[S],
+) error {
+	if tx == nil || tx.closed || len(keys.Edges) != 0 || len(keys.Contributions) != 0 {
+		return ErrStoredVertexWriterPreimage
+	}
+	owner := tx.plan.owner
+	if owner == nil {
+		return nil
+	}
+	if !tx.stage.applied || tx.stage.absence != nil {
+		return ErrStoredVertexWriterPreimage
+	}
+	err := owner.storage.withBorrowedRows(snap, generation, func(view *graphstore.ReadView) error {
+		return owner.storeExactAbsenceRowsLocked(ctx, view, rows, batch)
+	})
+	if _, mismatch := err.(*storedWritePreimageMismatch); mismatch {
+		return errors.Join(ErrStoredVertexWriterPreimage, err)
+	}
+	return err
+}
+
+// StorageVerticesPublished settles the exact selected absence under the stage lock.
+func (tx *PeerVertexDeleteTransaction[S, T]) StorageVerticesPublished(_ StorageKeys[S]) {
+	if tx != nil && !tx.closed && tx.stage.applied {
+		tx.plan.owner.acknowledgeSelectedAbsenceLocked()
+	}
+}
+
+// StorageVerticesSettled reports post-commit acknowledgement failure before
+// the coordinator releases the staged publication.
+func (tx *PeerVertexDeleteTransaction[S, T]) StorageVerticesSettled(_ context.Context, _ []S) error {
+	if tx == nil || tx.closed {
+		return errStorageStageClosed
+	}
+	return tx.stage.cache.StorageError()
 }
 
 // TryApplyOwnedPeerVertexDeletes applies a batch from one committed cut. The
@@ -52,25 +205,9 @@ func (c *GraphCache[S, T]) tryApplyOwnedPeerVertexDeletes(
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
 	}
-	if err := c.StorageError(); err != nil {
-		return nil, nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	view, err := c.storage.read()
+	plan, err := c.prepareOwnedPeerVertexDeletesLocked(ctx, keys, stamp, withoutTombstones, scope)
 	if err != nil {
-		return nil, nil, c.onlineStorageError(ctx, err)
-	}
-	plan, err := c.planOwnedPeerVertexDeletesLocked(ctx, view, keys, stamp, withoutTombstones, scope)
-	if closeErr := view.Close(); closeErr != nil {
-		return nil, nil, c.storage.fence(errors.Join(err, closeErr))
-	}
-	if err != nil {
-		if errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, ErrStoredVertexPutPreimage) {
-			return nil, nil, err
-		}
-		return nil, nil, c.onlineStorageError(ctx, err)
+		return nil, nil, err
 	}
 	if plan.owner == nil {
 		return plan.outcomes, nil, nil
@@ -95,6 +232,32 @@ func (c *GraphCache[S, T]) tryApplyOwnedPeerVertexDeletes(
 	stage.absence = plan.owner
 	stage.applyDeleteLocked(keys, plan.indexes, stamp, expiration, plan.before)
 	return plan.outcomes, plan.owner, nil
+}
+
+func (c *GraphCache[S, T]) prepareOwnedPeerVertexDeletesLocked(
+	ctx context.Context, keys []S, stamp hlc.Timestamp, withoutTombstones bool, scope vertexOmissionScope,
+) (peerVertexDeletePlan[S, T], error) {
+	if err := c.StorageError(); err != nil {
+		return peerVertexDeletePlan[S, T]{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return peerVertexDeletePlan[S, T]{}, err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return peerVertexDeletePlan[S, T]{}, c.onlineStorageError(ctx, err)
+	}
+	plan, err := c.planOwnedPeerVertexDeletesLocked(ctx, view, keys, stamp, withoutTombstones, scope)
+	if closeErr := view.Close(); closeErr != nil {
+		return peerVertexDeletePlan[S, T]{}, c.storage.fence(errors.Join(err, closeErr))
+	}
+	if err != nil {
+		if errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, ErrStoredVertexPutPreimage) {
+			return peerVertexDeletePlan[S, T]{}, err
+		}
+		return peerVertexDeletePlan[S, T]{}, c.onlineStorageError(ctx, err)
+	}
+	return plan, ctx.Err()
 }
 
 func (c *GraphCache[S, T]) planOwnedPeerVertexDeletesLocked(

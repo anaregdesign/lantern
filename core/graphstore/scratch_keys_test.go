@@ -3,6 +3,7 @@ package graphstore
 import (
 	"context"
 	"errors"
+	"iter"
 	"os"
 	"os/exec"
 	"testing"
@@ -89,5 +90,27 @@ func TestVerifyOrderedScratchKeysCleansInterruptedRuns(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Fatalf("canceled scratch run left names: %v/%v", entries, err)
+	}
+}
+
+func TestWithOrderedScratchKeysDiscardsUnneededRuns(t *testing.T) {
+	dir := t.TempDir()
+	const rows = 5_000
+	err := WithOrderedScratchKeys(t.Context(), dir, 1, rows, func(add func([]byte) error) (bool, error) {
+		for range rows {
+			if err := add([]byte("a")); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}, func(iter.Seq2[string, error]) error {
+		t.Fatal("discarded keys reached the sealed consumer")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("discarded scratch run left names: %v/%v", entries, err)
 	}
 }

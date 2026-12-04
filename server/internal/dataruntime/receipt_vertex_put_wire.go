@@ -186,19 +186,7 @@ func projectReceiptVertexPutMutation(e *vertexPutReceiptEnvelope, detach bool) *
 			},
 		}
 		if next < len(e.Accepted) && e.Accepted[next].Index == i {
-			accepted := e.Accepted[next]
-			switch accepted.Outcome {
-			case graphcache.PutOutcomeAppliedAndLive:
-				item.Accepted = &pb.ReplicatedPutVertex{
-					Outcome: &pb.ReplicatedPutVertex_Live{Live: vertexValue(accepted.Item.Value)},
-				}
-			case graphcache.PutOutcomeExpired:
-				item.Accepted = &pb.ReplicatedPutVertex{
-					Outcome: &pb.ReplicatedPutVertex_CausalBarrier{
-						CausalBarrier: &pb.VertexCausalBarrier{Key: accepted.Item.Key},
-					},
-				}
-			}
+			item.Accepted = e.Accepted[next].replicationEffect(detach)
 			next++
 		}
 		items[i] = item
@@ -242,19 +230,8 @@ func receiptVertexPutReplicationMutationSize(e *vertexPutReceiptEnvelope) (int, 
 			},
 		}
 		if nextAccepted < len(e.Accepted) && e.Accepted[nextAccepted].Index == i {
-			accepted := &e.Accepted[nextAccepted]
-			switch accepted.Outcome {
-			case graphcache.PutOutcomeAppliedAndLive:
-				item.Accepted = &pb.ReplicatedPutVertex{
-					Outcome: &pb.ReplicatedPutVertex_Live{Live: accepted.Item.Value},
-				}
-			case graphcache.PutOutcomeExpired:
-				item.Accepted = &pb.ReplicatedPutVertex{
-					Outcome: &pb.ReplicatedPutVertex_CausalBarrier{
-						CausalBarrier: &pb.VertexCausalBarrier{Key: accepted.Item.Key},
-					},
-				}
-			default:
+			item.Accepted = e.Accepted[nextAccepted].replicationEffect(false)
+			if item.Accepted == nil {
 				return 0, receiptVertexPutWALError("invalid accepted outcome at item %d", i)
 			}
 			nextAccepted++
@@ -274,18 +251,7 @@ func receiptVertexPutReplicationMutationSize(e *vertexPutReceiptEnvelope) (int, 
 func (e *vertexPutReceiptEnvelope) GraphMutation() *pb.Mutation {
 	entries := make([]*pb.ReplicatedPutVertex, len(e.Accepted))
 	for i, item := range e.Accepted {
-		switch item.Outcome {
-		case graphcache.PutOutcomeAppliedAndLive:
-			entries[i] = &pb.ReplicatedPutVertex{
-				Outcome: &pb.ReplicatedPutVertex_Live{Live: proto.Clone(item.Item.Value).(*pb.Vertex)},
-			}
-		case graphcache.PutOutcomeExpired:
-			entries[i] = &pb.ReplicatedPutVertex{
-				Outcome: &pb.ReplicatedPutVertex_CausalBarrier{
-					CausalBarrier: &pb.VertexCausalBarrier{Key: item.Item.Key},
-				},
-			}
-		}
+		entries[i] = item.replicationEffect(true)
 	}
 	return &pb.Mutation{
 		NamespaceFormat: e.NamespaceFormat,
@@ -551,12 +517,16 @@ func validateReceiptVertexPutWALEnvelope(e *vertexPutReceiptEnvelope) (int, erro
 		originalOutcome := pb.PutOutcome(e.Receipts[accepted.Index].Result[0])
 		switch accepted.Outcome {
 		case graphcache.PutOutcomeAppliedAndLive:
-			acceptedDigest, err := vertexPutDigest(accepted.Item.Value, e.IfAbsent, e.NamespaceFormat)
-			if err != nil || originalOutcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
-				accepted.Item.CausalBarrier ||
-				acceptedDigest != e.Receipts[accepted.Index].Digest ||
-				!accepted.Item.Expiration.Equal(prototime.Expiration(e.Original[accepted.Index].GetExpiration())) {
+			original := e.Original[accepted.Index]
+			if originalOutcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || accepted.Item.CausalBarrier ||
+				!accepted.Item.Expiration.Equal(prototime.Expiration(original.GetExpiration())) {
 				return 0, receiptVertexPutWALError("accepted live effect drift at item %d", i)
+			}
+			if accepted.Item.Value != original {
+				digest, err := vertexPutDigest(accepted.Item.Value, e.IfAbsent, e.NamespaceFormat)
+				if err != nil || digest != e.Receipts[accepted.Index].Digest {
+					return 0, receiptVertexPutWALError("accepted live effect drift at item %d", i)
+				}
 			}
 		case graphcache.PutOutcomeExpired:
 			if originalOutcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE &&

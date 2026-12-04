@@ -164,8 +164,67 @@ func (r *pendingStoredEdgeReader[S, T]) requiresOwnedStorage() bool {
 	return false
 }
 
-// captureStoredEdgeAddOwner tags explicit Source appends without reset or
-// expiry edits. A newly created implicit Vertex can be owned independently
+// ownsSelectedAppendExpiryScope qualifies the entire clean request. Adding
+// expiry custody must not make an unrelated endpoint or header edit repairable.
+func (s *stagedEdgeAdd[S, T]) ownsSelectedAppendExpiryScope() bool {
+	appendPlan := s.storedAppend
+	if appendPlan == nil || s.overlapsStoredOwner || s.cache.storage.receiptVertexHeaders ||
+		!s.cache.usesSettledUnprojectedEdgeHeadersLocked() || appendPlan.writeDormantEndpoints || len(s.vertex.keys) != 0 {
+		return false
+	}
+	hasExpiry := false
+	for _, bucket := range appendPlan.buckets {
+		if !bucket.present || bucket.create || len(bucket.sources) == 0 {
+			return false
+		}
+		for _, key := range [...]S{bucket.plan.key.Tail, bucket.plan.key.Head} {
+			if bucket.edgeOnly {
+				proof, checked := appendPlan.protectedEndpoints[key]
+				if !checked || proof.ownedAbsence {
+					return false
+				}
+			} else if !appendPlan.endpoints[key] {
+				return false
+			}
+		}
+		hasExpiry = hasExpiry || bucket.pruneExpired
+	}
+	return hasExpiry
+}
+
+func (s *stagedEdgeAdd[S, T]) captureSelectedAppendExpiry() (captured bool) {
+	store, appendPlan := s.cache.storage, s.storedAppend
+	view, err := store.read()
+	if err != nil {
+		_ = store.fence(err)
+		return false
+	}
+	defer func() {
+		if err := view.Close(); err != nil {
+			_ = store.fence(err)
+			captured = false
+		}
+	}()
+	if view.Generation != appendPlan.generation || view.Revision != appendPlan.revision || view.Lineage() != appendPlan.lineage {
+		return false // The definitely refused stage can still be rolled back.
+	}
+	for _, bucket := range appendPlan.buckets {
+		if !bucket.pruneExpired {
+			continue
+		}
+		key := graphstore.EdgeKey[S](bucket.plan.key)
+		digest, err := store.rows.WalkExpiredEdgeSources(context.Background(), view.Snapshot, view.Generation, key, appendPlan.appliedAt, nil)
+		if err != nil {
+			_ = store.fence(err)
+			return false
+		}
+		bucket.pruneDigest = &digest
+	}
+	return true
+}
+
+// captureStoredEdgeAddOwner tags explicit Source appends and exact expiry
+// edits on selected Source-only buckets. A newly created implicit Vertex can be owned independently
 // when its physical preimage is absent and its original deadline is retained.
 func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 	protected := s.storedAppend.protectedEndpoints
@@ -210,10 +269,12 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 		s.storedOwner = newNoRowStoredEdgeAddOwner[S, T]()
 		return
 	}
+	ownsExpiry := s.ownsSelectedAppendExpiryScope()
 	createsSharedHeader := false
 	for _, bucket := range s.storedAppend.buckets {
-		if !bucket.present && !bucket.sharedHeader || bucket.pruneExpired || len(bucket.sources) == 0 ||
-			slices.ContainsFunc(bucket.sources, func(row storedEdgeAppendSource) bool { return row.before != nil }) {
+		if !bucket.present && !bucket.sharedHeader || len(bucket.sources) == 0 ||
+			!ownsExpiry && bucket.pruneExpired ||
+			!bucket.pruneExpired && slices.ContainsFunc(bucket.sources, func(row storedEdgeAppendSource) bool { return row.before != nil }) {
 			return
 		}
 		if protected != nil {
@@ -243,10 +304,13 @@ func (s *stagedEdgeAdd[S, T]) captureStoredEdgeAddOwner() {
 		}
 		createsSharedHeader = createsSharedHeader || bucket.create
 	}
+	if ownsExpiry && !s.captureSelectedAppendExpiry() {
+		return
+	}
 	token := &storedEdgeAddOwnership{}
 	// A mixed owner must keep every bucket repairable from its first
 	// rejection. A later peer may touch only one member of its row group.
-	token.isolated.Store(protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 ||
+	token.isolated.Store(ownsExpiry || protected != nil || createsSharedHeader || len(s.storedAppend.buckets) > 1 ||
 		len(endpoints) != 0 || len(s.storedAppend.unprojected) != 0)
 	s.storedOwner = s.newStoredEdgeAddOwner(token)
 	s.storedOwner.endpoints = endpoints

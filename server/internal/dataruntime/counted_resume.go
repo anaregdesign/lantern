@@ -150,20 +150,35 @@ func withCountedResumeCut(owner *Executor, fault <-chan struct{}, visit func() e
 
 func (s *Replication) deliverCountedResume(ctx context.Context, owner *Executor, anchor countedResumeCut, start countedResumeStart, options ResumeUploadOptions, upload *StagedResumeUpload, delivery *replicationDelivery) error {
 	var page [countedResumeReferencePage]mutationlog.Entry
+	originNext := upload.Next
+	uploadOpen := true
 	for next := start.first; ; {
 		if err := delivery.ready(); err != nil {
 			return err
 		}
-		if upload != nil && next >= start.live && !start.ahead {
-			// Same-lineage future entries cannot fall below the admitted
-			// requester positions. The GraphOnly self exclusion is a scalar.
+		if uploadOpen && next >= start.live && !start.multipleAhead {
+			// Same-lineage future entries cannot fall below positions the
+			// donor already reached at the cut. Keep the one ahead position
+			// inline and release the uploaded history before waiting for live rows.
 			if err := upload.Close(); err != nil {
 				return graphReadError(err)
 			}
-			upload = nil
+			uploadOpen = false
+			originNext = nil
+			if ahead := start.ahead; ahead.Next != 0 {
+				originNext = func(ctx context.Context, id hlc.NodeID) (uint64, error) {
+					if err := upload.checkRequestOwner(ctx); err != nil {
+						return 0, err
+					}
+					if id == ahead.Origin {
+						return ahead.Next, nil
+					}
+					return 1, nil
+				}
+			}
 		}
 		window := page[:]
-		if upload != nil && !start.ahead && next < start.live {
+		if uploadOpen && !start.multipleAhead && next < start.live {
 			window = window[:min(uint64(len(window)), start.live-next)]
 		}
 		count, err := anchor.follower.CopyReferences(next, window)
@@ -186,7 +201,7 @@ func (s *Replication) deliverCountedResume(ctx context.Context, owner *Executor,
 			if err := delivery.ready(); err != nil {
 				return err
 			}
-			if err := s.deliverCountedResumeReference(ctx, owner, anchor, options, upload, delivery, ref); err != nil {
+			if err := s.deliverCountedResumeReference(ctx, owner, anchor, options, originNext, delivery, ref); err != nil {
 				return err
 			}
 			if ref.Seq == math.MaxUint64 {
@@ -197,19 +212,20 @@ func (s *Replication) deliverCountedResume(ctx context.Context, owner *Executor,
 	}
 }
 
-func (s *Replication) deliverCountedResumeReference(ctx context.Context, owner *Executor, anchor countedResumeCut, options ResumeUploadOptions, upload *StagedResumeUpload, delivery *replicationDelivery, ref mutationlog.Entry) error {
+func (s *Replication) deliverCountedResumeReference(ctx context.Context, owner *Executor, anchor countedResumeCut, options ResumeUploadOptions, originNext func(context.Context, hlc.NodeID) (uint64, error), delivery *replicationDelivery, ref mutationlog.Entry) error {
 	id, seq, ok := retainedOrigin(ref)
 	if !ok {
 		return invalidCountedResumeCut()
 	}
 	want := uint64(1)
-	if upload != nil {
+	if originNext != nil {
 		var err error
-		want, err = upload.Next(ctx, id)
+		want, err = originNext(ctx, id)
 		if err != nil {
 			return err
 		}
-	} else if id == options.ExcludedGraphOrigin {
+	}
+	if id == options.ExcludedGraphOrigin {
 		want = math.MaxUint64
 	}
 	// The native GraphOnly relay already certified plain reference identity.

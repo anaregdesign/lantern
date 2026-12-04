@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
@@ -26,6 +27,125 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestVertexPutPublishesOneCutThroughTarpStagedApply(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		name := "GraphOnly"
+		if receipt {
+			name = "Receipt"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			cfg := durableRuntimeTestConfig(dir)
+			cfg.NamespaceFormat = keyspace.Version
+			cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+				graph.RetainDanglingEdgeHistory()
+				return nil
+			}
+			open := func(fresh bool) *ServingRuntime {
+				if receipt {
+					runtime, _ := openTarpReceiptTestRuntime(t, dir, cfg, fresh)
+					return runtime
+				}
+				return openDurableD3SnapshotTestRuntime(t, dir, 1)
+			}
+			rt := open(true)
+			rt.tarp.trackSearch = true
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+
+			// Force both preparations and a real ApplyStaged. Distinct keys
+			// keep the effective output over the ordinary Apply entry limit.
+			paddingKey := func(generation uint64, i uint32) []byte {
+				const testFamily = 0xfe
+				return binary.BigEndian.AppendUint32(tarpServiceKey(generation, testFamily), i)
+			}
+			stage := rt.tarp.stage
+			preparations := 0
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				preparations++
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				for i := range uint32(tarp.MaxWriteBatchEntries) {
+					batch.Put(paddingKey(gen, i), []byte{1})
+				}
+				return nil
+			}
+			const liveKey, expiredKey = "same", "terminal"
+			live := &pb.Vertex{Key: liveKey, Value: &pb.Vertex_String_{String_: "original"}}
+			request := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{
+				live,
+				{Key: liveKey, Value: &pb.Vertex_String_{String_: "skip"}},
+				{Key: expiredKey, Expiration: timestamppb.New(time.Now().Add(-time.Hour))},
+			}}
+			if receipt {
+				request.ReceiptContext = publicReceiptContext(t, rt, 0x91, len(request.Vertices))
+			}
+			response, err := rt.Executor().Public().PutVertices(ctx, request)
+			rt.tarp.stage = stage
+			want := []pb.PutOutcome{
+				pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE,
+				pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET,
+				pb.PutOutcome_PUT_OUTCOME_EXPIRED,
+			}
+			if err != nil || !slices.Equal(response.GetOutcomes(), want) || preparations != 2 {
+				t.Fatalf("staged Put = %v/%v after %d preparations", response, err, preparations)
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+liveKey); err != nil || found {
+				t.Fatalf("prior pin observed the staged Put: %t/%v", found, err)
+			}
+			check := func(runtime *ServingRuntime) {
+				t.Helper()
+				if seq := requireCommittedOriginSequence(t, runtime.Executor(), runtime.NodeID()); seq != 1 || runtime.log.Len() != 1 {
+					t.Fatalf("Put selected origin %d and %d relay entries", seq, runtime.log.Len())
+				}
+				if err := runtime.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					if gen != old.Generation {
+						t.Fatalf("staged Apply changed generation from %d to %d", old.Generation, gen)
+					}
+					stored, found, err := rows.GetVertex(snap, gen, keyspace.DataPrefix+liveKey)
+					if err != nil || !found || stored.Value.GetString_() != live.GetString_() {
+						t.Fatalf("selected Vertex = %v/%t/%v", stored, found, err)
+					}
+					floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: keyspace.DataPrefix + expiredKey})
+					if err != nil || !found || floor.HLC != runtime.log.RetainedEntries()[0].HLC {
+						t.Fatalf("selected expiration barrier = %v/%t/%v", floor, found, err)
+					}
+					cut, err := readTarpSearchCut(ctx, snap, gen)
+					if err != nil || cut.last != 1 {
+						t.Fatalf("selected Search journal = %v/%v", cut, err)
+					}
+					_, err = snap.Get(paddingKey(gen, tarp.MaxWriteBatchEntries-1))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(rt)
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt = open(false)
+			check(rt)
+			if receipt {
+				duplicate, err := rt.Executor().Public().PutVertices(ctx, request)
+				if err != nil || !proto.Equal(duplicate, response) {
+					t.Fatalf("reopened original Receipt = %v/%v, want %v", duplicate, err, response)
+				}
+				check(rt)
+			}
+		})
+	}
+}
 
 func TestGraphFirstVertexWritesUseCommittedCut(t *testing.T) {
 	ctx := t.Context()
@@ -90,6 +210,40 @@ func TestGraphFirstVertexWritesUseCommittedCut(t *testing.T) {
 	}
 	if _, err := s.GetVertex(ctx, &pb.GetVertexRequest{Key: onlyStored}); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("deleted Vertex remains present: %v", err)
+	}
+}
+
+func TestStagedLocalVertexDeleteRollsBackWhenLogIsClosed(t *testing.T) {
+	for _, profile := range []struct {
+		name string
+		ttl  time.Duration
+	}{{"D4", time.Hour}, {"floor-free", 0}} {
+		t.Run(profile.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			service := runtime.Executor().WithTombstoneTTL(profile.ttl)
+			api := service.Public()
+			vertex := &pb.Vertex{Key: "retained", Value: &pb.Vertex_String_{String_: "original"}}
+			if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{vertex}}); err != nil {
+				t.Fatal(err)
+			}
+			revision := runtime.GraphStore().CommittedRevision()
+			if err := runtime.log.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, err := api.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{vertex.Key}})
+			if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, mutationlog.ErrClosed) {
+				t.Fatalf("Delete with a closed Log = %v", err)
+			}
+			if service.pendingLocalMutation != nil || service.publicationFaultCount != 0 ||
+				runtime.GraphStore().CommittedRevision() != revision {
+				t.Fatal("Delete changed Graph publication or retained an unaccepted repair")
+			}
+			got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: vertex.Key})
+			if err != nil || !proto.Equal(got.GetVertex(), vertex) {
+				t.Fatalf("unchanged Vertex = %v/%v", got, err)
+			}
+		})
 	}
 }
 
@@ -1111,6 +1265,82 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		if got := rt.graph.CausalMetadataStats(); got.VertexEntries != 1 || got.VertexRejected != 1 {
 			t.Fatalf("usage after reusing the recovered causal slot = %+v", got)
 		}
+	})
+}
+
+func TestLocalVertexPutRetainsExactAcceptedSlotsForRepair(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		rt, executor := newStagedGraphFirstVertexRuntime(t, dir)
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "occupied"}}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(time.Second)
+		live := &pb.Vertex{Key: "repeated", Value: &pb.Vertex_Bytes{Bytes: []byte("accepted")}, Expiration: timestamppb.New(deadline)}
+		request := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{
+			{Key: "occupied"},
+			{Key: "repeated", Expiration: timestamppb.New(time.Now().Add(-time.Second))},
+			live,
+			{Key: "repeated", Value: &pb.Vertex_String_{String_: "skipped"}},
+		}}
+		stage := rt.tarp.stage
+		refusal := errors.New("definite write refusal")
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+			keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+		) error {
+			if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+				return err
+			}
+			return &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: refusal}
+		}
+		response, err := executor.PutVertices(ctx, request)
+		rt.tarp.stage = stage
+		if response != nil || !errors.Is(err, refusal) || executor.pendingLocalMutation == nil || executor.LocalSeq(rt.clock.NodeID()) != 1 {
+			t.Fatalf("Put before repair = %v/%v, pending %v", response, err, executor.pendingLocalMutation)
+		}
+		effect := executor.pendingLocalMutation.walOp.(*graphPutEffectEnvelope)
+		entries := effect.Mutation.GetOp().GetReplicatedPutVertices().GetEntries()
+		wantAccepted := []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}, {Index: 1, Kind: graphPutEffectLive}}
+		if !slices.Equal(effect.Accepted, wantAccepted) || len(entries) != 2 ||
+			entries[0].GetCausalBarrier().GetKey() != "repeated" || !proto.Equal(entries[1].GetLive(), live) {
+			t.Fatalf("accepted relay slots = %v, %v", effect.Accepted, entries)
+		}
+		want, err := encodeGraphPutEffectWAL(effect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		live.GetBytes()[0] = 'X'
+		time.Sleep(time.Until(deadline))
+		if err := func() error {
+			gate := executor.lockPublicationGate("test_vertex_repair", false)
+			defer gate.Unlock()
+			return executor.prepareLocalMutationLocked()
+		}(); err != nil {
+			t.Fatal(err)
+		}
+		checkRelay := func(rt *ServingRuntime) {
+			t.Helper()
+			var found bool
+			if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+				if entry.Seq == 2 {
+					got, err := encodeGraphPutEffectWAL(entry.Op)
+					if err != nil || !bytes.Equal(got, want) || entry.HLC != hlcFromProto(effect.Mutation.GetHlc()) {
+						t.Fatalf("repaired relay changed original bytes or HLC: %v", err)
+					}
+					found = true
+				}
+				return nil
+			}); err != nil || !found {
+				t.Fatalf("repaired relay missing: %v", err)
+			}
+		}
+		checkRelay(rt)
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rt, _ = newStagedGraphFirstVertexRuntime(t, dir)
+		checkRelay(rt)
 	})
 }
 
@@ -2351,6 +2581,21 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	if err != nil {
 		t.Fatal(err)
 	}
+	relayBefore, err := rt.TarpBackupWitness(old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOldPublication := func(view *graphstore.ReadView) {
+		t.Helper()
+		searchCut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil || searchCut != searchBefore {
+			t.Fatalf("original Graph cut changed its Search journal: %+v, %v", searchCut, err)
+		}
+		relay, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || relay != relayBefore || view.Revision != old.Revision {
+			t.Fatalf("original Graph cut changed its relay or revision: %+v, %d, %v", relay, view.Revision, err)
+		}
+	}
 	stage := rt.tarp.stage
 	const beforeAdmission, afterAdmission, allowRepair = 0, 1, 2
 	fault := beforeAdmission
@@ -2557,7 +2802,13 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 			t.Fatal(err)
 		}
 	}
-	checkCommitted(rt, false)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, false)
+		checkOldPublication(view)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var deferred *pb.Mutation
 	if predecessor != 0 {
 		peer, independent := hlc.NodeID{3}, hlc.NodeID{7}
@@ -2600,6 +2851,19 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 		}
 		searchChanges++
 	}
+	var beforeRepair tarpSearchCut
+	var relayBeforeRepair TarpBackupWitness
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		var err error
+		beforeRepair, err = readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		relayBeforeRepair, err = rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	fault = allowRepair
 	// The new local Put selects the old owner before obtaining its own
 	// Search approval. Its key and postimage are independent.
@@ -2609,7 +2873,6 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	if s.pendingLocalMutation != nil || s.LocalSeq(local) != 3 || rt.graph.VertexCount() != wantLive+1 || rt.graph.VertexHLCCount() != 0 {
 		t.Fatal("repair changed an unrelated graph effect or skipped relay position")
 	}
-	checkCommitted(rt, true)
 	probe := errors.New("terminal custody released")
 	if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		if err := rt.graph.StoreRows(ctx, rows, snap, batch, gen, graphcache.StorageKeys[string]{Vertices: []string{keys[0]}}); err != nil {
@@ -2620,14 +2883,29 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 		t.Fatalf("successful mixed repair retained terminal custody: %v", err)
 	}
 	check(old, false)
+	checkOldPublication(old)
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, true)
 		after, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
 		if err != nil || after.last != searchBefore.last+searchChanges {
 			t.Fatalf("repair and next Write did not each publish the expected Search change: %+v, %v", after, err)
 		}
+		relay, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || relay.LocalSeq != relayBeforeRepair.LocalSeq+2 {
+			t.Fatalf("repair and next Write did not each publish the expected relay entry: %+v, %v", relay, err)
+		}
+		repairKeys := slices.Clone(keys)
+		if supersedeLive {
+			repairKeys = slices.DeleteFunc(repairKeys, func(key string) bool { return key == liveKey })
+		}
+		slices.Sort(repairKeys)
+		checkSearchJournalPublications(t, view, beforeRepair, after,
+			searchJournalPublication{digest: tarpEntryDigest(relayBeforeRepair.Digest, relayBeforeRepair.LocalSeq+1, original), keys: repairKeys},
+			searchJournalPublication{digest: relay.Digest, keys: []string{"new"}},
+		)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

@@ -164,6 +164,14 @@ jobs:
             exit 1
           fi
 
+      - name: Prebuild the controlled OFF test binary for root integration
+        if: ${{ !cancelled() && needs.scope.result == 'success' && steps.toolchain.outcome == 'success' && needs.scope.outputs.evidence_only != 'true' && needs.scope.outputs.docs_only != 'true' && contains(format(' {0} ', needs.scope.outputs.go_modules), ' . ') }}
+        # Populate the tagged race build cache before the module workers compete for it.
+        run: |
+          binary="$RUNNER_TEMP/lantern-off-controlled-prebuild.test"
+          go test -c -race -tags lantern_test_time -o "$binary" ./server/cmd
+          rm -f -- "$binary"
+
       # Independent of functional-validation/configured-source-integration: collect every phase/module even after a failure.
       # The final required Build & Test aggregates this blocking result.
       - name: Vet, build and test affected Go modules

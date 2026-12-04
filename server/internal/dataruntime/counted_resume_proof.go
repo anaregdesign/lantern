@@ -23,8 +23,9 @@ const (
 var errStopCountedResumeScan = errors.New("counted Resume scan stopped")
 
 type countedResumeStart struct {
-	first, live uint64
-	ahead       bool
+	first, live   uint64
+	ahead         ResumePosition
+	multipleAhead bool
 }
 
 // proveCountedResume joins the submitted cursor and certified durable Origin
@@ -147,9 +148,15 @@ func (p *countedResumeJoin) advanceDonor() error {
 }
 
 func (p *countedResumeJoin) markAhead(donorLast uint64) {
-	if p.request.Origin != p.excluded && p.request.Next-1 > donorLast {
-		p.start.ahead = true
+	if p.start.multipleAhead || p.request.Origin == p.excluded || p.request.Next-1 <= donorLast {
+		return
 	}
+	if p.start.ahead.Next != 0 {
+		p.start.ahead = ResumePosition{}
+		p.start.multipleAhead = true
+		return
+	}
+	p.start.ahead = p.request
 }
 
 func (p *countedResumeJoin) reference(key string) error {

@@ -299,9 +299,17 @@ func (o *StoredVertexAbsence[S, T]) StoreTerminalRows(ctx context.Context, view 
 		o.terminal.ts == (hlc.Timestamp{}) || !o.terminal.matchesFloor(floor) {
 		return ErrStoredVertexAbsencePending
 	}
+	return o.storeExactAbsenceRowsLocked(ctx, view, rows, batch)
+}
+
+// The fresh stage owns the publication lock, and the original repair owns
+// the pending absence index. Each caller proves its scope before writing.
+func (o *StoredVertexAbsence[S, T]) storeExactAbsenceRowsLocked(
+	ctx context.Context, view *graphstore.ReadView, rows *graphstore.Rows[S, T], batch graphstore.Writer,
+) error {
 	for key := range o.before {
 		if !o.matchesAppliedTerminalLocked(key) {
-			return ErrStoredVertexAbsencePending
+			return &storedWritePreimageMismatch{cause: ErrStoredVertexAbsencePending}
 		}
 	}
 	if err := o.checkPinned(ctx, view); err != nil {
@@ -450,7 +458,7 @@ func (o *StoredVertexAbsence[S, T]) matchesCut(view *graphstore.ReadView) bool {
 
 func (o *StoredVertexAbsence[S, T]) checkPinned(ctx context.Context, view *graphstore.ReadView) error {
 	if !o.matchesCut(view) {
-		return graphstore.ErrGenerationChanged
+		return &storedWritePreimageMismatch{cause: graphstore.ErrGenerationChanged}
 	}
 	for key, expected := range o.before {
 		if err := o.checkPinnedRow(ctx, view, key, expected); err != nil {
@@ -468,7 +476,7 @@ func (o *StoredVertexAbsence[S, T]) checkPinnedRow(ctx context.Context, view *gr
 	if earlier == nil {
 		physical, err := o.storage.checkedVertexRow(ctx, view, key)
 		if err == nil && physical != expected {
-			return graphstore.ErrInvalidRow
+			return &storedWritePreimageMismatch{cause: graphstore.ErrInvalidRow}
 		}
 		return err
 	}
@@ -568,6 +576,10 @@ func (o *StoredVertexAbsence[S, T]) acknowledgeLocked(keys StorageKeys[S]) {
 	if !o.registeredLocked() || !o.matchesScope(keys) {
 		return
 	}
+	o.acknowledgeSelectedAbsenceLocked()
+}
+
+func (o *StoredVertexAbsence[S, T]) acknowledgeSelectedAbsenceLocked() {
 	view, err := o.storage.read()
 	if err != nil {
 		_ = o.storage.fence(err)

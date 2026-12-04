@@ -56,6 +56,42 @@ while Log excludes readers and the outer gates are held. Legacy graph-first
 WAL failures retain the original mutation for append-only repair; indeterminate
 receipt commits remain fail-stop. A closed CDC fault channel is never reused.
 
+On the certified serving cut, ordinary local Vertex Put, Receipt-backed
+Vertex Put, and clean GraphOnly peer Vertex Put share the staged publication
+owner. Core prepares the ordered decisions and keeps a reversible Graph
+stage under the writer cut. The public response keeps every request slot,
+ordinary relay indexes cover the accepted slots, and Receipt evidence
+preserves the original request indexes. A local Receipt call owns one
+immutable Vertex per original slot and shares it with accepted live evidence.
+Tarp writes Graph, the applicable Receipt rows, Origin/HLC, relay and the
+Search journal on the same cut. Repeated preparation uses the same owned
+decision. Visibility releases after the Log installs the entry.
+
+An admitted GraphOnly Put can retain the exact original for repair after a
+definite WAL refusal. The owner keeps the accepted bytes, HLC and repair
+preimage through TTL changes. Receipt reservations roll back after a definite
+refusal. An indeterminate write fences the runtime for durable recovery, as
+does an interruption between Tarp selection and visibility release. Pending
+GraphOnly effects with overlapping scope still use their ordered repair proof.
+
+Clean namespaced GraphOnly prefix Delete stages the ordered victims chosen
+from the authorized Graph cut. Its Relay mutation contains those exact
+Vertex keys. A peer exact Delete stages the original slots it accepts under
+replica ordering, including an empty Graph effect when all slots are
+superseded. Both publish through the same owner as Vertex Put. After a
+definite WAL refusal, repair uses the original keys and floor deadline.
+The prefix victim limit governs accepted work. Expired or unauthorized rows
+visited during selection have their own scan cost.
+
+On certified GraphOnly cuts, an ordinary Add on selected Edge headers with
+stable endpoints can renew a Contribution and retire expired Sources under
+one exact repair owner. The owner captures the original expiry cut and its
+row digest only after a definite WAL refusal. Repair verifies the selected
+rows and preserves the original Source order and deadlines. Receipt-bearing
+peer Add shares the queue-owned original Edge, Contribution IDs and Receipt
+data with its receiver decision. The receiver retains its own accepted
+positions and detaches outward wire messages.
+
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
 retains publication -> receipt-origin -> Store snapshot -> retired catalog ->
@@ -207,6 +243,10 @@ anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
 stream. The responder separately accounts for upload decoding, member-owned
 scratch, the retained-history proof and delivered response bytes. It proves
 continuity against a committed cut before emitting mutations in relay order.
+At the end of the captured relay suffix, a stream with at most one ahead
+Origin releases the upload file and member scratch reservation. It keeps a
+single admitted position when needed to suppress earlier live sequences.
+Requests with several ahead Origins retain their charged upload until closing.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
 

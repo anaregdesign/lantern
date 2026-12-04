@@ -278,16 +278,6 @@ func receiptEdgeAddGraphItems(e *graphAddEffectEnvelope) []graphcache.EdgeItem[s
 	return items
 }
 
-func cloneReceiptEdges(edges []*pb.Edge) []*pb.Edge {
-	cloned := make([]*pb.Edge, len(edges))
-	for i, edge := range edges {
-		if edge != nil {
-			cloned[i] = proto.Clone(edge).(*pb.Edge)
-		}
-	}
-	return cloned
-}
-
 func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 	ctx context.Context,
 	origin hlc.NodeID,
@@ -315,16 +305,11 @@ func (c *receiptCoordinator) commitReplicatedEdgeAdd(
 		return searchIndexWriteError(err)
 	}
 	pub.graph = graphTx
-	localEnvelope := &graphAddEffectEnvelope{
-		NamespaceFormat:    e.NamespaceFormat,
-		NoEndpointCreation: e.NoEndpointCreation,
-		Origin:             origin, OriginSeq: seq, HLC: ts, Epoch: e.Epoch,
-		PolicyFingerprint: e.PolicyFingerprint,
-		Original:          cloneReceiptEdges(e.Original),
-		ContribIDs:        append([]graphcache.ContribID(nil), e.ContribIDs...),
-		AcceptedIndexes:   edgeAddAcceptedIndexes(graphTx.Result()),
-		Receipts:          cloneMutationReceipts(e.Receipts),
-	}
+	// The admitted queue owns the immutable original. A receiver retry
+	// only needs to retain its own accepted request positions.
+	local := *e
+	local.AcceptedIndexes = edgeAddAcceptedIndexes(graphTx.Result())
+	localEnvelope := &local
 
 	if err := validateGraphAddEffectEnvelope(localEnvelope); err != nil {
 		return connect.NewError(connect.CodeInternal,

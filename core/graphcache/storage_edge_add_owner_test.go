@@ -1219,3 +1219,152 @@ func TestStoredEdgeAddOwnerChecksCertifiedImplicitEndpointD4(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCleanGraphOnlyAddRetainsExpiredSourceRetirement(t *testing.T) {
+	for _, protected := range []bool{false, true} {
+		name := "stable implicit endpoints"
+		if protected {
+			name = "protected endpoints"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			pruneAt := time.Now().Add(time.Hour)
+			now := pruneAt
+			stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+			id := func(n byte) graphstore.SourceID { return graphstore.SourceID{ContribID: ContribID{n}} }
+			old, renewed, survivor := id(1), id(2), id(3)
+			removed := graphstore.Source{HLC: stamp(2), Weight: 9, Expiration: pruneAt}
+			replaced := graphstore.Source{HLC: stamp(3), Weight: 5, Expiration: pruneAt}
+			kept := graphstore.Source{HLC: stamp(4), Weight: -(1 << 24), Expiration: pruneAt.Add(time.Minute)}
+			c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string],
+				gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string],
+			) error {
+				return errors.Join(rows.ReplaceSource(w, gen, key, old, nil, &removed),
+					rows.ReplaceSource(w, gen, key, renewed, nil, &replaced),
+					rows.ReplaceSource(w, gen, key, survivor, nil, &kept))
+			})
+			c.applicationClock = func() time.Time { return now }
+			if err := errors.Join(c.CertifyStorageVertexTombstones(ctx), c.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			key := EdgeKey[string]{Tail: "a", Head: "b"}
+			before, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = before.Close() }()
+			prepareTestUnprojectedEdges(t, c, before, key)
+			item := func(identity graphstore.SourceID, weight float32) EdgeItem[string] {
+				return EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: identity.ContribID, Weight: weight,
+					Expiration: pruneAt.Add(time.Minute), NoEndpointCreation: protected}
+			}
+			input := []EdgeItem[string]{item(id(4), 2), item(id(4), 19), item(renewed, 3)}
+			want := []EdgeAddOutcome{{Accepted: true, Effective: 2}, {Effective: 2}, {Accepted: true, Effective: 5}}
+			write := func(writer StorageRowWriter[string, string], refuse error) error {
+				return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := writer.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}}); err != nil {
+						return err
+					}
+					return refuse
+				})
+			}
+			refused := errors.New("definite first Add refusal")
+			keyOnDisk := graphstore.EdgeKey[string](key)
+			header := graphstore.Edge{HLC: stamp(1)}
+			drifted, err := c.TryStoredEdgeAppend(ctx, input, stamp(5), nil)
+			if err != nil || drifted == nil {
+				t.Fatalf("clean stage for cut drift = %v/%v", drifted, err)
+			}
+			func() {
+				defer drifted.Abort()
+				if err := write(drifted, refused); !errors.Is(err, refused) {
+					t.Fatal(err)
+				}
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.PutEdge(w, gen, keyOnDisk, header)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if retained, err := drifted.RetainGraphOnlyStoredEdgeAppend(); retained || err != nil {
+					t.Fatalf("different revision did not leave the stage abortable: %t/%v", retained, err)
+				}
+			}()
+			stage, err := c.TryStoredEdgeAppend(ctx, input, stamp(5), nil)
+			if err != nil || stage == nil {
+				t.Fatalf("clean selected stage = %v/%v", stage, err)
+			}
+			defer stage.Abort()
+			if got := stage.Result(); !slices.Equal(got, want) || len(stage.stage.vertex.keys) != 0 {
+				t.Fatalf("clean ordered outcomes or Vertex scope = %v/%v", got, stage.stage.vertex.keys)
+			}
+			if err := write(stage, refused); !errors.Is(err, refused) {
+				t.Fatal(err)
+			}
+			if retained, err := stage.RetainGraphOnlyStoredEdgeAppend(); err != nil || !retained {
+				t.Fatalf("definitely rejected renewal did not retain its exact expiry owner: %t/%v", retained, err)
+			}
+			owner := stage.StoredEdgeAddOwner()
+			stage.Commit()
+			bucket := c.edges.bucket(key.Tail, key.Head)
+			pending := bucket.reader.(*pendingStoredEdgeReader[string, string])
+			if !owner.RequiresIsolatedStorage() || pending.expiryOwner != owner.token || len(bucket.changes) != 2 || len(bucket.values) != 0 {
+				t.Fatal("expiry repair did not retain a bounded exact overlay")
+			}
+			changed := removed
+			changed.Weight++
+			edit := func(prior, next graphstore.Source) {
+				t.Helper()
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					return rows.ReplaceSource(w, gen, keyOnDisk, old, &prior, &next)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now = input[0].Expiration
+			edit(removed, changed)
+			if err := write(owner, nil); !errors.Is(err, graphstore.ErrInvalidRow) {
+				t.Fatalf("changed expired bytes did not invalidate the repair: %v", err)
+			}
+			edit(changed, removed)
+			if err := write(owner, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.StorageRepairPublished(); err != nil {
+				t.Fatal(err)
+			}
+			if c.edges.bucket(key.Tail, key.Head) != nil || c.storage.unprojectedEdgeCount != 1 {
+				t.Fatal("repair did not transfer the selected header back to durable custody")
+			}
+			if got, present, err := rows.GetSource(before.Snapshot, before.Generation, keyOnDisk, renewed); err != nil || !present || !got.Equal(replaced) {
+				t.Fatalf("old pin lost the prior renewal bytes: %v/%t/%v", got, present, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if _, present, err := rows.GetSource(view.Snapshot, view.Generation, keyOnDisk, old); err != nil || present {
+					t.Fatalf("owned expired row was not retired: %t/%v", present, err)
+				}
+				for identity, value := range map[graphstore.SourceID]graphstore.Source{
+					survivor: kept,
+					renewed:  {HLC: stamp(5), Weight: 3, Expiration: input[0].Expiration},
+					id(4):    {HLC: stamp(5), Weight: 2, Expiration: input[0].Expiration},
+				} {
+					if got, present, err := rows.GetSource(view.Snapshot, view.Generation, keyOnDisk, identity); err != nil || !present || !got.Equal(value) {
+						t.Fatalf("selected Source %v = %v/%t/%v, want %v", identity, got, present, err, value)
+					}
+				}
+				var ordered []graphstore.SourceID
+				if err := rows.VisitOrderedEdgeSources(ctx, view, keyOnDisk, header, func(identity graphstore.SourceID, _ graphstore.Source) error {
+					ordered = append(ordered, identity)
+					return nil
+				}); err != nil {
+					return err
+				}
+				if !slices.Equal(ordered, []graphstore.SourceID{{}, survivor, renewed, id(4)}) {
+					t.Fatalf("renewal changed canonical Source order: %v", ordered)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

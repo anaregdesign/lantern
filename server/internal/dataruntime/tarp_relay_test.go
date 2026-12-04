@@ -79,6 +79,8 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 	stamp.NodeID = peer
 	original := mutation(2, stamp, value(keyspace.DataPrefix+repaired, "new repaired"))
 	writer := rt.tarp.stage
+	fresh, repairing := 0, 0
+	refuse := true
 	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse exact peer Put WAL")}
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 		keys graphcache.StorageKeys[string], staged graphcache.StorageRowWriter[string, *pb.Vertex],
@@ -86,19 +88,29 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 		if err := writer(ctx, gen, snap, batch, keys, staged); err != nil {
 			return err
 		}
-		if _, owned := staged.(*storedVertexWALWrite); owned {
-			return refusal
+		switch staged.(type) {
+		case *graphcache.VertexPutTransaction[string, *pb.Vertex]:
+			fresh++
+			if refuse {
+				return refusal
+			}
+		case *storedVertexWALWrite:
+			repairing++
 		}
 		return nil
 	}
 	err = service.ApplyMutation(ctx, original)
-	rt.tarp.stage = writer
+	refuse = false
 	if !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable ||
 		service.publicationFaultCount != 1 || len(rt.graph.SnapshotVertices()) != 1 {
 		t.Fatalf("definite WAL refusal did not retain the exact applied owner: %v", err)
 	}
 	if err := service.ApplyMutation(ctx, original); err != nil {
 		t.Fatal(err)
+	}
+	rt.tarp.stage = writer
+	if fresh != 1 || repairing != 1 {
+		t.Fatalf("peer Put prepared %d fresh stages and %d repairs, want one of each", fresh, repairing)
 	}
 	if got := len(rt.graph.SnapshotVertices()); got != 0 || rt.graph.VertexCount() != 4 || rt.graph.EdgeCount() != 3 {
 		t.Fatalf("repaired peer Put left %d resident descriptors or changed Graph counts", got)

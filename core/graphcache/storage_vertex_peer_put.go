@@ -17,6 +17,86 @@ type peerVertexPutPlan[S comparable, T any] struct {
 	final    []int
 }
 
+// BeginStoredGraphOnlyPeerVertexPut prepares a replica Put on a certified
+// committed cut. Its immutable items must remain valid until Commit or Abort.
+// The caller excludes pending Vertex writes and incident Edge effects and
+// calls ApplyPreparedPeerPut after the complete WAL attempt is admitted.
+func (c *GraphCache[S, T]) BeginStoredGraphOnlyPeerVertexPut(
+	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool,
+) (*VertexPutTransaction[S, T], error) {
+	if len(items) == 0 || stamp == (hlc.Timestamp{}) || equal == nil {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	c.mu.Lock()
+	if c.publicationGate == nil || !c.supportsStagedVertexTerminalLocked() || !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		c.mu.Unlock()
+		return nil, ErrStoredVertexPutPreimage
+	}
+	c.publicationGate.Lock()
+	c.searchCommitMu.Lock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			c.unlockStagedVertexBegin()
+		}
+	}()
+	plan, err := c.prepareOwnedPeerVertexPutsLocked(ctx, items, stamp, equal, vertexOmissionPermanentConnected)
+	if err != nil {
+		return nil, err
+	}
+	if plan.outcomes == nil {
+		return nil, ErrStoredVertexPutPreimage
+	}
+	stage := plan.stage
+	if stage == nil {
+		stage = &stagedVertexMutation[S, T]{cache: c}
+	} else {
+		stage.bindCheckedVertexPreimages(stage.keys, plan.before, plan.repair.lineage)
+	}
+	transferred = true
+	return &VertexPutTransaction[S, T]{
+		stage: stage, result: VertexPutStageResult{Outcomes: plan.outcomes},
+		peer: &peerVertexPutRetention[S, T]{items: items, stamp: stamp, plan: plan},
+	}, nil
+}
+
+type peerVertexPutRetention[S comparable, T any] struct {
+	items []VertexItem[S, T]
+	stamp hlc.Timestamp
+	plan  peerVertexPutPlan[S, T]
+}
+
+// ApplyPreparedPeerPut installs the admitted effects while the publication
+// cut is still held. The caller may abort the stage before the WAL selects it.
+func (tx *VertexPutTransaction[S, T]) ApplyPreparedPeerPut() {
+	if tx == nil || tx.closed || tx.peer == nil || tx.stage.applied {
+		panic("graphcache: prepared peer Vertex Put applied in invalid state")
+	}
+	p := tx.peer
+	if p.plan.stage != nil {
+		tx.stage.applyPutLocked(p.items, p.plan.accepted, p.plan.outcomes, p.stamp, p.plan.before)
+	}
+}
+
+// RetainPeerPutForRepair arms the exact repair captured on the original
+// preimage. Callers may use it only after a definite WAL refusal, then Commit
+// the applied stage and retain the Original. The final indexes address the
+// same inputs used to begin the transaction.
+func (tx *VertexPutTransaction[S, T]) RetainPeerPutForRepair() ([]int, *StoredVertexPutRepair[S, T], error) {
+	if tx == nil || tx.closed || tx.peer == nil || tx.peer.plan.stage != nil && !tx.stage.applied {
+		return nil, nil, ErrStoredVertexPutPreimage
+	}
+	p := tx.peer
+	if p.plan.repair != nil {
+		if err := tx.stage.retainPeerVertexPutAbsenceLocked(p.plan.repair); err != nil {
+			return nil, nil, err
+		}
+		tx.stage.clearCanceledPeerBarriersLocked(p.items, p.plan)
+	}
+	tx.peer = nil
+	return p.plan.final, p.plan.repair, nil
+}
+
 // TryApplyOwnedPeerVertexPuts uses one committed cut for both admission and
 // the original WAL's postimages. The serving publisher excludes earlier
 // pending owners touching these keys. Nil outcomes decline before apply.
@@ -49,47 +129,65 @@ func (c *GraphCache[S, T]) tryApplyOwnedPeerVertexPuts(
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
 	}
-	if err := c.StorageError(); err != nil {
-		return nil, nil, nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, err
-	}
-	view, err := c.storage.read()
+	plan, err := c.prepareOwnedPeerVertexPutsLocked(ctx, items, stamp, equal, scope)
 	if err != nil {
-		return nil, nil, nil, c.onlineStorageError(ctx, err)
-	}
-	plan, err := c.planOwnedPeerVertexPutsLocked(ctx, view, items, stamp, equal, scope)
-	if closeErr := view.Close(); closeErr != nil {
-		return nil, nil, nil, c.storage.fence(errors.Join(err, closeErr))
-	}
-	if err != nil {
-		if errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, ErrStoredVertexPutPreimage) {
-			return nil, nil, nil, err
-		}
-		return nil, nil, nil, c.onlineStorageError(ctx, err)
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
 	if plan.stage == nil {
 		return plan.outcomes, nil, nil, nil
 	}
-	if plan.repair.absence != nil {
-		if err := plan.repair.absence.registerLocked(); err != nil {
-			return nil, nil, nil, err
-		}
-		plan.stage.absence = plan.repair.absence
+	if err := plan.stage.retainPeerVertexPutAbsenceLocked(plan.repair); err != nil {
+		return nil, nil, nil, err
 	}
 	plan.stage.applyPutLocked(items, plan.accepted, plan.outcomes, stamp, plan.before)
+	plan.stage.clearCanceledPeerBarriersLocked(items, plan)
+	return plan.outcomes, plan.final, plan.repair, nil
+}
+
+func (c *GraphCache[S, T]) prepareOwnedPeerVertexPutsLocked(
+	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool, scope vertexOmissionScope,
+) (peerVertexPutPlan[S, T], error) {
+	if err := c.StorageError(); err != nil {
+		return peerVertexPutPlan[S, T]{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return peerVertexPutPlan[S, T]{}, err
+	}
+	view, err := c.storage.read()
+	if err != nil {
+		return peerVertexPutPlan[S, T]{}, c.onlineStorageError(ctx, err)
+	}
+	plan, err := c.planOwnedPeerVertexPutsLocked(ctx, view, items, stamp, equal, scope)
+	if closeErr := view.Close(); closeErr != nil {
+		return peerVertexPutPlan[S, T]{}, c.storage.fence(errors.Join(err, closeErr))
+	}
+	if err != nil && !errors.Is(err, ErrStoredVertexAbsencePending) && !errors.Is(err, ErrStoredVertexPutPreimage) {
+		err = c.onlineStorageError(ctx, err)
+	}
+	if err != nil {
+		return peerVertexPutPlan[S, T]{}, err
+	}
+	return plan, ctx.Err()
+}
+
+func (s *stagedVertexMutation[S, T]) retainPeerVertexPutAbsenceLocked(repair *StoredVertexPutRepair[S, T]) error {
+	if repair.absence != nil {
+		if err := repair.absence.registerLocked(); err != nil {
+			return err
+		}
+		s.absence = repair.absence
+	}
+	return nil
+}
+
+func (s *stagedVertexMutation[S, T]) clearCanceledPeerBarriersLocked(items []VertexItem[S, T], plan peerVertexPutPlan[S, T]) {
 	for _, i := range plan.final {
 		key := items[i].Key
 		if plan.outcomes[i] == PutOutcomeAppliedAndLive && plan.before[key].barrier.HLC == (hlc.Timestamp{}) {
 			// A preceding slot's D3 was canceled by this final live slot.
-			c.releaseVertexBarrierEditLocked(key, hlc.Timestamp{})
+			s.cache.releaseVertexBarrierEditLocked(key, hlc.Timestamp{})
 		}
 	}
-	return plan.outcomes, plan.final, plan.repair, nil
 }
 
 func (c *GraphCache[S, T]) planOwnedPeerVertexPutsLocked(

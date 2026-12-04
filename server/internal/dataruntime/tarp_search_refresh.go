@@ -285,7 +285,7 @@ func (w *tarpSearchRefresh) refreshSelectedGraph(ctx, rebuildCtx context.Context
 			}
 			return w.refreshSelectedGraph(ctx, rebuildCtx)
 		}
-		return w.rebuild(rebuildCtx, view, input, ref.ID)
+		return w.rebuild(rebuildCtx, input, ref.ID)
 	}
 	// The incremental publisher will admit its own cut. Do not retain
 	// this view while waiting for mutation admission or the Graph writer.
@@ -353,7 +353,7 @@ func (w *tarpSearchRefresh) rebuildSelected(ctx context.Context, expected tarpSe
 	if input.source.Epoch != ref.Source.Epoch {
 		return errTarpSearchCut
 	}
-	return w.rebuild(ctx, view, input, ref.ID)
+	return w.rebuild(ctx, input, ref.ID)
 }
 
 func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearchAdvanceSelection) error {
@@ -462,7 +462,7 @@ func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstor
 	return nil
 }
 
-func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadView, input tarpDiskSearchInput, selectedID uint64) error {
+func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInput, selectedID uint64) error {
 	if w.pending != 0 {
 		// Preserve a finite amount of staging after ambiguous selection or
 		// retirement. Do not allocate another generation until it is resolved.
@@ -479,11 +479,7 @@ func (w *tarpSearchRefresh) rebuild(ctx context.Context, view *graphstore.ReadVi
 		w.active = w.startupSelected
 	}
 	w.pending = id
-	err = input.build(ctx, derived, id, w.config.analyzer, w.config.options...)
-	// The build has consumed its source. Selector admission can wait, and
-	// selection verifies the sealed base against the current Graph writer cut.
-	_ = view.Close()
-	if err != nil {
+	if err := input.build(ctx, derived, id, w.config.analyzer, w.config.options...); err != nil {
 		return err
 	}
 	reader := w.relay.diskSearch

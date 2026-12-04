@@ -799,12 +799,10 @@ func (s *Executor) newLocalMutationLocked(op *pb.MutationOp, ts hlc.Timestamp) *
 // appendPreparedLocalMutationLocked never reapplies graph effects. Its owned
 // effect envelope is reused verbatim after a graph-first WAL failure.
 func (s *Executor) appendPreparedLocalMutationLocked(effect mutationlog.MutationOp) error {
-	return s.appendLocalGraphWALLocked(effect, nil, nil)
+	return s.appendLocalGraphWALLocked(effect, nil)
 }
 
-var errLocalMutationOriginGap = errors.New("local mutation origin is not contiguous")
-
-func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writer *localVertexWALWriter, release func(mutationlog.Entry)) error {
+func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writer *localVertexWALWriter) error {
 	mutation, err := graphEffectMutation(effect)
 	if err != nil {
 		return err
@@ -820,25 +818,8 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("mutation origin %x failed to record appended seq %d", origin, mutation.GetSeq()))
 		}
 	} else {
-		accept := func() {
-			if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
-				s.origins.recordProven(origin, mutation.GetSeq(), ts)
-			}
-		}
-		if s.runtime == nil || s.runtime.tarp == nil {
-			originStage, ok := s.origins.stageNext(origin, mutation.GetSeq(), ts)
-			if !ok {
-				return connect.NewError(connect.CodeInternal, fmt.Errorf("%w: origin %x, seq %d", errLocalMutationOriginGap, origin, mutation.GetSeq()))
-			}
-			defer originStage.Abort()
-			accept = originStage.Commit
-		}
-		err := s.commitLocalVertexWALLocked(effect, ts, writer, func(entry mutationlog.Entry) {
-			if release != nil {
-				release(entry)
-			}
-			accept()
-		})
+		publication := stagedPublication{service: s}
+		_, err := publication.commitLocalVertexWAL(effect, mutation, ts, writer, nil)
 		if err != nil {
 			return err
 		}
@@ -1028,7 +1009,7 @@ func (s *Executor) PutVertices(ctx context.Context, request *pb.PutVerticesReque
 		if err := s.preflightLocalGraphPutVerticesLocked(in, ts); err != nil {
 			return nil, err
 		}
-		return s.putLocalVerticesLocked(ctx, items, in, ts, request.GetIfAbsent(), admission)
+		return s.putLocalVerticesLocked(ctx, items, ts, request.GetIfAbsent(), admission)
 	}
 	var outcomes []graphcache.PutOutcome
 	var err error
@@ -1069,22 +1050,6 @@ func putOutcomes(outcomes []graphcache.PutOutcome, want int) ([]pb.PutOutcome, e
 	return wire, nil
 }
 
-func replicatedPutVerticesMutation(in []*pb.Vertex, outcomes []graphcache.PutOutcome) *pb.MutationOp {
-	entries := make([]*pb.ReplicatedPutVertex, 0, len(outcomes))
-	for i, outcome := range outcomes {
-		switch outcome {
-		case graphcache.PutOutcomeAppliedAndLive:
-			entries = append(entries, &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{Live: in[i]}})
-		case graphcache.PutOutcomeExpired:
-			entries = append(entries, &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: in[i].GetKey()}}})
-		}
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	return &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}}}
-}
-
 func replicatedPutEdgesMutation(in []*pb.Edge, outcomes []graphcache.PutOutcome, noEndpointCreation ...bool) *pb.MutationOp {
 	entries := make([]*pb.ReplicatedPutEdge, 0, len(outcomes))
 	for i, outcome := range outcomes {
@@ -1112,14 +1077,16 @@ func acceptedPutOutcomes(outcomes []graphcache.PutOutcome) []graphcache.PutOutco
 }
 
 func (s *Executor) preflightLocalGraphPutVerticesLocked(in []*pb.Vertex, ts hlc.Timestamp) error {
-	outcomes := make([]graphcache.PutOutcome, len(in))
-	for i := range outcomes {
-		outcomes[i] = graphcache.PutOutcomeAppliedAndLive
-	}
-	op := replicatedPutVerticesMutation(in, outcomes)
-	if op == nil {
+	if len(in) == 0 {
 		return nil
 	}
+	// Check the largest relay shape before application has decided which
+	// inputs are accepted. This projection only borrows request values.
+	entries := make([]*pb.ReplicatedPutVertex, len(in))
+	for i, vertex := range in {
+		entries[i] = &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{Live: vertex}}
+	}
+	op := &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}}}
 	mutation := s.newLocalMutationLocked(op, ts)
 	if s.publicationFaultCount != 0 && s.stagedLocalVertexGraphLocked() == nil {
 		if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {

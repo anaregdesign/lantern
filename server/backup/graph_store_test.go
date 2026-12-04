@@ -2,12 +2,15 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -141,6 +144,12 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if _, err = os.Lstat(rejected); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
+	if err := RestoreGraphStoreOnStartup(ctx, rejected, node, cfg); err == nil {
+		t.Fatal("startup fell back from the damaged highest point")
+	}
+	if _, err := os.Lstat(rejected); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed startup restore published its target: %v", err)
+	}
 	if err = os.WriteFile(filepath.Join(newest, cutFile), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -155,8 +164,40 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	}
 }
 
+func TestGraphStoreUnlimitedRetentionAdvancesPastHighestCanonicalPoint(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig(t.TempDir())
+	cfg.Retain = 0
+	b := testBackupper(t, cfg)
+	b.now = func() time.Time { return time.Unix(0, 10) }
+	first, err := b.BackupNow(ctx)
+	if err != nil || first.PointID != 10 {
+		t.Fatalf("first recovery point = %+v, %v", first, err)
+	}
+
+	prefix := graphPointPrefix(cfg.InstanceID)
+	for _, name := range []string{
+		prefix + graphPointID(100),
+		prefix + "1000",
+		graphPointPrefix("another-instance") + graphPointID(1000),
+	} {
+		if err := os.WriteFile(filepath.Join(cfg.Dir, name), []byte("invalid recovery point"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := b.BackupNow(ctx)
+	if err != nil || next.PointID != 101 || next.RetentionError != nil {
+		t.Fatalf("unlimited retention recovery point = %+v, %v", next, err)
+	}
+	points, err := b.graphPoints(ctx)
+	if err != nil || len(points) != 3 || points[0].id != 101 || points[1].id != 100 || points[2].id != 10 {
+		t.Fatalf("unlimited retention points = %+v, %v", points, err)
+	}
+}
+
 func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
-	for _, failure := range []string{"stage sync", "publication sync", "prune", "prune sync"} {
+	for _, failure := range []string{"stage sync", "publication sync", "prune", "prune sync", "retention cancellation"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := t.Context()
 			cfg := testConfig(t.TempDir())
@@ -168,6 +209,8 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 			}
 
 			injected := errors.New("injected backup boundary failure")
+			backupCtx, cancelBackup := context.WithCancel(ctx)
+			defer cancelBackup()
 			realFS := b.fs
 			newDirectorySyncs := 0
 			b.fs.syncPointDir = func(path string) error {
@@ -180,6 +223,11 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 						(failure == "prune sync" && newDirectorySyncs == 2) {
 						return injected
 					}
+					if failure == "retention cancellation" && newDirectorySyncs == 1 {
+						err := realFS.syncPointDir(path)
+						cancelBackup()
+						return err
+					}
 				}
 				return realFS.syncPointDir(path)
 			}
@@ -187,7 +235,7 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				b.fs.removePoint = func(string) error { return injected }
 			}
 
-			result, err := b.BackupNow(ctx)
+			result, err := b.BackupNow(backupCtx)
 			b.fs = realFS
 			points, listErr := b.graphPoints(ctx)
 			if listErr != nil {
@@ -207,10 +255,14 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				}
 			default:
 				wantPoints := 2
+				wantErr := injected
 				if failure == "prune sync" {
 					wantPoints = 1
 				}
-				if err != nil || !errors.Is(result.RetentionError, injected) || result.Bytes <= 0 ||
+				if failure == "retention cancellation" {
+					wantErr = context.Canceled
+				}
+				if err != nil || !errors.Is(result.RetentionError, wantErr) || result.Bytes <= 0 ||
 					result.Members != 2 || len(points) != wantPoints {
 					t.Fatalf("published backup returned %+v, %v, points %+v", result, err, points)
 				}
@@ -231,6 +283,119 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				t.Fatal("retained point cannot be verified", err)
 			}
 		})
+	}
+}
+
+func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig(t.TempDir())
+	cfg.Retain = 0
+	b := testBackupper(t, cfg)
+	prefix := graphPointPrefix(cfg.InstanceID)
+	name := func(id uint64) string { return prefix + graphPointID(id) }
+	for _, id := range []uint64{10, 20, 30, 40, 50} {
+		b.now = func() time.Time { return time.Unix(0, int64(id)) }
+		if stats, err := b.BackupNow(ctx); err != nil || stats.PointID != id {
+			t.Fatalf("create recovery point %d = %+v, %v", id, stats, err)
+		}
+	}
+	foreignDir := filepath.Join(cfg.Dir, name(50))
+	foreign, _, _, err := loadGraphPoint(ctx, foreignDir, cfg.InstanceID, 50, cfg.NamespaceFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign.Application.NodeID = hlc.NodeID{8}
+	raw, err := marshalGraphCut(foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreignDir, cutFile), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if witness, _, _, err := loadGraphPoint(ctx, foreignDir, cfg.InstanceID, 50, cfg.NamespaceFormat); err != nil || witness.Application.NodeID != foreign.Application.NodeID {
+		t.Fatalf("verify foreign recovery point = %+v, %v", witness, err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, name(60)), []byte("invalid recovery point"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ApplyProduction(ProductionSnapshot{Generation: 1, Config: ProductionConfig{Enabled: true, Interval: time.Hour, Retain: 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	entry := func(id uint64) os.DirEntry {
+		t.Helper()
+		info, err := os.Lstat(filepath.Join(cfg.Dir, name(id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fs.FileInfoToDirEntry(info)
+	}
+	// Put the real candidates on both sides of a spill using one accessible
+	// malformed entry. The directory scanner still requests fixed-size pages.
+	entries := []os.DirEntry{entry(10), entry(40)}
+	malformed := entry(60)
+	for range 4_096 {
+		entries = append(entries, malformed)
+	}
+	entries = append(entries, entry(20), entry(50), entry(30))
+	fs := b.fs
+	scans := 0
+	b.fs.openDir = func(string) (receiptBackupReadDir, error) {
+		scans++
+		return &receiptBackupStaticReadDir{entries: entries}, nil
+	}
+	interrupted := errors.New("retention interrupted")
+	var removed []string
+	b.fs.removePoint = func(path string) error {
+		removed = append(removed, filepath.Base(path))
+		if filepath.Base(path) == name(20) {
+			return interrupted
+		}
+		return fs.removePoint(path)
+	}
+	stats, err := b.BackupNow(ctx)
+	if err != nil || stats.PointID != 61 || !errors.Is(stats.RetentionError, interrupted) || scans != 1 ||
+		!slices.Equal(removed, []string{name(30), name(20)}) {
+		t.Fatalf("retention across runs = %+v, %v, scans %d, removals %v", stats, err, scans, removed)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Dir, name(10))); err != nil {
+		t.Fatalf("retention continued after its first failure: %v", err)
+	}
+	b.fs = fs
+	if err := b.RetryRetention(ctx); err != nil {
+		t.Fatal(err)
+	}
+	points, err := b.graphPoints(ctx)
+	var ids []uint64
+	for _, point := range points {
+		ids = append(ids, point.id)
+	}
+	if err != nil || !slices.Equal(ids, []uint64{61, 60, 50, 40}) {
+		t.Fatalf("retained points after retry = %v, %v", ids, err)
+	}
+}
+
+func TestCollectGraphPointKeysDistinguishesMissingDirectoryAndScratch(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	b := testBackupper(t, cfg)
+	point := filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(10))
+	if err := os.Mkdir(point, 0700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.fs.openDir = func(string) (receiptBackupReadDir, error) {
+		return &receiptBackupStaticReadDir{entries: entries, readErr: os.ErrNotExist}, nil
+	}
+	latest, count, err := b.collectGraphPointKeys(t.Context(), func([]byte) error { return nil })
+	if latest.id != 0 || count != 0 || err != nil {
+		t.Fatalf("missing directory must discard the partial census: %+v, %d, %v", latest, count, err)
+	}
+	_, _, err = b.collectGraphPointKeys(t.Context(), func([]byte) error { return os.ErrNotExist })
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing scratch was swallowed: %v", err)
 	}
 }
 

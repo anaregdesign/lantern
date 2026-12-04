@@ -223,8 +223,7 @@ func TestTarpGraphFirstLocalRefusalKeepsItsAdmittedOriginPoint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := s.newLocalMutationLocked(replicatedPutVerticesMutation([]*pb.Vertex{vertex}, outcomes), stamp)
-		effect, err := newGraphPutEffectEnvelope(m, acceptedPutOutcomes(outcomes))
+		effect, err := s.localVertexPutEffectLocked(items, outcomes, stamp)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +243,7 @@ func TestTarpGraphFirstLocalRefusalKeepsItsAdmittedOriginPoint(t *testing.T) {
 		changed := previous
 		changed.hlc.Logical++
 		writeOrigin(changed)
-		_ = s.retainLocalGraphPublicationLocked(m, effect, nil, walErr)
+		_ = s.retainLocalGraphPublicationLocked(effect.Mutation, effect, nil, walErr)
 		pending := s.pendingLocalMutation
 		if pending == nil || !pending.applied || !pending.faulted || pending.originProof == nil ||
 			pending.originProof.err != nil || pending.originProof.previous != previous {
@@ -385,7 +384,7 @@ func TestTarpGraphFirstUncertainWriteTransfersThePreGraphOriginView(t *testing.T
 		}
 		vertex := &pb.Vertex{Key: "unreleased"}
 		items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: vertex.GetKey(), Value: vertex}}
-		_, err := s.putLocalVerticesLocked(ctx, items, []*pb.Vertex{vertex}, s.clock.Now(), false, nil)
+		_, err := s.putLocalVerticesLocked(ctx, items, s.clock.Now(), false, nil)
 		if !errors.Is(err, mutationlog.ErrWALIndeterminate) || !s.receiptCommitFaulted {
 			t.Fatalf("unprovable WAL after graph apply = %v", err)
 		}
