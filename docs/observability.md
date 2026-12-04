@@ -267,6 +267,13 @@ a leader. Grouped by concern:
   (reasons: `self_echo`, `subscribe_failed`, `snapshot_failed`, `dial_failed`,
   `peerstatus_failed`, `catchup_failed`, `discovery_failed`, `ctx_cancel`, `clean`),
   `lantern_origin_states_count` (distinct retained writers, including historical origins).
+- **Active peer mutation receive.**
+  `lantern_peer_mutation_receive_decoded_logical_bytes{lane}` and
+  `lantern_peer_mutation_receive_active_frames{lane}` report one shared
+  budget for ordinary and counted Subscribe, with fixed `regular` and
+  `dense` lanes. The charge spans protobuf decode through Apply and excludes
+  Connect transport buffers. `lantern_peer_mutation_receive_refused_total`
+  counts admission denials by that budget.
 - **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
   counts the logical bytes reserved by active, staged, and retiring recovery
   files until cleanup is confirmed. Disk allocation and peer transfer scratch

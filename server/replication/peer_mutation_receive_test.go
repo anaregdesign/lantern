@@ -19,13 +19,17 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
 func TestPeerMutationReceiveBudget(t *testing.T) {
+	requirePeerMutationReceiveSample(t, nil, 0, 0, 0, 0)
+	requirePeerMutationReceiveSample(t, &PeerTransport{}, 0, 0, 0, 0)
 	budget := &peerMutationReceiveBudget{limit: peerauth.MaxMembers * 2}
+	transport := &PeerTransport{activeMutationFrames: budget}
 	for range peerauth.MaxMembers - 1 {
 		if !budget.reserve(1) {
 			t.Fatal("capacity denied a slot below the membership bound")
@@ -38,7 +42,7 @@ func TestPeerMutationReceiveBudget(t *testing.T) {
 	if !budget.reserve(large) || budget.reserve(large) {
 		t.Fatal("dense frames did not get one slot while all regular slots were active")
 	}
-	requireActivePeerMutations(t, budget, peerauth.MaxMembers)
+	requirePeerMutationReceiveSample(t, transport, peerauth.MaxMembers-1, peerauth.MaxMembers-1, large, 2)
 	budget.release(1)
 	if !budget.reserve(1) {
 		t.Fatal("dense frame consumed regular capacity")
@@ -47,14 +51,23 @@ func TestPeerMutationReceiveBudget(t *testing.T) {
 	for range peerauth.MaxMembers - 1 {
 		budget.release(1)
 	}
-	requireActivePeerMutations(t, budget, 0)
+	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 2)
 
 	if !budget.reserve(budget.limit) || budget.reserve(1) || !budget.reserve(large) {
 		t.Fatal("regular charge limit blocked dense admission or was bypassed")
 	}
 	budget.release(budget.limit)
 	budget.release(large)
-	requireActivePeerMutations(t, budget, 0)
+	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 3)
+}
+
+func requirePeerMutationReceiveSample(t *testing.T, transport *PeerTransport, wantRegularBytes int64, wantRegularFrames int, wantDenseBytes int64, wantRefused uint64) {
+	t.Helper()
+	regularBytes, regularFrames, denseBytes, refused := transport.MutationReceiveSample()
+	if regularBytes != wantRegularBytes || regularFrames != wantRegularFrames || denseBytes != wantDenseBytes || refused != wantRefused {
+		t.Fatalf("sample (regular bytes, regular frames, dense bytes, refused) = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			regularBytes, regularFrames, denseBytes, refused, wantRegularBytes, wantRegularFrames, wantDenseBytes, wantRefused)
+	}
 }
 
 func TestPeerMutationReceiveCodecReleasesRejectedDecode(t *testing.T) {
@@ -68,7 +81,7 @@ func TestPeerMutationReceiveCodecReleasesRejectedDecode(t *testing.T) {
 	if err := codec.Unmarshal(raw, &response); err == nil || errors.Is(err, errPeerMutationReceiveCapacity) || response.GetMutation() != nil {
 		t.Fatalf("invalid decoded mutation retained data or had the wrong error: %v", err)
 	}
-	requireActivePeerMutations(t, codec.budget, 0)
+	requirePeerMutationReceiveSample(t, &PeerTransport{activeMutationFrames: codec.budget}, 0, 0, 0, 0)
 }
 
 type activePeerMutationFixture struct {
@@ -116,6 +129,14 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	}}}
 	ordinaryResponse := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{Mutation: m}}
 	countedResponse := &pb.SubscribeWithResumeResponse{Mutation: m}
+	wire, err := proto.Marshal(countedResponse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	charge, err := protoschema.CheckedBinaryWireDecodeCharge(wire, countedResponse)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cursors := make(chan uint64, 2)
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.LanternReplicationServiceSubscribeProcedure, connect.NewServerStreamHandler(
@@ -158,7 +179,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	budget := transport.activeMutationFrames
+	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 0)
 	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
 	pump := NewPump(Config{PeerTransport: transport}, state, nil)
 	ordinaryCtx, cancelOrdinary := context.WithCancel(ctx)
@@ -172,7 +193,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("ordinary frame did not reach Apply")
 	}
-	requireActivePeerMutations(t, budget, 1)
+	requirePeerMutationReceiveSample(t, transport, 0, 0, charge, 0)
 	openCounted := func() mutationReceiveStream {
 		t.Helper()
 		resume, err := transport.resume.capture(ctx, state, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 1})
@@ -194,15 +215,15 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancelOrdinary()
-	requireActivePeerMutations(t, budget, 1)
+	requirePeerMutationReceiveSample(t, transport, 0, 0, charge, 1)
 	finish()
 	if err := <-ordinaryResult; !errors.Is(err, state.refusal) {
 		t.Fatalf("ordinary Apply result = %v", err)
 	}
-	requireActivePeerMutations(t, budget, 0)
+	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 1)
 	counted = openCounted()
 	recvErr, applyErr := counted.receiveMutation(func(original *pb.Mutation) error {
-		requireActivePeerMutations(t, budget, 1)
+		requirePeerMutationReceiveSample(t, transport, 0, 0, charge, 1)
 		if !proto.Equal(original, m) {
 			t.Fatal("retry changed the original mutation")
 		}
@@ -215,7 +236,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	if _, err := readTestMutation(counted); !errors.Is(err, io.EOF) {
 		t.Fatalf("counted completion = %v", err)
 	}
-	requireActivePeerMutations(t, budget, 0)
+	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 1)
 	if first, retry := <-cursors, <-cursors; first != 2 || retry != first || state.committed.Load() != 3 {
 		t.Fatalf("retry changed its committed cursor: first=%d retry=%d committed=%d", first, retry, state.committed.Load())
 	}
