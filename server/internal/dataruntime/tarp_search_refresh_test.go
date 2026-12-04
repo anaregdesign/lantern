@@ -790,6 +790,80 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 	}
 }
 
+func TestTarpSearchRefreshAdvancesSelectedBaseDuringStartupCleanup(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derived.Close()
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "advance-with-cleanup/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	selected, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := runtime.tarp.diskSearch
+	reader.commitGraph = executor.commitTarpSearchGraphRows
+	previous := reader.base.Load().Source()
+	var abandoned [2]uint64
+	for i := range abandoned {
+		abandoned[i], err = reserveTarpSearchBase(ctx, derived, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := search.BuildDiskBase(ctx, derived, abandoned[i], previous, func(yield func(search.DiskDocument, error) bool) {
+			yield(search.DiskDocument{Key: "orphan", Document: search.Text("never-selected")}, nil)
+		}, config.analyzer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "docs:current", Value: &pb.Vertex_String_{String_: "current"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	worker := tarpSearchRefresh{relay: runtime.tarp, config: config, active: selected}
+	worker.derived.Store(derived)
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if worker.cleanupDone || worker.cleanupAfter != abandoned[0] {
+		t.Fatal("first refresh should retire only the first abandoned base")
+	}
+	current := reader.base.Load()
+	if current == nil {
+		t.Fatal("startup cleanup cleared the selected base")
+	}
+	if current.BaseID() != selected || current.Source().Sequence != previous.Sequence+1 {
+		t.Fatalf("selected base and sequence = %d/%d, want %d/%d", current.BaseID(), current.Source().Sequence, selected, previous.Sequence+1)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		ref, err := readTarpSearchBaseRef(ctx, view)
+		if err != nil || ref.ID != selected || !sameTarpDiskSource(ref.Source, current.Source()) {
+			return fmt.Errorf("Graph did not select the advanced footer: %+v, %v", ref, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if worker.cleanupAfter != abandoned[1] || reader.base.Load() != current {
+		t.Fatal("a no-op refresh should retire the next abandoned base without publishing a new footer")
+	}
+	counter, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter))
+	if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned[1] {
+		t.Fatalf("same-ID advance changed the durable allocator: %x, %v", counter, err)
+	}
+}
+
 func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

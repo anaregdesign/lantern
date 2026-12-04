@@ -222,7 +222,10 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 			w.advanceRetry = nil
 			slog.Info("Tarp Search resumed committed advance", "base_id", retry.after.ID,
 				"previous_sequence", retry.before.Source.Sequence, "selected_sequence", retry.after.Source.Sequence)
-			return w.relay.diskSearch.reclaimChanges(ctx, w.relay.db, retry.after)
+			if err := w.relay.diskSearch.reclaimChanges(ctx, w.relay.db, retry.after); err != nil {
+				return err
+			}
+			return w.reclaimAbandonedBase(ctx)
 		}
 		if ctx.Err() != nil || errors.Is(err, tarp.ErrUnhealthy) ||
 			(!errors.Is(err, errTarpSearchCut) && !errors.Is(err, search.ErrBudgetExceeded)) {
@@ -232,9 +235,10 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		// Continue through ordinary certification and replacement.
 		w.advanceRetry = nil
 	}
-	if err := w.reclaimAbandonedBase(ctx); err != nil || !w.cleanupDone {
-		return err
-	}
+	return w.refreshSelectedGraph(ctx, rebuildCtx)
+}
+
+func (w *tarpSearchRefresh) refreshSelectedGraph(ctx, rebuildCtx context.Context) error {
 	view, err := w.readGraph(ctx)
 	if err != nil {
 		return err
@@ -251,6 +255,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, errTarpSearchCut) {
 		return err
 	}
+	derived := w.derived.Load()
 	reader := w.relay.diskSearch
 	selected := reader.base.Load()
 	if selected == nil && w.active == 0 && ref.ID != 0 {
@@ -266,13 +271,20 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	}
 	certified := selected != nil && selected.BaseID() == ref.ID && sameTarpDiskSource(selected.Source(), ref.Source) &&
 		ref.Source.Epoch == input.source.Epoch
-	if certified && reader.badBase.Load() == selected {
-		reader.base.CompareAndSwap(selected, nil)
-		reader.badBase.CompareAndSwap(selected, nil)
-		return w.rebuild(rebuildCtx, view, input, ref.ID)
-	}
-	if !certified {
+	if !certified || reader.badBase.Load() == selected {
 		reader.base.Store(nil)
+		if certified {
+			reader.badBase.CompareAndSwap(selected, nil)
+		}
+		if !w.cleanupDone {
+			// Release the Graph pin while retiring an abandoned base. Once
+			// cleanup completes, recapture the cut before building from it.
+			_ = view.Close()
+			if err := w.reclaimAbandonedBase(ctx); err != nil || !w.cleanupDone {
+				return err
+			}
+			return w.refreshSelectedGraph(ctx, rebuildCtx)
+		}
 		return w.rebuild(rebuildCtx, view, input, ref.ID)
 	}
 	// The incremental publisher will admit its own cut. Do not retain
@@ -296,7 +308,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 				return err
 			}
 		}
-		return nil
+		return w.reclaimAbandonedBase(ctx)
 	}
 	if ctx.Err() != nil || errors.Is(err, errTarpSearchGraphCommitDeferred) {
 		return err
