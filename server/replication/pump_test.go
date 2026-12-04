@@ -239,6 +239,40 @@ func TestPumpReconnectUsesCommittedOriginVector(t *testing.T) {
 	}
 }
 
+func TestPumpReconnectsAfterCleanSubscribeEOF(t *testing.T) {
+	peer := &installerTestPeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	server := startInstallerTestPeer(t, peer)
+	origin := hlc.NodeID{1}
+	cursor := map[string]uint64{hex.EncodeToString(origin[:]): 7}
+	state := &cursorTestState{cursor: cursor}
+	pump := NewPump(Config{
+		Peers: []string{server.URL}, HTTPClient: defaultH2CClient(),
+		BackoffMin: 10 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+	}, state, NewGraphOnlySnapshotInstaller(state, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- pump.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitFor(t, "reconnect after clean wire EOF", func() bool {
+		requests, _ := peer.requests()
+		return len(requests) >= 2
+	})
+	requests, snapshots := peer.requests()
+	if len(snapshots) != 0 {
+		t.Fatalf("clean EOF requested %d Snapshots", len(snapshots))
+	}
+	for _, request := range requests {
+		if !maps.Equal(request.GetFromSeqPerOrigin(), cursor) || request.GetFromLocalSeq() != 0 {
+			t.Fatalf("reconnect changed the committed cursor: %v", request)
+		}
+	}
+}
+
 func TestPumpCancelsOriginCursorBeforeSubscribe(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

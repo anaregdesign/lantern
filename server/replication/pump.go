@@ -49,6 +49,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -1328,7 +1329,11 @@ func (p *Pump) Run(ctx context.Context) error {
 		source = StaticSource{Peers: p.cfg.Peers}
 	}
 
-	sup := newPeerSupervisor(p.runPeer)
+	var workerLimit int
+	if p.cfg.PeerTransport != nil && p.cfg.PeerTransport.approvedOrigin != nil {
+		workerLimit = peerauth.MaxMembers
+	}
+	sup := newPeerSupervisor(ctx, p.runPeer, workerLimit)
 	defer sup.shutdown()
 
 	initial, err := source.Resolve(ctx)
@@ -1340,7 +1345,7 @@ func (p *Pump) Run(ctx context.Context) error {
 		p.cfg.Logger.Info("replication pump: no peers resolved and no discovery interval, running in single-instance mode")
 		return nil
 	}
-	sup.reconcile(ctx, initial)
+	sup.reconcile(initial)
 	p.cfg.Logger.Info("replication pump: starting",
 		slog.Int("peers", len(initial)),
 		slog.Duration("discovery_interval", p.cfg.DiscoveryInterval))
@@ -1365,13 +1370,13 @@ func (p *Pump) Run(ctx context.Context) error {
 					slog.Any("err", err))
 				continue
 			}
-			sup.reconcile(ctx, peers)
+			sup.reconcile(peers)
 		}
 	}
 }
 
 // runPeer is the per-peer reconnect loop. Each iteration represents
-// one Subscribe (and optional Snapshot) session. On session error,
+// one Subscribe (and optional Snapshot) session. On remote EOF or error,
 // the loop sleeps for the current backoff (doubling, capped at
 // BackoffMax) and retries until ctx is cancelled.
 //
@@ -1387,10 +1392,6 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 		p.tracker.setState(addr, PeerStateConnecting)
 		_, lastEvent := p.tracker.activity(addr)
 		err := p.session(ctx, addr)
-		if err == nil {
-			// session ended cleanly (ctx cancelled mid-stream).
-			return
-		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -1401,9 +1402,13 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 		if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
 			backoff = p.cfg.BackoffMin
 		}
-		p.tracker.recordError(addr, err)
-		log.Warn("replication pump: peer session error",
-			slog.Any("err", err), slog.Duration("backoff", backoff))
+		if err == nil {
+			p.tracker.setState(addr, PeerStateBackoff)
+		} else {
+			p.tracker.recordError(addr, err)
+			log.Warn("replication pump: peer session error",
+				slog.Any("err", err), slog.Duration("backoff", backoff))
+		}
 
 		t := time.NewTimer(backoff)
 		select {
