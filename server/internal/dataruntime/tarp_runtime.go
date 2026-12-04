@@ -148,6 +148,15 @@ func (r *ServingRuntime) TarpStorageObservations() (graph, search tarpstorage.Ob
 	return graph, search
 }
 
+// OriginRecoveryScratchBytes reports the reserved logical bytes of Origin recovery
+// images through preparation, retirement and cleanup.
+func (r *ServingRuntime) OriginRecoveryScratchBytes() uint64 {
+	if r == nil || r.tarp == nil {
+		return 0
+	}
+	return r.tarp.recoveryOrigins.scratch.reserved.Load()
+}
+
 // TarpBackupWitness binds an independently captured application history to a
 // verified physical backup at one generation and local frontier.
 type TarpBackupWitness struct {
@@ -233,7 +242,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	}()
 	if view.Revision == 0 {
 		if r.requiresOriginRecovery() {
-			initialImage, err = buildOriginRecoveryImage(ctx, r.db.Directory(), tarpOriginWitness{}, func(func(OriginState) error) error {
+			initialImage, err = r.recoveryOrigins.scratch.build(ctx, r.db.Directory(), tarpOriginWitness{}, func(func(OriginState) error) error {
 				return nil
 			})
 			if err != nil {
@@ -377,7 +386,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	var builder *originRecoveryImageBuilder
 	var scratchErr error
 	if initialImage == nil {
-		builder, scratchErr = newOriginRecoveryImageBuilder(r.db.Directory(), cut.originWitness())
+		builder, scratchErr = r.recoveryOrigins.scratch.newBuilder(ctx, r.db.Directory(), cut.originWitness())
 		if builder != nil {
 			defer builder.close()
 		}

@@ -405,7 +405,8 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_snapshot_duration_seconds` | histogram | `peer` | Wall-clock from `Snapshot()` RPC start to last-frame applied (exp buckets `(0.001, 4, 9)`). |
 | `lantern_mutation_log_fill_ratio` | gauge | — | `len(log) / cap(log)` in `[0, 1]`. ≥ 0.8 sustained means peers risk needing a Snapshot reseed. |
 | `lantern_mutation_log_evicted_total` | counter | — | Ring-buffer evictions since process start. Monotonic; sampler resets are tolerated. |
-| `lantern_origin_states_count` | gauge | — | Distinct origins tracked in `originStateTracker` (1 per writer ever observed). Steady-state ≈ peer-set size. |
+| `lantern_origin_states_count` | gauge | — | Distinct origins retained by the local apply path, including historical writers. |
+| `lantern_origin_recovery_scratch_reserved_bytes` | gauge | — | Logical Origin recovery image bytes reserved through preparation, selection and retirement. Includes overlapping images and charges awaiting confirmed cleanup. |
 | `lantern_illuminate_visited_vertices` | histogram | `algorithm`, `reduction`, `objective`, `weighting` | Vertices visited per `Illuminate` call. Per #410/#963 the labels are the orthogonal axes: `algorithm` is the traversal family (`bfs`/`ppr`/`community`) and `reduction` is the post-traversal tree reduction (`none`/`mst`/`spt`). |
 | `lantern_illuminate_visited_edges` | histogram | `algorithm`, `reduction`, `objective`, `weighting` | Edges visited per `Illuminate` call. Same labels as above. |
 | `lantern_illuminate_duration_seconds` | histogram | `algorithm`, `reduction`, `objective`, `weighting`, `phase` | Per-phase (`traversal`, `optimize`) wall-clock; `optimize` only emitted when a reduction actually ran (i.e. `reduction != none`, for the `bfs` and `community` families). |

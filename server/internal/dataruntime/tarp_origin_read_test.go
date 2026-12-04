@@ -759,10 +759,11 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 		t.Fatalf("disjoint peer advance: %v", err)
 	}
 	image.mu.RLock()
-	rotated := image.base != initialBase && len(image.delta) == 1 && image.delta[0].Origin == disjoint
+	rotated := image.base != initialBase && image.base.scratch == &image.scratch &&
+		len(image.delta) == 1 && image.delta[0].Origin == disjoint
 	image.mu.RUnlock()
-	if !rotated {
-		t.Fatal("the bounded delta did not rotate before the disjoint publication")
+	if reserved := image.scratch.reserved.Load(); !rotated || reserved != originRecoveryRecordBytes {
+		t.Fatalf("bounded delta rotation reserved %d bytes, want %d for only its acknowledged base", reserved, originRecoveryRecordBytes)
 	}
 	want := map[string]uint64{
 		hex.EncodeToString(owner[:]):    2,
@@ -891,7 +892,8 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	defer cut.close()
 	before := cut.acknowledged.tarpOriginWitness
 	imageDir := t.TempDir()
-	base, err := buildOriginRecoveryImage(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
+	var scratch originRecoveryScratch
+	base, err := scratch.build(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -909,6 +911,9 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	if got, err := base.point(ctx, before, low); err != nil || got != oldLow {
 		t.Fatalf("old independent point = %+v, %v", got, err)
 	}
+	if reserved := scratch.reserved.Load(); reserved != before.count*originRecoveryRecordBytes {
+		t.Fatalf("initial recovery image reserved %d bytes for %d Origins", reserved, before.count)
+	}
 	if got, err := base.point(ctx, before, mid); err != nil || got != (OriginState{}) {
 		t.Fatalf("old independent absence = %+v, %v", got, err)
 	}
@@ -920,11 +925,17 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	if bad, err := base.rotate(ctx, imageDir, before, after, []OriginState{forged, addedMid}); bad != nil || !errors.Is(err, errInvalidTarpOriginProof) {
 		t.Fatalf("rotation admitted an incorrect update: %v", err)
 	}
+	if reserved := scratch.reserved.Load(); reserved != before.count*originRecoveryRecordBytes {
+		t.Fatalf("invalid successor retained scratch: %d bytes", reserved)
+	}
 	next, err := base.rotate(ctx, imageDir, before, after, []OriginState{updatedLow, addedMid})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = next.close() }()
+	if reserved := scratch.reserved.Load(); reserved != (before.count+after.count)*originRecoveryRecordBytes {
+		t.Fatalf("old and new recovery images reserved %d bytes", reserved)
+	}
 	want := []OriginState{updatedLow, addedMid, unchangedHigh}
 	index := 0
 	if err := next.visit(ctx, after, func(row OriginState) error {
@@ -948,6 +959,9 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	}
 	if got, err := next.point(ctx, after, mid); got != (OriginState{}) || !errors.Is(err, errInvalidTarpOriginProof) {
 		t.Fatalf("same-size row replacement passed its point proof: %+v, %v", got, err)
+	}
+	if err := errors.Join(base.close(), base.close()); err != nil || scratch.reserved.Load() != after.count*originRecoveryRecordBytes {
+		t.Fatalf("closing the predecessor released the wrong lease: %d bytes/%v", scratch.reserved.Load(), err)
 	}
 }
 

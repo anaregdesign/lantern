@@ -266,7 +266,11 @@ a leader. Grouped by concern:
 - **Dropped frames (RCA).** `lantern_replication_dropped_total{peer,reason}`
   (reasons: `self_echo`, `subscribe_failed`, `snapshot_failed`, `dial_failed`,
   `peerstatus_failed`, `catchup_failed`, `discovery_failed`, `ctx_cancel`, `clean`),
-  `lantern_origin_states_count` (distinct writers ever seen ≈ peer-set size).
+  `lantern_origin_states_count` (distinct retained writers, including historical origins).
+- **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
+  counts the logical bytes reserved by active, staged, and retiring recovery
+  files until cleanup is confirmed. Disk allocation and peer transfer scratch
+  have separate lifetimes.
 
 Publication timing separates queueing from owner work. The histogram
 `lantern_publication_gate_seconds{category,phase}` records four monotonic

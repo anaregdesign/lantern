@@ -132,6 +132,9 @@ type DomainMetrics struct {
 	mutationLogEvicted    prometheus.Counter
 	originStatesCount     prometheus.Gauge
 
+	originRecoveryScratchBytes  prometheus.Gauge
+	originRecoveryScratchSample func() uint64
+
 	// Validation / back-pressure rejection counters (#222). Bumped on
 	// every InvalidArgument / ResourceExhausted / tombstone-clamp drop
 	// the server emits before the request reaches its handler
@@ -768,7 +771,11 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		}),
 		originStatesCount: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_origin_states_count",
-			Help: "Number of distinct origin NodeIDs the local apply path has recorded in its per-origin watermark table.",
+			Help: "Number of distinct origin NodeIDs recorded by the local apply path.",
+		}),
+		originRecoveryScratchBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lantern_origin_recovery_scratch_reserved_bytes",
+			Help: "Logical record bytes reserved by Origin recovery images through preparation, selection and retirement until cleanup is confirmed.",
 		}),
 		validationRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lantern_validation_rejected_total",
@@ -819,7 +826,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		m.receiptNoLongerProvable,
 		m.peerConnected, m.replicationApplyTotal, m.snapshotReplayedTotal,
 		m.snapshotVertices, m.snapshotEdges, m.snapshotDuration,
-		m.mutationLogFillRatio, m.mutationLogEvicted, m.originStatesCount,
+		m.mutationLogFillRatio, m.mutationLogEvicted, m.originStatesCount, m.originRecoveryScratchBytes,
 		m.validationRejected, m.rateLimitRejected, m.tombstoneClampRejected,
 		m.mutationLogSubscriberDropped, m.capacityLimit)
 
@@ -1375,6 +1382,12 @@ func (m *DomainMetrics) BindOriginStatesSampler(s OriginStatesSampler) {
 	m.originSample = s
 }
 
+// BindOriginRecoveryScratchSampler installs the serving runtime's scratch
+// sampler before the metrics loop starts.
+func (m *DomainMetrics) BindOriginRecoveryScratchSampler(sample func() uint64) {
+	m.originRecoveryScratchSample = sample
+}
+
 // BindSearchIndexSampler installs the search-index size callback.
 // Must be called before Run; safe to call exactly once during wiring.
 // A nil sampler leaves lantern_search_index_terms and
@@ -1469,6 +1482,9 @@ func (m *DomainMetrics) tick() {
 	}
 	if m.originSample != nil {
 		m.originStatesCount.Set(float64(m.originSample()))
+	}
+	if m.originRecoveryScratchSample != nil {
+		m.originRecoveryScratchBytes.Set(float64(m.originRecoveryScratchSample()))
 	}
 	if m.searchIndexSample != nil {
 		stats := m.searchIndexSample()

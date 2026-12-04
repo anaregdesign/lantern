@@ -1006,9 +1006,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if err != nil {
 		return nil, err
 	}
-	origins, err := sealStagedTarpOrigins(ctx, target, tarpRelayCut{
+	origins, err := s.runtime.tarp.sealStagedOrigins(ctx, target, tarpRelayCut{
 		receipts: true, origins: item.capture.OriginCount(), originProof: originProof,
-	}, s.runtime.tarp.requiresOriginRecovery())
+	})
 	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}

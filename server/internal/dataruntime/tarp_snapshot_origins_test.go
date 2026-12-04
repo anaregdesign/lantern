@@ -90,8 +90,12 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 			rt.NodeID(): {},
 		}
 		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending)
+		defer union.seal.closeRecovery()
 		if err != nil || union.count != baseCount+1 {
 			t.Fatalf("bounded origin union = %+v, err=%v", union, err)
+		}
+		if got := rt.OriginRecoveryScratchBytes(); got != (baseCount+union.count)*originRecoveryRecordBytes {
+			t.Fatalf("active and staged Origin images reserved %d bytes", got)
 		}
 		if len(union.pending) != 3 ||
 			union.pending[advanceID] != (snapshotPendingOrigin{cutoff: 12, advanced: true}) ||
@@ -130,6 +134,10 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 			t.Fatal("staging accepted a different acknowledged Origin witness")
 		}
 		target.Abort()
+		union.seal.closeRecovery()
+		if got := rt.OriginRecoveryScratchBytes(); got != baseCount*originRecoveryRecordBytes {
+			t.Fatalf("aborted Origin image left %d bytes reserved for the active cut", got)
+		}
 		advanceSnapshotTestServiceRevision(t, rt.GraphStore())
 		drifted, err := s.pinPublishedOrigins(ctx)
 		if err != nil {
@@ -144,6 +152,10 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 	s.origins.m[advanceID] = originRow{seq: ^uint64(0), hlc: oldStamp}
 	s.origins.mu.Unlock()
 	install(baseInput, newStamp)
+	const selectedBytes = (baseCount + 1) * originRecoveryRecordBytes
+	if got := rt.OriginRecoveryScratchBytes(); got != selectedBytes {
+		t.Fatalf("selected Origin recovery bytes = %d, want %d", got, selectedBytes)
+	}
 	if got := s.LocalSeq(advanceID); got != 12 {
 		t.Fatalf("published projection reused a stale snapshot sequence: %d", got)
 	}
@@ -169,7 +181,13 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if got := rt.OriginRecoveryScratchBytes(); got != 0 {
+		t.Fatalf("runtime close left %d Origin recovery bytes reserved", got)
+	}
 	rt, s = openTarpTestRuntime(t, dir, 16)
+	if got := rt.OriginRecoveryScratchBytes(); got != selectedBytes {
+		t.Fatalf("reopened Origin recovery bytes = %d, want %d", got, selectedBytes)
+	}
 	if got := s.OriginStatesCount(); got != baseCount+1 || s.LocalSeq(advanceID) != 12 || s.LocalSeq(insertID) != 3 {
 		t.Fatalf("reopened origin projection: count=%d advance=%d insert=%d", got, s.LocalSeq(advanceID), s.LocalSeq(insertID))
 	}

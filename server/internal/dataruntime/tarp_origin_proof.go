@@ -348,11 +348,11 @@ func (s *tarpSealedOrigins) publishRecovery(owner *tarpOriginRecovery, next tarp
 	return old
 }
 
-func sealStagedTarpOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut, requireRecovery bool) (tarpSealedOrigins, error) {
+func (r *tarpRelay) sealStagedOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut) (tarpSealedOrigins, error) {
 	verified := tarpSealedOrigins{count: cut.origins, root: cut.originProof, receipts: cut.receipts}
 	seal, err := target.SealServiceRows(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		local := active.Database().NodeID()
-		builder, scratchErr := newOriginRecoveryImageBuilder(active.Database().Directory(), cut.originWitness())
+		builder, scratchErr := r.recoveryOrigins.scratch.newBuilder(ctx, active.Database().Directory(), cut.originWitness())
 		if builder != nil {
 			defer builder.close()
 		}
@@ -370,7 +370,7 @@ func sealStagedTarpOrigins(ctx context.Context, target *graphstore.Generation, c
 		if scratchErr == nil {
 			verified.recovery, scratchErr = builder.finish(ctx)
 		}
-		if scratchErr != nil && requireRecovery {
+		if scratchErr != nil && r.requiresOriginRecovery() {
 			return fmt.Errorf("prepare selected Origin recovery image: %w", scratchErr)
 		}
 		return nil

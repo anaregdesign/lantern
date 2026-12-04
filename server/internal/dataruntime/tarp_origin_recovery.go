@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -31,7 +32,7 @@ var errOriginRecoveryUnavailable = errors.New("acknowledged Origin recovery imag
 
 const originRecoveryScratchPrefix = ".lantern-origin-recovery-"
 const originRecoveryBodyBytes = len(hlc.NodeID{}) + 36
-const originRecoveryRecordBytes = originRecoveryBodyBytes + sha256.Size
+const originRecoveryRecordBytes = uint64(originRecoveryBodyBytes + sha256.Size)
 
 // Remove named scratch from older attempts while GraphStore owns its
 // exclusive directory lease. Most hosts unlink the open file immediately.
@@ -71,10 +72,45 @@ func reclaimOriginRecoveryScratch(ctx context.Context, directory string) error {
 }
 
 type originRecoveryImage struct {
-	file    *os.File
-	path    string
-	witness tarpOriginWitness
-	key     [32]byte
+	file         *os.File
+	path         string
+	witness      tarpOriginWitness
+	key          [32]byte
+	scratch      *originRecoveryScratch
+	scratchBytes uint64
+	fileClosed   bool
+	fileCloseErr error
+}
+
+// originRecoveryScratch accounts for the logical record bytes owned by the
+// runtime's active, building or retiring images. The witnessed row count
+// bounds each lease. An aggregate policy can only be imposed at Origin
+// admission, where every later rotation and repair can be covered.
+type originRecoveryScratch struct {
+	reserved atomic.Uint64
+}
+
+func (scratch *originRecoveryScratch) reserve(ctx context.Context, count uint64) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if count > uint64(math.MaxInt64)/originRecoveryRecordBytes {
+		return 0, errInvalidTarpOriginProof
+	}
+	bytes := count * originRecoveryRecordBytes
+	for {
+		used := scratch.reserved.Load()
+		if bytes > math.MaxUint64-used {
+			return 0, errOriginRecoveryUnavailable
+		}
+		if scratch.reserved.CompareAndSwap(used, used+bytes) {
+			return bytes, nil
+		}
+	}
+}
+
+func (scratch *originRecoveryScratch) release(bytes uint64) {
+	scratch.reserved.Add(-bytes)
 }
 
 type originRecoveryImageBuilder struct {
@@ -84,15 +120,17 @@ type originRecoveryImageBuilder struct {
 	out   *bufio.Writer
 }
 
-func newOriginRecoveryImageBuilder(dir string, witness tarpOriginWitness) (*originRecoveryImageBuilder, error) {
-	if witness.count > uint64(math.MaxInt64/int64(originRecoveryRecordBytes)) {
-		return nil, errInvalidTarpOriginProof
-	}
-	file, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
+func (scratch *originRecoveryScratch) newBuilder(ctx context.Context, dir string, witness tarpOriginWitness) (*originRecoveryImageBuilder, error) {
+	bytes, err := scratch.reserve(ctx, witness.count)
 	if err != nil {
 		return nil, err
 	}
-	image := &originRecoveryImage{file: file, witness: witness}
+	file, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
+	if err != nil {
+		scratch.release(bytes)
+		return nil, err
+	}
+	image := &originRecoveryImage{file: file, witness: witness, scratch: scratch, scratchBytes: bytes}
 	// The file has no durable authority. Unlink where supported so a crash
 	// cannot leave scratch for later Opens to discover or reuse.
 	if err := os.Remove(file.Name()); err != nil {
@@ -155,8 +193,8 @@ func (builder *originRecoveryImageBuilder) close() {
 	}
 }
 
-func buildOriginRecoveryImage(ctx context.Context, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
-	builder, err := newOriginRecoveryImageBuilder(dir, witness)
+func (scratch *originRecoveryScratch) build(ctx context.Context, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
+	builder, err := scratch.newBuilder(ctx, dir, witness)
 	if err != nil {
 		return nil, err
 	}
@@ -167,10 +205,28 @@ func buildOriginRecoveryImage(ctx context.Context, dir string, witness tarpOrigi
 	return builder.finish(ctx)
 }
 
+// close has exclusive custody either before publication or after the last
+// reader has left the retired image.
 func (image *originRecoveryImage) close() error {
-	err := image.file.Close()
+	if image.scratch == nil {
+		return nil
+	}
+	if !image.fileClosed {
+		image.fileClosed = true
+		image.fileCloseErr = image.file.Close()
+		if errors.Is(image.fileCloseErr, os.ErrClosed) {
+			image.fileCloseErr = nil
+		}
+	}
+	err := image.fileCloseErr
 	if image.path != "" {
-		err = errors.Join(err, os.Remove(image.path))
+		if removeErr := os.Remove(image.path); !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}
+	if err == nil {
+		image.scratch.release(image.scratchBytes)
+		image.scratch = nil
 	}
 	return err
 }
@@ -190,14 +246,14 @@ func (image *originRecoveryImage) tag(index uint64, body []byte) [32]byte {
 }
 
 func (image *originRecoveryImage) check(witness tarpOriginWitness) error {
-	if image.witness != witness {
+	if image.witness != witness || image.scratch == nil {
 		return errInvalidTarpOriginProof
 	}
 	info, err := image.file.Stat()
 	if err != nil {
 		return err
 	}
-	if info.Size() != int64(witness.count)*int64(originRecoveryRecordBytes) {
+	if info.Size() != int64(image.scratchBytes) {
 		return errInvalidTarpOriginProof
 	}
 	return nil
@@ -285,10 +341,10 @@ func (image *originRecoveryImage) visitMerged(ctx context.Context, ordered []Ori
 }
 
 func (image *originRecoveryImage) rotate(ctx context.Context, dir string, before, after tarpOriginWitness, ordered []OriginState) (*originRecoveryImage, error) {
-	if image.witness != before {
+	if image.witness != before || image.scratch == nil {
 		return nil, errInvalidTarpOriginProof
 	}
-	return buildOriginRecoveryImage(ctx, dir, after, func(emit func(OriginState) error) error {
+	return image.scratch.build(ctx, dir, after, func(emit func(OriginState) error) error {
 		return image.visitMerged(ctx, ordered, emit)
 	})
 }
@@ -301,6 +357,7 @@ func (image *originRecoveryImage) rotate(ctx context.Context, dir string, before
 // also keeps file access and the shutdown lifetime independent of that cut.
 type tarpOriginRecovery struct {
 	mu           sync.RWMutex
+	scratch      originRecoveryScratch
 	base         *originRecoveryImage
 	delta        []OriginState
 	acknowledged tarpOriginWitness
@@ -321,7 +378,7 @@ func (state *tarpOriginRecovery) adoptInitial(base *originRecoveryImage) {
 func (state *tarpOriginRecovery) replace(base *originRecoveryImage, next tarpAcknowledgedOrigins) (*originRecoveryImage, bool) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if base == nil || state.closed || base.witness.count != next.count || base.witness.root != next.root {
+	if base == nil || base.scratch != &state.scratch || state.closed || base.witness.count != next.count || base.witness.root != next.root {
 		return nil, false
 	}
 	old := state.base
