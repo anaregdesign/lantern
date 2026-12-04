@@ -15,7 +15,7 @@ import (
 )
 
 var errGraphSnapshotNeedsMerge = errors.New("GraphOnly Snapshot requires a causal merge")
-var errGraphSnapshotFloorBaseChanged = errors.New("GraphOnly Edge floor Snapshot base changed")
+var errGraphSnapshotBaseChanged = errors.New("GraphOnly Snapshot seed changed")
 
 type initialTarpGraphSnapshot struct {
 	at                   time.Time
@@ -37,7 +37,7 @@ type initialTarpGraphSnapshot struct {
 	supersedesAdds       bool
 	walOnlyAddRepairs    int
 	allowDescriptorReuse bool
-	recaptureFloorBase   bool
+	recaptureSeed        bool
 	refusedRevision      uint64
 	searchIndexErr       error
 }
@@ -92,12 +92,12 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		return err
 	}
-	requiresFloorBase := i.recaptureFloorBase && i.allowDescriptorReuse && !i.supersedesAdds
-	if requiresFloorBase && !i.coldBase.CanRebuildSelectedProjection(view) {
+	requiresCertifiedSeed := i.recaptureSeed && i.allowDescriptorReuse && !i.supersedesAdds
+	if requiresCertifiedSeed && !i.coldBase.CanRebuildSelectedProjection(view) {
 		if err := view.Close(); err != nil {
 			return err
 		}
-		return errGraphSnapshotFloorBaseChanged
+		return errGraphSnapshotBaseChanged
 	}
 	empty, err := view.Rows().EmptyGraph(ctx)
 	eligible := empty
@@ -135,8 +135,8 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	}
 	if err != nil || !eligible {
 		target.Abort()
-		if requiresFloorBase && (err == nil || err == graphstore.ErrGenerationChanged) {
-			return errGraphSnapshotFloorBaseChanged
+		if requiresCertifiedSeed && (err == nil || errors.Is(err, graphstore.ErrGenerationChanged)) {
+			return errGraphSnapshotBaseChanged
 		}
 		if err != nil {
 			return err
@@ -278,7 +278,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := initial.certifyColdBase(ctx, s.runtime.tarp.db, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
-	initial.recaptureFloorBase = source.EdgeFloorsOnly() &&
+	initial.recaptureSeed = initial.seededMerge &&
 		header.GetFormat() == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 &&
 		header.GetNamespaceFormat() != "" && initial.coldBase != nil &&
 		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
@@ -300,7 +300,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		}
 	}
 	finish, err := s.beginSnapshotInstallChecked(ctx, source.Check, initial)
-	if errors.Is(err, errGraphSnapshotFloorBaseChanged) {
+	if errors.Is(err, errGraphSnapshotBaseChanged) {
 		// Begin failed before replay and released both latches. Certify the
 		// current bounded seed on a new pin using the original sealed source.
 		if err := source.Check(); err != nil {
@@ -313,7 +313,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 			return false, nil, publicationGapError()
 		}
 		finish, err = s.beginSnapshotInstallChecked(ctx, source.Check, initial)
-		if errors.Is(err, errGraphSnapshotFloorBaseChanged) || errors.Is(err, errGraphSnapshotNeedsMerge) {
+		if errors.Is(err, errGraphSnapshotBaseChanged) || errors.Is(err, errGraphSnapshotNeedsMerge) {
 			return false, nil, publicationGapError()
 		}
 	}

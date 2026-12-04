@@ -1649,11 +1649,17 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesNormalizedSeed(t *testing.T) 
 	})
 }
 
-func TestTarpNamespacedGraphOnlyFloorSnapshotRecertifiesAfterPublicationDrift(t *testing.T) {
+func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		floor  bool
 		drifts int
-	}{{name: "recaptured", drifts: 1}, {name: "second drift refuses before replay", drifts: 2}} {
+	}{
+		{name: "Edge floor recaptured", floor: true, drifts: 1},
+		{name: "Edge floor refuses second drift", floor: true, drifts: 2},
+		{name: "finite Vertex recaptured", drifts: 1},
+		{name: "finite Vertex refuses second drift", drifts: 2},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
@@ -1667,10 +1673,16 @@ func TestTarpNamespacedGraphOnlyFloorSnapshotRecertifiesAfterPublicationDrift(t 
 			if !target.graph.UsesSettledUnprojectedEdgeHeaders() || target.graph.ResidentEdgeCount() != 0 {
 				t.Fatal("receiver lacks a certified durable Edge")
 			}
-			if reply, err := donor.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{
-				Edge: &pb.Edge{Tail: "floor", Head: "only", Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
-			}); err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
-				t.Fatalf("populate donor floor: %v/%v", reply, err)
+			imported := &pb.Vertex{Key: "incoming", Value: &pb.Vertex_String_{String_: "sealed"}, Expiration: timestamppb.New(time.Now().Add(time.Hour))}
+			if tc.floor {
+				if reply, err := donor.Executor().Public().PutEdge(ctx, &pb.PutEdgeRequest{
+					Edge: &pb.Edge{Tail: "floor", Head: "only", Weight: 1, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+				}); err != nil || reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
+					t.Fatalf("populate donor floor: %v/%v", reply, err)
+				}
+			} else if reply, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: imported}); err != nil ||
+				reply.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("populate donor Vertex: %v/%v", reply, err)
 			}
 			sink := new(snapshotFrameSink)
 			if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
@@ -1678,10 +1690,17 @@ func TestTarpNamespacedGraphOnlyFloorSnapshotRecertifiesAfterPublicationDrift(t 
 			}, sink); err != nil {
 				t.Fatal(err)
 			}
-			if len(sink.frames) != 3 || sink.frames[1].GetEdgeCausalBarrier() == nil {
-				t.Fatalf("producer did not emit a native floor-only body: %v", sink.frames)
+			if len(sink.frames) != 3 {
+				t.Fatalf("producer did not emit a single native effect: %v", sink.frames)
 			}
 			wireFloor := sink.frames[1].GetEdgeCausalBarrier()
+			want := replication.SnapshotGraphCounts{Vertices: 1}
+			if tc.floor {
+				want = replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}
+			}
+			if tc.floor != (wireFloor != nil) || !tc.floor && sink.frames[1].GetVertex() == nil {
+				t.Fatalf("producer emitted the wrong Snapshot effect: %v", sink.frames[1])
+			}
 			db := target.GraphStore()
 			old, err := db.Read()
 			if err != nil {
@@ -1726,31 +1745,41 @@ func TestTarpNamespacedGraphOnlyFloorSnapshotRecertifiesAfterPublicationDrift(t 
 				}
 				outcome, err = install()
 			}
-			if err != nil || !probe.installed || outcome.Graph != (replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}) ||
+			if err != nil || !probe.installed || outcome.Graph != want ||
 				receiver.SnapshotRepairRequired() || requireCommittedOriginSequence(t, receiver, donor.NodeID()) != 1 {
-				t.Fatalf("never selected the floor-only body on its certified cut: direct=%t %+v/%v", probe.installed, outcome, err)
+				t.Fatalf("never selected the sealed body on its certified cut: direct=%t %+v/%v", probe.installed, outcome, err)
 			}
 			rows, err := diskRows()
 			if err != nil {
 				t.Fatal(err)
 			}
-			pair := graphstore.EdgeKey[string]{Tail: wireFloor.GetTail(), Head: wireFloor.GetHead()}
-			if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
-				t.Fatalf("old pin changed: %+v/%v", prior, err)
-			}
-			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
-				if err != nil || got.Barrier != hlcFromProto(wireFloor.GetHlc()) || view.Lineage() == old.Lineage() {
-					t.Fatalf("selected floor/cut: %+v/%v", got, err)
+			if tc.floor {
+				pair := graphstore.EdgeKey[string]{Tail: wireFloor.GetTail(), Head: wireFloor.GetHead()}
+				if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+					t.Fatalf("old pin changed: %+v/%v", prior, err)
 				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
+					if err != nil || got.Barrier != hlcFromProto(wireFloor.GetHlc()) || view.Lineage() == old.Lineage() {
+						t.Fatalf("selected floor/cut: %+v/%v", got, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:incoming"); err != nil || found {
+					t.Fatalf("old pin changed: %t/%v", found, err)
+				}
+				if got, err := receiver.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: imported.GetKey()}); err != nil ||
+					!proto.Equal(got.GetVertex(), imported) {
+					t.Fatalf("selected finite Vertex: %v/%v", got, err)
+				}
 			}
 			if edge, err := receiver.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "keep", Head: "connected"}); err != nil ||
 				edge.GetEdge().GetWeight() != 7 || !target.graph.UsesSettledUnprojectedEdgeHeaders() ||
 				target.graph.ResidentEdgeCount() != 0 || len(target.graph.SnapshotVertices()) != 0 {
-				t.Fatalf("floor install changed receiver topology: %v/%v", edge, err)
+				t.Fatalf("install changed receiver topology: %v/%v", edge, err)
 			}
 		})
 	}

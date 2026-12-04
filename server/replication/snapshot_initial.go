@@ -73,9 +73,6 @@ func (s *InitialGraphSnapshotSource) SupportsSeededMerge() bool { return s.seede
 // compatibility merge, which reads prior effects in original wire order.
 func (s *InitialGraphSnapshotSource) RequiresWireOrderMerge() bool { return s.wireOrderMerge }
 
-// EdgeFloorsOnly reports a sealed body containing only Edge D3/D4.
-func (s *InitialGraphSnapshotSource) EdgeFloorsOnly() bool { return s.graph.edgesOnlyFloors() }
-
 // HasTombstones selects the causal merge even on an empty receiver.
 func (s *InitialGraphSnapshotSource) HasTombstones() bool {
 	return s.graph.VertexTombstones != 0 || s.graph.EdgeTombstones != 0 || s.graph.EdgeContributionTombstones != 0
