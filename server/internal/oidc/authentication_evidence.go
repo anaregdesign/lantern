@@ -92,11 +92,27 @@ func exchangeBinding(trust Trust, discovery Discovery, verifier string) [32]byte
 	}{trust, discovery, evidenceDigest("pkce", verifier)})
 }
 
+// exchangeInputDigest checks that the compact data still belongs to the full
+// binding established at Begin. It is private custody, separate from evidence.
+func (t loginTransaction) exchangeInputDigest() [32]byte {
+	return evidenceDigest("code-exchange-inputs", struct {
+		Trust         Trust
+		Endpoint      string
+		Binding, PKCE [32]byte
+	}{t.trust, t.tokenEndpoint, t.exchangeBinding, evidenceDigest("pkce", t.verifier)})
+}
+
+func (c LoginCompletion) hasExchangeBinding() bool {
+	t := c.transaction
+	return c.consumedState != ([32]byte{}) && t.exchangeBinding != ([32]byte{}) &&
+		t.exchangeInputs != ([32]byte{}) && t.exchangeInputs == t.exchangeInputDigest()
+}
+
 // VerifyLoginCompletion joins a consumed transaction and its actual successful
 // exchange. VerifyID/VerifyLogin alone never assert completion of this flow.
 func (v *Verifier) VerifyLoginCompletion(ctx context.Context, completion LoginCompletion, tokens CodeTokens) (VerifiedIdentity, error) {
 	t := completion.transaction
-	if completion.consumedState == [32]byte{} || tokens.binding == [32]byte{} || tokens.binding != exchangeBinding(t.trust, t.discovery, t.verifier) {
+	if !completion.hasExchangeBinding() || tokens.binding != t.exchangeBinding {
 		return VerifiedIdentity{}, ErrInvalidToken
 	}
 	verified, err := v.VerifyLogin(ctx, tokens.idToken, t.trust, t.nonce, tokens.accessToken)

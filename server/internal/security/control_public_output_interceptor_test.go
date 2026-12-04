@@ -17,6 +17,12 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
+func testCurrentOutputOptions(limits CurrentOutputLimits, guard connect.HandlerOption, options ...connect.HandlerOption) []connect.HandlerOption {
+	result := []connect.HandlerOption{guard}
+	result = append(result, options...)
+	return append(result, rpcwire.BoundedMessageOptions(limits.ReadBytes, limits.SendBytes, nil)...)
+}
+
 // Actual TLS/HTTP/Connect codecs and compression, with qualified time and
 // credential facts from the existing test owner. This is output-seam evidence,
 // not the separate production-constructor/native-time public acceptance.
@@ -34,7 +40,7 @@ func TestCurrentPublicOutputTLSProtocolMatrix(t *testing.T) {
 		return ctx, a.BindCurrentSelfOutput(ctx)
 	}
 	mux := http.NewServeMux()
-	mux.Handle(unaryPath, p.Handler(func() http.Handler {
+	mux.Handle(unaryPath, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(unaryPath, func(ctx context.Context, _ *connect.Request[pb.GetCurrentPrincipalRequest]) (*connect.Response[pb.GetCurrentPrincipalResponse], error) {
 			if _, err := bind(ctx); err != nil {
 				return nil, connect.NewError(connect.CodeUnavailable, err)
@@ -43,9 +49,9 @@ func TestCurrentPublicOutputTLSProtocolMatrix(t *testing.T) {
 			response.Header().Set("X-Current-Header", "initial")
 			response.Trailer().Set("X-Current-Trailer", "terminal")
 			return response, nil
-		}, p.Options(connect.WithCompressMinBytes(1))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithCompressMinBytes(1))...)
 	}))
-	mux.Handle(streamPath, p.Handler(func() http.Handler {
+	mux.Handle(streamPath, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewServerStreamHandler(streamPath, func(ctx context.Context, _ *connect.Request[pb.WatchChangesRequest], stream *connect.ServerStream[pb.WatchChangesResponse]) error {
 			if _, err := bind(ctx); err != nil {
 				return connect.NewError(connect.CodeUnavailable, err)
@@ -56,7 +62,7 @@ func TestCurrentPublicOutputTLSProtocolMatrix(t *testing.T) {
 			}
 			stream.ResponseTrailer().Set("X-Current-Trailer", "terminal")
 			return nil
-		}, p.Options(connect.WithCompressMinBytes(1))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithCompressMinBytes(1))...)
 	}))
 	mux.HandleFunc("/auth/return", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := bind(r.Context()); err != nil {
@@ -136,7 +142,7 @@ func TestCurrentPublicOutputUnaryRefusalKeepsProtocolOnly(t *testing.T) {
 	o, p, server, _ := currentPublicOutputFixture(t)
 	const path = "/graph.v1.LanternSecurityService/GetCurrentPrincipal"
 	var entered atomic.Uint64
-	server.Config.Handler = p.Wrap(p.Handler(func() http.Handler {
+	server.Config.Handler = p.Wrap(p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, _ *connect.Request[pb.GetCurrentPrincipalRequest]) (*connect.Response[pb.GetCurrentPrincipalResponse], error) {
 			request, err := currentRequest(ctx, o)
 			if err != nil {
@@ -158,7 +164,7 @@ func TestCurrentPublicOutputUnaryRefusalKeepsProtocolOnly(t *testing.T) {
 			}
 			failure.AddDetail(detail)
 			return nil, failure
-		}, p.Options(connect.WithCompressMinBytes(1))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithCompressMinBytes(1))...)
 	}))
 	server.StartTLS()
 	for _, h2 := range []bool{false, true} {
@@ -236,7 +242,7 @@ func TestCurrentPublicOutputUnaryRefusalKeepsProtocolOnly(t *testing.T) {
 func TestCurrentPublicOutputStreamingRefusalKeepsProtocolOnly(t *testing.T) {
 	_, p, server, _ := currentPublicOutputFixture(t)
 	const path = "/graph.v1.LanternChangeService/WatchChanges"
-	server.Config.Handler = p.Wrap(p.Handler(func() http.Handler {
+	server.Config.Handler = p.Wrap(p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewServerStreamHandler(path, func(_ context.Context, _ *connect.Request[pb.WatchChangesRequest], stream *connect.ServerStream[pb.WatchChangesResponse]) error {
 			stream.ResponseHeader().Set("Content-Type", "protected-type")
 			stream.ResponseHeader().Set("Set-Cookie", "protected-cookie")
@@ -250,7 +256,7 @@ func TestCurrentPublicOutputStreamingRefusalKeepsProtocolOnly(t *testing.T) {
 			}
 			failure.AddDetail(detail)
 			return failure
-		}, p.Options(connect.WithCompressMinBytes(1))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithCompressMinBytes(1))...)
 	}))
 	server.StartTLS()
 	for _, protocol := range []string{"connect-proto", "connect-json", "grpc", "grpc-web"} {
@@ -307,7 +313,7 @@ func TestCurrentPublicOutputHTTP2RequestsCannotShareFinalEvent(t *testing.T) {
 	}})
 	var mu sync.Mutex
 	var recipients []*currentOutputRequest
-	server.Config.Handler = p.Wrap(p.Handler(func() http.Handler {
+	server.Config.Handler = p.Wrap(p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.GetCurrentPrincipalRequest]) (*connect.Response[pb.GetCurrentPrincipalResponse], error) {
 			r, _ := currentRequest(ctx, o)
 			mu.Lock()
@@ -325,7 +331,7 @@ func TestCurrentPublicOutputHTTP2RequestsCannotShareFinalEvent(t *testing.T) {
 				return nil, err
 			}
 			return connect.NewResponse(&pb.GetCurrentPrincipalResponse{Identity: &pb.SecurityIdentity{Subject: req.Header().Get("X-Test-Request")}}), nil
-		}, p.Options(rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
+		}, testCurrentOutputOptions(limits, guard, rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
 	server.StartTLS()
 	client := connect.NewClient[pb.GetCurrentPrincipalRequest, pb.GetCurrentPrincipalResponse](server.Client(), server.URL+path)
@@ -365,7 +371,7 @@ func TestCurrentPublicOutputDecodeRefusalTLSProtocols(t *testing.T) {
 	o, p, server, _ := currentPublicOutputFixture(t)
 	const path = "/graph.v1.LanternService/PutVertices"
 	var entered atomic.Int64
-	server.Config.Handler = p.Wrap(p.Handler(func() http.Handler {
+	server.Config.Handler = p.Wrap(p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.PutVerticesRequest]) (*connect.Response[pb.PutVerticesResponse], error) {
 			entered.Add(1)
 			_, a, err := o.WithRequestCredential(ctx, authorityFakeCredentialProducer{})
@@ -376,7 +382,7 @@ func TestCurrentPublicOutputDecodeRefusalTLSProtocols(t *testing.T) {
 				return nil, err
 			}
 			return connect.NewResponse(&pb.PutVerticesResponse{}), nil
-		}, p.Options(connect.WithReadMaxBytes(p.limits.ReadBytes), connect.WithSendMaxBytes(p.limits.SendBytes))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithReadMaxBytes(p.limits.ReadBytes), connect.WithSendMaxBytes(p.limits.SendBytes))...)
 	}))
 	server.StartTLS()
 	bad := &pb.PutVerticesRequest{Vertices: make([]*pb.Vertex, 65536)}
@@ -495,7 +501,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 		}
 	})
 	mux := http.NewServeMux()
-	mux.Handle(path, p.Handler(func() http.Handler {
+	mux.Handle(path, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
 			reserve := rpcwire.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
@@ -525,9 +531,9 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 				return nil, status
 			}
 			return connect.NewResponse(&pb.GetVerticesResponse{Vertices: []*pb.Vertex{{Key: "authenticated"}}}), nil
-		}, p.Options(connect.WithInterceptors(authenticate), rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
+		}, testCurrentOutputOptions(limits, guard, connect.WithInterceptors(authenticate), rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
-	mux.Handle(streamPath, p.Handler(func() http.Handler {
+	mux.Handle(streamPath, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewServerStreamHandler(streamPath, func(ctx context.Context, _ *connect.Request[pb.WatchChangesRequest], stream *connect.ServerStream[pb.WatchChangesResponse]) error {
 			ctx, err := bind(ctx)
 			if err != nil {
@@ -547,7 +553,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 				return err
 			}
 			return stream.Send(&pb.WatchChangesResponse{Cursor: []byte("after")})
-		}, p.Options(rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
+		}, testCurrentOutputOptions(limits, guard, rpcwire.ResponseMaterializationOption(p.ResponseMaterialization))...)
 	}))
 	handler := p.Wrap(mux)
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

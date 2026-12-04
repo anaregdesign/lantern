@@ -44,6 +44,7 @@ type Sorter struct {
 	maxRecordBytes int64
 	dir            string
 	exactDirectory bool
+	workspace      *Workspace
 	pending        map[string]rowChange
 	bytes          int
 	levels         []*rowRun
@@ -51,8 +52,9 @@ type Sorter struct {
 }
 
 // New uses directory for temporary runs and bounds each scratch record.
-func New(ctx context.Context, directory string, maxRecordBytes int64) *Sorter {
-	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes}
+// A supplied workspace owns the sorter's open files and observes its encoded bytes.
+func New(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
+	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace}
 }
 
 // NewInDirectory keeps every run in the explicitly supplied scratch directory.
@@ -125,7 +127,13 @@ func (s *Sorter) flush() error {
 			return err
 		}
 	}
-	s.levels = append(s.levels, run)
+	if s.workspace != nil && s.workspace.maxLevels != 0 && len(s.levels) == s.workspace.maxLevels {
+		// The carry has consumed every level. Keep the merged oldest run
+		// at the top so later flushes stay newer and the stack never grows.
+		s.levels[len(s.levels)-1] = run
+	} else {
+		s.levels = append(s.levels, run)
+	}
 	return nil
 }
 
@@ -192,30 +200,53 @@ func (s *Sorter) Close() error {
 }
 
 type rowRun struct {
-	file *os.File
-	size int64
+	file      *os.File
+	size      int64
+	workspace *Workspace
+}
+
+func (r *rowRun) Write(raw []byte) (int, error) {
+	n, err := r.file.Write(raw)
+	r.size += int64(n)
+	if r.workspace != nil && n != 0 {
+		r.workspace.written(n)
+	}
+	return n, err
 }
 
 func (r *rowRun) close() error {
 	if r == nil {
 		return nil
 	}
-	return r.file.Close()
+	err := r.file.Close()
+	if r.workspace != nil {
+		r.workspace.close(r.size)
+		r.workspace = nil
+	}
+	return err
 }
 
 func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
+	if s.workspace != nil {
+		if err := s.workspace.reserveOpen(); err != nil {
+			return nil, err
+		}
+	}
 	file, err := openRowRunFile(s.dir, s.exactDirectory)
+	if s.workspace != nil {
+		s.workspace.finishOpen(err == nil)
+	}
 	if err != nil {
 		return nil, err
 	}
+	run := &rowRun{file: file, workspace: s.workspace}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, file.Close())
+			err = errors.Join(err, run.close())
 		}
 	}()
-	w := bufio.NewWriter(file)
+	w := bufio.NewWriter(run)
 	var header [13]byte
-	var size int64
 	for row, err := range rows {
 		if err != nil {
 			return nil, err
@@ -237,12 +268,11 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 		if _, err := w.Write(row.Value); err != nil {
 			return nil, err
 		}
-		size += int64(len(header) + len(row.Key) + len(row.Value))
 	}
 	if err := w.Flush(); err != nil {
 		return nil, err
 	}
-	return &rowRun{file, size}, nil
+	return run, nil
 }
 
 func openUnlinkedRowRunFile(directory string, exact bool) (*os.File, error) {

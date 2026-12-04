@@ -1071,7 +1071,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 		return mountReceiptProtocolWireRuntime(t, runtime, receiptConfig[index], provider.NetConfig{}, time.Hour, mode)
 	}
 	source, target := mount(fixture.data[0], 0, provider.ReceiptModeFresh), mount(fixture.data[1], 1, provider.ReceiptModeFresh)
-	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7364,7 +7364,7 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	} else {
 		installer = newDurableReceiptSnapshotInstallerWithTarget(t, configs[1], install)
 	}
-	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7712,7 +7712,7 @@ func TestDurableReceiptSnapshotSignedWireWithPinnedBackupAndForegroundWrites(t *
 	source := mountReceiptProtocolWireRuntime(t, f.data[0], configs[0], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
 	target := mountReceiptProtocolWireRuntime(t, f.data[1], configs[1], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
 
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -8196,7 +8196,7 @@ func testDurableReceiptSnapshotSignedWireGraphProjection(t *testing.T, change re
 	})
 	source := mountReceiptProtocolWireRuntime(t, f.data[0], configs[0], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
 	target := mountReceiptProtocolWireRuntime(t, f.data[1], configs[1], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

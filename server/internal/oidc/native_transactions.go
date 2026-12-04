@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,8 +129,8 @@ func (c NativeCompletion) RetainedBytes(tokens NativeTokens) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Encoded trust dominates its bounded strings/slices. Evidence and all
-	// fixed transaction/producer bookkeeping receive a separate upper charge.
+	// The retained Discovery contains only endpoint strings. Allow for the
+	// bounded trust slices, evidence and fixed transaction/producer state.
 	return uint64(2*len(raw) + len(c.credential.idToken) + len(c.credential.code) + len(t.nonce) + len(tokens.idToken) + len(tokens.accessToken) + 2*security.MaxAuthenticationEvidenceBytes + 8192), nil
 }
 
@@ -192,8 +191,10 @@ func (m *NativeTransactions) begin(trust Trust, profile security.CurrentProfile,
 	if !ok {
 		return NativeStart{}, ErrLoginTransaction
 	}
-	discovery.ResponseTypes = slices.Clone(discovery.ResponseTypes)
-	discovery.CodeChallengeMethods = slices.Clone(discovery.CodeChallengeMethods)
+	// Native completion needs the validated endpoints. Capability lists are
+	// used by browser discovery and do not belong to the pending native proof.
+	discovery.ResponseTypes = nil
+	discovery.CodeChallengeMethods = nil
 	values := [4]string{}
 	for n := range values {
 		var err error

@@ -73,17 +73,23 @@ func (l *Log) SubscribeStream(fromSeq uint64, filter func(Entry) bool) (*Subscri
 // A later replay window refused by the budget reports ErrReplayBudgetExceeded
 // through Subscription.Err.
 func (l *Log) SubscribeStreamWithReplayBudget(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
-	return l.subscribeStream(fromSeq, filter, budget, false)
+	return l.subscribeStream(fromSeq, filter, budget, nil, false)
 }
 
-// SubscribeStreamWithLiveTickets preserves the ordinary historical replay.
-// The live queue holds positions in the retained Log instead of decoded
-// operations. Resolve each entry just before delivery with ResolveLive.
-func (l *Log) SubscribeStreamWithLiveTickets(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget) (*Subscription, error) {
-	return l.subscribeStream(fromSeq, filter, budget, true)
+// SubscribeStreamWithTickets uses the ordinary replay windows and live order.
+// It sends tickets for retained operations without decoding ahead. The
+// consumer must call ResolveDelivery before receiving the next entry or end
+// the subscription. Filters on historical entries run during resolution.
+// admitLive is required and owns the live queue and handoff independently of
+// the replay budget.
+func (l *Log) SubscribeStreamWithTickets(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget, admitLive LiveQueueAdmission) (*Subscription, error) {
+	if admitLive == nil {
+		return nil, ErrLiveQueueBudgetExceeded
+	}
+	return l.subscribeStream(fromSeq, filter, budget, admitLive, true)
 }
 
-func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget, ticketed bool) (*Subscription, error) {
+func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *ReplayBudget, admitLive LiveQueueAdmission, ticketed bool) (*Subscription, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -101,12 +107,20 @@ func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *R
 		l.mu.Unlock()
 		return nil, ErrGapped
 	}
+	releaseLive, err := l.reserveLiveQueue(admitLive)
+	if err != nil {
+		l.mu.Unlock()
+		return nil, err
+	}
 	// Each replay window is copied under mu. A subsequent window may have
 	// been evicted while the previous one was delivered; detect that gap
 	// before sending any later entries.
 	replay, err := l.replayWindowLocked(fromSeq, budget)
 	if err != nil {
 		l.mu.Unlock()
+		if releaseLive != nil {
+			releaseLive()
+		}
 		return nil, err
 	}
 	next := fromSeq
@@ -158,6 +172,10 @@ func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *R
 			for len(live.ch) > 0 {
 				<-live.ch
 			}
+			live.ch = nil
+			if releaseLive != nil {
+				releaseLive()
+			}
 		}()
 		defer replay.close()
 		for {
@@ -166,6 +184,12 @@ func (l *Log) subscribeStream(fromSeq uint64, filter func(Entry) bool, budget *R
 				case <-done:
 					return
 				default:
+				}
+				if ticketed {
+					if !state.offerReplayTicket(&replay, filter) {
+						return
+					}
+					continue
 				}
 				e, err := replay.read(replay.entries[0])
 				if err != nil {

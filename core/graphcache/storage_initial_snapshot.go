@@ -38,8 +38,8 @@ func BeginInitialGraphSnapshot[S ~string, T any](ctx context.Context, rows *grap
 	if rows == nil || target == nil || now.IsZero() {
 		return nil, false, fmt.Errorf("%w: missing initial graph snapshot inputs", graphstore.ErrInvalidRow)
 	}
-	err = target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
-		empty, err := active.EmptyGraph(ctx)
+	err = target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		empty, err := active.Rows().EmptyGraph(ctx)
 		if err != nil || !empty {
 			return err
 		}

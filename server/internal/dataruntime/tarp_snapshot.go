@@ -274,7 +274,7 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 		return nil, errors.New("receipt database requires a whole-state Snapshot")
 	}
 	r := s.runtime.tarp
-	target, err := r.db.BeginGeneration()
+	target, err := r.db.BeginGenerationContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -660,7 +660,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	clockStage := s.clock.BeginSnapshotCut(prepared.origins.stamp)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
-	if err := projection.target.Apply(func(gen uint64, b graphstore.Writer) error {
+	if err := projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
 		return nil
 	}); err != nil {
@@ -920,7 +920,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		return nil, fmt.Errorf("service: stage active receipt evidence: %w", err)
 	}
 	var cut tarpReceiptCut
-	target, err := s.runtime.tarp.db.BeginGeneration()
+	target, err := s.runtime.tarp.db.BeginGenerationContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1018,15 +1018,17 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}, nil
 }
 
-// A nonempty clean base can release its descriptors after a verified native
-// selector. Initial and unsupported receivers still use detached recovery.
+// A clean base can release its descriptors after a verified native selector.
+// Receivers with a resident topology may also use detached recovery.
 func (s *Executor) prepareSelectedReceiptGraph(
 	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
 ) (*snapshotProjectionSelection, error) {
 	var planned *snapshotProjectionSelection
+	var requiresSelected bool
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, _ graphstore.GenerationRows) error {
+		requiresSelected = s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
 		empty, err := active.Rows().EmptyGraph(ctx)
-		if err != nil || empty && !s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+		if err != nil || empty && !requiresSelected {
 			return err
 		}
 		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
@@ -1041,8 +1043,17 @@ func (s *Executor) prepareSelectedReceiptGraph(
 		}
 		return nil
 	})
-	if err != nil || planned == nil {
+	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
+	if planned == nil {
+		if requiresSelected {
+			// The unchanged base owns a durable Edge partition. The final
+			// selector requires its proof, so retry before materializing a
+			// detached candidate that it would refuse.
+			return nil, errReceiptBaselineInstallDrift
+		}
+		return nil, nil
 	}
 	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
@@ -1254,7 +1265,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: stage.origins.count, floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw), originProof: stage.origins.root}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
-	err = projection.target.Apply(func(gen uint64, b graphstore.Writer) error {
+	err = projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		b.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		b.Put(tarpServiceKey(gen, tarpReceiptManifest), stage.ledger.encode())
 		b.Put(tarpServiceKey(gen, tarpReceiptBaseline), raw)

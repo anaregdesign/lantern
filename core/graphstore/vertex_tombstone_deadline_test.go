@@ -336,6 +336,11 @@ func TestVertexTombstoneDeadlinesTrackSpilledUpdates(t *testing.T) {
 	if preparations < 2 {
 		t.Fatal("update did not coalesce and spill")
 	}
+	scratch := db.StorageObservation()
+	if scratch.GraphRowRunOpenFiles != 0 || scratch.GraphRowRunEncodedBytes != 0 ||
+		scratch.GraphRowRunPeakOpenFiles < 4 || scratch.GraphRowRunPeakEncodedBytes == 0 {
+		t.Fatalf("ordinary rows and deadline workspace were not observed and released: %+v", scratch)
+	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		assertVertexTombstoneRevision(t, view.Rows(), 2)
 		current, err := view.VertexTombstoneWitness(ctx)
@@ -625,7 +630,7 @@ func testVertexTombstoneDeadlinesPhysicalReplacement(t *testing.T, certified boo
 		t.Fatal(err)
 	}
 	defer func() { _ = pinned.Close() }()
-	plan := newRowUpdate(ctx, pinned.Generation, db.planDir)
+	plan := newRowUpdate(ctx, pinned.Generation, db.planDir, &db.rowRunFiles)
 	defer func() { _ = plan.sorter.Close() }()
 	plan.Put(append(ServicePrefix(pinned.Generation), 250), []byte("owned service row"))
 	if err := plan.sorter.Seal(); err != nil {

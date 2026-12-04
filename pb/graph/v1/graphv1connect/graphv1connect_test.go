@@ -3,6 +3,11 @@ package graphv1connect_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -310,4 +315,144 @@ func TestCDCUnimplementedRouting(t *testing.T) {
 	if connect.CodeOf(err) != connect.CodeUnimplemented {
 		t.Fatalf("missing CDC implementation did not fail explicitly: %v", err)
 	}
+}
+
+func TestNativeResumeHTTP2Wire(t *testing.T) {
+	for _, profile := range []struct {
+		name   string
+		format pb.SnapshotFormat
+	}{
+		{"GraphOnly", pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1},
+		{"Receipt", pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			const namespace = "namespaced-v1"
+			self, other := bytes.Repeat([]byte{1}, 16), bytes.Repeat([]byte{2}, 16)
+			rows := binary.BigEndian.AppendUint64(bytes.Clone(self), 8)
+			rows = binary.BigEndian.AppendUint64(append(rows, other...), 13)
+			digest := sha256.Sum256(rows)
+			header := &pb.ResumeUploadHeader{
+				NamespaceFormat: namespace, AcceptGraphMutations: true, OriginCount: 2, OriginSha256: digest[:],
+				AcceptReceiptEnvelopes: profile.format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+			}
+			if !header.GetAcceptReceiptEnvelopes() {
+				header.ExcludedGraphOrigin = self
+			}
+			chunks := []*pb.ResumeUploadChunk{{Rows: rows[:24]}, {Start: 1, Rows: rows[24:]}}
+			status := &pb.PeerStatusResponse{
+				NamespaceFormat: namespace, RequiredSnapshotFormat: profile.format, SelfOrigin: other,
+				Origins:      []*pb.OriginState{{Origin: other, LastSeq: 14}},
+				NativeResume: &pb.NativeResumeLimits{MaxFrameBytes: 4096, MaxOrigins: 256},
+			}
+			mutation := &pb.Mutation{NamespaceFormat: namespace, Origin: other, Seq: 14, Op: &pb.MutationOp{
+				Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:resumed"}}},
+			}}
+			mux := http.NewServeMux()
+			svc := nativeResumeWireHandler{status: status, header: header, chunks: chunks, mutation: mutation}
+			mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(svc))
+			path, handler := graphv1connect.NewLanternNativeResumeServiceHandler(svc)
+			if path != "/graph.v1.LanternNativeResumeService/" ||
+				graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure != path+"SubscribeWithResume" {
+				t.Fatalf("native Resume mount = %q", path)
+			}
+			mux.Handle(path, handler)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					http.Error(w, "HTTP/2 required", http.StatusHTTPVersionNotSupported)
+					return
+				}
+				mux.ServeHTTP(w, r)
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer server.Close()
+
+			replication := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
+			discovery, err := replication.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{
+				NamespaceFormat: namespace, OriginScope: &pb.PeerStatusRequest_Origin{Origin: other},
+			}))
+			if err != nil || !proto.Equal(discovery.Msg, status) {
+				t.Fatalf("native Resume capability: %v/%v", discovery, err)
+			}
+			limits := discovery.Msg.GetNativeResume()
+			if limits.GetMaxFrameBytes() != 4096 || limits.GetMaxOrigins() != 256 {
+				t.Fatalf("native Resume limits: %v", limits)
+			}
+			client := graphv1connect.NewLanternNativeResumeServiceClient(server.Client(), server.URL+"/")
+			stream := client.SubscribeWithResume(ctx)
+			defer stream.CloseResponse()
+			if err := stream.Send(&pb.SubscribeWithResumeRequest{Frame: &pb.SubscribeWithResumeRequest_Header{Header: header}}); err != nil {
+				t.Fatal(err)
+			}
+			for _, chunk := range chunks {
+				if err := stream.Send(&pb.SubscribeWithResumeRequest{Frame: &pb.SubscribeWithResumeRequest_Chunk{Chunk: chunk}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := stream.Send(&pb.SubscribeWithResumeRequest{Frame: &pb.SubscribeWithResumeRequest_Seal{Seal: &pb.ResumeUploadSeal{}}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.CloseRequest(); err != nil {
+				t.Fatal(err)
+			}
+			reply, err := stream.Receive()
+			if err != nil || !proto.Equal(reply.GetMutation(), mutation) {
+				t.Fatalf("resumed Mutation: %v/%v", reply, err)
+			}
+			if _, err := stream.Receive(); !errors.Is(err, io.EOF) {
+				t.Fatalf("Resume response EOF: %v", err)
+			}
+		})
+	}
+}
+
+type nativeResumeWireHandler struct {
+	graphv1connect.UnimplementedLanternReplicationServiceHandler
+	status   *pb.PeerStatusResponse
+	header   *pb.ResumeUploadHeader
+	chunks   []*pb.ResumeUploadChunk
+	mutation *pb.Mutation
+}
+
+func (h nativeResumeWireHandler) PeerStatus(_ context.Context, request *connect.Request[pb.PeerStatusRequest]) (*connect.Response[pb.PeerStatusResponse], error) {
+	if request.Msg.GetNamespaceFormat() != h.status.GetNamespaceFormat() || !bytes.Equal(request.Msg.GetOrigin(), h.status.GetSelfOrigin()) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unexpected Origin status query: %v", request.Msg))
+	}
+	return connect.NewResponse(h.status), nil
+}
+
+func (h nativeResumeWireHandler) SubscribeWithResume(_ context.Context, stream *connect.BidiStream[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]) error {
+	frame, err := stream.Receive()
+	if err != nil {
+		return err
+	}
+	header := frame.GetHeader()
+	if !proto.Equal(header, h.header) || !header.GetAcceptGraphMutations() || header.GetOriginCount() != 2 ||
+		header.GetNamespaceFormat() != h.status.GetNamespaceFormat() || len(header.GetOriginSha256()) != sha256.Size ||
+		header.GetAcceptReceiptEnvelopes() != (len(header.GetExcludedGraphOrigin()) == 0) {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unexpected Resume header: %v", frame))
+	}
+	for index, want := range h.chunks {
+		frame, err := stream.Receive()
+		if err != nil {
+			return err
+		}
+		chunk := frame.GetChunk()
+		if !proto.Equal(chunk, want) || chunk.GetStart() != uint64(index) || len(chunk.GetRows()) != 24 {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unexpected Resume chunk: %v", frame))
+		}
+	}
+	frame, err = stream.Receive()
+	if err != nil {
+		return err
+	}
+	if frame.GetSeal() == nil {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("expected Resume seal, got %v", frame))
+	}
+	if _, err := stream.Receive(); !errors.Is(err, io.EOF) {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("expected request EOF after Resume seal: %v", err))
+	}
+	return stream.Send(&pb.SubscribeWithResumeResponse{Mutation: h.mutation})
 }

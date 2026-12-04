@@ -83,7 +83,10 @@ func newNativeProviderFixture(t *testing.T, kind string) *nativeProviderFixture 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
-			_ = json.NewEncoder(w).Encode(p.discovery)
+			p.mu.Lock()
+			discovery := p.discovery
+			p.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(discovery)
 		case "/auth/keys", "/oauth2/v3/certs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "native-key", "alg": "RS256", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
 		case "/auth/token":

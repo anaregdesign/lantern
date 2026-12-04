@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 // receiptHAControl isolates data replication. The quorum authority uses its
@@ -28,7 +30,8 @@ type receiptHAControl struct {
 }
 
 func (c *receiptHAControl) allowed(caller, recipient int, path string) bool {
-	if !strings.HasPrefix(path, "/graph.v1.LanternReplicationService/") {
+	if path != graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure &&
+		!strings.HasPrefix(path, "/"+graphv1connect.LanternReplicationServiceName+"/") {
 		return false
 	}
 	if caller == 0 || recipient == 0 {

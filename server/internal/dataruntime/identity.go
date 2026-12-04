@@ -220,6 +220,33 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 			return err
 		}
 	}
+	sendEntry := func(entry mutationlog.Entry) error {
+		m, ok := graphMutationFromLog(entry.Op)
+		if !ok {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("identity subscription found non-Mutation log entry %d", entry.Seq))
+		}
+		origin := hex.EncodeToString(m.GetOrigin())
+		if !req.GetBootstrap() && m.GetSeq() < cursorNext(cursor, origin) {
+			return nil
+		}
+		err := projectMutationIdentities(m, func(frame *pb.SubscribeResponse) error {
+			select {
+			case <-faultCh:
+				return publicationGapError()
+			default:
+			}
+			return stream.Send(frame)
+		})
+		if err != nil {
+			if connect.CodeOf(err) == connect.CodeFailedPrecondition {
+				s.metrics.OnSubscribeDropped("gapped")
+			} else {
+				s.metrics.OnSubscribeDropped("send_failed")
+			}
+			return err
+		}
+		return nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -242,32 +269,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 				return replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed,
 					errors.New("gapped: identity subscriber stream closed; reconnect from committed cursor"))
 			}
-			resolved, readErr := subscription.ResolveLive(ctx, entry)
-			if readErr != nil {
-				return replicationLiveReadError(readErr)
-			}
-			m, ok := graphMutationFromLog(resolved.Op)
-			if !ok {
-				return connect.NewError(connect.CodeInternal, fmt.Errorf("identity subscription found non-Mutation log entry %d", entry.Seq))
-			}
-			origin := hex.EncodeToString(m.GetOrigin())
-			if !req.GetBootstrap() && m.GetSeq() < cursorNext(cursor, origin) {
-				continue
-			}
-			err := projectMutationIdentities(m, func(frame *pb.SubscribeResponse) error {
-				select {
-				case <-faultCh:
-					return publicationGapError()
-				default:
-				}
-				return stream.Send(frame)
-			})
-			if err != nil {
-				if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-					s.metrics.OnSubscribeDropped("gapped")
-				} else {
-					s.metrics.OnSubscribeDropped("send_failed")
-				}
+			if err := s.runtime.withRelayTicket(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
 				return err
 			}
 		}

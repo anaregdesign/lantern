@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -41,6 +42,11 @@ func TestOversizedUpdateSurvivesReopenAsOneRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The staged input crosses this reduced binary stack many times.
+	// A small test budget proves that exhausting the stack still makes
+	// progress through the actual ordinary-to-staged publication.
+	const runLevels, openFiles = 2, 6
+	db.rowRunFiles = rowrun.NewWorkspace(runLevels, openFiles)
 	key := func(gen uint64, family byte, index uint32) []byte {
 		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), family), index)
 	}
@@ -83,6 +89,10 @@ func TestOversizedUpdateSurvivesReopenAsOneRevision(t *testing.T) {
 	}
 	if got := db.StorageObservation(); got.GraphReadViews != 1 || got.GraphRetiredReadViews != 0 || got.GraphRetiredPinnedGenerations != 0 {
 		t.Fatalf("same-generation staged Apply retired the pinned revision: %+v", got)
+	}
+	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 || got.GraphRowRunEncodedBytes != 0 ||
+		got.GraphRowRunPeakOpenFiles < runLevels || got.GraphRowRunPeakOpenFiles > openFiles {
+		t.Fatalf("staged publication exceeded or leaked the capped row-run workspace: %+v", got)
 	}
 	if v, err := old.Snapshot.Get(key(old.Generation, 1, 1)); err != nil || string(v) != "deleted" {
 		t.Fatal("original cut changed", err)
@@ -318,7 +328,7 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 		}
 	}
 	checkRetired(0, 0)
-	plan := newRowUpdate(ctx, old.Generation, db.planDir)
+	plan := newRowUpdate(ctx, old.Generation, db.planDir, &db.rowRunFiles)
 	defer plan.sorter.Close()
 	for i := uint32(4); i <= 4096+4; i++ {
 		plan.Put(key(old.Generation, i), []byte("added"))
@@ -425,6 +435,12 @@ func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
 	const tail = 513
 	large := bytes.Repeat([]byte{0xa5}, maxRecordBytes-len(key(1, 0))-48)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		// Force the largest legal record through the spill path before the
+		// physical copy. The duplicate absent Delete coalesces away.
+		absent := key(gen, tail+1)
+		for range tarp.MaxWriteBatchEntries {
+			writer.Delete(absent)
+		}
 		writer.Put(key(gen, 0), large)
 		for i := uint32(1); i <= tail; i++ {
 			writer.Put(key(gen, i), []byte("small"))
@@ -432,6 +448,9 @@ func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if got := db.StorageObservation(); got.GraphRowRunPeakEncodedBytes < uint64(len(large)) || got.GraphRowRunOpenFiles != 0 {
+		t.Fatalf("largest legal record did not complete its spill: %+v", got)
 	}
 	old, err := db.Read()
 	if err != nil {
@@ -515,7 +534,7 @@ func ReplaceRowsForOwnerTest(ctx context.Context, db *DB) error {
 		return err
 	}
 	next := db.head
-	plan := newRowUpdate(ctx, next.active, db.planDir)
+	plan := newRowUpdate(ctx, next.active, db.planDir, &db.rowRunFiles)
 	plan.Put(append(ServicePrefix(next.active), 0x6f), []byte("copy witness"))
 	err = errors.Join(plan.err, next.advance())
 	if err == nil {
@@ -564,12 +583,19 @@ func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
 			if plan.err != nil || !plan.sorter.Spilled() {
 				t.Fatalf("expected scratch before cancellation: %v", plan.err)
 			}
+			if found := db.StorageObservation(); found.GraphRowRunOpenFiles != 1 || found.GraphRowRunEncodedBytes == 0 {
+				t.Fatalf("live ordinary update scratch was not observed: %+v", found)
+			}
 			cancel()
 		}
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation returned %v", err)
+	}
+	if found := db.StorageObservation(); found.GraphRowRunOpenFiles != 0 || found.GraphRowRunEncodedBytes != 0 ||
+		found.GraphRowRunPeakOpenFiles == 0 || found.GraphRowRunPeakEncodedBytes == 0 {
+		t.Fatalf("canceled update did not release its scratch: %+v", found)
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		if view.Generation != old.Generation || view.Revision != old.Revision || view.Lineage() != old.Lineage() {

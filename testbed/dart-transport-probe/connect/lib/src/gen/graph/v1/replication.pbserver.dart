@@ -60,3 +60,33 @@ abstract class LanternReplicationServiceBase extends $pb.GeneratedService {
   $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
       get $messageJson => LanternReplicationServiceBase$messageJson;
 }
+
+abstract class LanternNativeResumeServiceBase extends $pb.GeneratedService {
+  $async.Future<$3.SubscribeWithResumeResponse> subscribeWithResume(
+      $pb.ServerContext ctx, $3.SubscribeWithResumeRequest request);
+
+  $pb.GeneratedMessage createRequest($core.String methodName) {
+    switch (methodName) {
+      case 'SubscribeWithResume':
+        return $3.SubscribeWithResumeRequest();
+      default:
+        throw $core.ArgumentError('Unknown method: $methodName');
+    }
+  }
+
+  $async.Future<$pb.GeneratedMessage> handleCall($pb.ServerContext ctx,
+      $core.String methodName, $pb.GeneratedMessage request) {
+    switch (methodName) {
+      case 'SubscribeWithResume':
+        return subscribeWithResume(
+            ctx, request as $3.SubscribeWithResumeRequest);
+      default:
+        throw $core.ArgumentError('Unknown method: $methodName');
+    }
+  }
+
+  $core.Map<$core.String, $core.dynamic> get $json =>
+      LanternNativeResumeServiceBase$json;
+  $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
+      get $messageJson => LanternNativeResumeServiceBase$messageJson;
+}

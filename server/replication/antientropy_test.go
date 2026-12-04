@@ -129,7 +129,7 @@ func TestAntiEntropyCatchUpUsesCommittedOriginVector(t *testing.T) {
 
 	state.err = errors.New("committed cursor unavailable")
 	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
-	if _, err := driver.catchUp(ctx, server.URL, cli, peerOrigin, 3, 5); !errors.Is(err, state.err) {
+	if _, err := driver.catchUp(ctx, server.URL, cli, peerOrigin, 3, 5, nil); !errors.Is(err, state.err) {
 		t.Fatalf("cursor capture error = %v, want %v", err, state.err)
 	}
 	subscribes, snapshots = peer.requests()
@@ -160,7 +160,7 @@ func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
 	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	if _, err := driver.catchUp(parent, server.URL, cli, peerOrigin, 3, 5); !errors.Is(err, context.DeadlineExceeded) || calls != 1 || parent.Err() != nil {
+	if _, err := driver.catchUp(parent, server.URL, cli, peerOrigin, 3, 5, nil); !errors.Is(err, context.DeadlineExceeded) || calls != 1 || parent.Err() != nil {
 		t.Fatalf("catch-up capture = %v, calls=%d parent=%v", err, calls, parent.Err())
 	}
 	if subscribes, snapshots := peer.requests(); len(subscribes) != 0 || len(snapshots) != 0 {

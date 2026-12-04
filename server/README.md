@@ -209,6 +209,10 @@ health metrics to track readiness.
 | `lantern_tarp_value_cache_evictions_total` | counter | Value LRU entries evicted to enforce the byte limit. |
 | `lantern_tarp_live_keys` / `_live_record_bytes` | gauge | Live index key count and encoded bytes of latest live Put records, including metadata and internal keys. |
 | `lantern_tarp_selected_segments` / `_selected_data_bytes` | gauge | DATA files in the selected catalog and their committed lengths, including headers. |
+| `lantern_tarp_obsolete_put_bytes` | gauge | Encoded bytes of superseded or deleted Put records still present in selected DATA, including record headers. |
+| `lantern_tarp_tombstone_bytes` | gauge | Encoded bytes of physical Delete records still present in selected DATA, including record headers. |
+| `lantern_tarp_pending_reclaim_data_bytes` | gauge | Latest cleaner estimate of DATA savings from obsolete-heavy selected segments, before metadata, PARITY, and pin checks. |
+| `lantern_tarp_pinned_reclaim_data_bytes` | gauge | Portion of the reclaim estimate deferred by the cleaner because of retention pins under disk pressure. |
 | `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
 | `lantern_tarp_graph_read_views` / `lantern_tarp_graph_pinned_generations` | gauge | Open GraphStore read views and their distinct physical generations, including older selected cuts. Only the graph store exports these gauges. |
 | `lantern_tarp_graph_oldest_pinned_generation_age_seconds` | gauge | Seconds since the oldest continuously pinned physical graph generation acquired its first view. Closing some of that generation's views leaves its age running. Zero when no graph views are open. |
@@ -220,9 +224,12 @@ Each scrape reads one engine snapshot and the latest cleaner observation per
 open handle. Counters start at handle open. The value LRU counters cover Tarp's
 counted point lookups and BatchGet calls. Ordered scans and reads from older
 pinned cuts can do work outside those counters. A staged Apply can clear the
-value LRU without increasing capacity evictions. The retired-DATA gauge can
-lag pin release and reports bytes from the cleaner, so use it alongside the
-selected DATA gauges. Process memory remains separately observable through
+value LRU without increasing capacity evictions. The reclaim estimates can lag
+writes and pin changes. A zero estimate can coexist with obsolete records in
+the active log or in segments below the cleaner threshold. The retired DATA
+gauge tracks unselected files still held at the last retirement sweep and can
+lag pin release. Filesystem usage also includes PARITY, manifests, temporary
+files, and allocation overhead. Process memory remains separately observable through
 the Go and process collectors. B+tree page residency, an exact pin count,
 scratch bytes, and cgroup memory components require separate instrumentation.
 [Tarp statistics](https://github.com/anaregdesign/tarp/blob/v0.17.0/docs/stats.md)
@@ -325,6 +332,18 @@ The configured send cap still applies. Snapshot has its own transport limits. Fu
 (Connect, gRPC, or binary gRPC-Web); ProtoJSON is supported only for
 identity-only Subscribe, while gRPC-Web text is unsupported. Configure each
 peer/client read cap to accept at least the maximum frame its senders admit.
+
+Native ordinary full, identity and counted Resume streams share a runtime
+budget for active relay delivery with public WatchChanges. Before reading a retained row,
+Lantern waits for a complete Tarp read workspace within the request lifetime.
+The wait holds no new read view. It charges ordinary Graph, Put effect and
+Delete effect decoders from their checked binary shape, then holds that
+credit through projection and the synchronous send. Receipt, mixed, other
+effect, and unusually dense relay records have a separate single active
+delivery position with the existing record limits. This budget is independent
+of the queued relay references and Snapshot tail budgets. If capacity is
+busy, resume from the last applied position or opaque cursor after the
+server returns `ResourceExhausted`.
 
 ## Observability
 

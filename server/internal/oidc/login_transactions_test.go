@@ -147,7 +147,7 @@ func TestLoginTransactionsPKCESingleUseMixUpAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	challenge := sha256.Sum256([]byte(completion.Verifier()))
+	challenge := sha256.Sum256([]byte(completion.transaction.verifier))
 	if query.Get("code_challenge") != base64.RawURLEncoding.EncodeToString(challenge[:]) || completion.Nonce() != query.Get("nonce") || completion.ReturnPath() != "/security/roles" || completion.RequiresRecentAuthentication() {
 		t.Fatal("transaction not bound")
 	}

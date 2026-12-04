@@ -76,6 +76,10 @@ func TestLanternModuleBoundaries(t *testing.T) {
 						(inPath(imported, tarp) || inPath(imported, lantern+"/core/filewal")) {
 						t.Errorf("%s imports %q from the mutation stream package", source, imported)
 					}
+					if module.path == "server" && inPath(source, "internal/dataruntime") && !strings.HasSuffix(source, "_test.go") &&
+						(inPath(imported, "go.opentelemetry.io/otel") || inPath(imported, "github.com/prometheus/client_golang")) {
+						t.Errorf("%s imports observability implementation %q from the data runtime", source, imported)
+					}
 					if module.path == "server" && inPath(source, "internal/rpcwire") && !strings.HasSuffix(source, "_test.go") &&
 						(inPath(imported, tarp) || inPath(imported, lantern) && !inPath(imported, lantern+"/pb") && imported != protoSchemaPackage) {
 						t.Errorf("%s imports %q from the wire codec package", source, imported)

@@ -113,7 +113,7 @@ func (w *Workflow) CompleteCallback(ctx context.Context, input CallbackInput) (r
 	}
 	// Consume is atomic and precedes this one exchange. Refresh after Apply uses
 	// this same detached Code event, never another request to the IdP.
-	tokens, err := w.oidc.Fetcher.ExchangeCode(ctx, trust, completion.Discovery(), w.oidc.Secrets, input.Code, completion.Verifier())
+	tokens, err := w.oidc.Fetcher.ExchangeCode(ctx, completion, w.oidc.Secrets, input.Code)
 	if err != nil {
 		return result, ErrUnauthenticated
 	}

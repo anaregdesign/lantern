@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
@@ -77,6 +79,7 @@ type DB struct {
 	head          manifest
 	revision      atomic.Uint64 // selected GraphStore revision after a successful commit
 	graphInput    uint64        // estimated bytes of committed graph-row mutations since Open
+	rowRunFiles   rowrun.Workspace
 	staging       *Generation
 	pinMu         sync.Mutex
 	pins          map[uint64]generationReadPins
@@ -203,8 +206,15 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
+	// Keep the binary stack deep enough for one flush per staged input.
+	// Above that size the top level folds additional carries. The writer
+	// gate allows one growing sorter at a time. Its prior sealed run, the
+	// other sorter's sealed run, a fresh flush and the merge output can
+	// coexist with the level inputs.
+	rowRunLevels := bits.Len(uint(tarp.MaxStagedApplyEntries))
 	db := &DB{
 		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head,
+		rowRunFiles:            rowrun.NewWorkspace(rowRunLevels, uint64(rowRunLevels)+4),
 		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
 		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),
 	}
@@ -224,6 +234,11 @@ func (db *DB) Directory() string { return db.planDir }
 // StorageObservation returns the Tarp accounting for this Graph handle.
 func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
+	rowRuns := db.rowRunFiles.Observe()
+	observation.GraphRowRunOpenFiles = rowRuns.OpenFiles
+	observation.GraphRowRunEncodedBytes = rowRuns.EncodedBytes
+	observation.GraphRowRunPeakOpenFiles = rowRuns.PeakOpenFiles
+	observation.GraphRowRunPeakEncodedBytes = rowRuns.PeakEncodedBytes
 	db.pinMu.Lock()
 	observation.GraphPinnedGenerations = uint64(len(db.pins))
 	var oldest, oldestRetired time.Time

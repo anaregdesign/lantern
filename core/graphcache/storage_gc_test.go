@@ -1,7 +1,9 @@
 package graphcache
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -324,11 +326,27 @@ func TestOnlineStorageExpiryCountsOmittedFiniteVertices(t *testing.T) {
 }
 
 func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing.T) {
-	t.Run("settled incidence", func(t *testing.T) { testExpiryOfOmittedConnectedFiniteVertex(t, false) })
-	t.Run("acknowledged Contribution retirement", func(t *testing.T) { testExpiryOfOmittedConnectedFiniteVertex(t, true) })
+	for _, trial := range []struct {
+		name, profile                     string
+		retireContribution, corruptDegree bool
+		writePoints                       bool
+	}{
+		{name: "settled incidence"},
+		{name: "acknowledged Contribution retirement", retireContribution: true},
+		{name: "certified GraphOnly", profile: "GraphOnly"},
+		{name: "certified Receipt", profile: "Receipt"},
+		{name: "point writes then GraphOnly expiry", profile: "GraphOnly", writePoints: true},
+		{name: "point writes then Receipt expiry", profile: "Receipt", writePoints: true},
+		{name: "refuse wrong GraphOnly degree", profile: "GraphOnly", corruptDegree: true},
+		{name: "refuse wrong Receipt degree", profile: "Receipt", corruptDegree: true},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			testExpiryOfOmittedConnectedFiniteVertex(t, trial.profile, trial.retireContribution, trial.corruptDegree, trial.writePoints)
+		})
+	}
 }
 
-func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution bool) {
+func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, profile string, retireContribution, corruptDegree, writePoints bool) {
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
 	db, err := graphstore.Open(ctx, dir, node)
 	if err != nil {
@@ -345,6 +363,11 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 	vertex := graphstore.Vertex[string]{Value: "finite endpoint", HLC: hlc.Timestamp{WallNs: 10}, Expiration: deadline}
 	anchor := EdgeKey[string]{Tail: "head", Head: "head"}
 	newEdge := EdgeKey[string]{Tail: "finite", Head: "head"}
+	expectedDegree := graphstore.TopologyDegree{Out: 1}
+	if profile == "Receipt" {
+		newEdge = EdgeKey[string]{Tail: "head", Head: "finite"}
+		expectedDegree = graphstore.TopologyDegree{In: 1}
+	}
 	masked := EdgeKey[string]{Tail: "head", Head: "finite"}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(
@@ -358,13 +381,29 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if profile != "" {
+		if err := errors.Join(rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	restore := func(db *graphstore.DB) *GraphCache[string, string] {
 		t.Helper()
 		graph := NewGraphCacheWithStaging[string, string](0)
 		graph.RetainDanglingEdgeHistory()
 		graph.applicationClock = func() time.Time { return now }
+		restore := graph.RestoreGraphOnlyStorageForServing
+		if profile != "" {
+			EnableStorageKeyPrefixIndex(graph)
+			if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			restore = graph.RestoreGraphOnlyStorageWithConnectedOmission
+			if profile == "Receipt" {
+				restore = graph.RestoreReceiptStorageWithConnectedOmission
+			}
+		}
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
-			return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+			return restore(ctx, rows, view)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -374,8 +413,16 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 		if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
 			t.Fatal(err)
 		}
+		if profile != "" {
+			if err := graph.CertifyStorageContributionTombstones(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if graph.UsesSettledUnprojectedEdgeHeaders() != (profile != "") {
+			t.Fatal("unexpected serving topology election")
 		}
 		return graph
 	}
@@ -428,6 +475,26 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 	if retireContribution {
 		repairs = append(repairs, edgeRepair{retain(masked, 3, time.Time{}, true), masked}, edgeRepair{retain(masked, 4, sourceDeadline, true), masked})
 	}
+	if writePoints {
+		revision := db.CommittedRevision()
+		if _, found, err := graph.ReadVertex("finite"); found || !errors.Is(err, ErrStoredVertexPutPreimage) {
+			t.Fatalf("point read before protected repair = %t/%v", found, err)
+		}
+		items := []VertexItem[string, string]{{Key: "finite", Value: "blocked", Expiration: deadline}}
+		var err error
+		if profile == "Receipt" {
+			var tx *VertexPutTransaction[string, string]
+			tx, err = graph.BeginStoredReplicatedVertexPutContext(ctx, items, vertex.HLC)
+			if tx != nil {
+				tx.Abort()
+			}
+		} else {
+			_, _, _, err = graph.TryApplyGraphOnlyPeerVertexPuts(ctx, items, vertex.HLC, func(a, b string) bool { return a == b })
+		}
+		if !errors.Is(err, ErrStoredVertexPutPreimage) || graph.StorageError() != nil || revision != db.CommittedRevision() {
+			t.Fatalf("point writer before protected repair = %v/%v", err, graph.StorageError())
+		}
+	}
 	for _, repair := range repairs {
 		if err := write(repair.owner, repair.key, nil); err != nil {
 			t.Fatal(err)
@@ -471,6 +538,55 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = old.Close() })
+	if corruptDegree {
+		// Remove the finite endpoint's degree row while the protected
+		// Edge and its incoming counterpart remain on disk.
+		degreeValue := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, expectedDegree.In), expectedDegree.Out)
+		var degreeRow []byte
+		for row, err := range old.Rows().Records(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(row.Value, degreeValue) {
+				if degreeRow != nil {
+					t.Fatal("fixture lacks a unique degree row")
+				}
+				degreeRow = bytes.Clone(row.Key)
+			}
+		}
+		if degreeRow == nil {
+			t.Fatal("fixture lacks the finite endpoint degree row")
+		}
+		if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			w.Delete(degreeRow)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		revision := db.CommittedRevision()
+		if vertices, _, _, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); !errors.Is(err, errStoredEndpointIncidenceMismatch) || vertices != 0 {
+			t.Fatalf("expiry accepted an omitted Vertex with unproved incidence: %d/%v", vertices, err)
+		}
+		if db.CommittedRevision() != revision || graph.VertexCount() != 2 {
+			t.Fatal("refused expiry changed the active revision or Vertex census")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if _, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, "finite"); err != nil || !found {
+				t.Fatalf("refused expiry changed the finite Vertex pair: %t/%v", found, err)
+			}
+			if floor, _, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "finite"}); err != nil || floor.HLC != (hlc.Timestamp{}) {
+				t.Fatalf("refused expiry installed a Vertex barrier: %+v/%v", floor, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	expiredStamp := vertex.HLC
+	if writePoints {
+		expiredStamp = testPointWritesAfterFiniteVertexRepair(t, graph, db, rows, old, profile, vertex, graphstore.EdgeKey[string](newEdge))
+	}
 	beforeCausal := graph.CausalMetadataStats()
 	if vertices, edges, dangling, err := graph.reclaimOnlineStorage(ctx, maintenance, deadline); err != nil || vertices != 1 || edges != wantRetiredEdges || dangling != 0 {
 		t.Fatalf("due connected expiry = %d/%d/%d/%v", vertices, edges, dangling, err)
@@ -496,8 +612,17 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 		if _, found, err := rows.GetVertex(s, gen, "finite"); found || err != nil {
 			t.Fatalf("reopened expired Vertex = %t/%v", found, err)
 		}
+		protectedEdge := graphstore.EdgeKey[string](newEdge)
+		if source, found, err := rows.GetSource(s, gen, protectedEdge, graphstore.SourceID{ContribID: ContribID{2}}); err != nil || !found || source.Weight != 3 {
+			t.Fatalf("reopened protected dangling Source = %+v/%t/%v", source, found, err)
+		}
+		if profile != "" {
+			if degree, err := rows.GetTopologyDegree(s, gen, "finite"); err != nil || degree != expectedDegree {
+				t.Fatalf("reopened protected dangling degree = %+v/%v", degree, err)
+			}
+		}
 		floor, found, err := rows.GetFloor(s, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "finite"})
-		if err != nil || !found || floor.HLC != vertex.HLC {
+		if err != nil || !found || floor.HLC != expiredStamp {
 			t.Fatalf("reopened D3 = %+v/%t/%v", floor, found, err)
 		}
 		mark, err := graphstore.VertexExpiryWatermark(ctx, s, gen)
@@ -511,6 +636,129 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, retireContribution b
 	if restarted := restore(reopened); restarted.VertexCount() != 1 || restarted.EdgeCount() != 2 || restarted.CausalMetadataStats() != beforeCausal {
 		t.Fatalf("restarted expiry census = %d/%d/%+v", restarted.VertexCount(), restarted.EdgeCount(), restarted.CausalMetadataStats())
 	}
+}
+
+// The repaired protected Source connects the omitted finite row without a
+// Vertex mutation. Exercise normal point reads and peer writes before the
+// subsequent online expiry, with the previous durable cut still pinned.
+func testPointWritesAfterFiniteVertexRepair(t *testing.T, graph *GraphCache[string, string], db *graphstore.DB,
+	rows *graphstore.Rows[string, string], old *graphstore.ReadView, profile string, initial graphstore.Vertex[string],
+	edge graphstore.EdgeKey[string],
+) hlc.Timestamp {
+	t.Helper()
+	ctx := t.Context()
+	const key = "finite"
+	checkRead := func(want string) {
+		t.Helper()
+		if value, found, err := graph.ReadVertex(key); err != nil || !found || value != want {
+			t.Fatalf("point read = %q/%t/%v, want %q", value, found, err, want)
+		}
+		var values []string
+		if err := graph.VisitVertices(ctx, []string{key, "missing", key}, func(_ string, value string, found bool) {
+			if found {
+				values = append(values, value)
+			}
+		}); err != nil || !slices.Equal(values, []string{want, want}) {
+			t.Fatalf("ordered point reads = %q/%v", values, err)
+		}
+	}
+	put := func(value string, stamp hlc.Timestamp, want PutOutcome, staged bool) {
+		t.Helper()
+		items := []VertexItem[string, string]{{Key: key, Value: value, Expiration: initial.Expiration}}
+		if staged {
+			var tx *VertexPutTransaction[string, string]
+			var err error
+			if profile == "Receipt" {
+				tx, err = graph.BeginStoredReplicatedVertexPutContext(ctx, items, stamp)
+			} else {
+				tx, err = graph.BeginGraphOnlyVertexPut(ctx, items, stamp, false, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort()
+			if got := tx.Result().Outcomes; !slices.Equal(got, []PutOutcome{want}) {
+				t.Fatalf("staged point outcomes = %v, want %v", got, want)
+			}
+			if want != PutOutcomeAppliedAndLive {
+				return
+			}
+			keys := StorageKeys[string]{Vertices: []string{key}}
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx.StorageVerticesPublished(keys)
+			tx.Commit()
+			return
+		}
+		got, final, owner, err := graph.TryApplyGraphOnlyPeerVertexPuts(ctx, items, stamp, func(a, b string) bool { return a == b })
+		if err != nil || !slices.Equal(got, []PutOutcome{want}) {
+			t.Fatalf("GraphOnly point outcomes = %v/%v, want %v", got, err, want)
+		}
+		if want != PutOutcomeAppliedAndLive {
+			if owner != nil || len(final) != 0 {
+				t.Fatal("superseded point acquired durable ownership")
+			}
+			return
+		}
+		if owner == nil || !owner.HoldsLivePreimage(key) || !slices.Equal(final, []int{0}) {
+			t.Fatal("GraphOnly point lost the exact accepted effect")
+		}
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+				handled, err := owner.StoreLiveReplacement(ctx, view, rows, w, key)
+				if !handled {
+					t.Fatal("GraphOnly point did not own the writer row")
+				}
+				return err
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !owner.StorageLiveReplacementPublished(key) || graph.StorageError() != nil {
+			t.Fatalf("GraphOnly point acknowledgement = %v", graph.StorageError())
+		}
+	}
+	checkRead(initial.Value)
+	late := initial.HLC
+	late.WallNs--
+	revision := db.CommittedRevision()
+	put("late", late, PutOutcomeSuperseded, profile == "Receipt")
+	checkRead(initial.Value)
+	if _, _, resident, _ := graph.vertices.PeekResident(key); resident || db.CommittedRevision() != revision {
+		t.Fatal("point reads or superseded write changed the omitted selected row")
+	}
+	put("equal", initial.HLC, PutOutcomeAppliedAndLive, profile == "Receipt")
+	checkRead("equal")
+	newer := initial.HLC
+	newer.WallNs++
+	put("newer", newer, PutOutcomeAppliedAndLive, true)
+	checkRead("newer")
+	if graph.VertexCount() != 2 || graph.EdgeCount() != 2 {
+		t.Fatal("ordinary point writes changed the applied census")
+	}
+	if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || row != initial {
+		t.Fatalf("old pinned row after point writes = %+v/%t/%v", row, found, err)
+	}
+	id := graphstore.SourceID{ContribID: ContribID{2}}
+	expected, found, err := rows.GetSource(old.Snapshot, old.Generation, edge, id)
+	if err != nil || !found || expected.HLC != (hlc.Timestamp{WallNs: 22}) {
+		t.Fatalf("old pinned protected Source = %+v/%t/%v", expected, found, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if row, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || !found || row.HLC != newer || row.Value != "newer" || !row.Expiration.Equal(initial.Expiration) {
+			t.Fatalf("selected point replacement = %+v/%t/%v", row, found, err)
+		}
+		if source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, id); err != nil || !found || !source.Equal(expected) {
+			t.Fatalf("selected protected Source = %+v/%t/%v", source, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return newer
 }
 
 func TestOnlineStorageGCRetiresIsolatedDescriptors(t *testing.T) {

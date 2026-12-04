@@ -72,7 +72,7 @@ func TestCurrentPublicOutputCreditBeforeHandler(t *testing.T) {
 		requests = append(requests, r)
 	}
 	called := false
-	h := p.Wrap(p.Handler(func() http.Handler {
+	h := p.Wrap(p.Handler(func(_ string, _ CurrentOutputLimits, _ connect.HandlerOption) http.Handler {
 		called = true
 		return http.NotFoundHandler()
 	}))
@@ -293,8 +293,9 @@ func TestCurrentPublicOutputDecodeRefusalReleasesCredit(t *testing.T) {
 			if p.active != 1 || p.bytes != initial+p.requestCharge || p.requestCharge != uint64(4*p.limits.ReadBytes+10*p.limits.SendBytes+1<<20)+protoschema.RequestDecodeCharge(p.limits.ReadBytes) {
 				t.Fatal("decoder entered without complete credit")
 			}
-			err := (currentOutputCodec{name: name, read: p.limits.ReadBytes, send: p.limits.SendBytes}).Unmarshal(raw, message)
-			if connect.CodeOf(err) != connect.CodeResourceExhausted {
+			err := protoschema.DecodeRequest(raw, message, name == "proto", p.limits.ReadBytes, nil)
+			failure, ok := err.(protoschema.RequestDecodeError)
+			if !ok || !failure.LimitExceeded() {
 				t.Fatal("no predecode refusal", err)
 			}
 			BindCurrentFailure(w)

@@ -2785,3 +2785,174 @@ func TestSparseReceiptRuntimePublishesBoundedVertexPrefixDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
+	for _, trial := range []struct {
+		name    string
+		ttl     time.Duration
+		corrupt bool
+		pending bool
+	}{
+		{name: "causal", ttl: time.Hour},
+		{name: "floor-free"},
+		{name: "uncertified degree", ttl: time.Hour, corrupt: true},
+		{name: "unqualified dirty scope", ttl: time.Hour, pending: true},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+			executor.WithTombstoneTTL(trial.ttl)
+			seed := ownedBarrierTestVertex("p:a", "finite")
+			seed.Expiration = timestamppb.New(time.Now().Add(time.Hour))
+			edge, id, stamp := repairProtectedAddsConnectingFiniteTestVertex(t, runtime, executor, seed)
+			if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: ownedBarrierTestVertex("p:b", "keep")}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := graphstorage.Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			origin := runtime.NodeID()
+			seq, logLen, vertexCount := requireCommittedOriginSequence(t, executor, origin), runtime.log.Len(), runtime.graph.VertexCount()
+			public := executor.Public()
+			req := &pb.DeleteVerticesByPrefixRequest{Prefix: "p:", Limit: 1}
+			if trial.pending {
+				// A pending protected Source can change incidence in the admitted
+				// interval without introducing a Vertex there. The publisher
+				// can select isolated victims in this cut, but has no connected
+				// scope proof for the prefix operation.
+				peer, cid := hlc.NodeID{0xa3}, graphcache.ContribID{5}
+				appendSource := &pb.Mutation{Origin: peer[:], Seq: 1, NamespaceFormat: keyspace.Version, Hlc: newHLC(stamp.WallNs+1, peer),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: "data:p:b", Head: edge.Head, Weight: 3}, ContribId: cid[:],
+					}}},
+				}
+				refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected prefix interval Add")}
+				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refused)
+				err := executor.ApplyMutation(ctx, appendSource)
+				restore()
+				owner := executor.pendingMutations[peer][1]
+				if !errors.Is(err, refused) || owner == nil || !owner.applied {
+					t.Fatalf("fixture did not retain the protected Add: %v", err)
+				}
+				revision := runtime.GraphStore().CommittedRevision()
+				if got, err := public.DeleteVerticesByPrefix(ctx, req); got != nil || connect.CodeOf(err) != connect.CodeUnavailable ||
+					!errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || runtime.GraphStore().CommittedRevision() != revision ||
+					runtime.graph.VertexCount() != vertexCount || executor.pendingLocalMutation != nil || runtime.graph.StorageError() != nil ||
+					executor.pendingMutations[peer][1] != owner || requireCommittedOriginSequence(t, executor, origin) != seq {
+					t.Fatalf("unqualified prefix changed connected acceptance: %v/%v", got, err)
+				}
+				if err := executor.ApplyMutation(ctx, appendSource); err != nil {
+					t.Fatalf("original interval Add repair: %v", err)
+				}
+				if got, err := public.DeleteVerticesByPrefix(ctx, req); err != nil || got.GetDeleted() != 1 ||
+					!slices.Equal(latestPrefixMutation(t, runtime.log).GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) {
+					t.Fatalf("prefix remained unavailable on the proved cut: %v/%v", got, err)
+				}
+				return
+			}
+			if trial.corrupt {
+				// The finite tail's primary, outgoing Edge and retained Source
+				// remain exact. Remove only its derived incidence evidence.
+				outgoing := make([]byte, 16)
+				outgoing[15] = 1
+				var key []byte
+				for row, err := range old.Rows().Records(ctx) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(row.Key) > 0 && row.Key[0] == 'G' && bytes.Equal(row.Value, outgoing) {
+						if key != nil {
+							t.Fatal("ambiguous outgoing degree fixture")
+						}
+						key = bytes.Clone(row.Key)
+					}
+				}
+				if key == nil {
+					t.Fatal("missing finite outgoing degree fixture")
+				}
+				if err := runtime.GraphStore().Update(func(_ uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+					b.Delete(key)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			revision := runtime.GraphStore().CommittedRevision()
+			write := runtime.tarp.stage
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject exact finite prefix Delete")}
+			var writes int
+			if !trial.corrupt {
+				runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer,
+					keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+				) error {
+					if !slices.Equal(keys.Vertices, []string{edge.Tail}) || writer == nil {
+						t.Fatalf("finite prefix writer scope = %T %v", writer, keys.Vertices)
+					}
+					if err := write(ctx, gen, snap, b, keys, writer); err != nil {
+						return err
+					}
+					writes++
+					return refusal
+				}
+			}
+			reply, err := public.DeleteVerticesByPrefix(ctx, req)
+			runtime.tarp.stage = write
+			if trial.corrupt {
+				if reply != nil || !errors.Is(err, graphstore.ErrInvalidRow) || runtime.graph.VertexCount() != vertexCount || executor.pendingLocalMutation != nil ||
+					runtime.GraphStore().CommittedRevision() != revision || runtime.log.Len() != logLen {
+					t.Fatalf("prefix used an uncertified finite victim: %v/%v", reply, err)
+				}
+				return
+			}
+			pending := executor.pendingLocalMutation
+			if reply != nil || !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || writes == 0 || pending == nil || !pending.applied ||
+				!slices.Equal(pending.mutation.GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) || runtime.graph.VertexCount() != vertexCount-1 {
+				t.Fatalf("refused prefix lost its exact accepted victim: result=%v err=%v pending=%v", reply, err, pending)
+			}
+			if runtime.GraphStore().CommittedRevision() != revision || runtime.log.Len() != logLen || requireCommittedOriginSequence(t, executor, origin) != seq {
+				t.Fatal("refusal partially published prefix rows, relay or Origin")
+			}
+			check := func(view *graphstore.ReadView, deleted bool) {
+				t.Helper()
+				v, found, err := rows.GetVertex(view.Snapshot, view.Generation, edge.Tail)
+				if err != nil || found == deleted || found && (v.Value.GetString_() != "finite" || !v.Expiration.Equal(seed.GetExpiration().AsTime())) {
+					t.Fatalf("prefix target: %v/%t/%v", v, found, err)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: edge.Tail})
+				if err != nil || found != (deleted && trial.ttl > 0) || found &&
+					(floor.HLC != hlcFromProto(pending.mutation.GetHlc()) || !floor.Expiration.Equal(pending.mutation.GetTombstoneExpiration().AsTime())) {
+					t.Fatalf("prefix D4: %+v/%t/%v", floor, found, err)
+				}
+				source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, id)
+				if err != nil || !found || !source.Equal(graphstore.Source{Weight: 3, HLC: stamp}) {
+					t.Fatalf("retained protected Source: %+v/%t/%v", source, found, err)
+				}
+			}
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, false); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if reply, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "no match"}); err != nil || reply.GetDeleted() != 0 || executor.pendingLocalMutation != nil {
+				t.Fatalf("original prefix retry reselected or lost work: %v/%v", reply, err)
+			}
+			if !slices.Equal(latestPrefixMutation(t, runtime.log).GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) || requireCommittedOriginSequence(t, executor, origin) != seq+1 {
+				t.Fatal("retry did not publish the original bounded prefix once")
+			}
+			check(old, false)
+			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, true); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if v, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "p:b"}); err != nil || v.GetVertex().GetString_() != "keep" {
+				t.Fatalf("prefix cap changed its next candidate: %v/%v", v, err)
+			}
+			if v, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "p:a", Head: "head"}); v != nil || connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("prefix Delete exposed a dangling protected Source: %v/%v", v, err)
+			}
+		})
+	}
+}

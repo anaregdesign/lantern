@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -246,7 +247,7 @@ func encodeGraphDeleteEffectWAL(op mutationlog.MutationOp) ([]byte, error) {
 	return result, nil
 }
 
-func decodeGraphDeleteEffectWAL(body []byte) (*graphDeleteEffectEnvelope, error) {
+func decodeGraphDeleteEffectWAL(body []byte, delivery *relayDelivery) (*graphDeleteEffectEnvelope, error) {
 	if len(body) < 8 {
 		return nil, walwire.Invalidf("graph Delete effect body is truncated")
 	}
@@ -259,7 +260,19 @@ func decodeGraphDeleteEffectWAL(body []byte) (*graphDeleteEffectEnvelope, error)
 	if count > uint64((len(body)-countOffset-4)/4) || 8+graphSize+4*count != uint64(len(body)) {
 		return nil, walwire.Invalidf("graph Delete effect index length mismatch")
 	}
-	m, err := decodeReceiptWALGraph(body[4:countOffset])
+	var preflight func(walwire.GraphDecodeShape) error
+	if delivery != nil {
+		preflight = func(shape walwire.GraphDecodeShape) error {
+			// The accepted indexes are decoded into uint32s. Contribution
+			// Delete validation can also build one temporary key per slot;
+			// reserve that upper bound for any Delete arm. Singular Delete
+			// has one slot even without a repeated-slot table.
+			indexBytes := int64(count) * int64(unsafe.Sizeof(uint32(0)))
+			keyBytes := int64(max(1, shape.DeclaredSlots)) * int64(unsafe.Sizeof(graphcache.EdgeContributionKey[string]{}))
+			return delivery.reserveGraph(shape, indexBytes+keyBytes)
+		}
+	}
+	m, err := walwire.DecodeGraphWithPreflight(body[4:countOffset], false, preflight, validateReceiptWALGraph)
 	if err != nil {
 		return nil, err
 	}

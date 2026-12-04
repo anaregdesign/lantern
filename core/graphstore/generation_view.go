@@ -93,7 +93,7 @@ func (g *Generation) stagedRows(active *ReadView) GenerationRows {
 
 // Inspect pins active and hidden rows at the same physical cut. It releases the
 // writer gate before invoking inspect. The owner finishes staging before this
-// call; Publish still independently verifies the active revision at cutover.
+// call. InspectBase additionally certifies the reserved active revision.
 func (g *Generation) Inspect(ctx context.Context, inspect func(active, staged GenerationRows) error) error {
 	db := g.db
 	db.mu.Lock()

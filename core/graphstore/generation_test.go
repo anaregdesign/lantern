@@ -443,3 +443,147 @@ func TestGenerationCrashCutover(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerationStagingStopsBeforeCancelledOrStaleWork(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	key := func(id uint64, family byte) []byte {
+		return append(ServicePrefix(id), family)
+	}
+	writeActive := func(value string) {
+		t.Helper()
+		if err := db.Update(func(id uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Put(key(id, 1), []byte(value))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeActive("old")
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if target, err := db.BeginGenerationContext(canceled); target != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled reservation = %v, %v", target, err)
+	}
+	target, err := db.BeginGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if target.ID() != old.Generation+1 {
+		t.Fatal("canceled reservation allocated a generation")
+	}
+
+	if err := target.ApplyContext(canceled, func(uint64, Writer) error {
+		t.Fatal("canceled write entered preparation")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled apply = %v", err)
+	}
+	preparing, stop := context.WithCancel(ctx)
+	defer stop()
+	if err := target.ApplyContext(preparing, func(id uint64, writer Writer) error {
+		writer.Put(key(id, 1), []byte("discard"))
+		stop()
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled prepared chunk = %v", err)
+	}
+	if _, err := db.raw.Get(key(target.ID(), 1)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("canceled chunk reached Tarp: %v", err)
+	}
+
+	if err := target.ApplyContext(ctx, func(id uint64, writer Writer) error {
+		writer.Put(key(id, 1), []byte("before drift"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	batch := target.NewBatch(ctx, 4, 1024)
+	batch.Put(key(target.ID(), 2), []byte("buffered before drift"))
+	if err := target.InspectBase(ctx, func(active *ReadView, _ GenerationRows) error {
+		writeActive("changed")
+		if raw, err := active.Rows().ServiceRecord(1); err != nil || string(raw) != "old" {
+			t.Fatalf("inspection lost the borrowed cut: %q, %v", raw, err)
+		}
+		return nil
+	}); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("inspection accepted drift after capture = %v", err)
+	}
+	if err := batch.Flush(); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("flush after drift = %v", err)
+	}
+	if _, err := db.raw.Get(key(target.ID(), 2)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("stale buffered chunk reached Tarp: %v", err)
+	}
+	if err := target.ApplyContext(ctx, func(uint64, Writer) error {
+		t.Fatal("stale chunk entered preparation")
+		return nil
+	}); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("apply after drift = %v", err)
+	}
+	if err := target.InspectBase(ctx, func(*ReadView, GenerationRows) error {
+		t.Fatal("stale generation entered inspection")
+		return nil
+	}); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("inspect after drift = %v", err)
+	}
+	if err := target.BuildTopologyStats(ctx); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("topology build after drift = %v", err)
+	}
+	if err := target.Publish(ctx, nil); !errors.Is(err, ErrGenerationChanged) {
+		t.Fatalf("publish after drift = %v", err)
+	}
+	if _, err := db.BeginGenerationContext(ctx); !errors.Is(err, ErrGenerationBusy) {
+		t.Fatalf("stale target relinquished its slot before abort: %v", err)
+	}
+	target.Abort()
+	next, err := db.BeginGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Abort()
+	if err := next.ApplyContext(ctx, func(id uint64, writer Writer) error {
+		writer.Put(key(id, 1), []byte("selected"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(target.ID())); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("aborted marker still owns a range: %v", err)
+	}
+	if _, err := db.raw.Get(key(target.ID(), 1)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("aborted range still has rows: %v", err)
+	}
+	if raw, err := old.Rows().ServiceRecord(1); err != nil || string(raw) != "old" {
+		t.Fatalf("old pin lost original state: %q, %v", raw, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(old.Generation)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("old marker survived its final pin: %v", err)
+	}
+	if raw, err := db.raw.Get(key(next.ID(), 1)); err != nil || string(raw) != "selected" {
+		t.Fatalf("reclaim changed selected state: %q, %v", raw, err)
+	}
+}

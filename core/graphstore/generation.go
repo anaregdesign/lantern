@@ -62,9 +62,22 @@ func generationMarker(id uint64) []byte {
 // BeginGeneration durably reserves a fresh key range. A crash leaves an
 // unreferenced range for Reclaim; its identifier will never be reused.
 func (db *DB) BeginGeneration() (*Generation, error) {
+	return db.BeginGenerationContext(context.Background())
+}
+
+// BeginGenerationContext reserves a fresh range for a live install. If
+// cancellation arrives during the durable marker write, reclamation owns the
+// unused range and the caller never acquires the staging slot.
+func (db *DB) BeginGenerationContext(ctx context.Context) (*Generation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if db.staging != nil {
@@ -79,6 +92,10 @@ func (db *DB) BeginGeneration() (*Generation, error) {
 	var batch tarp.WriteBatch
 	batch.Put(generationMarker(next.allocated), nil)
 	if err := db.commit(next, &batch); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		db.requestReclamation()
 		return nil, err
 	}
 	g := &Generation{db: db, id: next.allocated, baseRevision: next.revision}
@@ -142,14 +159,24 @@ func (w *generationWriter) Delete(key []byte) {
 // caller owns framing/validation and may start a new chunk on a definite
 // size error. No iteration order is implied across concurrent callers.
 func (g *Generation) Apply(prepare func(uint64, Writer) error) error {
+	return g.ApplyContext(context.Background(), prepare)
+}
+
+// ApplyContext checks the reserved base and cancellation before calling prepare.
+// Cancellation before the write discards the staged chunk. Once the write
+// starts, its actual storage result determines the outcome.
+func (g *Generation) ApplyContext(ctx context.Context, prepare func(uint64, Writer) error) error {
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
 		return err
 	}
-	if db.staging != g {
-		return ErrGenerationClosed
+	if err := g.checkBaseLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	writer := generationWriter{id: g.id}
 	if err := prepare(g.id, &writer); err != nil {
@@ -157,6 +184,9 @@ func (g *Generation) Apply(prepare func(uint64, Writer) error) error {
 	}
 	if writer.err != nil {
 		return writer.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return g.applyWriterLocked(&writer)
 }
@@ -274,11 +304,8 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := db.available(); err != nil {
 		return err
 	}
-	if db.staging != g {
-		return ErrGenerationClosed
-	}
-	if db.head.revision != g.baseRevision {
-		return ErrGenerationChanged
+	if err := g.checkBaseLocked(); err != nil {
+		return err
 	}
 	if g.graphSeal == generationGraphFrozen {
 		return ErrGenerationGraphUnverified
@@ -377,48 +404,10 @@ func (db *DB) reclaimMarkerEnd(ctx context.Context) ([]byte, error) {
 	return upper, ctx.Err()
 }
 
-const reclaimMarkerPageSize = 64
-
 func (db *DB) reclaimMarkedGenerations(ctx context.Context, upper []byte) error {
-	lower := []byte{'M'}
-	var page [reclaimMarkerPageSize]uint64
+	pass := reclaimPass{db: db, upper: upper}
 	for {
-		ids := page[:0]
-		// A keys-only iterator borrows Tarp's index without pinning DATA.
-		// End the iterator before any write so its index view is no longer held.
-		for key, err := range db.raw.KeysRange(ctx, lower, upper) {
-			if err != nil {
-				return err
-			}
-			if len(key) != 9 {
-				return ErrInvalidManifest
-			}
-			ids = append(ids, binary.BigEndian.Uint64(key[1:]))
-			if len(ids) == len(page) {
-				break
-			}
-		}
-		for _, id := range ids {
-			if err := db.reclaimGeneration(ctx, id); err != nil {
-				return err
-			}
-		}
-		if len(ids) < len(page) {
-			return ctx.Err()
-		}
-		// Resume after exactly this key, including any invalid extension.
-		lower = append(generationMarker(ids[len(ids)-1]), 0)
-	}
-}
-
-func (db *DB) reclaimGeneration(ctx context.Context, id uint64) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		db.mu.Lock()
-		done, err := db.reclaimChunk(ctx, id)
-		db.mu.Unlock()
+		done, err := pass.step(ctx)
 		if done || err != nil {
 			return err
 		}
@@ -485,9 +474,10 @@ func (db *DB) StartMaintenance() {
 	db.StartMaintenanceWithApplicationTurn(nil)
 }
 
-// StartMaintenanceWithApplicationTurn also runs one application maintenance
-// turn on each idle tick. The caller must bound the work and honor cancellation.
-// The turn runs outside the GraphStore writer lock and shares its lifecycle.
+// StartMaintenanceWithApplicationTurn also runs application maintenance on
+// periodic ticks between reclaim chunks. The turn runs outside the GraphStore
+// writer lock and shares its lifecycle. The caller must bound the work and
+// honor cancellation.
 func (db *DB) StartMaintenanceWithApplicationTurn(turn func(context.Context)) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -517,27 +507,14 @@ func (db *DB) reclaimLoop(ctx context.Context, initial layoutSample, turn func(c
 	defer ticker.Stop()
 	const minLayoutInputBytes = 128 << 20
 	layout := newLayoutSchedule(initial, time.Now(), 2*time.Minute, minLayoutInputBytes)
-	for {
-		select {
-		case <-ctx.Done():
+	runReclaimWorker(ctx, db.reclaimSignal, ticker.C, db.startReclaimPass, func() {
+		if ctx.Err() != nil {
 			return
-		case <-ticker.C:
-			if turn != nil && ctx.Err() == nil {
-				turn(ctx)
-			}
-			// Reclamation can delay delivery. Date the actual observation.
-			db.maintainKeyOrder(ctx, time.Now(), &layout)
-			continue
-		case <-db.reclaimSignal:
 		}
-		if err := db.Reclaim(ctx); err != nil && ctx.Err() == nil {
-			// Disk space may be restored independently of new foreground work.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Minute):
-				db.requestReclamation()
-			}
+		if turn != nil {
+			turn(ctx)
 		}
-	}
+		// Date the actual observation after the application turn.
+		db.maintainKeyOrder(ctx, time.Now(), &layout)
+	})
 }

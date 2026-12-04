@@ -113,6 +113,76 @@ func TestChangesMetricsOnlyCountAcceptedRegisteredStreams(t *testing.T) {
 	}
 }
 
+func TestNativeChangesAndSignedPeersHaveIndependentLiveQueueAdmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const buffer = 2
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+	runtime, err := OpenGraphDatabase(ctx, t.TempDir(), hlc.NodeID{7}, graph, mutationlog.Options{SubscriberBuffer: buffer}, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	bytes, err := mutationlog.LiveQueueBytes(buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.tarp.publicLiveQueues = mutationlog.NewLiveQueueBudget(bytes)
+	runtime.tarp.peerLiveQueues = mutationlog.NewLiveQueueBudget(bytes)
+	changes, err := NewChangeService(runtime.Executor(), ChangeServiceOptions{
+		CursorKeys: []ChangeCursorKey{{Version: 1, Key: [32]byte{1}}}, CurrentKeyVersion: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.WatchChangesRequest{Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY, Bootstrap: true}
+	active := make(chan struct{})
+	done := make(chan error, 1)
+	publicCtx, stopPublic := context.WithCancel(ctx)
+	defer stopPublic()
+	go func() {
+		done <- changes.Watch(publicCtx, request, changeTestSender(func(frame *pb.WatchChangesResponse) error {
+			if !frame.GetBootstrap() {
+				return errors.New("expected bootstrap while holding the test sender")
+			}
+			close(active)
+			<-publicCtx.Done()
+			return publicCtx.Err()
+		}))
+	}()
+	select {
+	case <-active:
+	case err := <-done:
+		t.Fatalf("first public stream did not own a live queue: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := changes.Watch(ctx, request, changeTestSender(func(*pb.WatchChangesResponse) error {
+		t.Fatal("refused public stream sent a checkpoint")
+		return nil
+	})); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("public live queue saturation = %v", err)
+	}
+	peerCtx, stopPeer := newSnapshotTailAdmissionFixture(t, 1).context(t, 0, 5*time.Second)
+	defer stopPeer()
+	peer, err := runtime.Replication().subscribeOrdinary(peerCtx, 1, nil)
+	if err != nil {
+		t.Fatalf("public pressure used the signed peer's live queue: %v", err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	if _, err := runtime.Replication().subscribeOrdinary(peerCtx, 1, nil); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("signed queue pressure was not retryable: %v", err)
+	}
+	stopPublic()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("closing the public stream = %v", err)
+	}
+	stop := errors.New("bootstrap received")
+	if err := changes.Watch(ctx, request, changeTestSender(func(*pb.WatchChangesResponse) error { return stop })); !errors.Is(err, stop) {
+		t.Fatalf("closing a public queue did not admit a new Watch while the signed queue was full: %v", err)
+	}
+}
+
 func TestNativeChangesStreamsBootstrapAndRetainedResumeCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -45,6 +46,13 @@ func NewPeerPlaneServer(config PeerPlaneConfig, peer *PeerIdentityRuntime, repli
 	}
 	options := []connect.HandlerOption{connect.WithReadMaxBytes(limits.MaxRecvMsgBytes), connect.WithSendMaxBytes(limits.MaxSendMsgBytes), rpcwire.StrictJSONHandlerOption()}
 	mux := http.NewServeMux()
+	if namespace, dir, receipts, ok := replication.CountedResumeProfile(); ok {
+		resume := newPeerResumeUploadHandler(limits, namespace, dir, receipts, peer.store.FixedMemberCount(), replication.SubscribeCounted)
+		if resume.native != nil {
+			mux.Handle(graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure, resume)
+			options = append(options, connect.WithInterceptors(resume.advertise()))
+		}
+	}
 	mux.Handle(peerReplicationHandler(replication, options...))
 	var listener net.Listener
 	var err error

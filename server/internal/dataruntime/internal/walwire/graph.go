@@ -21,8 +21,10 @@ const GraphHeaderSize = 12 // protobuf length, repeated-slot count, nil count
 // Every reachable Mutation field is reviewed before advancing this pin.
 const graphSchemaFingerprint = "ef5ce9cf8a47f437d150bd56d0a38c6a3f9e65b60b63c24c40c5643a5dfa0ecd"
 
+var graphMutationDescriptor = (&pb.Mutation{}).ProtoReflect().Descriptor()
+
 var graphSchemaError = sync.OnceValue(func() error {
-	digest := protoschema.Fingerprint((&pb.Mutation{}).ProtoReflect().Descriptor())
+	digest := protoschema.Fingerprint(graphMutationDescriptor)
 	if digest != graphSchemaFingerprint {
 		return Invalidf("WAL union v10 graph schema changed: %s", digest)
 	}
@@ -152,8 +154,26 @@ func invalidGraphStringValue(fd protoreflect.FieldDescriptor, value protoreflect
 // DecodeGraph checks raw wire fields, runs the owning mutation validation
 // and then restores the sidecar's original nil request slots.
 func DecodeGraph(body []byte, allowEffectArms bool, validate func(*pb.Mutation) error) (*pb.Mutation, error) {
-	if len(body) < GraphHeaderSize {
-		return nil, Invalidf("graph body is truncated")
+	return DecodeGraphWithPreflight(body, allowEffectArms, nil, validate)
+}
+
+// GraphDecodeShape describes one ordinary Graph body, including the Graph
+// header and its nil-index sidecar. Each protobuf occurrence is counted,
+// including empty repeated messages and duplicate singular fields. The
+// counts describe the wire shape before protobuf unmarshal. DeclaredSlots
+// comes from the header and decode checks it against the actual operation arm.
+type GraphDecodeShape struct {
+	BodyBytes, ProtobufBytes, DeclaredSlots, NilIndexes   uint64
+	Messages, Fields, OneofFields, RepeatedElements       uint64
+	StringFields, StringBytes, ByteFields, ByteFieldBytes uint64
+}
+
+// DecodeGraphWithPreflight makes the checked wire shape available immediately
+// before Unmarshal. A refusal is returned unchanged. The caller owns any
+// reservation and keeps it through its use of the decoded mutation.
+func DecodeGraphWithPreflight(body []byte, allowEffectArms bool, beforeDecode func(GraphDecodeShape) error, validate func(*pb.Mutation) error) (*pb.Mutation, error) {
+	if len(body) < GraphHeaderSize || len(body) > MaxRecordBytes-RecordHeaderSize {
+		return nil, Invalidf("invalid graph body size %d", len(body))
 	}
 	protoLen := binary.BigEndian.Uint32(body[:4])
 	repeatedCount := binary.BigEndian.Uint32(body[4:8])
@@ -167,13 +187,33 @@ func DecodeGraph(body []byte, allowEffectArms bool, validate func(*pb.Mutation) 
 	}
 	indexes := body[GraphHeaderSize : GraphHeaderSize+indexBytes]
 	encoded := body[GraphHeaderSize+indexBytes:]
-	if err := scanGraphWire(
-		encoded,
-		(&pb.Mutation{}).ProtoReflect().Descriptor(),
-		0,
-		allowEffectArms,
-	); err != nil {
+	if nilCount > repeatedCount {
+		return nil, Invalidf("nil-slot count exceeds graph slot count")
+	}
+	var previous uint32
+	for i := uint32(0); i < nilCount; i++ {
+		index := binary.BigEndian.Uint32(indexes[i*4:])
+		if index >= repeatedCount || (i > 0 && index <= previous) {
+			return nil, Invalidf("nil-slot index is out of range or unordered")
+		}
+		previous = index
+	}
+	if err := CheckGraphSchema(); err != nil {
 		return nil, err
+	}
+	shape := GraphDecodeShape{
+		BodyBytes: uint64(len(body)), ProtobufBytes: uint64(protoLen), DeclaredSlots: uint64(repeatedCount), NilIndexes: uint64(nilCount),
+	}
+	if err := scanGraphWire(encoded, graphMutationDescriptor, 0, allowEffectArms, &shape); err != nil {
+		return nil, err
+	}
+	if shape.DeclaredSlots > shape.RepeatedElements {
+		return nil, Invalidf("declared graph slots exceed repeated wire values")
+	}
+	if beforeDecode != nil {
+		if err := beforeDecode(shape); err != nil {
+			return nil, err
+		}
 	}
 	var m pb.Mutation
 	if err := (proto.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(encoded, &m); err != nil {
@@ -186,24 +226,19 @@ func DecodeGraph(body []byte, allowEffectArms bool, validate func(*pb.Mutation) 
 	if err != nil {
 		return nil, err
 	}
-	if uint64(repeatedCount) != uint64(arm.count) || nilCount > repeatedCount {
+	if uint64(repeatedCount) != uint64(arm.count) {
 		return nil, Invalidf("repeated-slot count differs from graph arm")
 	}
 	// Deterministic marshaling is useful for this binary's writes, but the
 	// protobuf library does not promise identical bytes across versions.
 	// Replay accepts all valid known-field encodings (including duplicate
 	// scalar fields with protobuf's last-value-wins semantics).
-	var previous uint32
 	for i := uint32(0); i < nilCount; i++ {
 		index := binary.BigEndian.Uint32(indexes[i*4:])
-		if index >= repeatedCount || (i > 0 && index <= previous) {
-			return nil, Invalidf("nil-slot index is out of range or unordered")
-		}
 		if item := arm.at(int(index)); nilProtoMessage(item) || proto.Size(item) != 0 {
 			return nil, Invalidf("nil-slot index points to nonempty message")
 		}
 		arm.clear(int(index))
-		previous = index
 	}
 	return &m, nil
 }

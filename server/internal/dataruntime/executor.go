@@ -148,16 +148,15 @@ type Executor struct {
 }
 
 // HotPathMetrics is the narrow observability surface consumed by the
-// hot-path handlers (#220). Implemented by *server/metrics.DomainMetrics in
-// production; tests can install a fake to assert per-RPC instrumentation
-// fires.
+// hot-path handlers (#220). The serving provider binds the observation
+// sinks. Tests can install a fake to assert per-RPC instrumentation.
 //
 // Implementations must be safe for concurrent use.
 type HotPathMetrics interface {
 	OnIlluminate(algorithm, reduction, objective, weighting string, visitedVertices, visitedEdges int, traversal, optimize time.Duration)
 	OnIlluminateResult(algorithm, reduction, objective, weighting, phase, code string)
 	OnScan(op string, results int, duration time.Duration)
-	OnSearchExecution(observation SearchObservation)
+	OnSearchExecution(ctx context.Context, observation SearchObservation)
 	OnBatch(op string, size int)
 	OnGetVertices(hits, misses int)
 	OnGetEdges(hits, misses int)
@@ -170,12 +169,12 @@ func (noopHotPathMetrics) OnIlluminate(string, string, string, string, int, int,
 }
 func (noopHotPathMetrics) OnIlluminateResult(string, string, string, string, string, string) {
 }
-func (noopHotPathMetrics) OnScan(string, int, time.Duration)   {}
-func (noopHotPathMetrics) OnSearchExecution(SearchObservation) {}
-func (noopHotPathMetrics) OnBatch(string, int)                 {}
-func (noopHotPathMetrics) OnGetVertices(int, int)              {}
-func (noopHotPathMetrics) OnGetEdges(int, int)                 {}
-func (noopHotPathMetrics) OnEdgeContribDeduped(int)            {}
+func (noopHotPathMetrics) OnScan(string, int, time.Duration)                    {}
+func (noopHotPathMetrics) OnSearchExecution(context.Context, SearchObservation) {}
+func (noopHotPathMetrics) OnBatch(string, int)                                  {}
+func (noopHotPathMetrics) OnGetVertices(int, int)                               {}
+func (noopHotPathMetrics) OnGetEdges(int, int)                                  {}
+func (noopHotPathMetrics) OnEdgeContribDeduped(int)                             {}
 
 // ScanLimits caps the per-call pagination knobs for the prefix RPCs. It is
 // a value type. The Server composition derives it from provider.ScanConfig;
@@ -621,85 +620,23 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 // Origin, including during a publication fault. Canceling the attempt discards
 // the entire cursor and releases any read cut owned by this call.
 func (s *Executor) SubscribeResumeCursorContext(ctx context.Context) (map[string]uint64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, graphReadError(err)
-	}
 	cursor := make(map[string]uint64)
-	finish := func(err error) (map[string]uint64, error) {
-		if err != nil {
-			return nil, originRecoveryReadError(err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, graphReadError(err)
-		}
-		return cursor, nil
-	}
 	add := func(state OriginState) error {
-		if err := ctx.Err(); err != nil {
-			return graphReadError(err)
-		}
-		if state.LastSeq == ^uint64(0) {
-			return exhaustedOriginResumeCursor(state.Origin)
-		}
 		cursor[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
 		return nil
 	}
-	s.replicationCutMu.RLock()
+	reset := func() error {
+		clear(cursor)
+		return nil
+	}
+	legacy := func() error { return s.origins.appendResumeCursor(ctx, cursor) }
+	if err := s.visitSubscribeResumeOrigins(ctx, add, reset, legacy); err != nil {
+		return nil, originRecoveryReadError(err)
+	}
 	if err := ctx.Err(); err != nil {
-		s.replicationCutMu.RUnlock()
 		return nil, graphReadError(err)
 	}
-	if s.runtime != nil && s.runtime.tarp != nil {
-		visitCut := func(cut tarpPublishedOriginCut) error {
-			return cut.visit(ctx, add)
-		}
-		if s.snapshotInstallFaulted {
-			if handled, err := s.readSnapshotOrigins(ctx, visitCut); handled {
-				s.replicationCutMu.RUnlock()
-				return finish(err)
-			}
-		}
-		if s.receiptCommitFaulted {
-			if handled, err := s.runtime.tarp.uncertainOrigins.read(visitCut); handled {
-				s.replicationCutMu.RUnlock()
-				return finish(err)
-			}
-		}
-		if handled, err := s.visitGraphFirstResumeOrigins(ctx, add); handled {
-			if err == nil || !s.runtime.ReceiptsEnabled() || connect.CodeOf(err) != connect.CodeUnavailable {
-				s.replicationCutMu.RUnlock()
-				return finish(err)
-			}
-			// Replace any partial scan with the complete recovery vector.
-			clear(cursor)
-		}
-		// A graph-first fault with incomplete ownership still needs its
-		// recovery projection. Selected and healthy origins use this cut.
-		if s.publicationFaultCount == 0 || s.snapshotInstallFaulted || s.receiptCommitFaulted {
-			cut, err := s.pinPublishedOrigins(ctx)
-			if err == nil {
-				s.replicationCutMu.RUnlock()
-				defer cut.close()
-				return finish(visitCut(cut))
-			}
-			if connect.CodeOf(err) != connect.CodeUnavailable || !s.publicGraphFaultLocked() {
-				s.replicationCutMu.RUnlock()
-				return finish(err)
-			}
-		}
-		relay := s.runtime.tarp
-		if owned, err := relay.recoveryOrigins.visit(ctx, relay.acknowledgedOrigins.Load(), add); owned {
-			s.replicationCutMu.RUnlock()
-			return finish(err)
-		}
-		if relay.requiresOriginRecovery() {
-			s.replicationCutMu.RUnlock()
-			return finish(errOriginRecoveryUnavailable)
-		}
-	}
-	err := s.origins.appendResumeCursor(ctx, cursor)
-	s.replicationCutMu.RUnlock()
-	return finish(err)
+	return cursor, nil
 }
 
 func exhaustedOriginResumeCursor(origin hlc.NodeID) error {

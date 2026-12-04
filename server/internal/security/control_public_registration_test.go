@@ -178,6 +178,15 @@ func TestCurrentRegistrationReservationLossRemainsUnresolved(t *testing.T) {
 }
 
 func TestCurrentRegistrationConcurrentSameIdentity(t *testing.T) {
+	t.Run("ConcurrentDrive", func(t *testing.T) {
+		testCurrentRegistrationConcurrentSameIdentity(t, false)
+	})
+	t.Run("BothDurableBeforeDrive", func(t *testing.T) {
+		testCurrentRegistrationConcurrentSameIdentity(t, true)
+	})
+}
+
+func testCurrentRegistrationConcurrentSameIdentity(t *testing.T, stopAfterDurable bool) {
 	image := registrationImage()
 	_, owners, _ := authorityTestCompositeImage(t, 3, &image)
 	registrationTestRenew(t, owners)
@@ -200,12 +209,37 @@ func TestCurrentRegistrationConcurrentSameIdentity(t *testing.T) {
 		err    error
 	}
 	done := make(chan completed, len(authorities))
-	ctx := s3aTestContext(t)
+	ctx, cancel := context.WithCancel(s3aTestContext(t))
+	defer cancel()
+	var durable chan struct{}
+	if stopAfterDurable {
+		durable = make(chan struct{}, len(authorities))
+		for _, authority := range authorities {
+			// The two callbacks hold different local gates. Release both before
+			// a proposer can ask another owner for a vote.
+			authority.origin.hooks = &authorityOriginHooks{afterDurable: func() {
+				durable <- struct{}{}
+				<-ctx.Done()
+			}}
+		}
+	}
 	for i := range authorities {
 		go func() {
 			r, err := authorities[i].ApplyRegistration(ctx, proofs[i], producers[i])
 			done <- completed{origin: i, result: r, err: err}
 		}()
+	}
+	if durable != nil {
+		for range authorities {
+			select {
+			case <-durable:
+			case got := <-done:
+				t.Fatalf("origin %d returned before the durable phase: progress=%s error=%v", got.origin+1, got.result.Progress, got.err)
+			case <-ctx.Done():
+				t.Fatal("durable registration rendezvous", ctx.Err())
+			}
+		}
+		cancel()
 	}
 	var returned [2]completed
 	for range authorities {
@@ -214,17 +248,54 @@ func TestCurrentRegistrationConcurrentSameIdentity(t *testing.T) {
 		if got.err == nil && got.result.Original == nil {
 			t.Fatalf("origin %d reported an empty registration success at %s", got.origin+1, got.result.Progress)
 		}
+		if stopAfterDurable && (!errors.Is(got.err, context.Canceled) || got.result.Progress != CurrentOriginDurable || got.result.Original != nil) {
+			t.Fatalf("origin %d did not stop at its durable original: progress=%s original=%t error=%v",
+				got.origin+1, got.result.Progress, got.result.Original != nil, got.err)
+		}
 	}
 	registrationTestRenew(t, owners)
-	// A caller can finish waiting before its local view catches up. Read
-	// the two exact reviewed originals once the fixture has converged.
+	var retained [2][32]byte
+	for i, authority := range authorities {
+		review := proofs[i].Review()
+		status, err := authority.Inspect(t.Context(), review.Profile, review.ID, review.Operation.Digest())
+		if err != nil {
+			t.Fatalf("origin %d inspect after catch-up: %v (apply progress %s, error %v)", i+1, err, returned[i].result.Progress, returned[i].err)
+		}
+		if stopAfterDurable && (status.Progress != CurrentOriginDurable || status.Original != nil) {
+			t.Fatalf("origin %d catch-up changed an unchosen original: %+v", i+1, status)
+		}
+		if status.Progress == CurrentOriginDurable || status.Progress == CurrentChosen {
+			original, err := authority.origin.lookupOriginal(t.Context(), review.ID, review.Operation)
+			if err != nil || original.digest == ([32]byte{}) {
+				t.Fatalf("origin %d lost its durable original at %s: %v", i+1, status.Progress, err)
+			}
+			retained[i] = original.digest
+		}
+	}
+	if retained != ([2][32]byte{}) {
+		// Catch-up can agree on the old cut while both originals are still
+		// waiting for a decision. Drive exact retained work one proposer at a
+		// time under a separate fixture deadline using the original authority.
+		recovery := s3aTestContext(t)
+		for i, digest := range retained {
+			if digest == ([32]byte{}) {
+				continue
+			}
+			review := proofs[i].Review()
+			status, err := authorities[i].Apply(recovery, review, nil, [32]byte{})
+			if err != nil || status.Original == nil || status.Original.ID() != review.ID || status.Original.HandoffDigest() != digest {
+				t.Fatalf("origin %d did not drive its durable original: progress=%s original=%t error=%v", i+1, status.Progress, status.Original != nil, err)
+			}
+		}
+		authorityTestConvergeContext(t, recovery, owners)
+	}
 	var observed [2]CurrentChangeResult
 	applied := 0
 	for i, authority := range authorities {
 		review := proofs[i].Review()
 		status, err := authority.Inspect(t.Context(), review.Profile, review.ID, review.Operation.Digest())
 		if err != nil {
-			t.Fatalf("origin %d inspect after convergence: %v (apply progress %s, error %v)", i+1, err, returned[i].result.Progress, returned[i].err)
+			t.Fatalf("origin %d inspect after convergence: %v", i+1, err)
 		}
 		observed[i] = status
 		if status.Original != nil && status.Original.Disposition() == S1Applied {

@@ -142,7 +142,7 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 
 	// Certify the complete replication bundle and its shared readiness gate.
 	antiEntropyConfig := provider.NewAntiEntropyConfig(config)
-	peerTransport, err := provider.NewWorkloadPeerTransport(peerIdentityRuntime)
+	peerTransport, err := provider.NewWorkloadPeerTransport(peerIdentityRuntime, netConfig)
 	if err != nil {
 		return nil, nil, err
 	}

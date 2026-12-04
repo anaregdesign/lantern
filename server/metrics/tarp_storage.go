@@ -13,7 +13,7 @@ type tarpStorageCollector struct {
 	sample             atomic.Pointer[tarpStorageSampler]
 	open               *prometheus.Desc
 	stats              []tarpStorageMetric
-	graphPins          []tarpStorageMetric
+	graphStats         []tarpStorageMetric
 	graphPinAge        *prometheus.Desc
 	retiredGraphPinAge *prometheus.Desc
 }
@@ -38,7 +38,7 @@ func newTarpStorageCollector() *tarpStorageCollector {
 		open:               desc("store_open", "Whether the serving runtime owns an open Tarp handle for this store. Search can open before its index serves queries."),
 		graphPinAge:        desc("graph_oldest_pinned_generation_age_seconds", "Elapsed time since the oldest continuously pinned GraphStore physical generation acquired its first view. Zero when no GraphStore views are open."),
 		retiredGraphPinAge: desc("graph_oldest_retired_pin_age_seconds", "Elapsed time since the oldest continuously pinned retired GraphStore generation acquired its first view. Zero when no retired generation is pinned."),
-		graphPins: []tarpStorageMetric{
+		graphStats: []tarpStorageMetric{
 			gauge("graph_read_views", "Open GraphStore read views across selected and earlier graph generations.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphReadViews }),
 			gauge("graph_pinned_generations", "Distinct GraphStore physical generations held by open GraphStore read views.",
@@ -47,6 +47,14 @@ func newTarpStorageCollector() *tarpStorageCollector {
 				func(s tarpstorage.Observation) uint64 { return s.GraphRetiredReadViews }),
 			gauge("graph_retired_pinned_generations", "Distinct retired GraphStore physical generations held by open GraphStore read views.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphRetiredPinnedGenerations }),
+			gauge("graph_row_run_open_files", "Open GraphStore scratch run files for ordinary oversized updates.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunOpenFiles }),
+			gauge("graph_row_run_encoded_bytes", "Logical encoded bytes held by open GraphStore scratch runs for ordinary oversized updates.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunEncodedBytes }),
+			gauge("graph_row_run_peak_open_files", "High water of open GraphStore scratch run files for ordinary oversized updates since open.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunPeakOpenFiles }),
+			gauge("graph_row_run_peak_encoded_bytes", "High water of logical encoded bytes held by open GraphStore scratch runs for ordinary oversized updates since open.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunPeakEncodedBytes }),
 		},
 		stats: []tarpStorageMetric{
 			gauge("btree_memory_budget_bytes", "Tarp B+tree workspace budget including maintenance, in bytes.",
@@ -71,6 +79,14 @@ func newTarpStorageCollector() *tarpStorageCollector {
 				func(s tarpstorage.Observation) uint64 { return s.Engine.SelectedDataBytes }),
 			gauge("selected_segments", "Tarp DATA files in the selected catalog, including the active log.",
 				func(s tarpstorage.Observation) uint64 { return s.Engine.SelectedSegments }),
+			gauge("obsolete_put_bytes", "Encoded bytes of superseded or deleted Put records still present in selected Tarp DATA.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.ObsoletePutBytes }),
+			gauge("tombstone_bytes", "Encoded bytes of Delete records still present in selected Tarp DATA.",
+				func(s tarpstorage.Observation) uint64 { return s.Engine.TombstoneBytes }),
+			gauge("pending_reclaim_data_bytes", "Estimated Tarp DATA savings from obsolete-heavy segments in the latest cleaner sample, before metadata, PARITY and pin checks.",
+				func(s tarpstorage.Observation) uint64 { return s.PendingReclaimDataBytes }),
+			gauge("pinned_reclaim_data_bytes", "Estimated Tarp DATA savings that the cleaner deferred because of retention pins under disk pressure.",
+				func(s tarpstorage.Observation) uint64 { return s.PinnedReclaimDataBytes }),
 			gauge("pinned_retired_data_bytes", "Retired Tarp DATA bytes held by pins or live index references at the last completed retirement sweep.",
 				func(s tarpstorage.Observation) uint64 { return s.PinnedRetiredDataBytes }),
 			counter("write_commits_total", "Nonempty foreground writes published by the Tarp handle, since open.",
@@ -86,7 +102,7 @@ func (c *tarpStorageCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, m := range c.stats {
 		ch <- m.desc
 	}
-	for _, m := range c.graphPins {
+	for _, m := range c.graphStats {
 		ch <- m.desc
 	}
 	ch <- c.graphPinAge
@@ -111,7 +127,7 @@ func (c *tarpStorageCollector) collectStore(ch chan<- prometheus.Metric, store s
 		ch <- prometheus.MustNewConstMetric(m.desc, m.kind, float64(m.value(sample)), store)
 	}
 	if store == "graph" {
-		for _, m := range c.graphPins {
+		for _, m := range c.graphStats {
 			ch <- prometheus.MustNewConstMetric(m.desc, m.kind, float64(m.value(sample)), store)
 		}
 		ch <- prometheus.MustNewConstMetric(c.graphPinAge, prometheus.GaugeValue, sample.GraphOldestPinnedGenerationAge.Seconds(), store)

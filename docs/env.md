@@ -30,7 +30,7 @@ before reading the body. They share 2 GiB of capacity for input buffers,
 decoding, response encoding and compression. Uncompressed requests with
 a known length and unary Connect or native gRPC bodies reserve for their own bytes.
 Public API and browser `WatchChanges` streams borrow bytes from the same pool
-for request decoding and frame encoding.
+for request decoding, live relay queues and frame encoding.
 VALUE streams also reserve before fetching each stored Vertex attachment.
 Their existing 28-second limit also bounds stalled native reads and writes.
 Stored `GetVertex`, `GetVertices` and `ScanVertices` also reserve from this pool before

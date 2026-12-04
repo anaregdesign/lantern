@@ -68,12 +68,17 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err != nil {
 		return nil, err
 	}
+	publicQueues, peerQueues, err := newNativeLiveQueueBudgets(opts.EffectiveSubscriberBuffer())
+	if err != nil {
+		return nil, err
+	}
 	if err := reclaimOriginRecoveryScratch(ctx, db.Directory()); err != nil {
 		return nil, fmt.Errorf("reclaim interrupted Origin recovery scratch: %w", err)
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
-		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay}
+		capacity: uint64(capacity), receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
+		publicLiveQueues: publicQueues, peerLiveQueues: peerQueues, relayDeliveryBudget: newRelayDeliveryBudget()}
 	opts.WAL = relay
 	opts.Retained = relay
 	// Only the next full original waits for fan-out. The dispatcher still

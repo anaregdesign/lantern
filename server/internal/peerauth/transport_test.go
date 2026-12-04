@@ -57,7 +57,7 @@ func TestWorkloadTransportWatchesRestrictedAdmissionDuringBlockedIO(t *testing.T
 			if phase == "response native body" {
 				expiry = 25 * time.Second
 			}
-			store, clock, client, origin := transportDeadlineFixture(t, expiry, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			store, clock, client, origin := transportDeadlineFixture(t, expiry, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(joined)
 				close(entered)
 				if phase == "response native body" {
@@ -220,7 +220,7 @@ func (c *transportDeadlineClock) set(elapsed, low, high time.Duration) {
 	c.sample.high = c.base.Add(high)
 }
 
-func transportDeadlineFixture(t *testing.T, expiry time.Duration, handler http.Handler) (*Store, *transportDeadlineClock, *http.Client, string) {
+func transportDeadlineFixture(t *testing.T, expiry time.Duration, enableHTTP2 bool, handler http.Handler) (*Store, *transportDeadlineClock, *http.Client, string) {
 	t.Helper()
 	base := time.Now().UTC().Truncate(time.Second)
 	clock := &transportDeadlineClock{base: base, sample: peerTestObservation{new(byte), base.Add(-time.Second), base.Add(time.Second), 0}}
@@ -255,6 +255,7 @@ func transportDeadlineFixture(t *testing.T, expiry time.Duration, handler http.H
 		t.Fatal(err)
 	}
 	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = enableHTTP2
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: key}}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
@@ -283,7 +284,7 @@ func transportDeadlineFixture(t *testing.T, expiry time.Duration, handler http.H
 }
 
 func TestWorkloadTransportInjectedDialPreservesTLSAndAdmission(t *testing.T) {
-	store, _, ordinary, origin := transportDeadlineFixture(t, time.Minute, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	store, _, ordinary, origin := transportDeadlineFixture(t, time.Minute, false, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "admitted")
 	}))
 	baseline := ordinary.Transport.(*workloadTransport)
@@ -356,5 +357,91 @@ func TestWorkloadTransportInjectedDialPreservesTLSAndAdmission(t *testing.T) {
 	var unknownAuthority x509.UnknownAuthorityError
 	if !errors.As(err, &unknownAuthority) || untrustedHTTP.Load() != 0 {
 		t.Fatal("injected raw connection bypassed certificate trust", untrustedHTTP.Load(), err)
+	}
+}
+
+func TestWorkloadHTTP2ClientForProcedure(t *testing.T) {
+	const procedure = "/lantern.test.Native/Resume"
+	for _, http2 := range []bool{true, false} {
+		name := "bidirectional"
+		if !http2 {
+			name = "refuse HTTP1 before upload"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			store, _, ordinary, origin := transportDeadlineFixture(t, time.Minute, http2, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				if req.ProtoMajor != 2 || req.TLS.NegotiatedProtocol != "h2" || req.Header.Get(DomainHeader) == "" || req.URL.Path != procedure {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var first [1]byte
+				if _, err := io.ReadFull(req.Body, first[:]); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write(first[:])
+				if err := http.NewResponseController(w).Flush(); err == nil {
+					_, _ = io.Copy(w, req.Body)
+				}
+			}))
+			baseline := ordinary.Transport.(*workloadTransport)
+			client, err := NewHTTP2ClientForProcedure(store, baseline.certificate, baseline.roots, procedure)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrong, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/lantern.test.Native/Other", nil)
+			if _, err := client.Do(wrong); !errors.Is(err, ErrMembership) || calls.Load() != 0 {
+				t.Fatal("other path reached peer", err)
+			}
+			wrong, _ = http.NewRequestWithContext(t.Context(), http.MethodGet, origin+procedure, nil)
+			if _, err := client.Do(wrong); !errors.Is(err, ErrMembership) || calls.Load() != 0 {
+				t.Fatal("other method reached peer", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer func() {
+				_ = reader.Close()
+				_ = writer.Close()
+			}()
+			firstWrite := make(chan error, 1)
+			go func() {
+				_, err := io.WriteString(writer, "a")
+				firstWrite <- err
+			}()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, origin+procedure, reader)
+			response, err := client.Do(req)
+			if !http2 {
+				if response != nil {
+					_ = response.Body.Close()
+				}
+				if err == nil || calls.Load() != 0 {
+					t.Fatal("HTTP/1 accepted a duplex request", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("HTTP/2 response before upload EOF", err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			admission, ok := ResponseAdmission(response)
+			if !ok || admission.Check(ctx) != nil || response.ProtoMajor != 2 || calls.Load() != 1 {
+				t.Fatal("missing authenticated HTTP/2 response")
+			}
+			if err := <-firstWrite; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(writer, "b"); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(response.Body)
+			if err != nil || string(body) != "ab" {
+				t.Fatal("incomplete duplex response", string(body), err)
+			}
+		})
 	}
 }

@@ -128,6 +128,14 @@ func (opts Options) EffectiveCapacity() int {
 	return defaultCapacity
 }
 
+// EffectiveSubscriberBuffer returns the live channel depth after defaults.
+func (opts Options) EffectiveSubscriberBuffer() int {
+	if opts.SubscriberBuffer > 0 {
+		return opts.SubscriberBuffer
+	}
+	return defaultSubscriberBuffer
+}
+
 // Drop-cause labels passed to [Options.OnDrop]. New causes may be added
 // in future revisions; consumers should treat unknown values as opaque
 // strings rather than enumerate (#260).
@@ -212,6 +220,7 @@ type subscription struct {
 	// replay observes invalidation here but does not receive live fan-out yet.
 	project    func(Entry) (Entry, error)
 	directTail bool
+	wakeOnly   bool
 	replaying  bool
 	gapped     bool // set when a fan-out drop turned into a gap
 	stream     *Subscription
@@ -228,10 +237,7 @@ func New(opts Options) *Log {
 // newLog allocates the ring without publishing it or starting the dispatcher.
 func newLog(opts Options) *Log {
 	capacity := opts.EffectiveCapacity()
-	subBuf := opts.SubscriberBuffer
-	if subBuf <= 0 {
-		subBuf = defaultSubscriberBuffer
-	}
+	subBuf := opts.EffectiveSubscriberBuffer()
 	dispatchBuf := opts.DispatcherBuffer
 	if dispatchBuf <= 0 {
 		dispatchBuf = subBuf
@@ -474,6 +480,13 @@ func (l *Log) fanout(entry Entry) {
 		// replay window during Subscribe; skip them to avoid duplicate
 		// delivery (#260).
 		if entry.Seq < sub.startSeq {
+			continue
+		}
+		if sub.wakeOnly {
+			select {
+			case sub.ch <- Entry{}:
+			default:
+			}
 			continue
 		}
 		if sub.filter != nil && !sub.filter(entry) {

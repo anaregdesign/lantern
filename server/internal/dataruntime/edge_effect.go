@@ -318,6 +318,15 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 		if !s.snapshotInstallFaulted && !s.receiptCommitFaulted && s.cleanStoredGraphLocked() == graph {
 			return graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, ts, admission, strict)
 		}
+		if s.dirtyGraphOnlyStoredEdgeGraphLocked() == graph && graph.UsesSettledUnprojectedEdgeHeaders() {
+			endpoints := make(map[string]struct{}, 2*len(items))
+			for _, item := range items {
+				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+			}
+			if s.canStageDisjointEdgeEndpointsLocked(endpoints) || s.canStageEdgePutWithSharedEndpointsLocked(items, endpoints) {
+				return graph.PutEdgesCapturingStorageEffectsWithPendingOwners(ctx, items, ts, admission, strict)
+			}
+		}
 		return graph.PutEdgesCapturingStorageEffects(ctx, items, ts, admission, strict)
 	}
 	if strict {
@@ -325,6 +334,37 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 		return outcomes, graphcache.EdgePutStorageEffects[string]{}, err
 	}
 	return s.mutations.PutEdgesWithExpirationHLCOutcomes(items, ts), graphcache.EdgePutStorageEffects[string]{}, nil
+}
+
+// A Put can borrow shared endpoint rows when the tracked owners preserve
+// them. An implicit Put also needs the existing physical incidence.
+// Accepted Edge pairs scope every Source identity in either case.
+func (s *Executor) canStageEdgePutWithSharedEndpointsLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) bool {
+	if len(items) == 0 {
+		return false
+	}
+	protected := items[0].NoEndpointCreation
+	if slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation != protected }) {
+		return false
+	}
+	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(items))
+	for _, item := range items {
+		edges[graphcache.EdgeKey[string]{Tail: item.Tail, Head: item.Head}] = struct{}{}
+	}
+	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+		preserves := pendingEffectPreservesEndpointKeys(op, endpoints)
+		if !protected {
+			add, ok := op.(*graphAddEffectEnvelope)
+			preserves = ok && preserves && add.ownedRows.PreservesEndpointIncidence()
+		}
+		if !preserves {
+			return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
+		}
+		return !pendingGraphEffectTouchesKeys(op, nil, func(key graphcache.EdgeKey[string]) bool {
+			_, found := edges[key]
+			return found
+		})
+	})
 }
 
 func (s *Executor) applyGraphFirstEdgeDeletes(ctx context.Context, keys []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time, local bool) (graphcache.DeleteOutcomes, graphcache.AppliedEdgeRemovals[string], error) {

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 func TestReceiptHARelaysPreserveCertifiedIdentityAndTLS(t *testing.T) {
@@ -94,10 +96,14 @@ func TestReceiptHARelaysPreserveCertifiedIdentityAndTLS(t *testing.T) {
 		}
 	}
 	data := "/graph.v1.LanternReplicationService/Subscribe"
+	resume := graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure
 	request("/graph.v1.LanternSecurityPeerService/GetPolicySnapshot", 503)
 	request(data, 503)
+	request(resume, 503)
 	control.connected.Store(true)
 	request(data, 200)
+	request(resume, 200)
+	request(resume+"Unknown", 503)
 	request("/graph.v1.LanternService/GetVertex", 503)
 	config := r.targets[3].transports[1].TLSClientConfig
 	if config.InsecureSkipVerify || config.MinVersion != tls.VersionTLS13 {

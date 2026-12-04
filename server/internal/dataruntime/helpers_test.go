@@ -20,7 +20,9 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/tarp"
 )
 
 func openCertifiedReceiptGraph(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
@@ -634,4 +636,57 @@ func requireCommittedOriginSequence(t *testing.T, executor *Executor, origin hlc
 		t.Fatalf("committed Origin sequence for %x: %v", origin, err)
 	}
 	return seq
+}
+
+// Reject and repair the original protected owners through native GraphOnly
+// publication. The second Add connects a finite omitted Vertex without
+// publishing a replacement Vertex row or materializing a cold descriptor.
+func repairProtectedAddsConnectingFiniteTestVertex(t *testing.T, runtime *ServingRuntime, executor *Executor, original *pb.Vertex) (graphstore.EdgeKey[string], graphstore.SourceID, hlc.Timestamp) {
+	t.Helper()
+	ctx := t.Context()
+	if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture did not elect settled topology")
+	}
+	if _, err := executor.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{original}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{{Tail: "head", Head: "head", Weight: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	anchor := graphstore.EdgeKey[string]{Tail: "data:head", Head: "data:head"}
+	edge := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + original.GetKey(), Head: "data:head"}
+	at := runtime.clock.Now().WallNs + 1
+	protectedAdd := func(key graphstore.EdgeKey[string], id graphcache.ContribID, origin hlc.NodeID, stamp int64) *pb.Mutation {
+		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(stamp, origin), NamespaceFormat: keyspace.Version,
+			Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}, ContribId: id[:],
+			}}},
+		}
+	}
+	id := graphcache.ContribID{4}
+	first := protectedAdd(anchor, graphcache.ContribID{3}, hlc.NodeID{0xa1}, at)
+	second := protectedAdd(edge, id, hlc.NodeID{0xa2}, at+1)
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected Add WAL")}
+	for i, op := range []*pb.Mutation{first, second} {
+		want := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: float32(4 - i)}}
+		restore := rejectStoredAddStage(t, runtime, want, refusal)
+		err := executor.ApplyMutation(ctx, op)
+		restore()
+		origin := hlcFromProto(op.GetHlc()).NodeID
+		pending := executor.pendingMutations[origin][1]
+		if !errors.Is(err, refusal) || pending == nil || !pending.applied || requireCommittedOriginSequence(t, executor, origin) != 0 {
+			t.Fatalf("protected original %d did not remain accepted and unpublished: %v", i, err)
+		}
+	}
+	for _, op := range []*pb.Mutation{first, second} {
+		if err := executor.ApplyMutation(ctx, op); err != nil {
+			t.Fatalf("repair protected Add: %v", err)
+		}
+	}
+	for _, vertex := range runtime.graph.SnapshotVertices() {
+		if vertex.Key == edge.Tail {
+			t.Fatal("repair promoted the finite endpoint descriptor")
+		}
+	}
+	return edge, graphstore.SourceID{ContribID: id}, hlcFromProto(second.GetHlc())
 }

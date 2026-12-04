@@ -582,10 +582,7 @@ func (g *Generation) InheritVertexExpiryWatermark(ctx context.Context) (err erro
 	if err != nil || deadline.IsZero() {
 		return err
 	}
-	return g.Apply(func(gen uint64, writer Writer) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	return g.ApplyContext(ctx, func(gen uint64, writer Writer) error {
 		return StageVertexExpiryWatermark(ctx, base.Snapshot, writer, gen, deadline)
 	})
 }

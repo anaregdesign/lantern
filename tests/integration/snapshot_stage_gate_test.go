@@ -332,7 +332,7 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 			if tc.expireFinish {
 				apply.beforeCheckedFinish = expireOriginal
 			}
-			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -649,7 +649,7 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 		onInstallReturn: func() { installReturn.Store(int64(time.Since(callerBegan))) },
 		headers:         make(chan struct{}, 1), results: make(chan snapshotStageGateResult, 1),
 	}
-	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

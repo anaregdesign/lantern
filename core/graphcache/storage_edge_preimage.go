@@ -279,6 +279,11 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 				return err
 			}
 		}
+		if owner.disjointEndpointPreimages != nil {
+			if err := c.checkStoredDisjointEdgeEndpoints(ctx, view, keys, owner.disjointEndpointPreimages); err != nil {
+				return err
+			}
+		}
 		for key := range keys {
 			edit, found := owner.causal[key]
 			if !found || !edit.applied {
@@ -334,7 +339,7 @@ func (c *GraphCache[S, T]) storeAppliedEdgeCausalFloors(
 				if err := checkStoredEdgeTopology(ctx, rows, view, physical, before.present); err != nil {
 					return err
 				}
-			} else if owner.protectedEndpoints != nil && !before.present {
+			} else if !before.present && (owner.protectedEndpoints != nil || owner.disjointEndpointPreimages != nil) {
 				if err := rows.VerifyNoEdgeRows(ctx, snapshot, generation, physical); err != nil {
 					return err
 				}

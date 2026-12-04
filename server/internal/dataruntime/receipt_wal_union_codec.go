@@ -127,15 +127,35 @@ func encodeRelayRecord(op mutationlog.MutationOp, prefix int) ([]byte, error) {
 // length and inner representation. The relay reader checks the storage digest
 // and validates the decoded operation against its sequence and HLC.
 func decodeReceiptWALUnion(raw []byte) (mutationlog.MutationOp, error) {
+	return decodeReceiptWALUnionForDelivery(raw, nil)
+}
+
+func decodeReceiptWALUnionForDelivery(raw []byte, delivery *relayDelivery) (mutationlog.MutationOp, error) {
 	kind, body, err := walwire.DecodeRecord(raw)
 	if err != nil {
 		return nil, err
+	}
+	if delivery != nil {
+		switch kind {
+		case walwire.KindGraph, walwire.KindGraphPutEffect, walwire.KindGraphDeleteEffect:
+			// The inner Graph preflight reserves the decoder and sidecar.
+		default:
+			if err := delivery.reserveFallback(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	switch kind {
 	case walwire.KindMixedMutation:
 		return decodeGraphMutationWAL(body)
 	case walwire.KindGraph:
-		value, err := decodeReceiptWALGraph(body)
+		var preflight func(walwire.GraphDecodeShape) error
+		if delivery != nil {
+			preflight = func(shape walwire.GraphDecodeShape) error {
+				return delivery.reserveGraph(shape, 0)
+			}
+		}
+		value, err := walwire.DecodeGraphWithPreflight(body, false, preflight, validateReceiptWALGraph)
 		if err != nil {
 			return nil, err
 		}
@@ -156,13 +176,13 @@ func decodeReceiptWALUnion(raw []byte) (mutationlog.MutationOp, error) {
 		}
 		return value, nil
 	case walwire.KindGraphDeleteEffect:
-		value, err := decodeGraphDeleteEffectWAL(body)
+		value, err := decodeGraphDeleteEffectWAL(body, delivery)
 		if err != nil {
 			return nil, err
 		}
 		return value, nil
 	case walwire.KindGraphPutEffect:
-		return decodeGraphPutEffectWAL(body)
+		return decodeGraphPutEffectWAL(body, delivery)
 	case walwire.KindEdgeCreate:
 		return decodeEdgeCreateWAL(body)
 	case walwire.KindGraphAddEffect:

@@ -22,6 +22,9 @@ import (
 
 const MaxManifestBytes = 64 << 10
 const MaxMembershipLifetime = 10 * time.Minute
+
+// MaxMembers is the largest signed membership for the native peer plane.
+const MaxMembers = 128
 const ClockMargin = 2 * time.Second
 
 var ErrMembership = errors.New("peer membership is invalid or unavailable")
@@ -144,7 +147,7 @@ func strictJSON(raw []byte, target any) error {
 func validManifest(m Manifest) bool {
 	if m.Version == 0 || m.Version == ^uint64(0) || !m.Domain.valid() || m.IssuedAt.IsZero() ||
 		!m.ExpiresAt.After(m.IssuedAt) || m.ExpiresAt.Sub(m.IssuedAt) > MaxMembershipLifetime ||
-		len(m.Members) == 0 || len(m.Members) > 128 {
+		len(m.Members) == 0 || len(m.Members) > MaxMembers {
 		return false
 	}
 	ids, origins := make(map[[16]byte]bool), make(map[string]bool)

@@ -2753,14 +2753,18 @@ type observedSnapshotHeader struct {
 
 type observedSnapshotPeer struct {
 	graphv1connect.LanternReplicationServiceHandler
-	source    *service.LanternReplicationService
-	headers   chan observedSnapshotHeader
-	snapshots atomic.Int32
-	gaps      atomic.Int32
-	results   chan error
+	source         *service.LanternReplicationService
+	headers        chan observedSnapshotHeader
+	snapshots      atomic.Int32
+	gaps           atomic.Int32
+	reservedClaims atomic.Int32
+	results        chan error
 }
 
 func (p *observedSnapshotPeer) Subscribe(ctx context.Context, req *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
+	if req.Header().Get(service.SnapshotTailHeader) != "" {
+		p.reservedClaims.Add(1)
+	}
 	err := p.LanternReplicationServiceHandler.Subscribe(ctx, req, stream)
 	if connect.CodeOf(err) == connect.CodeFailedPrecondition && strings.Contains(err.Error(), "gapped: origin") {
 		p.gaps.Add(1)
@@ -3181,7 +3185,7 @@ func TestPeerPump_SnapshotTailHandoffDuringInstall(t *testing.T) {
 			for index := range 8 {
 				put(fmt.Sprintf("data:seed-%d", index))
 			}
-			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3397,7 +3401,7 @@ func TestPeerPump_GraphOnlyBackupAggregateRelaysAcrossAuthenticatedSnapshots(t *
 				}
 			},
 		})
-		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4329,7 +4333,7 @@ func TestPeerPump_SnapshotTailCapacityBeforeFinish(t *testing.T) {
 				t.Fatal(err)
 			}
 			finish(false) // Force the same repair path even when the source ring retains all history.
-			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4755,7 +4759,7 @@ func testPeerPumpMutualSnapshotInstall(t *testing.T, asymmetric bool) {
 		}
 	}()
 	for receiver := range 2 {
-		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[receiver])
+		transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[receiver], provider.NetConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5080,6 +5084,250 @@ func (t *observedSeededSnapshotTarget) InstallInitialGraphSnapshot(ctx context.C
 	return installed, searchErr, err
 }
 
+func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const namespace, victim, anchor, tailKey = "namespaced-v1", "data:d4-victim", "data:d4-anchor", "data:d4-tail"
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	logOptions := mutationlog.Options{Capacity: 4}
+	openData := func(path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+		t.Setenv("LANTERN_NODE_ID", hex.EncodeToString(id[:]))
+		cfg, err := provider.NewConfig(os.Environ())
+		if err != nil {
+			return nil, err
+		}
+		cfg.Cache.DataDir = path
+		cfg.Search.Enabled = false
+		cfg.MutationLog.Capacity = log.Capacity
+		runtime, _, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+		return runtime, err
+	}
+	at, clockID := time.Now().UTC(), new(byte)
+	var peer *observedSnapshotPeer
+	fixture := newPeerSecurityFixture(t, peerSecurityOptions{
+		Now:        func() time.Time { return at },
+		TimeBounds: func() (time.Time, time.Time, error) { return at, at, nil },
+		Time: func() (provider.PeerTimeObservation, error) {
+			return peerWireObservation{clockID, at, at, 0}, nil
+		},
+		LogOptions: func(int) mutationlog.Options { return logOptions },
+		OpenData: func(_ int, path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+			return openData(path, id, log)
+		},
+		Mount: func(_ *peerSecurityFixture, index int, runtime *service.ServingRuntime, mux *http.ServeMux) {
+			if index != 0 {
+				return
+			}
+			source := runtime.Replication()
+			t.Cleanup(source.CloseSnapshotTails)
+			peer = &observedSnapshotPeer{
+				LanternReplicationServiceHandler: service.NewLanternReplicationServiceConnectHandler(source),
+				source:                           source, headers: make(chan observedSnapshotHeader, 1),
+			}
+			_, handler := graphv1connect.NewLanternReplicationServiceHandler(peer)
+			mux.Handle("/graph.v1.LanternReplicationService/Snapshot", handler)
+			mux.Handle("/graph.v1.LanternReplicationService/Subscribe", handler)
+		},
+	})
+	mutation := func(origin hlc.NodeID, seq uint64, wall int64, op *pb.MutationOp) *pb.Mutation {
+		return &pb.Mutation{NamespaceFormat: namespace, Origin: origin[:], Seq: seq, Hlc: &pb.HLCTimestamp{WallNs: wall, NodeId: origin[:]}, Op: op}
+	}
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	put := func(vertices ...*pb.Vertex) *pb.MutationOp {
+		return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
+	}
+	predecessor, tailOrigin := hlc.NodeID{21}, hlc.NodeID{22}
+	seed := mutation(predecessor, 1, at.Add(-time.Second).UnixNano(), put(vertex(victim, "prior"), vertex(anchor, "anchor")))
+	edge := mutation(predecessor, 2, seed.GetHlc().GetWallNs()+1, &pb.MutationOp{NoEndpointCreation: true,
+		Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: anchor, Head: anchor, Weight: 1}}},
+	})
+	for i, primary := range fixture.primary {
+		primary.WithTombstoneTTL(time.Hour)
+		if err := primary.ApplyMutation(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+		if err := primary.ApplyMutation(ctx, edge); err != nil {
+			t.Fatal(err)
+		}
+		if !fixture.data[i].GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+			t.Fatalf("node %d did not elect the durable provider topology", i)
+		}
+	}
+	source, receiver := fixture.primary[0], fixture.primary[1]
+	if got, err := source.Public().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "d4-victim"}); err != nil || !got.GetExisted() {
+		t.Fatalf("donor Delete = %v/%v", got, err)
+	}
+	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var floor graphstore.Floor
+	if err := fixture.data[0].GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		got, certified, err := rows.CertifiedVertexTombstone(ctx, view.Rows(), victim)
+		if err != nil || !certified || got.HLC == (hlc.Timestamp{}) || !got.Expiration.After(at) {
+			t.Fatalf("source D4 = %+v/%t/%v", got, certified, err)
+		}
+		floor = got
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fill := func(section string) {
+		t.Helper()
+		for i := range 8 {
+			if _, err := source.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(fmt.Sprintf("d4-%s-%d", section, i), "fill")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fill("before")
+	prior, err := fixture.data[1].GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prior.Close() }()
+	before, found, err := rows.GetVertex(prior.Snapshot, prior.Generation, victim)
+	if err != nil || !found || before.HLC.WallNs != seed.GetHlc().GetWallNs() || before.HLC.NodeID != predecessor {
+		t.Fatalf("incorrect old cut preimage: %+v/%t/%v", before, found, err)
+	}
+
+	type delivery struct {
+		mutation *pb.Mutation
+		err      error
+	}
+	deliveries := make(chan delivery, 16)
+	apply := &observedSnapshotApplier{LanternService: receiver, afterApply: func(m *pb.Mutation, err error) {
+		select {
+		case deliveries <- delivery{m, err}:
+		case <-ctx.Done():
+		}
+	}}
+	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := &observedSeededSnapshotTarget{LanternService: receiver, result: make(chan error, 1)}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, fixture.data[1].GraphCache(), target, graphSnapshotSpoolConfig(t))
+	pump := replication.NewPump(replication.Config{
+		NodeID: fixture.data[1].NodeID(), NamespaceFormat: namespace, Peers: []string{fixture.servers[0].URL},
+		PeerTransport: transport, BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
+	}, apply, installer)
+	done := make(chan error, 1)
+	go func() { done <- pump.Run(ctx) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Second):
+			t.Error("native D4 Pump did not stop")
+		}
+	})
+	defer stop()
+
+	var head observedSnapshotHeader
+	select {
+	case head = <-peer.headers:
+	case <-ctx.Done():
+		t.Fatal("no signed native Snapshot header", ctx.Err())
+	}
+	stale := mutation(tailOrigin, 1, floor.HLC.WallNs-1, put(vertex(victim, "stale post-cut value")))
+	valid := mutation(tailOrigin, 2, floor.HLC.WallNs+1, put(vertex(tailKey, "valid post-cut value")))
+	for _, frame := range []*pb.Mutation{stale, valid} {
+		if err := source.ApplyMutation(ctx, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fill("after")
+	donorID := fixture.data[0].NodeID()
+	last := source.LocalSeq(donorID)
+	if first, _ := fixture.firstSeq(0); first <= head.header.GetCutoffLocalSeq()+2 {
+		t.Fatalf("both post-cut peer effects must leave ordinary retention: first=%d, cut=%d", first, head.header.GetCutoffLocalSeq())
+	}
+	head.release <- nil
+	select {
+	case err := <-target.result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("native staged Snapshot did not select", ctx.Err())
+	}
+	var received uint64
+	for done := false; !done; {
+		select {
+		case item := <-deliveries:
+			if item.err != nil {
+				t.Fatal(item.err)
+			}
+			m := item.mutation
+			if bytes.Equal(m.GetOrigin(), tailOrigin[:]) {
+				if m.GetSeq() != received+1 || received >= 2 || !proto.Equal(m, []*pb.Mutation{stale, valid}[received]) {
+					t.Fatalf("reserved tail changed original %d: %v", received+1, m)
+				}
+				received++
+			}
+			done = bytes.Equal(m.GetOrigin(), donorID[:]) && m.GetSeq() == last
+		case <-ctx.Done():
+			t.Fatal("reserved tail did not finish", ctx.Err())
+		}
+	}
+	stop()
+	if received != 2 || peer.snapshots.Load() != 1 || peer.reservedClaims.Load() != 1 {
+		t.Fatalf("native sequence not delivered by one reservation: peer effects=%d, Snapshots=%d, claims=%d",
+			received, peer.snapshots.Load(), peer.reservedClaims.Load())
+	}
+	old, found, err := rows.GetVertex(prior.Snapshot, prior.Generation, victim)
+	if err != nil || !found || !bytes.Equal(old.Value, before.Value) || old.HLC != before.HLC {
+		t.Fatalf("old pin lost its Vertex preimage: %+v/%t/%v", old, found, err)
+	}
+	if oldFloor, certified, err := rows.CertifiedVertexTombstone(t.Context(), prior.Rows(), victim); err != nil || !certified || oldFloor.HLC != (hlc.Timestamp{}) {
+		t.Fatalf("old pin acquired the selected D4 = %+v/%t/%v", oldFloor, certified, err)
+	}
+	checkSelected := func(runtime *service.ServingRuntime) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			got, certified, err := rows.CertifiedVertexTombstone(t.Context(), view.Rows(), victim)
+			if view.Generation == prior.Generation || err != nil || !certified || got.HLC != floor.HLC || !got.Expiration.Equal(floor.Expiration) {
+				t.Fatalf("new generation %d D4 = %+v/%t/%v, want %+v, old generation %d", view.Generation, got, certified, err, floor, prior.Generation)
+			}
+			d3 := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: victim}
+			if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, d3); err != nil || found {
+				t.Fatalf("selected cut independently masks the stale Put with D3: found=%t, err=%v", found, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		primary := runtime.Executor()
+		if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || requireOriginSequence(t, primary, tailOrigin) != 2 ||
+			requireOriginSequence(t, primary, donorID) != last {
+			t.Fatal("selected topology or reserved Origin progress did not survive")
+		}
+		if _, err := primary.Public().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "d4-victim"}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("stale original resurrected the deleted Vertex: %v", err)
+		}
+		if got, err := primary.Public().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "d4-tail"}); err != nil || got.GetVertex().GetString_() != "valid post-cut value" {
+			t.Fatalf("valid reserved tail Vertex = %v/%v", got, err)
+		}
+	}
+	checkSelected(fixture.data[1])
+	if err := errors.Join(prior.Close(), fixture.data[1].Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openData(fixture.dataDirs[1], fixture.data[1].NodeID(), logOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	checkSelected(reopened)
+}
+
 func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -5207,7 +5455,7 @@ func TestPeerPump_SeededProtectedEdgeAndVertexSnapshotOnNativeWire(t *testing.T)
 			finishBackup := pinNativeSnapshotBackup(t, ctx, f.primary[1].BackupSnapshot)
 			var audit bytes.Buffer
 			f.primary[1].WithLogger(slog.New(slog.NewTextHandler(&audit, nil)))
-			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+			transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5479,7 +5727,7 @@ func TestPeerPump_SeededProtectedEdgeSnapshotOnNativeWire(t *testing.T) {
 	checkDegree(ctx, raw, 19)
 
 	target := &observedSeededSnapshotTarget{LanternService: f.primary[1], result: make(chan error, 1)}
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5839,7 +6087,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		}
 		return result.Msg.GetStatus()
 	}
-	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1])
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

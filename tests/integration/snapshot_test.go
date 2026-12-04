@@ -279,12 +279,12 @@ func (*publicationWireObservation) OnIlluminate(string, string, string, string, 
 }
 func (*publicationWireObservation) OnIlluminateResult(string, string, string, string, string, string) {
 }
-func (*publicationWireObservation) OnScan(string, int, time.Duration)           {}
-func (*publicationWireObservation) OnSearchExecution(service.SearchObservation) {}
-func (*publicationWireObservation) OnBatch(string, int)                         {}
-func (*publicationWireObservation) OnGetVertices(int, int)                      {}
-func (*publicationWireObservation) OnGetEdges(int, int)                         {}
-func (*publicationWireObservation) OnEdgeContribDeduped(int)                    {}
+func (*publicationWireObservation) OnScan(string, int, time.Duration)                            {}
+func (*publicationWireObservation) OnSearchExecution(context.Context, service.SearchObservation) {}
+func (*publicationWireObservation) OnBatch(string, int)                                          {}
+func (*publicationWireObservation) OnGetVertices(int, int)                                       {}
+func (*publicationWireObservation) OnGetEdges(int, int)                                          {}
+func (*publicationWireObservation) OnEdgeContribDeduped(int)                                     {}
 func (*publicationWireObservation) OnPublicationGate(string, time.Duration, time.Duration, time.Duration) {
 }
 func (*publicationWireObservation) OnPublicationApply(string, string, time.Duration, bool, uint64, int) {

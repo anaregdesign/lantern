@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -85,7 +87,8 @@ func (a *publicDataAdmission) watchChangesHandler(svc graphv1connect.LanternChan
 			return
 		}
 		defer request.release()
-		req = req.WithContext(rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization))
+		ctx := rpcwire.WithResponseMaterialization(req.Context(), request.reserveMaterialization)
+		req = req.WithContext(dataruntime.WithChangeQueueAdmission(ctx, request.reserveChangeQueue))
 		// The request owns the fresh Connect buffer pools. Its Send interceptor
 		// reserves actual uncompressed encoding before the existing codecs run.
 		owned := make([]connect.HandlerOption, 0, len(options)+1)
@@ -94,6 +97,26 @@ func (a *publicDataAdmission) watchChangesHandler(svc graphv1connect.LanternChan
 		_, handler := graphv1connect.NewLanternChangeServiceHandler(svc, owned...)
 		handler.ServeHTTP(w, req)
 	})
+}
+
+// A queue borrows from the same OFF pool as the HTTP request. Its release
+// belongs to Core after queue teardown, separate from the HTTP owner's refund.
+func (r *publicDataRequest) reserveChangeQueue(bytes uint64) (func(), error) {
+	if err := r.request.Context().Err(); err != nil {
+		return nil, rpcwire.ContextError(err)
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.released || a.bytes > a.maxBytes || bytes > a.maxBytes-a.bytes {
+		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("public change queue capacity exhausted"))
+	}
+	a.bytes += bytes
+	return sync.OnceFunc(func() {
+		a.mu.Lock()
+		a.bytes -= bytes
+		a.mu.Unlock()
+	}), nil
 }
 
 func (r *SecurityRuntime) serveBoundedChanges(w http.ResponseWriter, req *http.Request, handler http.Handler) {

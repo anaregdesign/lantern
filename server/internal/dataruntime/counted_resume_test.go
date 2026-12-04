@@ -1,0 +1,448 @@
+package dataruntime
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+	"github.com/anaregdesign/tarp"
+	"golang.org/x/sync/semaphore"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestCountedNativeReceiptResumeValidatesAndSendsOriginalEnvelope(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "receipt"))
+	config.NamespaceFormat = keyspace.Version
+	rt, err := OpenReceiptDatabase(t.Context(), config, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	owner, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(owner, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(owner, replication); err != nil {
+		t.Fatal(err)
+	}
+	third := hlc.NodeID{7}
+	commitResumeTarget(t, owner, third, 1)
+	for digit, key := range []string{"already-covered", "new-original"} {
+		if _, err := owner.Public().PutVertices(t.Context(), &pb.PutVerticesRequest{
+			Vertices: []*pb.Vertex{{Key: key}}, ReceiptContext: publicReceiptContext(t, rt, byte(digit+1), 1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := snapshotorigin.AppendGraphRow(nil, rt.NodeID(), 1)
+	released := make(chan struct{})
+	upload := countedResumeTestUpload(t, ctx, raw, true, func() { close(released) })
+	replies := make(chan *pb.Mutation, 8)
+	done := make(chan error, 1)
+	go func() {
+		done <- replication.SubscribeCounted(ctx, upload, func(m *pb.Mutation) error {
+			if held := rt.GraphStore().StorageObservation().GraphReadViews; held != 0 {
+				return errors.New("held proof or response read view during Send")
+			}
+			if m != nil {
+				replies <- m
+			}
+			return nil
+		})
+	}()
+	read := func() *pb.Mutation {
+		t.Helper()
+		select {
+		case m := <-replies:
+			return m
+		case err := <-done:
+			t.Fatalf("counted Receipt stream terminated: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return nil
+	}
+	if mutation := read(); hlc.NodeID(mutation.GetOrigin()) != third || mutation.GetSeq() != 1 {
+		t.Fatalf("absent Origin mutation = %v", mutation)
+	}
+	exact := read()
+	if hlc.NodeID(exact.GetOrigin()) != rt.NodeID() || exact.GetSeq() != 2 || exact.GetOp().GetReplicatedReceiptVertexPut() == nil {
+		t.Fatalf("counted Receipt original = %v", exact)
+	}
+	var expected *pb.Mutation
+	if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if entry.Seq == 3 {
+			frame, err := subscribeMutationFrame(entry.Op)
+			expected = frame.GetMutation()
+			return err
+		}
+		return nil
+	}); err != nil || !proto.Equal(expected, exact) {
+		t.Fatalf("counted Receipt differs from original retained frame: %v", err)
+	}
+	select {
+	case <-released:
+	case err := <-done:
+		t.Fatalf("Receipt stream stopped before releasing settled scratch: %v", err)
+	case <-ctx.Done():
+		t.Fatal("caught-up Receipt stream retained the upload file")
+	}
+	commitResumeTarget(t, owner, third, 2)
+	if m := read(); hlc.NodeID(m.GetOrigin()) != third || m.GetSeq() != 2 {
+		t.Fatalf("live delivery without scratch = %v", m)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Receipt stream shutdown = %v", err)
+	}
+}
+
+func TestCountedNativeResumeCorruptionDoesNotBecomeGap(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, _ := fixture.context(t, 0, 10*time.Second)
+	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	target := hlc.NodeID{9}
+	commitResumeTarget(t, owner, target, 1)
+	replication := rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	// Keep valid row encoding and count but replace part of the selected
+	// Origin Proof. A positive suffix decision must not hide the mismatch.
+	if err := rt.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := tarpOriginKey(gen, target)
+		raw, err := snap.Get(key)
+		if err != nil {
+			return err
+		}
+		row, err := readTarpOrigin(raw, target)
+		if err != nil {
+			return err
+		}
+		row.LastHLC.Logical++
+		batch.Put(key, encodeTarpOrigin(row.LastSeq, row.LastHLC))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
+	defer func() { _ = upload.Close() }()
+	if err := replication.SubscribeCounted(ctx, upload, func(*pb.Mutation) error {
+		t.Fatal("corrupt cut began publishing")
+		return nil
+	}); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("corrupt Resume proof = %v", err)
+	}
+	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 || len(replication.countedResumeProofs.active) != 0 {
+		t.Fatalf("corruption retained %d read views and %d proof slots", got, len(replication.countedResumeProofs.active))
+	}
+}
+
+func countedResumeTestUpload(t *testing.T, ctx context.Context, raw []byte, receipts bool, release func()) *StagedResumeUpload {
+	t.Helper()
+	header := resumeTestHeader(raw)
+	header.Options.AcceptReceiptEnvelopes = receipts
+	frames := []ResumeUploadFrame{header}
+	if len(raw) != 0 {
+		frames = append(frames, &ResumeUploadChunk{Rows: raw})
+	}
+	frames = append(frames, &ResumeUploadSeal{})
+	limits := resumeTestLimits(t, func(uint64) func() { return release })
+	limits.RequireReceiptEnvelopes = receipts
+	upload, err := ReceiveResumeUpload(ctx, limits, resumeTestFrames(frames...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return upload
+}
+
+func TestCountedResumeResponseCreditWaitsBeforeBorrowingView(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rt, _ := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	follower, _, _, err := rt.log.FollowRetained()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer follower.Close()
+	anchor := countedResumeCut{follower: follower}
+	delivery := newReplicationDelivery(ctx, nil, follower, nil)
+	budget := countedResumeSlots{}
+	first, err := budget.reserveResponse(ctx, anchor, delivery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := budget.reserveResponse(ctx, anchor, delivery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second()
+	waitCtx, stop := context.WithCancel(ctx)
+	stop()
+	if release, err := budget.reserveResponse(waitCtx, anchor, delivery); release != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled response credit wait = %v, %v", release == nil, err)
+	}
+	gained := make(chan error, 1)
+	go func() {
+		release, err := budget.reserveResponse(ctx, anchor, delivery)
+		if release != nil {
+			release()
+		}
+		gained <- err
+	}()
+	if held := rt.GraphStore().StorageObservation().GraphReadViews; held != 0 {
+		t.Fatalf("response credit wait holds %d GraphStore views", held)
+	}
+	first()
+	select {
+	case err := <-gained:
+		if err != nil {
+			t.Fatalf("third stream stopped instead of reusing released response credit: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("third stream starved after a frame slot was released")
+	}
+}
+
+func TestCountedNativeResumeSharesRelayDeliveryBudget(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	target := hlc.NodeID{9}
+	commitResumeTarget(t, owner, target, 1)
+	replication := rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	budget := rt.tarp.relayDeliveryBudget
+	budget.decodedLimit = (1 << 20) + (64 << 10)
+	budget.decoded = semaphore.NewWeighted(budget.decodedLimit)
+	replay := func(send func(*pb.Mutation) error) error {
+		t.Helper()
+		upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
+		defer func() { _ = upload.Close() }()
+		return replication.SubscribeCounted(ctx, upload, send)
+	}
+	if !budget.decoded.TryAcquire(budget.decodedLimit) {
+		t.Fatal("could not simulate the ordinary relay owner")
+	}
+	err := replay(func(m *pb.Mutation) error {
+		if m != nil {
+			t.Error("counted Resume delivered under active decoder pressure")
+		}
+		return nil
+	})
+	budget.decoded.Release(budget.decodedLimit)
+	if connect.CodeOf(err) != connect.CodeResourceExhausted || rt.tarp.replayReadFault.Load() != nil {
+		t.Fatalf("counted Resume decode pressure became a reset, proof error or storage fault: %v", err)
+	}
+	if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 || len(replication.countedResumeResponses.active) != 0 {
+		t.Fatalf("counted Resume pressure retained %d views and %d frame slots", views, len(replication.countedResumeResponses.active))
+	}
+	stop := errors.New("completed exact retained Send")
+	err = replay(func(m *pb.Mutation) error {
+		if m == nil {
+			return nil
+		}
+		if hlc.NodeID(m.GetOrigin()) != target || m.GetSeq() != 1 {
+			t.Fatalf("retry delivered a different retained position: %v", m)
+		}
+		if budget.decoded.TryAcquire(budget.decodedLimit) {
+			budget.decoded.Release(budget.decodedLimit)
+			t.Fatal("counted Resume did not hold ordinary decoded credit during Send")
+		}
+		if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 || len(replication.countedResumeResponses.active) != 1 {
+			t.Fatalf("counted Resume Send owns %d views and %d frame slots", views, len(replication.countedResumeResponses.active))
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("the same counted resume proof could not retry: %v", err)
+	}
+	if !budget.decoded.TryAcquire(budget.decodedLimit) {
+		t.Fatal("counted Resume Send error did not release shared credit")
+	}
+	budget.decoded.Release(budget.decodedLimit)
+}
+
+func TestCountedNativeResumeRejectsMismatchedRetainedPayload(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, _ := fixture.context(t, 0, 10*time.Second)
+	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	target := hlc.NodeID{9}
+	commitResumeTarget(t, owner, target, 1)
+	replication := rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := tarpEntryKey(gen, 1)
+		raw, err := snap.Get(key)
+		if err != nil {
+			return err
+		}
+		raw[len(raw)-1] ^= 1
+		batch.Put(key, raw)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
+	defer func() { _ = upload.Close() }()
+	var flushed bool
+	err := replication.SubscribeCounted(ctx, upload, func(m *pb.Mutation) error {
+		if m != nil {
+			t.Fatal("corrupt payload began publishing")
+		}
+		flushed = true
+		return nil
+	})
+	if !flushed || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("corrupt retained payload = %v, flushed %t", err, flushed)
+	}
+}
+
+func TestCountedResumeProofSlotsWaitBeforePinAndReleaseBeforeHandoff(t *testing.T) {
+	fixture := newSnapshotTailAdmissionFixture(t, 1)
+	ctx, cancel := fixture.context(t, 0, 10*time.Second)
+	defer cancel()
+	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	replication := rt.Replication()
+	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	target := hlc.NodeID{7}
+	commitResumeTarget(t, owner, target, 1)
+	proofs := &replication.countedResumeProofs
+	acquire := func() func() {
+		t.Helper()
+		release, err := proofs.reserveProof(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return release
+	}
+	first, second := acquire(), acquire()
+	defer second()
+
+	canceled, stop := context.WithCancel(ctx)
+	defer stop()
+	canceledUpload := countedResumeTestUpload(t, canceled, nil, false, func() {})
+	defer func() { _ = canceledUpload.Close() }()
+	cancelProbe := &countedResumeProofWaitContext{Context: canceled, waiting: make(chan struct{})}
+	waitCanceled := make(chan error, 1)
+	go func() {
+		waitCanceled <- replication.SubscribeCounted(cancelProbe, canceledUpload, func(*pb.Mutation) error {
+			return errors.New("canceled proof waiter reached Send")
+		})
+	}()
+	select {
+	case <-cancelProbe.waiting:
+	case result := <-waitCanceled:
+		t.Fatalf("proof wait returned before cancellation: %v", result)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 {
+		t.Fatalf("proof waiter acquired %d GraphStore views", got)
+	}
+	stop()
+	select {
+	case err := <-waitCanceled:
+		if !errors.Is(err, context.Canceled) || len(proofs.active) != 2 {
+			t.Fatalf("cancellation changed admitted proof slots: %v, used %d", err, len(proofs.active))
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled proof waiter did not terminate")
+	}
+
+	upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
+	defer func() { _ = upload.Close() }()
+	probe := &countedResumeProofWaitContext{Context: ctx, waiting: make(chan struct{})}
+	flush, continueSend := make(chan struct{}), make(chan struct{})
+	replies, done := make(chan *pb.Mutation, 2), make(chan error, 1)
+	go func() {
+		done <- replication.SubscribeCounted(probe, upload, func(m *pb.Mutation) error {
+			if m == nil {
+				close(flush)
+				select {
+				case <-continueSend:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return nil
+			}
+			replies <- m
+			return nil
+		})
+	}()
+	select {
+	case <-probe.waiting:
+	case err := <-done:
+		t.Fatalf("second proof waiter returned early: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The proof waiter must not hold either a publication gate or an old
+	// origin view. This append finishes while both proof slots remain busy.
+	commitResumeTarget(t, owner, target, 2)
+	first()
+	select {
+	case <-flush:
+	case err := <-done:
+		t.Fatalf("proof did not resume through the released slot: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := rt.GraphStore().StorageObservation().GraphReadViews; got != 0 || len(proofs.active) != 1 {
+		t.Fatalf("handoff retained %d views and used %d proof slots", got, len(proofs.active))
+	}
+	available := acquire() // Another proof fits before this stream sends anything.
+	available()
+	close(continueSend)
+	for expected := range 2 {
+		select {
+		case mutation := <-replies:
+			if mutation.GetSeq() != uint64(expected+1) {
+				t.Fatalf("proof waiter used a stale cut: %v", mutation)
+			}
+		case err := <-done:
+			t.Fatalf("proof stream ended before delivery: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	available = acquire() // Idle live delivery holds no proof workspace.
+	available()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("counted Resume stop = %v", err)
+	}
+}
+
+type countedResumeProofWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *countedResumeProofWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}

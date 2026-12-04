@@ -74,6 +74,14 @@ func (o *StoredEdgeAddOwner[S, T]) PreservesEndpoints() bool {
 	})
 }
 
+// PreservesEndpointIncidence certifies a protected Source-only owner over
+// already selected Edge headers. It cannot create a shared pending header.
+func (o *StoredEdgeAddOwner[S, T]) PreservesEndpointIncidence() bool {
+	return o.PreservesEndpoints() && o.RequiresIsolatedStorage() && !slices.ContainsFunc(o.buckets, func(bucket ownedStoredEdgeAppend[S]) bool {
+		return bucket.sharedHeader || !bucket.floorCut.present
+	})
+}
+
 // WALOnly reports whether the original accepted outcomes need no graph rows.
 func (o *StoredEdgeAddOwner[S, T]) WALOnly() bool {
 	return o != nil && len(o.buckets) == 0 && len(o.endpoints) == 0

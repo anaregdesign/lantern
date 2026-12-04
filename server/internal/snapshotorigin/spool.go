@@ -21,6 +21,8 @@ import (
 
 const fileRowBytes = RowBytes + sha256.Size
 
+var ErrScratchLimit = errors.New("origin scratch capacity exhausted")
+
 // StorageBytes returns the exact fixed-record scratch file size for count rows.
 func StorageBytes(count uint64) (uint64, bool) {
 	return storageBytes(count, RowBytes)
@@ -47,14 +49,16 @@ type scratchFile interface {
 // Authenticated row records support point lookups without loading the section.
 // Append and Seal belong to the collector. Read methods borrow the sealed file.
 type Spool struct {
-	file     io.ReaderAt
-	owned    *os.File
-	writer   *bufio.Writer
-	proof    *Proof
-	expected uint64
-	digest   [sha256.Size]byte
-	key      [sha256.Size]byte
-	sealed   bool
+	file       io.ReaderAt
+	owned      *os.File
+	ownedPath  string
+	syncOnSeal bool
+	writer     *bufio.Writer
+	proof      *Proof
+	expected   uint64
+	digest     [sha256.Size]byte
+	key        [sha256.Size]byte
+	sealed     bool
 }
 
 func NewSpool(dir string, count uint64, digest []byte, cutoff hlc.Timestamp) (*Spool, error) {
@@ -68,7 +72,103 @@ func NewSpool(dir string, count uint64, digest []byte, cutoff hlc.Timestamp) (*S
 	}
 	s.bindFile(file)
 	s.owned = file
+	s.ownedPath = file.Name()
+	s.syncOnSeal = true
 	return s, nil
+}
+
+// CaptureGraphOrigins stages an ordered sequence frontier from a checked
+// local source. Capture must finish its source proof before returning success.
+// A retry can discard the entire first source with reset. The result owns its
+// scratch and no longer depends on the capture callback or its read cut.
+func CaptureGraphOrigins(ctx context.Context, dir, prefix string, maxBytes uint64, capture func(appendRow func(hlc.NodeID, uint64) error, reset func() error) error) (_ *Spool, resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	maxRows := min(maxBytes, uint64(math.MaxInt64)) / (GraphRowBytes + sha256.Size)
+	var s *Spool
+	var mac hash.Hash
+	open := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		next, err := newSpool(NewGraphProof())
+		if err != nil {
+			return err
+		}
+		if err := next.openEphemeral(dir, prefix); err != nil {
+			return err
+		}
+		s = next
+		mac = hmac.New(sha256.New, s.key[:])
+		return nil
+	}
+	if err := open(); err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			if err := s.Close(); err != nil {
+				resultErr = errors.Join(resultErr, err)
+			}
+		}
+	}()
+	appendRow := func(id hlc.NodeID, seq uint64) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.proof.count == maxRows {
+			return ErrScratchLimit
+		}
+		var raw [GraphRowBytes]byte
+		return s.appendRow(mac, AppendGraphRow(raw[:0], id, seq))
+	}
+	reset := func() error {
+		if err := s.Close(); err != nil {
+			return err
+		}
+		return open()
+	}
+	if err := capture(appendRow, reset); err != nil {
+		return nil, err
+	}
+	s.expected, s.digest = s.proof.Witness()
+	if err := s.Seal(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	keep = true
+	return s, nil
+}
+
+// NewEphemeralGraphSpool owns a checked sequence spool for one admitted
+// transfer. Unlike a durable archive, it needs only a buffered Seal.
+func NewEphemeralGraphSpool(dir, prefix string, count uint64, digest []byte) (*Spool, error) {
+	s, err := prepareSpool(count, digest, NewGraphProof())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openEphemeral(dir, prefix); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Spool) openEphemeral(dir, prefix string) error {
+	file, err := privatefile.CreateTemp(dir, prefix)
+	if err != nil {
+		return err
+	}
+	s.bindFile(file)
+	s.owned = file
+	// The complete image has no authority after process exit.
+	if err := os.Remove(file.Name()); err != nil {
+		s.ownedPath = file.Name()
+	}
+	return nil
 }
 
 // NewGraphSpoolOn borrows a staged GraphOnly scratch file. The caller owns
@@ -89,7 +189,16 @@ func prepareSpool(count uint64, digest []byte, proof *Proof) (*Spool, error) {
 	if _, ok := storageBytes(count, proof.rowBytes); !ok || len(digest) != sha256.Size {
 		return nil, ErrInvalid
 	}
-	s := &Spool{expected: count, digest: [sha256.Size]byte(digest), proof: proof}
+	s, err := newSpool(proof)
+	if err != nil {
+		return nil, err
+	}
+	s.expected, s.digest = count, [sha256.Size]byte(digest)
+	return s, nil
+}
+
+func newSpool(proof *Proof) (*Spool, error) {
+	s := &Spool{proof: proof}
 	if _, err := rand.Read(s.key[:]); err != nil {
 		return nil, err
 	}
@@ -108,23 +217,28 @@ func (s *Spool) Append(ctx context.Context, start uint64, raw []byte) error {
 		return ErrInvalid
 	}
 	mac := hmac.New(sha256.New, s.key[:])
-	var record [fileRowBytes]byte
 	for len(raw) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		part := raw[:rowBytes]
-		if err := s.proof.Add(part); err != nil {
-			return err
-		}
-		copy(record[:rowBytes], part)
-		signRow(mac, record[:rowBytes], s.proof.count-1, record[rowBytes:rowBytes])
-		if _, err := s.writer.Write(record[:rowBytes+sha256.Size]); err != nil {
+		if err := s.appendRow(mac, raw[:rowBytes]); err != nil {
 			return err
 		}
 		raw = raw[rowBytes:]
 	}
 	return nil
+}
+
+func (s *Spool) appendRow(mac hash.Hash, raw []byte) error {
+	if err := s.proof.Add(raw); err != nil {
+		return err
+	}
+	var record [fileRowBytes]byte
+	rowBytes := len(raw)
+	copy(record[:rowBytes], raw)
+	signRow(mac, record[:rowBytes], s.proof.count-1, record[rowBytes:rowBytes])
+	_, err := s.writer.Write(record[:rowBytes+sha256.Size])
+	return err
 }
 
 func (s *Spool) Seal(ctx context.Context) error {
@@ -137,7 +251,7 @@ func (s *Spool) Seal(ctx context.Context) error {
 	if err := s.writer.Flush(); err != nil {
 		return err
 	}
-	if s.owned != nil {
+	if s.syncOnSeal {
 		if err := s.owned.Sync(); err != nil {
 			return err
 		}
@@ -145,6 +259,14 @@ func (s *Spool) Seal(ctx context.Context) error {
 	s.writer = nil
 	s.sealed = true
 	return nil
+}
+
+// Witness reports the canonical count and digest of a sealed spool.
+func (s *Spool) Witness() (uint64, [sha256.Size]byte) {
+	if !s.sealed {
+		return 0, [sha256.Size]byte{}
+	}
+	return s.expected, s.digest
 }
 
 func (s *Spool) Rows(ctx context.Context) iter.Seq2[Row, error] {
@@ -215,8 +337,16 @@ func signRow(mac hash.Hash, raw []byte, index uint64, tag []byte) {
 }
 
 func (s *Spool) Close() error {
-	if s.owned == nil {
-		return nil
+	var err error
+	if s.owned != nil {
+		err = s.owned.Close()
+		s.owned = nil
 	}
-	return errors.Join(s.owned.Close(), os.Remove(s.owned.Name()))
+	if s.ownedPath != "" {
+		if removeErr := os.Remove(s.ownedPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return errors.Join(err, removeErr)
+		}
+		s.ownedPath = ""
+	}
+	return err
 }

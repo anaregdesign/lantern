@@ -1,13 +1,18 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"math"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -239,6 +244,161 @@ func TestOrderedMaintenanceDefersForViewsAndReclaimsReplacedGeneration(t *testin
 	defer reopened.Close()
 	if got := digest(reopened); got != before {
 		t.Fatal("ordered checkpoint changed the graph or service rows on reopen")
+	}
+}
+
+func TestOrdinaryWriteRetainsDataUntilNativeReadFinishes(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, "a", Vertex[string]{Value: "old-a"}),
+			rows.PutVertex(w, gen, "b", Vertex[string]{Value: "old-b"}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	prefix, err := rowcodec.FamilyPrefix(old.Generation, rowcodec.VertexFamily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, stop := iter.Pull2(old.Snapshot.ScanPrefix(ctx, prefix))
+	defer stop()
+	checkNext := func(key, value string) {
+		t.Helper()
+		entry, err, ok := next()
+		wantKey, keyErr := rows.vertexKey(old.Generation, rowcodec.VertexFamily, key)
+		wantValue, valueErr := rows.encodeVertex(key, Vertex[string]{Value: value})
+		if !ok || errors.Join(err, keyErr, valueErr) != nil || !bytes.Equal(entry.Key, wantKey) || !bytes.Equal(entry.Value, wantValue) {
+			t.Fatalf("native scan of %q = %+v/%t/%v", key, entry, ok, errors.Join(err, keyErr, valueErr))
+		}
+	}
+	checkNext("a", "old-a")
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, "a", Vertex[string]{Value: "new-a"}),
+			rows.DeleteVertex(w, gen, "b"), rows.PutVertex(w, gen, "c", Vertex[string]{Value: "new-c"}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := db.StorageObservation()
+	if before.GraphReadViews != 1 || before.GraphPinnedGenerations != 1 || before.GraphRetiredReadViews != 0 ||
+		before.PinnedRetiredDataBytes != 0 || before.Engine.SelectedSegments != 1 || before.Engine.ObsoletePutBytes == 0 || before.Engine.TombstoneBytes == 0 {
+		t.Fatalf("ordinary overwrite did not leave the expected old cut: %+v", before)
+	}
+	var oldData string
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if strings.HasPrefix(file.Name(), "DATA-") {
+			if oldData != "" {
+				t.Fatal("fixture has more than one DATA segment before compaction")
+			}
+			oldData = filepath.Join(dir, file.Name())
+		}
+	}
+	info, err := os.Stat(oldData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uint64(info.Size()) != before.Engine.SelectedDataBytes {
+		t.Fatalf("selected DATA length = %d, file = %d", before.Engine.SelectedDataBytes, info.Size())
+	}
+	if _, err := db.CompactByKey(ctx); !errors.Is(err, tarp.ErrBusy) {
+		t.Fatalf("public key-order compaction admitted an open GraphStore view: %v", err)
+	}
+	// Use the raw checkpoint to test retirement independently of the GraphStore
+	// key-order gate. The selected application revision must remain unchanged.
+	result, err := db.raw.Compact(ctx)
+	if err != nil || result.PinnedRetiredDataBytes < info.Size() {
+		t.Fatalf("raw checkpoint lost the captured DATA: %+v/%v", result, err)
+	}
+	compacted := db.StorageObservation()
+	if compacted.Engine.LiveKeys != before.Engine.LiveKeys || compacted.Engine.LiveRecordBytes != before.Engine.LiveRecordBytes ||
+		compacted.Engine.ObsoletePutBytes != 0 || compacted.Engine.TombstoneBytes != 0 || compacted.Engine.SelectedDataBytes >= before.Engine.SelectedDataBytes {
+		t.Fatalf("selected DATA after raw checkpoint = %+v, before %+v", compacted.Engine, before.Engine)
+	}
+	if v, ok, err := rows.GetVertex(old.Snapshot, old.Generation, "a"); err != nil || !ok || v.Value != "old-a" {
+		t.Fatalf("old GraphStore view after checkpoint = %+v/%t/%v", v, ok, err)
+	}
+	checkNext("b", "old-b")
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Snapshot.Get(prefix); !errors.Is(err, tarp.ErrClosed) {
+		t.Fatalf("closed snapshot accepted a new read: %v", err)
+	}
+	if got := db.StorageObservation(); got.GraphReadViews != 0 || got.GraphPinnedGenerations != 0 ||
+		got.GraphRetiredReadViews != 0 || got.GraphRetiredPinnedGenerations != 0 {
+		t.Fatalf("closed GraphStore view retained wrapper pins: %+v", got)
+	}
+	if result, err := db.raw.Compact(ctx); err != nil || result.PinnedRetiredDataBytes < info.Size() {
+		t.Fatalf("in-flight iterator no longer protects DATA: %+v/%v", result, err)
+	}
+	if _, err := os.Stat(oldData); err != nil {
+		t.Fatalf("old DATA disappeared while the iterator was paused: %v", err)
+	}
+	// Manual Compact gives a synchronous result. The production gauge samples
+	// the cleaner's own completed sweep, which is notified by Compact and by
+	// release of the last older native reader. Wait for each observation.
+	waitPinned := func(want bool) {
+		t.Helper()
+		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		poll := time.NewTicker(5 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			got := db.StorageObservation().PinnedRetiredDataBytes
+			if want && got >= uint64(info.Size()) || !want && got == 0 {
+				return
+			}
+			select {
+			case <-deadline.Done():
+				t.Fatalf("retirement sweep did not observe pinned=%t: got %d, cleaner %+v", want, got, db.raw.AutoCompactionStatus())
+			case <-poll.C:
+			}
+		}
+	}
+	waitPinned(true)
+	if _, err, ok := next(); !ok || !errors.Is(err, tarp.ErrClosed) {
+		t.Fatalf("paused scan did not unwind after Close: %t/%v", ok, err)
+	}
+	stop()
+	if result, err := db.raw.Compact(ctx); err != nil || result.PinnedRetiredDataBytes != 0 {
+		t.Fatalf("released retired DATA remains pinned: %+v/%v", result, err)
+	}
+	if _, err := os.Stat(oldData); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired DATA was not unlinked: %v", err)
+	}
+	waitPinned(false)
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != old.Generation || view.Lineage() != old.Lineage() || view.Revision != old.Revision+1 {
+			t.Fatal("native DATA retirement changed the selected graph cut")
+		}
+		for _, item := range []struct{ key, value string }{{"a", "new-a"}, {"b", ""}, {"c", "new-c"}} {
+			if v, ok, err := rows.GetVertex(view.Snapshot, view.Generation, item.key); err != nil || ok != (item.value != "") || v.Value != item.value {
+				t.Fatalf("selected Vertex %q after retirement = %+v/%t/%v", item.key, v, ok, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

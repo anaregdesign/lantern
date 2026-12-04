@@ -228,6 +228,14 @@ func TestMetricsMuxExposesServingTarpHandles(t *testing.T) {
 			t.Errorf("%s = %g (present=%t), want %g", name, actual, present, want)
 		}
 	}
+	for _, metric := range []string{"obsolete_put_bytes", "tombstone_bytes", "pending_reclaim_data_bytes", "pinned_reclaim_data_bytes"} {
+		for _, store := range []string{"graph", "search"} {
+			name := "lantern_tarp_" + metric + `{store="` + store + `"}`
+			if _, present := got[name]; !present {
+				t.Errorf("missing serving Tarp metric %s", name)
+			}
+		}
+	}
 	scraping := make(chan struct{})
 	scraped := make(chan error, 1)
 	go func() {

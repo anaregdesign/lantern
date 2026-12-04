@@ -8270,6 +8270,74 @@ pub struct PeerStatusResponse {
     /// RECEIPT is required.
     #[prost(enumeration = "SnapshotFormat", tag = "4")]
     pub required_snapshot_format: i32,
+    /// Present on authenticated peer status when the responder accepts counted
+    /// Resume requests for the same durable state profile.
+    #[prost(message, optional, tag = "5")]
+    pub native_resume: ::core::option::Option<NativeResumeLimits>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NativeResumeLimits {
+    #[prost(uint32, tag = "1")]
+    pub max_frame_bytes: u32,
+    #[prost(uint64, tag = "2")]
+    pub max_origins: u64,
+}
+/// Private binary native Subscribe requests send exactly one header, contiguous
+/// Origin chunks, one seal, then close the request side. The responder checks
+/// the complete upload before certifying retained history and registering live
+/// delivery. This request carries neither a replica-local position nor a
+/// Snapshot tail reservation.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubscribeWithResumeRequest {
+    #[prost(oneof = "subscribe_with_resume_request::Frame", tags = "1, 2, 3")]
+    pub frame: ::core::option::Option<subscribe_with_resume_request::Frame>,
+}
+/// Nested message and enum types in `SubscribeWithResumeRequest`.
+pub mod subscribe_with_resume_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Frame {
+        #[prost(message, tag = "1")]
+        Header(super::ResumeUploadHeader),
+        #[prost(message, tag = "2")]
+        Chunk(super::ResumeUploadChunk),
+        #[prost(message, tag = "3")]
+        Seal(super::ResumeUploadSeal),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResumeUploadHeader {
+    #[prost(string, tag = "1")]
+    pub namespace_format: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub accept_graph_mutations: bool,
+    #[prost(bool, tag = "3")]
+    pub accept_receipt_envelopes: bool,
+    /// Optional GraphOnly self exclusion. When present, this is a nonzero
+    /// 16-byte Origin that also appears in the counted section.
+    #[prost(bytes = "vec", tag = "4")]
+    pub excluded_graph_origin: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    pub origin_count: u64,
+    /// SHA-256 over the complete ordered raw row section, including the empty
+    /// section's digest when origin_count is zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub origin_sha256: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResumeUploadChunk {
+    /// Zero-based row offset. Rows are 24 bytes each: 16-byte Origin followed
+    /// by the last committed uint64 sequence in big-endian order.
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub rows: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResumeUploadSeal {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SubscribeWithResumeResponse {
+    #[prost(message, optional, tag = "1")]
+    pub mutation: ::core::option::Option<Mutation>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -8663,6 +8731,133 @@ pub mod lantern_replication_service_client {
                     GrpcMethod::new("graph.v1.LanternReplicationService", "PeerStatus"),
                 );
             self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated client implementations.
+pub mod lantern_native_resume_service_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Native-only portable replication over the signed private HTTP/2 listener.
+    #[derive(Debug, Clone)]
+    pub struct LanternNativeResumeServiceClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl LanternNativeResumeServiceClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> LanternNativeResumeServiceClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> LanternNativeResumeServiceClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            LanternNativeResumeServiceClient::new(
+                InterceptedService::new(inner, interceptor),
+            )
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        pub async fn subscribe_with_resume(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<
+                Message = super::SubscribeWithResumeRequest,
+            >,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::SubscribeWithResumeResponse>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/graph.v1.LanternNativeResumeService/SubscribeWithResume",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "graph.v1.LanternNativeResumeService",
+                        "SubscribeWithResume",
+                    ),
+                );
+            self.inner.streaming(req, path, codec).await
         }
     }
 }

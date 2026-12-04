@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 )
+
+var errInvalidRetainedRelay = errors.New("invalid retained Tarp relay row")
 
 type relayOrigin struct {
 	Digest [32]byte
@@ -59,8 +62,20 @@ func (r *tarpReplayView) Read(ref mutationlog.Entry) (mutationlog.Entry, error) 
 }
 
 func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry) (result mutationlog.Entry, readErr error) {
+	delivery, _ := ctx.Value(relayDeliveryKey{}).(*relayDelivery)
+	if delivery != nil {
+		// The plain generated decoder owns every decoded string/byte slice.
+		// Complex/uncertified arms keep raw ownership until their consumer
+		// finishes because their validators and projections differ.
+		defer func() {
+			if !delivery.fallback {
+				delivery.releaseRaw()
+			}
+		}()
+	}
 	defer func() {
-		if readErr != nil && !errors.Is(readErr, context.Canceled) && !errors.Is(readErr, context.DeadlineExceeded) {
+		if readErr != nil && !errors.Is(readErr, context.Canceled) && !errors.Is(readErr, context.DeadlineExceeded) &&
+			!errors.Is(readErr, errRelayDeliveryBudget) {
 			r.owner.replayReadFault.CompareAndSwap(nil, &readErr)
 		}
 	}()
@@ -69,18 +84,21 @@ func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry)
 		return mutationlog.Entry{}, err
 	}
 	if len(raw) <= 32 {
-		return mutationlog.Entry{}, errors.New("truncated Tarp replay entry")
+		return mutationlog.Entry{}, fmt.Errorf("%w: truncated Tarp replay entry", errInvalidRetainedRelay)
 	}
 	identity, ok := ref.Op.(relayOrigin)
 	if !ok || tarpEntryDigest([32]byte(raw[:32]), ref.Seq, raw[32:]) != identity.Digest {
-		return mutationlog.Entry{}, errors.New("Tarp replay payload differs from committed digest")
+		return mutationlog.Entry{}, fmt.Errorf("%w: Tarp replay payload differs from committed digest", errInvalidRetainedRelay)
 	}
-	op, err := decodeReceiptWALUnion(raw[32:])
+	op, err := decodeReceiptWALUnionForDelivery(raw[32:], delivery)
 	if err != nil {
-		return mutationlog.Entry{}, err
+		if errors.Is(err, errRelayDeliveryBudget) {
+			return mutationlog.Entry{}, err
+		}
+		return mutationlog.Entry{}, errors.Join(errInvalidRetainedRelay, err)
 	}
 	if !matchesDecodedRelay(op, identity, ref.HLC, r.owner.namespace) {
-		return mutationlog.Entry{}, errors.New("Tarp replay entry differs from committed identity")
+		return mutationlog.Entry{}, fmt.Errorf("%w: Tarp replay entry differs from committed identity", errInvalidRetainedRelay)
 	}
 	ref.Op = op
 	return ref, nil

@@ -41,7 +41,7 @@ func TestLantern_Illuminate_MetricReductionLabel(t *testing.T) {
 	m := metrics.New(reg, metrics.Options{SampleInterval: time.Hour})
 
 	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-	svc := service.NewLanternService(cache).WithHotPathMetrics(m)
+	svc := service.NewLanternService(cache).WithHotPathMetrics(provider.ExecutorObservations{DomainMetrics: m})
 	val := provider.NewValidationInterceptor(defaultIntegrationValidationLimits())
 	srv := newConnectTestServer(t, svc, nil, val.ConnectInterceptor())
 	l := newConnectClientFor(t, srv.url)
@@ -136,7 +136,7 @@ func TestLantern_Illuminate_FailureObservability(t *testing.T) {
 		m := metrics.New(reg, metrics.Options{SampleInterval: time.Hour})
 		cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
 		svc := service.NewLanternService(cache).
-			WithHotPathMetrics(m).
+			WithHotPathMetrics(provider.ExecutorObservations{DomainMetrics: m}).
 			WithTraversalTimeout(time.Nanosecond)
 		var logs bytes.Buffer
 		slow := provider.NewSlowRPCInterceptor(time.Nanosecond, slog.New(slog.NewJSONHandler(&logs, nil)))
@@ -163,7 +163,7 @@ func TestLantern_Illuminate_FailureObservability(t *testing.T) {
 		reg := prometheus.NewRegistry()
 		m := metrics.New(reg, metrics.Options{SampleInterval: time.Hour})
 		cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Minute)
-		svc := service.NewLanternService(cache).WithHotPathMetrics(m)
+		svc := service.NewLanternService(cache).WithHotPathMetrics(provider.ExecutorObservations{DomainMetrics: m})
 		var logs bytes.Buffer
 		slow := provider.NewSlowRPCInterceptor(time.Nanosecond, slog.New(slog.NewJSONHandler(&logs, nil)))
 		val := provider.NewValidationInterceptor(defaultIntegrationValidationLimits())

@@ -36,6 +36,14 @@ type ChangeService struct {
 	metrics   SubscribeMetrics
 }
 
+type changeQueueAdmissionKey struct{}
+
+// WithChangeQueueAdmission lends an admitted transport's queue budget to
+// WatchChanges. The subscription holds its reservation through queue teardown.
+func WithChangeQueueAdmission(ctx context.Context, admit mutationlog.LiveQueueAdmission) context.Context {
+	return context.WithValue(ctx, changeQueueAdmissionKey{}, admit)
+}
+
 func NewChangeService(svc *Executor, options ChangeServiceOptions) (*ChangeService, error) {
 	if svc == nil || svc.namespaceFormat != keyspace.Version || svc.log == nil || svc.clock == nil {
 		return nil, errors.New("CDC requires one namespaced publication runtime")
@@ -69,7 +77,7 @@ func changeSourceError(err error) error {
 		return rpcwire.ContextError(context.Canceled)
 	case errors.Is(err, context.DeadlineExceeded):
 		return rpcwire.ContextError(context.DeadlineExceeded)
-	case errors.Is(err, mutationlog.ErrReplayBudgetExceeded), connect.CodeOf(err) == connect.CodeResourceExhausted:
+	case errors.Is(err, errRelayDeliveryBudget), errors.Is(err, mutationlog.ErrReplayBudgetExceeded), errors.Is(err, mutationlog.ErrLiveQueueBudgetExceeded), connect.CodeOf(err) == connect.CodeResourceExhausted:
 		return connect.NewError(connect.CodeResourceExhausted, errors.New("change stream capacity exhausted"))
 	case errors.Is(err, mutationlog.ErrInvalidLiveTicket), connect.CodeOf(err) == connect.CodeDataLoss, connect.CodeOf(graphReadError(err)) == connect.CodeDataLoss:
 		return changeInvalidSource()
@@ -194,12 +202,16 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 		}
 		// No policy, projection or value lookup inside dispatcher's subsMu.
 		if runtime := h.svc.runtime; runtime != nil && runtime.tarp != nil {
-			budget := runtime.tarp.ordinaryReplay
-			if budget == nil {
-				openErr = errors.New("native replay budget unavailable")
+			relay := runtime.tarp
+			if relay.relayDeliveryBudget == nil || relay.ordinaryReplay == nil || relay.publicLiveQueues == nil {
+				openErr = errors.New("native subscription budget unavailable")
 				return
 			}
-			subscription, openErr = h.svc.log.SubscribeStreamWithLiveTickets(fromLocal, nil, budget)
+			admit, _ := ctx.Value(changeQueueAdmissionKey{}).(mutationlog.LiveQueueAdmission)
+			if admit == nil {
+				admit = relay.publicLiveQueues.Reserve
+			}
+			subscription, openErr = h.svc.log.SubscribeStreamWithTickets(fromLocal, nil, relay.ordinaryReplay, admit)
 			return
 		}
 		subscription, openErr = h.svc.log.SubscribeStream(fromLocal, nil)
@@ -267,6 +279,34 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			return err
 		}
 	}
+	sendEntry := func(entry mutationlog.Entry) error {
+		mutation, valid := graphMutationFromLog(entry.Op)
+		if !valid || len(mutation.GetOrigin()) != 16 || zeroNodeID(mutation.GetOrigin()) || mutation.GetSeq() == 0 || mutation.GetSeq() == math.MaxUint64 {
+			return changeInvalidSource()
+		}
+		origin := hex.EncodeToString(mutation.GetOrigin())
+		if mutation.GetSeq() < cursorNext(next, origin) {
+			return nil
+		}
+		if mutation.GetSeq() != cursorNext(next, origin) {
+			return changeSourceError(nil)
+		}
+		if len(next) == maxChangeOrigins && next[origin] == 0 {
+			return changeGapError()
+		}
+		// Advance only after the complete exact projection is validated. It
+		// may emit multiple frames, with a cursor on the last visible frame.
+		if err := projection.project(ctx, mutation, func(visible bool) ([]byte, error) {
+			next[origin] = mutation.GetSeq() + 1
+			if !visible {
+				return nil, nil
+			}
+			return h.cursors.seal(binding, requestBinding, next, h.now())
+		}, send); err != nil {
+			return err
+		}
+		return nil
+	}
 	ticker := time.NewTicker(h.heartbeat)
 	defer ticker.Stop()
 	for {
@@ -296,33 +336,7 @@ func (h *ChangeService) watch(ctx context.Context, req *pb.WatchChangesRequest, 
 			if err := ready(); err != nil {
 				return err
 			}
-			entry, err := subscription.ResolveLive(ctx, entry)
-			if err != nil {
-				return changeSourceError(err)
-			}
-			mutation, valid := graphMutationFromLog(entry.Op)
-			if !valid || len(mutation.GetOrigin()) != 16 || zeroNodeID(mutation.GetOrigin()) || mutation.GetSeq() == 0 || mutation.GetSeq() == math.MaxUint64 {
-				return changeInvalidSource()
-			}
-			origin := hex.EncodeToString(mutation.GetOrigin())
-			if mutation.GetSeq() < cursorNext(next, origin) {
-				continue
-			}
-			if mutation.GetSeq() != cursorNext(next, origin) {
-				return changeSourceError(nil)
-			}
-			if len(next) == maxChangeOrigins && next[origin] == 0 {
-				return changeGapError()
-			}
-			// Advance only after the complete exact projection is validated. It
-			// may emit multiple frames, with a cursor on the last visible frame.
-			if err := projection.project(ctx, mutation, func(visible bool) ([]byte, error) {
-				next[origin] = mutation.GetSeq() + 1
-				if !visible {
-					return nil, nil
-				}
-				return h.cursors.seal(binding, requestBinding, next, h.now())
-			}, send); err != nil {
+			if err := h.svc.runtime.withRelayTicket(ctx, subscription, entry, changeSourceError, sendEntry); err != nil {
 				return err
 			}
 		}

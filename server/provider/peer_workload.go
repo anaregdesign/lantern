@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/replication"
 )
 
@@ -31,11 +33,11 @@ func NewWorkloadPeerResolver(peer *PeerIdentityRuntime) *PeerResolver {
 	}
 	return &PeerResolver{Source: workloadPeerSource{peer}}
 }
-func NewWorkloadPeerTransport(peer *PeerIdentityRuntime) (*replication.PeerTransport, error) {
+func NewWorkloadPeerTransport(peer *PeerIdentityRuntime, limits NetConfig) (*replication.PeerTransport, error) {
 	if peer == nil {
 		return nil, nil
 	}
-	return replication.NewVerifiedPeerTransport(peer.HTTPClient(), func(origin string) bool {
+	approved := func(origin string) bool {
 		origins, err := peer.ApprovedOrigins()
 		if err != nil {
 			return false
@@ -46,7 +48,19 @@ func NewWorkloadPeerTransport(peer *PeerIdentityRuntime) (*replication.PeerTrans
 			}
 		}
 		return false
-	})
+	}
+	client := peer.HTTPClient()
+	_, maxResumeBytes, enabled := peerResumeUploadBounds(limits.MaxRecvMsgBytes, peer.store.Domain().NamespaceFormat, false)
+	if !enabled || limits.MaxSendMsgBytes <= 0 {
+		return replication.NewVerifiedPeerTransport(client, approved)
+	}
+	resume, err := peerauth.NewHTTP2ClientForProcedure(peer.store, peer.certificate, peer.roots, graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure)
+	if err != nil {
+		return nil, err
+	}
+	// Apply already checks that a received mutation is safe to relay with
+	// this node's certified frame limit. Enforce it before response decode.
+	return replication.NewVerifiedPeerTransportWithResume(client, resume, approved, maxResumeBytes, limits.MaxSendMsgBytes)
 }
 
 // bindWorkload joins the exact independently authenticated data-plane profile

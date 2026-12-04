@@ -382,7 +382,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if err != nil {
 			t.Fatal("actual Search engine recovery", err)
 		}
-		scheduleTransport, err := provider.NewWorkloadPeerTransport(workload)
+		scheduleTransport, err := provider.NewWorkloadPeerTransport(workload, limits)
 		if err != nil {
 			t.Fatal("actual scheduling peer transport", err)
 		}

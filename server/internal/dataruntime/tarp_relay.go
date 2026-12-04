@@ -35,6 +35,9 @@ const (
 type tarpRelay struct {
 	replayReadFault     atomic.Pointer[error]
 	ordinaryReplay      *mutationlog.ReplayBudget
+	relayDeliveryBudget *relayDeliveryBudget
+	publicLiveQueues    *mutationlog.LiveQueueBudget
+	peerLiveQueues      *mutationlog.LiveQueueBudget
 	acknowledgedOrigins atomic.Pointer[tarpAcknowledgedOrigins]
 	recoveryOrigins     tarpOriginRecovery
 	snapshotOrigins     tarpSnapshotOriginCut
@@ -494,10 +497,12 @@ func (r *tarpRelay) writeWithApplyWindow(
 			if owner.absence != nil {
 				owner.absence.StorageVerticesPublished(graphcache.StorageKeys[string]{Vertices: vertexWrite.terminal})
 			}
+			vertexSettlement = r.graph
 			for _, i := range vertexWrite.wrote {
 				item := owner.items[i]
-				if !owner.putRepair.StorageLiveReplacementPublished(item.key) {
-					r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches)
+				if owner.putRepair.StorageLiveReplacementPublished(item.key) ||
+					r.graph.StorageLiveVertexPutPublished(item.key, owner.stamp, item.expiration, item.matches) {
+					vertexKeys = append(vertexKeys, item.key)
 				}
 			}
 			for _, i := range vertexWrite.floorWrote {

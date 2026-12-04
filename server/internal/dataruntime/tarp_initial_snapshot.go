@@ -113,7 +113,7 @@ func (i *initialTarpGraphSnapshot) begin(ctx context.Context, db *graphstore.DB,
 	if !eligible {
 		return errGraphSnapshotNeedsMerge
 	}
-	target, err := db.BeginGeneration()
+	target, err := db.BeginGenerationContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 		return false, nil, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
 	}
 	if i.walOnlyAddRepairs != 0 {
-		return false, nil, clean && len(i.pendingAdds) == 0, base.Close()
+		return false, nil, canRebuild && len(i.pendingAdds) == 0, base.Close()
 	}
 	covered = i.coldBase.CoveredAddReuse(base, i.at)
 	return covered != nil || clean, covered, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()

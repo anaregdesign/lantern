@@ -38,7 +38,8 @@ func (c *scopeCache) get(key scopeCacheKey, build func() *Scope) *Scope {
 	// Coalesce bounded compilation while holding only this derived-cache lock.
 	// No Store/graph lock, network call, or I/O occurs inside build.
 	scope := build()
-	bytes := uint64(160) + uint64(len(key.setKey)) + uint64(len(key.action)) + 32*uint64(len(scope.ranges))
+	// A cached union owns the whole Range allocation, including spare capacity.
+	bytes := uint64(160) + uint64(len(key.setKey)) + uint64(len(key.action)) + 32*uint64(cap(scope.ranges))
 	for _, r := range scope.ranges {
 		bytes += uint64(len(r.Lower)) + uint64(len(r.Upper))
 	}

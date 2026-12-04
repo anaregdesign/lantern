@@ -434,7 +434,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					}
 					before.promotionDegree = &degree
 					before.retainOmission = settledTopology
-				} else if err := c.checkStoredFirstBucketEndpointLocked(ctx, view, endpoint, kind, before, vertexPreimages[endpoint]); err != nil {
+				} else if err := c.checkStoredAppendFirstBucketEndpointLocked(ctx, view, endpoint, kind, &before, vertexPreimages[endpoint]); err != nil {
 					return err
 				}
 				if endpointPromotions == nil {
