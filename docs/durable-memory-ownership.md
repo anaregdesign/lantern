@@ -52,6 +52,10 @@ sort runs. The owned attempt holds those keys through publication and cleanup,
 and releases its scratch on exit. Each deletion verifies the point and syncs
 the destination directory before advancing in descending ID order.
 
+Search startup and rebuild release their Graph view once the document stream
+unwinds. Posting construction and verification read the derived index rows.
+The selector checks the captured source witness against a fresh Graph writer cut.
+
 ## Responsibility and dependency map
 
 | Module and normal entry point | Current dependency and owner | Migration boundary |
