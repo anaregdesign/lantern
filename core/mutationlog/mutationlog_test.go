@@ -115,14 +115,20 @@ type testRingReference uint64
 func (r testRingReference) RetainedStorageBytes() uint64 { return 2 * uint64(r) }
 
 func (testRingReferenceStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
-	return testRingReference(entry.Seq), wal.Write(entry)
+	return entry.Seq, wal.Write(entry)
 }
 
 func (testRingReferenceStore) CheckReference(Entry, MutationOp) {}
 
+type testSizedRingReferenceStore struct{ testRingReferenceStore }
+
+func (testSizedRingReferenceStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
+	return testRingReference(entry.Seq), wal.Write(entry)
+}
+
 func TestRetainedReferencesBorrowWrappedRingWithoutPin(t *testing.T) {
 	// Pin is unavailable. Admission only needs the published ring references.
-	l := New(Options{Capacity: 3, Retained: testRingReferenceStore{}})
+	l := New(Options{Capacity: 3, Retained: testSizedRingReferenceStore{}})
 	t.Cleanup(func() { _ = l.Close() })
 	for i := 1; i <= 5; i++ {
 		if _, err := l.Append("original payload", ts(int64(i))); err != nil {
