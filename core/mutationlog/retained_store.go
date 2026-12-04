@@ -1,10 +1,14 @@
 package mutationlog
 
+import "math"
+
 // RetainedStore shares the application's WAL commit. WriteReference writes
 // through the supplied WAL and returns the immutable identity from that commit.
 // CheckReference checks the entry against this result before ring publication.
 // It panics if the committed identity differs. During recovery both arguments
 // contain the verified reference. Pin samples the durable cut under the Log mutex.
+// An immutable reference may implement RetainedStorageBytes() uint64 to
+// account for its durable row in the selected suffix.
 type RetainedStore interface {
 	WriteReference(WAL, Entry) (MutationOp, error)
 	CheckReference(Entry, MutationOp)
@@ -22,8 +26,34 @@ func (l *Log) storeCommittedLocked(entry Entry, reference MutationOp) {
 	if l.retained != nil {
 		l.retained.CheckReference(entry, reference)
 		entry.Op = reference
+		total := l.retainedBytes
+		if l.size == l.capacity {
+			total -= retainedStorageBytes(l.ring[l.head].Op)
+		}
+		bytes := retainedStorageBytes(reference)
+		if bytes > math.MaxUint64-total {
+			panic("mutationlog: retained storage bytes overflow")
+		}
+		l.retainedBytes = total + bytes
 	}
 	l.storeLocked(entry)
+}
+
+func retainedStorageBytes(ref MutationOp) uint64 {
+	if sized, ok := ref.(interface{ RetainedStorageBytes() uint64 }); ok {
+		return sized.RetainedStorageBytes()
+	}
+	return 0
+}
+
+// RetainedStorageBytes reports the logical durable row bytes in the current
+// published suffix. Readers of older cuts and physical reclamation have
+// separate lifetimes. Unsized stores, including the in-memory log, contribute
+// zero.
+func (l *Log) RetainedStorageBytes() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.retainedBytes
 }
 
 // RetainedReader resolves immutable references from a single durable cut.

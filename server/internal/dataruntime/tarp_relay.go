@@ -451,9 +451,10 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		cut.originProof = originPath.stage(batch, gen, id, encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
-		batch.Put(tarpEntryKey(gen, entry.Seq), record)
+		key := tarpEntryKey(gen, entry.Seq)
+		batch.Put(key, record)
 		cut.digest = publication
-		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest}
+		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: relayRecordBytes(key, record)}
 		cut.last = entry.Seq
 		if cut.last-cut.first+1 > r.capacity {
 			// Normal writes drop one row. A lowered runtime limit was already

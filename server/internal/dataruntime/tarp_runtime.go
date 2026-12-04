@@ -64,6 +64,9 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		return nil, err
 	}
 	capacity := opts.EffectiveCapacity()
+	if uint64(capacity) > math.MaxUint64/tarpstorage.GraphMaxRecordBytes {
+		return nil, errors.New("relay capacity overflows retained storage bytes")
+	}
 	replay, err := newNativeReplayBudget(capacity)
 	if err != nil {
 		return nil, err
@@ -361,7 +364,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				origins[id] = originRow{seq: seq, hlc: entry.HLC}
 			}
 			if cut.last-pos < r.capacity {
-				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest}
+				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest, bytes: relayRecordBytes(item.Key, item.Value)}
 				if err := visit(entry); err != nil {
 					return err
 				}

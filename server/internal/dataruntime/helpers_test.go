@@ -249,6 +249,27 @@ func mustRetainedPayloads(t testing.TB, log *mutationlog.Log) []mutationlog.Entr
 	return result
 }
 
+func assertPublishedRelayStorageBytes(t *testing.T, rt *ServingRuntime) uint64 {
+	t.Helper()
+	var expected uint64
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
+		for row, err := range view.Snapshot.ScanRange(t.Context(), lo, hi) {
+			if err != nil {
+				return err
+			}
+			expected += uint64(len(row.Key) + len(row.Value))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.MutationLogRetainedStorageBytes(); got != expected {
+		t.Fatalf("published relay storage = %d bytes, durable suffix has %d bytes", got, expected)
+	}
+	return expected
+}
+
 func mustMutationLogEntry(t *testing.T, log *mutationlog.Log, seq uint64) mutationlog.Entry {
 	t.Helper()
 	entries, cancel, err := log.Subscribe(seq)

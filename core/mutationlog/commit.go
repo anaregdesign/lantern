@@ -272,6 +272,7 @@ func (l *Log) installBoundaryLocked(seq uint64) {
 	clear(l.ring)
 	l.head = 0
 	l.size = 0
+	l.retainedBytes = 0
 	l.firstSeq = seq + 1
 	l.lastSeq = seq
 	l.hasEntries = true

@@ -946,6 +946,7 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
+		oldRelayBytes := assertPublishedRelayStorageBytes(t, rt)
 		stage := rt.tarp.stage
 		rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject accepted live Put")}
 		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
@@ -967,6 +968,9 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		pending := executor.pendingLocalMutation
 		if pending == nil {
 			t.Fatal("the original accepted Put was not retained")
+		}
+		if got := assertPublishedRelayStorageBytes(t, rt); got != oldRelayBytes {
+			t.Fatalf("pending original changed committed relay charge from %d to %d", oldRelayBytes, got)
 		}
 		effect, ok := pending.walOp.(*graphPutEffectEnvelope)
 		if !ok || effect.ownedVertices == nil || !effect.ownedVertices.items[0].expiration.Equal(deadline) {
@@ -997,6 +1001,10 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		}(); err != nil || executor.LocalSeq(origin) != 2 || executor.publicationFaultCount != 0 {
 			t.Fatalf("elapsed owner repair = %v, seq=%d, faults=%d", err, executor.LocalSeq(origin), executor.publicationFaultCount)
 		}
+		repairedRelayBytes := assertPublishedRelayStorageBytes(t, rt)
+		if repairedRelayBytes <= oldRelayBytes {
+			t.Fatalf("repair charged %d bytes, want more than prior %d", repairedRelayBytes, oldRelayBytes)
+		}
 		rows, err := graphstorage.Rows()
 		if err != nil {
 			t.Fatal(err)
@@ -1023,6 +1031,9 @@ func TestElapsedAcceptedVertexPutRepairReopensWithOriginalFloor(t *testing.T) {
 		rt, executor = newStagedGraphFirstVertexRuntime(t, dir)
 		if executor.LocalSeq(origin) != 2 {
 			t.Fatal("recovery lost the accepted Put's origin position")
+		}
+		if got := assertPublishedRelayStorageBytes(t, rt); got != repairedRelayBytes {
+			t.Fatalf("reopen charged %d bytes, want exact repaired %d", got, repairedRelayBytes)
 		}
 		stale := hlc.NodeID{9}
 		old := &pb.Mutation{Origin: stale[:], Seq: 1, Hlc: newHLC(stamp.WallNs-1, stale), Op: &pb.MutationOp{

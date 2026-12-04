@@ -178,14 +178,15 @@ type Log struct {
 	// ring is a fixed-size circular buffer allocated once at construction.
 	// Valid entries occupy positions [head, head+size) modulo capacity.
 	// Append is O(1) at all fill levels; eviction is a single head bump.
-	ring       []Entry
-	head       int    // index of the oldest entry when size > 0
-	size       int    // number of valid entries; 0 <= size <= capacity
-	firstSeq   uint64 // seq of ring[head] when size > 0; meaningless otherwise
-	lastSeq    uint64 // seq of last appended entry; 0 means none appended yet
-	evicted    uint64 // total entries dropped by ring-buffer eviction
-	hasEntries bool
-	closed     bool
+	ring          []Entry
+	head          int    // index of the oldest entry when size > 0
+	size          int    // number of valid entries; 0 <= size <= capacity
+	firstSeq      uint64 // seq of ring[head] when size > 0; meaningless otherwise
+	lastSeq       uint64 // seq of last appended entry; 0 means none appended yet
+	evicted       uint64 // total entries dropped by ring-buffer eviction
+	retainedBytes uint64 // committed durable row bytes of the current suffix
+	hasEntries    bool
+	closed        bool
 	// unusableErr records an indeterminate WAL failure or an interrupted
 	// publication after WAL success. The next seq may already exist in
 	// durable storage, so neither Append nor CommitWithPublication may reuse it.

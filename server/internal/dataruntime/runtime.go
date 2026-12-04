@@ -205,6 +205,11 @@ func (r *ServingRuntime) MutationLogStats() (length, capacity int, evicted uint6
 	return r.log.Len(), r.log.Cap(), r.log.Evicted()
 }
 
+// MutationLogRetainedStorageBytes samples the published durable suffix.
+func (r *ServingRuntime) MutationLogRetainedStorageBytes() uint64 {
+	return r.log.RetainedStorageBytes()
+}
+
 // ReceiptStats samples the selected durable ledger with its Store counters.
 // A graph-only runtime returns the zero value.
 func (r *ServingRuntime) ReceiptStats() mutationreceipt.Stats {

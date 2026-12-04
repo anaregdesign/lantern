@@ -158,6 +158,7 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 	if err != nil || len(origins) != 1 || origins[0].LastSeq != 3 {
 		t.Fatalf("seeded Origin = %v/%v", origins, err)
 	}
+	seedBytes := assertPublishedRelayStorageBytes(t, seed)
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -177,6 +178,11 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 	if err != nil || before.first != 1 || before.last != 3 {
 		t.Fatalf("seeded relay = %+v/%v", before, err)
 	}
+	firstKey := tarpEntryKey(old.Generation, before.first)
+	firstRow, err := old.Snapshot.Get(firstKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
 	if err := cfg.ConfigureGraph(graph); err != nil {
 		t.Fatal(err)
@@ -193,6 +199,9 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
+	if got, want := assertPublishedRelayStorageBytes(t, rt), seedBytes-uint64(len(firstKey)+len(firstRow)); got != want {
+		t.Fatalf("trimmed Receipt relay charged %d bytes, want %d", got, want)
+	}
 	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.EdgeCount() != 1 || len(graph.SnapshotVertices()) != 0 {
 		t.Fatal("lower capacity lost normalized durable topology")
 	}

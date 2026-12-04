@@ -130,6 +130,7 @@ type DomainMetrics struct {
 	snapshotDuration      *prometheus.HistogramVec
 	mutationLogFillRatio  prometheus.Gauge
 	mutationLogEvicted    prometheus.Counter
+	mutationLogStorage    prometheus.Gauge
 	originStatesCount     prometheus.Gauge
 
 	originRecoveryScratchBytes  prometheus.Gauge
@@ -254,6 +255,7 @@ type DomainMetrics struct {
 	sampleInterval           time.Duration
 	sample                   Sampler
 	mlogSample               MutationLogSampler
+	mlogStorageSample        func() uint64
 	originSample             OriginStatesSampler
 	searchIndexSample        SearchIndexSampler
 	vertexHLCSample          VertexHLCSampler
@@ -769,6 +771,10 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 			Name: "lantern_mutation_log_evicted_total",
 			Help: "Total mutation-log entries dropped from the ring buffer because Append at full capacity displaced the oldest entry. A non-zero rate indicates subscribers cannot keep up with append throughput and risk hitting ErrGapped.",
 		}),
+		mutationLogStorage: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lantern_mutation_log_retained_storage_bytes",
+			Help: "Logical application key and value bytes in the published durable relay suffix. Physical Tarp storage, retired pins, and queued or decoded entries are accounted for separately.",
+		}),
 		originStatesCount: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_origin_states_count",
 			Help: "Number of distinct origin NodeIDs recorded by the local apply path.",
@@ -826,7 +832,8 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		m.receiptNoLongerProvable,
 		m.peerConnected, m.replicationApplyTotal, m.snapshotReplayedTotal,
 		m.snapshotVertices, m.snapshotEdges, m.snapshotDuration,
-		m.mutationLogFillRatio, m.mutationLogEvicted, m.originStatesCount, m.originRecoveryScratchBytes,
+		m.mutationLogFillRatio, m.mutationLogEvicted, m.mutationLogStorage, m.originStatesCount,
+		m.originRecoveryScratchBytes,
 		m.validationRejected, m.rateLimitRejected, m.tombstoneClampRejected,
 		m.mutationLogSubscriberDropped, m.capacityLimit)
 
@@ -1375,6 +1382,12 @@ func (m *DomainMetrics) BindMutationLogSampler(s MutationLogSampler) {
 	m.mlogSample = s
 }
 
+// BindMutationLogStorageSampler installs the durable suffix byte sampler.
+// It must be called before Run.
+func (m *DomainMetrics) BindMutationLogStorageSampler(s func() uint64) {
+	m.mlogStorageSample = s
+}
+
 // BindOriginStatesSampler installs the per-origin watermark cardinality
 // callback. Must be called before Run; safe to call exactly once during
 // wiring. A nil sampler leaves lantern_origin_states_count unsampled.
@@ -1479,6 +1492,9 @@ func (m *DomainMetrics) tick() {
 			m.mutationLogEvicted.Add(float64(delta))
 		}
 		m.lastEvicted = evicted
+	}
+	if m.mlogStorageSample != nil {
+		m.mutationLogStorage.Set(float64(m.mlogStorageSample()))
 	}
 	if m.originSample != nil {
 		m.originStatesCount.Set(float64(m.originSample()))

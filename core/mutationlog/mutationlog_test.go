@@ -110,8 +110,12 @@ func TestDispatcherBufferBackpressuresWithoutLosingOwnedTailOrder(t *testing.T) 
 
 type testRingReferenceStore struct{ RetainedStore }
 
+type testRingReference uint64
+
+func (r testRingReference) RetainedStorageBytes() uint64 { return 2 * uint64(r) }
+
 func (testRingReferenceStore) WriteReference(wal WAL, entry Entry) (MutationOp, error) {
-	return entry.Seq, wal.Write(entry)
+	return testRingReference(entry.Seq), wal.Write(entry)
 }
 
 func (testRingReferenceStore) CheckReference(Entry, MutationOp) {}
@@ -125,9 +129,12 @@ func TestRetainedReferencesBorrowWrappedRingWithoutPin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := []Entry{{Seq: 3, HLC: ts(3), Op: uint64(3)}, {Seq: 4, HLC: ts(4), Op: uint64(4)}, {Seq: 5, HLC: ts(5), Op: uint64(5)}}
+	want := []Entry{{Seq: 3, HLC: ts(3), Op: testRingReference(3)}, {Seq: 4, HLC: ts(4), Op: testRingReference(4)}, {Seq: 5, HLC: ts(5), Op: testRingReference(5)}}
 	if got := slices.Collect(l.RetainedReferences()); !slices.Equal(got, want) {
 		t.Fatalf("retained references = %+v, want %+v", got, want)
+	}
+	if got := l.RetainedStorageBytes(); got != 2*(3+4+5) {
+		t.Fatalf("retained bytes = %d after wrap", got)
 	}
 	for entry := range l.RetainedReferences() {
 		if entry != want[0] {
@@ -139,6 +146,12 @@ func TestRetainedReferencesBorrowWrappedRingWithoutPin(t *testing.T) {
 		t.Fatal("leaving the iterator early still blocks a writer")
 	}
 	l.mu.Unlock()
+	if _, err := l.CommitBoundaryWithPostRingPublication("boundary", ts(6), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.RetainedStorageBytes(); got != 0 {
+		t.Fatalf("boundary left %d retained bytes", got)
+	}
 }
 
 func TestAppendEvictionReplacesPayloadReferences(t *testing.T) {
