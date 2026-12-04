@@ -10,7 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -29,7 +29,7 @@ func TestStoredIlluminateMaterializationUsesWinningAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reservations []uint64
-	budgeted := rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+	budgeted := requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
 		reservations = append(reservations, bytes)
 		if len(reservations) == 1 {
 			// The first attempt knows its attachment length from its pinned
@@ -46,7 +46,7 @@ func TestStoredIlluminateMaterializationUsesWinningAttempt(t *testing.T) {
 		t.Fatalf("stored Illuminate did not return the winning value: %t/%v", response != nil, err)
 	}
 	var fresh []uint64
-	if _, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+	if _, err := executor.Illuminate(requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
 		fresh = append(fresh, bytes)
 		return nil
 	}), request); err != nil {
@@ -81,7 +81,7 @@ func TestStoredIlluminateForwardPushBorrowsRequestWorkspace(t *testing.T) {
 	}
 	request := &pb.IlluminateRequest{Seed: seed, Params: &pb.IlluminateRequest_Ppr{Ppr: &pb.PprParams{TopN: 1}}}
 	var retry []uint64
-	response, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(n uint64) error {
+	response, err := executor.Illuminate(requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
 		retry = append(retry, n)
 		if len(retry) == 2 {
 			// The admitted seed was read, and this attempt is about to
@@ -99,7 +99,7 @@ func TestStoredIlluminateForwardPushBorrowsRequestWorkspace(t *testing.T) {
 		}
 	}
 	var fresh []uint64
-	if _, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(n uint64) error {
+	if _, err := executor.Illuminate(requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
 		fresh = append(fresh, n)
 		return nil
 	}), request); err != nil {
@@ -114,7 +114,7 @@ func TestStoredIlluminateForwardPushBorrowsRequestWorkspace(t *testing.T) {
 		{Seed: seed, Params: &pb.IlluminateRequest_Community{Community: &pb.LocalCommunityParams{MaxSize: 2}}},
 	} {
 		calls := 0
-		response, err := executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+		response, err := executor.Illuminate(requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
 			calls++
 			if calls == 2 {
 				return refusal
@@ -154,7 +154,7 @@ func TestStoredIlluminateReductionBorrowsDetachedCut(t *testing.T) {
 			params := &pb.BfsParams{Step: 2, FanOut: 2, Objective: pb.Objective_OBJECTIVE_MINIMIZE}
 			request := &pb.IlluminateRequest{Seed: "r", Params: &pb.IlluminateRequest_Bfs{Bfs: params}}
 			read := func(reserve func(uint64) error) (*pb.IlluminateResponse, error) {
-				return executor.Illuminate(rpcwire.WithResponseMaterialization(ctx, reserve), request)
+				return executor.Illuminate(requestbudget.WithResponseMaterialization(ctx, reserve), request)
 			}
 			traversal := 0
 			raw, err := read(func(uint64) error { traversal++; return nil })

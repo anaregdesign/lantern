@@ -4,19 +4,19 @@ import (
 	"context"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
 // projectedPageMaterialization covers the detached response keys and the
 // objects that retain them through namespace mapping and HTTP encoding.
 // GraphStore still owns each borrowed row and the ordered fold workspace.
 type projectedPageMaterialization struct {
-	reserve  rpcwire.ResponseMaterialization
+	reserve  requestbudget.ResponseMaterialization
 	retained uint64
 }
 
 func (s *Executor) projectedPageRead(ctx context.Context) (func(context.Context, func(graphRead) error) error, *projectedPageMaterialization) {
-	reserve := rpcwire.ResponseMaterializationFrom(ctx)
+	reserve := requestbudget.ResponseMaterializationFrom(ctx)
 	if reserve == nil || s.runtime.GraphStore() == nil {
 		return s.withGraphRows, nil
 	}

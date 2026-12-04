@@ -13,7 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -191,7 +191,7 @@ func TestChangeProjectionChargesStoredAttachmentsAcrossPendingFrames(t *testing.
 	p := newChangeProjection(executor, &pb.WatchChangesRequest{Prefix: "watch:", Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE}, nil)
 	mutation := testIdentityMutation(1, &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}})
 	var admitted []uint64
-	charged := rpcwire.WithResponseMaterialization(ctx, func(n uint64) error { admitted = append(admitted, n); return nil })
+	charged := requestbudget.WithResponseMaterialization(ctx, func(n uint64) error { admitted = append(admitted, n); return nil })
 	var frames []*pb.WatchChangesResponse
 	if err := p.project(charged, mutation, func(bool) ([]byte, error) { return []byte("final"), nil }, func(frame *pb.WatchChangesResponse) error {
 		frames = append(frames, frame)

@@ -11,6 +11,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -88,7 +89,7 @@ func (a *publicDataAdmission) handler(svc graphv1connect.LanternServiceHandler, 
 		// Connect's codecs and buffer pools belong to this HTTP request's
 		// handler, as does the reservation they borrow.
 		if usesStoredReadMaterialization(req.URL.Path) {
-			req = req.WithContext(rpcwire.WithResponseWorkspace(req.Context(), request.reserveMaterialization, rpcwire.ResponseWorkspace{
+			req = req.WithContext(requestbudget.WithResponseWorkspace(req.Context(), request.reserveMaterialization, requestbudget.ResponseWorkspace{
 				Reserve: request.reserveWorkspace,
 				Finish:  request.finishWorkspace,
 			}))
@@ -108,7 +109,7 @@ type publicDataRequest struct {
 	// The admission mutex protects both the aggregate and this owner's
 	// encoding high-water and one pending handoff to the codec.
 	encodingCharge  uint64
-	materialization rpcwire.MaterializationBudget
+	materialization requestbudget.MaterializationBudget
 	approved        proto.Message
 	approvedBinary  bool
 	released        bool

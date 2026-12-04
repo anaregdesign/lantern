@@ -1,4 +1,4 @@
-package rpcwire
+package requestbudget
 
 import "testing"
 

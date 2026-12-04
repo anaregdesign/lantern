@@ -9,6 +9,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -44,7 +45,7 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	phase = "traversal"
 	started := time.Now()
 	var materialization *illuminateMaterialization
-	if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
+	if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
 		materialization = &illuminateMaterialization{reserve: reserve}
 	}
 	borrow := s.borrowTraversalRead(weightingToCore(request.GetWeighting()), policy.Traversal.WorkBudget, materialization)

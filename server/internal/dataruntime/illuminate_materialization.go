@@ -3,7 +3,7 @@ package dataruntime
 import (
 	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
 const (
@@ -14,7 +14,7 @@ const (
 // Illuminate keeps the live decoded Vertex values on the traversal result.
 // The reduction and namespace boundary share their scalar payload bytes.
 type illuminateMaterialization struct {
-	reserve        rpcwire.ResponseMaterialization
+	reserve        requestbudget.ResponseMaterialization
 	vertexBytes    uint64
 	workspaceBytes uint64
 	resultBytes    uint64

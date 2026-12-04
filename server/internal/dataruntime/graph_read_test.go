@@ -17,7 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -107,7 +107,7 @@ func TestStoredQueryPinsFollowPointAndScanCaptures(t *testing.T) {
 			refused := connect.NewError(connect.CodeResourceExhausted, errors.New("response credit refused"))
 			for _, want := range []error{nil, refused} {
 				observed := false
-				admitted := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+				admitted := requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
 					pins := db.StorageObservation()
 					switch pins.GraphQueryReadViews {
 					case 0:
@@ -200,7 +200,7 @@ func TestGraphOnlyPointReadUsesInheritedApplyCut(t *testing.T) {
 	read := make(chan readResult, 1)
 	go func() {
 		queried := false
-		admitted := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+		admitted := requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
 			queried = queried || db.StorageObservation().GraphQueryReadViews == 1
 			return nil
 		})
@@ -328,7 +328,7 @@ func TestStoredIlluminateUsesPriorCutDuringLocalEdgeAdd(t *testing.T) {
 	}
 	scoped := graphcache.WithQueryView(ctx, view)
 	var reservations []uint64
-	scoped = rpcwire.WithResponseMaterialization(scoped, func(bytes uint64) error {
+	scoped = requestbudget.WithResponseMaterialization(scoped, func(bytes uint64) error {
 		reservations = append(reservations, bytes)
 		return nil
 	})

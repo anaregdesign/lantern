@@ -1,4 +1,4 @@
-package rpcwire
+package requestbudget
 
 // MaterializationBudget splits one request's existing aggregate reservation
 // into completed output and one active reader's workspace. Its transport

@@ -7,6 +7,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"google.golang.org/protobuf/proto"
@@ -146,7 +147,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 	var pending *pb.WatchChangesResponse
 	frameSize := 0
 	var charge func(int) error
-	if reserve := rpcwire.ResponseMaterializationFrom(ctx); p.value && reserve != nil {
+	if reserve := requestbudget.ResponseMaterializationFrom(ctx); p.value && reserve != nil {
 		charge = func(n int) error {
 			// A new attachment can overlap the currently pending frame. The
 			// renderer drops that frame after sending, so each lookup only

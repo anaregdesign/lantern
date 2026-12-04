@@ -9,7 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -66,7 +66,7 @@ type currentOutputRequest struct {
 	writer       *currentOutputWriter
 
 	// The output owner's mutex protects this charge and request lifetime.
-	materialization rpcwire.MaterializationBudget
+	materialization requestbudget.MaterializationBudget
 	released        bool
 }
 

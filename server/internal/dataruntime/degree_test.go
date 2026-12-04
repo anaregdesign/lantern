@@ -9,7 +9,7 @@ import (
 	"connectrpc.com/connect"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
 // newDegreeFakeService seeds a fake backend whose per-direction degrees under
@@ -196,7 +196,7 @@ func TestStoredDegreeWorkspaceUsesWinningRank(t *testing.T) {
 	}
 	query := &pb.TopVerticesByDegreeRequest{Prefix: "n:", K: 2, Weighted: true}
 	var original []uint64
-	retained, err := executor.TopVerticesByDegree(rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+	retained, err := executor.TopVerticesByDegree(requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
 		original = append(original, bytes)
 		return nil
 	}), query)
@@ -209,7 +209,7 @@ func TestStoredDegreeWorkspaceUsesWinningRank(t *testing.T) {
 		t.Fatalf("retained ranking and response charge = %v", original)
 	}
 	var retry []uint64
-	result, err := executor.TopVerticesByDegree(rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+	result, err := executor.TopVerticesByDegree(requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
 		retry = append(retry, bytes)
 		if len(retry) == 1 {
 			return put("n:c", 8)
@@ -224,7 +224,7 @@ func TestStoredDegreeWorkspaceUsesWinningRank(t *testing.T) {
 	}
 	refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("degree workspace unavailable"))
 	calls := 0
-	result, err = executor.TopVerticesByDegree(rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+	result, err = executor.TopVerticesByDegree(requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
 		calls++
 		if calls == 2 {
 			return refusal

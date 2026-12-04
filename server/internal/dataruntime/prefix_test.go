@@ -21,7 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -632,7 +632,7 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, limit := range []uint32{1, 2} {
 				var calls int
-				limited := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+				limited := requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
 					calls++
 					if calls == 2 {
 						return refused
@@ -648,7 +648,7 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 				}
 			}
 			var charges []uint64
-			admitted := rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+			admitted := requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
 				charges = append(charges, bytes)
 				return nil
 			})

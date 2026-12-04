@@ -7,7 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -25,14 +25,14 @@ func (p *CurrentOutput) ResponseMaterialization(ctx context.Context) (func(uint6
 
 // ResponseMaterializationWithWorkspace lends the same admitted request its
 // ordinary response reservation and an optional read-scoped workspace.
-func (p *CurrentOutput) ResponseMaterializationWithWorkspace(ctx context.Context) (func(uint64) error, rpcwire.ResponseWorkspace, error) {
+func (p *CurrentOutput) ResponseMaterializationWithWorkspace(ctx context.Context) (func(uint64) error, requestbudget.ResponseWorkspace, error) {
 	request, err := p.materializationRequest(ctx)
 	if err != nil {
-		return nil, rpcwire.ResponseWorkspace{}, err
+		return nil, requestbudget.ResponseWorkspace{}, err
 	}
 	return func(bytes uint64) error {
 		return request.reserveMaterialization(ctx, bytes)
-	}, rpcwire.ResponseWorkspace{
+	}, requestbudget.ResponseWorkspace{
 		Reserve: func(bytes uint64) error { return request.reserveResponseBytes(ctx, bytes, true) },
 		Finish:  request.finishWorkspace,
 	}, nil

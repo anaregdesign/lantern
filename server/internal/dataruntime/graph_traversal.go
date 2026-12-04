@@ -9,6 +9,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -16,11 +17,11 @@ type degreeRead struct {
 	graph      graphRead
 	budget     graphcache.PPRWorkBudget
 	redactWork bool
-	reserve    rpcwire.ResponseMaterialization
+	reserve    requestbudget.ResponseMaterialization
 	retain     func(uint64)
 }
 
-func (s *Executor) borrowDegreeRead(budget graphcache.PPRWorkBudget, reserve rpcwire.ResponseMaterialization, retain func(uint64)) graphread.BorrowDegree {
+func (s *Executor) borrowDegreeRead(budget graphcache.PPRWorkBudget, reserve requestbudget.ResponseMaterialization, retain func(uint64)) graphread.BorrowDegree {
 	return func(ctx context.Context, visit func(graphread.DegreeView) error) error {
 		return s.withGraphRows(ctx, func(read graphRead) error {
 			return visit(degreeRead{graph: read, budget: budget, redactWork: s.dataAuthorization, reserve: reserve, retain: retain})

@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -51,9 +52,9 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	start := time.Now()
 	k := clampLimit(in.GetK(), scan.ScanDefaultLimit, scan.ScanMaxLimit)
 
-	var reserve rpcwire.ResponseMaterialization
+	var reserve requestbudget.ResponseMaterialization
 	if s.runtime.GraphStore() != nil {
-		reserve = rpcwire.ResponseMaterializationFrom(ctx)
+		reserve = requestbudget.ResponseMaterializationFrom(ctx)
 	}
 	var rankingBytes uint64
 	borrow := s.borrowDegreeRead(policy.Traversal.WorkBudget, reserve, func(bytes uint64) { rankingBytes = bytes })

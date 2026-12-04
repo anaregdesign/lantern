@@ -8,7 +8,7 @@ import (
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
 const (
@@ -32,7 +32,7 @@ type vertexMaterialization struct {
 }
 
 func (s *Executor) readVertexResults(ctx context.Context, keys []string) ([]*pb.Vertex, []string, error) {
-	reserve := rpcwire.ResponseMaterializationFrom(ctx)
+	reserve := requestbudget.ResponseMaterializationFrom(ctx)
 	if reserve == nil || s.runtime.GraphStore() == nil {
 		copyValue := func(vertex *pb.Vertex) (*pb.Vertex, error) { return detachedGraphVertex(vertex), nil }
 		return graphread.GetVertices(ctx, borrowVertexRead(s.withPriorGraphRows), keys, vertexReadResult, copyValue)
@@ -52,8 +52,8 @@ func (s *Executor) readVertexResults(ctx context.Context, keys []string) ([]*pb.
 	return vertices, missing, nil
 }
 
-func newVertexMaterialization(ctx context.Context, reserve rpcwire.ResponseMaterialization, base uint64) vertexMaterialization {
-	workspace := rpcwire.ResponseWorkspaceFrom(ctx)
+func newVertexMaterialization(ctx context.Context, reserve requestbudget.ResponseMaterialization, base uint64) vertexMaterialization {
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
 	if workspace.Reserve != nil && workspace.Finish != nil {
 		return vertexMaterialization{reserve: workspace.Reserve, finish: workspace.Finish, base: base}
 	}
@@ -118,7 +118,7 @@ func (b *vertexMaterialization) reserveAttachment(key string, header graphstore.
 }
 
 func (s *Executor) readVertexPage(ctx context.Context, page graphread.KeyPage) ([]*pb.Vertex, string, error) {
-	reserve := rpcwire.ResponseMaterializationFrom(ctx)
+	reserve := requestbudget.ResponseMaterializationFrom(ctx)
 	if reserve == nil || s.runtime.GraphStore() == nil {
 		return graphread.ScanVertices(ctx, borrowVertexRead(s.withGraphRows), page, vertexReadResult)
 	}

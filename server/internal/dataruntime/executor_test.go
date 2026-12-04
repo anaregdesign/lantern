@@ -24,7 +24,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
 func newTestService(t *testing.T) *Executor {
@@ -59,7 +59,7 @@ func TestStoredGetEdgesReservesBeforePlanAndPin(t *testing.T) {
 		}
 		return nil
 	}
-	charged := rpcwire.WithResponseMaterialization(ctx, admit)
+	charged := requestbudget.WithResponseMaterialization(ctx, admit)
 	if response, err := public.GetEdges(charged, request); response != nil || !errors.Is(err, refused) {
 		t.Fatalf("batch bypassed reservation: %v/%v", response, err)
 	}

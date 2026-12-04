@@ -14,6 +14,7 @@ import (
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -323,7 +324,7 @@ func TestCurrentPublicOutputHTTP2RequestsCannotShareFinalEvent(t *testing.T) {
 			if err != nil || a.BindCurrentSelfOutput(ctx) != nil {
 				return nil, connect.NewError(connect.CodeUnavailable, errors.New("current admission unavailable"))
 			}
-			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			reserve := requestbudget.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
 				return nil, connect.NewError(connect.CodeInternal, errors.New("missing request reservation"))
 			}
@@ -504,12 +505,12 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 	mux := http.NewServeMux()
 	mux.Handle(path, p.Handler(func(_ string, limits CurrentOutputLimits, guard connect.HandlerOption) http.Handler {
 		return connect.NewUnaryHandler(path, func(ctx context.Context, req *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
-			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			reserve := requestbudget.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
 				return nil, connect.NewError(connect.CodeInternal, errors.New("missing request reservation"))
 			}
 			if req.Header().Get(operation) == "hold" {
-				workspace := rpcwire.ResponseWorkspaceFrom(ctx)
+				workspace := requestbudget.ResponseWorkspaceFrom(ctx)
 				if workspace.Reserve == nil || workspace.Finish == nil {
 					return nil, connect.NewError(connect.CodeInternal, errors.New("missing workspace reservation"))
 				}
@@ -554,7 +555,7 @@ func TestCurrentPublicOutputMaterializationSharesHTTP2RequestCredit(t *testing.T
 			if err != nil {
 				return err
 			}
-			reserve := rpcwire.ResponseMaterializationFrom(ctx)
+			reserve := requestbudget.ResponseMaterializationFrom(ctx)
 			if reserve == nil {
 				return connect.NewError(connect.CodeInternal, errors.New("missing streaming request reservation"))
 			}

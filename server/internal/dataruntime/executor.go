@@ -25,6 +25,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
@@ -1330,7 +1331,7 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("GetEdges", len(in))
-	if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
+	if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
 		// Edge bodies retain request key strings. The indexed result,
 		// distinct-pair plan, response shells and mapped copies grow by
 		// position. One ordered fold owns the encoded endpoint and
