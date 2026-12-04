@@ -67,7 +67,16 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 		t.Run(tail, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}
+			const solverBytes = 1000
+			var reservations []uint64
+			workspace := storedPPRWorkspace{
+				cache:       storedPPRCache{bytesLeft: maxStoredPPRBytes},
+				solverBytes: solverBytes,
+				reserve: func(peak, _ uint64) error {
+					reservations = append(reservations, peak)
+					return nil
+				},
+			}
 			calls := 0
 			visit := func(n uint64) error {
 				if int(n) != len(keys) {
@@ -76,15 +85,30 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 				calls++
 				return nil
 			}
-			row, err := reader.readPageRankRow(ctx, tail, "", visit, &cache)
+			row, err := reader.readPageRankRow(ctx, tail, "", visit, &workspace)
 			if err != nil || row.Degree != len(keys) || row.Weight != float64(len(keys)) {
 				t.Fatalf("normalization: degree=%d weight=%v error=%v", row.Degree, row.Weight, err)
 			}
+			buffer := storedPPRNeighborBytes * min(len(keys), maxStoredPPRNeighbors)
+			if want := solverBytes + uint64(storedPPRRowShellBytes+len(tail)+buffer); reservations[0] != want {
+				t.Fatalf("reserve before row allocation = %d, want %d", reservations[0], want)
+			}
+			retained := uint64(storedPPRRowShellBytes + storedPPRCacheSlotBytes + len(tail))
+			if tail == "small" {
+				retained += uint64(buffer + len("abc"))
+			}
+			if workspace.rowBytes != 0 || workspace.cache.retainedBytes() != retained {
+				t.Fatalf("promotion retained scratch %d and cache %d, want 0/%d", workspace.rowBytes, workspace.cache.retainedBytes(), retained)
+			}
 			previousRows, previousBytes := reader.storageRows, reader.storageBytes
-			row, err = reader.readPageRankRow(ctx, tail, "", visit, &cache)
+			previousReservations := len(reservations)
+			row, err = reader.readPageRankRow(ctx, tail, "", visit, &workspace)
 			if err != nil || reader.storageRows != previousRows || reader.storageBytes != previousBytes || calls != 2 {
 				t.Fatalf("cached normalizer: rows=%d bytes=%d logical visits=%d error=%v",
 					reader.storageRows-previousRows, reader.storageBytes-previousBytes, calls, err)
+			}
+			if len(reservations) != previousReservations {
+				t.Fatal("cache reuse reserved a second row")
 			}
 			index := 0
 			for edge, err := range row.Edges {
@@ -99,7 +123,7 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 					index, reader.storageRows-previousRows, reader.storageBytes-previousBytes)
 			}
 			rejected := errors.New("logical budget exhausted")
-			if _, err := reader.readPageRankRow(ctx, tail, "", func(uint64) error { return rejected }, &cache); !errors.Is(err, rejected) {
+			if _, err := reader.readPageRankRow(ctx, tail, "", func(uint64) error { return rejected }, &workspace); !errors.Is(err, rejected) {
 				t.Fatalf("cached budget error = %v", err)
 			}
 			cancel()
@@ -122,18 +146,91 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 		}
 	})
 
-	cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: len("small")}
 	visit := func(uint64) error { return nil }
-	if _, err := reader.readPageRankRow(ctx, "small", "", visit, &cache); err != nil || len(cache.rows) != 0 {
-		t.Fatalf("out of cache bytes: %d retained rows, %v", len(cache.rows), err)
-	}
-	cache.bytesLeft = maxStoredPPRBytes
-	for i := range maxStoredPPRRows {
-		cache.rows[fmt.Sprint(i)] = storedPPRRow{}
-	}
-	if _, err := reader.readPageRankRow(ctx, "small", "", visit, &cache); err != nil || len(cache.rows) != maxStoredPPRRows {
-		t.Fatalf("out of cache rows: %d retained rows, %v", len(cache.rows), err)
-	}
+	t.Run("uncached row while solver grows", func(t *testing.T) {
+		var got [][2]uint64
+		workspace := storedPPRWorkspace{
+			cache: storedPPRCache{bytesLeft: len("small")},
+			reserve: func(peak, retained uint64) error {
+				got = append(got, [2]uint64{peak, retained})
+				return nil
+			},
+		}
+		if _, err := reader.readPageRankRow(ctx, "small", "", visit, &workspace); err != nil || len(workspace.cache.rows) != 0 {
+			t.Fatalf("out of cache bytes: %d retained rows, %v", len(workspace.cache.rows), err)
+		}
+		size := uint64(storedPPRRowShellBytes + 3*storedPPRNeighborBytes + len("abc"))
+		if workspace.rowBytes != size {
+			t.Fatalf("uncached iterator retained %d bytes, want %d", workspace.rowBytes, size)
+		}
+		if err := workspace.admitSolver(40, 20); err != nil {
+			t.Fatal(err)
+		}
+		base := workspace.cache.retainedBytes() + size
+		if want := [2]uint64{base + 40, base + 20}; got[len(got)-1] != want {
+			t.Fatalf("solver lost the row's active charge: %v, want %v", got[len(got)-1], want)
+		}
+		first := len(got)
+		if _, err := reader.readPageRankRow(ctx, "small", "", visit, &workspace); err != nil {
+			t.Fatal(err)
+		}
+		if want := got[0][0] + 20; got[first][0] != want {
+			t.Fatalf("next row retained the previous uncached row: %d, want %d", got[first][0], want)
+		}
+	})
+	t.Run("row cap unchanged", func(t *testing.T) {
+		workspace := storedPPRWorkspace{cache: storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}}
+		for i := range maxStoredPPRRows {
+			workspace.cache.rows[fmt.Sprint(i)] = storedPPRRow{}
+		}
+		if _, err := reader.readPageRankRow(ctx, "small", "", visit, &workspace); err != nil || len(workspace.cache.rows) != maxStoredPPRRows {
+			t.Fatalf("out of cache rows: %d retained rows, %v", len(workspace.cache.rows), err)
+		}
+	})
+	t.Run("refused allocation leaves no cached row", func(t *testing.T) {
+		refused := errors.New("row workspace exhausted")
+		for _, rejectAt := range []int{1, 2, 5} {
+			calls := 0
+			workspace := storedPPRWorkspace{
+				cache: storedPPRCache{bytesLeft: maxStoredPPRBytes},
+				reserve: func(uint64, uint64) error {
+					calls++
+					if calls == rejectAt {
+						return refused
+					}
+					return nil
+				},
+			}
+			if row, err := reader.readPageRankRow(ctx, "small", "", visit, &workspace); !errors.Is(err, refused) || row.Edges != nil || len(workspace.cache.rows) != 0 || calls != rejectAt {
+				t.Fatalf("refusal at reservation %d returned a partial or cached row at %d: %v", rejectAt, calls, err)
+			}
+		}
+	})
+	t.Run("page rank hydration owns only selected topology", func(t *testing.T) {
+		reader := NewTraversal(rows, cut, time.Now(), nil, traversal.PPRWorkBudget{})
+		var held, peak, resultBytes uint64
+		var hydration []uint64
+		reader.WithWorkspace(func(request, retained uint64) error {
+			peak = max(peak, request)
+			held = retained
+			return nil
+		}, func(result uint64) { resultBytes = result })
+		reader.WithVertexMaterialization(func(uint64) error {
+			hydration = append(hydration, held)
+			return nil
+		}, func(uint64) {})
+		got, err := reader.PageRank(ctx, "small", "", 1, traversal.DefaultPPRAlpha, traversal.DefaultPPREpsilon)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if weight, found := got.Edges["small"]["a"]; !found || weight <= 0 || len(got.Vertices) != 2 {
+			t.Fatalf("ranked tie changed: %v", got)
+		}
+		want := uint64(traversalGraphBytes + 2*traversalVertexBytes + traversalRowBytes + traversalEdgeBytes + len("small") + len("a"))
+		if len(hydration) < 2 || hydration[0] != 0 || hydration[len(hydration)-1] != want || resultBytes != want || peak <= want {
+			t.Fatalf("hydration = %v, peak %d, retained %d, want final %d", hydration, peak, resultBytes, want)
+		}
+	})
 }
 
 func TestStoredPushWorkspaceChargesOldAndNewFIFO(t *testing.T) {

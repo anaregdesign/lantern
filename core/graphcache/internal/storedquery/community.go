@@ -15,9 +15,7 @@ import (
 )
 
 const (
-	communityMassEntryBytes   = 96
 	communityDegreeEntryBytes = 96
-	communityCachedRowBytes   = 128
 	communityPrefixEntryBytes = 192 // membership and frontier-weight maps
 )
 
@@ -105,10 +103,10 @@ func (r *Traversal[V]) communityMembers(ctx context.Context, seed, headPrefix st
 	if err != nil {
 		return nil, 0, err
 	}
-	working := uint64(maxStoredPPRBytes-cached.bytesLeft) + uint64(len(cached.rows))*communityCachedRowBytes
+	working := cached.retainedBytes()
 	count := 0
 	for key, score := range mass {
-		working += communityMassEntryBytes + uint64(len(key))
+		working += storedPPRMassEntryBytes + uint64(len(key))
 		if score <= 0 {
 			continue
 		}

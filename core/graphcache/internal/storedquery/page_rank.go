@@ -20,7 +20,6 @@ import (
 // topN bounds non-seed results. Zero uses ranking.DefaultPPRResultLimit, and a negative
 // limit returns ranking.ErrInvalidPPRResultLimit.
 func (r *Traversal[V]) PageRank(ctx context.Context, seed, headPrefix string, topN int, alpha, epsilon float64) (*graph.Graph[string, V], error) {
-	g := graph.NewGraph[string, V]()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -29,25 +28,22 @@ func (r *Traversal[V]) PageRank(ctx context.Context, seed, headPrefix string, to
 		return nil, err
 	}
 	if !r.scope.Vertex(seed) {
-		return g, nil
+		return graph.NewGraph[string, V](), nil
 	}
 	value, present, err := r.vertex(seed)
 	if err != nil || !present {
-		return g, err
+		return graph.NewGraph[string, V](), err
 	}
-	g.Vertices[seed] = value
 	mass, _, err := r.pageRankMass(ctx, seed, headPrefix, alpha, epsilon)
 	if err != nil {
 		return nil, err
 	}
-	selected := pq.NewSelection[string, float32](topN, false, traversal.LessKey[string])
-	for key, score := range mass {
-		if key != seed && score > 0 {
-			selected.Add(key, float32(score))
-		}
+	edges, result, err := r.selectPageRankScores(ctx, seed, topN, mass)
+	if err != nil {
+		return nil, err
 	}
-	edges := make(map[string]float32)
-	selected.Visit(func(key string, weight float32) { edges[key] = weight })
+	g := graph.NewGraph[string, V]()
+	g.Vertices[seed] = value
 	for key := range edges {
 		value, found, err := r.vertex(key)
 		if err != nil {
@@ -61,7 +57,64 @@ func (r *Traversal[V]) PageRank(ctx context.Context, seed, headPrefix string, to
 	if len(edges) != 0 {
 		g.Edges[seed] = edges
 	}
-	return g, ctx.Err()
+	err = ctx.Err()
+	if err == nil && r.retainWorkResult != nil {
+		r.retainWorkResult(result)
+	}
+	return g, err
+}
+
+// Only the mass survives forward-push for PageRank. Ranking borrows its
+// keys, then transfers the selected keys and topology to payload hydration.
+func (r *Traversal[V]) selectPageRankScores(ctx context.Context, seed string, topN int, mass map[string]float64) (map[string]float32, uint64, error) {
+	const selectionSlotBytes = 24 // string header, float32 and padding
+	var working, heapBytes uint64
+	var admit func(string, bool, int, int) error
+	if r.reserveWork != nil {
+		for key := range mass {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			working += storedPPRMassEntryBytes + uint64(len(key))
+		}
+		admit = func(_ string, _ bool, oldSlots, newSlots int) error {
+			if oldSlots == newSlots {
+				return nil
+			}
+			peak := working + uint64(oldSlots+newSlots)*selectionSlotBytes
+			retained := working + uint64(newSlots)*selectionSlotBytes
+			if err := chargeWorkspace(ctx, r.reserveWork, peak, retained); err != nil {
+				return err
+			}
+			heapBytes = retained - working
+			return nil
+		}
+	}
+	selected := pq.NewSelection[string, float32](topN, false, traversal.LessKey[string])
+	for key, score := range mass {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if key != seed && score > 0 {
+			if err := selected.AddAdmitted(key, float32(score), admit); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	result := traversalGraphBytes + traversalVertexBytes + uint64(len(seed))
+	if selected.Len() > 0 {
+		result += traversalRowBytes + uint64(selected.Len())*(traversalEdgeBytes+traversalVertexBytes)
+	}
+	var keys uint64
+	if r.reserveWork != nil {
+		selected.Visit(func(key string, _ float32) { keys += uint64(len(key)) })
+	}
+	if err := chargeWorkspace(ctx, r.reserveWork, working+heapBytes+result, result+keys); err != nil {
+		return nil, 0, err
+	}
+	edges := make(map[string]float32, selected.Len())
+	selected.Visit(func(key string, weight float32) { edges[key] = weight })
+	return edges, result + keys, nil
 }
 
 func positiveEdges(edges iter.Seq2[graphstore.FoldedEdge[string], error]) iter.Seq2[traversal.Edge[string], error] {
@@ -91,11 +144,52 @@ type storedPPRCache struct {
 	bytesLeft int
 }
 
-func (r *Traversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix string, visit func(uint64) error, cache *storedPPRCache) (traversal.Row[string], error) {
+const (
+	storedPPRRowShellBytes  = 128 // row and propagation closure
+	storedPPRCacheSlotBytes = 128 // key, row and cache map growth
+	storedPPRNeighborBytes  = 24  // string header and float64
+	storedPPRMassEntryBytes = 96
+)
+
+func (c storedPPRCache) retainedBytes() uint64 {
+	return uint64(maxStoredPPRBytes-c.bytesLeft) + uint64(len(c.rows))*(storedPPRRowShellBytes+storedPPRCacheSlotBytes)
+}
+
+// The current row may be live while forward-push grows the solver. Once
+// inserted into the cache it is counted there instead of as transient work.
+type storedPPRWorkspace struct {
+	cache                 storedPPRCache
+	reserve               func(peak, retained uint64) error
+	solverBytes, rowBytes uint64
+}
+
+func (w *storedPPRWorkspace) admitRow(ctx context.Context, bytes uint64) error {
+	total := w.solverBytes + w.cache.retainedBytes() + bytes
+	if err := chargeWorkspace(ctx, w.reserve, total, total); err != nil {
+		return err
+	}
+	w.rowBytes = bytes
+	return nil
+}
+
+func (w *storedPPRWorkspace) admitSolver(peak, retained uint64) error {
+	other := w.cache.retainedBytes() + w.rowBytes
+	if err := w.reserve(other+peak, other+retained); err != nil {
+		return err
+	}
+	w.solverBytes = retained
+	return nil
+}
+
+func (r *Traversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix string, visit func(uint64) error, workspace *storedPPRWorkspace) (traversal.Row[string], error) {
 	var row traversal.Row[string]
 	if err := ctx.Err(); err != nil {
 		return row, err
 	}
+	// Forward-push consumes (or declines) the previous row before reading
+	// its next tail. Nothing but the cache can still retain that row.
+	workspace.rowBytes = 0
+	cache := &workspace.cache
 	if cached, ok := cache.rows[tail]; ok {
 		return cached.Row, visit(cached.retainedOut)
 	}
@@ -111,14 +205,23 @@ func (r *Traversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix str
 	}
 
 	// Cache keys and streamed iterators must not pin a larger string owned by a key codec.
-	if len(cache.rows) < maxStoredPPRRows && len(tail) <= cache.bytesLeft {
+	canCloneTail := len(cache.rows) < maxStoredPPRRows && len(tail) <= cache.bytesLeft
+	tailBytes := 0
+	if canCloneTail {
+		tailBytes = len(tail)
+	}
+	slots := min(int(degree.Out), maxStoredPPRNeighbors)
+	bufferBytes := storedPPRNeighborBytes * slots
+	rowBytes := uint64(storedPPRRowShellBytes + tailBytes)
+	if err := workspace.admitRow(ctx, rowBytes+uint64(bufferBytes)); err != nil {
+		return row, err
+	}
+	if canCloneTail {
 		tail = strings.Clone(tail)
 	}
 	edges := positiveEdges(r.scoredOutgoing(tail, int(degree.Out), r.outgoing(ctx, tail, headPrefix)))
-	buffer := make([]traversal.Edge[string], 0, min(int(degree.Out), maxStoredPPRNeighbors))
-	// Reserve the backing array (a string header and float64 per slot).
+	buffer := make([]traversal.Edge[string], 0, slots)
 	// On overflow retain only the normalizer and stream propagation.
-	bufferBytes := 24 * cap(buffer)
 	stream := false
 	for edge, err := range edges {
 		if err != nil {
@@ -134,9 +237,13 @@ func (r *Traversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix str
 		}
 		if row.Degree > cap(buffer) || len(edge.Head) > maxStoredPPRRowBytes-bufferBytes {
 			stream, buffer, bufferBytes = true, nil, 0
+			workspace.rowBytes = rowBytes
 			continue
 		}
 		bufferBytes += len(edge.Head)
+		if err := workspace.admitRow(ctx, rowBytes+uint64(bufferBytes)); err != nil {
+			return traversal.Row[string]{}, err
+		}
 		// A custom key codec can return a substring of a larger allocation.
 		edge.Head = strings.Clone(edge.Head)
 		buffer = append(buffer, edge)
@@ -153,8 +260,18 @@ func (r *Traversal[V]) readPageRankRow(ctx context.Context, tail, headPrefix str
 		}
 	}
 	if len(cache.rows) < maxStoredPPRRows && len(tail) <= cache.bytesLeft-bufferBytes {
+		if err := workspace.admitRow(ctx, rowBytes+uint64(bufferBytes)+storedPPRCacheSlotBytes); err != nil {
+			return traversal.Row[string]{}, err
+		}
+		if cache.rows == nil {
+			cache.rows = make(map[string]storedPPRRow)
+		}
 		cache.rows[tail] = storedPPRRow{Row: row, retainedOut: degree.Out}
 		cache.bytesLeft -= len(tail) + bufferBytes
+		workspace.rowBytes = 0
+	} else if !stream {
+		// The buffered propagation closure owns only its neighbors.
+		workspace.rowBytes -= uint64(tailBytes)
 	}
 	return row, nil
 }
@@ -196,12 +313,19 @@ func (r *Traversal[V]) pageRankMass(ctx context.Context, seed, headPrefix string
 		return nil, storedPPRCache{}, err
 	}
 	// Scope these rows to this exact cut, weighting, head prefix and ACL.
-	cache := storedPPRCache{rows: make(map[string]storedPPRRow), bytesLeft: maxStoredPPRBytes}
+	workspace := storedPPRWorkspace{cache: storedPPRCache{bytesLeft: maxStoredPPRBytes}, reserve: r.reserveWork}
+	var admitSolver func(peak, retained uint64) error
+	if r.reserveWork != nil {
+		admitSolver = workspace.admitSolver
+	}
 	mass, err := traversal.PushPageRankWithWorkspace(ctx, seed, alpha, epsilon, r.budget, r.budget.MaxPushes, func(tail string, visit func(uint64) error) (traversal.Row[string], error) {
-		return r.readPageRankRow(ctx, tail, headPrefix, visit, &cache)
-	}, storedPushWorkspace(ctx, r.reserveWork))
+		return r.readPageRankRow(ctx, tail, headPrefix, visit, &workspace)
+	}, storedPushWorkspace(ctx, admitSolver))
 	if err == traversal.ErrRetainedStateLimit {
 		err = &storedTraversalBudgetError{storedTraversalVertices, r.budget.MaxPushes}
 	}
-	return mass, cache, err
+	if err != nil {
+		return nil, storedPPRCache{}, err
+	}
+	return mass, workspace.cache, nil
 }
