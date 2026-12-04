@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"iter"
 	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
@@ -16,12 +17,38 @@ import (
 func VerifyOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
+) error {
+	if build == nil || verify == nil {
+		return errors.New("graphstore: invalid ordered scratch key callbacks")
+	}
+	return WithOrderedScratchKeys(ctx, directory, width, maxKeys, func(add func([]byte) error) (bool, error) {
+		return true, build(add)
+	}, func(keys iter.Seq2[string, error]) error {
+		for key, err := range keys {
+			if err != nil {
+				return err
+			}
+			if err := verify(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// WithOrderedScratchKeys owns fixed-width scratch keys through a sealed read.
+// Build may return false to discard the keys without sealing or using them.
+// The add function and the sealed iterator are valid only in their respective
+// callbacks. Only fixed-size sort runs reside in memory, and equal keys are
+// preserved in byte order.
+func WithOrderedScratchKeys(
+	ctx context.Context, directory string, width int, maxKeys uint64,
+	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) (err error) {
 	const ordinalWidth = 8
-	const runOverhead = 13
-	if directory == "" || build == nil || verify == nil ||
+	if directory == "" || build == nil || use == nil ||
 		width <= 0 || width > math.MaxInt-ordinalWidth || uint64(width) > math.MaxUint32-ordinalWidth ||
-		maxKeys > math.MaxInt64/(uint64(width)+ordinalWidth+runOverhead) {
+		maxKeys > math.MaxInt64/(uint64(width)+ordinalWidth+rowrun.EditHeaderBytes) {
 		return errors.New("graphstore: invalid ordered scratch key limits")
 	}
 	if err := ctx.Err(); err != nil {
@@ -33,7 +60,7 @@ func VerifyOrderedScratchKeys(
 	}()
 	var count uint64
 	key := make([]byte, width+ordinalWidth)
-	if err := build(func(value []byte) error {
+	shouldSeal, err := build(func(value []byte) error {
 		if len(value) != width || count >= maxKeys {
 			return errors.New("graphstore: ordered scratch key exceeds its limits")
 		}
@@ -46,27 +73,35 @@ func VerifyOrderedScratchKeys(
 		}
 		count++
 		return nil
-	}); err != nil {
+	})
+	if err != nil || !shouldSeal {
 		return err
 	}
 	if err := sorter.Seal(); err != nil {
 		return err
 	}
-	remaining := count
-	for row, err := range sorter.Rows() {
-		if err != nil {
-			return err
+	return use(func(yield func(string, error) bool) {
+		remaining := count
+		for row, err := range sorter.Rows() {
+			if err != nil {
+				yield("", err)
+				return
+			}
+			if remaining == 0 || len(row.Key) != width+ordinalWidth || len(row.Value) != 0 || row.Deleted {
+				yield("", errors.New("graphstore: invalid sorted scratch row"))
+				return
+			}
+			if !yield(row.Key[:width], nil) {
+				return
+			}
+			remaining--
 		}
-		if remaining == 0 || len(row.Key) != width+ordinalWidth || len(row.Value) != 0 || row.Deleted {
-			return errors.New("graphstore: invalid sorted scratch row")
+		if remaining != 0 {
+			yield("", errors.New("graphstore: incomplete sorted scratch keys"))
+			return
 		}
-		if err := verify(row.Key[:width]); err != nil {
-			return err
+		if err := ctx.Err(); err != nil {
+			yield("", err)
 		}
-		remaining--
-	}
-	if remaining != 0 {
-		return errors.New("graphstore: incomplete sorted scratch keys")
-	}
-	return ctx.Err()
+	})
 }

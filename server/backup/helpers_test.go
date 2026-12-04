@@ -1,9 +1,13 @@
 package backup
 
 import (
+	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -42,6 +46,22 @@ func (d *receiptBackupStaticReadDir) ReadDir(n int) ([]os.DirEntry, error) {
 
 func (d *receiptBackupStaticReadDir) Close() error {
 	return d.closeErr
+}
+
+func (b *Backupper) graphPoints(ctx context.Context) ([]graphPoint, error) {
+	var points []graphPoint
+	err := b.scanGraphPoints(ctx, func(point graphPoint) error {
+		points = append(points, point)
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(points, func(i, j int) bool { return points[i].id > points[j].id })
+	return points, nil
 }
 
 func producerCapture(a wholeStateArchive) dataruntime.ReceiptWholeStateCapture {

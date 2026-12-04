@@ -232,6 +232,12 @@ func TestReceiptBackupDirectoryScansAreBounded(t *testing.T) {
 	if point, err := b.latestGraphPoint(t.Context()); point.id != 0 || !errors.Is(err, errReceiptBackupDirectoryLimit) {
 		t.Fatalf("latest point over directory limit = %+v, %v", point, err)
 	}
+	if stats, err := b.BackupNow(t.Context()); stats != (Stats{}) || !errors.Is(err, errReceiptBackupDirectoryLimit) {
+		t.Fatalf("finite backup over directory limit = %+v, %v", stats, err)
+	}
+	if found, err := os.ReadDir(b.cfg.Dir); err != nil || len(found) != 0 {
+		t.Fatalf("over-limit scan published files: %v, %v", found, err)
+	}
 }
 
 func TestReceiptBackupDirectoryScanReportsReadAndCloseErrors(t *testing.T) {
