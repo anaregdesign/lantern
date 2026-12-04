@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -387,7 +388,7 @@ func (p *stagedPublication) commitEdgeReset(ctx context.Context, stage *graphcac
 		return false, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
-	if !canRetainStagedGraphWAL(disposition, err) {
+	if !canRetainStagedGraphWAL(disposition, err) || errors.Is(err, graphstore.ErrInvalidRow) {
 		return false, rpcErr
 	}
 	owners := stage.RetainForRepair()
@@ -597,17 +598,20 @@ func pendingEffectPreservesEndpointKeys(op mutationlog.MutationOp, endpoints map
 	if endpoints == nil {
 		return false
 	}
+	touchesEndpoint := func(key string) bool {
+		_, touched := endpoints[key]
+		return touched
+	}
 	if owner := ownedVertexEffect(op); owner != nil {
 		return !slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
-			_, touched := endpoints[item.key]
-			return touched
+			return touchesEndpoint(item.key)
 		})
 	}
 	switch effect := op.(type) {
 	case *graphDeleteEffectEnvelope:
 		return effect != nil && (effect.contributionRows != nil || effect.ownedReset != nil)
 	case *graphPutEffectEnvelope:
-		return effect != nil && effect.ownedReset != nil
+		return effect != nil && effect.ownedReset != nil && !effect.writesImplicitVertex(touchesEndpoint)
 	default:
 		return false
 	}
@@ -860,7 +864,14 @@ func (s *Executor) overlapsPendingVertexEndpoints(endpoints map[string]struct{})
 	if len(endpoints) == 0 {
 		return false
 	}
+	touchesEndpoint := func(key string) bool {
+		_, found := endpoints[key]
+		return found
+	}
 	return s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		if put, ok := op.(*graphPutEffectEnvelope); ok && put.writesImplicitVertex(touchesEndpoint) {
+			return true
+		}
 		m, ok := graphMutationFromLog(op)
 		if !ok {
 			return false
@@ -884,10 +895,7 @@ func (s *Executor) overlapsPendingVertexEndpoints(endpoints map[string]struct{})
 		case *graphDeleteEffectEnvelope:
 			keys = graphOnlyDeleteStorageKeys(keys, effect)
 		}
-		return slices.ContainsFunc(keys.Vertices, func(key string) bool {
-			_, found := endpoints[key]
-			return found
-		})
+		return slices.ContainsFunc(keys.Vertices, touchesEndpoint)
 	})
 }
 
@@ -935,12 +943,15 @@ func (s *Executor) checkPendingGraphFirstEdgeKeys(keys graphcache.StorageKeys[st
 		if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows != nil {
 			return !pointDelete && effect.contributionRows.TouchesEdges(matchEdge)
 		}
-		if put, ok := op.(*graphPutEffectEnvelope); ok && put != nil && !pointDelete && !keys.SkipImplicitVertices &&
-			put.ownedReset.TouchesProtectedEndpoints(func(key string) bool {
+		if put, ok := op.(*graphPutEffectEnvelope); ok && put != nil {
+			touchesEndpoint := func(key string) bool {
 				_, found := endpoints[key]
 				return found
-			}) {
-			return true
+			}
+			if put.writesImplicitVertex(touchesEndpoint) ||
+				!pointDelete && !keys.SkipImplicitVertices && put.ownedReset.TouchesProtectedEndpoints(touchesEndpoint) {
+				return true
+			}
 		}
 		prior, ok := pendingGraphFirstEdgeKeys(op, pointDelete)
 		if !ok {
@@ -1009,19 +1020,19 @@ func pendingGraphFirstEdgeKeys(op mutationlog.MutationOp, incomingPointDelete bo
 	return graphcache.StorageKeys[string]{}, false
 }
 
-// Ordinary effects can share a Receipt-enabled runtime with a retained live
-// Reset. Preserve its exact accepted buckets and the original Vertex proof.
+// Ordinary effects can share a Receipt-enabled runtime with a retained Put.
+// Preserve its accepted buckets, endpoint writes and original Vertex proof.
 func (s *Executor) checkPendingReceiptResetOverlap(keys graphcache.StorageKeys[string]) error {
 	edges := make(map[graphcache.EdgeKey[string]]struct{}, len(keys.Edges))
-	vertices := make(map[string]struct{}, len(keys.Vertices))
+	// The value records whether the incoming effect can also write the Vertex.
+	endpoints := make(map[string]bool, len(keys.Vertices)+2*len(keys.Edges))
 	for _, key := range keys.Vertices {
-		vertices[key] = struct{}{}
+		endpoints[key] = true
 	}
 	for _, key := range keys.Edges {
 		edges[key] = struct{}{}
-		if !keys.SkipImplicitVertices {
-			vertices[key.Tail], vertices[key.Head] = struct{}{}, struct{}{}
-		}
+		endpoints[key.Tail] = endpoints[key.Tail] || !keys.SkipImplicitVertices
+		endpoints[key.Head] = endpoints[key.Head] || !keys.SkipImplicitVertices
 	}
 	if s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
 		put, ok := op.(*graphPutEffectEnvelope)
@@ -1031,9 +1042,11 @@ func (s *Executor) checkPendingReceiptResetOverlap(keys graphcache.StorageKeys[s
 		return put.ownedReset.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
 			_, found := edges[key]
 			return found
-		}) || put.ownedReset.TouchesProtectedEndpoints(func(key string) bool {
-			_, found := vertices[key]
+		}) || put.writesImplicitVertex(func(key string) bool {
+			_, found := endpoints[key]
 			return found
+		}) || put.ownedReset.TouchesProtectedEndpoints(func(key string) bool {
+			return endpoints[key]
 		})
 	}) {
 		return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)

@@ -177,3 +177,120 @@ func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existi
 	t.Cleanup(func() { _ = reopened.Close() })
 	check(reopened, [2]bool{true, true})
 }
+
+func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
+	for _, name := range []string{"selected before copy", "repair after copy"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.MarkSourceOrder(w, g)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			cache := graphcache.NewGraphCacheWithStaging[string, string](time.Hour)
+			cache.RetainDanglingEdgeHistory()
+			if err := cache.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return cache.RestoreReceiptStorageWithConnectedOmission(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(cache.CertifyStorageVertexTombstones(ctx), cache.CertifyStorageContributionTombstones(ctx),
+				cache.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			prior, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := prior.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			key := graphcache.EdgeKey[string]{Tail: "tail", Head: "head"}
+			stamp := hlc.Timestamp{WallNs: 2, NodeID: hlc.NodeID{1}}
+			stage, err := cache.BeginStoredLocalEdgePuts(ctx, []graphcache.EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 7}}, stamp, nil)
+			if err != nil || stage == nil || stage.Result()[0] != graphcache.PutOutcomeAppliedAndLive {
+				t.Fatalf("prepare Edge Put = %v, %v", stage, err)
+			}
+			defer stage.Abort()
+			expected := cache.AppliedTombstoneWitnesses()
+			write := func(writer graphcache.StorageRowWriter[string, string], refuse error) (graphstore.TombstoneWitnesses, error) {
+				return db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := writer.StoreRows(ctx, rows, snap, w, g, graphcache.StorageKeys[string]{}); err != nil {
+						return err
+					}
+					return refuse
+				}, nil, expected)
+			}
+			var refusal error
+			if name == "repair after copy" {
+				refusal = errors.New("definitely refused Edge Put")
+			}
+			published, err := write(stage, refusal)
+			if !errors.Is(err, refusal) {
+				t.Fatalf("initial Edge Put = %v, want %v", err, refusal)
+			}
+			var retained graphcache.StoredEdgeResetBatch[string, string]
+			if refusal != nil {
+				retained = stage.RetainForRepair()
+				stage.Commit()
+			}
+			if err := graphstore.ReplaceRowsForOwnerTest(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if view.Generation == prior.Generation || view.Lineage() != prior.Lineage() {
+					t.Fatalf("physical copy kept generation or changed lineage, got %d/%d, prior %d/%d", view.Generation, view.Lineage(), prior.Generation, prior.Lineage())
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if refusal != nil {
+				published, err = write(retained, nil)
+				if err != nil {
+					t.Fatalf("repair Edge Put after copy: %v", err)
+				}
+				err = cache.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, retained)
+			} else {
+				err = stage.StorageEdgeResetsPublished(expected.Edge, published.Edge)
+				if err == nil {
+					stage.Commit()
+				}
+			}
+			if err != nil || cache.StorageError() != nil {
+				t.Fatalf("acknowledge Edge Put after copy: %v, storage fault %v", err, cache.StorageError())
+			}
+			if weight, live := cache.GetWeight(key.Tail, key.Head); weight != 7 || !live {
+				t.Fatalf("selected Edge Put = %g/%t, want 7/live", weight, live)
+			}
+			for _, endpoint := range []string{key.Tail, key.Head} {
+				if _, found, err := rows.GetVertex(prior.Snapshot, prior.Generation, endpoint); found || err != nil {
+					t.Fatalf("old cut gained implicit Vertex %q: %t/%v", endpoint, found, err)
+				}
+				if value, found := cache.GetVertex(endpoint); !found || value != "" {
+					t.Fatalf("implicit Vertex %q = %q/%t", endpoint, value, found)
+				}
+			}
+		})
+	}
+}

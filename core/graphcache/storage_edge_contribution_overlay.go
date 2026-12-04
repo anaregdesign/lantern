@@ -19,7 +19,8 @@ type ordinaryStoredAppendEdit struct {
 }
 
 func (r *pendingStoredEdgeReader[S, T]) allowsAbsentBase() bool {
-	return r.created || r.ordinaryEdit != nil && r.ordinaryEdit.retiredBase != nil
+	return r.created || r.resetPending && r.reset != nil && !r.reset.before.present ||
+		r.ordinaryEdit != nil && r.ordinaryEdit.retiredBase != nil
 }
 
 func (r *pendingStoredEdgeReader[S, T]) allowsAbsentPreimage(id graphstore.SourceID) bool {

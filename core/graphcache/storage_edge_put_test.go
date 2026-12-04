@@ -430,9 +430,6 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 			t.Fatalf("refused batch changed causal usage to %d", got)
 		}
 	}
-	if owners, outcomes, err := admit([]EdgeItem[string]{pending[0], pending[0]}, allowed); err != nil || owners != nil || outcomes != nil {
-		t.Fatalf("repeated Edge acquired typed owner = %v/%v/%v", owners, outcomes, err)
-	}
 	var capErr *CausalMetadataCapacityError
 	if local {
 		denied := &WriteAdmission{RequireLiveEndpoints: true}
@@ -450,9 +447,13 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 		// A local budget must not change the outcome of an accepted peer WAL.
 		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
 		tx, err := graph.BeginStoredPeerEdgePuts(ctx, pending, headers[1].HLC)
-		if err != nil || tx != nil {
-			tx.Abort()
-			t.Fatalf("equal-HLC peer Put bypassed existing replay rules: %v/%v", tx, err)
+		if err != nil || tx == nil {
+			t.Fatalf("equal-HLC peer Put failed to stage: %v/%v", tx, err)
+		}
+		outcomes := tx.Result()
+		tx.Abort()
+		if want := []PutOutcome{PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeExpired}; !slices.Equal(outcomes, want) {
+			t.Fatalf("equal-HLC peer Put outcomes = %v, want %v", outcomes, want)
 		}
 	}
 	checkUnchanged()

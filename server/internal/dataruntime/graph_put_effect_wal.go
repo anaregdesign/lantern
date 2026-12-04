@@ -48,6 +48,10 @@ func (e *graphPutEffectEnvelope) GraphMutation() *pb.Mutation {
 	return e.Mutation
 }
 
+func (e *graphPutEffectEnvelope) writesImplicitVertex(match func(string) bool) bool {
+	return e != nil && e.ownedReset.TouchesWrittenEndpoints(match)
+}
+
 // newGraphPutEffectEnvelope consumes outcomes returned from GraphCache's final
 // HLC application lock in non-nil wire-slot order. Replication apply compacts
 // nil plural slots before calling GraphCache; this constructor maps the compact

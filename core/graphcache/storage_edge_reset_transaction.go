@@ -12,7 +12,7 @@ import (
 // changed before the write. The caller must abort rather than retain it.
 var ErrStoredEdgeResetPreimage = errors.New("graphcache: stored Edge reset preimage changed")
 
-// EdgeResetTransaction holds the typed effects for distinct existing Edges.
+// EdgeResetTransaction holds the final effects of an ordered Put batch.
 // It keeps a bounded plan while StoreRows streams the committed Sources.
 // The caller owns the serving publication cut until Commit or Abort.
 type EdgeResetTransaction[S comparable, T any] struct {
@@ -56,15 +56,7 @@ func (tx *EdgeResetTransaction[S, T]) StoreRows(
 // selection and acknowledges only the reset and floor edits in this batch.
 func (tx *EdgeResetTransaction[S, T]) StorageEdgeResetsPublished(previous, published graphstore.EdgeTombstoneWitness) error {
 	tx.apply(true)
-	if err := tx.cache.storageEdgeResetsPublishedLocked(previous, published, tx.owners); err != nil {
-		return err
-	}
-	for _, owner := range tx.owners {
-		if err := owner.storagePublishedLocked(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tx.cache.finishStorageEdgeResetsLocked(previous, published, tx.owners)
 }
 
 // RetainForRepair installs the admitted effects after a definite WAL refusal.
@@ -77,6 +69,9 @@ func (tx *EdgeResetTransaction[S, T]) RetainForRepair() StoredEdgeResetBatch[S, 
 func (tx *EdgeResetTransaction[S, T]) apply(selected bool) {
 	if tx.closed || tx.applied {
 		panic("graphcache: prepared Edge reset applied in invalid state")
+	}
+	if len(tx.owners) != 0 && tx.owners[0].putEndpoints != nil {
+		tx.owners[0].putEndpoints.applyLocked(selected)
 	}
 	for _, plan := range tx.plans {
 		tx.cache.applyStoredEdgeResetPlan(plan, selected)

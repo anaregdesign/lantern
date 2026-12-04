@@ -349,6 +349,9 @@ func (s *Executor) prefixDeletePendingScope(ctx context.Context, prefix string) 
 		}
 		switch op := effect.(type) {
 		case *graphPutEffectEnvelope:
+			if op.writesImplicitVertex(admitted) {
+				return true
+			}
 			keys, err = graphOnlyPutStorageKeys(keys, op)
 			if err != nil {
 				return true

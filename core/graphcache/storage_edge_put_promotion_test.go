@@ -12,6 +12,15 @@ import (
 )
 
 func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
+	testStoredPutOwnsOnlyItsCertifiedEdges(t, false)
+}
+
+func TestStagedPutPublishesOnlyItsCertifiedEdges(t *testing.T) {
+	testStoredPutOwnsOnlyItsCertifiedEdges(t, true)
+}
+
+func testStoredPutOwnsOnlyItsCertifiedEdges(t *testing.T, staged bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -101,7 +110,13 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	}
 	denied := &WriteAdmission{RequireLiveEndpoints: true}
 	denied.DenyReduction(4, len(items))
-	if _, _, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, protected, stamp(5), denied, true); !errors.Is(err, ErrLifecycleEffectDenied) {
+	if staged {
+		tx, err := graph.BeginStoredLocalEdgePuts(ctx, protected, stamp(5), denied)
+		tx.Abort()
+		if !errors.Is(err, ErrLifecycleEffectDenied) {
+			t.Fatalf("protected lifecycle refusal = %v", err)
+		}
+	} else if _, _, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, protected, stamp(5), denied, true); !errors.Is(err, ErrLifecycleEffectDenied) {
 		t.Fatalf("protected lifecycle refusal = %v", err)
 	}
 	if graph.EdgeCount() != 5 || graph.storage.unprojectedEdgeCount != 5 ||
@@ -111,39 +126,75 @@ func TestGraphFirstPutPromotesOnlyItsCertifiedEdges(t *testing.T) {
 	}
 
 	now = endpoint.Expiration
-	if tx, err := graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{items[3]}, stamp(5), nil); err != nil || tx != nil {
-		tx.Abort()
-		t.Fatalf("implicit endpoint write did not use the ordinary owner: %v/%v", tx, err)
+	var tx *EdgeResetTransaction[string, string]
+	var outcomes []PutOutcome
+	var effects EdgePutStorageEffects[string]
+	checkPrepared := func() {
+		t.Helper()
+		if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != 5 ||
+			graph.vertexHLC[retained.Head] != (hlc.Timestamp{}) || graph.vertices.HasAt(retained.Head, now) {
+			t.Fatal("preparing the Put changed Edge occupancy or revived the endpoint before selection")
+		}
 	}
-	outcomes, effects, err := graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, stamp(5), nil, true)
+	if staged {
+		tx, err = graph.BeginStoredLocalEdgePuts(ctx, items, stamp(5), nil)
+		if err != nil || tx == nil {
+			t.Fatalf("prepare ordered Put = %v/%v", tx, err)
+		}
+		defer tx.Abort()
+		outcomes = tx.Result()
+		if len(tx.owners) != 5 {
+			t.Fatalf("prepared Put had %d owners, want 5 distinct accepted Edges", len(tx.owners))
+		}
+		checkPrepared()
+	} else {
+		outcomes, effects, err = graph.PutEdgesCapturingStorageEffectsOnCleanCut(ctx, items, stamp(5), nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if graph.EdgeCount() != 5 || graph.storage.unprojectedEdgeCount != 2 ||
+			graph.edges.bucket(retained.Tail, retained.Head) == nil || graph.edges.bucket(created.Tail, created.Head) == nil ||
+			graph.edges.bucket(terminal.Tail, terminal.Head) != nil || graph.edges.bucket(superseded.Tail, superseded.Head) != nil ||
+			graph.edges.bucket(untouched.Tail, untouched.Head) != nil || graph.edges.bucket(recreated.Tail, recreated.Head) == nil {
+			t.Fatal("the pending Put did not move only its accepted Edge occupancy")
+		}
+		revived := effects.EndpointRevivals[retained.Head]
+		if revived.stamp != endpoint.HLC || !revived.expiration.IsZero() {
+			t.Fatalf("implicit revival lost the original endpoint clock: %+v", revived)
+		}
+	}
 	want := []PutOutcome{
 		PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeSuperseded, PutOutcomeAppliedAndLive, PutOutcomeExpired,
 		PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeExpired,
 	}
-	if err != nil || !slices.Equal(outcomes, want) {
-		t.Fatalf("ordinary mixed Put = %v/%v, want %v", outcomes, err, want)
-	}
-	if graph.EdgeCount() != 5 || graph.storage.unprojectedEdgeCount != 2 ||
-		graph.edges.bucket(retained.Tail, retained.Head) == nil || graph.edges.bucket(created.Tail, created.Head) == nil ||
-		graph.edges.bucket(terminal.Tail, terminal.Head) != nil || graph.edges.bucket(superseded.Tail, superseded.Head) != nil ||
-		graph.edges.bucket(untouched.Tail, untouched.Head) != nil || graph.edges.bucket(recreated.Tail, recreated.Head) == nil {
-		t.Fatal("the pending Put did not move only its accepted Edge occupancy")
-	}
-	revived := effects.EndpointRevivals[retained.Head]
-	if revived.stamp != endpoint.HLC || !revived.expiration.IsZero() {
-		t.Fatalf("implicit revival lost the original endpoint clock: %+v", revived)
+	if !slices.Equal(outcomes, want) {
+		t.Fatalf("ordered Put = %v, want %v", outcomes, want)
 	}
 	keys := StorageKeys[string]{Edges: []EdgeKey[string]{retained, created, terminal, recreated, bornExpired}, EdgeRemovals: effects.Removals}
+	var writer StorageRowWriter[string, string] = graph
+	if staged {
+		writer = tx
+	}
 	write := func(refuse error) error {
 		expected := graph.AppliedTombstoneWitnesses()
 		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-			if err := graph.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+			if err := writer.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
 				return err
 			}
 			return refuse
 		}, nil, expected)
+		if staged {
+			checkPrepared()
+		}
 		if err != nil {
 			return err
+		}
+		if staged {
+			if err := tx.StorageEdgeResetsPublished(expected.Edge, published.Edge); err != nil {
+				return err
+			}
+			tx.Commit()
+			return nil
 		}
 		graph.StorageEdgeEndpointRevivalsPublished(keys, effects.EndpointRevivals)
 		return graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys)

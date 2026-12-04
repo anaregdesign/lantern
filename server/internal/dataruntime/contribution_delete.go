@@ -150,6 +150,9 @@ func pendingGraphEffectTouchesKeys(op mutationlog.MutationOp, touchesVertex func
 	case *graphAddEffectEnvelope:
 		keys = graphOnlyAddStorageKeys(keys, effect)
 	case *graphPutEffectEnvelope:
+		if touchesVertex != nil && effect.writesImplicitVertex(touchesVertex) {
+			return true
+		}
 		keys, err = graphOnlyPutStorageKeys(keys, effect)
 		if err != nil {
 			return true

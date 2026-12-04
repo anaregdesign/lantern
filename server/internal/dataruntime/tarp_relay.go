@@ -249,8 +249,8 @@ func (r *tarpRelay) writeWithApplyWindow(
 	// A selected absence can remove Search documents and still contributes to
 	// the journal. It cannot introduce a document that requires admission.
 	_, appliedVertexAbsence := staged.(*graphcache.StoredVertexAbsence[string, *pb.Vertex])
-	// Both reset writers own only Edge and Source rows. Keep journal
-	// tracking, without borrowing the Search admission view for these writes.
+	// Ordinary Edge Put and repair keep Search journal tracking. Their
+	// implicit Vertex effects use the existing journal or rebuild boundary.
 	stagedSearchAdmission := staged != nil && contributionDelete == nil && !appliedVertexAbsence && addOwner == nil && resetOwner == nil && stagedReset == nil
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
@@ -530,7 +530,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, &tarp.OpError{Operation: "acknowledge Edge Add publication", Outcome: tarp.Committed, Err: ackErr}
 			}
 		case resetOwner != nil || stagedReset != nil:
-			// The Edge acknowledgement below settles only the reset's rows.
+			// The reset acknowledgement settles its exact Edge and endpoint rows.
 		case vertexWrite != nil:
 			owner := vertexWrite.owner
 			if owner.absence != nil {
@@ -582,7 +582,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 		case stagedReset != nil:
 			err = stagedReset.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge)
 		case resetOwner != nil:
-			err = r.graph.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge, resetOwner)
+			err = r.graph.StorageRetainedEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge, resetOwner)
 		case contributionDelete != nil:
 			err = r.graph.StorageContributionEdgeFloorsPublished(expectedD4.Edge, publishedD4.Edge, contributionDelete)
 		default:
@@ -590,9 +590,6 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		if err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Edge tombstone publication", Outcome: tarp.Committed, Err: err}
-		}
-		if resetOwner != nil {
-			resetOwner.StoragePublished()
 		}
 		contributionKeys := keys.Contributions
 		if tx, ok := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {
