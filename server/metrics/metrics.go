@@ -282,7 +282,7 @@ type DomainMetrics struct {
 	sample                   Sampler
 	mlogSample               MutationLogSampler
 	mlogStorageSample        func() uint64
-	mlogRetiredRowsSample    func() (uint64, error)
+	mlogRetiredRowsSample    func(context.Context) (uint64, error)
 	originSample             OriginStatesSampler
 	searchIndexSample        SearchIndexSampler
 	vertexHLCSample          VertexHLCSampler
@@ -1423,7 +1423,7 @@ func (m *DomainMetrics) BindMutationLogStorageSampler(s func() uint64) {
 
 // BindMutationLogRetiredRowsSampler installs the selected relay's pending row
 // sampler before Run. A failed sample leaves the last successful count intact.
-func (m *DomainMetrics) BindMutationLogRetiredRowsSampler(s func() (uint64, error)) {
+func (m *DomainMetrics) BindMutationLogRetiredRowsSampler(s func(context.Context) (uint64, error)) {
 	m.mlogRetiredRowsSample = s
 }
 
@@ -1494,20 +1494,20 @@ func (m *DomainMetrics) Run(ctx context.Context) {
 		return
 	}
 	// Take an immediate sample so /metrics has live values before the first tick.
-	m.tick()
+	m.tick(ctx)
 	t := time.NewTicker(m.sampleInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-t.C:
-			m.tick()
+			m.tick(ctx)
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-func (m *DomainMetrics) tick() {
+func (m *DomainMetrics) tick(ctx context.Context) {
 	if m.sample != nil {
 		v, e := m.sample()
 		m.vertices.Set(float64(v))
@@ -1536,7 +1536,7 @@ func (m *DomainMetrics) tick() {
 		m.mutationLogStorage.Set(float64(m.mlogStorageSample()))
 	}
 	if m.mlogRetiredRowsSample != nil {
-		if rows, err := m.mlogRetiredRowsSample(); err == nil {
+		if rows, err := m.mlogRetiredRowsSample(ctx); err == nil {
 			m.mutationLogRetiredRows.set(rows)
 		}
 	}

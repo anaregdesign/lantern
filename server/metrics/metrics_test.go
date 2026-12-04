@@ -56,7 +56,7 @@ func TestDomainMetrics_CausalMetadataBudget(t *testing.T) {
 		OldestVertexRetentionDeadline: deadline,
 	}
 	m.BindCausalMetadataSampler(func() CausalMetadataSample { return sample })
-	m.tick()
+	m.tick(t.Context())
 
 	for _, check := range []struct {
 		collector prometheus.Collector
@@ -89,12 +89,12 @@ func TestDomainMetrics_CausalMetadataBudget(t *testing.T) {
 	// Cumulative sources advance counters by delta; a lower sample is treated
 	// as a sampler reset and added from zero without counter rollback.
 	sample.VertexRejected = 8
-	m.tick()
+	m.tick(t.Context())
 	if got := testutil.ToFloat64(m.causalMetadataRejected.WithLabelValues("vertex")); got != 8 {
 		t.Errorf("vertex rejected after cumulative increase = %v, want 8", got)
 	}
 	sample.VertexRejected = 2
-	m.tick()
+	m.tick(t.Context())
 	if got := testutil.ToFloat64(m.causalMetadataRejected.WithLabelValues("vertex")); got != 10 {
 		t.Errorf("vertex rejected after sampler reset = %v, want monotonic 10", got)
 	}
@@ -109,7 +109,7 @@ func TestDomainMetrics_ReceiptStore(t *testing.T) {
 		NoLongerProvableLookups: 5,
 	}
 	m.BindReceiptSampler(func() ReceiptSample { return sample })
-	m.tick()
+	m.tick(t.Context())
 
 	for _, check := range []struct {
 		collector prometheus.Collector
@@ -131,12 +131,12 @@ func TestDomainMetrics_ReceiptStore(t *testing.T) {
 	sample.LocalAdmissionRejects = 8
 	sample.ReplicationCapacityStalls = 9
 	sample.NoLongerProvableLookups = 10
-	m.tick()
+	m.tick(t.Context())
 	sample.LocalAdmissionRejects = 1
 	sample.ReplicationCapacityStalls = 2
 	sample.NoLongerProvableLookups = 3
 	sample.OldestDeadlineMillis = 0
-	m.tick()
+	m.tick(t.Context())
 	if got := testutil.ToFloat64(m.receiptLocalAdmissionRejects); got != 9 {
 		t.Errorf("local admission rejects after reset = %v, want 9", got)
 	}
@@ -157,7 +157,7 @@ func TestDomainMetrics_ExposesLanternFamilies(t *testing.T) {
 	m.BindSampler(func() (int, int) { return 12, 34 })
 
 	// Drive one tick directly so gauges have values without spinning up Run.
-	m.tick()
+	m.tick(t.Context())
 	m.OnExpire("vertex", 2)
 	m.OnExpire("edge", 5)
 	m.OnExpire("dangling_edge", 1)
@@ -541,7 +541,7 @@ func TestDomainMetrics_VertexHLCHighWaterGauge(t *testing.T) {
 	m.BindVertexHLCSampler(func() int { return 7 })
 	m.BindVertexHLCHighWaterSampler(func() int { return 240_000 })
 	m.BindCausalBarrierSampler(func() (int, int) { return 11, 13 })
-	m.tick()
+	m.tick(t.Context())
 
 	mfs, err := reg.Gather()
 	if err != nil {
@@ -582,7 +582,7 @@ func TestDomainMetrics_SearchIndexCapacityGauges(t *testing.T) {
 	m.BindSearchIndexSampler(func() search.IndexMemoryStats {
 		return search.IndexMemoryStats{Documents: 2, PhysicalDocuments: 4, ExpiredDocuments: 2, ExpirationQueueEntries: 2, ExpirationPurged: 8, LastExpirationPurge: 15 * time.Millisecond, LiveTerms: 3, RetainedTermSlots: 5, RetainedOrdinals: 4, Postings: 7, PositionEntries: 11, EstimatedLiveBytes: 100, EstimatedRetainedBytes: 140, RebuildCount: 6, LastRebuildDuration: 25 * time.Millisecond, Health: search.IndexHealthy}
 	})
-	m.tick()
+	m.tick(t.Context())
 	checks := []struct {
 		gauge prometheus.Gauge
 		want  float64
@@ -660,8 +660,11 @@ func TestDomainMetrics_MutationLogRetiredRowsUsesLastSuccessfulSample(t *testing
 	var rows uint64
 	sampleErr := context.Canceled
 	samples := 0
-	m.BindMutationLogRetiredRowsSampler(func() (uint64, error) {
+	m.BindMutationLogRetiredRowsSampler(func(ctx context.Context) (uint64, error) {
 		samples++
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		return rows, sampleErr
 	})
 	check := func(want float64, present bool, wantSamples int) {
@@ -683,16 +686,17 @@ func TestDomainMetrics_MutationLogRetiredRowsUsesLastSuccessfulSample(t *testing
 			t.Fatal("retired rows gauge missing after a successful sample")
 		}
 	}
-	m.tick()
+	m.tick(t.Context())
 	check(0, false, 1)
 	rows, sampleErr = 9, nil
-	m.tick()
+	m.tick(t.Context())
 	check(9, true, 2)
-	rows, sampleErr = 0, context.Canceled
-	m.tick()
+	rows = 0
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	m.tick(canceled)
 	check(9, true, 3)
-	sampleErr = nil
-	m.tick()
+	m.tick(t.Context())
 	check(0, true, 4)
 }
 
@@ -720,7 +724,7 @@ func TestDomainMetrics_ReplicationObservabilityFamilies(t *testing.T) {
 	m.BindMutationLogStorageSampler(func() uint64 { return 95_234 })
 	m.BindOriginStatesSampler(func() int { return 3 })
 	m.BindOriginRecoveryScratchSampler(func() uint64 { return 336 })
-	m.tick()
+	m.tick(t.Context())
 
 	mfs, err := reg.Gather()
 	if err != nil {
@@ -827,19 +831,19 @@ func TestDomainMetrics_MutationLogEvictedMonotonic(t *testing.T) {
 	m.BindMutationLogSampler(func() (int, int, uint64) { return 1, 10, evicted })
 
 	evicted = 5
-	m.tick()
+	m.tick(t.Context())
 	if got := testutil.ToFloat64(m.mutationLogEvicted); got != 5 {
 		t.Errorf("after first tick (5): counter = %v, want 5", got)
 	}
 
 	evicted = 12 // +7 since last sample
-	m.tick()
+	m.tick(t.Context())
 	if got := testutil.ToFloat64(m.mutationLogEvicted); got != 12 {
 		t.Errorf("after second tick (12): counter = %v, want 12", got)
 	}
 
 	evicted = 3 // sampler reset; treat as a fresh +3
-	m.tick()
+	m.tick(t.Context())
 	if got := testutil.ToFloat64(m.mutationLogEvicted); got != 15 {
 		t.Errorf("after reset+3: counter = %v, want 15 (12+3)", got)
 	}
