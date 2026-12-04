@@ -67,6 +67,7 @@ func (r *SecurityRuntime) dataHTTPHandler(svc *dataruntime.Executor, ingress *pu
 func usesStoredReadMaterialization(procedure string) bool {
 	switch procedure {
 	case graphv1connect.LanternServiceGetVertexProcedure, graphv1connect.LanternServiceGetVerticesProcedure,
+		graphv1connect.LanternServiceGetEdgeProcedure, graphv1connect.LanternServiceGetEdgesProcedure,
 		graphv1connect.LanternServiceScanVerticesProcedure, graphv1connect.LanternServiceScanVertexKeysProcedure,
 		graphv1connect.LanternServiceScanEdgesProcedure, graphv1connect.LanternServiceSearchVerticesProcedure,
 		graphv1connect.LanternServiceIlluminateProcedure:

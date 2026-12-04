@@ -24,11 +24,54 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 func newTestService(t *testing.T) *Executor {
 	t.Helper()
 	return NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](time.Minute))
+}
+
+func TestStoredGetEdgesReservesBeforePlanAndPin(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	public := executor.Public()
+	head := strings.Repeat("h", 4<<10)
+	edge := &pb.Edge{Tail: "tail", Head: head, Weight: 2}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge}); err != nil {
+		t.Fatal(err)
+	}
+	found := &pb.EdgeKey{Tail: edge.Tail, Head: head}
+	absent := &pb.EdgeKey{Tail: edge.Tail, Head: "absent"}
+	request := &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{found, absent, found}}
+	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("test Edge result reservation"))
+	calls := 0
+	admit := func(bytes uint64) error {
+		calls++
+		if bytes <= uint64(len(head)) {
+			t.Fatalf("fold workspace was not reserved: %d", bytes)
+		}
+		if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+			t.Fatalf("reservation acquired after a GraphStore pin: %d", pins)
+		}
+		if calls < 3 {
+			return refused
+		}
+		return nil
+	}
+	charged := rpcwire.WithResponseMaterialization(ctx, admit)
+	if response, err := public.GetEdges(charged, request); response != nil || !errors.Is(err, refused) {
+		t.Fatalf("batch bypassed reservation: %v/%v", response, err)
+	}
+	if response, err := public.GetEdge(charged, &pb.GetEdgeRequest{Tail: "tail", Head: head}); response != nil || !errors.Is(err, refused) {
+		t.Fatalf("singular facade bypassed reservation: %v/%v", response, err)
+	}
+	response, err := public.GetEdges(charged, request)
+	if err != nil || len(response.GetEdges()) != 2 || len(response.GetMissing()) != 1 ||
+		!proto.Equal(response.GetEdges()[0], edge) || !proto.Equal(response.GetEdges()[1], edge) ||
+		!proto.Equal(response.GetMissing()[0], absent) || calls != 3 {
+		t.Fatalf("admitted batch edges=%d missing=%d calls=%d: %v", len(response.GetEdges()), len(response.GetMissing()), calls, err)
+	}
 }
 
 type shortDeleteBackend struct{ Backend }

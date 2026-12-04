@@ -1330,6 +1330,22 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 	}
 	in := request.GetEdges()
 	s.metrics.OnBatch("GetEdges", len(in))
+	if reserve := rpcwire.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
+		// Edge bodies retain request key strings. The indexed result,
+		// distinct-pair plan, response shells and mapped copies grow by
+		// position. One ordered fold owns the encoded endpoint and
+		// Source keys at a time, including tuple escaping and seeks.
+		var longestPair uint64
+		for _, key := range in {
+			longestPair = max(longestPair, uint64(len(key.GetTail()))+uint64(len(key.GetHead())))
+		}
+		const edgePositionBytes = 1 << 10
+		const foldKeyCopies = 12
+		charge := edgePositionBytes*(1+uint64(len(in))) + foldKeyCopies*longestPair
+		if err := s.captureGraphStorage(func() error { return reserve(charge) }); err != nil {
+			return nil, err
+		}
+	}
 	keys := make([]coregraph.EdgeKey[string], len(in))
 	for i, key := range in {
 		keys[i] = coregraph.EdgeKey[string]{Tail: key.GetTail(), Head: key.GetHead()}
