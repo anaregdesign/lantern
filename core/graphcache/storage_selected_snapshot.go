@@ -195,7 +195,7 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 	}
 	partition := base.edgePartition
 	receiptPartition := partition != nil && mode == restoreStorageDefault
-	if mode == restoreStorageDefault && !receiptPartition {
+	if mode == restoreStorageDefault && (!receiptPartition || !c.storage.receiptVertexHeaders) {
 		omission &^= restoreStorageOmitFiniteConnected
 	}
 	if partition != nil || c.storage.settledEdgeHeaderLineage != 0 {
