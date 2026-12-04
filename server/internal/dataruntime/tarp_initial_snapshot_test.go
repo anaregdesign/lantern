@@ -1093,6 +1093,135 @@ func openDurableD3SnapshotTestRuntime(t *testing.T, dir string, node byte) *Serv
 	return runtime
 }
 
+func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
+	ctx := t.Context()
+	donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	path := t.TempDir()
+	receiver := openDurableD3SnapshotTestRuntime(t, path, 2)
+	public := receiver.Executor().Public()
+	expiration := timestamppb.New(time.Now().Add(time.Hour))
+	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "tail", Value: &pb.Vertex_String_{String_: "receiver"}, Expiration: expiration,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	wantEdge := &pb.Edge{Tail: "tail", Head: "head", Weight: 3}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: wantEdge}); err != nil {
+		t.Fatal(err)
+	}
+	if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("receiver does not have certified durable topology")
+	}
+	old, err := receiver.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+
+	sink := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.frames) != 2 || sink.frames[0].GetHeader() == nil || sink.frames[1].GetFooter() == nil {
+		t.Fatalf("expected only a header and footer from empty donor, got %d frames", len(sink.frames))
+	}
+	origin := hlc.NodeID{3}
+	stamp := hlc.Timestamp{WallNs: time.Now().UnixNano(), NodeID: origin}
+	header := sink.frames[0].GetHeader()
+	header.CutoffHlc = prototime.EncodeHLC(stamp)
+	header.CutoffSeqPerOrigin = map[string]uint64{hex.EncodeToString(origin[:]): 7}
+	sink.frames[1].GetFooter().OriginCount = 1
+	scratch := t.TempDir()
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	probe := &initialSnapshotTargetProbe{Executor: receiver.Executor()}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver.Executor(), receiver.graph, probe,
+		replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+	if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{}) {
+		t.Fatalf("empty donor over populated cut: installed=%t, graph=%+v, err=%v", probe.installed, result.Graph, err)
+	}
+	if err := receiver.GraphStore().WithReadView(func(selected *graphstore.ReadView) error {
+		same, err := selected.Rows().EqualGraph(ctx, old.Rows())
+		if err != nil || !same || selected.Generation == old.Generation {
+			return fmt.Errorf("old and selected Graph rows: equal=%t generations=%d/%d error=%v", same, old.Generation, selected.Generation, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compare := func(rt *ServingRuntime) {
+		t.Helper()
+		if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.VertexCount() != 2 || rt.graph.EdgeCount() != 1 {
+			t.Fatal("Snapshot changed the graph authority or counts")
+		}
+		if seq, err := rt.Executor().CommittedOriginSequence(ctx, origin); err != nil || seq != 7 {
+			t.Fatalf("origin-only Snapshot advanced to %d/%v, want 7", seq, err)
+		}
+		vertex, err := rt.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "tail"})
+		if err != nil || vertex.GetVertex().GetString_() != "receiver" || !proto.Equal(vertex.GetVertex().GetExpiration(), expiration) {
+			t.Fatalf("origin-only Snapshot changed finite endpoint: %v/%v", vertex, err)
+		}
+		edge, err := rt.Executor().Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+		if err != nil || !proto.Equal(edge.GetEdge(), wantEdge) {
+			t.Fatalf("origin-only Snapshot changed Edge: %v/%v", edge, err)
+		}
+	}
+	compare(receiver)
+
+	// A sealed legacy body containing only Edge floors can use the same
+	// detached target; its prior replay path hydrated the Vertex dictionary.
+	legacyHeader := proto.CloneOf(header)
+	legacyHeader.Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+	barrier := &pb.SnapshotEdgeCausalBarrier{
+		Tail: "data:other-tail", Head: "data:other-head", Hlc: prototime.EncodeHLC(stamp),
+	}
+	frames := []*pb.SnapshotResponse{
+		{Entry: &pb.SnapshotResponse_Header{Header: legacyHeader}},
+		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: barrier}},
+		{Entry: &pb.SnapshotResponse_Footer{Footer: &pb.SnapshotFooter{OriginCount: 1, EdgeCausalBarrierCount: 1}}},
+	}
+	probe.installed = false
+	result, err = installer.Install(ctx, &initialSnapshotTestStream{frames: frames})
+	if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}) {
+		t.Fatalf("Edge-floor Snapshot over populated cut: installed=%t, graph=%+v, err=%v", probe.installed, result.Graph, err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := graphstore.EdgeKey[string]{Tail: barrier.GetTail(), Head: barrier.GetHead()}
+	if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+		t.Fatalf("Edge-floor Snapshot changed old pin: %+v/%v", prior, err)
+	}
+	checkFloor := func(rt *ServingRuntime) {
+		t.Helper()
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair)
+			if err != nil || floors.Barrier != stamp {
+				return fmt.Errorf("selected Edge floor: %+v/%v", floors, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compare(receiver)
+	checkFloor(receiver)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openDurableD3SnapshotTestRuntime(t, path, 2)
+	compare(reopened)
+	checkFloor(reopened)
+}
+
 func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	ctx := t.Context()
 	donor, receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1), openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
