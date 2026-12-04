@@ -473,12 +473,19 @@ type coldSelfEchoMetrics struct {
 	mu          sync.Mutex
 	disconnects []string
 	dropped     atomic.Int32
+	clean       chan struct{}
 }
 
 func (m *coldSelfEchoMetrics) OnPumpDisconnect(_ string, reason string) {
 	m.mu.Lock()
 	m.disconnects = append(m.disconnects, reason)
 	m.mu.Unlock()
+	if reason == "clean" {
+		select {
+		case m.clean <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (m *coldSelfEchoMetrics) OnPumpDropSelfEcho(string) { m.dropped.Add(1) }
@@ -503,7 +510,7 @@ func TestPumpColdSelfEchoUpgradesSourceFilterOnlyWhenSafe(t *testing.T) {
 			state := &coldSelfEchoState{origin: own, allowFilter: tc.allowFilter}
 			peer := &coldSelfEchoPeer{state: state, remote: remote, format: tc.format}
 			srv := startInstallerTestPeer(t, peer)
-			metrics := &coldSelfEchoMetrics{}
+			metrics := &coldSelfEchoMetrics{clean: make(chan struct{}, 1)}
 			cfg := Config{
 				NodeID: own, HTTPClient: defaultH2CClient(), Metrics: metrics,
 				BackoffMin: 5 * time.Second,
@@ -521,10 +528,12 @@ func TestPumpColdSelfEchoUpgradesSourceFilterOnlyWhenSafe(t *testing.T) {
 				close(done)
 			}()
 			select {
-			case <-done:
+			case <-metrics.clean:
 			case <-ctx.Done():
-				t.Fatal("Pump did not finish; source-filter upgrade may have backed off")
+				t.Fatal("Pump did not finish the stream after checking the source filter")
 			}
+			cancel()
+			<-done
 			peer.mu.Lock()
 			requests := append([]*pb.SubscribeRequest(nil), peer.requests...)
 			peer.mu.Unlock()
