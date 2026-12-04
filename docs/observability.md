@@ -250,6 +250,11 @@ a leader. Grouped by concern:
   `lantern_mutationlog_subscriber_dropped_total{cause}`. Live-buffer loss ends
   delivery independently of queued entries. Revalidate the committed cursor:
   overflow alone does not require Snapshot while its history is retained.
+- **Retired relay rows.** `lantern_mutation_log_retired_rows_pending` reports
+  how many rows outside the replay window still remain in the selected
+  generation at the last successful periodic sample. The series appears on
+  the first success. Older pinned generations and Tarp disk allocation have
+  their own observations.
 - **Bootstrap / reseed (RCA).** `lantern_snapshot_replayed_total{peer}` and the
   `lantern_snapshot_{vertices,edges,duration_seconds}{peer}` histograms — how a
   fresh or gapped pod re-seeded, and how expensive it was. Replication Snapshot

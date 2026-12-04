@@ -654,6 +654,48 @@ func TestDomainMetrics_HotPathSanitizesUnknownAxes(t *testing.T) {
 	}
 }
 
+func TestDomainMetrics_MutationLogRetiredRowsUsesLastSuccessfulSample(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := New(reg, Options{})
+	var rows uint64
+	sampleErr := context.Canceled
+	samples := 0
+	m.BindMutationLogRetiredRowsSampler(func() (uint64, error) {
+		samples++
+		return rows, sampleErr
+	})
+	check := func(want float64, present bool, wantSamples int) {
+		t.Helper()
+		families, err := reg.Gather()
+		if err != nil || samples != wantSamples {
+			t.Fatalf("gather = %v, samples = %d, want %d", err, samples, wantSamples)
+		}
+		for _, family := range families {
+			if family.GetName() == "lantern_mutation_log_retired_rows_pending" {
+				if !present || len(family.Metric) != 1 || family.GetType() != dto.MetricType_GAUGE ||
+					len(family.Metric[0].Label) != 0 || family.Metric[0].GetGauge().GetValue() != want {
+					t.Fatalf("retired rows family = %v, want unlabelled gauge %v (present: %v)", family, want, present)
+				}
+				return
+			}
+		}
+		if present {
+			t.Fatal("retired rows gauge missing after a successful sample")
+		}
+	}
+	m.tick()
+	check(0, false, 1)
+	rows, sampleErr = 9, nil
+	m.tick()
+	check(9, true, 2)
+	rows, sampleErr = 0, context.Canceled
+	m.tick()
+	check(9, true, 3)
+	sampleErr = nil
+	m.tick()
+	check(0, true, 4)
+}
+
 // TestDomainMetrics_ReplicationObservabilityFamilies asserts the #221
 // collectors register, the per-MutationOp counter is pre-warmed, the
 // pump adapter flips the per-peer gauge and emits the snapshot
