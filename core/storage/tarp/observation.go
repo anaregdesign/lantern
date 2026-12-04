@@ -17,6 +17,7 @@ type Observation struct {
 	PendingReclaimDataBytes uint64 // Estimated DATA savings from the cleaner's obsolete-heavy candidates.
 	PinnedReclaimDataBytes  uint64 // Estimated savings deferred by retention pins under pressure.
 	GraphReadViews          uint64 // GraphStore-owned views, including old generations
+	GraphQueryReadViews     uint64 // The ordinary point, scan, and count subset
 	GraphPinnedGenerations  uint64
 	// GraphOldestPinnedGenerationAge ages a physical generation from its
 	// first uninterrupted pin until the last view closes. It is zero with no pins.
@@ -26,6 +27,7 @@ type Observation struct {
 	// lineage. The counts are independent of Tarp's retained DATA bytes and
 	// are available before a reclaim pass runs.
 	GraphRetiredReadViews         uint64
+	GraphRetiredQueryReadViews    uint64 // The query subset on retired GraphStore generations
 	GraphRetiredPinnedGenerations uint64
 	// Age of the oldest uninterrupted pin among retired graph generations.
 	GraphOldestRetiredPinAge time.Duration

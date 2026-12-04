@@ -20,6 +20,7 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		count++
 		return tarpstorage.Observation{
 			Open: true, BTreeMemoryBudgetBytes: 123, PinnedRetiredDataBytes: 456, GraphReadViews: 3, GraphPinnedGenerations: 2,
+			GraphQueryReadViews: 2, GraphRetiredQueryReadViews: 1,
 			Engine:                         tarp.Stats{ValueCache: tarp.ValueCacheStats{UsedBytes: 789, Hits: 5}},
 			GraphOldestPinnedGenerationAge: 1500 * time.Millisecond,
 			GraphRetiredReadViews:          2, GraphRetiredPinnedGenerations: 1, GraphOldestRetiredPinAge: 1250 * time.Millisecond,
@@ -57,9 +58,11 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		"lantern_tarp_value_cache_used_bytes/graph":                     789,
 		"lantern_tarp_value_cache_hits_total/graph":                     5,
 		"lantern_tarp_graph_read_views/graph":                           3,
+		"lantern_tarp_graph_query_read_views/graph":                     2,
 		"lantern_tarp_graph_pinned_generations/graph":                   2,
 		"lantern_tarp_graph_oldest_pinned_generation_age_seconds/graph": 1.5,
 		"lantern_tarp_graph_retired_read_views/graph":                   2,
+		"lantern_tarp_graph_retired_query_read_views/graph":             1,
 		"lantern_tarp_graph_retired_pinned_generations/graph":           1,
 		"lantern_tarp_graph_oldest_retired_pin_age_seconds/graph":       1.25,
 		"lantern_tarp_graph_row_run_open_files/graph":                   2,

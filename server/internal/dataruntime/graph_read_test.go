@@ -69,6 +69,74 @@ func TestVertexReadsTransferIndependentBytes(t *testing.T) {
 	}
 }
 
+func TestStoredQueryPinsFollowPointAndScanCaptures(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := openStoredPrefixRuntime(t, t.TempDir())
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "sample"}, {Key: "destination"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "sample", Head: "destination", Weight: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	other, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+
+	readers := []struct {
+		name string
+		read func(context.Context) error
+	}{
+		{"point", func(ctx context.Context) error {
+			_, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "sample"})
+			return err
+		}},
+		{"scan", func(ctx context.Context) error {
+			_, err := executor.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "sample"})
+			return err
+		}},
+		{"edge scan", func(ctx context.Context) error {
+			_, err := executor.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: "sample"})
+			return err
+		}},
+	}
+	for _, reader := range readers {
+		t.Run(reader.name, func(t *testing.T) {
+			refused := connect.NewError(connect.CodeResourceExhausted, errors.New("response credit refused"))
+			for _, want := range []error{nil, refused} {
+				observed := false
+				admitted := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+					pins := db.StorageObservation()
+					switch pins.GraphQueryReadViews {
+					case 0:
+						if pins.GraphReadViews != 1 {
+							t.Fatalf("ordinary query pin was attributed to a different owner: %+v", pins)
+						}
+						return nil
+					case 1:
+						if pins.GraphReadViews != 2 || pins.GraphRetiredQueryReadViews != 0 {
+							t.Fatalf("point or scan borrowed an unexpected cut: %+v", pins)
+						}
+						observed = true
+						return want
+					default:
+						t.Fatalf("unexpected number of ordinary query pins: %+v", pins)
+						return nil
+					}
+				})
+				if err := reader.read(admitted); !errors.Is(err, want) || !observed {
+					t.Fatalf("query result = %v (observed query pin %t), want %v", err, observed, want)
+				}
+				if pins := db.StorageObservation(); pins.GraphReadViews != 1 || pins.GraphQueryReadViews != 0 {
+					t.Fatalf("finished query retained a pin or released another owner: %+v", pins)
+				}
+			}
+		})
+	}
+}
+
 func TestGraphOnlyPointReadUsesInheritedApplyCut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -125,18 +193,24 @@ func TestGraphOnlyPointReadUsesInheritedApplyCut(t *testing.T) {
 		t.Fatalf("writer exposed the wrong inherited cut: %+v", window)
 	}
 	type readResult struct {
-		value *pb.GetVertexResponse
-		err   error
+		value   *pb.GetVertexResponse
+		err     error
+		queried bool
 	}
 	read := make(chan readResult, 1)
 	go func() {
-		v, err := executor.GetVertex(ctx, &pb.GetVertexRequest{Key: "key"})
-		read <- readResult{v, err}
+		queried := false
+		admitted := rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+			queried = queried || db.StorageObservation().GraphQueryReadViews == 1
+			return nil
+		})
+		v, err := executor.GetVertex(admitted, &pb.GetVertexRequest{Key: "key"})
+		read <- readResult{v, err, queried}
 	}()
 	select {
 	case got := <-read:
-		if got.err != nil || got.value.GetVertex().GetString_() != "before" {
-			t.Fatalf("stopped writer read = %v/%v", got.value, got.err)
+		if got.err != nil || got.value.GetVertex().GetString_() != "before" || !got.queried {
+			t.Fatalf("stopped writer read = %v/%v (observed query pin %t)", got.value, got.err, got.queried)
 		}
 	case <-ctx.Done():
 		t.Fatal("exact stopped writer point read waited for the publication gate", ctx.Err())

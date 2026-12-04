@@ -227,13 +227,17 @@ health metrics to track readiness.
 | `lantern_tarp_pinned_reclaim_data_bytes` | gauge | Portion of the reclaim estimate deferred by the cleaner because of retention pins under disk pressure. |
 | `lantern_tarp_pinned_retired_data_bytes` | gauge | Retired DATA bytes held by pins or live index references at the last completed retirement sweep. |
 | `lantern_tarp_graph_read_views` / `lantern_tarp_graph_pinned_generations` | gauge | Open GraphStore read views and their distinct physical generations, including older selected cuts. Only the graph store exports these gauges. |
+| `lantern_tarp_graph_query_read_views` | gauge | Open GraphStore read views borrowed by ordinary Vertex or Edge point reads, scans, and counts. |
 | `lantern_tarp_graph_oldest_pinned_generation_age_seconds` | gauge | Seconds since the oldest continuously pinned physical graph generation acquired its first view. Closing some of that generation's views leaves its age running. Zero when no graph views are open. |
 | `lantern_tarp_graph_retired_read_views` / `lantern_tarp_graph_retired_pinned_generations` | gauge | Open GraphStore read views and distinct pinned physical generations older than the last acknowledged selection. Counts update on selection and view release, even before reclamation runs. |
+| `lantern_tarp_graph_retired_query_read_views` | gauge | The ordinary point, scan, and count views on physical generations older than the acknowledged selection. |
 | `lantern_tarp_graph_oldest_retired_pin_age_seconds` | gauge | Seconds since the oldest continuously pinned retired graph generation acquired its first view. Zero when no retired generation is pinned. |
 | `lantern_tarp_write_commits_total` / `_written_records_total` | counter | Published foreground Tarp write calls and their Put/Delete records, including internal writes. |
 
 Each scrape reads one engine snapshot and the latest cleaner observation per
-open handle. Counters start at handle open. The value LRU counters cover Tarp's
+open handle. Query view gauges follow the storage borrow through release of
+the read cut. The cleaner gauges report Tarp DATA retirement separately.
+Counters start at handle open. The value LRU counters cover Tarp's
 counted point lookups and BatchGet calls. Ordered scans and reads from older
 pinned cuts can do work outside those counters. A staged Apply can clear the
 value LRU without increasing capacity evictions. The reclaim estimates can lag

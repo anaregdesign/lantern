@@ -107,8 +107,9 @@ type DB struct {
 }
 
 type generationReadPins struct {
-	count int
-	since time.Time
+	count      int
+	queryCount int
+	since      time.Time
 }
 
 // Open creates or reopens a node database. An explicit expected node ID is
@@ -244,6 +245,7 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 	var oldest, oldestRetired time.Time
 	for generation, pin := range db.pins {
 		observation.GraphReadViews += uint64(pin.count)
+		observation.GraphQueryReadViews += uint64(pin.queryCount)
 		if oldest.IsZero() || pin.since.Before(oldest) {
 			oldest = pin.since
 		}
@@ -252,6 +254,7 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 		// are retired.
 		if generation < db.acknowledgedGeneration {
 			observation.GraphRetiredReadViews += uint64(pin.count)
+			observation.GraphRetiredQueryReadViews += uint64(pin.queryCount)
 			observation.GraphRetiredPinnedGenerations++
 			if oldestRetired.IsZero() || pin.since.Before(oldestRetired) {
 				oldestRetired = pin.since
@@ -387,6 +390,7 @@ type ReadView struct {
 	db         *DB
 	rows       generationCut
 	lineage    uint64
+	query      bool
 	closeOnce  sync.Once
 	closeErr   error
 }
@@ -401,6 +405,16 @@ func (v *ReadView) Lineage() uint64 { return v.lineage }
 
 // Read obtains an active read cut while generation switches and writers run.
 func (db *DB) Read() (*ReadView, error) {
+	return db.read(false)
+}
+
+// ReadForQuery opens the same selected cut and identifies it as an ordinary
+// point, scan, or count borrow in the GraphStore pin observations.
+func (db *DB) ReadForQuery() (*ReadView, error) {
+	return db.read(true)
+}
+
+func (db *DB) read(query bool) (*ReadView, error) {
 	db.pinMu.Lock()
 	defer db.pinMu.Unlock()
 	if err := db.available(); err != nil {
@@ -425,12 +439,15 @@ func (db *DB) Read() (*ReadView, error) {
 		pin.since = time.Now()
 	}
 	pin.count++
+	if query {
+		pin.queryCount++
+	}
 	db.pins[cut.active] = pin
 	lineage := db.lineage
 	if cut.active == db.publishing {
 		lineage = cut.active
 	}
-	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: generationCut{snapshot: snap, generation: cut.active}, lineage: lineage}, nil
+	return &ReadView{Generation: cut.active, Revision: cut.revision, Snapshot: snap, db: db, rows: generationCut{snapshot: snap, generation: cut.active}, lineage: lineage, query: query}, nil
 }
 
 // WithCommittedSnapshot borrows the atomically selected generation and rows.
@@ -459,6 +476,9 @@ func (v *ReadView) Close() error {
 		pin := v.db.pins[generation]
 		if pin.count > 1 {
 			pin.count--
+			if v.query {
+				pin.queryCount--
+			}
 			v.db.pins[generation] = pin
 			return
 		}
