@@ -451,6 +451,13 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 					var owner *StoredEdgeResetOwner[string, string]
 					if err := db.WithReadView(func(view *graphstore.ReadView) error {
 						owner, err = prepareStoredEdgeResetOwner(ctx, base, view, reset, tc.op, now, deadline)
+						if err == nil && owner != nil && order == "Add first" {
+							foreign := header
+							foreign.LastOrdinal++
+							if committed, err := owner.verifyAddCut(ctx, view, foreign); committed || !errors.Is(err, graphstore.ErrInvalidRow) {
+								t.Fatalf("mismatched Add ordinal accepted: selected=%t, err=%v", committed, err)
+							}
+						}
 						return err
 					}); err != nil || owner == nil {
 						t.Fatalf("prepare reset owner = %v, %v", owner, err)
@@ -594,6 +601,37 @@ func TestStoredEdgeResetOwnerIsolatesSourceAndRetainsOriginalCut(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestStoredEdgeResetBatchReportsExactRepairScope(t *testing.T) {
+	protected := EdgeKey[string]{Tail: "protected", Head: "shared"}
+	implicit := EdgeKey[string]{Tail: "shared", Head: "created"}
+	owners := StoredEdgeResetBatch[string, string]{
+		{key: graphstore.EdgeKey[string](protected), protectedEndpoints: &[2]storedEdgeEndpointBefore{}},
+		{key: graphstore.EdgeKey[string](implicit), putEndpoints: &storedEdgePutEndpoints[string, string]{
+			endpoints: []storedEdgePutEndpoint[string]{{key: "shared"}, {key: "created", write: true}},
+		}},
+	}
+	for _, edge := range []EdgeKey[string]{protected, implicit, {Tail: "created", Head: "shared"}} {
+		want := edge == protected || edge == implicit
+		if got := owners.TouchesEdges(func(candidate EdgeKey[string]) bool { return candidate == edge }); got != want {
+			t.Fatalf("repair owns Edge %v = %t, want %t", edge, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		vertex        string
+		preimage, put bool
+	}{
+		{vertex: "protected", preimage: true},
+		{vertex: "shared", preimage: true},
+		{vertex: "created", preimage: true, put: true},
+		{vertex: "unrelated"},
+	} {
+		match := func(key string) bool { return key == tc.vertex }
+		if depends, writes := owners.TouchesProtectedEndpoints(match), owners.TouchesWrittenEndpoints(match); depends != tc.preimage || writes != tc.put {
+			t.Fatalf("repair scope for %q = dependence %t/write %t, want %t/%t", tc.vertex, depends, writes, tc.preimage, tc.put)
+		}
 	}
 }
 
