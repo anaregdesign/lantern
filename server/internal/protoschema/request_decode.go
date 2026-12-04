@@ -70,6 +70,31 @@ func CheckedBinaryDecodeCharge(m proto.Message, encoded, nodes uint64) (int64, b
 	return int64(decodeCharge(encoded, nodes)), true
 }
 
+// CheckedBinaryWireDecodeCharge prices the actual wire shape before the
+// allocating decoder runs. The caller owns the encoded-byte limit and can
+// admit this charge without adopting the public request decoder's node limit.
+func CheckedBinaryWireDecodeCharge(raw []byte, m proto.Message) (int64, error) {
+	reflected := m.ProtoReflect()
+	if !reflected.IsValid() || decodeSchemas()[reflected.Descriptor()] != reflect.TypeOf(m) {
+		return 0, ErrUncertifiedRequestSchema
+	}
+	// The root and each subsequent field, nested message or packed scalar
+	// can be charged to a separate encoded byte.
+	if len(raw) == math.MaxInt {
+		return 0, ErrRequestStructureLimit
+	}
+	maxNodes := len(raw) + 1
+	b := decodeBudget{remaining: maxNodes}
+	if _, err := b.wire(raw, reflected.Descriptor(), 0, 0); err != nil {
+		return 0, err
+	}
+	charge, ok := CheckedBinaryDecodeCharge(m, uint64(len(raw)), uint64(maxNodes-b.remaining))
+	if !ok {
+		return 0, ErrRequestStructureLimit
+	}
+	return charge, nil
+}
+
 // Built from linked generated descriptors, never from request data. Only the
 // certified generated representation may reach the allocating decoder. Schema
 // drift outside the envelope refuses; the all-public-method test requires an

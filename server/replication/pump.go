@@ -64,6 +64,8 @@ import (
 // satisfies it (its ApplyMutation deliberately bypasses logMutation so
 // peer-applied writes are not re-broadcast).
 type MutationApplier interface {
+	// ApplyMutation borrows the frame for the call. Any pending or accepted
+	// work that survives the call must have its own owner.
 	ApplyMutation(ctx context.Context, m *pb.Mutation) error
 }
 
@@ -1762,49 +1764,58 @@ func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.Lantern
 	if err != nil {
 		return &peerSubscribeError{err}
 	}
-	return p.applySubscribedMutations(ctx, addr, ordinaryMutationStream{stream}, skipSelf, tailToken != "")
+	return p.applySubscribedMutations(ctx, addr, stream, skipSelf, tailToken != "")
 }
 
 func (p *Pump) applySubscribedMutations(ctx context.Context, addr string, stream mutationReceiveStream, skipSelf, reserved bool) error {
 	defer func() { _ = stream.close() }()
 	for {
-		mu, err := stream.receiveMutation()
-		if errors.Is(err, io.EOF) {
+		recvErr, applyErr := stream.receiveMutation(func(m *pb.Mutation) error {
+			return p.applySubscribedMutation(ctx, addr, m, skipSelf, reserved)
+		})
+		if errors.Is(recvErr, io.EOF) {
 			return nil
 		}
-		if err != nil {
-			return &peerSubscribeError{err}
+		if recvErr != nil {
+			return &peerSubscribeError{recvErr}
 		}
-		if mu == nil {
-			continue
+		if applyErr != nil {
+			return applyErr
 		}
-		if err := validateDataMutation(mu, p.cfg.NamespaceFormat); err != nil {
-			return err
-		}
-		if p.isSelfEcho(mu) {
-			localSeq, hasLocalSeq, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
-			if err != nil {
-				return err
-			}
-			if hasLocalSeq && mu.GetSeq() > localSeq {
-				return connect.NewError(connect.CodeFailedPrecondition,
-					fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
-			}
-			p.cfg.Metrics.OnPumpDropSelfEcho(addr)
-			if !reserved && !skipSelf && hasLocalSeq &&
-				requiredSnapshotFormat(p.installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
-				if safe, ok := p.apply.(selfEchoSkipProvider); ok && safe.CanSkipSelfEcho(p.cfg.NodeID) {
-					return errSelfEchoUpgrade
-				}
-			}
-			continue
-		}
-		if err := p.apply.ApplyMutation(ctx, mu); err != nil {
-			return err
-		}
-		p.cfg.Metrics.OnPumpApply(addr)
-		p.tracker.recordEvent(addr, mu.GetSeq(), time.Now())
 	}
+}
+
+func (p *Pump) applySubscribedMutation(ctx context.Context, addr string, mu *pb.Mutation, skipSelf, reserved bool) error {
+	if mu == nil {
+		return nil
+	}
+	if err := validateDataMutation(mu, p.cfg.NamespaceFormat); err != nil {
+		return err
+	}
+	if p.isSelfEcho(mu) {
+		localSeq, hasLocalSeq, err := localOriginSequence(ctx, p.apply, p.cfg.NodeID)
+		if err != nil {
+			return err
+		}
+		if hasLocalSeq && mu.GetSeq() > localSeq {
+			return connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
+		}
+		p.cfg.Metrics.OnPumpDropSelfEcho(addr)
+		if !reserved && !skipSelf && hasLocalSeq &&
+			requiredSnapshotFormat(p.installer) == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
+			if safe, ok := p.apply.(selfEchoSkipProvider); ok && safe.CanSkipSelfEcho(p.cfg.NodeID) {
+				return errSelfEchoUpgrade
+			}
+		}
+		return nil
+	}
+	if err := p.apply.ApplyMutation(ctx, mu); err != nil {
+		return err
+	}
+	p.cfg.Metrics.OnPumpApply(addr)
+	p.tracker.recordEvent(addr, mu.GetSeq(), time.Now())
+	return nil
 }
 
 // snapshot opens a Snapshot stream and delegates its complete receive/install

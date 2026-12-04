@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -184,7 +186,7 @@ func TestPeerMutationSubscribeRejectsBeforeProtobufDecode(t *testing.T) {
 	for _, test := range []struct {
 		limit int
 		want  connect.Code
-	}{{128, connect.CodeResourceExhausted}, {0, connect.CodeInvalidArgument}} {
+	}{{128, connect.CodeResourceExhausted}, {512, connect.CodeInvalidArgument}, {0, connect.CodeInvalidArgument}} {
 		transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(string) bool { return true }, test.limit)
 		if err != nil {
 			t.Fatal(err)
@@ -193,11 +195,46 @@ func TestPeerMutationSubscribeRejectsBeforeProtobufDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mutation, err := (ordinaryMutationStream{stream}).receiveMutation()
+		mutation, err := readTestMutation(stream)
 		_ = stream.Close()
 		if mutation != nil || connect.CodeOf(err) != test.want {
 			t.Fatalf("receive limit %d got %v / %v, want %v", test.limit, mutation, err, test.want)
 		}
+		if transport.activeMutationFrames != nil {
+			requireActivePeerMutations(t, transport.activeMutationFrames, 0)
+		}
+	}
+}
+
+func TestPeerMutationSubscribeFiniteRejectsLegacyIdentityEnvelope(t *testing.T) {
+	frame := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Checkpoint{
+		Checkpoint: &pb.IdentityCheckpoint{LastSeqPerOrigin: map[string]uint64{"legacy": 2}},
+	}}
+	_, handler := graphv1connect.NewLanternReplicationServiceHandler(mutationLimitPeer{frame: frame})
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
+	for _, limit := range []int{128, 0} {
+		transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(string) bool { return true }, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := transport.subscribe(t.Context(), client, server.URL, connect.NewRequest(&pb.SubscribeRequest{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutation, err := readTestMutation(stream)
+		if mutation != nil || limit > 0 && connect.CodeOf(err) != connect.CodeDataLoss || limit == 0 && err != nil {
+			t.Fatalf("legacy identity at limit %d = %v/%v", limit, mutation, err)
+		}
+		if limit == 0 {
+			if _, err := readTestMutation(stream); !errors.Is(err, io.EOF) {
+				t.Fatalf("uncapped Subscribe did not reach normal completion: %v", err)
+			}
+		} else {
+			requireActivePeerMutations(t, transport.activeMutationFrames, 0)
+		}
+		_ = stream.Close()
 	}
 }
 
@@ -224,7 +261,7 @@ func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := (ordinaryMutationStream{stream}).receiveMutation()
+		_, err := readTestMutation(stream)
 		result <- err
 	}()
 	select {
@@ -232,6 +269,7 @@ func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("peer request had not started")
 	}
+	requireActivePeerMutations(t, transport.activeMutationFrames, 0)
 	cancel()
 	if err := <-result; connect.CodeOf(err) != connect.CodeCanceled {
 		t.Fatalf("canceled receive = %v", err)
@@ -242,6 +280,7 @@ func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled receive retained the peer response")
 	}
+	requireActivePeerMutations(t, transport.activeMutationFrames, 0)
 }
 
 func TestVerifiedPeerTransportRejectsInvalidOriginsBeforeMembership(t *testing.T) {
