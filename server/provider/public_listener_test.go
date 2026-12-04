@@ -25,6 +25,8 @@ import (
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 )
 
+const backupCompletionHeader = "X-Lantern-Test-Backup-Completion"
+
 func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T) {
 	data := securityDataFixture(t)
 	runtime, cleanup, err := NewSecurityRuntime(t.Context(), SecurityConfig{Mode: "off"}, data)
@@ -100,6 +102,16 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 		}
 	}
 	server.Config = listener.Server()
+	completed := make(chan string, 8)
+	handler := server.Config.Handler
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := r.Header.Get(backupCompletionHeader); id != "" {
+			// The mounted handler releases the export credit after it releases
+			// the read pin and finishes any outer output cleanup.
+			defer func() { completed <- id }()
+		}
+		handler.ServeHTTP(w, r)
+	})
 	server.Start()
 	control := graphv1connect.NewLanternSecurityServiceClient(server.Client(), server.URL)
 	capabilities, err := control.GetAuthCapabilities(context.Background(), connect.NewRequest(&pb.GetAuthCapabilitiesRequest{}))
@@ -125,10 +137,10 @@ func TestPublicListenerRequiresExactServiceAndExcludesPrivatePlanes(t *testing.T
 	reflectionClient := &http.Client{Transport: &http.Transport{Protocols: protocols}}
 	defer reflectionClient.CloseIdleConnections()
 	t.Run("FlowControlledBackup", func(t *testing.T) {
-		checkFlowControlledBackupRelease(t, server, reflectionClient, data, true)
+		checkFlowControlledBackupRelease(t, server, reflectionClient, data, completed, true)
 	})
 	t.Run("FlowControlledBackupDeadline", func(t *testing.T) {
-		checkFlowControlledBackupRelease(t, server, reflectionClient, data, false)
+		checkFlowControlledBackupRelease(t, server, reflectionClient, data, completed, false)
 	})
 	t.Run("BackupPrefixBeyondKeySize", func(t *testing.T) {
 		// Use the default Backup lifetime while testing the large input.
@@ -305,7 +317,7 @@ func TestPublicListenerMutateGraphUsesConfiguredKeyLimit(t *testing.T) {
 	}
 }
 
-func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, client *http.Client, data *dataruntime.ServingRuntime, clientCancels bool) {
+func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, client *http.Client, data *dataruntime.ServingRuntime, completed <-chan string, clientCancels bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -337,6 +349,7 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 	}
 	var header bytes.Buffer
 	encoder := hpack.NewEncoder(&header)
+	completionID := func(stream uint32) string { return t.Name() + "/" + strconv.FormatUint(uint64(stream), 10) }
 	pause := func(stream uint32, path, timeout string) {
 		t.Helper()
 		header.Reset()
@@ -345,6 +358,7 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 			{Name: ":authority", Value: addr}, {Name: ":path", Value: path},
 			{Name: "content-type", Value: "application/connect+proto"},
 			{Name: "connect-protocol-version", Value: "1"},
+			{Name: strings.ToLower(backupCompletionHeader), Value: completionID(stream)},
 		} {
 			if err := encoder.WriteField(field); err != nil {
 				t.Fatal(err)
@@ -424,9 +438,29 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 			}
 		}
 	}
+	waitForHandlers := func(streams ...uint32) {
+		t.Helper()
+		pending := make(map[string]bool, len(streams))
+		for _, stream := range streams {
+			pending[completionID(stream)] = true
+		}
+		for len(pending) != 0 {
+			select {
+			case id := <-completed:
+				if !pending[id] {
+					t.Fatalf("unexpected completed backup handler %q, waiting for %v", id, pending)
+				}
+				delete(pending, id)
+			case <-ctx.Done():
+				t.Fatalf("waiting for backup handler cleanup for %v: %v", pending, ctx.Err())
+			}
+		}
+	}
 	checkBackupCredit := func() {
 		t.Helper()
-		resumed, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
+		request := connect.NewRequest(&pb.BackupSnapshotRequest{})
+		request.Header().Set(backupCompletionHeader, completionID(0))
+		resumed, err := raw.BackupSnapshot(ctx, request)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -434,6 +468,7 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 		if !resumed.Receive() || resumed.Msg().GetVertex().GetKey() != "held-by-wire-backup" || resumed.Receive() || resumed.Err() != nil {
 			t.Fatal("next backup did not reuse the released stream's credit", resumed.Err())
 		}
+		waitForHandlers(0)
 	}
 	const procedure = graphv1connect.LanternServiceBackupSnapshotProcedure
 	pause(1, procedure, "")
@@ -455,6 +490,7 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 		// server's deadlines can release these cuts and their two credits.
 		waitForResets(1, 3)
 		waitForPins(0)
+		waitForHandlers(1, 3)
 		checkBackupCredit()
 		// The earlier negotiated deadline must also interrupt the same writer.
 		// Observe it before the configured two-second limit could fire.
@@ -465,12 +501,14 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 		}
 		waitForResets(5)
 		waitForPins(0)
+		waitForHandlers(5)
 		checkBackupCredit()
 		return
 	}
 	if err := framer.WriteRSTStream(1, http2.ErrCodeCancel); err != nil {
 		t.Fatal(err)
 	}
+	waitForHandlers(1)
 	if age := waitForPins(1); age < oldest {
 		t.Fatalf("closing one backup reset the shared generation's age: %v, previously %v", age, oldest)
 	}
@@ -479,4 +517,5 @@ func checkFlowControlledBackupRelease(t *testing.T, server *httptest.Server, cli
 		t.Fatal(err)
 	}
 	waitForPins(0)
+	waitForHandlers(3)
 }
