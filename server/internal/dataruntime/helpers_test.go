@@ -606,7 +606,7 @@ func graphMutationEnvelopeFixture(t testing.TB) *graphMutationEnvelope {
 		Hlc: prototime.EncodeHLC(hlc.Timestamp{WallNs: issued.Add(time.Second).UnixNano(), NodeID: origin}),
 		Op:  &pb.MutationOp{Op: &pb.MutationOp_GraphMutation{GraphMutation: call}},
 	}
-	e, err := decodeGraphMutation(m)
+	e, err := takeGraphMutation(m)
 	if err != nil {
 		t.Fatal(err)
 	}

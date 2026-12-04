@@ -9,10 +9,13 @@ import (
 // chunk closes the one origin sequence. WatchChanges filters this stream before
 // adding its single final visible cursor, without exposing private positions.
 func projectGraphMutationIdentities(m *pb.Mutation, send func(*pb.SubscribeResponse) error) error {
-	e, err := decodeGraphMutation(m)
+	e, err := validateGraphMutationOrigin(m)
 	if err != nil {
 		return err
 	}
+	// Collect the identities from the borrowed, validated projection before
+	// calling the sender. Neither the envelope nor any Vertex value escapes.
+	e.Projection = m.GetOp().GetGraphMutation().GetProjection()
 	vertices, _, edges, _ := graphMutationEffects(e, true)
 	category := pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY
 	if len(vertices) > 0 {

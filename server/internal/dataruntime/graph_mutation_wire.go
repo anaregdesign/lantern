@@ -153,21 +153,6 @@ func graphMutationResource(item *pb.GraphMutationItem, namespace string) (mutati
 	return receiptResourceIdentity(namespace, edge.GetTail(), edge.GetHead())
 }
 
-func decodeGraphMutation(m *pb.Mutation) (*graphMutationEnvelope, error) {
-	e, err := validateGraphMutationOrigin(m)
-	if err != nil {
-		return nil, err
-	}
-	e.detachOriginals()
-	projection := m.GetOp().GetGraphMutation().GetProjection()
-	e.Projection = make([]*pb.GraphMutationProjection, len(projection))
-	for i, effect := range projection {
-		e.Projection[i] = proto.Clone(effect).(*pb.GraphMutationProjection)
-	}
-	e.originOnly = false
-	return e, nil
-}
-
 // takeGraphMutation validates an owned input and transfers its originals and
 // recorded projection to the immutable envelope. The caller must relinquish
 // any mutable references to the message on success.

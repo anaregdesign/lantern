@@ -183,7 +183,7 @@ func TestGraphMutationUnattemptedProjectionDoesNotDropOriginEffects(t *testing.T
 		// the next healthy attempt must reconsider the original Put of a as well.
 		m := proto.Clone(origin.GraphMutation()).(*pb.Mutation)
 		m.GetOp().GetGraphMutation().Projection = m.GetOp().GetGraphMutation().Projection[1:]
-		provisional, err := decodeGraphMutation(m)
+		provisional, err := takeGraphMutation(m)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -205,7 +205,7 @@ func TestGraphMutationUnattemptedProjectionDoesNotDropOriginEffects(t *testing.T
 }
 
 func TestGraphMutationCommittedProjectionRejectsDrift(t *testing.T) {
-	committed, err := decodeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
+	committed, err := takeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestGraphMutationReceiverScratchStallKeepsPrefixAndWholeGraph(t *testing.T)
 func TestGraphMutationSubscribeRequiresExplicitAcceptance(t *testing.T) {
 	// Seed validated wire input for capability negotiation, without claiming
 	// that it proves a live receipt-safe commit.
-	original, err := decodeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
+	original, err := takeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
 	if err != nil {
 		t.Fatal(err)
 	}
