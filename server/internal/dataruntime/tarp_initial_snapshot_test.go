@@ -1133,7 +1133,10 @@ func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
 	header.CutoffHlc = prototime.EncodeHLC(stamp)
 	header.CutoffSeqPerOrigin = map[string]uint64{hex.EncodeToString(origin[:]): 7}
 	sink.frames[1].GetFooter().OriginCount = 1
-	scratch := t.TempDir()
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(scratch, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -1734,7 +1737,10 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 				}
 				return time.Now()
 			}
-			scratch := t.TempDir()
+			scratch, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Chmod(scratch, 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -1764,7 +1770,7 @@ func TestTarpNamespacedGraphOnlySnapshotRecertifiesAfterPublicationDrift(t *test
 			}
 			outcome, err := install()
 			if drifts != tc.drifts {
-				t.Fatalf("advanced %d healthy cuts, want %d", drifts, tc.drifts)
+				t.Fatalf("advanced %d healthy cuts, want %d, install = %+v/%v", drifts, tc.drifts, outcome, err)
 			}
 			if tc.drifts == 2 {
 				if connect.CodeOf(err) != connect.CodeOf(publicationGapError()) || probe.installed || rebuilds != 0 || receiver.SnapshotRepairRequired() ||
@@ -1919,7 +1925,10 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 				t.Fatal(err)
 			}
 			localSeq := requireCommittedOriginSequence(t, receiver, target.NodeID())
-			scratch := t.TempDir()
+			scratch, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Chmod(scratch, 0700); err != nil {
 				t.Fatal(err)
 			}
