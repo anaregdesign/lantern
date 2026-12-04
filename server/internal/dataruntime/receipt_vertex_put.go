@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"math"
 	"slices"
 	"unicode/utf8"
@@ -96,6 +97,15 @@ func appendReceiptCanonicalTime(dst []byte, seconds int64, nanos int32) []byte {
 	return binary.BigEndian.AppendUint32(dst, uint32(nanos))
 }
 
+func writeReceiptCanonicalString(h hash.Hash, scratch []byte, value string) {
+	_, _ = h.Write(appendReceiptCanonicalU64(scratch[:0], uint64(len(value))))
+	for len(value) != 0 {
+		n := copy(scratch, value)
+		_, _ = h.Write(scratch[:n])
+		value = value[n:]
+	}
+}
+
 func vertexPutDigest(vertex *pb.Vertex, ifAbsent bool, namespace ...string) ([32]byte, error) {
 	if err := validateReceiptVertex(vertex); err != nil {
 		return [32]byte{}, err
@@ -104,9 +114,11 @@ func vertexPutDigest(vertex *pb.Vertex, ifAbsent bool, namespace ...string) ([32
 	if err != nil {
 		return [32]byte{}, err
 	}
-	canonical := make([]byte, 0, receiptCanonicalScratchBytes)
-	canonical = append(canonical, byte(mutationreceipt.PutVertex))
-	canonical = appendReceiptCanonicalString(canonical, logicalKey)
+	h := mutationreceipt.NewIntentHasher()
+	var scratch [receiptCanonicalScratchBytes]byte
+	_, _ = h.Write(append(scratch[:0], byte(mutationreceipt.PutVertex)))
+	writeReceiptCanonicalString(h, scratch[:], logicalKey)
+	canonical := scratch[:0]
 	switch value := vertex.GetValue().(type) {
 	case nil:
 		canonical = append(canonical, 0)
@@ -136,11 +148,11 @@ func vertexPutDigest(vertex *pb.Vertex, ifAbsent bool, namespace ...string) ([32
 			canonical = append(canonical, 0)
 		}
 	case *pb.Vertex_String_:
-		canonical = append(canonical, 17)
-		canonical = appendReceiptCanonicalString(canonical, value.String_)
+		_, _ = h.Write(append(canonical, 17))
+		writeReceiptCanonicalString(h, scratch[:], value.String_)
 	case *pb.Vertex_Bytes:
-		canonical = append(canonical, 18)
-		canonical = appendReceiptCanonicalBytes(canonical, value.Bytes)
+		_, _ = h.Write(appendReceiptCanonicalU64(append(canonical, 18), uint64(len(value.Bytes))))
+		_, _ = h.Write(value.Bytes)
 	case *pb.Vertex_Timestamp:
 		canonical = append(canonical, 19)
 		canonical = appendReceiptCanonicalTime(canonical, value.Timestamp.Seconds, value.Timestamp.Nanos)
@@ -167,7 +179,10 @@ func vertexPutDigest(vertex *pb.Vertex, ifAbsent bool, namespace ...string) ([32
 	} else {
 		canonical = append(canonical, 0)
 	}
-	return mutationreceipt.IntentDigest(canonical), nil
+	_, _ = h.Write(canonical)
+	var digest [32]byte
+	h.Sum(digest[:0])
+	return digest, nil
 }
 
 func validateReceiptVertex(vertex *pb.Vertex) error {

@@ -11,6 +11,15 @@ func TestIntentDigestDomainAndCanonicalBytes(t *testing.T) {
 	if got := IntentDigest(canonical); got != h {
 		t.Fatalf("digest = %x, want %x", got, h)
 	}
+	stream := NewIntentHasher()
+	for _, chunk := range [][]byte{canonical[:3], nil, canonical[3:8], canonical[8:]} {
+		if n, err := stream.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatalf("stream write = %d, %v, want %d bytes", n, err, len(chunk))
+		}
+	}
+	if got := [sha256.Size]byte(stream.Sum(nil)); got != h {
+		t.Fatalf("streamed digest = %x, want %x", got, h)
+	}
 	if IntentDigest(canonical) == sha256.Sum256(canonical) {
 		t.Fatal("domain separation missing")
 	}
