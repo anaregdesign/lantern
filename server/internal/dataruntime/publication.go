@@ -767,7 +767,7 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 // one owned, exact mutation for append-only repair and poisons CDC until then.
 func (s *Executor) publishLocalGraphPutLocked(
 	op *pb.MutationOp, ts hlc.Timestamp, outcomes []graphcache.PutOutcome,
-	effects graphcache.EdgePutStorageEffects[string], resets graphcache.StoredEdgeResetBatch[string, *pb.Vertex],
+	effects graphcache.EdgePutStorageEffects[string],
 ) error {
 	mutation := s.newLocalMutationLocked(op, ts)
 	effect, err := newGraphPutEffectEnvelope(mutation, outcomes)
@@ -776,7 +776,6 @@ func (s *Executor) publishLocalGraphPutLocked(
 	}
 	effect.endpointRevivals = effects.EndpointRevivals
 	effect.edgeRemovals = effects.Removals
-	effect.ownedReset = resets
 	return s.publishLocalGraphEffectLocked(effect)
 }
 
@@ -1535,9 +1534,12 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
 		}
 		if storedOperation == "" && err == nil {
-			if isAnyGraphAdd(m) {
+			switch m.GetOp().GetOp().(type) {
+			case *pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges:
+				storedOperation, err = s.commitReplicatedStoredEdgePuts(ctx, pending)
+			case *pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges:
 				storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
-			} else {
+			default:
 				storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
 			}
 		}

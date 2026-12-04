@@ -241,7 +241,7 @@ func (c *GraphCache[S, T]) recordAppliedEdgeCausalEditLocked(key EdgeKey[S], own
 	edit.applied = true
 	owner.causal[key] = edit
 	if edit.settled && owner.floorOwner != nil {
-		c.storage.retainEdgeFloorEditLocked(key, owner.floorOwner, edit.edgeCausalOverlay)
+		c.storage.retainEdgeFloorEditLocked(key, owner.floorOwner, edit.edgeCausalOverlay, false)
 		if c.recordsPendingEdgeTopologyLocked() {
 			pending := owner.pendingTopologyEdit(edit)
 			c.storage.pendingEdgeTopology.retain(key, pending)

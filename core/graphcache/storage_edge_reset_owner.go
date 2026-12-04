@@ -67,10 +67,10 @@ func stageStoredEdgeResetRows[S comparable, T any](
 		return err
 	}
 	if effect.requiresSurvivingSource && !survivor {
-		return fmt.Errorf("%w: scoped Edge reset lost its committed survivor", graphstore.ErrInvalidRow)
+		return &storedWritePreimageMismatch{cause: fmt.Errorf("%w: scoped Edge reset lost its committed survivor", graphstore.ErrInvalidRow)}
 	}
 	if effect.removeHeader && survivor {
-		return fmt.Errorf("%w: scoped Edge Delete has an unexpected committed survivor", graphstore.ErrInvalidRow)
+		return &storedWritePreimageMismatch{cause: fmt.Errorf("%w: scoped Edge Delete has an unexpected committed survivor", graphstore.ErrInvalidRow)}
 	}
 	if !before.equal(effect.replacement) {
 		var old, next *graphstore.Source
@@ -219,7 +219,7 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 func (o *StoredEdgeResetOwner[S, T]) readCut(ctx context.Context, view *graphstore.ReadView) (ownedEdgeResetCut, error) {
 	var cut ownedEdgeResetCut
 	if view == nil || view.Database() != o.store.db || view.Lineage() != o.lineage {
-		return cut, graphstore.ErrGenerationChanged
+		return cut, &storedWritePreimageMismatch{cause: graphstore.ErrGenerationChanged}
 	}
 	rows := o.store.rows
 	before, err := readStoredEdgeCausalPreimage(ctx, rows, view, o.key)
@@ -242,7 +242,7 @@ func (o *StoredEdgeResetOwner[S, T]) verifiedCut(ctx context.Context, view *grap
 		return cut, err
 	}
 	if !cut.equal(o.before) && !cut.equal(o.after) {
-		return cut, fmt.Errorf("%w: committed Edge reset preimage changed", graphstore.ErrInvalidRow)
+		return cut, &storedWritePreimageMismatch{cause: fmt.Errorf("%w: committed Edge reset preimage changed", graphstore.ErrInvalidRow)}
 	}
 	if o.certifiedTopology {
 		if _, err := checkSettledEdgeHeaderIndexes(ctx, o.store.rows, view); err != nil {
@@ -273,6 +273,13 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer,
 	generation uint64, _ StorageKeys[S],
 ) error {
+	return o.storeRows(ctx, rows, snapshot, batch, generation, false)
+}
+
+func (o *StoredEdgeResetOwner[S, T]) storeRows(
+	ctx context.Context, rows *graphstore.Rows[S, T], snapshot *tarp.Snapshot, batch graphstore.Writer,
+	generation uint64, fresh bool,
+) error {
 	if fault := o.store.fault.Load(); fault != nil {
 		return *fault
 	}
@@ -284,16 +291,23 @@ func (o *StoredEdgeResetOwner[S, T]) StoreRows(
 		if err != nil {
 			return err
 		}
+		if fresh && !current.equal(o.before) {
+			return &storedWritePreimageMismatch{cause: fmt.Errorf("%w: staged Edge reset lost its original cut", graphstore.ErrInvalidRow)}
+		}
 		if o.protectedEndpoints != nil {
 			if err := o.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
 				return err
 			}
 			endpoints := [...]S{o.key.Tail, o.key.Head}
+			checkEndpoint := checkStoredProtectedEdgeEndpointPreimage[S, T]
+			if fresh {
+				checkEndpoint = verifyStoredProtectedEdgeEndpointPreimage[S, T]
+			}
 			for i, endpoint := range endpoints {
 				if i != 0 && endpoint == endpoints[0] {
 					continue
 				}
-				if err := checkStoredProtectedEdgeEndpointPreimage(ctx, rows, view, endpoint, o.protectedEndpoints[i], true); err != nil {
+				if err := checkEndpoint(ctx, rows, view, endpoint, o.protectedEndpoints[i], true); err != nil {
 					return err
 				}
 			}
@@ -357,6 +371,10 @@ func (owners StoredEdgeResetBatch[S, T]) StoragePublished() {
 func (c *GraphCache[S, T]) StorageEdgeResetsPublished(previous, published graphstore.EdgeTombstoneWitness, owners StoredEdgeResetBatch[S, T]) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.storageEdgeResetsPublishedLocked(previous, published, owners)
+}
+
+func (c *GraphCache[S, T]) storageEdgeResetsPublishedLocked(previous, published graphstore.EdgeTombstoneWitness, owners StoredEdgeResetBatch[S, T]) error {
 	if c.storage == nil {
 		return graphstore.ErrGenerationChanged
 	}
@@ -440,7 +458,7 @@ func (c *GraphCache[S, T]) tryApplyStoredPeerEdgePut(
 		if err := c.checkUnprojectedEdgeRetirementsLocked(1); err != nil {
 			return nil, 0, c.storage.fence(err)
 		}
-		c.applyStoredEdgeResetPlan(plan)
+		c.applyStoredEdgeResetPlan(plan, false)
 		return plan.reader.reset, outcome, nil
 	}
 	reset := storedReset{dropThrough: stamp, watermark: stamp}
@@ -451,7 +469,7 @@ func (c *GraphCache[S, T]) tryApplyStoredPeerEdgePut(
 	if plan.reader == nil || !plan.reader.reset.effect.removeHeader || len(plan.reader.sources) != 0 {
 		return nil, 0, nil
 	}
-	c.applyStoredEdgeResetPlan(plan)
+	c.applyStoredEdgeResetPlan(plan, false)
 	return plan.reader.reset, PutOutcomeExpired, nil
 }
 
@@ -541,7 +559,7 @@ func (c *GraphCache[S, T]) tryApplyStoredEdgePutOverPending(
 	owners := make(StoredEdgeResetBatch[S, T], len(plans))
 	outcomes := make([]PutOutcome, len(plans))
 	for i, plan := range plans {
-		c.applyStoredEdgeResetPlan(plan)
+		c.applyStoredEdgeResetPlan(plan, false)
 		owners[i] = plan.reader.reset
 		outcomes[i] = plan.effect.putOutcome()
 	}
@@ -639,7 +657,7 @@ func (c *GraphCache[S, T]) TryApplyStoredEdgeDeleteOverPending(
 	}
 	owners := make(StoredEdgeResetBatch[S, T], len(plans))
 	for i, plan := range plans {
-		c.applyStoredEdgeResetPlan(plan)
+		c.applyStoredEdgeResetPlan(plan, false)
 		owners[i] = plan.reader.reset
 	}
 	return owners, nil
@@ -742,7 +760,7 @@ func (c *GraphCache[S, T]) planStoredEdgeResetOverPending(
 	}, err
 }
 
-func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[S, T]) {
+func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[S, T], selected bool) {
 	bucket, next := plan.bucket, plan.reader
 	if bucket == nil {
 		c.storage.unprojectedEdgeCount--
@@ -785,7 +803,9 @@ func (c *GraphCache[S, T]) applyStoredEdgeResetPlan(plan plannedStoredEdgeReset[
 			next.reset.floorOwner = &edgeFloorPublication{}
 		}
 		if floorChanged {
-			c.storage.retainEdgeFloorEditLocked(plan.key, next.reset.floorOwner, overlay)
+			// A selected reset already owns the updated deadline rows.
+			// Its witness acknowledgement samples that new cut.
+			c.storage.retainEdgeFloorEditLocked(plan.key, next.reset.floorOwner, overlay, selected)
 		}
 		if topologyChanged {
 			c.storage.pendingEdgeTopology.retain(plan.key, pendingEdgeTopologyEdit{
@@ -892,6 +912,10 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 		o.cache.publicationGate.Lock()
 		defer o.cache.publicationGate.Unlock()
 	}
+	_ = o.storagePublishedLocked()
+}
+
+func (o *StoredEdgeResetOwner[S, T]) storagePublishedLocked() (err error) {
 	var bucket *weight
 	if o.effect.removeHeader {
 		bucket = o.store.detachedReset(o.key)
@@ -899,21 +923,21 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 		bucket = o.cache.edges.bucket(o.key.Tail, o.key.Head)
 	}
 	if bucket == nil {
-		return
+		return nil
 	}
 	bucket.mu.Lock()
 	var settleUnprojected bool
 	defer func() {
 		bucket.mu.Unlock()
 		if settleUnprojected {
-			if err := o.cache.reelideSettledEdgeLocked(EdgeKey[S](o.key), bucket, o.lineage); err != nil {
-				_ = o.store.fence(err)
+			if settleErr := o.cache.reelideSettledEdgeLocked(EdgeKey[S](o.key), bucket, o.lineage); settleErr != nil {
+				err = o.store.fence(settleErr)
 			}
 		}
 	}()
 	pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
 	if !ok || pending.reset != o || !pending.resetPending {
-		return
+		return nil
 	}
 	delete(bucket.changes, graphstore.SourceID{})
 	if len(pending.sources) == 0 {
@@ -924,9 +948,10 @@ func (o *StoredEdgeResetOwner[S, T]) StoragePublished() {
 		} else {
 			bucket.releaseWeightLocked()
 		}
-		return
+		return nil
 	}
 	next := *pending
 	next.resetPending = false
 	bucket.reader = &next
+	return nil
 }

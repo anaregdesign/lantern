@@ -92,6 +92,15 @@ peer Add shares the queue-owned original Edge, Contribution IDs and Receipt
 data with its receiver decision. The receiver retains its own accepted
 positions and detaches outward wire messages.
 
+For certified existing Edge Put operations, Core prepares the accepted Reset
+plans under the graph gate and lends their exact row writer to the shared
+publication owner. The writer streams the committed Sources, keeping newer
+survivors and the selected causal floors. GraphCache applies and acknowledges
+the accepted plans after Tarp selects the cut. A definite WAL refusal can
+transfer those same plans to original-owner repair. A changed preimage
+discards the plan, and a failure after durable selection fences serving until
+recovery. An older peer Put can advance Origin and Relay with no Edge writes.
+
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
 retains publication -> receipt-origin -> Store snapshot -> retired catalog ->

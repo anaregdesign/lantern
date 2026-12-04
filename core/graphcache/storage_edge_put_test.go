@@ -404,10 +404,20 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 	}
 
 	admit := func(items []EdgeItem[string], admission *WriteAdmission) (StoredEdgeResetBatch[string, string], []PutOutcome, error) {
+		var tx *EdgeResetTransaction[string, string]
+		var err error
 		if local {
-			return graph.TryApplyStoredLocalEdgePuts(ctx, items, stamp(5), admission)
+			tx, err = graph.BeginStoredLocalEdgePuts(ctx, items, stamp(5), admission)
+		} else {
+			tx, err = graph.BeginStoredPeerEdgePuts(ctx, items, stamp(5))
 		}
-		return graph.TryApplyStoredPeerEdgePuts(ctx, items, stamp(5))
+		if err != nil || tx == nil {
+			return nil, nil, err
+		}
+		defer tx.Abort()
+		owners, outcomes := tx.RetainForRepair(), tx.Result()
+		tx.Commit()
+		return owners, outcomes, nil
 	}
 	allowed := &WriteAdmission{RequireLiveEndpoints: true}
 	checkUnchanged := func() {
@@ -439,9 +449,10 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 	} else {
 		// A local budget must not change the outcome of an accepted peer WAL.
 		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
-		owners, outcomes, err := graph.TryApplyStoredPeerEdgePuts(ctx, pending, headers[1].HLC)
-		if err != nil || owners != nil || outcomes != nil {
-			t.Fatalf("equal-HLC peer Put bypassed existing replay rules: %v/%v/%v", owners, outcomes, err)
+		tx, err := graph.BeginStoredPeerEdgePuts(ctx, pending, headers[1].HLC)
+		if err != nil || tx != nil {
+			tx.Abort()
+			t.Fatalf("equal-HLC peer Put bypassed existing replay rules: %v/%v", tx, err)
 		}
 	}
 	checkUnchanged()

@@ -99,7 +99,13 @@ func TestStoredPutRepairsAnUnprojectedEdge(t *testing.T) {
 			admission := &WriteAdmission{RequireLiveEndpoints: true}
 			apply := func(item EdgeItem[string], stamp hlc.Timestamp) (*StoredEdgeResetOwner[string, string], PutOutcome, error) {
 				if tc.local {
-					owners, outcomes, err := graph.TryApplyStoredLocalEdgePuts(ctx, []EdgeItem[string]{item}, stamp, admission)
+					tx, err := graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{item}, stamp, admission)
+					if err != nil || tx == nil {
+						return nil, 0, err
+					}
+					defer tx.Abort()
+					owners, outcomes := tx.RetainForRepair(), tx.Result()
+					tx.Commit()
 					var owner *StoredEdgeResetOwner[string, string]
 					var outcome PutOutcome
 					if len(owners) != 0 {

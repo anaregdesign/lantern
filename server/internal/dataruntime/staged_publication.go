@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/tarp"
 )
 
 // stagedPublication holds the service's publication gates from origin
@@ -381,6 +382,13 @@ func (d publicationDisposition) requiresRecovery() bool {
 
 func stagedPublicationRequiresRecovery(err error) bool {
 	return classifyPublication(err).requiresRecovery()
+}
+
+func canRetainStagedGraphWAL(disposition publicationDisposition, err error) bool {
+	var definite *mutationlog.DefiniteWALAbort
+	return disposition == publicationNotApplied && errors.As(err, &definite) &&
+		!errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) && !errors.Is(err, graphcache.ErrStoredEdgeResetPreimage) &&
+		!errors.Is(err, graphstore.ErrRowRunScratchBudget) && !errors.Is(err, tarp.ErrTooLarge) && diskSearchWriteRejection(err) == nil
 }
 
 var errMutationOriginGap = errors.New("mutation origin is not contiguous")
