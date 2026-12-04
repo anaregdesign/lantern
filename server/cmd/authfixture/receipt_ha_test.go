@@ -5,11 +5,14 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
 
 func TestReceiptHAControlPartitionsOnlyData(t *testing.T) {
 	control := &receiptHAControl{}
 	data := "/graph.v1.LanternReplicationService/Subscribe"
+	resume := graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure
 	policy := "/graph.v1.LanternSecurityPeerService/GetPolicySnapshot"
 	for _, tc := range []struct {
 		caller, target int
@@ -18,6 +21,8 @@ func TestReceiptHAControlPartitionsOnlyData(t *testing.T) {
 	}{
 		{1, 2, data, true}, {2, 1, data, true}, {1, 3, data, false}, {3, 2, data, false},
 		{0, 1, data, false}, {1, 0, data, false}, {3, 0, policy, false}, {1, 3, policy, false},
+		{1, 2, resume, true}, {2, 1, resume, true}, {1, 3, resume, false}, {3, 2, resume, false},
+		{0, 1, resume, false}, {1, 0, resume, false}, {1, 2, resume + "Unknown", false},
 		{1, 2, "/graph.v1.LanternService/GetVertex", false},
 	} {
 		if got := control.allowed(tc.caller, tc.target, tc.path); got != tc.allow {
@@ -27,6 +32,9 @@ func TestReceiptHAControlPartitionsOnlyData(t *testing.T) {
 	control.connected.Store(true)
 	if !control.allowed(3, 2, data) || control.allowed(1, 0, data) || control.allowed(0, 3, data) {
 		t.Fatal("relay broadened the separate control participant's data plane")
+	}
+	if !control.allowed(3, 2, resume) || control.allowed(1, 0, resume) || control.allowed(0, 3, resume) {
+		t.Fatal("counted Resume must follow the same data partition")
 	}
 }
 
