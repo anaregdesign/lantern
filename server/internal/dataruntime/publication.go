@@ -195,8 +195,9 @@ func completeSelectedGraphRebuild(rebuild func(context.Context) error) error {
 }
 
 type snapshotInstallCompletion struct {
-	done       chan struct{}
-	watermarks *graphSnapshotWatermarks // replicationCutMu
+	done                 chan struct{}
+	watermarks           *graphSnapshotWatermarks // replicationCutMu
+	selectedGraphRebuild bool                     // replicationCutMu
 }
 
 // Wait for only the currently admitted attempt, without retaining any service
@@ -514,6 +515,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					// The durable selector succeeded and the install still
 					// owns the fault. Committed-view callers can observe it
 					// while recovery builds the projection under the Core cut.
+					completion.selectedGraphRebuild = true
 					gate.Unlock()
 					s.snapshotReadCutMu.Unlock()
 					logger.Warn("publication fault transition",

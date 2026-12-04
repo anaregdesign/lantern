@@ -39,7 +39,17 @@ func (s *Executor) commitTarpSearchGraphRows(ctx context.Context, write func() e
 		return errTarpSearchGraphCommitDeferred
 	}
 	defer s.replicationCutMu.RUnlock()
-	if s.snapshotInstallFaulted {
+	switch {
+	case s.receiptCommitFaulted, s.storageFault() != nil:
+		return errTarpSearchGraphCommitDeferred
+	case s.snapshotInstallFaulted:
+		// Internal Search rows may follow this attempt's confirmed Graph
+		// selector while the local projection still fences public Search.
+		attempt := s.activeSnapshotInstall.Load()
+		if s.publicationFaultCount != 1 || attempt == nil || !attempt.selectedGraphRebuild {
+			return errTarpSearchGraphCommitDeferred
+		}
+	case s.publicationFaultCount != 0:
 		return errTarpSearchGraphCommitDeferred
 	}
 	return write()
