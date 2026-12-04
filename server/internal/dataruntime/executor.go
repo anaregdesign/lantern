@@ -1069,22 +1069,6 @@ func putOutcomes(outcomes []graphcache.PutOutcome, want int) ([]pb.PutOutcome, e
 	return wire, nil
 }
 
-func replicatedPutVerticesMutation(in []*pb.Vertex, outcomes []graphcache.PutOutcome) *pb.MutationOp {
-	entries := make([]*pb.ReplicatedPutVertex, 0, len(outcomes))
-	for i, outcome := range outcomes {
-		switch outcome {
-		case graphcache.PutOutcomeAppliedAndLive:
-			entries = append(entries, &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{Live: in[i]}})
-		case graphcache.PutOutcomeExpired:
-			entries = append(entries, &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: in[i].GetKey()}}})
-		}
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	return &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}}}
-}
-
 func replicatedPutEdgesMutation(in []*pb.Edge, outcomes []graphcache.PutOutcome, noEndpointCreation ...bool) *pb.MutationOp {
 	entries := make([]*pb.ReplicatedPutEdge, 0, len(outcomes))
 	for i, outcome := range outcomes {
@@ -1112,14 +1096,16 @@ func acceptedPutOutcomes(outcomes []graphcache.PutOutcome) []graphcache.PutOutco
 }
 
 func (s *Executor) preflightLocalGraphPutVerticesLocked(in []*pb.Vertex, ts hlc.Timestamp) error {
-	outcomes := make([]graphcache.PutOutcome, len(in))
-	for i := range outcomes {
-		outcomes[i] = graphcache.PutOutcomeAppliedAndLive
-	}
-	op := replicatedPutVerticesMutation(in, outcomes)
-	if op == nil {
+	if len(in) == 0 {
 		return nil
 	}
+	// Check the largest relay shape before application has decided which
+	// inputs are accepted. This projection only borrows request values.
+	entries := make([]*pb.ReplicatedPutVertex, len(in))
+	for i, vertex := range in {
+		entries[i] = &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{Live: vertex}}
+	}
+	op := &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}}}
 	mutation := s.newLocalMutationLocked(op, ts)
 	if s.publicationFaultCount != 0 && s.stagedLocalVertexGraphLocked() == nil {
 		if err := s.checkUnscopedOwnedEdgeOverlap(mutation); err != nil {
