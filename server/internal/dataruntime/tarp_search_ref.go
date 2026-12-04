@@ -33,24 +33,23 @@ func (s *Executor) commitTarpSearchGraphRows(ctx context.Context, write func() e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// The refresh may already own Search admission. Defer instead of
-	// waiting behind a graph writer, and keep sidecar work outside the gate.
-	if !s.replicationCutMu.TryRLock() {
+	// Ordinary writers can own publication while waiting for Search
+	// admission. Borrow just the Snapshot cut for the Graph-row commit.
+	// A waiting Snapshot can itself be behind an ordinary writer.
+	if !s.snapshotReadCutMu.TryRLock() {
 		return errTarpSearchGraphCommitDeferred
 	}
-	defer s.replicationCutMu.RUnlock()
-	switch {
-	case s.receiptCommitFaulted, s.storageFault() != nil:
+	defer s.snapshotReadCutMu.RUnlock()
+	if s.storageFault() != nil {
 		return errTarpSearchGraphCommitDeferred
-	case s.snapshotInstallFaulted:
+	}
+	if s.snapshotInstallFaulted {
 		// Internal Search rows may follow this attempt's confirmed Graph
 		// selector while the local projection still fences public Search.
 		attempt := s.activeSnapshotInstall.Load()
-		if s.publicationFaultCount != 1 || attempt == nil || !attempt.selectedGraphRebuild {
+		if attempt == nil || !attempt.searchCommitOnSelectedGraph {
 			return errTarpSearchGraphCommitDeferred
 		}
-	case s.publicationFaultCount != 0:
-		return errTarpSearchGraphCommitDeferred
 	}
 	return write()
 }

@@ -315,6 +315,7 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 		t.Fatal(err)
 	}
 	reader := relay.diskSearch
+	reader.commitGraph = executor.commitTarpSearchGraphRows
 	base := reader.base.Load()
 
 	// Retain the Graph writer gate while refresh commits the newer footer

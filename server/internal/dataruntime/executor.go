@@ -104,8 +104,8 @@ type Executor struct {
 	// may wait for that attempt, then run their original admission checks.
 	activeSnapshotInstall atomic.Pointer[snapshotInstallCompletion]
 	// Readers hold the shared side while accessing GraphCache and detaching
-	// results. Snapshot admission and verified fault-clear take the exclusive
-	// side without blocking unrelated WAL publication for a long graph read.
+	// results. Search uses it for Graph service-row commits. Snapshot admission
+	// and the selected Graph transition take the exclusive side.
 	snapshotReadCutMu sync.RWMutex
 	// pendingMutations and its accounting are guarded by replicationCutMu.
 	pendingMutations   map[hlc.NodeID]map[uint64]*pendingMutation
@@ -120,7 +120,7 @@ type Executor struct {
 	// subscribers attached to the old generation cannot silently resume.
 	publicationFaultCh     chan struct{}
 	publicationFaultCount  int
-	snapshotInstallFaulted bool
+	snapshotInstallFaulted bool // written under both replicationCutMu and snapshotReadCutMu
 	// snapshotInstallSequence correlates local live-install diagnostics only.
 	// It is advanced under replicationCutMu after checked admission succeeds.
 	snapshotInstallSequence uint64
