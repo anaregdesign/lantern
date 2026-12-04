@@ -2,11 +2,14 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // newDegreeFakeService seeds a fake backend whose per-direction degrees under
@@ -176,5 +179,59 @@ func TestTopVerticesByDegree_FailsClosedUntilVerifiedSnapshot(t *testing.T) {
 	retry(true)
 	if resp, err := svc.TopVerticesByDegree(ctx, request); err != nil || len(resp.GetEntries()) != 3 {
 		t.Fatalf("degree after verified retry = (%+v, %v), want three vertices", resp, err)
+	}
+}
+
+func TestStoredDegreeWorkspaceUsesWinningRank(t *testing.T) {
+	ctx := t.Context()
+	_, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	put := func(key string, weight float32) error {
+		_, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key, Head: "sink", Weight: weight}})
+		return err
+	}
+	for _, key := range []string{"n:a", "n:b", "n:c"} {
+		if err := put(key, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := &pb.TopVerticesByDegreeRequest{Prefix: "n:", K: 2, Weighted: true}
+	var original []uint64
+	retained, err := executor.TopVerticesByDegree(rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+		original = append(original, bytes)
+		return nil
+	}), query)
+	if err != nil || len(retained.GetEntries()) != 2 || retained.GetEntries()[0].GetKey() != "n:a" || retained.GetEntries()[1].GetKey() != "n:b" {
+		t.Fatalf("stored lexical tie = %v/%v", retained, err)
+	}
+	// The ranker admits just two 32-byte entries and their keys, and
+	// includes both earlier and replacement backing during the growth.
+	if !slices.Equal(original, []uint64{35, 102, 70 + 2*degreeWireEntryBytes}) {
+		t.Fatalf("retained ranking and response charge = %v", original)
+	}
+	var retry []uint64
+	result, err := executor.TopVerticesByDegree(rpcwire.WithResponseMaterialization(ctx, func(bytes uint64) error {
+		retry = append(retry, bytes)
+		if len(retry) == 1 {
+			return put("n:c", 8)
+		}
+		return nil
+	}), query)
+	if err != nil || len(result.GetEntries()) != 2 || result.GetEntries()[0].GetKey() != "n:c" || result.GetEntries()[1].GetKey() != "n:a" {
+		t.Fatalf("winning ranking = %v/%v", result, err)
+	}
+	if want := []uint64{35, 102, 35, 102, 73, 70 + 2*degreeWireEntryBytes}; !slices.Equal(retry, want) {
+		t.Fatalf("retry reserved the discarded rank or omitted retained output: %v, want %v", retry, want)
+	}
+	refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("degree workspace unavailable"))
+	calls := 0
+	result, err = executor.TopVerticesByDegree(rpcwire.WithResponseMaterialization(ctx, func(uint64) error {
+		calls++
+		if calls == 2 {
+			return refusal
+		}
+		return nil
+	}), query)
+	if result != nil || !errors.Is(err, refusal) || calls != 2 {
+		t.Fatalf("refused ranking returned partial result: %v/%v, calls %d", result, err, calls)
 	}
 }

@@ -997,3 +997,68 @@ func TestPublicDataStoredIlluminateMaterializationSharesHTTPReservation(t *testi
 		delete(heads, edge.GetTail())
 	}
 }
+
+func TestPublicDataStoredDegreeMaterializationSharesHTTPReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	api := runtime.Executor().Public()
+	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "n:b"}, {Key: "n:a"}, {Key: "n:c"}}}); err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	headroom := func(bytes uint64) {
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		admission.maxBytes = admission.decodeCharge + bytes
+	}
+	handler := admission.handler(service.NewLanternServiceConnectHandler(runtime.Executor()))
+	finished := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithProtoJSON(), connect.WithSendGzip())
+	call := func() (*connect.Response[pb.TopVerticesByDegreeResponse], error) {
+		response, err := client.TopVerticesByDegree(ctx, connect.NewRequest(&pb.TopVerticesByDegreeRequest{Prefix: "n:", K: 2}))
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("Degree request did not return its reservation", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.active != 0 || admission.bytes != 0 {
+			t.Fatalf("Degree ended with %d active requests and %d reserved bytes", admission.active, admission.bytes)
+		}
+		return response, err
+	}
+	headroom(256)
+	if response, err := call(); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "materialization") {
+		t.Fatalf("Degree HTTP ownership refusal = %v/%v", response, err)
+	}
+	headroom(3 << 20)
+	response, err := call()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := response.Msg.GetEntries()
+	if len(entries) != 2 || entries[0].GetKey() != "n:a" || entries[1].GetKey() != "n:b" {
+		t.Fatalf("Degree wire ties changed: %v", entries)
+	}
+}

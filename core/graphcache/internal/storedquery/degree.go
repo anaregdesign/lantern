@@ -10,6 +10,8 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
 
+const degreeRankSlotBytes = 32 // string header, count and weighted sum
+
 // Degree selects the highest live degrees in the admitted prefix. It only
 // keeps k ranking entries, including zero-degree candidates. IN and BOTH
 // require a complete incoming projection on this cut.
@@ -27,6 +29,7 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 		}
 	}
 	ranker := ranking.NewDegreeRanker(k, weighted, func(key string) string { return key })
+	var retainedKeys, retainedBytes uint64
 	for interval := range r.scope.Ranges(prefix, false, false) {
 		for tail, err := range r.rows.VertexKeysRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false) {
 			if err == nil {
@@ -63,8 +66,32 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 					return nil, err
 				}
 			}
-			ranker.Add(candidate)
+			if r.reserveWork == nil {
+				ranker.Add(candidate)
+				continue
+			}
+			if err := ranker.AddAdmitted(candidate, func(evicted graph.DegreeEntry[string], oldSlots, newSlots int) error {
+				keys := retainedKeys + uint64(len(candidate.Key))
+				peak := keys + uint64(newSlots)*degreeRankSlotBytes
+				if oldSlots != newSlots {
+					peak += uint64(oldSlots) * degreeRankSlotBytes
+				}
+				keys -= uint64(len(evicted.Key))
+				retained := keys + uint64(newSlots)*degreeRankSlotBytes
+				if err := chargeWorkspace(ctx, r.reserveWork, peak, retained); err != nil {
+					return err
+				}
+				retainedKeys, retainedBytes = keys, retained
+				return nil
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return ranker.Sorted(), ctx.Err()
+	ranked := ranker.Sorted()
+	err := ctx.Err()
+	if err == nil && r.retainWorkResult != nil {
+		r.retainWorkResult(retainedBytes)
+	}
+	return ranked, err
 }

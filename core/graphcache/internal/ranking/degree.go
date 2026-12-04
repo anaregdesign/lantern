@@ -39,15 +39,43 @@ func (r *DegreeRanker[S]) compare(a, b graph.DegreeEntry[S]) int {
 
 // Add considers an entry for the bounded result.
 func (r *DegreeRanker[S]) Add(entry graph.DegreeEntry[S]) {
+	_ = r.AddAdmitted(entry, nil)
+}
+
+// AddAdmitted checks admission before retaining an accepted entry. The
+// callback sees an evicted entry only for replacements and counts both
+// backing sizes when the heap grows. Refusal leaves the ranking unchanged.
+func (r *DegreeRanker[S]) AddAdmitted(entry graph.DegreeEntry[S], admit func(evicted graph.DegreeEntry[S], oldSlots, newSlots int) error) error {
 	if len(r.entries) < r.limit {
+		if admit != nil {
+			oldSlots, newSlots := cap(r.entries), cap(r.entries)
+			if len(r.entries) == oldSlots {
+				newSlots = oldSlots + max(1, min(oldSlots, r.limit-oldSlots))
+			}
+			if err := admit(graph.DegreeEntry[S]{}, oldSlots, newSlots); err != nil {
+				return err
+			}
+			if newSlots != oldSlots {
+				entries := make([]graph.DegreeEntry[S], len(r.entries), newSlots)
+				copy(entries, r.entries)
+				r.entries = entries
+			}
+		}
 		r.entries = append(r.entries, entry)
 		if len(r.entries) == r.limit {
 			heap.Init(r)
 		}
 	} else if len(r.entries) != 0 && r.compare(entry, r.entries[0]) < 0 {
+		if admit != nil {
+			slots := cap(r.entries)
+			if err := admit(r.entries[0], slots, slots); err != nil {
+				return err
+			}
+		}
 		r.entries[0] = entry
 		heap.Fix(r, 0)
 	}
+	return nil
 }
 
 // Sorted returns the retained entries in ranked order.
