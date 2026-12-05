@@ -1,0 +1,257 @@
+diff --git a/server/provider/graph_storage_test.go b/server/provider/graph_storage_test.go
+index fbd736fd..8e4f400d 100644
+--- a/server/provider/graph_storage_test.go
++++ b/server/provider/graph_storage_test.go
+@@ -1,7 +1,9 @@
+ package provider
+ 
+ import (
++	"encoding/binary"
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -15,12 +17,14 @@ import (
+ 	"github.com/anaregdesign/lantern/core/graphstore"
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
++	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/backup"
+ 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+ 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+ 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+ 	"github.com/anaregdesign/lantern/server/internal/query"
++	"github.com/anaregdesign/lantern/server/internal/requestbudget"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+@@ -590,3 +594,227 @@ func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t
+ 		check(runtime, 1)
+ 	})
+ }
++
++func TestGraphStoreStructuralEdgeAxis(t *testing.T) {
++	ctx := t.Context()
++	const (
++		small              = 128
++		large              = 2048
++		vertexCount        = 2 * large
++		chunk              = 128
++		weight             = 3
++		workCap     uint64 = 16 << 10
++	)
++	cache := CacheConfig{
++		CacheSettings: CacheSettings{
++			DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour,
++			MaxVertices: vertexCount, MaxEdges: large,
++			TarpBudgets: tarpstorage.Budgets{BTreeMemoryBytes: 8 << 20, ValueCacheBytes: 40 << 20},
++		},
++		namespaceFormat: keyspace.Version,
++	}
++	node := hlc.NodeID{0x54}
++	replication := ReplicationConfig{NodeID: node, nodeIDExplicit: true}
++	log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
++	open := func(mode ReceiptMode) (*dataruntime.ServingRuntime, func()) {
++		t.Helper()
++		runtime, closeRuntime, err := NewServingRuntime(validReceiptProviderConfig(mode), cache, SearchConfig{}, log, replication, backup.Config{}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(closeRuntime)
++		return runtime, closeRuntime
++	}
++	_, closeFresh := open(ReceiptModeFresh)
++	closeFresh()
++	rows, err := graphstorage.Rows()
++	if err != nil {
++		t.Fatal(err)
++	}
++	tail := func(i int) string { return fmt.Sprintf("tail-%04d", i) }
++	head := func(i int) string { return fmt.Sprintf("head-%04d", i) }
++	edgeKey := func(i int) graphstore.EdgeKey[string] {
++		return graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + tail(i), Head: keyspace.DataPrefix + head(i)}
++	}
++	source := func(i int) (graphstore.SourceID, graphstore.Source) {
++		var identity graphstore.SourceID
++		binary.BigEndian.PutUint64(identity.ContribID[16:], uint64(i+1))
++		return identity, graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(i + 1), NodeID: node}, Weight: weight}
++	}
++	checkCut := func(view *graphstore.ReadView, expectedEdges int) {
++		t.Helper()
++		stats, err := view.Rows().VerifyTopology(ctx)
++		if err != nil || stats.Edges != uint64(expectedEdges) || stats.NonemptyTails != uint64(expectedEdges) {
++			t.Fatalf("selected topology = %+v/%v, want %d disjoint Edges", stats, err, expectedEdges)
++		}
++		vertices := 0
++		for _, err := range rows.VertexKeysRange(ctx, view.Rows(), "", "", nil, false) {
++			if err != nil {
++				t.Fatal(err)
++			}
++			vertices++
++		}
++		if vertices != vertexCount {
++			t.Fatalf("fixed Vertex set has %d keys, want %d", vertices, vertexCount)
++		}
++		i := 0
++		for edge, err := range rows.Edges(ctx, view.Snapshot, view.Generation, "", "", nil, false) {
++			if err != nil {
++				t.Fatal(err)
++			}
++			// The selected Edge keys form a matching: no Tail or Head occurs twice.
++			if i >= expectedEdges || edge.Key != edgeKey(i) {
++				t.Fatalf("selected Edge %d = %v, want its distinct pair", i, edge.Key)
++			}
++			count, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), edge.Key, 2)
++			if err != nil || count != 1 {
++				t.Fatalf("Edge %v owns %d Sources: %v", edge.Key, count, err)
++			}
++			id, want := source(i)
++			got, found, err := rows.GetSelectedSource(ctx, view, edge.Key, id)
++			if err != nil || !found || !got.Equal(want) {
++				t.Fatalf("selected Source on Edge %v = %+v/%t/%v, want %+v", edge.Key, got, found, err, want)
++			}
++			i++
++		}
++		if i != expectedEdges {
++			t.Fatalf("cut has %d selected Edges, want %d", i, expectedEdges)
++		}
++		for key, want := range map[string]graphstore.TopologyDegree{
++			edgeKey(0).Tail: {Out: 1},
++			edgeKey(0).Head: {In: 1},
++		} {
++			observed, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
++			if err != nil || observed != want {
++				t.Fatalf("fixed hot degree of %q = %+v/%v, want %+v", key, observed, err, want)
++			}
++		}
++	}
++	seed := func(first, last int) {
++		t.Helper()
++		db, err := graphstore.OpenExistingWithBudgets(ctx, cache.DataDir, node, cache.TarpBudgets)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer func() { _ = db.Close() }()
++		var old *graphstore.ReadView
++		if first == 0 {
++			for start := 0; start < large; start += chunk {
++				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++					for i := start; i < min(large, start+chunk); i++ {
++						pair := edgeKey(i)
++						for _, key := range [...]string{pair.Tail, pair.Head} {
++							vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "fixed payload"}}
++							if err := rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: vertex}); err != nil {
++								return err
++							}
++						}
++					}
++					return nil
++				}); err != nil {
++					t.Fatal(err)
++				}
++			}
++		} else {
++			old, err = db.Read()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer func() {
++				if err := old.Close(); err != nil {
++					t.Error(err)
++				}
++			}()
++		}
++		for start := first; start < last; start += chunk {
++			if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++				for i := start; i < min(last, start+chunk); i++ {
++					id, row := source(i)
++					if err := rows.StageEdgeSources(ctx, w, edgeKey(i), nil, &graphstore.Edge{}, func(edits *graphstore.EdgeSourceEdits) error {
++						return edits.Replace(id, nil, &row)
++					}); err != nil {
++						return err
++					}
++				}
++				return nil
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if old != nil {
++			checkCut(old, first)
++			id, _ := source(first)
++			if _, found, err := rows.GetSelectedSource(ctx, old, edgeKey(first), id); err != nil || found {
++				t.Fatalf("old pin saw a later Edge Source: %t/%v", found, err)
++			}
++		}
++	}
++	checkServing := func(expectedEdges int) uint64 {
++		t.Helper()
++		runtime, closeRuntime := open(ReceiptModeRestart)
++		defer closeRuntime()
++		graph := runtime.GraphCache()
++		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() ||
++			graph.VertexCount() != vertexCount || graph.EdgeCount() != expectedEdges ||
++			len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
++			t.Fatalf("Full Receipt reopen retained descriptors or changed counts: vertices %d/%d, edges %d/%d",
++				graph.VertexCount(), len(graph.SnapshotVertices()), graph.EdgeCount(), graph.ResidentEdgeCount())
++		}
++		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++			checkCut(view, expectedEdges)
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++		public := runtime.Executor().WithTraversalLimits(dataruntime.TraversalLimits{
++			WorkBudget: graphcache.PPRWorkBudget{MaxPushes: 64, MaxTouchedEdges: 8}, MaxResults: 4,
++		}).Public()
++		wantEdge := &pb.Edge{Tail: tail(0), Head: head(0), Weight: weight}
++		detail, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: wantEdge.GetTail(), Head: wantEdge.GetHead()})
++		if err != nil || !proto.Equal(detail.GetEdge(), wantEdge) {
++			t.Fatalf("hot point Edge = %v/%v, want %v", detail, err, wantEdge)
++		}
++		bfs := &pb.IlluminateRequest{
++			Seed: tail(0), Weighting: pb.Weighting_WEIGHTING_RAW,
++			Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
++		}
++		refused := connect.NewError(connect.CodeResourceExhausted, errors.New("fixture response-workspace limit"))
++		if walk, err := public.Illuminate(requestbudget.WithResponseMaterialization(ctx, func(uint64) error { return refused }), bfs); walk != nil || !errors.Is(err, refused) {
++			t.Fatalf("Illuminate bypassed an explicit response refusal: %v/%v", walk, err)
++		}
++		var peak uint64
++		charged := requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
++			peak = max(peak, n)
++			if n > workCap {
++				return refused
++			}
++			return nil
++		})
++		walk, err := public.Illuminate(charged, bfs)
++		vertices, edges := walk.GetGraph().GetVertices(), walk.GetGraph().GetEdges()
++		if err != nil || len(vertices) != 2 || len(edges) != 1 || !proto.Equal(edges[0], wantEdge) {
++			t.Fatalf("hot traversal = %v/%v", walk, err)
++		}
++		remaining := map[string]bool{tail(0): true, head(0): true}
++		for _, vertex := range vertices {
++			if !remaining[vertex.GetKey()] || vertex.GetString_() != "fixed payload" {
++				t.Fatalf("hot traversal returned unexpected Vertex %v", vertex)
++			}
++			delete(remaining, vertex.GetKey())
++		}
++		if peak == 0 || peak > workCap || len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 ||
++			runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
++			t.Fatalf("hot traversal exceeded budget or retained descriptors/pins: peak=%d", peak)
++		}
++		t.Logf("Full Receipt reopen: vertices=%d edges=%d sources=%d max and hot degree=1, resident Vertex/Edge=0/0, hot traversal peak=%d/%d bytes",
++			vertexCount, expectedEdges, expectedEdges, peak, workCap)
++		return peak
++	}
++	seed(0, small)
++	before := checkServing(small)
++	seed(small, large)
++	after := checkServing(large)
++	if before != after {
++		t.Fatalf("independent Edge growth changed the fixed traversal workspace: %d -> %d", before, after)
++	}
++}

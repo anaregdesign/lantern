@@ -45,3 +45,9 @@ go test -p=1 -race -shuffle=on ./server/provider -run '^TestGraphStoreStructural
 The case grows settled Vertices from 258 to 4,098 with a fixed 1:1 permanent/finite mix, zero Edges and Sources, two fixed hot rows, and the same caps and admitted concurrency. Both Full Receipt reopens retain zero resident Vertex and Edge descriptors. The first and retained-value continuation pages charge 11,091 B and 11,109 B respectively in each cell, under 16,384 B. The oversized request returns ResourceExhausted before it returns a response. Old point reads remain exact across growth, and the provider releases its read pins.
 
 The original Source and degree fixtures also passed on the LGS6 production tree at `c56bee9e5aeb225d8eb42dbe0bd4babbcf2f68bb`. Apply the same named patches to that commit. Each touched only its paired test file. These checks cover the finite applied structures and requested work charges; process-wide memory and delayed partial masks retain separate worklist entries.
+
+## LGS6 and independent settled Edges
+
+Use the same exact `d0153c282fc4b170124ccdfa84a59e19230bb961` source and commands as the Vertex case above, substituting `edge-axis-lgs6.patch` and `TestGraphStoreStructuralEdgeAxis`. Apply it on its own clean checkout.
+
+The separate Edge test fixes 4,096 permanent Vertex endpoints and both maximum and hot in/out degree at one. It grows disjoint Edges from 128 to 2,048, with one permanent explicit Source per Edge. Both actual Full Receipt reopens retain zero resident Vertex descriptors and Edge buckets. The fixed hot point read and one-step BFS return the same values. Both admitted traversals charge 7,468 B under 16,384 B; the refused query returns no response or retained pin, and the old pin sees the original exact count. Source total necessarily follows Edge count in this case; the earlier Source axis independently varies count inside one Edge.
