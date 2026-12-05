@@ -674,14 +674,14 @@ func TestDisjointContributionDeleteStageKeepsUnrelatedGraphOwner(t *testing.T) {
 			return nil, 0, err
 		}
 		owner := executor.provedPeerGraphOwner(peer)
-		if owner == nil || executor.publicationFaultCount != 1 || !executor.canStageContributionDeleteLocked(keys, false) {
+		if owner == nil || executor.publicationFaultCount != 1 || !executor.canStageContributionDeleteLocked(keys, contributionDeleteAny) {
 			t.Fatal("complete disjoint peer fault did not qualify the stage")
 		}
-		if executor.canStageContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{{Tail: "other-tail", Head: target.GetHead()}}, false) {
+		if executor.canStageContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{{Tail: "other-tail", Head: target.GetHead()}}, contributionDeleteAny) {
 			t.Fatal("shared endpoint qualified as disjoint")
 		}
 		delete(executor.pendingGraphOwners, peer)
-		incomplete := executor.canStageContributionDeleteLocked(keys, false)
+		incomplete := executor.canStageContributionDeleteLocked(keys, contributionDeleteAny)
 		executor.pendingGraphOwners[peer] = owner
 		if incomplete {
 			t.Fatal("missing exact fault owner fell back to the delivery queue")
@@ -932,8 +932,8 @@ func TestGraphOnlyMissingContributionDeleteOverPendingVertexPut(t *testing.T) {
 
 func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 	for _, tc := range []struct {
-		name                                          string
-		peer, priorFirst, hasEdge, addHeld, newHeader bool
+		name                                                    string
+		peer, priorFirst, hasEdge, survivor, addHeld, newHeader bool
 	}{
 		{name: "local floor only before prior"},
 		{name: "peer floor only after prior", peer: true, priorFirst: true},
@@ -945,6 +945,8 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 		{name: "peer terminal before protected Source", peer: true, hasEdge: true, addHeld: true},
 		{name: "local floor only before protected header", addHeld: true, newHeader: true},
 		{name: "peer floor only after protected header", peer: true, priorFirst: true, addHeld: true, newHeader: true},
+		{name: "local nonterminal before protected header", hasEdge: true, survivor: true, addHeld: true, newHeader: true},
+		{name: "peer nonterminal after protected header", peer: true, priorFirst: true, hasEdge: true, survivor: true, addHeld: true, newHeader: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
@@ -954,6 +956,7 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 			absent := graphstore.EdgeKey[string]{Tail: live.Tail, Head: "data:prior"}
 			target := graphstore.EdgeKey[string]{Tail: live.Tail, Head: "data:victim"}
 			id := graphcache.ContribID{9}
+			survivor := graphcache.ContribID{10}
 			deadline := timestamppb.New(time.Now().Add(time.Hour))
 			if _, err := s.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 				{Key: "a", Expiration: deadline}, {Key: "victim", Expiration: deadline},
@@ -968,6 +971,13 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 			if tc.hasEdge {
 				if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{
 					Edge: &pb.Edge{Tail: "a", Head: "victim", Weight: 7}, ContribId: id[:],
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.survivor {
+				if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: "a", Head: "victim", Weight: -11}, ContribId: survivor[:],
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -993,15 +1003,18 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 				distinct[0],
 				{Tail: priorPair.Tail, Head: priorPair.Head, ContribID: id},
 			}
-			full := s.canStageContributionDeleteLocked(distinct, false)
-			floorOnly := s.canStageContributionDeleteLocked(distinct, true)
-			samePair := s.canStageContributionDeleteLocked(touching, false) || s.canStageContributionDeleteLocked(touching, true)
+			full := s.canStageContributionDeleteLocked(distinct, contributionDeleteAny)
+			keepTopology := s.canStageContributionDeleteLocked(distinct, contributionDeleteKeepTopology)
+			floorOnly := s.canStageContributionDeleteLocked(distinct, contributionDeleteFloorsOnly)
+			samePair := s.canStageContributionDeleteLocked(touching, contributionDeleteAny) ||
+				s.canStageContributionDeleteLocked(touching, contributionDeleteKeepTopology) ||
+				s.canStageContributionDeleteLocked(touching, contributionDeleteFloorsOnly)
 			gate.Unlock()
 			if samePair {
 				t.Fatal("a Delete on the held pair cannot bypass its Original even with a different contribution ID")
 			}
-			if full == tc.newHeader || !floorOnly {
-				t.Fatalf("distinct pair admission: full=%t, floor-only=%t, prior new header=%t", full, floorOnly, tc.newHeader)
+			if full == tc.newHeader || !keepTopology || !floorOnly {
+				t.Fatalf("distinct pair admission: full=%t, keep-topology=%t, floor-only=%t, prior new header=%t", full, keepTopology, floorOnly, tc.newHeader)
 			}
 			origin := rt.NodeID()
 			if tc.peer {
@@ -1070,10 +1083,20 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 				if err != nil || found != wantDelete || found && (floor.HLC.NodeID != origin || floor.Expiration.IsZero()) {
 					t.Fatalf("selected C2 floor = %+v/%t/%v, want Origin %x, present %t", floor, found, err, origin, wantDelete)
 				}
-				if tc.hasEdge && !wantDelete {
-					source, found, err := rows.GetSource(view.Snapshot, view.Generation, target, graphstore.SourceID{ContribID: id})
-					if err != nil || !found || source.Weight != 7 {
-						t.Fatalf("unselected C2 removed the original Source: %+v/%t/%v", source, found, err)
+				targetPresent := tc.survivor || tc.hasEdge && !wantDelete
+				if targetPresent {
+					source, found, err := rows.GetSource(snap, gen, target, graphstore.SourceID{ContribID: id})
+					if err != nil || found == wantDelete || found && source.Weight != 7 {
+						t.Fatalf("selected C2 victim = %+v/%t/%v, want present %t", source, found, err, !wantDelete)
+					}
+					if err := rows.CheckIncomingEdge(snap, gen, target); err != nil {
+						t.Fatal(err)
+					}
+					if tc.survivor {
+						source, found, err := rows.GetSource(snap, gen, target, graphstore.SourceID{ContribID: survivor})
+						if err != nil || !found || source.Weight != -11 {
+							t.Fatalf("selected C2 changed the surviving Source: %+v/%t/%v", source, found, err)
+						}
 					}
 				} else if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, target); err != nil {
 					t.Fatal(err)
@@ -1091,7 +1114,7 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 					t.Fatal(err)
 				}
 				degrees := [2]graphstore.TopologyDegree{sharedDegree, {}}
-				if tc.hasEdge && !wantDelete {
+				if targetPresent {
 					degrees[0].Out++
 					degrees[1].In++
 				}
@@ -1117,6 +1140,16 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 			}
 			tip, _ := rt.log.LastSeq()
 			resident := rt.GraphCache().ResidentEdgeCount()
+			if tc.survivor && !tc.peer {
+				terminal := request("a", "victim")
+				terminal.Contributions[1] = &pb.EdgeContributionKey{Tail: "a", Head: "victim", ContribId: survivor[:]}
+				if resp, err := s.Public().DeleteEdgeContributions(ctx, terminal); resp != nil ||
+					connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, graphcache.ErrStoredContributionDeletePreimage) ||
+					rt.GraphStore().CommittedRevision() != old.Revision || s.provedPeerGraphOwner(priorOrigin) != held {
+					t.Fatalf("terminal C2 acquired the adjacent header's incidence: %v/%v", resp, err)
+				}
+				current(false, false)
+			}
 			restore := rejectGraphStageAfterRowsForTest(rt, refused)
 			for range 2 {
 				err = apply()

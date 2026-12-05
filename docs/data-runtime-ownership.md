@@ -166,8 +166,8 @@ header on a different pair. Admission proves the accepted pairs absent from
 both the selected Edge and Source indexes and the applied topology. The
 writer rechecks physical absence before selecting the floors, Origin and
 Relay without borrowing endpoint rows or degree. A definite refusal leaves
-the earlier Originals unchanged. Present buckets and unproved overlaps do
-not use this absence-only path.
+the earlier Originals unchanged. A present bucket alongside an applied
+Vertex Put does not qualify for this path.
 
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
@@ -272,10 +272,14 @@ Original, independently of the new Source and any new endpoint.
 A fresh GraphOnly Contribution Delete can use the selected Source preimage
 beside a floor-only Original or a protected Source-only Original on a
 different pair, even with a shared endpoint. For a terminal Source removal,
-the selected degree still includes the protected Add's existing header. An
-unpublished header cannot qualify a Source-removing stage. The earlier
-Original keeps its exact pair dependency; the new stage takes no repair
-ownership on definite refusal.
+the selected degree still includes the protected Add's existing header.
+If the Add instead owns an unpublished header, the Delete may remove
+Sources from a different settled, unprojected bucket only when at least
+one physical Source survives. The writer rechecks that survivor and the
+exact selected predecessors without editing endpoint rows or degree.
+Terminal and same-pair edits cannot use this proof. The earlier Original
+keeps its exact pair dependency; the new stage takes no repair ownership
+on definite refusal.
 
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The

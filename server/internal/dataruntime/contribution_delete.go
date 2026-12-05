@@ -34,7 +34,7 @@ func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeCon
 	}
 	graph := s.dirtyStoredDeleteGraphLocked()
 	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() ||
-		!s.canStageContributionDeleteLocked(keys, false) {
+		!s.canStageContributionDeleteLocked(keys, contributionDeleteAny) {
 		return nil
 	}
 	return graph
@@ -116,10 +116,17 @@ func (s *Executor) preparePendingContributionDelete(
 		return graph.PrepareStoredEdgeContributionDeleteOverPending(ctx, keys, ts, expiration, local, owners)
 	}
 	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
-	if !s.hasCertifiedGraphOnlyVertexOwner(graph) || !s.canStageContributionDeleteLocked(keys, true) {
+	if !s.hasCertifiedGraphOnlyVertexOwner(graph) {
 		return nil, nil
 	}
-	return graph.TryPrepareStoredContributionDeleteOnAbsentEdges(ctx, keys, ts, expiration, local)
+	switch {
+	case s.canStageContributionDeleteLocked(keys, contributionDeleteKeepTopology):
+		return graph.TryPrepareStoredContributionDeletePreservingTopology(ctx, keys, ts, expiration, local)
+	case s.canStageContributionDeleteLocked(keys, contributionDeleteFloorsOnly):
+		return graph.TryPrepareStoredContributionDeleteOnAbsentEdges(ctx, keys, ts, expiration, local)
+	default:
+		return nil, nil
+	}
 }
 
 func (s *Executor) tryLocalContributionDeleteOverPending(
@@ -214,7 +221,15 @@ func (s *Executor) checkReceiptEdgeDeleteCut(m *pb.Mutation) error {
 	return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 }
 
-func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string], absentOnly bool) bool {
+type contributionDeleteScope uint8
+
+const (
+	contributionDeleteAny contributionDeleteScope = iota
+	contributionDeleteKeepTopology
+	contributionDeleteFloorsOnly
+)
+
+func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string], scope contributionDeleteScope) bool {
 	pairs := make(map[graphcache.EdgeKey[string]]struct{}, len(keys))
 	endpoints := make(map[string]struct{}, 2*len(keys))
 	for _, key := range keys {
@@ -232,9 +247,10 @@ func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContri
 		}
 		if add, ok := op.(*graphAddEffectEnvelope); certifiedGraphOnly && ok && add != nil {
 			owner := add.ownedRows
-			// A selected header still counts toward degree during a terminal
-			// C2. A pending new header only coexists with floor-only edits.
-			if owner.PreservesEndpointIncidence() || absentOnly && owner.RequiresIsolatedStorage() && owner.PreservesEndpoints() {
+			// A new header can share an endpoint only when the C2 does
+			// not retire a bucket or edit incidence.
+			if owner.PreservesEndpointIncidence() ||
+				scope != contributionDeleteAny && owner.RequiresIsolatedStorage() && owner.PreservesEndpoints() {
 				return !owner.TouchesEdges(touchesPair)
 			}
 		}
@@ -244,7 +260,7 @@ func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContri
 		// An exact Vertex Put is also independent of a C2 that cannot
 		// touch selected or applied topology.
 		put, ok := op.(*graphPutEffectEnvelope)
-		return absentOnly && ok && put != nil && put.ownedVertices != nil && put.ownedVertices.putRepair != nil
+		return scope == contributionDeleteFloorsOnly && ok && put != nil && put.ownedVertices != nil && put.ownedVertices.putRepair != nil
 	})
 }
 

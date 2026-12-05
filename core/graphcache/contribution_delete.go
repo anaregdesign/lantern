@@ -275,7 +275,7 @@ type stagedEdgeContributionDelete[S comparable, T any] struct {
 	tombstoneBytes uint64
 	durableBefore  durableContributionTombstones
 	durablePlan    contributionTombstonePlan[S]
-	absentEdges    bool
+	preimage       contributionDeletePreimage
 }
 
 type contributionDeletePreimage uint8
@@ -284,7 +284,12 @@ const (
 	contributionDeleteCache contributionDeletePreimage = iota
 	contributionDeleteStored
 	contributionDeleteAbsentEdges
+	contributionDeletePreserveTopology
 )
+
+func (p contributionDeletePreimage) preservesTopology() bool {
+	return p == contributionDeleteAbsentEdges || p == contributionDeletePreserveTopology
+}
 
 // EdgeContributionDeleteTransaction holds both visibility gates until its
 // enclosing durable WAL publication commits or aborts.
@@ -328,7 +333,22 @@ func (c *GraphCache[S, T]) PrepareStoredReplicatedEdgeContributionDelete(
 func (c *GraphCache[S, T]) TryPrepareStoredContributionDeleteOnAbsentEdges(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, local bool,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
-	tx, err := c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, local, contributionDeleteAbsentEdges, nil)
+	return c.tryPrepareStoredContributionDelete(ctx, keys, ts, expiration, local, contributionDeleteAbsentEdges)
+}
+
+// TryPrepareStoredContributionDeletePreservingTopology admits only absent
+// pairs or settled unprojected buckets that retain a physical Source.
+// The caller proves that no pending publication owns any of these pairs.
+func (c *GraphCache[S, T]) TryPrepareStoredContributionDeletePreservingTopology(
+	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, local bool,
+) (*EdgeContributionDeleteTransaction[S, T], error) {
+	return c.tryPrepareStoredContributionDelete(ctx, keys, ts, expiration, local, contributionDeletePreserveTopology)
+}
+
+func (c *GraphCache[S, T]) tryPrepareStoredContributionDelete(
+	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, local bool, preimage contributionDeletePreimage,
+) (*EdgeContributionDeleteTransaction[S, T], error) {
+	tx, err := c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, local, preimage, nil)
 	if errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return nil, nil
 	}
@@ -414,7 +434,7 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 		cache: c, outcomes: make(DeleteOutcomes, len(keys)), ts: ts, expireAt: expiration,
 	}
 	stage := &stagedEdgeContributionDelete[S, T]{
-		base: base, now: now, absentEdges: preimage == contributionDeleteAbsentEdges,
+		base: base, now: now, preimage: preimage,
 		accepted: make([]IndexedEdgeContributionDelete[S], 0, len(keys)),
 	}
 	stored := preimage != contributionDeleteCache

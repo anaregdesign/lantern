@@ -27,9 +27,18 @@ func wireContributionKey(tail, head string, id []byte) *pb.EdgeContributionKey {
 }
 
 func TestContributionDelete_ExactOutcomesAndAdmissionRealConnectWire(t *testing.T) {
+	t.Run("RAM", func(t *testing.T) {
+		assertContributionDeleteExactOutcomesAndAdmission(t, newValidatedPumpNode(t, hlc.NodeID{0xe1}, 32))
+	})
+	t.Run("Tarp", func(t *testing.T) {
+		assertContributionDeleteExactOutcomesAndAdmission(t, newCertifiedPumpNode(t, hlc.NodeID{0xe1}, 0, 0))
+	})
+}
+
+func assertContributionDeleteExactOutcomesAndAdmission(t *testing.T, node *pumpNode) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	node := newValidatedPumpNode(t, hlc.NodeID{0xe1}, 32)
 	first := bytes.Repeat([]byte{0x11}, 24)
 	second := bytes.Repeat([]byte{0x22}, 24)
 	absent := bytes.Repeat([]byte{0x33}, 24)
@@ -37,8 +46,9 @@ func TestContributionDelete_ExactOutcomesAndAdmissionRealConnectWire(t *testing.
 		Edges: []*pb.Edge{
 			{Tail: "tail", Head: "head", Weight: 3},
 			{Tail: "tail", Head: "head", Weight: 5},
+			{Tail: "tail", Head: "neighbor", Weight: -9},
 		},
-		ContribIds: [][]byte{first, second},
+		ContribIds: [][]byte{first, second, first},
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -60,8 +70,8 @@ func TestContributionDelete_ExactOutcomesAndAdmissionRealConnectWire(t *testing.
 	})); err != nil {
 		t.Fatal(err)
 	}
-	if weight, ok := node.cache.GetWeight("tail", "head"); !ok || weight != 5 {
-		t.Fatalf("absent ID resurrected after targeted Delete: weight=%g live=%t", weight, ok)
+	if edge, err := node.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: "head"})); err != nil || edge.Msg.GetEdge().GetWeight() != 5 {
+		t.Fatalf("absent ID resurrected after targeted Delete: %v/%v", edge, err)
 	}
 	one, err := node.raw.DeleteEdgeContribution(ctx, connect.NewRequest(&pb.DeleteEdgeContributionRequest{Tail: "tail", Head: "head", ContribId: second}))
 	if err != nil || !one.Msg.GetExisted() {
@@ -69,6 +79,9 @@ func TestContributionDelete_ExactOutcomesAndAdmissionRealConnectWire(t *testing.
 	}
 	if _, err := node.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: "head"})); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("last contribution still visible: %v", err)
+	}
+	if edge, err := node.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: "neighbor"})); err != nil || edge.Msg.GetEdge().GetWeight() != -9 {
+		t.Fatalf("targeted Delete changed the adjacent pair: %v/%v", edge, err)
 	}
 
 	before := node.svc.LocalSeq(node.nodeID)
