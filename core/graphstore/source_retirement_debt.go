@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
@@ -103,4 +104,110 @@ func readSourceRetirementDebt(ctx context.Context, snap *tarp.Snapshot, head man
 		return sourceRetirementDebt{}, err
 	}
 	return decodeSourceRetirementDebt(raw, head.sourceRetirement)
+}
+
+// visitRows checks exact primary/order coverage under this inactive scope.
+// The charge describes ordered application key and value bytes. Every primary
+// has a distinct matching order key, so an equal order count rules out extras.
+func (d sourceRetirementDebt) visitRows(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
+	selected, err := readEdgeSourceSelection(ctx, nil, snap, d.edge)
+	if err != nil {
+		return err
+	}
+	if selected.found && selected.header.incarnation == d.incarnation {
+		return fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest)
+	}
+	primary, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceFamily, d.incarnation)
+	if err != nil {
+		return err
+	}
+	order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
+	if err != nil {
+		return err
+	}
+	var pairs, encoded uint64
+	orderKey := slices.Grow(order, rowcodec.HLCSize+rowcodec.SourceIdentitySize)
+	lower, upper := tarp.PrefixRange(primary)
+	for rawKey, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+		if width != len(primary)+rowcodec.SourceIdentitySize {
+			return fmt.Errorf("%w: invalid retired Source primary width", ErrInvalidManifest)
+		}
+		return nil
+	}) {
+		if err != nil {
+			return err
+		}
+		if pairs == d.pairs {
+			return fmt.Errorf("%w: unexpected retired Source primary", ErrInvalidManifest)
+		}
+		identity := rawKey[len(primary):]
+		id, err := sourceIdentity(identity[0], [24]byte(identity[1:]))
+		if err != nil {
+			return err
+		}
+		if id.Ordinal > d.lastOrdinal {
+			return fmt.Errorf("%w: retired Source exceeds the former Edge ordinal", ErrInvalidManifest)
+		}
+		rawValue, err := snap.GetDataWithAdmission(ctx, rawKey, func(width int64) error {
+			if width != sourceSize {
+				return fmt.Errorf("%w: invalid retired Source width", ErrInvalidManifest)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		source, err := id.decode(rawValue)
+		if err != nil {
+			return err
+		}
+		orderKey = append(rowcodec.AppendSourceOrderStamp(orderKey[:len(order)], source.HLC), identity...)
+		_, err = snap.GetDataWithAdmission(ctx, orderKey, func(width int64) error {
+			if width != 0 {
+				return fmt.Errorf("%w: invalid retired Source order row", ErrInvalidManifest)
+			}
+			return nil
+		})
+		if errors.Is(err, tarp.ErrNotFound) {
+			return fmt.Errorf("%w: missing retired Source order row", ErrInvalidManifest)
+		}
+		if err != nil {
+			return err
+		}
+		size := uint64(len(rawKey)) + uint64(len(rawValue)) + uint64(len(orderKey))
+		if size > d.encodedBytes-encoded {
+			return fmt.Errorf("%w: retired Source bytes exceed the descriptor", ErrInvalidManifest)
+		}
+		pairs++
+		encoded += size
+		if visit != nil {
+			visit(tarp.Entry{Key: rawKey, Value: rawValue})
+		}
+	}
+	if pairs != d.pairs || encoded != d.encodedBytes {
+		return fmt.Errorf("%w: retired Source totals differ from the descriptor", ErrInvalidManifest)
+	}
+	var ordered uint64
+	lower, upper = tarp.PrefixRange(order)
+	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+		if width != len(order)+rowcodec.HLCSize+rowcodec.SourceIdentitySize {
+			return fmt.Errorf("%w: invalid retired Source order key width", ErrInvalidManifest)
+		}
+		return nil
+	}) {
+		if err != nil {
+			return err
+		}
+		if ordered == pairs {
+			return fmt.Errorf("%w: unexpected retired Source order row", ErrInvalidManifest)
+		}
+		ordered++
+		if visit != nil {
+			visit(tarp.Entry{Key: key})
+		}
+	}
+	if ordered != pairs {
+		return fmt.Errorf("%w: retired Source order totals differ from the descriptor", ErrInvalidManifest)
+	}
+	return ctx.Err()
 }

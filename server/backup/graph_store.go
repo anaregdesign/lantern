@@ -27,7 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-const privateGraphBackupFormat = "lantern-graph-store-1"
+const privateGraphBackupFormat = "lantern-graph-store-2"
 const cutFile = "cut.json"
 const nativeImage = "image"
 

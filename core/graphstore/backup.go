@@ -89,6 +89,17 @@ func RestoreWithBudgets(ctx context.Context, source, destination string, budgets
 // attachments on the same cut. Length framing and ordered keys make the
 // streaming digest independent of Tarp layout and compaction.
 func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([32]byte, error) {
+	head, err := readManifest(snap.Get)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if head.active != generation {
+		return [32]byte{}, ErrInvalidManifest
+	}
+	debt, err := readSourceRetirementDebt(ctx, snap, head)
+	if err != nil {
+		return [32]byte{}, err
+	}
 	vertexHeaders, err := rowcodec.FamilyPrefix(generation, rowcodec.VertexMetadataFamily)
 	if err != nil {
 		return [32]byte{}, err
@@ -97,8 +108,17 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 	nextHeader, stop := iter.Pull2(snap.ScanRange(ctx, lower, upper))
 	defer stop()
 	h := sha256.New()
-	h.Write([]byte("Lantern graph state v1"))
+	h.Write([]byte("Lantern graph state v2"))
 	var lengths [16]byte
+	binary.BigEndian.PutUint64(lengths[:8], head.sourceRetirement)
+	h.Write(lengths[:8])
+	hashRow := func(row tarp.Entry) {
+		binary.BigEndian.PutUint64(lengths[:], uint64(len(row.Key)))
+		binary.BigEndian.PutUint64(lengths[8:], uint64(len(row.Value)))
+		h.Write(lengths[:])
+		h.Write(row.Key)
+		h.Write(row.Value)
+	}
 	for _, domain := range []byte{'G', 'S'} {
 		prefix := binary.BigEndian.AppendUint64([]byte{domain}, generation)
 		lo, hi := tarp.PrefixRange(prefix)
@@ -121,17 +141,31 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 					return [32]byte{}, err
 				}
 			}
-			binary.BigEndian.PutUint64(lengths[:], uint64(len(row.Key)))
-			binary.BigEndian.PutUint64(lengths[8:], uint64(len(row.Value)))
-			h.Write(lengths[:])
-			h.Write(row.Key)
-			h.Write(row.Value)
+			hashRow(row)
 		}
 	}
 	if _, err, more := nextHeader(); err != nil {
 		return [32]byte{}, err
 	} else if more {
 		return [32]byte{}, fmt.Errorf("%w: backup Vertex header has no attachment", ErrInvalidRow)
+	}
+	if head.sourceRetirement != 0 {
+		var inactiveRows func(tarp.Entry)
+		if head.sourceRetirement != generation {
+			key, err := sourceRetirementKey(head.sourceRetirement)
+			if err != nil {
+				return [32]byte{}, err
+			}
+			raw, err := snap.GetContext(ctx, key)
+			if err != nil {
+				return [32]byte{}, err
+			}
+			hashRow(tarp.Entry{Key: key, Value: raw})
+			inactiveRows = hashRow
+		}
+		if err := debt.visitRows(ctx, snap, inactiveRows); err != nil {
+			return [32]byte{}, err
+		}
 	}
 	return [32]byte(h.Sum(nil)), ctx.Err()
 }

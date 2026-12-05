@@ -224,8 +224,14 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 		return nil, ErrNodeMismatch
 	}
 	if recovered {
-		if _, err := readSourceRetirementDebt(ctx, snap, head); err != nil {
+		debt, err := readSourceRetirementDebt(ctx, snap, head)
+		if err != nil {
 			return nil, err
+		}
+		if head.sourceRetirement != 0 {
+			if err := debt.visitRows(ctx, snap, nil); err != nil {
+				return nil, err
+			}
 		}
 	}
 	snapshotGeneration, err := readSnapshotGeneration(ctx, snap, head)
