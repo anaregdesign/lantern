@@ -74,6 +74,7 @@ const (
 	diskPositionChunk    = 1024
 	diskMaxKeyBytes      = 1 << 20
 	diskMaxFooterBytes   = 16 << 10
+	diskTimeBytes        = 12 // Tarp ordered seconds and nanoseconds
 )
 
 type diskFieldStats struct {
@@ -296,7 +297,25 @@ func (d *diskDecoder) bytes(limit int) []byte {
 func (d *diskDecoder) success() bool { return !d.bad && len(d.data) == 0 }
 
 func encodeDiskDoc(doc diskDocValue) []byte {
-	buf := appendDiskBytes(nil, []byte(doc.key))
+	return appendDiskDoc(nil, doc)
+}
+
+func diskDocSize(doc diskDocValue) int {
+	size := diskNumberSize(uint64(len(doc.key))) + len(doc.key) +
+		diskNumberSize(uint64(len(doc.version))) + len(doc.version) + 1
+	if !doc.expiration.IsZero() {
+		size += diskTimeBytes
+	}
+	for class, lengths := range doc.lengths {
+		for field, length := range lengths {
+			size += diskNumberSize(uint64(length)) + diskNumberSize(uint64(doc.terms[class][field]))
+		}
+	}
+	return size
+}
+
+func appendDiskDoc(buf []byte, doc diskDocValue) []byte {
+	buf = append(appendDiskNumber(buf, uint64(len(doc.key))), doc.key...)
 	buf = appendDiskBytes(buf, doc.version)
 	if doc.expiration.IsZero() {
 		buf = appendDiskBytes(buf, nil)
@@ -331,7 +350,7 @@ func decodeDiskDoc(value []byte) (diskDocValue, []byte, error) {
 	d := diskDecoder{data: value}
 	key := d.bytes(diskMaxKeyBytes)
 	doc := diskDocValue{version: d.bytes(diskMaxKeyBytes)}
-	if expiry := d.bytes(12); len(expiry) != 0 {
+	if expiry := d.bytes(diskTimeBytes); len(expiry) != 0 {
 		var err error
 		doc.expiration, err = (tarp.OrderedTimeCodec{}).Decode(expiry)
 		if err != nil || doc.expiration.IsZero() {
@@ -354,7 +373,11 @@ func decodeDiskDoc(value []byte) (diskDocValue, []byte, error) {
 }
 
 func encodeDiskTerm(term diskTermValue) []byte {
-	buf := appendDiskNumber(nil, term.documents)
+	return appendDiskTerm(nil, term)
+}
+
+func appendDiskTerm(buf []byte, term diskTermValue) []byte {
+	buf = appendDiskNumber(buf, term.documents)
 	buf = appendDiskNumber(buf, term.blocks)
 	for _, df := range term.df {
 		buf = appendDiskNumber(buf, uint64(df))

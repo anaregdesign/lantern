@@ -11,6 +11,7 @@ import (
 	"iter"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search/internal/analysis"
@@ -28,11 +29,11 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 }
 
 // AdvanceDiskBaseWithWorkspace uses the rebuild workspace ceiling for the
-// live preparation, overlay, posting rewrites, their input reads, plan and
-// staged writes. A workspace refusal is ErrBudgetExceeded and leaves the
-// existing footer intact so the caller may rebuild. Other source reads and row
-// encoding, and Tarp Apply, retain their own limits. Analyzers without a
-// workspace contract use AdvanceDiskBase.
+// live preparation, overlay, derived reads and rewrites, plan, and staged
+// writes through footer encoding. A workspace refusal is ErrBudgetExceeded
+// and leaves the existing footer intact so the caller may rebuild. Graph
+// input and Tarp's internal Apply are separate. Analyzers without a workspace
+// contract use AdvanceDiskBase.
 func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget) (*DiskIndex, error) {
 	if _, ok := idx.config.analyzer.(analysis.WorkspaceDocumentAnalyzer); !ok {
 		return idx.AdvanceDiskBase(ctx, source, changes, budget)
@@ -67,12 +68,8 @@ func (idx *DiskIndex) advanceDiskBase(ctx context.Context, source DiskSource, ch
 		index: idx, snap: snap, work: work, now: source.Watermark,
 		stats: idx.footer.Stats, capacity: idx.footer.Capacity, keepVersions: true, reserveWorkspace: reserve,
 	}
-	stored, err := q.required(diskKey(idx.base, diskFooterRow))
-	if err != nil {
+	if err := q.checkAdvanceSeal(); err != nil {
 		return nil, err
-	}
-	if !bytes.Equal(stored, idx.seal) {
-		return nil, diskInvalid("cannot advance a superseded disk view")
 	}
 	if err := q.applyChanges(changes); err != nil {
 		return nil, err
@@ -99,7 +96,10 @@ func (idx *DiskIndex) advanceDiskBase(ctx context.Context, source DiskSource, ch
 	if err != nil {
 		return nil, err
 	}
-	p.footer.Capacity, err = q.effectiveCapacity()
+	p.footer.Capacity, err = q.effectiveCapacityReading(func(token Token) ([]byte, error) {
+		_, value, err := p.readTermRow(token)
+		return value, err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -115,19 +115,40 @@ func (idx *DiskIndex) advanceDiskBase(ctx context.Context, source DiskSource, ch
 	return p.publish(ctx)
 }
 
+func (q *diskQuery) checkAdvanceSeal() error {
+	if err := q.work.check(); err != nil {
+		return err
+	}
+	if err := q.admitWorkspace(diskTupleKeyWork("")); err != nil {
+		return err
+	}
+	key := diskKey(q.index.base, diskFooterRow)
+	value, err := q.readAdmittedValue(key, diskSliceBytes(key), q.admitWorkspace)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return diskInvalid("missing published index row")
+	}
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(value, q.index.seal) {
+		return diskInvalid("cannot advance a superseded disk view")
+	}
+	return nil
+}
+
 type diskAdvanceRow struct {
 	value  []byte
 	remove bool
 }
 
 type diskAdvancePlan struct {
-	query         *diskQuery
-	rows          map[string]diskAdvanceRow
-	terms         map[Token]*diskTermRewrite
-	footer        diskFooter
-	bytes         int
-	stagedBytes   uint64
-	inputKeyBytes uint64 // scan bounds and owned key during the row callback
+	query       *diskQuery
+	rows        map[string]diskAdvanceRow
+	terms       map[Token]*diskTermRewrite
+	footer      diskFooter
+	bytes       int
+	stagedBytes uint64
+	inputBytes  uint64 // live input backing not already in the plan or batch
 }
 
 func (p *diskAdvancePlan) admitWorkspace(planned int, staged, input uint64) error {
@@ -141,25 +162,58 @@ func (p *diskAdvancePlan) admitWorkspace(planned int, staged, input uint64) erro
 }
 
 func (p *diskAdvancePlan) admitInput(bytes uint64) error {
-	return p.admitWorkspace(p.bytes, p.stagedBytes, p.inputKeyBytes+bytes)
+	return p.admitWorkspace(p.bytes, p.stagedBytes, p.inputBytes+bytes)
 }
 
 func (p *diskAdvancePlan) reserve(size int) error {
 	if size < 0 || size > diskBuildBatchBytes-p.bytes {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskBuildBatchBytes}
 	}
-	if err := p.admitWorkspace(p.bytes+size, p.stagedBytes, p.inputKeyBytes); err != nil {
+	if err := p.admitWorkspace(p.bytes+size, p.stagedBytes, p.inputBytes); err != nil {
 		return err
 	}
 	p.bytes += size
 	return nil
 }
 
+func (p *diskAdvancePlan) tupleKey(family uint8, suffix ...any) ([]byte, error) {
+	if p.query.reserveWorkspace != nil {
+		var escaped int
+		for _, field := range suffix {
+			switch text := field.(type) {
+			case string:
+				escaped += len(text) + strings.Count(text, "\x00")
+			case []byte:
+				escaped += len(text) + bytes.Count(text, []byte{0})
+			}
+		}
+		if err := p.admitInput(diskEscapedKeyWork(escaped)); err != nil {
+			return nil, err
+		}
+	}
+	return diskKey(p.footer.Base, family, suffix...), nil
+}
+
+func (p *diskAdvancePlan) readTermRow(token Token) ([]byte, []byte, error) {
+	key, err := p.tupleKey(diskTermRow, uint8(token.Class), token.Term)
+	if err != nil {
+		return nil, nil, err
+	}
+	value, err := p.query.readAdmittedValue(key, diskSliceBytes(key), p.admitInput)
+	return key, value, err
+}
+
 func (p *diskAdvancePlan) reserveRow(key []byte, size int) error {
 	if err := p.query.work.check(); err != nil {
 		return err
 	}
-	return p.reserve(len(key) + size + 64)
+	// The plan allowance covers the encoded key and the map's string.
+	// A growing tuple can also own spare capacity during the transfer.
+	extra := uint64(cap(key) - len(key))
+	p.inputBytes += extra
+	err := p.reserve(len(key) + size + 64)
+	p.inputBytes -= extra
+	return err
 }
 
 func (p *diskAdvancePlan) row(key, value []byte, remove bool) error {
@@ -202,13 +256,17 @@ func (p *diskAdvancePlan) prepare() error {
 		delete(p.terms, token)
 		p.bytes -= plan.scratchBytes
 	}
+	p.terms = nil
 	for class, stats := range q.stats {
 		for field, s := range stats {
 			if s == q.index.footer.Stats[class][field] {
 				continue
 			}
-			value := appendDiskNumber(appendDiskNumber(nil, s.Count), s.Length)
-			if err := p.row(diskKey(p.footer.Base, diskStatsRow, uint8(class), uint8(field)), value, false); err != nil {
+			key := diskKey(p.footer.Base, diskStatsRow, uint8(class), uint8(field))
+			size := diskNumberSize(s.Count) + diskNumberSize(s.Length)
+			if err := p.encodedRow(key, size, func(buf []byte) []byte {
+				return appendDiskNumber(appendDiskNumber(buf, s.Count), s.Length)
+			}); err != nil {
 				return err
 			}
 		}
@@ -218,10 +276,18 @@ func (p *diskAdvancePlan) prepare() error {
 
 func (p *diskAdvancePlan) addDocument(id uint64, doc diskDocValue) error {
 	base := p.footer.Base
-	if err := p.row(diskKey(base, diskDocIDRow, id), encodeDiskDoc(doc), false); err != nil {
+	if err := p.encodedRow(diskKey(base, diskDocIDRow, id), diskDocSize(doc), func(buf []byte) []byte {
+		return appendDiskDoc(buf, doc)
+	}); err != nil {
 		return err
 	}
-	if err := p.row(diskKey(base, diskDocKeyRow, doc.key), appendDiskNumber(nil, id), false); err != nil {
+	reverse, err := p.tupleKey(diskDocKeyRow, doc.key)
+	if err != nil {
+		return err
+	}
+	if err := p.encodedRow(reverse, diskNumberSize(id), func(buf []byte) []byte {
+		return appendDiskNumber(buf, id)
+	}); err != nil {
 		return err
 	}
 	if !doc.expiration.IsZero() {
@@ -236,14 +302,15 @@ func (p *diskAdvancePlan) inputRows(lower, upper []byte, opts ...tarp.ScanOption
 		return q.snap.ScanRange(q.work.ctx, lower, upper, opts...)
 	}
 	return func(yield func(tarp.Entry, error) bool) {
+		outer := p.inputBytes
 		for row, err := range diskAdmittedInputs(q.work.ctx, q.snap, lower, upper, p.admitInput, opts...) {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
 			}
-			p.inputKeyBytes = row.keyBytes
+			p.inputBytes = outer + row.keyBytes
 			more := yield(row.Entry, nil)
-			p.inputKeyBytes = 0
+			p.inputBytes = outer
 			if !more {
 				return
 			}
@@ -251,25 +318,57 @@ func (p *diskAdvancePlan) inputRows(lower, upper []byte, opts ...tarp.ScanOption
 	}
 }
 
-func (p *diskAdvancePlan) removeDocument(id uint64) error {
+func (p *diskAdvancePlan) removeDocumentRows(id uint64) error {
 	q := p.query
 	base := p.footer.Base
-	doc, err := q.document(id, "")
+	key, err := p.tupleKey(diskDocIDRow, id)
 	if err != nil {
 		return err
 	}
-	if err := p.row(diskKey(base, diskDocIDRow, id), nil, true); err != nil {
+	value, err := q.readAdmittedValue(key, diskSliceBytes(key), p.admitInput)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return diskInvalid("missing published index row")
+	}
+	if err != nil {
 		return err
 	}
-	if err := p.row(diskKey(base, diskDocKeyRow, doc.key), nil, true); err != nil {
+	doc, logical, err := decodeDiskDoc(value)
+	if err != nil {
 		return err
 	}
-	if !doc.expiration.IsZero() {
-		if err := p.row(diskKey(base, diskDeadlineRow, doc.expiration, id), nil, true); err != nil {
-			return err
-		}
+	expiration := doc.expiration
+	outer := p.inputBytes
+	p.inputBytes += diskSliceBytes(value)
+	if err := p.row(key, nil, true); err != nil {
+		p.inputBytes = outer
+		return err
 	}
-	prefix, upper := tarp.PrefixRange(diskKey(base, diskForwardRow, id))
+	// []byte and string have the same Tarp ordered encoding. Use the
+	// borrowed logical key, then drop the DATA before later plan work.
+	reverse, err := p.tupleKey(diskDocKeyRow, logical)
+	p.inputBytes = outer
+	if err != nil {
+		return err
+	}
+	if err := p.row(reverse, nil, true); err != nil {
+		return err
+	}
+	if !expiration.IsZero() {
+		return p.row(diskKey(base, diskDeadlineRow, expiration, id), nil, true)
+	}
+	return nil
+}
+
+func (p *diskAdvancePlan) removeDocument(id uint64) error {
+	q := p.query
+	if err := p.removeDocumentRows(id); err != nil {
+		return err
+	}
+	key, err := p.tupleKey(diskForwardRow, id)
+	if err != nil {
+		return err
+	}
+	prefix, upper := tarp.PrefixRange(key)
 	for row, err := range p.inputRows(prefix, upper) {
 		if err != nil {
 			return err
@@ -316,22 +415,26 @@ func (p *diskAdvancePlan) findFirstDeadline() error {
 			first = doc.expiration
 		}
 	}
-	prefix := diskKey(p.footer.Base, diskDeadlineRow)
-	for row, err := range diskRange(q.work.ctx, q.snap, prefix) {
+	key, err := p.tupleKey(diskDeadlineRow)
+	if err != nil {
+		return err
+	}
+	prefix, upper := tarp.PrefixRange(key)
+	for row, err := range p.inputRows(prefix, upper) {
 		if err != nil {
 			return err
 		}
 		if err := q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value))); err != nil {
 			return err
 		}
-		if len(row.Key) != len(prefix)+20 {
+		if len(row.Key) != len(prefix)+diskTimeBytes+8 {
 			return diskInvalid("malformed expiry key")
 		}
-		id := binary.BigEndian.Uint64(row.Key[len(prefix)+12:])
+		id := binary.BigEndian.Uint64(row.Key[len(prefix)+diskTimeBytes:])
 		if _, removed := q.overlay.excluded[id]; removed {
 			continue
 		}
-		expiration, err := (tarp.OrderedTimeCodec{}).Decode(row.Key[len(prefix) : len(prefix)+12])
+		expiration, err := (tarp.OrderedTimeCodec{}).Decode(row.Key[len(prefix) : len(prefix)+diskTimeBytes])
 		if err != nil || !expiration.After(p.footer.Source.Watermark) || id == 0 || id > q.index.footer.Documents {
 			return diskInvalid("invalid remaining deadline")
 		}
@@ -371,7 +474,17 @@ func (p *diskAdvancePlan) orderedChanges() iter.Seq2[diskAdvanceChange, error] {
 		split, _ := slices.BinarySearch(keys, string(diskKey(p.footer.Base, diskForwardRow)))
 		planned := func(keys []string) bool {
 			for _, key := range keys {
-				if !yield(diskAdvanceChange{key: []byte(key), diskAdvanceRow: p.rows[key]}, nil) {
+				if err := p.admitInput(uint64(len(key))); err != nil {
+					yield(diskAdvanceChange{}, err)
+					return false
+				}
+				encoded := make([]byte, len(key))
+				copy(encoded, key)
+				outer := p.inputBytes
+				p.inputBytes += diskSliceBytes(encoded)
+				more := yield(diskAdvanceChange{key: encoded, diskAdvanceRow: p.rows[key]}, nil)
+				p.inputBytes = outer
+				if !more {
 					return false
 				}
 			}
@@ -386,7 +499,12 @@ func (p *diskAdvancePlan) orderedChanges() iter.Seq2[diskAdvanceChange, error] {
 		}
 		slices.Sort(removed)
 		for _, id := range removed {
-			lower, upper := tarp.PrefixRange(diskKey(p.footer.Base, diskForwardRow, id))
+			key, err := p.tupleKey(diskForwardRow, id)
+			if err != nil {
+				yield(diskAdvanceChange{}, err)
+				return
+			}
+			lower, upper := tarp.PrefixRange(key)
 			// Reverify the old DATA while streaming its deletes from the pinned cut.
 			for row, err := range p.inputRows(lower, upper) {
 				if err == nil {
@@ -447,7 +565,11 @@ func (p *diskAdvancePlan) newForwardRows() iter.Seq2[diskAdvanceChange, error] {
 			return cmp.Compare(a.token.Term, b.token.Term)
 		})
 		for _, r := range refs {
-			key := diskKey(p.footer.Base, diskForwardRow, r.posting.id, uint8(r.token.Class), r.token.Term)
+			key, err := p.tupleKey(diskForwardRow, r.posting.id, uint8(r.token.Class), r.token.Term)
+			if err != nil {
+				yield(diskAdvanceChange{}, err)
+				return
+			}
 			width := diskPostingSize(*r.posting)
 			size := 64 + len(key) + width
 			if err := p.reserve(size); err != nil {
@@ -482,7 +604,7 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 			if err != nil {
 				return err
 			}
-			if err := p.admitWorkspace(p.bytes, next, p.inputKeyBytes); err != nil {
+			if err := p.admitWorkspace(p.bytes, next, p.inputBytes); err != nil {
 				return err
 			}
 			payload += size
@@ -503,7 +625,7 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 		}
 		key := change.key
 		if !change.foundInSnapshot {
-			_, err = p.query.read(key)
+			_, err = p.query.readAdmittedValue(key, 0, p.admitInput)
 		}
 		switch {
 		case errors.Is(err, tarp.ErrNotFound):
@@ -538,10 +660,21 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 	p.query.overlay = diskQueryOverlay{}
 	p.rows, p.terms, p.bytes = nil, nil, 0
 	p.footer.Digest = [32]byte(digest.Sum(nil))
+	// Three bounded source strings can escape to at most 3*512*6 bytes;
+	// the numeric and time fields and fixed arrays fit in the rest of the
+	// footer limit. Allow the growing JSON buffer and its returned copy
+	// alongside the already staged writes.
+	if err := p.admitInput(3 * diskMaxFooterBytes); err != nil {
+		return nil, err
+	}
 	seal, err := json.Marshal(p.footer)
 	if err != nil {
 		return nil, err
 	}
+	if len(seal) > diskMaxFooterBytes {
+		return nil, diskInvalid("commit footer exceeds size limit")
+	}
+	p.inputBytes = diskSliceBytes(seal)
 	key := diskKey(idx.base, diskFooterRow)
 	if err := stage(key, seal, false); err != nil {
 		return nil, err

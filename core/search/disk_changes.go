@@ -78,7 +78,8 @@ func (q *diskQuery) excludeByKey(key string) error {
 			return err
 		}
 	}
-	value, err := q.readOverlayValue(diskKey(q.index.base, diskDocKeyRow, key))
+	encoded := diskKey(q.index.base, diskDocKeyRow, key)
+	value, err := q.readAdmittedValue(encoded, diskSliceBytes(encoded), q.admitWorkspace)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil
 	}

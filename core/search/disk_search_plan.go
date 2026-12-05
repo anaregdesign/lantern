@@ -157,8 +157,10 @@ func (q *diskQuery) term(token Token) (*diskQueryTerm, error) {
 
 // The ordered tuple builds a short fixed prefix and, if needed, an escaped string.
 func diskTupleKeyWork(text string) uint64 {
-	return 512 + 4*uint64(len(text)+strings.Count(text, "\x00"))
+	return diskEscapedKeyWork(len(text) + strings.Count(text, "\x00"))
 }
+
+func diskEscapedKeyWork(width int) uint64 { return 512 + 4*uint64(width) }
 
 func (q *diskQuery) readTerm(token Token) ([]byte, error) {
 	if q.reserveWorkspace == nil {

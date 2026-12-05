@@ -142,7 +142,10 @@ func (p *diskAdvancePlan) removePosting(token Token, term *diskTermRewrite, remo
 			if err := q.work.visit(WorkPostingVisits, 1); err != nil {
 				return err
 			}
-			key := diskKey(p.footer.Base, diskPositionRow, uint8(token.Class), token.Term, id, uint8(field), chunk)
+			key, err := p.tupleKey(diskPositionRow, uint8(token.Class), token.Term, id, uint8(field), chunk)
+			if err != nil {
+				return err
+			}
 			if err := p.row(key, nil, true); err != nil {
 				return err
 			}
@@ -159,8 +162,7 @@ func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 			return err
 		}
 	}
-	key := diskKey(p.footer.Base, diskTermRow, uint8(token.Class), token.Term)
-	value, err := q.read(key)
+	key, value, err := p.readTermRow(token)
 	var meta diskTermValue
 	if !errors.Is(err, tarp.ErrNotFound) {
 		if err != nil {
@@ -171,6 +173,9 @@ func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 			return err
 		}
 	}
+	outer := p.inputBytes
+	p.inputBytes += diskSliceBytes(key)
+	defer func() { p.inputBytes = outer }()
 	removed := uint64(len(term.removals))
 	if removed > meta.documents {
 		return diskInvalid("term document count underflow")
@@ -188,7 +193,10 @@ func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 	}
 	for _, block := range term.blocks {
 		if len(block.postings) == 0 || block.postings[0].id != block.start {
-			oldKey := diskKey(p.footer.Base, diskPostingRow, uint8(token.Class), token.Term, block.start)
+			oldKey, err := p.tupleKey(diskPostingRow, uint8(token.Class), token.Term, block.start)
+			if err != nil {
+				return err
+			}
 			if err := p.row(oldKey, nil, true); err != nil {
 				return err
 			}
@@ -208,6 +216,7 @@ func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 	if err != nil {
 		return err
 	}
+	p.inputBytes = outer // The final row quote includes this key's transfer.
 	if !live {
 		if meta.documents != 0 || meta.blocks != 0 {
 			return diskInvalid("empty term still references postings")
@@ -218,7 +227,11 @@ func (p *diskAdvancePlan) writeTerm(token Token, term *diskTermRewrite) error {
 		return diskInvalid("nonempty term has invalid posting counts")
 	}
 	meta.df = df
-	return p.row(key, encodeDiskTerm(meta), false)
+	size := diskNumberSize(meta.documents) + diskNumberSize(meta.blocks)
+	for _, field := range meta.df {
+		size += diskNumberSize(uint64(field))
+	}
+	return p.encodedRow(key, size, func(buf []byte) []byte { return appendDiskTerm(buf, meta) })
 }
 
 func (p *diskAdvancePlan) diskPosting(token Token, input diskPosting) (diskPosting, error) {
@@ -242,7 +255,10 @@ func (p *diskAdvancePlan) diskPosting(token Token, input diskPosting) (diskPosti
 				posting.inline[field] = appendPackedPositions(make([]byte, 0, size), chunk)
 				break
 			}
-			key := diskKey(p.footer.Base, diskPositionRow, uint8(token.Class), token.Term, input.id, uint8(field), uint64(offset/diskPositionChunk))
+			key, err := p.tupleKey(diskPositionRow, uint8(token.Class), token.Term, input.id, uint8(field), uint64(offset/diskPositionChunk))
+			if err != nil {
+				return diskPosting{}, err
+			}
 			if err := p.encodedRow(key, size, func(buf []byte) []byte { return appendPackedPositions(buf, chunk) }); err != nil {
 				return diskPosting{}, err
 			}
@@ -356,7 +372,10 @@ func (p *diskAdvancePlan) writeBlock(token Token, postings []diskPosting) error 
 	if size > diskPostingBlockSize {
 		return diskInvalid("rewritten posting block exceeds size limit")
 	}
-	key := diskKey(p.footer.Base, diskPostingRow, uint8(token.Class), token.Term, postings[0].id)
+	key, err := p.tupleKey(diskPostingRow, uint8(token.Class), token.Term, postings[0].id)
+	if err != nil {
+		return err
+	}
 	return p.encodedRow(key, size, func(buf []byte) []byte {
 		buf = appendDiskNumber(buf, count)
 		var previous uint64

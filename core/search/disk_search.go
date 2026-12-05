@@ -246,6 +246,30 @@ func (q *diskQuery) read(key []byte) ([]byte, error) {
 	return value, nil
 }
 
+// keyBacking is the key storage not already covered by the caller's census.
+func (q *diskQuery) readAdmittedValue(key []byte, keyBacking uint64, admit func(uint64) error) ([]byte, error) {
+	if q.reserveWorkspace == nil {
+		return q.read(key)
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
+		return nil, err
+	}
+	lookup := uint64(len(key))
+	if err := admit(keyBacking + lookup); err != nil {
+		return nil, err
+	}
+	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+		return admit(keyBacking + 2*lookup + 2*uint64(width))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(value))); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
 func (q *diskQuery) required(key []byte) ([]byte, error) {
 	value, err := q.read(key)
 	if errors.Is(err, tarp.ErrNotFound) {

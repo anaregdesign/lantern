@@ -58,29 +58,6 @@ func (q *diskQuery) overlayInputRows(lower, upper []byte) iter.Seq2[tarp.Entry, 
 	}
 }
 
-func (q *diskQuery) readOverlayValue(key []byte) ([]byte, error) {
-	if q.reserveWorkspace == nil {
-		return q.read(key)
-	}
-	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
-		return nil, err
-	}
-	keyBytes := diskSliceBytes(key) + uint64(len(key))
-	if err := q.admitWorkspace(keyBytes); err != nil {
-		return nil, err
-	}
-	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
-		return q.admitWorkspace(keyBytes + uint64(len(key)) + 2*uint64(width))
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := q.work.visit(WorkDiskReadBytes, int64(len(value))); err != nil {
-		return nil, err
-	}
-	return value, nil
-}
-
 func (q *diskQuery) applyDueDeadlines() error {
 	first := q.index.footer.FirstDeadline
 	if first.IsZero() || first.After(q.now) {
@@ -138,7 +115,7 @@ func (q *diskQuery) excludeStoredDocument(id uint64, verify func(diskDocValue, [
 		}
 	}
 	key := q.documentLookupKey(id)
-	value, err := q.readOverlayValue(key)
+	value, err := q.readAdmittedValue(key, diskSliceBytes(key), q.admitWorkspace)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return diskInvalid("missing published index row")
 	}

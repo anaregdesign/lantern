@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -388,9 +389,10 @@ func TestAdvanceDiskBaseAdmitsExistingPostingAndForwardRows(t *testing.T) {
 	})
 	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
 	docs := make([]DiskDocument, diskPostingBlockDocs+4)
-	text := Text(strings.Repeat("b ", 62))
+	text := strings.Repeat("b ", 62)
+	fields := Fields{{FieldDefault, text}, {FieldKey, text}, {FieldValue, text}}
 	for i := range docs {
-		docs[i] = DiskDocument{Key: fmt.Sprintf("doc%03d", i), Document: text}
+		docs[i] = DiskDocument{Key: fmt.Sprintf("doc%03d", i), Document: fields}
 	}
 	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
 		t.Fatal(err)
@@ -431,15 +433,15 @@ func TestAdvanceDiskBaseAdmitsExistingPostingAndForwardRows(t *testing.T) {
 		}
 	})
 	t.Run("Forward", func(t *testing.T) {
-		p := plan(t, 512)
+		p := plan(t, 864)
 		if _, err := p.query.document(1, ""); err != nil {
 			t.Fatal(err)
 		}
 		before := p.query.work.stats.DiskReadBytes
 		err := p.removeDocument(1)
 		if !errors.Is(err, ErrPreparationScratch) || len(p.rows) != 2 || p.query.work.stats.DiskReadBytes != 2*before {
-			t.Fatalf("forward DATA materialized beyond the document lookup: work=%d want=%d err=%v",
-				p.query.work.stats.DiskReadBytes, 2*before, err)
+			t.Fatalf("forward DATA materialized beyond the document lookup: work=%d want=%d rows=%d err=%v",
+				p.query.work.stats.DiskReadBytes, 2*before, len(p.rows), err)
 		}
 	})
 
@@ -495,6 +497,189 @@ func TestAdvanceDiskBaseAdmitsExistingPostingAndForwardRows(t *testing.T) {
 	got, _, err := idx.Search(ctx, "a m", 2, nil, MatchOptions{}, true, Budget{})
 	if err != nil || len(got) != 1 || got[0].ID != want[0].ID || math.Float64bits(got[0].Score) != math.Float64bits(want[0].Score) {
 		t.Fatalf("retried phrase ranking = %v/%v; want %v", got, err, want)
+	}
+}
+
+func TestAdvanceDiskBaseAdmitsDerivedPublication(t *testing.T) {
+	ctx := t.Context()
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	next.Watermark = source.Watermark.Add(time.Second)
+	oldKey := "replaced\x00short"
+	version := bytes.Repeat([]byte{7}, 64<<10)
+	expiration := next.Watermark.Add(time.Hour)
+	docs := []DiskDocument{
+		{Key: "live", Document: Text("alpha beta"), Version: version, Expiration: expiration.Add(time.Hour)},
+		{Key: oldKey, Document: Text("alpha beta old"), Version: version, Expiration: expiration},
+	}
+	var changes []DiskDocument
+	for i := range 3 {
+		key := fmt.Sprintf("new:%d:%s", i, strings.Repeat("x", 4096))
+		changes = append(changes, DiskDocument{Key: key, Document: Text("alpha distant beta")})
+	}
+	changes = append(changes, DiskDocument{Key: oldKey, Document: Text("alpha beta new"), Version: []byte{1}})
+	open := func(t *testing.T) (*tarp.DB, *DiskIndex) {
+		t.Helper()
+		db, err := tarp.Open(t.TempDir(), tarp.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
+			t.Fatal(err)
+		}
+		old, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, old
+	}
+	db, old := open(t)
+	pin := func(t *testing.T, db *tarp.DB) *tarp.Snapshot {
+		t.Helper()
+		snap, err := db.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := snap.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return snap
+	}
+	prior := pin(t, db)
+	commits := db.Stats().WriteCommits
+	limit := func(maximum uint64) func(uint64) error {
+		return func(required uint64) error {
+			if required > maximum {
+				return ErrPreparationScratch
+			}
+			return nil
+		}
+	}
+	t.Run("Initial seal before source", func(t *testing.T) {
+		visited := false
+		got, err := old.advanceDiskBase(ctx, next, func(func(DiskDocument, error) bool) {
+			visited = true
+		}, Budget{}, limit(1024))
+		if got != nil || !errors.Is(err, ErrPreparationScratch) || visited || db.Stats().WriteCommits != commits {
+			t.Fatalf("initial seal refusal = %v, source visited=%v, error=%v", got != nil, visited, err)
+		}
+	})
+	docKey := diskKey(1, diskDocIDRow, uint64(2))
+	for _, tc := range []struct {
+		name   string
+		read   func(*diskAdvancePlan) error
+		billed int
+	}{
+		{"Plan document", func(p *diskAdvancePlan) error { return p.removeDocument(2) }, len(docKey)},
+		{"Plan deadline", (*diskAdvancePlan).findFirstDeadline, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &diskQuery{index: old, snap: prior, work: newWorkTracker(ctx, Budget{}), reserveWorkspace: limit(64 << 10)}
+			p := &diskAdvancePlan{query: q, footer: old.footer, rows: make(map[string]diskAdvanceRow), terms: make(map[Token]*diskTermRewrite)}
+			p.footer.Source = next
+			q.overlay.excluded = map[uint64]struct{}{2: {}}
+			err := tc.read(p)
+			if !errors.Is(err, ErrPreparationScratch) || len(p.rows) != 0 || q.work.stats.DiskReadBytes != int64(tc.billed) {
+				t.Fatalf("unadmitted plan read: work=%d want=%d rows=%d err=%v", q.work.stats.DiskReadBytes, tc.billed, len(p.rows), err)
+			}
+		})
+	}
+
+	t.Run("Existing probe bills DATA after staging", func(t *testing.T) {
+		key := diskKey(1, diskDeadlineRow, expiration, uint64(2))
+		later := diskKey(1, diskDeadlineRow, docs[0].Expiration, uint64(1))
+		throughKeys := int64(len(key) + len(version) + len(later))
+		q := &diskQuery{index: old, snap: prior, work: newWorkTracker(ctx, Budget{MaxDiskReadBytes: throughKeys}), reserveWorkspace: limit(1 << 20)}
+		p := &diskAdvancePlan{query: q, footer: old.footer, rows: make(map[string]diskAdvanceRow)}
+		for _, k := range [][]byte{key, later} {
+			if err := p.row(k, version, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := p.publish(ctx)
+		var budgetErr *BudgetExceededError
+		if got != nil || !errors.As(err, &budgetErr) || budgetErr.Kind != WorkDiskReadBytes || p.stagedBytes == 0 ||
+			q.work.stats.DiskReadBytes != throughKeys+int64(len(version)) || db.Stats().WriteCommits != commits {
+			t.Fatalf("existing probe lost its DATA work or published: work=%d, staged=%d, err=%v",
+				q.work.stats.DiskReadBytes, p.stagedBytes, err)
+		}
+	})
+	t.Run("Footer encoder shares staged writes", func(t *testing.T) {
+		footerDB, footerIndex := open(t)
+		key := diskKey(1, diskStatsRow, uint8(ClassWord), uint8(FieldDefault))
+		snap := pin(t, footerDB)
+		value, err := snap.Get(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := &diskQuery{index: footerIndex, snap: snap, work: newWorkTracker(ctx, Budget{}), reserveWorkspace: limit(3 * diskMaxFooterBytes)}
+		p := &diskAdvancePlan{query: q, footer: footerIndex.footer, rows: make(map[string]diskAdvanceRow)}
+		if err := p.row(key, value, false); err != nil {
+			t.Fatal(err)
+		}
+		commits := footerDB.Stats().WriteCommits
+		got, err := p.publish(ctx)
+		if got != nil || !errors.Is(err, ErrPreparationScratch) || p.stagedBytes == 0 || footerDB.Stats().WriteCommits != commits {
+			t.Fatalf("footer encoded outside the staged-write budget: staged=%d, err=%v", p.stagedBytes, err)
+		}
+	})
+
+	// Planning and staging alone fit; the old deadline value probed while
+	// those copies are live does not.
+	got, err := old.advanceDiskBase(ctx, next, diskTestDocuments(changes), Budget{}, limit(368<<10))
+	if got != nil || !errors.Is(err, ErrPreparationScratch) || db.Stats().WriteCommits != commits {
+		t.Fatalf("unadmitted publication: committed=%v err=%v", got != nil, err)
+	}
+	footerKey := diskKey(1, diskFooterRow)
+	if seal, err := db.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
+		t.Fatalf("workspace refusal superseded the old footer: %v", err)
+	}
+	retry, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{})
+	if err != nil || retry == nil || db.Stats().WriteCommits != commits+1 || !sameDiskSource(retry.Source(), next) {
+		t.Fatalf("same suffix and cutoff did not publish once: %v", err)
+	}
+	if seal, err := prior.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
+		t.Fatalf("publication changed the pinned footer: %v", err)
+	}
+	if deadline, err := prior.Get(diskKey(1, diskDeadlineRow, expiration, uint64(2))); err != nil || !bytes.Equal(deadline, version) {
+		t.Fatalf("publication lost the pinned deadline: %v", err)
+	}
+	oracleDB, oracle := open(t)
+	plain, err := oracle.AdvanceDiskBase(ctx, next, diskTestDocuments(changes), Budget{})
+	if err != nil || plain == nil || !bytes.Equal(plain.seal, retry.seal) || plain.footer.Digest != retry.footer.Digest {
+		t.Fatalf("bounded publication changed the footer or digest: %v", err)
+	}
+	pull, stop := iter.Pull2(diskRange(ctx, pin(t, oracleDB), diskBasePrefix(1)))
+	defer stop()
+	for row, err := range diskRange(ctx, pin(t, db), diskBasePrefix(1)) {
+		expected, oldErr, more := pull()
+		if err != nil || oldErr != nil || !more || !bytes.Equal(row.Key, expected.Key) || !bytes.Equal(row.Value, expected.Value) {
+			t.Fatalf("bounded publication changed row prefix %x: %v / %v", row.Key[:min(24, len(row.Key))], err, oldErr)
+		}
+	}
+	if _, _, more := pull(); more {
+		t.Fatal("bounded publication omitted a row")
+	}
+	want, _, err := plain.Search(ctx, "alpha beta", 4, nil, MatchOptions{}, true, Budget{})
+	if err != nil || len(want) != 2 || !retry.NextDeadline().Equal(docs[0].Expiration) {
+		t.Fatalf("invalid reference cut or phrase: %v, %v", want, err)
+	}
+	hits, _, err := retry.Search(ctx, "alpha beta", 4, nil, MatchOptions{}, true, Budget{})
+	if err != nil || !slices.Equal(hits, want) {
+		t.Fatalf("bounded publication changed phrase results = %v, %v; want %v", hits, err, want)
+	}
+	if got, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{}); got != nil ||
+		!errors.Is(err, ErrDiskIndex) || errors.Is(err, ErrBudgetExceeded) || db.Stats().WriteCommits != commits+1 {
+		t.Fatalf("superseded footer was retried as a budget failure or committed again: %v", err)
 	}
 }
 
