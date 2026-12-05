@@ -19,6 +19,10 @@ type diskOverlayTerm struct {
 }
 
 func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
+	return q.applyPostimages(changes, false)
+}
+
+func (q *diskQuery) applyPostimages(changes iter.Seq2[DiskDocument, error], ordered bool) error {
 	if changes == nil {
 		return nil
 	}
@@ -36,40 +40,50 @@ func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
 		if err := q.work.visit(WorkChangeVisits, 1); err != nil {
 			return err
 		}
-		if input.Key <= previous || len(input.Key) > diskMaxKeyBytes {
+		if len(input.Key) > diskMaxKeyBytes || !ordered && input.Key <= previous {
 			return diskInvalid("invalid or unordered changed document")
 		}
-		previous = input.Key
-		if err := q.excludeByKey(input.Key); err != nil {
+		if !ordered {
+			previous = input.Key
+		}
+		if err := q.applyPostimage(input, &nextID, workspace); err != nil {
 			return err
 		}
-		if input.Document == nil || !expirationLiveAt(input.Expiration, q.now) {
-			continue
-		}
-		if workspace != nil {
-			*workspace = preparationWorkspace{reserve: workspace.reserve, analyzer: analyzer}
-		}
-		prepared, _, err := prepareDocumentInWorkspace(q.index.config, input.Document, workspace)
-		if err != nil {
-			return err
-		}
-		if prepared.postings == 0 {
-			continue
-		}
-		if nextID == math.MaxUint64 {
-			return diskInvalid("overlay document ID exhausted")
-		}
-		nextID++
-		if workspace != nil {
-			q.preparedBytes = workspace.prepared
-		}
-		err = q.addChangedDocument(nextID, input, prepared)
-		q.preparedBytes = 0
-		if err != nil {
-			return err
+		if q.capacityOnly && q.reserveWorkspace != nil {
+			// A pull of either source must overlap the retained overlay,
+			// not the last document's finished preparation or input row.
+			if err := q.admitWorkspace(0); err != nil {
+				return err
+			}
 		}
 	}
 	return q.work.check()
+}
+
+func (q *diskQuery) applyPostimage(input DiskDocument, nextID *uint64, workspace *preparationWorkspace) error {
+	if err := q.excludeByKey(input.Key); err != nil {
+		return err
+	}
+	if input.Document == nil || !expirationLiveAt(input.Expiration, q.now) {
+		return nil
+	}
+	if workspace != nil {
+		*workspace = preparationWorkspace{reserve: workspace.reserve, analyzer: workspace.analyzer}
+	}
+	prepared, _, err := prepareDocumentInWorkspace(q.index.config, input.Document, workspace)
+	if err != nil || prepared.postings == 0 {
+		return err
+	}
+	if *nextID == math.MaxUint64 {
+		return diskInvalid("overlay document ID exhausted")
+	}
+	*nextID++
+	if workspace != nil {
+		q.preparedBytes = workspace.prepared
+	}
+	err = q.addChangedDocument(*nextID, input, prepared)
+	q.preparedBytes = 0
+	return err
 }
 
 func (q *diskQuery) excludeByKey(key string) error {
@@ -141,8 +155,7 @@ func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared P
 			}
 		}
 	}
-	// Advance retains versions for writing, but does not rank these keys.
-	if q.reserveWorkspace != nil && !q.keepVersions {
+	if q.reserveWorkspace != nil && !q.keepVersions && !q.capacityOnly {
 		extra := uint64(64)
 		if q.overlay.addedKeys == nil {
 			extra += 512
@@ -210,7 +223,16 @@ func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term prepared
 }
 
 func (q *diskQuery) reserveOverlayPositions(size int) error {
-	if q.preparedBytes != 0 && !q.capacityOnly {
+	if q.capacityOnly {
+		// Keep the logical overlay cap without quoting positions after
+		// preparation: capacity mode never retains their backing.
+		if err := q.countOverlay(size); err != nil {
+			return err
+		}
+		q.overlay.positionBytes += size
+		return nil
+	}
+	if q.preparedBytes != 0 {
 		// The overlay borrows the already admitted slice, not a second copy.
 		q.preparedBytes -= uint64(size)
 		q.overlay.positionBytes += size

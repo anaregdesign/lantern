@@ -16,6 +16,8 @@ import (
 
 var errUnstagedDiskSearchWrite = errors.New("disk Search requires a reversible local Vertex stage")
 
+const maxSearchProposalBytes = 32 << 20
+
 // diskSearchAdmissionRejection identifies a validation failure before the
 // Graph commit attempt. Do not infer definite rejection from arbitrary WAL
 // causes which happen to contain a Search error.
@@ -45,28 +47,46 @@ func diskSearchWriteRejection(err error) error {
 }
 
 type searchPostimages struct {
-	rows    *graphstore.Rows[string, *pb.Vertex]
-	keys    []string
-	changed map[string][]byte
+	rows          *graphstore.Rows[string, *pb.Vertex]
+	keys          []string
+	changed       map[string][]byte
+	retainedBytes uint64
 }
 
-func (p searchPostimages) documents(project func(string, *pb.Vertex) search.Document) iter.Seq2[search.DiskDocument, error] {
-	return func(yield func(search.DiskDocument, error) bool) {
-		input := tarpDiskSearchInput{projection: project}
-		for _, key := range p.keys {
-			doc := search.DiskDocument{Key: key}
-			if value := p.changed[key]; value != nil {
-				vertex, err := p.rows.DecodeVertexPostimage(key, value)
-				if err != nil {
-					yield(search.DiskDocument{}, err)
-					return
+func (p searchPostimages) documents(project func(string, *pb.Vertex) search.Document) search.DiskDocumentSource {
+	return search.DiskDocumentSource{
+		MaxWorkspaceBytes: searchVertexWorkspace(maxSearchProposalBytes),
+		Read: func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
+			return func(yield func(search.DiskDocument, error) bool) {
+				input := tarpDiskSearchInput{projection: project}
+				for _, key := range p.keys {
+					doc := search.DiskDocument{Key: key}
+					value := p.changed[key]
+					if reserve != nil {
+						var owned uint64
+						if value != nil {
+							owned = searchVertexWorkspace(len(value))
+						}
+						// The encoded row and key are already held by the proposal.
+						if err := reserve(owned); err != nil {
+							yield(search.DiskDocument{}, err)
+							return
+						}
+					}
+					if value != nil {
+						vertex, err := p.rows.DecodeVertexPostimage(key, value)
+						if err != nil {
+							yield(search.DiskDocument{}, err)
+							return
+						}
+						doc = input.document(key, vertex)
+					}
+					if !yield(doc, nil) {
+						return
+					}
 				}
-				doc = input.document(key, vertex)
 			}
-			if !yield(doc, nil) {
-				return
-			}
-		}
+		},
 	}
 }
 
@@ -101,6 +121,10 @@ func (reader *tarpDiskSearchReader) holdAdmission(ctx context.Context) (func(), 
 // that will be committed. A local stage holds admission before taking Graph
 // locks. The Query reader gate must not be acquired here.
 func (reader *tarpDiskSearchReader) validateAdmission(ctx context.Context, index *search.DiskIndex, admission *search.DiskAdmission, snapshot *tarp.Snapshot, generation uint64, cut tarpSearchCut, at time.Time, proposal searchPostimages) error {
+	return reader.validateAdmissionWithWorkspace(ctx, index, admission, snapshot, generation, cut, at, proposal, nil)
+}
+
+func (reader *tarpDiskSearchReader) validateAdmissionWithWorkspace(ctx context.Context, index *search.DiskIndex, admission *search.DiskAdmission, snapshot *tarp.Snapshot, generation uint64, cut tarpSearchCut, at time.Time, proposal searchPostimages, reserve func(uint64) error) error {
 	if at.IsZero() || reader.badBase.Load() == index {
 		return search.ErrIndexIncomplete
 	}
@@ -121,8 +145,8 @@ func (reader *tarpDiskSearchReader) validateAdmission(ctx context.Context, index
 		snapshot: snapshot, generation: generation, rows: proposal.rows,
 		source: current, changeCut: cut, projection: reader.project,
 	}
-	err = admission.Validate(ctx, at, input.changes(ctx, base, reader.maxChangeBytes, reader.maxChangeKeys),
-		proposal.documents(reader.project), search.Budget{})
+	err = admission.ValidateWithWorkspace(ctx, at, input.changeDocuments(ctx, base, reader.maxChangeBytes, reader.maxChangeKeys),
+		proposal.documents(reader.project), search.Budget{}, proposal.retainedBytes, reserve)
 	if errors.Is(err, search.ErrDiskIndex) {
 		return errors.Join(search.ErrIndexIncomplete, err)
 	}

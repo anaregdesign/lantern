@@ -350,7 +350,6 @@ func stageTarpGraphSearchChanges(ctx context.Context, gen uint64, snap *tarp.Sna
 	if err != nil {
 		return err
 	}
-	const maxSearchProposalBytes = 32 << 20
 	proposal := searchPostimages{rows: rows, changed: make(map[string][]byte)}
 	var retained int
 	tracker := rows.TrackVertexWrites(ctx, snap, batch, func(key string, changed bool, value []byte) error {
@@ -362,6 +361,11 @@ func stageTarpGraphSearchChanges(ctx context.Context, gen uint64, snap *tarp.Sna
 		} else {
 			if len(value) > maxSearchProposalBytes-retained {
 				return &mutationlog.DefiniteWALAbort{Cause: &diskSearchAdmissionRejection{cause: &search.BudgetExceededError{Kind: search.WorkDiskReadBytes, Limit: maxSearchProposalBytes}}}
+			}
+			if _, known := proposal.changed[key]; !known {
+				// Include map growth even if a later stage edit removes this
+				// entry, plus the sorted key slot. This map also owns slices.
+				proposal.retainedBytes += 2 * searchCensusEntryBytes
 			}
 			proposal.changed[key] = bytes.Clone(value)
 			retained += len(value)
@@ -387,11 +391,16 @@ func stageTarpGraphSearchChanges(ctx context.Context, gen uint64, snap *tarp.Sna
 		_, err := stageTarpSearchRebuildBoundary(batch, gen, cut, publication)
 		return err
 	}
-	for key := range proposal.changed {
+	proposal.keys = make([]string, 0, len(proposal.changed))
+	for key, value := range proposal.changed {
 		proposal.keys = append(proposal.keys, key)
+		if check != nil {
+			proposal.retainedBytes += uint64(len(key)) + uint64(cap(value))
+		}
 	}
 	slices.Sort(proposal.keys)
 	if check != nil {
+		proposal.retainedBytes += searchCensusShellBytes
 		if err := check(cut, proposal); err != nil {
 			return &mutationlog.DefiniteWALAbort{Cause: &diskSearchAdmissionRejection{cause: err}}
 		}

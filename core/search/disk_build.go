@@ -202,19 +202,23 @@ func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, s
 }
 
 func newDiskMaintenanceReserve(maxDocumentBytes int, rowAssembly uint64) func(uint64) error {
-	// One production projection has at most source bytes + 1 fields. Use
-	// the existing conservative preparation bound as a ceiling, not a
-	// reservation. The batch can be live through any preparation stage.
-	fixed := uint64(preparationFixedBytes+preparationPerField+
-		diskBatchCopies*diskBuildBatchBytes+diskBatchOpBytes*tarp.MaxWriteBatchEntries) + rowAssembly
-	const perByte = preparationPerInputByte + preparationPerField
-	limit := fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
+	limit := diskMaintenanceWorkspaceLimit(maxDocumentBytes, rowAssembly)
 	return func(bytes uint64) error {
 		if bytes > limit {
 			return ErrPreparationScratch
 		}
 		return nil
 	}
+}
+
+func diskMaintenanceWorkspaceLimit(maxDocumentBytes int, rowAssembly uint64) uint64 {
+	// One production projection has at most source bytes + 1 fields. Use
+	// the existing conservative preparation bound as a ceiling, not a
+	// reservation. The batch can be live through any preparation stage.
+	fixed := uint64(preparationFixedBytes+preparationPerField+
+		diskBatchCopies*diskBuildBatchBytes+diskBatchOpBytes*tarp.MaxWriteBatchEntries) + rowAssembly
+	const perByte = preparationPerInputByte + preparationPerField
+	return fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
 }
 
 func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {

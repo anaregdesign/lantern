@@ -32,7 +32,7 @@ type diskQueryOverlay struct {
 	addedKeys        map[string]struct{} // borrowed key identities for ranked ownership
 	terms            map[Token]*diskOverlayTerm
 	bytes            int
-	positionBytes    int // position slices transferred from metered preparation
+	positionBytes    int // transferred position slices, or logical-only in capacity mode
 	removedDeadlines uint64
 	expiredDocuments uint64
 }
@@ -144,11 +144,18 @@ func (o *diskQueryOverlay) initRemovals() {
 }
 
 func (q *diskQuery) reserveOverlay(size int) error {
+	if err := q.countOverlay(size); err != nil {
+		return err
+	}
+	return q.admitWorkspace(0)
+}
+
+func (q *diskQuery) countOverlay(size int) error {
 	if size < 0 || size > diskQueryOverlayBytes-q.overlay.bytes {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskQueryOverlayBytes}
 	}
 	q.overlay.bytes += size
-	return q.admitWorkspace(0)
+	return nil
 }
 
 func (q *diskQuery) excludeDocument(id uint64, doc diskDocValue) error {

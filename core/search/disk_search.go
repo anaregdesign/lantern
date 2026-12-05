@@ -219,7 +219,10 @@ func (q *diskQuery) admitWorkspace(extra uint64) error {
 	if q.reserveWorkspace == nil {
 		return nil
 	}
-	overlay := uint64(q.overlay.bytes-q.overlay.positionBytes)*4 + uint64(q.overlay.positionBytes)
+	overlay := uint64(q.overlay.bytes-q.overlay.positionBytes) * 4
+	if !q.capacityOnly {
+		overlay += uint64(q.overlay.positionBytes)
+	}
 	if overlay != 0 {
 		overlay += 2048 // initial backing for the overlay maps
 	}

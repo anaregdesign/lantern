@@ -160,7 +160,7 @@ func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.
 // decoding. The verified raw row still overlaps them. The storage decoder's
 // transient workspace is separate; its wire contract is not the RPC decoder's.
 func (in tarpDiskSearchInput) decodeDocument(key string, row graphstore.Vertex[[]byte], liveKeys uint64, reserve func(uint64) error) (search.DiskDocument, uint64, error) {
-	owned := vertexPositionBytes + vertexRetainedFactor*uint64(len(row.Value))
+	owned := searchVertexWorkspace(len(row.Value))
 	if err := reserve(liveKeys + uint64(cap(row.Value)) + owned); err != nil {
 		return search.DiskDocument{}, 0, err
 	}
@@ -169,6 +169,19 @@ func (in tarpDiskSearchInput) decodeDocument(key string, row graphstore.Vertex[[
 		return search.DiskDocument{}, 0, err
 	}
 	return in.document(key, vertex), owned, nil
+}
+
+func searchVertexWorkspace(payloadBytes int) uint64 {
+	return vertexPositionBytes + vertexRetainedFactor*uint64(payloadBytes)
+}
+
+func (in tarpDiskSearchInput) changeDocuments(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int) search.DiskDocumentSource {
+	return search.DiskDocumentSource{
+		MaxWorkspaceBytes: searchGraphChangeWorkspace,
+		Read: func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
+			return in.changesWithWorkspace(ctx, base, maxBytes, maxKeys, reserve)
+		},
+	}
 }
 
 // changes resolves final postimages from the pinned Graph state only after
@@ -530,7 +543,18 @@ func (reader *tarpDiskSearchReader) tryIndexStats(ctx context.Context, graph *gr
 	if err != nil {
 		return incomplete, nil
 	}
-	stats, err := index.InspectAtWithChanges(ctx, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	var reserve func(uint64) error
+	if workspace.Reserve != nil && workspace.Finish != nil {
+		reserve = workspace.Reserve
+	}
+	stats, err := index.InspectAtWithWorkspace(ctx, now, input.changeDocuments(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys), reserve)
+	if reserve != nil {
+		// The returned counters have fixed shape and borrow none of this work.
+		if finishErr := workspace.Finish(0); err == nil {
+			err = finishErr
+		}
+	}
 	if err != nil {
 		reader.noteDerivedFault(index, err)
 		return incomplete, nil
@@ -598,15 +622,14 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 		}
 		ref := tarpSearchBaseRef{ID: id, Source: input.source}
 		lineage := view.Lineage()
-		changes := search.DiskDocumentSource{
-			MaxWorkspaceBytes: searchGraphChangeWorkspace,
-			Read: func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
-				return func(emit func(search.DiskDocument, error) bool) {
-					// The rewrite and selector need only the resulting overlay and source witness.
-					defer func() { _ = view.Close() }()
-					input.changesWithWorkspace(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys, reserve)(emit)
-				}
-			},
+		changes := input.changeDocuments(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys)
+		read := changes.Read
+		changes.Read = func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
+			return func(emit func(search.DiskDocument, error) bool) {
+				// The rewrite and selector need only the resulting overlay and source witness.
+				defer func() { _ = view.Close() }()
+				read(reserve)(emit)
+			}
 		}
 		current, err := index.AdvanceDiskBaseWithWorkspace(ctx, input.source, changes, budget)
 		if err != nil {

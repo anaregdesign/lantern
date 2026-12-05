@@ -826,6 +826,18 @@ func TestSearchVertices_TarpStructuredFieldsOverRealH2C(t *testing.T) {
 	if err != nil || len(wide.Msg.GetHits()) != 1 || wide.Msg.GetHits()[0].GetKey() != key {
 		t.Fatalf("maximum-width Tarp JSON lost the phrase: %v, %v", wide, err)
 	}
+	const binaryKey = "wide-binary"
+	if _, err := raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: binaryKey, Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xff}, 7<<20)},
+	}})); err != nil {
+		t.Fatalf("wide binary postimage exceeded the separate Graph workspace: %v", err)
+	}
+	binary, err := raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{
+		Query: binaryKey, Prefix: binaryKey, Limit: 1, Projection: pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE,
+	}))
+	if err != nil || len(binary.Msg.GetHits()) != 1 || binary.Msg.GetHits()[0].GetKey() != binaryKey {
+		t.Fatalf("wide binary postimage lost key-only search: %v, %v", binary, err)
+	}
 	if stats := runtime.GraphCache().SearchIndexMemoryStats(); stats.Documents != 0 || stats.Postings != 0 {
 		t.Fatalf("durable serving retained the RAM index: %+v", stats)
 	}

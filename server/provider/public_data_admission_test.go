@@ -29,6 +29,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/service"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -39,6 +40,37 @@ type admittedPublicDataFixture struct {
 
 func (admittedPublicDataFixture) GetVertices(context.Context, *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
 	return connect.NewResponse(&pb.GetVerticesResponse{}), nil
+}
+
+const testStatusWorkspaceBytes = 2 << 20
+
+func (admittedPublicDataFixture) GetServerStatus(ctx context.Context, _ *connect.Request[pb.GetServerStatusRequest]) (*connect.Response[pb.GetServerStatusResponse], error) {
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	if workspace.Reserve == nil || workspace.Finish == nil {
+		return nil, connect.NewError(connect.CodeInternal, errors.New("status did not receive a workspace"))
+	}
+	if err := workspace.Reserve(testStatusWorkspaceBytes); err != nil {
+		return nil, err
+	}
+	if err := workspace.Finish(0); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&pb.GetServerStatusResponse{}), nil
+}
+
+func TestPublicDataStatusWorkspaceIsReturnedBeforeEncoding(t *testing.T) {
+	admission := newPublicDataAdmission(16 << 10)
+	// Either the probe or the response encoding fits, but not both at once.
+	admission.maxBytes = admission.decodeCharge + testStatusWorkspaceBytes + 64<<10
+	req := httptest.NewRequest(http.MethodPost, graphv1connect.LanternServiceGetServerStatusProcedure, strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	rec := httptest.NewRecorder()
+	admission.handler(admittedPublicDataFixture{}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("status did not borrow and return shared credit: response=%d/%s active=%d bytes=%d",
+			rec.Code, rec.Body.String(), admission.active, admission.bytes)
+	}
 }
 
 func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {

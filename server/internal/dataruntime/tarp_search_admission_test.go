@@ -19,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
@@ -127,6 +128,169 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 	}
 	if err := write(3, "first", "beta", time.Time{}); err != nil {
 		t.Fatalf("replacing the only live term did not free its previous capacity: %v", err)
+	}
+}
+
+func TestTarpSearchAdmissionWorkspaceGuardsBothPostimages(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	graph := rt.GraphStore()
+	public := executor.Public()
+	put := func(vertex *pb.Vertex) {
+		t.Helper()
+		if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	physical := func(key string) string {
+		t.Helper()
+		encoded, err := keyspace.LogicalKey(key).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	put(&pb.Vertex{Key: "base", Value: &pb.Vertex_String_{String_: "old phrase"}})
+	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	var projected []string
+	if _, err := rt.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "mutation-workspace/v1",
+		analyzer: search.NewScriptAwareAnalyzer(), maxChangeBytes: searchJournalMaxBytes, maxChangeKeys: searchJournalMaxKeys,
+		options: []search.IndexOption{search.WithPositions(), search.WithAnalysisLimits(search.SearchAnalysisLimits{MaxDocumentBytes: 64, MaxLiveTerms: 20})},
+		project: func(key string, v *pb.Vertex) search.Document {
+			projected = append(projected, key)
+			if len(v.GetBytes()) != 0 {
+				return search.Text("wide phrase")
+			}
+			return search.Text(v.GetString_())
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt.tarp.diskAdmission = true
+	reader := rt.tarp.diskSearch
+	index := reader.base.Load()
+	pin, err := index.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	old, err := graph.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	wide := make([]byte, 160<<10)
+	wide[0] = 0xff
+	put(&pb.Vertex{Key: "current", Value: &pb.Vertex_Bytes{Bytes: wide}})
+	proposed := &pb.Vertex{Key: "proposed", Value: &pb.Vertex_Bytes{Bytes: wide}, Expiration: timestamppb.New(time.Now().Add(time.Hour))}
+	proposedKey, currentKey := physical(proposed.GetKey()), physical("current")
+	postimage := &pb.Vertex{Key: proposedKey, Value: proposed.Value, Expiration: proposed.Expiration}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type witness struct {
+		revision uint64
+		ref      tarpSearchBaseRef
+		cut      tarpSearchCut
+		relay    tarpRelayCut
+	}
+	capture := func() (out witness) {
+		t.Helper()
+		err := graph.WithReadView(func(view *graphstore.ReadView) error {
+			out.revision = view.Revision
+			var refErr, searchErr, relayErr error
+			out.ref, refErr = readTarpSearchBaseRef(ctx, view)
+			out.cut, searchErr = readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+			out.relay, relayErr = rt.tarp.readCut(view.Snapshot, view.Generation)
+			return errors.Join(refErr, searchErr, relayErr)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	before, commits := capture(), derived.Stats().WriteCommits
+	at := time.Now()
+	try := func(limit uint64) (refused uint64, err error) {
+		t.Helper()
+		projected = nil
+		release, err := reader.holdAdmission(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		unexpected := errors.New("validation did not refuse this staged postimage")
+		err = graph.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+			return stageTarpGraphSearchChanges(ctx, gen, snap, batch, before.relay.digest, [32]byte{}, func(writer graphstore.Writer) error {
+				return rows.PutVertex(writer, gen, proposedKey, graphstore.Vertex[*pb.Vertex]{Value: postimage, Expiration: proposed.Expiration.AsTime()})
+			}, func(cut tarpSearchCut, proposal searchPostimages) error {
+				err := reader.validateAdmissionWithWorkspace(ctx, index, pin, snap, gen, cut, at, proposal, func(total uint64) error {
+					if total > limit {
+						refused = total
+						return &search.BudgetExceededError{Kind: search.WorkDiskReadBytes, Limit: int64(limit)}
+					}
+					return nil
+				})
+				if err == nil {
+					return unexpected
+				}
+				return err
+			})
+		})
+		return refused, err
+	}
+	// Either projected row fits alongside the stored proposal. The two
+	// projected Vertices and the encoded proposal cannot all fit together.
+	const low = 704 << 10
+	refused, err := try(low)
+	var definite *mutationlog.DefiniteWALAbort
+	if refused <= low || !errors.As(err, &definite) || !slices.Equal(projected, []string{currentKey}) {
+		t.Fatalf("admission did not refuse before the proposed projection: bytes=%d projected=%v err=%v", refused, projected, err)
+	}
+	wire := diskSearchWriteRejection(err)
+	if connect.CodeOf(wire) != connect.CodeResourceExhausted ||
+		searchErrorDetail(t, wire).GetReason() != pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED {
+		t.Fatalf("workspace refusal did not retain the mutation work detail: %v", wire)
+	}
+	if after := capture(); after != before || reader.base.Load() != index || derived.Stats().WriteCommits != commits ||
+		graph.StorageObservation().GraphReadViews != 1 || len(reader.admissionSlot) != 0 {
+		t.Fatalf("refusal changed the Graph/Origin/selector or kept its slot or pin: before=%+v after=%+v", before, after)
+	}
+	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, proposedKey); err != nil || found {
+		t.Fatalf("old Graph pin changed: found=%t err=%v", found, err)
+	}
+	if err := pin.Validate(ctx, at, nil, nil, search.Budget{}); err != nil {
+		t.Fatalf("old derived pin was no longer readable: %v", err)
+	}
+	put(proposed)
+	after := capture()
+	stored, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: proposed.GetKey()})
+	if err != nil || !proto.Equal(stored.GetVertex(), proposed) || after.cut.last != before.cut.last+1 ||
+		after.relay.last != before.relay.last+1 || after.ref != before.ref {
+		t.Fatalf("retry did not publish the same proposed row exactly once: cut=%+v err=%v", after, err)
+	}
+
+	if err := graph.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := tarpSearchChangeKey(gen, after.cut.last, 1)
+		chunk, err := snap.GetContext(ctx, key)
+		if err != nil {
+			return err
+		}
+		chunk[len(chunk)-1] ^= 1
+		batch.Put(key, chunk)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused, err = try(1)
+	if refused <= 1 || !errors.Is(err, search.ErrIndexIncomplete) || errors.Is(err, search.ErrBudgetExceeded) || len(projected) != 0 {
+		t.Fatalf("borrower pressure masked invalid committed journal proof: quotes=%d projected=%v err=%v", refused, projected, err)
 	}
 }
 

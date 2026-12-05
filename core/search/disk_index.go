@@ -64,42 +64,61 @@ func (source DiskDocumentSource) withWorkspace(shared, consumerReserve func(uint
 	if shared == nil && consumerReserve == nil {
 		return source.Read(nil), nil
 	}
-	var input, consumer uint64
-	admit := func(input, consumer uint64) error {
-		if input > source.MaxWorkspaceBytes || input > math.MaxUint64-consumer {
-			return ErrPreparationScratch
-		}
-		if shared != nil {
-			return shared(input + consumer)
-		}
-		// Native Graph rows may be wider than their searchable text. The
-		// default has a fixed input partition and the original derived limit.
-		return consumerReserve(consumer)
+	work := diskDocumentWorkspace{shared: shared, consumerReserve: consumerReserve}
+	return work.documents(source), work.quoteConsumer
+}
+
+type diskDocumentWorkspace struct {
+	shared, consumerReserve func(uint64) error
+	sourceBytes, consumer   uint64
+}
+
+func (w *diskDocumentWorkspace) admit(input, consumer uint64) error {
+	if input > math.MaxUint64-consumer {
+		return ErrPreparationScratch
 	}
-	quoteInput := func(bytes uint64) error {
-		if bytes != 0 {
-			if err := admit(bytes, consumer); err != nil {
-				return err
-			}
-		}
-		input = bytes
+	if w.shared != nil {
+		return w.shared(input + consumer)
+	}
+	// Native Graph rows may be wider than their searchable text. The
+	// default has fixed input partitions and the original derived limit.
+	return w.consumerReserve(consumer)
+}
+
+func (w *diskDocumentWorkspace) quoteConsumer(bytes uint64) error {
+	if err := w.admit(w.sourceBytes, bytes); err != nil {
+		return err
+	}
+	w.consumer = bytes
+	return nil
+}
+
+func (w *diskDocumentWorkspace) documents(source DiskDocumentSource) iter.Seq2[DiskDocument, error] {
+	if source.Read == nil {
 		return nil
 	}
 	return func(yield func(DiskDocument, error) bool) {
-			defer func() { input = 0 }()
-			stream := source.Read(quoteInput)
-			if stream == nil {
-				yield(DiskDocument{}, diskInvalid("missing document stream"))
-				return
+		var input uint64
+		defer func() { w.sourceBytes -= input }()
+		stream := source.Read(func(bytes uint64) error {
+			other := w.sourceBytes - input
+			if bytes > source.MaxWorkspaceBytes || bytes > math.MaxUint64-other {
+				return ErrPreparationScratch
 			}
-			stream(yield)
-		}, func(bytes uint64) error {
-			if err := admit(input, bytes); err != nil {
-				return err
+			if bytes != 0 {
+				if err := w.admit(other+bytes, w.consumer); err != nil {
+					return err
+				}
 			}
-			consumer = bytes
+			w.sourceBytes, input = other+bytes, bytes
 			return nil
+		})
+		if stream == nil {
+			yield(DiskDocument{}, diskInvalid("missing document stream"))
+			return
 		}
+		stream(yield)
+	}
 }
 
 // ErrDiskIndex identifies missing, incompatible, or invalid immutable index data.
