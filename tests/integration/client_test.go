@@ -110,7 +110,7 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	deadline := timestamppb.New(time.Now().UTC().Add(time.Hour))
 	vertex := func(key, value string) *pb.Vertex {
 		v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
-		if key == "sparse:b" {
+		if key == "sparse:a" || key == "sparse:b" {
 			v.Expiration = deadline
 		}
 		return v
@@ -213,9 +213,20 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	if err != nil || victim.Msg.GetDeleted() != 1 || !slices.Equal(victim.Msg.GetExisted(), []bool{true, false, false}) {
 		t.Fatalf("delete formerly incident Vertex = %v/%v", victim, err)
 	}
+	prefixEdge := &pb.Edge{Tail: "sparse:a", Head: "head", Weight: 2}
+	if _, err := third.AddEdge(ctx, connect.NewRequest(&pb.AddEdgeRequest{Edge: prefixEdge})); err != nil {
+		t.Fatal(err)
+	}
+	prefixEdgeKey := &pb.GetEdgeRequest{Tail: prefixEdge.Tail, Head: prefixEdge.Head}
+	if got, err := third.GetEdge(ctx, connect.NewRequest(prefixEdgeKey)); err != nil || got.Msg.GetEdge().GetWeight() != prefixEdge.Weight {
+		t.Fatalf("connected prefix victim Edge before Delete = %v/%v", got, err)
+	}
 	prefix, err := third.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: "sparse:", Limit: 1}))
 	if err != nil || prefix.Msg.GetDeleted() != 1 {
 		t.Fatalf("ordered prefix Delete = %v/%v", prefix, err)
+	}
+	if got, err := third.GetEdge(ctx, connect.NewRequest(prefixEdgeKey)); got != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("prefix Delete disclosed an Edge with an absent endpoint: %v/%v", got, err)
 	}
 	closeThird()
 

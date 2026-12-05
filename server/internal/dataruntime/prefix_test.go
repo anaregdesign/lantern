@@ -3319,15 +3319,22 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 	for _, trial := range []struct {
 		name       string
 		resetFirst bool
-	}{{name: "prefix repairs first"}, {name: "Reset repairs first", resetFirst: true}} {
+		retention  time.Duration
+	}{
+		{name: "floor-free/prefix retries first"},
+		{name: "floor-free/Reset repairs first", resetFirst: true},
+		{name: "causal/prefix retries first", retention: time.Hour},
+		{name: "causal/Reset repairs first", resetFirst: true, retention: time.Hour},
+	} {
 		t.Run(trial.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx := t.Context()
-				rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+				ctx, dir := t.Context(), t.TempDir()
+				rt := openDurableD3SnapshotTestRuntime(t, dir, 2)
 				service := rt.Executor()
+				service.WithTombstoneTTL(trial.retention)
 				public := service.Public()
 				deadline := timestamppb.New(time.Now().Add(time.Hour))
-				for _, key := range []string{"reset-tail", "prefix-victim"} {
+				for _, key := range []string{"reset-tail", "prefix-a", "prefix-b"} {
 					vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}, Expiration: deadline}
 					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
 						t.Fatal(err)
@@ -3337,10 +3344,10 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 				if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "reset-tail", Head: "reset-head", Weight: 1}}); err != nil {
 					t.Fatal(err)
 				}
-				victimEdge := graphstore.EdgeKey[string]{Tail: "data:prefix-victim", Head: "data:kept-head"}
+				victimEdge := graphstore.EdgeKey[string]{Tail: "data:prefix-a", Head: "data:kept-head"}
 				id := graphcache.ContribID{9}
 				if _, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
-					Edge: &pb.Edge{Tail: "prefix-victim", Head: "kept-head", Weight: 3, Expiration: deadline}, ContribId: id[:],
+					Edge: &pb.Edge{Tail: "prefix-a", Head: "kept-head", Weight: 3, Expiration: deadline}, ContribId: id[:],
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -3386,20 +3393,34 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 				if pending == nil || len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || requireCommittedOriginSequence(t, service, origin) != 0 {
 					t.Fatal("Reset did not retain its detached original owner")
 				}
+				resetRecord := pendingEdgeRelayRecord(t, service, origin)
 				local := service.LocalSeq(rt.NodeID())
+				tip, _ := rt.log.LastSeq()
+				count := rt.graph.VertexCount()
 				if _, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "reset-tail", Limit: 1}); connect.CodeOf(err) != connect.CodeUnavailable || service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local {
 					t.Fatalf("overlapping finite prefix escaped its Reset owner: %v", err)
 				}
+				request := &pb.DeleteVerticesByPrefixRequest{Prefix: "prefix-", Limit: 1}
+				var reply *pb.DeleteVerticesByPrefixResponse
 				if err := refuse(func() error {
-					_, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "prefix-", Limit: 1})
+					var err error
+					reply, err = public.DeleteVerticesByPrefix(ctx, request)
 					return err
-				}); !errors.Is(err, refusal) || rt.GraphStore().CommittedRevision() != old.Revision ||
-					service.LocalSeq(rt.NodeID()) != local || requireCommittedOriginSequence(t, service, origin) != 0 {
-					t.Fatalf("disjoint prefix refusal = %v", err)
+				}); reply != nil || !errors.Is(err, refusal) {
+					t.Fatalf("disjoint prefix refusal = %v/%v", reply, err)
 				}
-				original := service.pendingLocalMutation
-				if original == nil || !original.applied || original.walOp.(*graphDeleteEffectEnvelope).vertexAbsence == nil {
-					t.Fatal("the admitted prefix did not retain its exact absence owner")
+				if last, _ := rt.log.LastSeq(); last != tip || rt.GraphStore().CommittedRevision() != old.Revision ||
+					service.LocalSeq(rt.NodeID()) != local || requireCommittedOriginSequence(t, service, origin) != 0 ||
+					service.pendingLocalMutation != nil || service.provedPeerGraphOwner(origin) != pending ||
+					service.publicationFaultCount != 1 || rt.graph.VertexCount() != count || rt.graph.StorageError() != nil {
+					t.Fatal("refused prefix changed the selected cut or acquired an applied owner")
+				}
+				if err := rt.graph.VisitVertices(ctx, []string{victimEdge.Tail}, func(_ string, vertex *pb.Vertex, present bool) {
+					if !present || vertex.GetString_() != "prefix-a" || !vertex.GetExpiration().AsTime().Equal(deadline.AsTime()) {
+						t.Fatalf("refusal changed the applied victim: %v/%t", vertex, present)
+					}
+				}); err != nil {
+					t.Fatal(err)
 				}
 				repairReset := func() {
 					t.Helper()
@@ -3407,40 +3428,89 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 						t.Fatalf("repair original Reset = %v", err)
 					}
 				}
-				repairDelete := func() {
+				var retryRecord []byte
+				var retryFloor graphstore.Floor
+				retryDelete := func() {
 					t.Helper()
-					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); err != nil ||
-						service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local+2 {
-						t.Fatalf("repair original prefix Delete = %v", err)
+					retryDeadline := time.Now().Add(trial.retention)
+					if reply, err := public.DeleteVerticesByPrefix(ctx, request); err != nil || reply.GetDeleted() != 1 ||
+						service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local+1 {
+						t.Fatalf("fresh prefix retry = %v/%v", reply, err)
+					}
+					last, _ := rt.log.LastSeq()
+					if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+						if entry.Seq != last {
+							return nil
+						}
+						effect, ok := entry.Op.(*graphDeleteEffectEnvelope)
+						if !ok || !slices.Equal(effect.GraphMutation().GetOp().GetDeleteVertices().GetKeys(), []string{victimEdge.Tail}) ||
+							!slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+							t.Fatalf("prefix retry did not select exactly its first victim: %v", entry.Op)
+						}
+						m := effect.GraphMutation()
+						if trial.retention != 0 {
+							retryFloor = graphstore.Floor{HLC: hlcFromProto(m.GetHlc()), Expiration: m.GetTombstoneExpiration().AsTime()}
+							if !retryFloor.Expiration.Equal(retryDeadline) {
+								t.Fatalf("prefix retry did not keep its accepted D4 deadline: %+v", retryFloor)
+							}
+						}
+						var err error
+						retryRecord, err = encodeRelayRecord(entry.Op, 0)
+						return err
+					}); err != nil || len(retryRecord) == 0 {
+						t.Fatalf("prefix retry relay = %v", err)
 					}
 				}
+				resetSeq, retrySeq := tip+2, tip+1
 				if trial.resetFirst {
 					repairReset()
-					if service.pendingLocalMutation != original || service.LocalSeq(rt.NodeID()) != local {
-						t.Fatal("repairing Reset changed the prefix owner")
+					if service.pendingLocalMutation != nil || service.LocalSeq(rt.NodeID()) != local {
+						t.Fatal("repairing Reset changed the refused prefix")
 					}
-					repairDelete()
+					retryDelete()
+					resetSeq, retrySeq = retrySeq, resetSeq
 				} else {
-					repairDelete()
+					retryDelete()
 					if service.provedPeerGraphOwner(origin) != pending || requireCommittedOriginSequence(t, service, origin) != 0 {
-						t.Fatal("prefix repair acknowledged the unrelated Reset")
+						t.Fatal("prefix retry acknowledged the unrelated Reset")
 					}
 					repairReset()
 				}
+				if last, _ := rt.log.LastSeq(); last != tip+2 || service.publicationFaultCount != 0 {
+					t.Fatal("prefix retry and Reset did not each release once")
+				}
 				oldVertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, victimEdge.Tail)
-				if err != nil || !found || oldVertex.Value.GetString_() != "prefix-victim" || !oldVertex.Expiration.Equal(deadline.AsTime()) {
+				if err != nil || !found || oldVertex.Value.GetString_() != "prefix-a" || !oldVertex.Expiration.Equal(deadline.AsTime()) {
 					t.Fatalf("old pinned victim = %+v/%t/%v", oldVertex, found, err)
 				}
 				oldSource, found, err := rows.GetSource(old.Snapshot, old.Generation, victimEdge, graphstore.SourceID{ContribID: id})
 				if err != nil || !found || oldSource.Weight != 3 {
 					t.Fatalf("old pinned Source = %+v/%t/%v", oldSource, found, err)
 				}
-				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				if err := old.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := rt.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened := openDurableD3SnapshotTestRuntime(t, dir, 2)
+				if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, resetSeq, resetRecord)
+					assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, retrySeq, retryRecord)
 					if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, victimEdge.Tail); err != nil || found {
 						t.Fatalf("prefix victim selected after Delete = %t/%v", found, err)
 					}
+					floorKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: victimEdge.Tail}
+					floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey)
+					if err != nil || found != (trial.retention != 0) || floor.HLC != retryFloor.HLC || !floor.Expiration.Equal(retryFloor.Expiration) {
+						t.Fatalf("selected prefix D4 = %+v/%t/%v, want %+v", floor, found, err, retryFloor)
+					}
 					if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, resetKey); err != nil || found {
 						t.Fatalf("terminal Reset header selected = %t/%v", found, err)
+					}
+					if next, found, err := rows.GetVertex(view.Snapshot, view.Generation, "data:prefix-b"); err != nil ||
+						!found || next.Value.GetString_() != "prefix-b" || !next.Expiration.Equal(deadline.AsTime()) {
+						t.Fatalf("prefix retry consumed the next candidate: %+v/%t/%v", next, found, err)
 					}
 					got, found, err := rows.GetSource(view.Snapshot, view.Generation, victimEdge, graphstore.SourceID{ContribID: id})
 					if err != nil || !found || !got.Equal(oldSource) {

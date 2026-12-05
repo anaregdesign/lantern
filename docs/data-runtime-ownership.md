@@ -86,8 +86,11 @@ scope still use their ordered repair proof.
 
 Namespaced GraphOnly prefix Delete stages the ordered victims chosen
 from the authorized Graph cut. A qualified overlap masks the earlier owned
-Vertex absences before counting victims. Its Relay mutation contains those
-exact Vertex keys. A peer exact Delete stages the original slots it accepts under
+Vertex absences before counting victims. A definitely refused certified
+prefix stage, including one admitted during an unrelated repair, changes
+neither the earlier Original nor the selected cut. A fresh retry counts its
+own victims; its Relay mutation contains those exact Vertex keys. A peer
+exact Delete stages the original slots it accepts under
 replica ordering, including an empty Graph effect when all slots are
 superseded. Both publish through the same owner as Vertex Put. Recovery of an
 already applied Delete uses the original keys and floor deadline. The prefix
