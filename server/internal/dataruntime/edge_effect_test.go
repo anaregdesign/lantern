@@ -8939,6 +8939,25 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 					if requireCommittedOriginSequence(t, service, addOrigin) != 0 {
 						t.Fatal("Reset acknowledgement crossed the pending Add")
 					}
+				} else {
+					revision := rt.GraphStore().CommittedRevision()
+					readViews := rt.GraphStore().StorageObservation().GraphReadViews
+					tip, _ := rt.log.LastSeq()
+					restore := rejectGraphStageAfterRowsForTest(rt, refusal)
+					err := service.ApplyMutation(ctx, add)
+					restore()
+					queued := service.pendingMutations[addOrigin][1]
+					if seq, _ := rt.log.LastSeq(); !errors.Is(err, refusal) || seq != tip ||
+						rt.GraphStore().CommittedRevision() != revision || service.publicationFaultCount != 1 ||
+						service.provedPeerGraphOwner(resetOrigin) != pending || rt.graph.EdgeCount() != 0 ||
+						rt.GraphStore().StorageObservation().GraphReadViews != readViews ||
+						requireCommittedOriginSequence(t, service, addOrigin) != 0 {
+						t.Fatalf("definite disjoint Add refusal took custody beside detached Reset: %v (faults=%d)", err, service.publicationFaultCount)
+					}
+					if queued == nil || queued.applied || queued.faulted || queued.walOp != nil ||
+						queued.originProof != nil || !proto.Equal(queued.mutation, add) {
+						t.Fatalf("Add did not leave its sender delivery unapplied: %+v", queued)
+					}
 				}
 				acknowledge(add)
 				checkOmitted(newEdge.Tail, newEdge.Head)

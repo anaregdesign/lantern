@@ -436,18 +436,51 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		}
 		checked[key] = struct{}{}
 	}
+	detached := store.hasDetachedReset.Load()
+	var absentEndpoints map[S]storedVertexPhysicalRow
+	if detached {
+		if store.receiptVertexHeaders {
+			return nil
+		}
+		absentEndpoints = make(map[S]storedVertexPhysicalRow, len(endpoints))
+	}
 	for _, endpoint := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		meta, present, err := store.rows.GetVertexMetadata(view.Snapshot, view.Generation, endpoint)
 		if err != nil {
 			return store.fence(err)
 		}
-		if present && !cache.IsLiveAt(meta.Expiration, at) || !present && s.cache.appliedVertexSlotLocked(endpoint).kind != appliedVertexMissing {
+		if present && (detached || !cache.IsLiveAt(meta.Expiration, at)) ||
+			!present && s.cache.appliedVertexSlotLocked(endpoint).kind != appliedVertexMissing {
 			return nil
 		}
+		if detached {
+			before, err := store.checkedAbsentEdgeEndpoint(ctx, view, endpoint)
+			if err != nil {
+				return store.fence(err)
+			}
+			absentEndpoints[endpoint] = before
+		}
+	}
+	if detached {
+		// A detached owner can still own a missing endpoint's incidence.
+		// Only new buckets with physically absent, disjoint endpoints qualify.
+		if store.detachedResetTouches(func(key S) bool {
+			_, found := absentEndpoints[key]
+			return found
+		}) {
+			return nil
+		}
+		s.disjointDetachedNewBuckets = true
 	}
 	err = s.planStoredEdgeAppend(ctx, items, ts, at, nil, view, nil, false)
 	if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return nil
+	}
+	if err == nil && detached && s.storedAppend != nil {
+		s.storedAppend.ordinaryRepairEndpoints = absentEndpoints
 	}
 	return err
 }

@@ -116,7 +116,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	if err := c.StorageError(); err != nil {
 		return err
 	}
-	if c.storage.hasDetachedReset.Load() {
+	if c.storage.hasDetachedReset.Load() && !s.disjointDetachedNewBuckets {
 		return nil
 	}
 	if ts == (hlc.Timestamp{}) || c.storage.recoveryExpired || !c.storage.sourceOrderVerified.Load() {
