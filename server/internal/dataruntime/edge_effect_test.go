@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -8227,5 +8228,135 @@ func TestCertifiedReceiptOrdinaryPutRetriesAfterDefiniteRefusal(t *testing.T) {
 	}
 	if after, _ := runtime.log.LastSeq(); after != previous+1 || requireCommittedOriginSequence(t, service, runtime.NodeID()) != origin+1 {
 		t.Fatalf("fresh local Put kept an extra repair write: relay %d -> %d", previous, after)
+	}
+}
+
+func TestSelectedGraphOnlyUnkeyedAddPublishesSyntheticSourceWithOrigin(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt, service := openNamespacedStoredPrefixRuntime(t, dir)
+	if !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture did not select durable Edge topology")
+	}
+	public := service.Public()
+	local, peer := rt.NodeID(), hlc.NodeID{0xe4}
+	beforeLocal := requireCommittedOriginSequence(t, service, local)
+	pair := &pb.GetEdgeRequest{Tail: "tail", Head: "head"}
+	request := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 2}}
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse the selected unkeyed Append")}
+	reject := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 2, Accepted: true}}, refusal)
+	_, err := public.AddEdge(ctx, request)
+	reject()
+	if !errors.Is(err, refusal) || service.pendingLocalMutation != nil || service.publicationFaultCount != 0 ||
+		requireCommittedOriginSequence(t, service, local) != beforeLocal {
+		t.Fatalf("definitely refused local implicit Add = %v", err)
+	}
+	for _, key := range []string{pair.Tail, pair.Head} {
+		if _, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("definitely refused Add left endpoint %q: %v", key, err)
+		}
+	}
+	if response, err := public.AddEdge(ctx, request); err != nil || response.GetEffectiveWeight() != 2 ||
+		requireCommittedOriginSequence(t, service, local) != beforeLocal+1 {
+		t.Fatalf("successful implicit Add = %v/%v", response, err)
+	}
+	for _, key := range []string{pair.Tail, pair.Head} {
+		if _, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil {
+			t.Fatalf("implicit Add did not publish endpoint %q: %v", key, err)
+		}
+	}
+
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + pair.Tail, Head: keyspace.DataPrefix + pair.Head}
+	localID := contribIDFor(local[:], beforeLocal+1, 0)
+	peerID := contribIDFor(peer[:], 1, 0)
+	check := func(view *graphstore.ReadView, want map[graphcache.ContribID]float32) {
+		t.Helper()
+		edge, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+		if err != nil || !found || edge.LastOrdinal != 0 {
+			t.Fatalf("stored Edge = %+v/%t/%v, want only identified Sources", edge, found, err)
+		}
+		got := make(map[graphcache.ContribID]float32)
+		err = rows.VisitOrderedEdgeSources(ctx, view, key, edge, func(id graphstore.SourceID, row graphstore.Source) error {
+			if id.Ordinal != 0 || id.IsReset() {
+				t.Fatalf("unexpected selected Source %v", id)
+			}
+			got[id.ContribID] = row.Weight
+			return nil
+		})
+		if err != nil || !maps.Equal(got, want) {
+			t.Fatalf("stored Sources = %v/%v, want %v", got, err, want)
+		}
+	}
+	localSources := map[graphcache.ContribID]float32{localID: 2}
+	allSources := map[graphcache.ContribID]float32{localID: 2, peerID: 7}
+	old, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	check(old, localSources)
+	stamp := rt.clock.Now().WallNs
+	mutation := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: newHLC(stamp, peer), NamespaceFormat: keyspace.Version,
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 7},
+		}}},
+	}
+	reject = rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 9, Accepted: true}}, refusal)
+	err = service.ApplyMutation(ctx, mutation)
+	reject()
+	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, peer) != 0 {
+		t.Fatalf("definitely refused peer unkeyed Add = %v", err)
+	}
+	pending := service.pendingMutations[peer][1]
+	if pending == nil || !pending.applied || !pending.faulted {
+		t.Fatalf("definitely refused peer unkeyed Add lost its Original: %+v", pending)
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, localSources)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := service.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatalf("republish peer Add %d: %v", i, err)
+		}
+	}
+	if requireCommittedOriginSequence(t, service, peer) != 1 || rt.graph.ResidentEdgeCount() != 0 {
+		t.Fatal("peer Append changed the settled projection or published duplicate progress")
+	}
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, allSources)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(old, localSources)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, service := openNamespacedStoredPrefixRuntime(t, dir)
+	if err := service.ApplyMutation(ctx, mutation); err != nil {
+		t.Fatal(err)
+	}
+	if response, err := service.Public().GetEdge(ctx, pair); err != nil || response.GetEdge().GetWeight() != 9 {
+		t.Fatalf("reopened implicitly appended Edge = %v/%v", response, err)
+	}
+	if requireCommittedOriginSequence(t, service, peer) != 1 || reopened.graph.ResidentEdgeCount() != 0 {
+		t.Fatal("reopened graph lost peer progress or source ownership")
+	}
+	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		check(view, allSources)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
