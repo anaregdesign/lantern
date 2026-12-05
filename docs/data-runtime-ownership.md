@@ -61,31 +61,35 @@ WAL failures retain the original mutation for append-only repair; indeterminate
 receipt commits remain fail-stop. A closed CDC fault channel is never reused.
 
 On the certified serving cut, ordinary local Vertex Put, Receipt-backed
-Vertex Put, and clean GraphOnly peer Vertex Put share the staged publication
-owner. Core prepares the ordered decisions and keeps a reversible Graph
-stage under the writer cut. The public response keeps every request slot,
-ordinary relay indexes cover the accepted slots, and Receipt evidence
-preserves the original request indexes. A local Receipt call owns one
-immutable Vertex per original slot and shares it with accepted live evidence.
+Vertex Put, and GraphOnly peer Vertex Put and exact Delete share the staged
+publication owner. A peer write can also use this owner with other work
+awaiting repair when every outstanding Original is proved disjoint from its
+Vertex keys and their Edge incidence. Core prepares the ordered decisions and
+keeps a reversible Graph stage under the writer cut. The public response keeps
+every request slot, ordinary relay indexes cover the accepted slots, and
+Receipt evidence preserves the original request indexes. A local Receipt call
+owns one immutable Vertex per original slot and shares it with accepted live evidence.
 Tarp writes Graph, the applicable Receipt rows, Origin/HLC, relay and the
 Search journal on the same cut. Repeated preparation uses the same owned
 decision. Visibility releases after the Log installs the entry.
 
-An admitted GraphOnly Put can retain the exact original for repair after a
-definite WAL refusal. The owner keeps the accepted bytes, HLC and repair
-preimage through TTL changes. Receipt reservations roll back after a definite
-refusal. An indeterminate write fences the runtime for durable recovery, as
-does an interruption between Tarp selection and visibility release. Pending
-GraphOnly effects with overlapping scope still use their ordered repair proof.
+A definitely refused staged GraphOnly peer Vertex write leaves only the
+unapplied sender Original queued. A disproved staged preimage does not authorize
+an applied-view fallback on that cut. An already applied Original keeps its
+accepted bytes, HLC and repair preimage through TTL changes. Receipt
+reservations roll back after a definite refusal. An indeterminate write fences
+the runtime for durable recovery, as does an interruption between Tarp
+selection and visibility release. Pending GraphOnly effects with overlapping
+scope still use their ordered repair proof.
 
 Namespaced GraphOnly prefix Delete stages the ordered victims chosen
 from the authorized Graph cut. A qualified overlap masks the earlier owned
 Vertex absences before counting victims. Its Relay mutation contains those
 exact Vertex keys. A peer exact Delete stages the original slots it accepts under
 replica ordering, including an empty Graph effect when all slots are
-superseded. Both publish through the same owner as Vertex Put. After a
-definite WAL refusal, repair uses the original keys and floor deadline.
-The prefix victim limit governs accepted work. Expired or unauthorized rows
+superseded. Both publish through the same owner as Vertex Put. Recovery of an
+already applied Delete uses the original keys and floor deadline. The prefix
+victim limit governs accepted work. Expired or unauthorized rows
 visited during selection have their own scan cost.
 
 On certified GraphOnly cuts, an ordinary Add on selected Edge headers with

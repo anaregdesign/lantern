@@ -185,7 +185,7 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 			applyCtx = context.Background()
 		}
 		apply := graph.TryApplyOwnedPeerVertexPuts
-		if s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)) {
+		if !s.hasCertifiedGraphOnlyVertexOwner(graph) && s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)) {
 			apply = graph.TryApplyGraphOnlyPeerVertexPuts
 		}
 		outcomes, final, repair, err := apply(applyCtx, items, ts, graphstorage.EqualVertexBytes)
@@ -346,7 +346,7 @@ func (s *Executor) tryApplyOwnedPeerVertexDeletes(
 			applyCtx = context.Background()
 		}
 		apply := graph.TryApplyOwnedPeerVertexDeletes
-		if s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
+		if !s.hasCertifiedGraphOnlyVertexOwner(graph) && s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 			apply = graph.TryApplyGraphOnlyPeerVertexDeletes
 		}
 		outcomes, absence, err := apply(applyCtx, keys, stamp, expiration)

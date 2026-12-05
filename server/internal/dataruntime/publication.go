@@ -1481,9 +1481,9 @@ func zeroNodeID(b []byte) bool {
 	return true
 }
 
-// drainRemoteOrigin commits one contiguous prefix. A failed WAL append leaves
-// the already-applied frontier queued and retryable, with no cursor advance.
-// The next delivery (including a duplicate) retries it before later seqs.
+// drainRemoteOrigin commits one contiguous prefix. A definitely refused
+// staged Vertex write leaves the Original unapplied. An already applied
+// effect keeps its repair owner. The next delivery retries that sequence.
 func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) error {
 	if len(s.pendingMutations[origin]) == 0 {
 		return nil
@@ -1579,7 +1579,7 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			}
 		}
 		var err error
-		storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, pending)
+		storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, m)
 		if storedOperation == "" && err == nil {
 			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
 		}

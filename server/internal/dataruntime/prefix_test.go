@@ -1242,12 +1242,11 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 	}
 	write := rt.tarp.stage
 	vertexRejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Vertex Delete")}
-	err = withStoredEdgePrefixPeerOnDirtyCut(t, rt, svc, func() error {
-		rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-			return vertexRejected
-		}
-		return svc.ApplyMutation(ctx, remove)
-	})
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return vertexRejected
+	}
+	err = retainPeerGraphOriginalForTest(t, svc, remove)
+	rt.tarp.stage = write
 	if !errors.Is(err, vertexRejected) {
 		t.Fatalf("pending Vertex Delete = %v", err)
 	}

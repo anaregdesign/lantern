@@ -61,7 +61,7 @@ func retainLocalVertexOriginalForTest(t testing.TB, executor *Executor, request 
 	return err
 }
 
-// retainPeerGraphOriginalForTest establishes an already accepted Edge write
+// retainPeerGraphOriginalForTest establishes an already accepted Graph write
 // for recovery tests. The peer entry admits its immutable queue payload and
 // the caller's WAL refusal. If the serving transaction rolls back, the fixture
 // explicitly transfers a staged replay of those rows to the repair owner.
@@ -94,6 +94,38 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 	defer executor.receiptOriginCutMu.Unlock()
 	stamp := hlcFromProto(pending.mutation.GetHlc())
 	switch pending.mutation.GetOp().GetOp().(type) {
+	case *pb.MutationOp_PutVertex, *pb.MutationOp_PutVertices, *pb.MutationOp_ReplicatedPutVertices:
+		if err := executor.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
+			t.Fatalf("apply accepted Vertex Put: %v", err)
+		}
+		if effect, ok := pending.walOp.(*graphPutEffectEnvelope); !ok || effect.ownedVertices == nil {
+			t.Fatalf("peer Vertex Put fixture has no exact repair owner: %T", pending.walOp)
+		}
+		executor.markGraphWALPublicationFault(pending, refusal)
+		return refusal
+	case *pb.MutationOp_DeleteVertex:
+		expiration, err := executor.validateIncomingTombstoneExpiration(pending.mutation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := []string{pending.mutation.GetOp().GetDeleteVertex().GetKey()}
+		outcomes, absence, err := graph.TryApplyGraphOnlyPeerVertexDeletes(ctx, keys, stamp, expiration)
+		if err != nil || absence == nil {
+			t.Fatalf("peer Vertex Delete fixture has no exact repair owner: %v", err)
+		}
+		effect, err := newOwnedGraphDeleteEffectEnvelope(pending.mutation, outcomes.AcceptedIndexes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expiration.IsZero() {
+			effect.vertexAbsence = absence
+		} else {
+			floor := graphstore.Floor{HLC: stamp, Expiration: expiration}
+			effect.ownedVertices = storedVertexTombstoneEffects(vertexDeleteWALKeys(keys, outcomes), floor, absence)
+		}
+		pending.applied, pending.opName, pending.walOp = true, "DeleteVertex", effect
+		executor.markGraphWALPublicationFault(pending, refusal)
+		return refusal
 	case *pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges:
 		name, items, err := replicatedEdgePutItems(pending.mutation.GetOp())
 		if err != nil {
