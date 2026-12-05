@@ -313,6 +313,10 @@ that limit it requires a point query before visiting rows. Ordinary portable
 resume captures hold at most 128 durable Origin rows and require counted
 Resume for a larger verified frontier. Anti-entropy discards local Snapshot
 resume positions for peers that have left discovery.
+Signed PeerStatus requests use two concurrent slots per member within the
+cohort limit. The owner acquires its slot before decoding and releases it
+when the HTTP handler exits. The decoded request is limited to 1 KiB or the
+configured smaller read limit. The transport also bounds the unread body.
 
 An ordinary peer mutation received ahead of its predecessor charges the
 encoded frame and a separate 32 MiB shared logical allowance for retained
