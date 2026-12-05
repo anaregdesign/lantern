@@ -23,6 +23,7 @@ type ColdVertexSnapshotBase struct {
 	reuseSparseColdProjection         bool
 	edgePartition                     *snapshotEdgePartition
 	coveredAddReuse                   *CoveredSnapshotAddReuse
+	coveredAddReplacement             func(any) bool
 	seedAdds                          func(graphstore.Writer, uint64, time.Time) error
 }
 
@@ -43,6 +44,12 @@ func (b *ColdVertexSnapshotBase) CanReuseDescriptors(view *graphstore.ReadView) 
 // A partitioned Edge base requires a new selected topology proof and lineage.
 func (b *ColdVertexSnapshotBase) CanRebuildSelectedProjection(view *graphstore.ReadView) bool {
 	return b.Matches(view) && (b.reuseDescriptors || b.edgePartition != nil)
+}
+
+// CanRebuildCoveredAddProjection admits a sealed replacement over exactly
+// the protected Source owners proved on this cut. It grants no descriptor reuse.
+func (b *ColdVertexSnapshotBase) CanRebuildCoveredAddProjection(view *graphstore.ReadView) bool {
+	return b.Matches(view) && b.coveredAddReplacement != nil
 }
 
 // CanReuseVertexReplacementDescriptors reports whether this active revision
@@ -186,6 +193,12 @@ func (c *GraphCache[S, T]) certifyColdVertexSnapshotBase(ctx context.Context, ro
 		}
 	}
 	if len(adds) != 0 {
+		if reusable && base.edgePartition != nil && c.storage.omitsPermanentConnectedVertices &&
+			c.matchesCoveredAddProjectionLocked(base, adds) {
+			base.coveredAddReplacement = func(receiver any) bool {
+				return receiver == c && c.matchesCoveredAddProjectionLocked(base, adds)
+			}
+		}
 		base.seedAdds = func(w graphstore.Writer, gen uint64, now time.Time) error {
 			for _, add := range adds {
 				key, row, _ := add.Source()

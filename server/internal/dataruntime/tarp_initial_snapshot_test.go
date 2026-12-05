@@ -2783,7 +2783,7 @@ func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 			}
 			checkSelected := func(rt *ServingRuntime, e *Executor) {
 				t.Helper()
-				if tc.durable && !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+				if tc.durable && (!rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.ResidentEdgeCount() != 0) {
 					t.Fatal("covered new Edge selection lost durable topology")
 				}
 				if requireCommittedOriginSequence(t, e, ownerID) != 1 || e.publicationFaultCount != 0 || e.pendingCount != 0 {
@@ -2850,6 +2850,9 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "durable-d3")
 		})
 	})
+	t.Run("MixedWALAndSourceOwnersUseSelectedRebuild", func(t *testing.T) {
+		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "durable-d3-plus-wal-only")
+	})
 	t.Run("FiniteEndpointUsesDetachedRestore", func(t *testing.T) {
 		checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "finite-endpoint")
 	})
@@ -2885,11 +2888,12 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	t.Helper()
 	ctx := t.Context()
 	multiBucket := batch == "multi-bucket"
-	walOnly := batch == "permanent-plus-wal-only"
+	mixedDurable := batch == "durable-d3-plus-wal-only"
+	walOnly := batch == "permanent-plus-wal-only" || mixedDurable
 	permanent := batch == "permanent" || walOnly
 	liveThenExpire := batch == "finite-live"
 	finiteEndpoint := batch == "finite-endpoint"
-	durableD3 := batch == "durable-d3"
+	durableD3 := batch == "durable-d3" || mixedDurable
 	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint && !durableD3
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
@@ -2923,6 +2927,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
 	otherKey := graphstore.EdgeKey[string]{Tail: "data:other-tail", Head: "data:other-head"}
 	walKey := graphstore.EdgeKey[string]{Tail: key.Tail, Head: otherKey.Head}
+	if mixedDurable {
+		walKey = graphstore.EdgeKey[string]{Tail: "data:wal-tail", Head: "data:wal-head"}
+	}
 	walOrigin, walContribution := hlc.NodeID{7}, graphcache.ContribID{0xd1}
 	stamp := target.clock.Now().WallNs
 	baseWeight, addWeight, otherWeight := float32(3), float32(7), float32(2)
@@ -2957,8 +2964,12 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			}}},
 		}
 	}
+	endpointKeys := []string{key.Tail, key.Head, otherKey.Tail, otherKey.Head}
+	if mixedDurable {
+		endpointKeys = append(endpointKeys, walKey.Tail, walKey.Head)
+	}
 	seeds := []*pb.Mutation{
-		put(seedOrigin, 1, key.Tail, key.Head, otherKey.Tail, otherKey.Head),
+		put(seedOrigin, 1, endpointKeys...),
 		add(key, seedOrigin, 2, stamp+2, graphcache.ContribID{0xa1}, baseWeight),
 	}
 	if !sameBucket {
@@ -3203,6 +3214,18 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		checkOld(false)
 		return
 	}
+	if durableD3 {
+		unordered := slices.Clone(sink.frames)
+		first := slices.IndexFunc(unordered, func(frame *pb.SnapshotResponse) bool { return frame.GetVertex() != nil })
+		if first < 0 || first+1 == len(unordered) || unordered[first+1].GetVertex() == nil {
+			t.Fatal("fixture requires two consecutive Vertex frames")
+		}
+		unordered[first], unordered[first+1] = unordered[first+1], unordered[first]
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: unordered}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("unordered Snapshot took dirty Source ownership: %t/%v", probe.installed, err)
+		}
+		checkOld(false)
+	}
 	proofID := otherID
 	if batch == "complete" || multiBucket {
 		proofID = extraID
@@ -3335,7 +3358,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			if wantReuse {
 				wantOwners = 2
 			}
-			if err != nil || eligible != wantReuse || reuse.OwnerCount() != wantOwners || rebuild {
+			if err != nil || eligible != wantReuse || reuse.OwnerCount() != wantOwners || rebuild != durableD3 {
 				t.Fatalf("final authority fixture did not stage both owners: compare=%t owners=%d rebuild=%t err=%v", eligible, reuse.OwnerCount(), rebuild, err)
 			}
 		} else {
@@ -3356,8 +3379,8 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			if !errors.Is(err, revoked) {
 				t.Fatalf("multi-owner final authority refusal = %v", err)
 			}
-			if durableD3 && initial.sealedDetached == nil {
-				t.Fatal("the final authority check did not exercise sealed detached restore")
+			if durableD3 && (initial.graph != nil || initial.sealedDetached != nil) {
+				t.Fatal("the rejected selector built a detached Graph")
 			}
 		} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("changed staged Source proof selected = %v", err)
@@ -3394,7 +3417,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	receiver.logger = slog.New(slog.NewTextHandler(&events, nil))
 	assertDurableD3 := func(runtime *ServingRuntime) {
 		t.Helper()
-		if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+		if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() || runtime.graph.ResidentEdgeCount() != 0 {
 			t.Fatal("covered Snapshot lost durable topology ownership")
 		}
 		if _, err := runtime.graph.SnapshotCausalBarriersContext(ctx); !errors.Is(err, graphcache.ErrSnapshotRequiresStoredRows) {

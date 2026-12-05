@@ -35,7 +35,7 @@ type initialTarpGraphSnapshot struct {
 	originSource         *replication.GraphSnapshotOriginSource
 	pendingAdds          snapshotAddOwners
 	supersedesAdds       bool
-	walOnlyAddRepairs    int
+	coveredAddRepairs    int
 	allowDescriptorReuse bool
 	recaptureSeed        bool
 	retryRevision        uint64
@@ -181,10 +181,11 @@ func (i *initialTarpGraphSnapshot) replay(
 // projectionEvidence checks the exact reserved old cut. Descriptor reuse
 // keeps its own shape proof. A covered WAL-only Add changes no rows, so its
 // fully certified old Graph can be retired after the selector as well.
+// A protected Source can use the same replacement with its own exact proof.
 // A checked detached retry can rebuild at its proved prior revision, with a
 // new reservation and its own staged proof.
 func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (compareGraph bool, covered *graphcache.CoveredSnapshotAddReuse, rebuild bool, err error) {
-	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.walOnlyAddRepairs == 0 && i.retryRevision == 0 {
+	if i.graph != nil || i.coldBase == nil || !i.allowDescriptorReuse && i.coveredAddRepairs == 0 && i.retryRevision == 0 {
 		return false, nil, false, nil
 	}
 	base, err := i.target.PinBase(ctx)
@@ -199,8 +200,16 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 	if i.wireOrderMerge {
 		return false, nil, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
 	}
-	if i.walOnlyAddRepairs != 0 {
-		return false, nil, canRebuild && len(i.pendingAdds) == 0, base.Close()
+	if i.coveredAddRepairs != 0 {
+		if len(i.pendingAdds) == 0 {
+			return false, nil, canRebuild, base.Close()
+		}
+		if i.coldBase.CanRebuildCoveredAddProjection(base) {
+			return false, nil, true, base.Close()
+		}
+	}
+	if !i.allowDescriptorReuse {
+		return false, nil, false, base.Close()
 	}
 	covered = i.coldBase.CoveredAddReuse(base, i.at)
 	return covered != nil || clean, covered, canRebuild && !i.supersedesAdds && len(i.pendingAdds) == 0, base.Close()
@@ -212,7 +221,7 @@ func (i *initialTarpGraphSnapshot) projectionEvidence(ctx context.Context) (comp
 // without claiming that any old descriptor or Source fold is reusable.
 func (i *initialTarpGraphSnapshot) recertifySelectedRebuildBase(ctx context.Context, live *graphcache.GraphCache[string, *pb.Vertex]) (_ bool, err error) {
 	if i.stage == nil && i.vertexMerge == nil || i.graph != nil || !i.allowDescriptorReuse ||
-		i.supersedesAdds || i.walOnlyAddRepairs != 0 || i.retryRevision != 0 || len(i.pendingAdds) != 0 ||
+		i.supersedesAdds || i.retryRevision != 0 || len(i.pendingAdds) != 0 ||
 		i.header.GetNamespaceFormat() == "" ||
 		!live.OmitsPermanentIsolatedVertices() {
 		return false, nil

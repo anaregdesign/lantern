@@ -340,6 +340,55 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 	}
 }
 
+func TestSealNormalizedStagedGraph(t *testing.T) {
+	at := time.Unix(100, 0).UTC()
+	for _, family := range []string{"empty Edge", "elapsed Source", "elapsed Vertex", "elapsed floor"} {
+		t.Run(family, func(t *testing.T) {
+			ctx := t.Context()
+			db, rows := openGraphSealTestStore(t)
+			prior := db.CommittedRevision()
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			key := EdgeKey[string]{Tail: "tail", Head: "head"}
+			stamp := hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				if err := errors.Join(rows.PutEdge(w, gen, key, Edge{}), rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen)); err != nil {
+					return err
+				}
+				switch family {
+				case "elapsed Source":
+					return rows.PutSource(w, gen, key, SourceID{ContribID: [24]byte{1}}, Source{HLC: stamp, Expiration: at})
+				case "elapsed Vertex":
+					return rows.PutVertex(w, gen, key.Tail, Vertex[string]{HLC: stamp, Expiration: at})
+				case "elapsed floor":
+					return rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: key.Head}, Floor{HLC: stamp, Expiration: at})
+				default:
+					return nil
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(target.BuildTopologyStats(ctx), target.BuildTombstoneDeadlines(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			err = rows.SealNormalizedStagedGraph(ctx, target, at)
+			if family == "empty Edge" {
+				if err != nil {
+					t.Fatalf("an empty physical Edge failed normalized sealing: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalidRow) || !errors.Is(target.Publish(ctx, nil), ErrGenerationGraphUnverified) ||
+				db.CommittedRevision() != prior {
+				t.Fatalf("normalized sealing admitted elapsed rows: revision=%d err=%v", db.CommittedRevision(), err)
+			}
+		})
+	}
+}
+
 func TestSealStagedGraphFencesWritersAndSelection(t *testing.T) {
 	ctx := t.Context()
 	db, rows := openGraphSealTestStore(t)
@@ -388,7 +437,7 @@ func TestSealStagedGraphFencesWritersAndSelection(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		return rows.Recovery(cut).verifyGraph(ctx, at)
+		return rows.Recovery(cut).verifyGraph(ctx, at, false)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +513,7 @@ func TestSealStagedGraphRejectsInterruptedVerification(t *testing.T) {
 			}
 			wantErr, wantPublish := context.Canceled, ErrGenerationGraphUnverified
 			err = target.sealGraph(ctx, func(cut GenerationRows) error {
-				if err := rows.Recovery(cut).verifyGraph(ctx, time.Unix(100, 0)); err != nil {
+				if err := rows.Recovery(cut).verifyGraph(ctx, time.Unix(100, 0), false); err != nil {
 					return err
 				}
 				if name == "canceled" {

@@ -199,7 +199,13 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 		omission &^= restoreStorageOmitFiniteConnected
 	}
 	if partition != nil || c.storage.settledEdgeHeaderLineage != 0 {
-		if partition == nil || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+		var matches bool
+		if base.coveredAddReplacement == nil {
+			matches = c.cleanUnprojectedEdgeSnapshotLocked()
+		} else {
+			matches = mode == restoreStorageGraphOnlySnapshot && base.coveredAddReplacement(c)
+		}
+		if partition == nil || !matches ||
 			receiptPartition && !completeSelectedTopologyWitnesses(c.AppliedTombstoneWitnesses()) ||
 			partition.lineage != c.storage.settledEdgeHeaderLineage ||
 			partition.unprojected != c.storage.unprojectedEdgeCount || partition.projected != c.edges.count() {

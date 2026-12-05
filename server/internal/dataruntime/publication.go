@@ -394,10 +394,10 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		}
 		initial.allowDescriptorReuse = s.publicationFaultCount == 0 ||
 			initial.supersedesAdds && ownerFaults > 0 && ownerFaults == initial.coldBase.CoveredAddOwnerCount()
-		if initial.supersedesAdds && len(initial.pendingAdds) == 0 {
-			// The admission census above accounted for every Add. An empty
-			// Source witness set means all admitted repairs are WAL-only.
-			initial.walOnlyAddRepairs = ownerFaults
+		if initial.supersedesAdds {
+			// Some covered Originals own only a WAL outcome. Count the
+			// admitted faults independently from the Source witness set.
+			initial.coveredAddRepairs = ownerFaults
 		}
 		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
 			gate.Unlock()
@@ -556,7 +556,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 						return found && advance > prior.seq && advance >= seq && !prepared.origins.stamp.Less(stamp), nil
 					})
 					if err != nil || !covered || !maps.Equal(owners, initial.pendingAdds) ||
-						initial.walOnlyAddRepairs > 0 && s.publicationFaultCount != 1+initial.walOnlyAddRepairs {
+						s.publicationFaultCount != 1+initial.coveredAddRepairs {
 						gate.Unlock()
 						s.snapshotReadCutMu.Unlock()
 						result = "publication_gate_rejected"
@@ -567,7 +567,7 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 					}
 					prepared.pendingAdds = owners
 					prepared.pendingAddsAt = initial.at
-					prepared.walOnlyAddRepairs = initial.walOnlyAddRepairs
+					prepared.coveredAddRepairs = initial.coveredAddRepairs
 				}
 				s.snapshotGenerationAttempted = true
 				s.snapshotDetachedBeforeSelector = false
