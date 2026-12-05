@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
@@ -189,5 +190,119 @@ func TestBackupBindsImageCutWhileGenerationChanges(t *testing.T) {
 	}
 	if _, err := os.Stat(rejected); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("failed bind published a backup: %v", err)
+	}
+}
+
+func TestNativeBackupAndRestoreRejectIncorrectSelectedSourceCount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		count   uint64
+		missing bool
+	}{
+		{name: "too few", count: 1},
+		{name: "too many", count: 3},
+		{name: "missing", missing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			db, rows := openGraphSealTestStore(t)
+			key := EdgeKey[string]{Tail: "a\x00", Head: "selected"}
+			// Keep an old scope of the same Edge in the active generation.
+			// It belongs in the physical hash, but outside the new count.
+			old := sourceRetirementDebt{
+				edge: rowcodec.EdgeTuple{
+					Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: 1, Family: rowcodec.EdgeFamily},
+					Tail:   key.Tail, Head: key.Head,
+				},
+				incarnation: 1, lastOrdinal: 1, pairs: 1,
+			}
+			var debtBatch tarp.WriteBatch
+			stageRetiredSourceFixture(t, &debtBatch, &old, db.NodeID())
+			putSourceRetirementFixture(t, &debtBatch, 1, old)
+			retired := db.head
+			retired.sourceRetirement = 1
+			if err := retired.advance(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.commit(retired, &debtBatch); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+				if err := rows.StageEdgeSources(ctx, writer, key, nil, &Edge{}, func(edits *EdgeSourceEdits) error {
+					return errors.Join(
+						edits.Replace(SourceID{}, nil, &Source{Weight: 1}),
+						edits.Replace(SourceID{ContribID: [24]byte{1}}, nil, &Source{Weight: 2, Expiration: time.Unix(100, 0)}),
+					)
+				}); err != nil {
+					return err
+				}
+				return errors.Join(
+					rows.PutEdge(writer, gen, EdgeKey[string]{Tail: "a", Head: "earlier"}, Edge{}),
+					rows.PutEdge(writer, gen, EdgeKey[string]{Tail: "z", Head: "later"}, Edge{}),
+					rows.MarkSourceOrder(writer, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			bind := func(gen, _ uint64, snapshot *tarp.Snapshot) error {
+				_, err := StateDigest(ctx, gen, snapshot)
+				return err
+			}
+			if _, err := db.Backup(ctx, filepath.Join(dir, "valid"), bind); err != nil {
+				t.Fatalf("backup rejected the exact Source count: %v", err)
+			}
+			if err := db.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				physical, err := rows.edgeKey(gen, rowcodec.EdgeFamily, key)
+				if err != nil {
+					return err
+				}
+				value, err := snapshot.Get(physical)
+				if err != nil {
+					return err
+				}
+				header, err := decodeScopedEdge(value)
+				if err != nil {
+					return err
+				}
+				if tc.missing {
+					batch.Put(physical, encodeEdge(header.edge))
+				} else {
+					header.sourcePairs = tc.count
+					batch.Put(physical, encodeScopedEdge(header))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			rejected := filepath.Join(dir, "rejected")
+			if _, err := db.Backup(ctx, rejected, bind); !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("backup with the wrong selected count returned %v", err)
+			}
+			if _, err := os.Stat(rejected); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("failed census published a backup: %v", err)
+			}
+
+			// A storage-valid archive can carry the wrong application count.
+			// Check the same private cut the Server verifies before its rename.
+			rawImage := filepath.Join(dir, "raw-image")
+			if err := db.raw.Backup(ctx, rawImage); err != nil {
+				t.Fatal(err)
+			}
+			privatePath := filepath.Join(dir, "private-restore")
+			if err := Restore(ctx, rawImage, privatePath); err != nil {
+				t.Fatalf("archive is not a valid native storage image: %v", err)
+			}
+			restored, err := OpenExisting(ctx, privatePath, db.NodeID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = restored.Close() })
+			if err := restored.WithReadView(func(view *ReadView) error {
+				return bind(view.Generation, view.Revision, view.Snapshot)
+			}); !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("private restore with the wrong selected count returned %v", err)
+			}
+		})
 	}
 }
