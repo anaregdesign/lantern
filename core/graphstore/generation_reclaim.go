@@ -11,22 +11,41 @@ const reclaimMarkerPageSize = 64
 // A reclaim pass keeps only marker identities and its fixed allocation bound
 // between chunks. Every chunk rechecks selection, staging and read pins.
 type reclaimPass struct {
-	db    *DB
-	upper []byte
-	ids   [reclaimMarkerPageSize]uint64
-	size  int
-	next  int
+	db           *DB
+	upper        []byte
+	ids          [reclaimMarkerPageSize]uint64
+	size         int
+	next         int
+	sourceDone   bool
+	ordinaryTurn bool
 }
 
 func (p *reclaimPass) step(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if !p.sourceDone && !p.ordinaryTurn {
+		applied, more, err := p.db.reclaimSourceRetirementPage(ctx)
+		if err != nil {
+			return false, err
+		}
+		p.sourceDone = !more
+		if applied {
+			if !more {
+				// A prior ordinary turn could have skipped the generation
+				// that just lost its retirement debt.
+				p.size, p.next = 0, 0
+			}
+			p.ordinaryTurn = true
+			return false, nil
+		}
+	}
+	p.ordinaryTurn = false
 	if p.next == p.size {
 		lower := []byte{'M'}
 		if p.size != 0 {
 			if p.size < len(p.ids) {
-				return true, nil
+				return p.sourceDone, nil
 			}
 			// Resume after exactly this key, including any invalid extension.
 			lower = append(generationMarker(p.ids[p.size-1]), 0)
@@ -47,7 +66,7 @@ func (p *reclaimPass) step(ctx context.Context) (bool, error) {
 			}
 		}
 		if p.size == 0 {
-			return true, ctx.Err()
+			return p.sourceDone, ctx.Err()
 		}
 	}
 
@@ -65,7 +84,7 @@ func (p *reclaimPass) step(ctx context.Context) (bool, error) {
 		p.next++
 	}
 	if p.next == p.size && p.size < len(p.ids) {
-		return true, ctx.Err()
+		return p.sourceDone, ctx.Err()
 	}
 	return false, nil
 }

@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
+	"iter"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
@@ -106,89 +106,128 @@ func readSourceRetirementDebt(ctx context.Context, snap *tarp.Snapshot, head man
 	return decodeSourceRetirementDebt(raw, head.sourceRetirement)
 }
 
+type retiredSourcePair struct {
+	primary tarp.Entry
+	order   []byte
+}
+
+func (p retiredSourcePair) encodedBytes() uint64 {
+	return uint64(len(p.primary.Key)) + uint64(len(p.primary.Value)) + uint64(len(p.order))
+}
+
+// pairsAt walks one retired scope in primary order. Each result includes the
+// validated matching order key, with no retained collection of Source rows.
+func (d sourceRetirementDebt) pairsAt(ctx context.Context, snap *tarp.Snapshot) iter.Seq2[retiredSourcePair, error] {
+	return func(yield func(retiredSourcePair, error) bool) {
+		var zero retiredSourcePair
+		selected, err := readEdgeSourceSelection(ctx, nil, snap, d.edge)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		if selected.found && selected.header.incarnation == d.incarnation {
+			yield(zero, fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest))
+			return
+		}
+		primary, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceFamily, d.incarnation)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		lower, upper := tarp.PrefixRange(primary)
+		for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+			if width != len(primary)+rowcodec.SourceIdentitySize {
+				return fmt.Errorf("%w: invalid retired Source primary width", ErrInvalidManifest)
+			}
+			return nil
+		}) {
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			pair, err := d.readPair(ctx, snap, key, key[len(primary):], order)
+			if !yield(pair, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (d sourceRetirementDebt) readPair(ctx context.Context, snap *tarp.Snapshot, key, identity, order []byte) (retiredSourcePair, error) {
+	id, err := sourceIdentity(identity[0], [24]byte(identity[1:]))
+	if err != nil {
+		return retiredSourcePair{}, err
+	}
+	if id.Ordinal > d.lastOrdinal {
+		return retiredSourcePair{}, fmt.Errorf("%w: retired Source exceeds the former Edge ordinal", ErrInvalidManifest)
+	}
+	raw, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+		if width != sourceSize {
+			return fmt.Errorf("%w: invalid retired Source width", ErrInvalidManifest)
+		}
+		return nil
+	})
+	if err != nil {
+		return retiredSourcePair{}, err
+	}
+	source, err := id.decode(raw)
+	if err != nil {
+		return retiredSourcePair{}, err
+	}
+	orderKey := make([]byte, 0, len(order)+rowcodec.HLCSize+rowcodec.SourceIdentitySize)
+	orderKey = append(orderKey, order...)
+	orderKey = append(rowcodec.AppendSourceOrderStamp(orderKey, source.HLC), identity...)
+	_, err = snap.GetDataWithAdmission(ctx, orderKey, func(width int64) error {
+		if width != 0 {
+			return fmt.Errorf("%w: invalid retired Source order row", ErrInvalidManifest)
+		}
+		return nil
+	})
+	if errors.Is(err, tarp.ErrNotFound) {
+		return retiredSourcePair{}, fmt.Errorf("%w: missing retired Source order row", ErrInvalidManifest)
+	}
+	if err != nil {
+		return retiredSourcePair{}, err
+	}
+	return retiredSourcePair{primary: tarp.Entry{Key: key, Value: raw}, order: orderKey}, nil
+}
+
 // visitRows checks exact primary/order coverage under this inactive scope.
 // The charge describes ordered application key and value bytes. Every primary
 // has a distinct matching order key, so an equal order count rules out extras.
 func (d sourceRetirementDebt) visitRows(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
-	selected, err := readEdgeSourceSelection(ctx, nil, snap, d.edge)
-	if err != nil {
-		return err
-	}
-	if selected.found && selected.header.incarnation == d.incarnation {
-		return fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest)
-	}
-	primary, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceFamily, d.incarnation)
-	if err != nil {
-		return err
-	}
-	order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
-	if err != nil {
-		return err
-	}
 	var pairs, encoded uint64
-	orderKey := slices.Grow(order, rowcodec.HLCSize+rowcodec.SourceIdentitySize)
-	lower, upper := tarp.PrefixRange(primary)
-	for rawKey, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
-		if width != len(primary)+rowcodec.SourceIdentitySize {
-			return fmt.Errorf("%w: invalid retired Source primary width", ErrInvalidManifest)
-		}
-		return nil
-	}) {
+	for pair, err := range d.pairsAt(ctx, snap) {
 		if err != nil {
 			return err
 		}
-		if pairs == d.pairs {
-			return fmt.Errorf("%w: unexpected retired Source primary", ErrInvalidManifest)
-		}
-		identity := rawKey[len(primary):]
-		id, err := sourceIdentity(identity[0], [24]byte(identity[1:]))
-		if err != nil {
-			return err
-		}
-		if id.Ordinal > d.lastOrdinal {
-			return fmt.Errorf("%w: retired Source exceeds the former Edge ordinal", ErrInvalidManifest)
-		}
-		rawValue, err := snap.GetDataWithAdmission(ctx, rawKey, func(width int64) error {
-			if width != sourceSize {
-				return fmt.Errorf("%w: invalid retired Source width", ErrInvalidManifest)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		source, err := id.decode(rawValue)
-		if err != nil {
-			return err
-		}
-		orderKey = append(rowcodec.AppendSourceOrderStamp(orderKey[:len(order)], source.HLC), identity...)
-		_, err = snap.GetDataWithAdmission(ctx, orderKey, func(width int64) error {
-			if width != 0 {
-				return fmt.Errorf("%w: invalid retired Source order row", ErrInvalidManifest)
-			}
-			return nil
-		})
-		if errors.Is(err, tarp.ErrNotFound) {
-			return fmt.Errorf("%w: missing retired Source order row", ErrInvalidManifest)
-		}
-		if err != nil {
-			return err
-		}
-		size := uint64(len(rawKey)) + uint64(len(rawValue)) + uint64(len(orderKey))
-		if size > d.encodedBytes-encoded {
-			return fmt.Errorf("%w: retired Source bytes exceed the descriptor", ErrInvalidManifest)
+		if pairs == d.pairs || pair.encodedBytes() > d.encodedBytes-encoded {
+			return fmt.Errorf("%w: retired Sources exceed the descriptor", ErrInvalidManifest)
 		}
 		pairs++
-		encoded += size
+		encoded += pair.encodedBytes()
 		if visit != nil {
-			visit(tarp.Entry{Key: rawKey, Value: rawValue})
+			visit(pair.primary)
 		}
 	}
 	if pairs != d.pairs || encoded != d.encodedBytes {
 		return fmt.Errorf("%w: retired Source totals differ from the descriptor", ErrInvalidManifest)
 	}
+	return d.visitOrder(ctx, snap, visit)
+}
+
+func (d sourceRetirementDebt) visitOrder(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
+	order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
+	if err != nil {
+		return err
+	}
 	var ordered uint64
-	lower, upper = tarp.PrefixRange(order)
+	lower, upper := tarp.PrefixRange(order)
 	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
 		if width != len(order)+rowcodec.HLCSize+rowcodec.SourceIdentitySize {
 			return fmt.Errorf("%w: invalid retired Source order key width", ErrInvalidManifest)
@@ -198,7 +237,7 @@ func (d sourceRetirementDebt) visitRows(ctx context.Context, snap *tarp.Snapshot
 		if err != nil {
 			return err
 		}
-		if ordered == pairs {
+		if ordered == d.pairs {
 			return fmt.Errorf("%w: unexpected retired Source order row", ErrInvalidManifest)
 		}
 		ordered++
@@ -206,7 +245,7 @@ func (d sourceRetirementDebt) visitRows(ctx context.Context, snap *tarp.Snapshot
 			visit(tarp.Entry{Key: key})
 		}
 	}
-	if ordered != pairs {
+	if ordered != d.pairs {
 		return fmt.Errorf("%w: retired Source order totals differ from the descriptor", ErrInvalidManifest)
 	}
 	return ctx.Err()

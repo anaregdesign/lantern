@@ -145,8 +145,13 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
-			if err := db.Reclaim(ctx); err != nil {
-				t.Fatal(err)
+			if trial.locator == 1 {
+				db.mu.Lock()
+				skipped, err := db.reclaimChunk(ctx, 1)
+				db.mu.Unlock()
+				if err != nil || !skipped {
+					t.Fatalf("generation cleaner did not leave retirement to its owner: %v/%v", skipped, err)
+				}
 			}
 			if trial.locator == 0 {
 				want = sourceRetirementDebt{}
