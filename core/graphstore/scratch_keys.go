@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 // VerifyOrderedScratchKeys collects and visits fixed-width keys in byte order.
@@ -18,10 +19,28 @@ func VerifyOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
+	return verifyOrderedScratchKeys(ctx, directory, width, maxKeys, nil, build, verify)
+}
+
+// VerifyOrderedScratchKeys charges a fresh verification's sort runs to the
+// database's optional cooperating scratch budget. Small resident runs do
+// not acquire a volume lease. Callers verifying previously accepted state
+// may use the package-level function without this admission.
+func (db *DB) VerifyOrderedScratchKeys(
+	ctx context.Context, width int, maxKeys uint64,
+	build func(add func([]byte) error) error, verify func(string) error,
+) error {
+	return verifyOrderedScratchKeys(ctx, db.Directory(), width, maxKeys, db.VolumeBudget(), build, verify)
+}
+
+func verifyOrderedScratchKeys(
+	ctx context.Context, directory string, width int, maxKeys uint64, volume *scratch.VolumeBudget,
+	build func(add func([]byte) error) error, verify func(string) error,
+) error {
 	if build == nil || verify == nil {
 		return errors.New("graphstore: invalid ordered scratch key callbacks")
 	}
-	return WithOrderedScratchKeys(ctx, directory, width, maxKeys, func(add func([]byte) error) (bool, error) {
+	return withOrderedScratchKeys(ctx, directory, width, maxKeys, volume, func(add func([]byte) error) (bool, error) {
 		return true, build(add)
 	}, func(keys iter.Seq2[string, error]) error {
 		for key, err := range keys {
@@ -44,6 +63,13 @@ func VerifyOrderedScratchKeys(
 func WithOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
+) error {
+	return withOrderedScratchKeys(ctx, directory, width, maxKeys, nil, build, use)
+}
+
+func withOrderedScratchKeys(
+	ctx context.Context, directory string, width int, maxKeys uint64, volume *scratch.VolumeBudget,
+	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) (err error) {
 	const ordinalWidth = 8
 	if directory == "" || build == nil || use == nil ||
@@ -54,9 +80,23 @@ func WithOrderedScratchKeys(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	sorter := rowrun.NewInDirectory(ctx, directory, int64(width)+ordinalWidth)
+	var workspace *rowrun.Workspace
+	var lease *rowrun.ByteLease
+	if volume != nil {
+		const levels = 8
+		// One full stack can coexist with the new run and a merge output.
+		files := rowrun.NewWorkspace(levels, levels+2)
+		workspace = &files
+		// Each key belongs to one input run. During a merge, the same
+		// encoded rows can also reside in its output until the inputs close.
+		recordBytes := uint64(width) + ordinalWidth + rowrun.EditHeaderBytes
+		lease = &rowrun.ByteLease{Limit: 2 * maxKeys * recordBytes, Volume: volume}
+	}
+	sorter := rowrun.NewInDirectory(ctx, directory, int64(width)+ordinalWidth, workspace)
+	sorter.UseByteLease(lease)
 	defer func() {
 		err = errors.Join(err, sorter.Close())
+		lease.CloseVolume()
 	}()
 	var count uint64
 	key := make([]byte, width+ordinalWidth)

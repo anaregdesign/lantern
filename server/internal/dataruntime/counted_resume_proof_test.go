@@ -1,13 +1,23 @@
 package dataruntime
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 )
+
+func TestCountedNativeResumeProofReportsVolumePressure(t *testing.T) {
+	err := countedResumeProofError(errors.Join(graphstore.ErrRowRunScratchBudget, scratch.ErrVolumeBudget))
+	if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("proof under cooperating volume pressure = %v", err)
+	}
+}
 
 func TestCountedNativeResumeProofTreatsLateEvictionAsTransient(t *testing.T) {
 	fixture := newSnapshotTailAdmissionFixture(t, 1)
