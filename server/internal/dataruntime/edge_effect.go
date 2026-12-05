@@ -162,6 +162,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
 	default:
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+		if err == nil && stage == nil && overPending && receiptTopology && rollbackRefusal && admission == nil {
+			stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
+		}
 	}
 	if err != nil {
 		if overPending && receiptTopology && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||

@@ -230,6 +230,16 @@ replacing live values or extending their lifetimes. A definite refusal
 drops the Add projection and leaves only its sender delivery. The Reset
 retains its Original and both operations can select independently.
 
+On a certified namespaced Receipt cut with a detached Reset, an ordinary
+implicit Add can stage when every target bucket is new and both endpoints of
+every pair are absent. The complete pending-owner census must exclude edits to
+those endpoints. The writer rechecks the paired Vertex absence, causal floors
+and selected incidence before publishing the new Sources and implicit
+Vertices with Origin and Relay. A definite refusal leaves the Reset's Original
+unchanged, and either operation can select first. Neither a selected bucket
+nor a selected Vertex row (even an elapsed one) qualifies for this route.
+The peer's separate retention clock write still precedes the Add stage.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first

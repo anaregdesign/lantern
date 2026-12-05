@@ -117,6 +117,7 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppendWithScopedRepair(ctx context.Conte
 // TryStoredEdgeAppendOnNewBuckets stages an implicit Append to new buckets
 // when their endpoints are live or absent on the same selected cut. The
 // caller proves the scope is independent of pending publication owners.
+// A Receipt cut qualifies only absent endpoints beside a detached Reset.
 func (c *GraphCache[S, T]) TryStoredEdgeAppendOnNewBuckets(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -406,6 +407,10 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 	if store == nil || !s.cache.usesSettledUnprojectedEdgeHeadersLocked() {
 		return nil
 	}
+	detached := store.hasDetachedReset.Load()
+	if store.receiptVertexHeaders && !detached {
+		return nil
+	}
 	view, err := store.read()
 	if err != nil {
 		return store.fence(err)
@@ -436,13 +441,9 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		}
 		checked[key] = struct{}{}
 	}
-	detached := store.hasDetachedReset.Load()
 	var detachedEndpoints map[S]storedVertexPhysicalRow
 	var vertexPreimages map[S]storedVertexBefore
 	if detached {
-		if store.receiptVertexHeaders {
-			return nil
-		}
 		detachedEndpoints = make(map[S]storedVertexPhysicalRow, len(endpoints))
 		for _, endpoint := range endpoints {
 			detachedEndpoints[endpoint] = storedVertexPhysicalRow{}
@@ -463,7 +464,7 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		if err != nil {
 			return store.fence(err)
 		}
-		if present && !cache.IsLiveAt(meta.Expiration, at) ||
+		if present && (store.receiptVertexHeaders || !cache.IsLiveAt(meta.Expiration, at)) ||
 			!present && s.cache.appliedVertexSlotLocked(endpoint).kind != appliedVertexMissing {
 			return nil
 		}
