@@ -1128,7 +1128,7 @@ func writeError(err error) error {
 	var capacity *graphcache.CausalMetadataCapacityError
 	var storageOp *tarp.OpError
 	if errors.As(err, &capacity) ||
-		errors.Is(err, graphstore.ErrRowRunScratchBudget) && errors.As(err, &storageOp) && storageOp.Outcome == tarp.NotApplied {
+		stagedStorageCapacityRefusal(err) && errors.As(err, &storageOp) && storageOp.Outcome == tarp.NotApplied {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if errors.Is(err, search.ErrIndexIncomplete) {

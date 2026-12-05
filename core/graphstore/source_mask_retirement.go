@@ -19,6 +19,7 @@ type EdgeSourceRetirementBudget struct {
 	pairs, bytes               uint64
 	stagedEntries, stagedBytes uint64
 	spool                      sourceSurvivorSpool
+	candidate                  *sourceCandidate
 	closed                     bool
 }
 
@@ -31,6 +32,9 @@ func NewEdgeSourceRetirementBudget() *EdgeSourceRetirementBudget {
 // HasSpilled reports whether the operation owns a scratch file through its plans.
 func (b *EdgeSourceRetirementBudget) HasSpilled() bool { return b != nil && b.spool.file != nil }
 
+// HasCandidate reports whether this fresh operation owns unpublished Sources.
+func (b *EdgeSourceRetirementBudget) HasCandidate() bool { return b != nil && b.candidate != nil }
+
 // Close releases every section and its shared volume charge after the final
 // writer replay, or after aborting the operation. A nil owner can be closed.
 func (b *EdgeSourceRetirementBudget) Close() error {
@@ -38,6 +42,9 @@ func (b *EdgeSourceRetirementBudget) Close() error {
 		return nil
 	}
 	b.closed = true
+	if b.candidate != nil {
+		b.candidate.close()
+	}
 	return b.spool.Close()
 }
 
@@ -60,11 +67,12 @@ type MaskedEdgeSourceRetirement[K comparable] struct {
 	through   hlc.Timestamp
 	survivors []SourceEntry
 	section   *sourceSurvivorSection
+	candidate *sourceCandidateScope
 }
 
 // HasSurvivors reports whether the selected mask retains an explicit Source.
 func (p *MaskedEdgeSourceRetirement[K]) HasSurvivors() bool {
-	return p != nil && (len(p.survivors) != 0 || p.section != nil && p.section.count != 0)
+	return p != nil && (len(p.survivors) != 0 || p.section != nil && p.section.count != 0 || p.candidate != nil)
 }
 
 // Summary folds the optional Reset followed by its exact ordered survivors.
@@ -85,6 +93,9 @@ func (p *MaskedEdgeSourceRetirement[K]) Summary(ctx context.Context, replacement
 func (p *MaskedEdgeSourceRetirement[K]) visit(ctx context.Context, visit func(SourceID, Source) error) error {
 	if p.section != nil {
 		return p.section.visit(ctx, visit)
+	}
+	if p.candidate != nil {
+		return p.candidate.visit(ctx, visit)
 	}
 	for _, row := range p.survivors {
 		if err := ctx.Err(); err != nil {
@@ -121,9 +132,7 @@ func (r *Rows[K, V]) PrepareMaskedEdgeSourceRetirement(ctx context.Context, view
 	if err != nil || proof == nil {
 		return nil, err
 	}
-	limit := int(min(budget.pairs, budget.bytes/pairBytes))
 	plan := &MaskedEdgeSourceRetirement[K]{proof: proof, through: through}
-	scan := edgeSourceRetirementScan{limit: &limit}
 	visitSuffix := func(bound *edgeSourceRetirementScan, visit func(SourceID, Source) error) error {
 		fold := edgeSourceFold{retirement: bound, visit: func(id SourceID, source Source) error {
 			if id.ContribID != ([24]byte{}) && cache.IsLiveAt(source.Expiration, at) {
@@ -133,6 +142,23 @@ func (r *Rows[K, V]) PrepareMaskedEdgeSourceRetirement(ctx context.Context, view
 		}}
 		return scanSelectedEdgeSourcesAfter(ctx, view.Snapshot, selected, entry.Edge.LastOrdinal, through, &fold)
 	}
+	if budget.candidate != nil {
+		if budget.candidate.db != view.db || budget.candidate.generation != view.Generation {
+			return nil, ErrGenerationChanged
+		}
+		if err := sealSourceRetirement(ctx, view, proof); err != nil {
+			return nil, err
+		}
+		plan.candidate, err = budget.candidate.capture(ctx, selected, proof.rawRevision, func(visit func(SourceID, Source) error) error {
+			return visitSuffix(nil, visit)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return plan, nil
+	}
+	limit := int(min(budget.pairs, budget.bytes/pairBytes))
+	scan := edgeSourceRetirementScan{limit: &limit}
 	err = visitSuffix(&scan, func(id SourceID, source Source) error {
 		plan.survivors = append(plan.survivors, SourceEntry{ID: id, Source: source})
 		return nil
@@ -210,11 +236,14 @@ func (r *Rows[K, V]) StageMaskedEdgeSourceRetirement(ctx context.Context, b Writ
 	if replacement != nil && (replacement.HLC != plan.through || !cache.IsLiveAt(replacement.Expiration, plan.proof.at)) {
 		return ErrInvalidRow
 	}
-	return r.stageRetiredEdgeSourceScope(ctx, b, entry, plan.proof, after, func(stage *EdgeSourceEdits) error {
+	return r.stageRetiredEdgeSourceScope(ctx, b, entry, plan.proof, after, plan.candidate, func(stage *EdgeSourceEdits) error {
 		if replacement != nil {
 			if err := stage.Replace(SourceID{}, nil, replacement); err != nil {
 				return err
 			}
+		}
+		if plan.candidate != nil {
+			return nil
 		}
 		return plan.visit(ctx, func(id SourceID, source Source) error {
 			return stage.Replace(id, nil, &source)

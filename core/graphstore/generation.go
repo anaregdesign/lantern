@@ -122,6 +122,9 @@ func (db *DB) checkGenerationAdmissionLocked(ctx context.Context, managedSnapsho
 	if db.staging != nil {
 		return ErrGenerationBusy
 	}
+	if db.sourceCandidate != nil {
+		return ErrSourceRetirementPending
+	}
 	if db.head.allocated == math.MaxUint64 {
 		return errors.New("graphstore: exhausted generation IDs")
 	}
@@ -390,6 +393,9 @@ func (g *Generation) tombstoneSelection(ctx context.Context,
 
 func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
 	db := g.db
+	if db.sourceCandidate != nil {
+		return ErrSourceRetirementPending
+	}
 	if err := db.available(); err != nil {
 		return err
 	}

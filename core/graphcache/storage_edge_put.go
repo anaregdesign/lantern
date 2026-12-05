@@ -77,11 +77,17 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	now := c.applicationTime()
 	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, retirementBudget)
 	if errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) {
-		// Generation replacement requires a plan without new retirement debt.
+		// The candidate stages only the survivor rows. Planning repeats on
+		// the original selected cut and application time.
 		err = retirementBudget.Close()
 		retirementBudget = nil
 		if err == nil {
-			plans, outcomes, err = c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, nil)
+			retirementBudget, err = c.storage.db.BeginEdgeSourceCandidate(ctx)
+			if err != nil {
+				err = c.onlineStorageError(ctx, err)
+			} else {
+				plans, outcomes, err = c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, retirementBudget)
+			}
 		}
 	}
 	var endpoints *storedEdgePutEndpoints[S, T]
@@ -250,7 +256,7 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 			retiringScopes++
 		}
 	}
-	if err := view.CheckSourceRetirementCapacity(ctx, retiringScopes); err != nil {
+	if err := retirementBudget.CheckSourceRetirementCapacity(ctx, view, retiringScopes); err != nil {
 		return nil, nil, c.onlineStorageError(ctx, err)
 	}
 	if err := c.checkEdgeCausalGrowthLocked(growth); err != nil {

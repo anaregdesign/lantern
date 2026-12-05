@@ -185,12 +185,14 @@ func retirementRecordAdmission(width int64) error {
 // descriptors added by this writer are remembered. The existing ledger needs
 // one aggregate read and, for each new scope, one exact duplicate check.
 type sourceRetirementPreparation struct {
-	ctx      context.Context
-	snapshot *tarp.Snapshot
-	head     manifest
-	ledger   sourceRetirementLedger
-	loaded   bool
-	seen     map[sourceRetirementIdentity][sha256.Size]byte
+	ctx       context.Context
+	snapshot  *tarp.Snapshot
+	head      manifest
+	ledger    sourceRetirementLedger
+	loaded    bool
+	seen      map[sourceRetirementIdentity][sha256.Size]byte
+	candidate *sourceCandidate
+	seeds     map[string]sourceRetirementDebt
 }
 
 type sourceRetirementIdentity struct {
@@ -257,16 +259,7 @@ func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (ta
 			return tarp.Entry{}, err
 		}
 	}
-	if p.seen == nil {
-		p.seen = make(map[sourceRetirementIdentity][sha256.Size]byte)
-	}
-	// Values have a fixed width, so the descriptor hash frames the full key.
-	digest := sha256.New()
-	digest.Write(row.Key)
-	digest.Write(row.Value)
-	var fingerprint [sha256.Size]byte
-	digest.Sum(fingerprint[:0])
-	p.seen[identity] = fingerprint
+	p.noteDescriptor(row, identity, 0)
 	p.ledger.generation = p.head.active
 	p.ledger.scopes++
 	p.ledger.pairs += debt.pairs
@@ -274,9 +267,67 @@ func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (ta
 	return row, nil
 }
 
+func (p *sourceRetirementPreparation) noteDescriptor(row tarp.Entry, identity sourceRetirementIdentity, operation byte) {
+	if p.seen == nil {
+		p.seen = make(map[sourceRetirementIdentity][sha256.Size]byte)
+	}
+	// The operation and value have fixed widths and frame the full key.
+	digest := sha256.New()
+	digest.Write([]byte{operation})
+	digest.Write(row.Key)
+	digest.Write(row.Value)
+	var fingerprint [sha256.Size]byte
+	digest.Sum(fingerprint[:0])
+	p.seen[identity] = fingerprint
+}
+
+func (p *sourceRetirementPreparation) prepareCandidateSelection(db *DB, scope *sourceCandidateScope) ([]byte, error) {
+	if scope.owner.db != db || db.sourceCandidate != scope.owner || scope.owner.generation != p.head.active ||
+		p.candidate != nil && p.candidate != scope.owner {
+		return nil, ErrGenerationChanged
+	}
+	if _, err := p.sourceRetirementRoom(); err != nil {
+		return nil, err
+	}
+	debt := scope.debt
+	row, err := debt.descriptor()
+	if err != nil {
+		return nil, err
+	}
+	identity := sourceRetirementIdentity{edge: debt.edge, incarnation: debt.incarnation}
+	if _, duplicate := p.seen[identity]; duplicate || p.ledger.generation != scope.owner.generation ||
+		p.ledger.scopes == 0 || p.ledger.pairs < debt.pairs || p.ledger.encodedBytes < debt.encodedBytes {
+		return nil, ErrInvalidManifest
+	}
+	actual, err := p.snapshot.GetContextWithAdmission(p.ctx, row.Key, retirementRecordAdmission)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(actual, row.Value) {
+		return nil, ErrGenerationChanged
+	}
+	key, err := rowcodec.EncodeEdgeKey(debt.edge)
+	if err != nil {
+		return nil, err
+	}
+	if p.seeds == nil {
+		p.seeds = make(map[string]sourceRetirementDebt)
+	}
+	p.seeds[string(key)] = debt
+	p.candidate = scope.owner
+	p.noteDescriptor(row, identity, 1)
+	p.ledger.scopes--
+	p.ledger.pairs -= debt.pairs
+	p.ledger.encodedBytes -= debt.encodedBytes
+	return row.Key, nil
+}
+
 func (p *sourceRetirementPreparation) finalizeSourceRetirement() (tarp.Entry, sourceRetirementPostimage, error) {
 	if len(p.seen) == 0 {
 		return tarp.Entry{}, sourceRetirementPostimage{}, nil
+	}
+	if p.candidate != nil && uint64(len(p.seeds)) != p.candidate.scopes {
+		return tarp.Entry{}, sourceRetirementPostimage{}, ErrInvalidManifest
 	}
 	key, err := sourceRetirementPrefix(p.ledger.generation)
 	if err != nil {
@@ -323,6 +374,28 @@ func (p *rowUpdate) stageSourceRetirementDebt(debt sourceRetirementDebt) error {
 		p.err = err
 		if err == nil {
 			p.setOwned(row.Key, row.Value, false)
+		}
+	}
+	return p.err
+}
+
+func (b *boundedUpdate) consumeSourceCandidate(scope *sourceCandidateScope) error {
+	if b.err == nil {
+		key, err := b.prepareCandidateSelection(b.db, scope)
+		b.err = err
+		if err == nil && b.fits(key, nil) {
+			b.batch.Delete(key)
+		}
+	}
+	return b.err
+}
+
+func (p *rowUpdate) consumeSourceCandidate(scope *sourceCandidateScope) error {
+	if p.err == nil {
+		key, err := p.prepareCandidateSelection(p.db, scope)
+		p.err = err
+		if err == nil {
+			p.setOwned(key, nil, true)
 		}
 	}
 	return p.err

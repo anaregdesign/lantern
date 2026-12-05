@@ -280,6 +280,7 @@ type sourceRetirementWriter interface {
 	activeSourceWriter
 	sourceRetirementRoom() (uint64, error)
 	stageSourceRetirementDebt(sourceRetirementDebt) error
+	consumeSourceCandidate(*sourceCandidateScope) error
 }
 
 // EdgeEndpointsLiveAt checks each endpoint's header and attachment
@@ -307,11 +308,11 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	if proof == nil || proof.fullMask {
 		return false, nil
 	}
-	return r.stageProvenEdgeSourceRetirement(ctx, db, snap, b, gen, entry, at, proof)
+	return r.stageProvenEdgeSourceRetirement(ctx, db, snap, b, gen, entry, at, proof, nil)
 }
 
 func (r *Rows[K, V]) stageRetiredEdgeSourceScope(ctx context.Context, b Writer,
-	entry EdgeEntry[K], proof *EdgeSourceRetirementCursor[K], after *Edge, edit func(*EdgeSourceEdits) error,
+	entry EdgeEntry[K], proof *EdgeSourceRetirementCursor[K], after *Edge, candidate *sourceCandidateScope, edit func(*EdgeSourceEdits) error,
 ) error {
 	// A GraphCache owner can borrow a separate ReadView at the same sequence.
 	// Recheck the complete selected Source header against this writer's pin.
@@ -323,7 +324,7 @@ func (r *Rows[K, V]) stageRetiredEdgeSourceScope(ctx context.Context, b Writer,
 	if db == nil || snap == nil {
 		return ErrGenerationChanged
 	}
-	applied, err := r.stageProvenEdgeSourceRetirement(ctx, db, snap, b, gen, entry, proof.at, proof)
+	applied, err := r.stageProvenEdgeSourceRetirement(ctx, db, snap, b, gen, entry, proof.at, proof, candidate)
 	if err != nil {
 		return err
 	}
@@ -341,12 +342,16 @@ func (r *Rows[K, V]) stageRetiredEdgeSourceScope(ctx context.Context, b Writer,
 	if err != nil {
 		return err
 	}
-	return r.stageEdgeSourceRows(b, entry.Key, pair, revision, revision, after, edit)
+	incarnation := revision
+	if candidate != nil {
+		incarnation = candidate.debt.incarnation
+	}
+	return r.stageEdgeSourceRows(b, entry.Key, pair, incarnation, revision, after, edit)
 }
 
 func (r *Rows[K, V]) stageProvenEdgeSourceRetirement(
 	ctx context.Context, db *DB, snap *tarp.Snapshot, b Writer, gen uint64,
-	entry EdgeEntry[K], at time.Time, proof *EdgeSourceRetirementCursor[K],
+	entry EdgeEntry[K], at time.Time, proof *EdgeSourceRetirementCursor[K], candidate *sourceCandidateScope,
 ) (bool, error) {
 	if !proof.complete || proof.db != db || proof.rows != r || proof.generation != gen || proof.entry != entry ||
 		proof.rawRevision != db.lastRawRevision.Load() ||
@@ -380,6 +385,14 @@ func (r *Rows[K, V]) stageProvenEdgeSourceRetirement(
 	}
 	if proof.ordered == 0 {
 		return true, nil
+	}
+	if candidate != nil {
+		if !proof.fullMask || candidate.debt.edge != selected.pair {
+			return false, ErrGenerationChanged
+		}
+		if err := writer.consumeSourceCandidate(candidate); err != nil {
+			return false, err
+		}
 	}
 	room, err := writer.sourceRetirementRoom()
 	if err != nil {

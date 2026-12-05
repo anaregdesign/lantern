@@ -256,6 +256,7 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restored.Close() })
+	var changed tarp.Entry
 	if err := restored.WithReadView(func(view *ReadView) error {
 		ledger, err := readSourceRetirementLedger(ctx, view.Snapshot, restored.head)
 		if err != nil {
@@ -275,22 +276,29 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 		if err != nil || digest != checksum {
 			t.Fatalf("restored native cut digest = %x, %v; want %x", digest, err, checksum)
 		}
+		for pair, err := range want[0].pairsAt(ctx, view.Snapshot) {
+			if err != nil {
+				return err
+			}
+			source, err := decodeSource(pair.primary.Value)
+			if err != nil {
+				return err
+			}
+			source.Weight++
+			changed = tarp.Entry{Key: pair.primary.Key, Value: encodeSource(source)}
+			break
+		}
+		if changed.Key == nil {
+			t.Fatal("backup fixture has no inactive Source")
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Change only an inactive value without changing its width, order key
 	// or selected application state. The native digest still detects it.
-	tuple, err := scopedSourceTuple(want[0].edge, want[0].incarnation, SourceID{Ordinal: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := tuple.PrimaryKey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	var change tarp.WriteBatch
-	change.Put(key, encodeSource(Source{Weight: 5, HLC: hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}}))
+	change.Put(changed.Key, changed.Value)
 	if err := restored.raw.Apply(&change); err != nil {
 		t.Fatal(err)
 	}

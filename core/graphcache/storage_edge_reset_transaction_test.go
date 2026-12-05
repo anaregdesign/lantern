@@ -759,3 +759,128 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 		})
 	}
 }
+
+func TestEdgeResetTransactionPublishesPrewrittenSourceCandidate(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	now := time.Unix(5620, 0).UTC()
+	old := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 8}
+	later := graphstore.Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 2}
+	const suffix = 130
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, endpoint := range []string{key.Tail, key.Head} {
+			if err := rows.PutVertex(w, g, endpoint, graphstore.Vertex[string]{Value: endpoint}); err != nil {
+				return err
+			}
+		}
+		header := graphstore.Edge{HLC: old.HLC}
+		if err := rows.StageEdgeSources(ctx, w, key, nil, &header, func(edit *graphstore.EdgeSourceEdits) error {
+			if err := edit.Replace(graphstore.SourceID{}, nil, &old); err != nil {
+				return err
+			}
+			for i := 1; i <= suffix; i++ {
+				if err := edit.Replace(graphstore.SourceID{ContribID: ContribID{byte(i)}}, nil, &later); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(w, g)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+
+	// Use the production planner after its switch to candidate ownership.
+	// This fixture crosses a candidate chunk boundary without building
+	// enough rows to exceed Tarp's production-wide staged entry limit.
+	graph.mu.Lock()
+	graph.publicationGate.Lock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			graph.releaseStagedEdges()
+		}
+	}()
+	budget, err := db.BeginEdgeSourceCandidate(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 2}
+	items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 5, NoEndpointCreation: true}}
+	plans, outcomes, err := graph.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, true, nil, false, budget)
+	if err != nil || len(plans) != 1 || !slices.Equal(outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) {
+		_ = budget.Close()
+		t.Fatalf("candidate plan = %v/%v, want one applied Reset", outcomes, err)
+	}
+	owner := plans[0].reader.reset
+	owner.cache = graph
+	tx := &EdgeResetTransaction[string, string]{
+		cache: graph, plans: plans, outcomes: outcomes, owners: StoredEdgeResetBatch[string, string]{owner}, retirementBudget: budget,
+	}
+	transferred = true
+	defer tx.Abort()
+	if len(tx.RetainForRepair()) != 0 {
+		t.Fatal("unselected prewritten Sources became an accepted Original")
+	}
+	checkReset := func(cut *graphstore.ReadView, weight float32) {
+		t.Helper()
+		source, found, err := rows.GetSelectedSource(ctx, cut, key, graphstore.SourceID{})
+		if err != nil || !found || source.Weight != weight {
+			t.Fatalf("selected Reset weight = %v/%t/%v, want %v", source.Weight, found, err, weight)
+		}
+	}
+	if err := db.WithReadView(func(cut *graphstore.ReadView) error {
+		checkReset(cut, old.Weight)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != suffix {
+		t.Fatalf("prewritten inactive pairs = %d, want %d", got, suffix)
+	}
+
+	expected := graph.AppliedTombstoneWitnesses()
+	selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.StorageEdgeResetsPublished(expected.Edge, selected.Edge); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if got, found := graph.GetWeight(key.Tail, key.Head); !found || got != 5+suffix*later.Weight {
+		t.Fatalf("candidate projection = %v/%t", got, found)
+	}
+	if err := db.WithReadView(func(cut *graphstore.ReadView) error {
+		checkReset(cut, 5)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkReset(view, old.Weight)
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != suffix+1 {
+		t.Fatalf("superseded pairs = %d, want %d", got, suffix+1)
+	}
+}

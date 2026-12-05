@@ -823,6 +823,9 @@ func (p *rowUpdate) effectiveRows(ctx context.Context, snap *tarp.Snapshot) iter
 // The caller holds the writer gate. Only the last commit changes the logical
 // revision. Interrupted copies remain unreachable and are reclaimed on reopen.
 func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate, next manifest) error {
+	if db.sourceCandidate != nil {
+		return ErrSourceRetirementPending
+	}
 	var uncertified [len(tombstoneDeadlineIndexes)]tombstoneDeadlineIndex
 	for id, index := range tombstoneDeadlineIndexes {
 		ready, err := index.ready(ctx, snap, p.generation)

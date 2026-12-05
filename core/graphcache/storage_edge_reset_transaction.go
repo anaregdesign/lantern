@@ -63,9 +63,10 @@ func (tx *EdgeResetTransaction[S, T]) StorageEdgeResetsPublished(previous, publi
 
 // RetainForRepair installs the admitted effects after a definite WAL refusal.
 // The caller retains the returned owners with the original envelope. A plan
-// borrowing a disk section requires durable selection before it is accepted.
+// borrowing a disk section or a candidate requires durable selection before
+// it is accepted.
 func (tx *EdgeResetTransaction[S, T]) RetainForRepair() StoredEdgeResetBatch[S, T] {
-	if tx.retirementBudget.HasSpilled() {
+	if tx.retirementBudget.HasSpilled() || tx.retirementBudget.HasCandidate() {
 		return nil
 	}
 	tx.apply(false)

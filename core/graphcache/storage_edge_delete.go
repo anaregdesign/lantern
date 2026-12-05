@@ -115,11 +115,14 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	if err := budget.Close(); err != nil {
 		return err
 	}
-	// Generation replacement requires a plan without new retirement debt.
+	budget, err = c.storage.db.BeginEdgeSourceCandidate(ctx)
+	if err != nil {
+		return err
+	}
 	clear(s.outcomes)
 	s.accepted = s.accepted[:0]
 	s.plans = s.plans[:0]
-	return s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, nil)
+	return s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
 }
 
 func (s *stagedEdgeDelete[S, T]) planStoredDeletesAt(ctx context.Context, view *graphstore.ReadView,
@@ -216,7 +219,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletesAt(ctx context.Context, view *
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 	}
-	if err := view.CheckSourceRetirementCapacity(ctx, retiringScopes); err != nil {
+	if err := budget.CheckSourceRetirementCapacity(ctx, view, retiringScopes); err != nil {
 		return err
 	}
 	if err := c.checkUnprojectedEdgeRetirementsLocked(len(s.stored.terminalUnprojected)); err != nil {
