@@ -513,6 +513,15 @@ forward inputs before reading DATA. Outer inputs remain charged through
 nested reads, term decoding and overlay growth. A retained term key transfers
 to the overlay without a second scratch charge.
 
+The Graph input admits encoded key work, verified postimage DATA and
+overlapping retained decoded Vertex fields before projection. Foreground
+reads share the request quote with the verified change checkpoint. The
+journal verifies its entire bounded suffix even when the borrower refuses
+workspace; a later integrity error takes precedence over that refusal.
+Advance and rebuild can share an explicit quote with derived work. Their
+default limits bound native input separately from the existing derived
+ceiling, so legal Graph values need not fit the searchable document limit.
+
 Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Sorted posting input, term decoding and
 the reusable block (including overlapping backing during growth) share that
@@ -530,9 +539,9 @@ same budget covers derived document and term reads, the first-deadline scan,
 and existing-row probes as the ordered write batch grows. Advance drops the
 overlay and plan before reserving footer encoding alongside the staged
 writes. A refusal keeps the current footer and selector and leaves the
-accepted Graph suffix available for retry. This scope excludes Graph source
-and journal reads, cold and rebuild certification, Tarp internals, and
-overlapping physical generations.
+accepted Graph suffix available for retry. This scope excludes transient
+allocations inside storage Protobuf decoding, cold and rebuild certification,
+Graph writer preparation, Tarp internals, and overlapping physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
