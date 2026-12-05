@@ -769,16 +769,28 @@ func TestRestoreStorageRejectsUnownedSources(t *testing.T) {
 				t.Fatal(err)
 			}
 			key := graphstore.EdgeKey[string]{Tail: "m", Head: "h"}
+			sourceKey := graphstore.EdgeKey[string]{Tail: tail, Head: "h"}
 			if err := db.UpdateRows(t.Context(), func(g uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
 				if err := rows.PutEdge(b, g, key, graphstore.Edge{LastOrdinal: 1}); err != nil {
 					return err
 				}
-				// a/z have no header. m has a header but its local ordinal
-				// exceeds the high-water mark even though the Add expired.
-				sourceKey := graphstore.EdgeKey[string]{Tail: tail, Head: "h"}
+				if sourceKey != key {
+					if err := rows.PutEdge(b, g, sourceKey, graphstore.Edge{LastOrdinal: 2}); err != nil {
+						return err
+					}
+				}
+				// For m, the expired Add still exceeds its Edge's ordinal.
 				return rows.PutSource(b, g, sourceKey, graphstore.SourceID{Ordinal: 2}, graphstore.Source{Expiration: time.Unix(1, 0)})
 			}); err != nil {
 				t.Fatal(err)
+			}
+			if sourceKey != key {
+				// For a/z, leave a scoped Source whose Edge is absent.
+				if err := db.Update(func(g uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+					return rows.DeleteEdge(b, g, sourceKey)
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			view, err := db.Read()
 			if err != nil {
@@ -1514,11 +1526,14 @@ func TestRestoreGraphOnlyStartupConnectedVertexRefusesContradictoryRows(t *testi
 			var vertexKeys, edgeKeys [][]byte
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				vertex := graphstore.Vertex[string]{Value: "original", HLC: stamp}
+				edge := graphstore.Edge{HLC: stamp}
+				// Capture unchanged keys separately so the stored header uses the typed writer.
+				captureEdge := captureStartupRowKeys{Writer: new(tarp.WriteBatch), keys: &edgeKeys}
 				return errors.Join(
 					rows.PutVertex(&captureStartupRowKeys{Writer: w, keys: &vertexKeys}, gen, pair.Head, vertex),
 					rows.PutVertex(w, gen, pair.Tail, vertex),
-					rows.PutEdge(&captureStartupRowKeys{Writer: w, keys: &edgeKeys}, gen, pair, graphstore.Edge{HLC: stamp}),
-					rows.ReplaceSource(w, gen, pair, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 1, HLC: stamp}),
+					rows.PutEdge(&captureEdge, gen, pair, edge),
+					putTestResetEdge(rows, w, gen, pair, edge, graphstore.Source{Weight: 1, HLC: stamp}),
 					rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
 				)
 			}); err != nil {
@@ -1531,8 +1546,8 @@ func TestRestoreGraphOnlyStartupConnectedVertexRefusesContradictoryRows(t *testi
 				t.Fatal(err)
 			}
 			missing := map[string][]byte{"primary": vertexKeys[0], "metadata": vertexKeys[1], "incoming": edgeKeys[1]}[family]
-			if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-				w.Delete(missing)
+			if err := db.Update(func(_ uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+				b.Delete(missing)
 				return nil
 			}); err != nil {
 				t.Fatal(err)
