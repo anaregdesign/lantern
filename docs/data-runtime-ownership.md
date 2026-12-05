@@ -125,10 +125,12 @@ Sources, keeping newer survivors and the selected causal floors. The first
 accepted live Put can create or revive an endpoint at that slot's expiration.
 The endpoint retains its Vertex HLC and floors, and the Vertex write joins
 the same Tarp selection and Search journal. GraphCache applies these plans
-after Tarp selects the cut. A definite WAL refusal can transfer the checked
-Edge and endpoint plans to original-owner repair. A changed preimage discards
-the plan, and a failure after selection fences serving until recovery. An
-older peer Put can advance Origin and Relay with no Edge writes.
+after Tarp selects the cut. On a certified GraphOnly cut, a definite WAL
+refusal discards a fresh Put plan from the selected cut. When pending Originals
+are proved disjoint from its endpoints, the same rule covers selected headers
+and batches of only proved absences. A changed preimage also discards the plan,
+and a failure after selection fences serving until recovery. An older peer Put
+can advance Origin and Relay with no Edge writes.
 
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The
@@ -142,10 +144,11 @@ debt and when the database reopens with pending debt.
 Eligible peer Put and local or peer exact Delete can use that same writer
 while an earlier Edge Add awaits WAL repair. The reset borrows its committed
 predecessor and keeps the Add's original Source owner. An aborted stage leaves
-the Add untouched. An eligible definite refusal retains the accepted reset for
-repair. Each operation publishes its own Origin and Relay record in either
-repair order. Qualified dirty Edge Prefix Delete uses the same writer when
-the ordered victim window and the entire victim bucket are proved.
+the Add untouched. The overlapping repair path can retain its accepted reset
+for repair after a definite refusal. Each operation publishes its own Origin
+and Relay record in either repair order. Qualified dirty Edge Prefix Delete
+uses the same writer when the ordered victim window and the entire victim
+bucket are proved.
 
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut

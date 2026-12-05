@@ -30,10 +30,9 @@ func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, false)
 }
 
-// BeginStoredDisjointEdgePuts prepares a batch that includes a selected,
-// unprojected Edge. Every other target must also be unprojected or have a
-// proved absence on the same cut. The caller excludes pending Originals
-// from the requested endpoints while holding publication.
+// BeginStoredDisjointEdgePuts requires every target to be unprojected or
+// have a proved absence on the selected cut. The caller excludes pending
+// Originals from the requested endpoints while holding publication.
 func (c *GraphCache[S, T]) BeginStoredDisjointEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
 ) (*EdgeResetTransaction[S, T], error) {
@@ -180,7 +179,6 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	byKey := make(map[EdgeKey[S]]*storedEdgePutSlots[S, T], len(items))
 	order := make([]EdgeKey[S], 0, len(items))
 	outcomes := make([]PutOutcome, len(items))
-	var includesSelected bool
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		slots := byKey[key]
@@ -193,11 +191,8 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 			if err != nil {
 				return nil, nil, c.onlineStorageError(ctx, err)
 			}
-			if disjoint {
-				if slots.bucket != nil {
-					return nil, nil, nil
-				}
-				includesSelected = includesSelected || slots.owner.unprojected
+			if disjoint && slots.bucket != nil {
+				return nil, nil, nil
 			}
 			order = append(order, key)
 			byKey[key] = slots
@@ -232,9 +227,6 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 		if err := slots.apply(ctx, view, item, stamp, effect, retirementBudget); err != nil {
 			return nil, nil, c.onlineStorageError(ctx, err)
 		}
-	}
-	if disjoint && !includesSelected {
-		return nil, nil, nil
 	}
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(order))
 	growth, retiringScopes := 0, 0

@@ -363,7 +363,8 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	} else if err := publication.enterOrigin(ctx); err != nil {
 		return nil, err
 	}
-	retainAfterRefusal := disjoint || !graph.UsesSettledUnprojectedEdgeHeaders()
+	retainAfterRefusal := !graph.UsesSettledUnprojectedEdgeHeaders() ||
+		disjoint && s.runtime.namespaceFormat != keyspace.Version
 	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
 	var err error
 	if disjoint {
@@ -425,7 +426,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	if graph == nil {
 		return "", nil
 	}
-	retainAfterRefusal := overPending || s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
+	retainAfterRefusal := s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
 	m := pending.mutation
 	name, items, err := replicatedEdgePutItems(m.GetOp())
 	if err != nil || len(items) == 0 {
@@ -450,6 +451,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 		}
 		if err == nil && stage == nil {
 			stage, err = graph.BeginStoredPeerEdgePutsOverPending(ctx, items, stamp, s.pendingEffectsPreserveResetEndpointsLocked(items))
+			retainAfterRefusal = true
 		}
 	} else {
 		stage, err = graph.BeginStoredPeerEdgePuts(ctx, items, stamp)
