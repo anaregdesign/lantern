@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -430,9 +431,6 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 			t.Fatalf("refused batch changed causal usage to %d", got)
 		}
 	}
-	if owners, outcomes, err := admit([]EdgeItem[string]{pending[0], pending[0]}, allowed); err != nil || owners != nil || outcomes != nil {
-		t.Fatalf("repeated Edge acquired typed owner = %v/%v/%v", owners, outcomes, err)
-	}
 	var capErr *CausalMetadataCapacityError
 	if local {
 		denied := &WriteAdmission{RequireLiveEndpoints: true}
@@ -450,9 +448,13 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 		// A local budget must not change the outcome of an accepted peer WAL.
 		graph.SetCausalMetadataLimits(CausalMetadataLimits{MaxEdgeEntries: 1})
 		tx, err := graph.BeginStoredPeerEdgePuts(ctx, pending, headers[1].HLC)
-		if err != nil || tx != nil {
-			tx.Abort()
-			t.Fatalf("equal-HLC peer Put bypassed existing replay rules: %v/%v", tx, err)
+		if err != nil || tx == nil {
+			t.Fatalf("equal-HLC peer Put failed to stage: %v/%v", tx, err)
+		}
+		outcomes := tx.Result()
+		tx.Abort()
+		if want := []PutOutcome{PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeExpired}; !slices.Equal(outcomes, want) {
+			t.Fatalf("equal-HLC peer Put outcomes = %v, want %v", outcomes, want)
 		}
 	}
 	checkUnchanged()
@@ -477,7 +479,7 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 		if err != nil {
 			return err
 		}
-		return graph.StorageEdgeResetsPublished(expected.Edge, published.Edge, owners)
+		return graph.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, owners)
 	}
 	check := func(view *graphstore.ReadView, selected bool) error {
 		t.Helper()
@@ -549,7 +551,6 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 	if err := write(nil); err != nil {
 		t.Fatalf("original mixed Put repair: %v", err)
 	}
-	owners.StoragePublished()
 	if graph.edges.bucket(keys[0].Tail, keys[0].Head) != nil || graph.edges.bucket(keys[1].Tail, keys[1].Head) != nil ||
 		graph.edges.bucket(keys[2].Tail, keys[2].Head) == nil || graph.edges.bucket(keys[3].Tail, keys[3].Head) != nil {
 		t.Fatal("exact ack did not retire only the intended Edge projections")
@@ -568,4 +569,229 @@ func testStoredMixedEdgePuts(t *testing.T, local bool) {
 	if err := check(old, false); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestStoredEdgePutPreflightKeepsSelectedState(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	initial, stamp := hlc.Timestamp{WallNs: 1}, hlc.Timestamp{WallNs: 2}
+	physical := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	namedID := graphstore.SourceID{ContribID: ContribID{1}}
+	named := graphstore.Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 2}
+	uncertified, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(
+		rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string],
+	) error {
+		return rows.ReplaceSource(w, gen, key, namedID, nil, &named)
+	})
+	if err := errors.Join(rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	uncertified.applicationClock = func() time.Time { return now }
+	newProjected := func(t *testing.T) *GraphCache[string, string] {
+		t.Helper()
+		graph := NewGraphCacheWithStaging[string, string](time.Hour)
+		graph.applicationClock = func() time.Time { return now }
+		if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.RestoreReceiptStorageForServing(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx),
+			graph.CertifyStorageContributionTombstones(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	live := EdgeItem[string]{Tail: physical.Tail, Head: physical.Head, Weight: 9}
+	missing := EdgeItem[string]{Tail: physical.Tail, Head: "missing", Weight: 10}
+	beginLocal := func(graph *GraphCache[string, string], request ...EdgeItem[string]) (*EdgeResetTransaction[string, string], error) {
+		return graph.BeginStoredLocalEdgePuts(ctx, request, stamp, nil)
+	}
+	requireRefusal := func(t *testing.T, graph *GraphCache[string, string], want error, begin func() (*EdgeResetTransaction[string, string], error)) {
+		t.Helper()
+		revision, edges, vertices := db.CommittedRevision(), graph.EdgeCount(), graph.VertexCount()
+		tx, err := begin()
+		tx.Abort()
+		if tx != nil || !errors.Is(err, want) || db.CommittedRevision() != revision ||
+			graph.EdgeCount() != edges || graph.VertexCount() != vertices || graph.StorageError() != nil {
+			t.Fatalf("Put refusal = %v/%v, graph storage fault = %v, want %v", tx, err, graph.StorageError(), want)
+		}
+	}
+
+	t.Run("unsupported requests and bindings", func(t *testing.T) {
+		for _, graph := range []*GraphCache[string, string]{
+			NewGraphCache[string, string](time.Hour), NewGraphCacheWithStaging[string, string](time.Hour), uncertified,
+		} {
+			requireRefusal(t, graph, nil, func() (*EdgeResetTransaction[string, string], error) { return beginLocal(graph, live) })
+		}
+		graph := newProjected(t)
+		requireRefusal(t, graph, nil, func() (*EdgeResetTransaction[string, string], error) { return beginLocal(graph) })
+		aggregate := live
+		aggregate.DerivedAggregate = true
+		requireRefusal(t, graph, nil, func() (*EdgeResetTransaction[string, string], error) { return beginLocal(graph, live, aggregate) })
+	})
+
+	t.Run("invalid lifecycle alignment", func(t *testing.T) {
+		graph := newProjected(t)
+		requireRefusal(t, graph, nil, func() (*EdgeResetTransaction[string, string], error) {
+			tx, err := graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{live, missing}, stamp,
+				&WriteAdmission{DenyLifecycleReduction: []bool{true}})
+			if err == nil || err.Error() != "graphcache: lifecycle admission is not input-aligned" {
+				tx.Abort()
+				t.Fatalf("malformed admission = %v/%v", tx, err)
+			}
+			return tx, nil
+		})
+	})
+
+	t.Run("endpoint required for local and nondangling peer", func(t *testing.T) {
+		graph := newProjected(t)
+		protected := missing
+		protected.NoEndpointCreation = true
+		requireRefusal(t, graph, ErrEdgeEndpointNotLive, func() (*EdgeResetTransaction[string, string], error) {
+			return graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{live, protected}, stamp, &WriteAdmission{RequireLiveEndpoints: true})
+		})
+		requireRefusal(t, graph, nil, func() (*EdgeResetTransaction[string, string], error) {
+			return graph.BeginStoredPeerEdgePuts(ctx, []EdgeItem[string]{live, protected}, stamp)
+		})
+	})
+
+	t.Run("projected Edge header disappears from selected cut", func(t *testing.T) {
+		graph := newProjected(t)
+		before := graph.edges.bucket(live.Tail, live.Head)
+		if before == nil {
+			t.Fatal("fixture did not project the existing Edge")
+		}
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.DeleteEdge(w, gen, physical)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.PutEdge(w, gen, physical, graphstore.Edge{HLC: initial})
+			}); err != nil {
+				t.Error(err)
+			}
+		}()
+		revision := db.CommittedRevision()
+		tx, err := beginLocal(graph, live)
+		tx.Abort()
+		if tx != nil || !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) ||
+			db.CommittedRevision() != revision || graph.edges.bucket(live.Tail, live.Head) != before {
+			t.Fatalf("missing selected header = %v/%v, storage fault %v", tx, err, graph.StorageError())
+		}
+	})
+
+	t.Run("projected protected self loop shares one endpoint proof", func(t *testing.T) {
+		graph := newProjected(t)
+		item := live
+		item.Head, item.NoEndpointCreation = item.Tail, true
+		tx, err := graph.BeginStoredPeerEdgePuts(ctx, []EdgeItem[string]{item}, stamp)
+		if err != nil || tx == nil {
+			t.Fatalf("projected self-loop Put = %v/%v", tx, err)
+		}
+		defer tx.Abort()
+		proof := tx.owners[0].protectedEndpoints
+		if proof == nil || proof[0].receiptHeader == nil || proof[0].receiptHeader != proof[1].receiptHeader {
+			t.Fatalf("self loop did not bind one selected endpoint proof: %+v", proof)
+		}
+		if graph.edges.bucket(item.Tail, item.Head) != nil || tx.owners[0].after.header.HLC != stamp {
+			t.Fatal("self-loop preparation changed the projected graph")
+		}
+	})
+
+	t.Run("cancellation releases admission", func(t *testing.T) {
+		graph := newProjected(t)
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		requireRefusal(t, graph, context.Canceled, func() (*EdgeResetTransaction[string, string], error) {
+			return graph.BeginStoredPeerEdgePuts(cancelled, []EdgeItem[string]{live}, stamp)
+		})
+		tx, err := beginLocal(graph, live)
+		defer tx.Abort()
+		if err != nil || tx == nil {
+			t.Fatalf("canceled preparation blocked a fresh Put: %v/%v", tx, err)
+		}
+	})
+
+	t.Run("pending Add keeps projection", func(t *testing.T) {
+		graph := newProjected(t)
+		item := live
+		item.ContribID, item.NoEndpointCreation = ContribID{2}, true
+		add, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, stamp, nil)
+		if err != nil || add == nil {
+			t.Fatalf("original Add stage = %v/%v", add, err)
+		}
+		defer add.Abort()
+		if err := add.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		owner := add.StoredEdgeAddOwner()
+		add.Commit()
+		if owner == nil {
+			t.Fatal("Add did not retain its exact owner")
+		}
+		bucket := graph.edges.bucket(live.Tail, live.Head)
+		original := bucket.reader
+		requireRefusal(t, graph, nil, func() (*EdgeResetTransaction[string, string], error) { return beginLocal(graph, live) })
+		if bucket.reader != original || graph.edges.bucket(live.Tail, live.Head) != bucket {
+			t.Fatal("clean Put displaced a pending Add")
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		id        graphstore.SourceID
+		source    graphstore.Source
+		barrier   bool
+		lifecycle bool
+	}{
+		{name: "malformed committed reset", source: graphstore.Source{HLC: initial, Weight: 1 << 24}},
+		{name: "malformed retained Source on terminal planning", id: namedID, source: named, barrier: true},
+		{name: "malformed retained Source on lifecycle planning", id: namedID, source: named, lifecycle: true},
+		{name: "malformed retained Source on live fold", id: namedID, source: named},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			graph := newProjected(t)
+			write := func(corrupt bool) {
+				t.Helper()
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					if corrupt {
+						w = corruptStoredPutSourceWriter{w}
+					}
+					return rows.PutSource(w, gen, physical, tc.id, tc.source)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(true)
+			defer write(false)
+			revision, before := db.CommittedRevision(), graph.edges.bucket(live.Tail, live.Head)
+			item := live
+			item.CausalBarrier = tc.barrier
+			var admission *WriteAdmission
+			if tc.lifecycle {
+				admission = &WriteAdmission{DenyLifecycleReduction: []bool{true}}
+			}
+			tx, err := graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{item}, stamp, admission)
+			tx.Abort()
+			if tx != nil || !errors.Is(err, graphstore.ErrInvalidRow) || !errors.Is(graph.StorageError(), graphstore.ErrInvalidRow) ||
+				db.CommittedRevision() != revision || graph.edges.bucket(live.Tail, live.Head) != before || before.lastHLC != initial {
+				t.Fatalf("invalid selected Source = %v/%v, storage fault %v", tx, err, graph.StorageError())
+			}
+		})
+	}
+}
+
+type corruptStoredPutSourceWriter struct{ graphstore.Writer }
+
+func (w corruptStoredPutSourceWriter) Put(key, _ []byte) {
+	w.Writer.Put(key, nil)
 }

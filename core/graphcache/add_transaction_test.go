@@ -1,11 +1,16 @@
 package graphcache
 
 import (
+	"context"
+	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestEdgeAddTransaction(t *testing.T) {
@@ -151,6 +156,84 @@ func TestEdgeAddTransactionNilClose(t *testing.T) {
 	var tx *EdgeAddTransaction[string, string]
 	tx.Abort()
 	assertTransactionPanics(t, tx.Commit)
+}
+
+func TestStoredEdgeAppendOnNewBucketsQualifiesTheWholeSelectedCut(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	graph, db, rows := newStoredEdgeReadTestGraph(t, deadline, nil)
+	graph.applicationClock = func() time.Time { return now }
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		prepareTestUnprojectedEdges(t, graph, view, EdgeKey[string]{Tail: "a", Head: "b"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 2}
+	newBucket := EdgeItem[string]{Tail: "a", Head: "new", ContribID: ContribID{1}, Weight: 3}
+	existing := EdgeItem[string]{Tail: "a", Head: "b", ContribID: ContribID{1}, Weight: 5}
+	protected := EdgeItem[string]{Tail: "a", Head: "other", ContribID: ContribID{1}, Weight: 7, NoEndpointCreation: true}
+	ctxCancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, trial := range []struct {
+		name  string
+		at    time.Time
+		ctx   context.Context
+		items []EdgeItem[string]
+		want  error
+	}{
+		{name: "empty", at: now, ctx: ctx},
+		{name: "includes an existing header", at: now, ctx: ctx, items: []EdgeItem[string]{newBucket, existing}},
+		{name: "includes a protected effect", at: now, ctx: ctx, items: []EdgeItem[string]{newBucket, protected}},
+		{name: "retained endpoint expired on the same cut", at: deadline, ctx: ctx, items: []EdgeItem[string]{newBucket}},
+		{name: "cancelled", at: now, ctx: ctxCancelled, items: []EdgeItem[string]{newBucket}, want: context.Canceled},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			previous := now
+			now = trial.at
+			defer func() { now = previous }()
+			tx, err := graph.TryStoredEdgeAppendOnNewBuckets(trial.ctx, trial.items, stamp)
+			if tx != nil {
+				tx.Abort()
+			}
+			if tx != nil || !errors.Is(err, trial.want) || graph.EdgeCount() != 1 || graph.edges.count() != 0 || graph.StorageError() != nil {
+				t.Fatalf("declined new-bucket stage = %v/%v, want %v; storage=%v", tx, err, trial.want, graph.StorageError())
+			}
+		})
+	}
+	duplicate := newBucket
+	duplicate.Weight = 88
+	tx, err := graph.TryStoredEdgeAppendOnNewBuckets(ctx, []EdgeItem[string]{newBucket, duplicate}, stamp)
+	if tx == nil || err != nil {
+		t.Fatalf("stage on one live and one absent endpoint = %v/%v", tx, err)
+	}
+	defer tx.Abort()
+	if got := tx.Result(); !slices.Equal(got, EdgeAddOutcomes{{Accepted: true, Effective: 3}, {Effective: 3}}) {
+		t.Fatalf("new bucket result = %v", got)
+	}
+	refusal := errors.New("definite WAL refusal")
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: "a", Head: "new"}}}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+			return err
+		}
+		return refusal
+	}); !errors.Is(err, refusal) {
+		t.Fatalf("new bucket WAL staging = %v", err)
+	}
+	tx.Abort()
+	if graph.edges.count() != 0 || graph.EdgeCount() != 1 || graph.appliedVertexSlotLocked("new").kind != appliedVertexMissing {
+		t.Fatal("aborting the refused stage left unacknowledged graph effects")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[string](scope.Edges[0]))
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestStagedEdgeAddRejectedHistoryAllocationIsPerEdge(t *testing.T) {

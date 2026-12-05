@@ -424,6 +424,10 @@ func (s *SelectedStorageRebuild[S, T]) qualifySelectedConnectedCut(ctx context.C
 		!previous.Vertex.Certified() || !previous.Edge.Certified() || !published.Vertex.Certified() || !published.Edge.Certified() {
 		return false, nil
 	}
+	if s.replayVertices != nil && s.replayVertices.contributions != nil &&
+		(!previous.Contribution.Certified() || !published.Contribution.Certified()) {
+		return false, nil
+	}
 	// The selected Vertex witness was already checked above. Check Edge's
 	// witness before the old map is released or a descriptor is omitted.
 	edge, err := view.EdgeTombstoneWitness(ctx)

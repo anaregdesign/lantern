@@ -23,43 +23,42 @@ MODULE_DEPENDENCIES = {
     "server": {"server", "core", "pb"},
 }
 MODULE_LIST = "{{with .Module}}{{.Path}}{{end}}"
+CORE_GRAPH_PACKAGE = f"{LANTERN_MODULE}/core/graph"
 GRAPHREAD_PACKAGE = f"{LANTERN_MODULE}/server/internal/application/graphread"
 GRAPHREAD_TEST_BINARY = f"{GRAPHREAD_PACKAGE}.test"
-# Retain the Server package classification and the two graphread closures in
-# the same Go listing used for the module dependency check. Go includes both
-# same-package and external tests in the generated test binary's dependencies.
-SERVER_PACKAGE_LIST = (
-    MODULE_LIST + '{{printf "\\t%t\\t%s" .Standard .ImportPath}}'
-    f'{{{{if or (eq .ImportPath "{GRAPHREAD_PACKAGE}") (eq .ImportPath "{GRAPHREAD_TEST_BINARY}")}}}}'
-    '{{range .Deps}}{{printf "\\t%s" .}}{{end}}{{end}}'
-)
+DATARUNTIME_PACKAGE = f"{LANTERN_MODULE}/server/internal/dataruntime"
+
+
+def package_list(*roots: str) -> str:
+    # .Deps includes both same-package and external tests for test binaries.
+    condition = " ".join(f'(eq .ImportPath "{root}")' for root in roots)
+    return (MODULE_LIST + '{{printf "\\t%t\\t%s" .Standard .ImportPath}}'
+            f'{{{{if or {condition}}}}}' + '{{range .Deps}}{{printf "\\t%s" .}}{{end}}{{end}}')
+
+
+CORE_PACKAGE_LIST = package_list(CORE_GRAPH_PACKAGE, f"{CORE_GRAPH_PACKAGE}.test")
+SERVER_PACKAGE_LIST = package_list(GRAPHREAD_PACKAGE, GRAPHREAD_TEST_BINARY, DATARUNTIME_PACKAGE)
 
 
 def module_path(module: str) -> str:
     return LANTERN_MODULE if module == "." else f"{LANTERN_MODULE}/{module}"
 
 
-def check_graphread_imports(records: list[list[str]]) -> tuple[list[str], list[str]]:
-    packages = {parts[2]: parts for parts in records if len(parts) >= 3}
+def check_graph_port_imports(packages: dict, package: str, include_core_graph: bool) -> tuple[list[str], list[str]]:
     standard = {path for path, parts in packages.items() if parts[1] == "true"}
     dependencies = set()
-    for root in (GRAPHREAD_PACKAGE, GRAPHREAD_TEST_BINARY):
+    test_binary = f"{package}.test"
+    for root in (package, test_binary):
         if root in packages:
             dependencies.update(packages[root][3:])
 
-    # Query's Search adapter owns its PB/Connect/rpcwire surface. This stricter
-    # logical dependency boundary belongs to graphread and its tests.
-    local_tests = {
-        f"{GRAPHREAD_PACKAGE} [{GRAPHREAD_TEST_BINARY}]",
-        f"{GRAPHREAD_PACKAGE}_test [{GRAPHREAD_TEST_BINARY}]",
-    }
-    nonstandard = dependencies - standard - local_tests - {GRAPHREAD_PACKAGE}
-    summary = [f"Non-standard dependencies in {GRAPHREAD_PACKAGE} and its tests:"]
+    local_tests = {f"{package} [{test_binary}]", f"{package}_test [{test_binary}]"}
+    nonstandard = dependencies - standard - local_tests - {package}
+    summary = [f"Non-standard dependencies in {package} and its tests:"]
     summary.extend(f"  {path}" for path in sorted(nonstandard))
-    errors = [f"forbidden dependency in {GRAPHREAD_PACKAGE}: {path}" for path in sorted(nonstandard)
-              if path != f"{LANTERN_MODULE}/core/graph" and not path.startswith(f"{LANTERN_MODULE}/core/collection/")]
-    if GRAPHREAD_PACKAGE not in packages:
-        errors.append(f"package {GRAPHREAD_PACKAGE} missing from the Server package dependency graph")
+    errors = [f"forbidden dependency in {package}: {path}" for path in sorted(nonstandard)
+              if not (include_core_graph and path == CORE_GRAPH_PACKAGE)
+              and not path.startswith(f"{LANTERN_MODULE}/core/collection/")]
     return summary, errors
 
 
@@ -73,10 +72,20 @@ def check_imports(module: str, log: Path) -> int:
     errors = [f"forbidden dependency in {module}: {path}" for path in sorted(uses - allowed)]
     if module_path(module) not in uses:
         errors.append(f"module {module} missing from its own package dependency graph")
-    if module == "server":
-        package_summary, package_errors = check_graphread_imports(records)
+    if module in ("core", "server"):
+        packages = {parts[2]: parts for parts in records if len(parts) >= 3}
+        port = CORE_GRAPH_PACKAGE if module == "core" else GRAPHREAD_PACKAGE
+        package_summary, package_errors = check_graph_port_imports(packages, port, module == "server")
         summary.extend(package_summary)
         errors.extend(package_errors)
+        for package in ((port,) if module == "core" else (port, DATARUNTIME_PACKAGE)):
+            if package not in packages:
+                errors.append(f"package {package} missing from the {module.capitalize()} package dependency graph")
+        if module == "server" and DATARUNTIME_PACKAGE in packages:
+            shell = tuple(f"{LANTERN_MODULE}/server/{part}" for part in ("backup", "cmd", "provider", "service"))
+            errors.extend(f"forbidden dependency in {DATARUNTIME_PACKAGE}: {path}"
+                          for path in packages[DATARUNTIME_PACKAGE][3:]
+                          if any(path == name or path.startswith(f"{name}/") for name in shell))
     log.write_text("\n".join(summary + errors) + "\n")
     return int(bool(errors))
 
@@ -94,7 +103,7 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
         for phase in PHASES:
             command = ["go", phase]
             if phase == "list":
-                template = SERVER_PACKAGE_LIST if module == "server" else MODULE_LIST
+                template = {"server": SERVER_PACKAGE_LIST, "core": CORE_PACKAGE_LIST}.get(module, MODULE_LIST)
                 command += ["-mod=readonly", "-deps", "-test", "-f", template]
             if phase == "build":
                 command += ["-v"]

@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -37,6 +38,137 @@ func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeCon
 		return nil
 	}
 	return graph
+}
+
+// pendingContributionAppendOwners admits only a complete fault census. An
+// overlapping effect must identify its original ordinary Append on the exact
+// affected buckets. Core checks those tokens against its selected preimages.
+func (s *Executor) pendingContributionAppendOwners(keys []graphcache.EdgeContributionKey[string]) (
+	*graphcache.GraphCache[string, *pb.Vertex], map[graphcache.EdgeKey[string]]graphcache.AppliedEdgeRemovals[string],
+) {
+	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
+		return nil, nil
+	}
+	touched := make(map[graphcache.EdgeKey[string]]struct{}, len(keys))
+	endpoints := make(map[string]struct{}, 2*len(keys))
+	for _, key := range keys {
+		touched[graphcache.EdgeKey[string]{Tail: key.Tail, Head: key.Head}] = struct{}{}
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	owners := make(map[graphcache.EdgeKey[string]]graphcache.AppliedEdgeRemovals[string], len(touched))
+	if !s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
+			return true
+		}
+		append, ok := op.(*graphAddEffectEnvelope)
+		if !ok || append.receiptBearing() || append.ownedRows != nil || !append.addStorage.Floors.HasWriteScope() {
+			return false
+		}
+		effect, err := tarpMutationKeys(append.GraphMutation())
+		if err != nil {
+			return false
+		}
+		effect = graphOnlyAddStorageKeys(effect, append)
+		match := false
+		for _, key := range effect.Edges {
+			_, tail := endpoints[key.Tail]
+			_, head := endpoints[key.Head]
+			if !tail && !head {
+				continue
+			}
+			_, target := touched[key]
+			if !target || append.addStorage.Floors.ChangesEdgeMembership(key) {
+				return false
+			}
+			owners[key] = append.addStorage.Floors
+			match = true
+		}
+		return match
+	}) || len(owners) == 0 {
+		return nil, nil
+	}
+	// A settled victim may share the publication with proved Append
+	// targets only when it has no endpoint in their pending scope.
+	if len(owners) != len(touched) {
+		pendingEndpoints := make(map[string]struct{}, 2*len(owners))
+		for key := range owners {
+			pendingEndpoints[key.Tail], pendingEndpoints[key.Head] = struct{}{}, struct{}{}
+		}
+		for key := range touched {
+			if _, pending := owners[key]; pending {
+				continue
+			}
+			_, tail := pendingEndpoints[key.Tail]
+			_, head := pendingEndpoints[key.Head]
+			if tail || head {
+				return nil, nil
+			}
+		}
+	}
+	return graph, owners
+}
+
+func (s *Executor) tryLocalContributionDeleteOverPending(
+	ctx context.Context, keys []graphcache.EdgeContributionKey[string], op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time,
+) (*pb.DeleteEdgeContributionsResponse, error) {
+	graph, owners := s.pendingContributionAppendOwners(keys)
+	if graph == nil {
+		return nil, nil
+	}
+	s.receiptOriginCutMu.Lock()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	stage, err := graph.PrepareStoredEdgeContributionDeleteOverPending(ctx, keys, ts, expiration, true, owners)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	if stage == nil {
+		return nil, nil
+	}
+	publication.graph = stage
+	result := stage.Result()
+	existed := result.Existed()
+	deleted, err := checkedDeleteOutcomes(existed, len(keys))
+	if err != nil {
+		return nil, err
+	}
+	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, result.AcceptedIndexes())
+	if err != nil {
+		return nil, err
+	}
+	if err := publication.commitContributionDeleteOverPending(ctx, stage, effect, ts, nil, ""); err != nil {
+		return nil, err
+	}
+	if s.onAppend != nil {
+		s.onAppend()
+	}
+	return &pb.DeleteEdgeContributionsResponse{Existed: existed, Deleted: deleted}, nil
+}
+
+func (p *stagedPublication) commitContributionDeleteOverPending(
+	ctx context.Context, stage *graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex],
+	effect *graphDeleteEffectEnvelope, ts hlc.Timestamp, pending *pendingMutation, name string,
+) error {
+	disposition, err := p.commitGraph(ctx, effect, effect.GraphMutation(), ts, stage, stage.Apply, stage.Commit)
+	if !p.attempted || disposition == publicationPublished {
+		return err
+	}
+	rpcErr := publicationRPCError(err, disposition)
+	if !canRetainStagedGraphWAL(disposition, err) || errors.Is(err, graphstore.ErrInvalidRow) {
+		return rpcErr
+	}
+	effect.contributionRows = stage.RetainPendingContributionDelete()
+	if effect.contributionRows == nil {
+		return rpcErr
+	}
+	stage.Commit()
+	if pending == nil {
+		return p.service.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
+	}
+	pending.applied, pending.opName, pending.walOp = true, name, effect
+	p.service.markGraphWALPublicationFault(pending, err)
+	return rpcErr
 }
 
 func (s *Executor) storedExactEdgeDeleteGraphLocked(keys []graphcache.EdgeKey[string]) *graphcache.GraphCache[string, *pb.Vertex] {
@@ -150,6 +282,9 @@ func pendingGraphEffectTouchesKeys(op mutationlog.MutationOp, touchesVertex func
 	case *graphAddEffectEnvelope:
 		keys = graphOnlyAddStorageKeys(keys, effect)
 	case *graphPutEffectEnvelope:
+		if touchesVertex != nil && effect.writesImplicitVertex(touchesVertex) {
+			return true
+		}
 		keys, err = graphOnlyPutStorageKeys(keys, effect)
 		if err != nil {
 			return true
@@ -222,7 +357,8 @@ func edgeContributionDeleteMutationKeys(op *pb.MutationOp) ([]graphcache.EdgeCon
 
 // An empty name leaves an unsupported mutation or dirty cut on the existing
 // path. An admitted durable stage only advances the origin after WAL success.
-func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutation) (string, error) {
+func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, pending *pendingMutation) (string, error) {
+	m := pending.mutation
 	var name string
 	switch m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_DeleteEdge:
@@ -237,6 +373,10 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 		return "", nil
 	}
 	var graph *graphcache.GraphCache[string, *pb.Vertex]
+	var edgeKeys []graphcache.EdgeKey[string]
+	var contributionKeys []graphcache.EdgeContributionKey[string]
+	var contributionOwners map[graphcache.EdgeKey[string]]graphcache.AppliedEdgeRemovals[string]
+	var overPending bool
 	if name == "DeleteEdgeContribution" || name == "DeleteEdgeContributions" {
 		if s.tombstoneTTL <= 0 {
 			return "", nil
@@ -245,9 +385,18 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 		if err != nil {
 			return "", connect.NewError(connect.CodeInvalidArgument, err)
 		}
+		contributionKeys = keys
 		graph = s.storedContributionDeleteGraphLocked(keys)
+		if graph == nil {
+			graph, contributionOwners = s.pendingContributionAppendOwners(keys)
+		}
 	} else {
-		graph = s.storedExactEdgeDeleteGraphLocked(exactEdgeDeleteMutationKeys(m.GetOp()))
+		edgeKeys = exactEdgeDeleteMutationKeys(m.GetOp())
+		graph = s.storedExactEdgeDeleteGraphLocked(edgeKeys)
+		if graph == nil && s.tombstoneTTL > 0 {
+			graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+			overPending = graph != nil
+		}
 	}
 	if graph == nil {
 		if s.receiptUsesDurableEdgeTopology() {
@@ -259,16 +408,60 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, m *pb.Mutat
 	if err != nil {
 		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
+	if overPending {
+		if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+			return "", err
+		}
+	}
 	ts := hlcFromProto(m.GetHlc())
 	s.receiptOriginCutMu.Lock()
-	defer s.receiptOriginCutMu.Unlock()
-	publication := stagedPublication{service: s}
-	defer publication.failClosedOnPanic()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	if len(contributionOwners) != 0 {
+		stage, err := graph.PrepareStoredEdgeContributionDeleteOverPending(ctx, contributionKeys, ts, expiration, false, contributionOwners)
+		if err != nil {
+			return "", writeError(err)
+		}
+		if stage == nil {
+			return "", nil
+		}
+		publication.graph = stage
+		effect, err := newOwnedGraphDeleteEffectEnvelope(m, stage.Result().AcceptedIndexes())
+		if err != nil {
+			return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
+		}
+		if err := publication.commitContributionDeleteOverPending(ctx, stage, effect, ts, pending, name); err != nil {
+			return "", err
+		}
+		return name, nil
+	}
+	if overPending {
+		stage, err := graph.BeginStoredPeerEdgeDeletesOverPending(ctx, edgeKeys, ts, expiration)
+		if err != nil {
+			return "", writeError(err)
+		}
+		if stage == nil {
+			return "", nil
+		}
+		publication.graph = stage
+		effect, err := newOwnedGraphDeleteEffectEnvelope(m, allAcceptedIndexes(len(edgeKeys)))
+		if err != nil {
+			return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
+		}
+		if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
+			if retained != nil {
+				effect.ownedReset = retained
+				s.retainReplicatedEdgeReset(pending, name, effect, err)
+			}
+			return "", err
+		}
+		return name, nil
+	}
 	stage, err := prepareStoredDelete(ctx, graph, m.GetOp(), ts, expiration, false)
 	if err != nil {
 		return "", err
 	}
-	defer stage.Abort()
+	publication.graph = stage
 	effect, err := newOwnedGraphDeleteEffectEnvelope(m, stage.Result().AcceptedIndexes())
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))

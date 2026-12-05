@@ -380,6 +380,21 @@ func (r *Reader) Uint32(key string, def uint32) uint32 {
 	return uint32(v)
 }
 
+// Uint64 returns the unsigned base-10 value, or def when unset or malformed.
+func (r *Reader) Uint64(key string, def uint64) uint64 {
+	r.register(key, "uint64", strconv.FormatUint(def, 10))
+	raw, ok := r.lookup(key)
+	if !ok {
+		return def
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		r.Malformed(key, raw, "not an unsigned 64-bit integer")
+		return def
+	}
+	return v
+}
+
 // Float returns the float64 value of the named env var, or def when unset
 // or not a valid float.
 func (r *Reader) Float(key string, def float64) float64 {

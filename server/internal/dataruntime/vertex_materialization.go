@@ -90,7 +90,7 @@ func (b *vertexMaterialization) fetch(ctx context.Context, read graphRead, key s
 	if err != nil || !found {
 		return nil, false, graphReadError(err)
 	}
-	if err := b.reserveAttachment(key, header, cache.IsLiveAt(header.Metadata.Expiration, read.now), 0); err != nil {
+	if err := b.reserveAttachment(key, header, cache.IsLiveAt(header.Metadata.Expiration, read.now), 0, 0); err != nil {
 		return nil, false, err
 	}
 	// Retain the normal full-read validation, including for elapsed rows.
@@ -99,12 +99,22 @@ func (b *vertexMaterialization) fetch(ctx context.Context, read graphRead, key s
 	return vertex, found, graphReadError(err)
 }
 
-func (b *vertexMaterialization) reserveAttachment(key string, header graphstore.VertexHeader, keep bool, shell uint64) error {
+// Two encoded keys and their transient copies can overlap while pairing
+// a row with its header. Each admission budgets from the wider known key.
+func vertexRangeKeyWork(encodedBytes int) uint64 {
+	return vertexPositionBytes + vertexFetchFactor*uint64(encodedBytes)
+}
+
+func (b *vertexMaterialization) reserveRangeKeyWork(encodedBytes int) error {
+	return b.reserve(b.retained + vertexRangeKeyWork(encodedBytes))
+}
+
+func (b *vertexMaterialization) reserveAttachment(key string, header graphstore.VertexHeader, keep bool, shell, keyWork uint64) error {
 	if header.PayloadBytes > tarpstorage.GraphMaxRecordBytes {
 		return graphReadError(graphstore.ErrInvalidRow)
 	}
 	retained := b.retained
-	scratch := vertexFetchFactor * (uint64(len(key)) + header.PayloadBytes)
+	scratch := keyWork + vertexFetchFactor*(uint64(len(key))+header.PayloadBytes)
 	if keep {
 		retained += shell + vertexRetainedFactor*header.PayloadBytes
 	} else {

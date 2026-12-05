@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -10,6 +11,147 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestStagedOrdinaryExistingAppendTransfersExactRepair(t *testing.T) {
+	ctx := t.Context()
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	reverse := EdgeKey[string]{Tail: "b", Head: "a"}
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, _ graphstore.EdgeKey[string]) error {
+		return putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string](reverse), graphstore.Edge{HLC: stamp(1)}, graphstore.Source{HLC: stamp(1), Weight: 2})
+	})
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		prepareTestUnprojectedEdges(t, graph, view, key, reverse)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{1}, Weight: 4}
+	second := EdgeItem[string]{Tail: reverse.Tail, Head: reverse.Head, ContribID: ContribID{1}, Weight: 8}
+	duplicate := first
+	duplicate.Weight = 100
+	items := []EdgeItem[string]{first, second, duplicate}
+	newBucket := EdgeItem[string]{Tail: "b", Head: "fresh", ContribID: ContribID{3}, Weight: 1}
+	protected := second
+	protected.NoEndpointCreation = true
+	for _, trial := range []struct {
+		name  string
+		items []EdgeItem[string]
+		stamp hlc.Timestamp
+	}{
+		{name: "empty"},
+		{name: "includes a new bucket", items: []EdgeItem[string]{first, newBucket}, stamp: stamp(2)},
+		{name: "includes a protected effect", items: []EdgeItem[string]{first, protected}, stamp: stamp(2)},
+		{name: "no selected Append clock", items: items},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			tx, err := graph.TryStoredExistingEdgeAppend(ctx, trial.items, trial.stamp)
+			if tx != nil {
+				tx.Abort()
+			}
+			if tx != nil || err != nil || graph.edges.count() != 0 || graph.EdgeCount() != 2 || graph.StorageError() != nil {
+				t.Fatalf("ineligible batch changed storage or graph: transaction=%v, error=%v, storage=%v", tx, err, graph.StorageError())
+			}
+		})
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if tx, err := graph.TryStoredExistingEdgeAppend(cancelled, items, stamp(2)); tx != nil || !errors.Is(err, context.Canceled) {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("cancelled batch = %v/%v", tx, err)
+	}
+
+	tx, err := graph.TryStoredExistingEdgeAppend(ctx, items, stamp(2))
+	if err != nil || tx == nil {
+		t.Fatalf("stage = %v/%v", tx, err)
+	}
+	defer tx.Abort()
+	const base = 1 << 24
+	want := EdgeAddOutcomes{{Accepted: true, Effective: base + 4}, {Accepted: true, Effective: 10}, {Effective: base + 4}}
+	if got := tx.Result(); !slices.Equal(got, want) || graph.edges.count() != 0 {
+		t.Fatalf("staged outcome = %v, want %v on the omitted buckets", got, want)
+	}
+	scope := StorageKeys[string]{Edges: []EdgeKey[string]{key, reverse}}
+	refusal := errors.New("definite WAL refusal")
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, gen, scope); err != nil {
+			return err
+		}
+		return refusal
+	}); !errors.Is(err, refusal) {
+		t.Fatalf("initial staged writer failed before WAL refusal: %v", err)
+	}
+	effects, err := tx.RetainOrdinaryExistingAppend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if _, err := tx.RetainOrdinaryExistingAppend(); !errors.Is(err, errStorageStageClosed) {
+		t.Fatalf("repeat custody transfer = %v", err)
+	}
+	if owner := effects.Floors.floorOwner; owner == nil || graph.storage.pendingExistingEdgeAppends[key].original.owner != owner ||
+		graph.storage.pendingExistingEdgeAppends[reverse].original.owner != owner || tx.StoredEdgeAddOwner() != nil ||
+		graph.edges.count() != 2 || graph.EdgeCount() != 2 {
+		t.Fatal("refusal did not transfer both omitted buckets to one ordinary Original")
+	}
+	scope.EdgeRemovals = effects.Floors
+	repair := func() error {
+		before := graph.AppliedTombstoneWitnesses()
+		after, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return graph.StoreRows(ctx, rows, snap, w, gen, scope)
+		}, nil, before)
+		if err == nil {
+			graph.StoragePublished(scope)
+			return graph.StorageEdgeWritePublished(before.Edge, after.Edge, scope)
+		}
+		return err
+	}
+	// The reverse Source name was absent on the staged cut. A foreign
+	// predecessor must refuse the entire Original, even across two buckets.
+	foreign := graphstore.Source{HLC: stamp(3), Weight: 90}
+	changePreimage := func(before, after *graphstore.Source) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.ReplaceSource(w, gen, graphstore.EdgeKey[string](reverse), graphstore.SourceID{ContribID: second.ContribID}, before, after)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changePreimage(nil, &foreign)
+	if err := repair(); !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		t.Fatalf("repair crossed substituted Source preimage: %v", err)
+	}
+	checkSource := func(item EdgeItem[string], want graphstore.Source, wantFound bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			physical := graphstore.EdgeKey[string]{Tail: item.Tail, Head: item.Head}
+			found, present, err := rows.GetSource(view.Snapshot, view.Generation, physical, graphstore.SourceID{ContribID: item.ContribID})
+			if err != nil || present != wantFound || present && !found.Equal(want) {
+				t.Fatalf("Source for %s→%s = %v/%t/%v, want %v/%t", item.Tail, item.Head, found, present, err, want, wantFound)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkSource(first, graphstore.Source{}, false)
+	checkSource(second, foreign, true)
+	changePreimage(&foreign, nil)
+	if err := repair(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []EdgeItem[string]{first, second} {
+		checkSource(item, graphstore.Source{HLC: stamp(2), Weight: item.Weight}, true)
+	}
+	if graph.edges.count() != 0 || graph.EdgeCount() != 2 || len(graph.storage.pendingExistingEdgeAppends) != 0 {
+		t.Fatal("selected repair did not release both temporary buckets")
+	}
+}
 
 func TestOrdinaryDormantEdgeAppendKeepsBoundedChangesAndPositions(t *testing.T) {
 	key := EdgeKey[string]{Tail: "a", Head: "b"}

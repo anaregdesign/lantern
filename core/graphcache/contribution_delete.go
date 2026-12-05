@@ -199,7 +199,7 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	var folds map[EdgeKey[S]]ordinaryContributionFold
 	if capture {
 		var err error
-		storage, folds, err = c.captureAppliedContributionDeletes(accepted, ts, expiration, now)
+		storage, folds, err = c.captureAppliedContributionDeletes(context.Background(), accepted, ts, expiration, now, false, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -264,6 +264,9 @@ func (c *GraphCache[S, T]) ApplySnapshotEdgeContributionTombstoneHLC(
 
 type stagedEdgeContributionDelete[S comparable, T any] struct {
 	base           *stagedEdgeDelete[S, T]
+	point          *AppliedContributionDeletes[S, T]
+	pendingFolds   map[EdgeKey[S]]ordinaryContributionFold
+	pendingUndo    []func()
 	stored         map[EdgeKey[S]]map[graphstore.SourceID]graphstore.Source
 	accepted       []IndexedEdgeContributionDelete[S]
 	now            time.Time
@@ -284,13 +287,13 @@ type EdgeContributionDeleteTransaction[S comparable, T any] struct {
 func (c *GraphCache[S, T]) PrepareEdgeContributionDelete(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
-	return c.prepareEdgeContributionDelete(context.Background(), keys, ts, expiration, true, false)
+	return c.prepareEdgeContributionDelete(context.Background(), keys, ts, expiration, true, false, nil)
 }
 
 func (c *GraphCache[S, T]) PrepareReplicatedEdgeContributionDelete(
 	keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
-	return c.prepareEdgeContributionDelete(context.Background(), keys, ts, expiration, false, false)
+	return c.prepareEdgeContributionDelete(context.Background(), keys, ts, expiration, false, false, nil)
 }
 
 // PrepareStoredEdgeContributionDelete stages an exact Delete on the committed
@@ -299,7 +302,7 @@ func (c *GraphCache[S, T]) PrepareReplicatedEdgeContributionDelete(
 func (c *GraphCache[S, T]) PrepareStoredEdgeContributionDelete(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
-	return c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, true, true)
+	return c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, true, true, nil)
 }
 
 // PrepareStoredReplicatedEdgeContributionDelete stages accepted effects on a
@@ -307,7 +310,25 @@ func (c *GraphCache[S, T]) PrepareStoredEdgeContributionDelete(
 func (c *GraphCache[S, T]) PrepareStoredReplicatedEdgeContributionDelete(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
-	return c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, false, true)
+	return c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, false, true, nil)
+}
+
+// PrepareStoredEdgeContributionDeleteOverPending borrows the original ordinary
+// Append owners under the Graph gate. A nil transaction leaves the caller's
+// established path available. The transaction changes only the requested Sources
+// and preserves the outstanding Append's own relay outcome.
+func (c *GraphCache[S, T]) PrepareStoredEdgeContributionDeleteOverPending(
+	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, local bool,
+	owners map[EdgeKey[S]]AppliedEdgeRemovals[S],
+) (*EdgeContributionDeleteTransaction[S, T], error) {
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	tx, err := c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, local, true, owners)
+	if errors.Is(err, errStoredEdgeAddNeedsOwner) || errors.Is(err, ErrStoredContributionDeletePreimage) {
+		return nil, nil
+	}
+	return tx, err
 }
 
 func (c *GraphCache[S, T]) BeginEdgeContributionDelete(
@@ -346,6 +367,7 @@ func (c *GraphCache[S, T]) BeginReplicatedEdgeContributionDelete(
 
 func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, strict, stored bool,
+	owners map[EdgeKey[S]]AppliedEdgeRemovals[S],
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
 	if c.publicationGate == nil || c.dict == nil {
 		return nil, errors.New("graphcache: staged contribution Delete requires a publication gate and dictionary")
@@ -374,7 +396,9 @@ func (c *GraphCache[S, T]) prepareEdgeContributionDelete(
 		accepted: make([]IndexedEdgeContributionDelete[S], 0, len(keys)),
 	}
 	var err error
-	if stored {
+	if len(owners) != 0 {
+		err = stage.planPendingStoredLocked(ctx, keys, owners)
+	} else if stored {
 		err = stage.planStoredLocked(ctx, keys)
 	} else {
 		if c.storage != nil {
@@ -529,6 +553,41 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 			}
 		}
 	}
+	if s.point != nil {
+		s.point.retainEdgeFloorDependenciesLocked()
+		for key, terminal := range s.point.settled {
+			if !terminal {
+				continue
+			}
+			before := s.point.edgeBefore[key]
+			c.storage.unprojectedEdgeCount--
+			s.pendingUndo = append(s.pendingUndo, func() {
+				c.storage.unprojectedEdgeCount++
+				c.storage.clearContributionEdgeRetirementLocked(key)
+			})
+			c.storage.installContributionEdgeRetirementLocked(key, before, before.retireBucket().after, s.now)
+		}
+		for key, fold := range s.pendingFolds {
+			if fold.terminal != nil {
+				// A previous, acknowledged C2 can have rebased this
+				// Append onto selected absence. Restore its exact pending
+				// incidence on abort together with the original Append.
+				before := c.storage.pendingExistingEdgeAppends[key]
+				topology := c.storage.pendingEdgeTopology.edits[key]
+				s.pendingUndo = append(s.pendingUndo, func() {
+					c.storage.pendingExistingEdgeAppends[key] = before
+					c.storage.clearContributionEdgeRetirementLocked(key)
+					if topology.owner != nil {
+						c.storage.pendingEdgeTopology.retain(key, topology)
+					}
+				})
+				c.retainTerminalContributionFoldLocked(key, fold.terminal, s.point, s.now)
+				continue
+			}
+			s.pendingUndo = append(s.pendingUndo, fold.undo())
+			fold.apply()
+		}
+	}
 	base.applyStoredOccupancyLocked()
 	for _, plan := range base.plans {
 		after := plan.causalBefore.withBucket(plan.after)
@@ -536,7 +595,7 @@ func (s *stagedEdgeContributionDelete[S, T]) applyLocked() {
 		if base.stored != nil && base.stored.edits[plan.key].unprojected {
 			// A physically retained Source can own an entirely unprojected header.
 			after = base.stored.edits[plan.key].causal.after
-		} else if plan.before != nil && plan.after == nil {
+		} else if plan.before != nil && plan.after == nil || s.point != nil && s.point.settled[plan.key] {
 			after = plan.causalBefore.retireBucket().after
 		}
 		base.stageEdgeFloorProjectionLocked(plan, after)
@@ -549,6 +608,10 @@ func (s *stagedEdgeContributionDelete[S, T]) rollbackLocked() {
 		return
 	}
 	c := s.base.cache
+	for _, undo := range s.pendingUndo {
+		undo()
+	}
+	s.point.releaseEdgeFloorDependenciesLocked()
 	s.tombstones.restore(&c.edgeContributionTombstones)
 	c.edgeContributionTombstoneBytes = s.tombstoneBytes
 	c.durableContributionTombstones = s.durableBefore
@@ -561,6 +624,17 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) Apply() {
 		panic("graphcache: staged contribution Delete applied in invalid state")
 	}
 	tx.stage.applyLocked()
+}
+
+// RetainPendingContributionDelete hands an applied, definitively refused
+// point writer to the enclosing original operation. The caller must publish
+// the same immutable effect on repair, and commit this transaction to release
+// the applied projection and visibility gates.
+func (tx *EdgeContributionDeleteTransaction[S, T]) RetainPendingContributionDelete() *AppliedContributionDeletes[S, T] {
+	if tx == nil || tx.closed || !tx.stage.base.applied {
+		return nil
+	}
+	return tx.stage.point
 }
 
 func (tx *EdgeContributionDeleteTransaction[S, T]) Commit() {
@@ -582,6 +656,9 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) Abort() {
 func (s *stagedEdgeContributionDelete[S, T]) releaseEdit() {
 	s.base.releaseEdit()
 	s.stored = nil
+	s.point = nil
+	s.pendingFolds = nil
+	s.pendingUndo = nil
 	s.accepted = nil
 	s.original = nil
 	s.durablePlan = contributionTombstonePlan[S]{}

@@ -250,6 +250,7 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 	securityWorkers := provider.NewSecurityWorkers(securityRuntime, peerIdentityRuntime, gate, logger)
 	domainMetricsWired := provider.WireDomainMetrics(graphCache, servingRuntime, domainMetrics)
 	domainMetrics.BindPeerMutationReceiveSampler(peerTransport.MutationReceiveSample)
+	domainMetrics.BindPeerMutationWireSampler(peerTransport.MutationWireReceiveSample)
 	cacheGCHooksWired := provider.WireCacheGCHooks(graphCache, domainMetrics, logger)
 	app, err := newApp(
 		config, logger, executor, lanternServer, shutdownPlan, graphPolicyOwner,

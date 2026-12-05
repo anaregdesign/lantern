@@ -30,7 +30,7 @@ func (c *GraphCache[S, T]) DeleteByPrefixFromCommittedCut(ctx context.Context, p
 func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *VertexDeleteTransaction[S, T], error) {
-	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, false)
+	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, vertexPrefixStageOptions{})
 }
 
 // BeginGraphOnlyVertexPrefixDelete stages the exact authorized victims of a
@@ -40,11 +40,27 @@ func (c *GraphCache[S, T]) BeginStoredVertexPrefixDelete(
 func (c *GraphCache[S, T]) BeginGraphOnlyVertexPrefixDelete(
 	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error,
 ) ([]S, *VertexDeleteTransaction[S, T], error) {
-	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, true)
+	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight, vertexPrefixStageOptions{graphOnly: true, exactIncidence: true})
+}
+
+// BeginGraphOnlyVertexPrefixDeleteOverPending selects ordered victims after the
+// publisher proves pending effects cannot add or reorder admitted Vertices.
+// Exact pending absences are masked. Connected victims require exactIncidence.
+func (c *GraphCache[S, T]) BeginGraphOnlyVertexPrefixDeleteOverPending(
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error, exactIncidence bool,
+) ([]S, *VertexDeleteTransaction[S, T], error) {
+	return c.beginStoredVertexPrefixDelete(ctx, prefix, limit, stamp, expiration, preflight,
+		vertexPrefixStageOptions{graphOnly: true, overPending: true, exactIncidence: exactIncidence})
+}
+
+type vertexPrefixStageOptions struct {
+	graphOnly      bool
+	overPending    bool
+	exactIncidence bool
 }
 
 func (c *GraphCache[S, T]) beginStoredVertexPrefixDelete(
-	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error, graphOnly bool,
+	ctx context.Context, prefix string, limit uint32, stamp hlc.Timestamp, expiration time.Time, preflight func([]S) error, options vertexPrefixStageOptions,
 ) ([]S, *VertexDeleteTransaction[S, T], error) {
 	if c.publicationGate == nil || preflight == nil || limit == 0 {
 		return nil, nil, errors.New("graphcache: staged prefix Delete requires publication, preflight and a positive limit")
@@ -59,7 +75,7 @@ func (c *GraphCache[S, T]) beginStoredVertexPrefixDelete(
 		}
 	}()
 	if !c.storedPrefixDeleteEnabledLocked(true) || c.prefixKeys == nil ||
-		!c.supportsStagedVertexTerminalLocked() || c.hasPendingVertexAbsencesLocked() {
+		!c.supportsStagedVertexTerminalLocked() || !options.overPending && c.hasPendingVertexAbsencesLocked() {
 		return nil, nil, ErrStoredVertexAbsencePending
 	}
 	if err := c.StorageError(); err != nil {
@@ -74,12 +90,12 @@ func (c *GraphCache[S, T]) beginStoredVertexPrefixDelete(
 	}
 	now := c.applicationTime()
 	omission := vertexOmissionIsolated
-	if graphOnly {
+	if options.graphOnly && options.exactIncidence {
 		omission = vertexOmissionPermanentConnected
 	} else if c.storage.receiptVertexHeaders && c.usesSettledUnprojectedEdgeHeadersLocked() {
 		omission = vertexOmissionReceiptTopology
 	}
-	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight, omission, graphOnly)
+	plan, owner, err := c.prepareOwnedPrefixDeleteLocked(ctx, prefix, limit, now, causal, preflight, omission, options.graphOnly)
 	if err != nil || len(plan.keys) == 0 {
 		return nil, nil, err
 	}
@@ -104,7 +120,7 @@ func (c *GraphCache[S, T]) beginStoredVertexPrefixDelete(
 	if err != nil {
 		return nil, nil, err
 	}
-	if graphOnly {
+	if options.graphOnly {
 		// The writer rechecks the ordered scan's selected primary identities
 		// and any incidence used to admit an omitted connected victim.
 		stage.checkedVertexLineage = owner.lineage
@@ -126,7 +142,7 @@ func (c *GraphCache[S, T]) beginStoredVertexPrefixDelete(
 			return nil, nil, err
 		}
 	} else {
-		if graphOnly {
+		if options.graphOnly {
 			terminal = stage.storedTerminalPreimage(plan.cut, before, graphstore.Floor{HLC: stamp, Expiration: expiration})
 			if terminal == nil {
 				return nil, nil, ErrStoredVertexPutPreimage

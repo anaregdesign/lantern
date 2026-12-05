@@ -1,0 +1,314 @@
+package graphstore
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
+)
+
+func TestEdgeSourceRetirementResumesOnePinnedCut(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	count := uint64(2*expiryChunkRows + 1)
+	entry := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: count}}
+	at := time.Unix(1_000, 0)
+	write := func(gen uint64, w Writer) error {
+		if err := rows.PutEdge(w, gen, key, entry.Edge); err != nil {
+			return err
+		}
+		for i := uint64(1); i <= count; i++ {
+			var weight float32
+			switch i {
+			case 1:
+				weight = 1 << 24
+			case expiryChunkRows + 1:
+				weight = 1
+			case expiryChunkRows + 2:
+				weight = -(1 << 24)
+			}
+			if err := rows.ReplaceSource(w, gen, key, SourceID{Ordinal: i}, nil, &Source{Weight: weight}); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return write(gen, w) }); err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = original.Close() }()
+	var cursor EdgeSourceRetirementCursor[string]
+	if reclaim, more, err := rows.ScanEdgeSourceRetirementPage(ctx, original, entry, at, &cursor); err != nil || reclaim || !more || cursor.ordered != expiryChunkRows {
+		t.Fatalf("first ordered page = %t/%t/%v, scanned %d", reclaim, more, err, cursor.ordered)
+	}
+	before := cursor
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if reclaim, more, err := rows.ScanEdgeSourceRetirementPage(canceled, original, entry, at, &cursor); !errors.Is(err, context.Canceled) || reclaim || more || cursor != before {
+		t.Fatalf("canceled continuation changed the proof: %t/%t/%v", reclaim, more, err)
+	}
+	if _, _, err := rows.ScanEdgeSourceRetirementPage(ctx, original, entry, at.Add(time.Nanosecond), &cursor); !errors.Is(err, ErrGenerationChanged) || cursor != before {
+		t.Fatalf("continuation accepted a changed observation time: %v", err)
+	}
+	otherRows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := otherRows.ScanEdgeSourceRetirementPage(ctx, original, entry, at, &cursor); !errors.Is(err, ErrGenerationChanged) || cursor != before {
+		t.Fatalf("continuation accepted a changed Rows owner: %v", err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.ReplaceSource(w, gen, key, SourceID{Ordinal: count}, &Source{}, &Source{Weight: 2})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	requireStale := func() {
+		t.Helper()
+		if err := db.WithReadView(func(view *ReadView) error {
+			_, _, err := rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &cursor)
+			if !errors.Is(err, ErrGenerationChanged) {
+				t.Fatalf("retirement cursor accepted a different active cut: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireStale()
+	g, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Abort()
+	if err := g.Apply(write); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireStale()
+	for {
+		before := cursor.ordered + cursor.primary
+		reclaim, more, err := rows.ScanEdgeSourceRetirementPage(ctx, original, entry, at, &cursor)
+		if err != nil || cursor.ordered+cursor.primary-before > expiryChunkRows {
+			t.Fatalf("retirement continuation = %t/%t/%v, cursor %+v", reclaim, more, err, cursor)
+		}
+		if !more {
+			// The boundary falls between the large positive term and 1.
+			// Folding each page independently and summing them would yield 1.
+			if !reclaim || cursor.live.Weight != 0 || cursor.ordered != int(count) || cursor.primary != int(count) {
+				t.Fatalf("old pin's complete retirement proof = %t, cursor %+v", reclaim, cursor)
+			}
+			break
+		}
+	}
+}
+
+func TestEdgeSourceRetirementRejectsInconsistentProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		coverage   bool
+	}{
+		{name: "missing marker", want: "Source order missing"},
+		{name: "nonempty marker", want: "nonempty Source order marker"},
+		{name: "missing canonical row", want: "Source order does not match primary"},
+		{name: "wrong ordered clock", want: "Source order does not match primary"},
+		{name: "extra canonical row", want: "Source missing from retirement order", coverage: true},
+		{name: "malformed ordered key", want: "invalid retirement Source key size"},
+		{name: "malformed canonical value", want: "invalid source"},
+		{name: "unowned ordinal", want: "Add ordinal exceeds Edge high-water mark"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := EdgeKey[string]{Tail: "tail", Head: "head"}
+			entry := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: 1}}
+			id := SourceID{Ordinal: 1}
+			source := Source{HLC: hlc.Timestamp{WallNs: 2}}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				if err := errors.Join(rows.PutEdge(w, gen, key, entry.Edge), rows.ReplaceSource(w, gen, key, id, nil, &source)); err != nil {
+					return err
+				}
+				if tc.name == "missing marker" {
+					return nil
+				}
+				return rows.MarkSourceOrder(w, gen)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				switch tc.name {
+				case "missing marker":
+					return nil
+				case "nonempty marker":
+					key, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceOrderFamily)
+					if err != nil {
+						return err
+					}
+					w.Put(key, []byte{1})
+				case "missing canonical row":
+					return rows.DeleteSource(w, gen, key, id)
+				case "wrong ordered clock":
+					source.HLC.WallNs++
+					return rows.PutSource(w, gen, key, id, source)
+				case "extra canonical row":
+					return rows.PutSource(w, gen, key, SourceID{}, Source{})
+				case "malformed ordered key":
+					prefix, err := rows.edgeKey(gen, rowcodec.SourceOrderFamily, key)
+					if err != nil {
+						return err
+					}
+					w.Put(append(prefix, 0), nil)
+				case "malformed canonical value":
+					key, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, id)
+					if err != nil {
+						return err
+					}
+					w.Put(key, []byte{1})
+				case "unowned ordinal":
+					return rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 2}, nil, &source)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				var cursor EdgeSourceRetirementCursor[string]
+				at := time.Unix(1_000, 0)
+				reclaim, more, err := rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &cursor)
+				if tc.coverage {
+					if err != nil || reclaim || !more {
+						t.Fatalf("corruption failed before canonical coverage: %t/%t/%v", reclaim, more, err)
+					}
+					reclaim, more, err = rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &cursor)
+				}
+				if !errors.Is(err, ErrInvalidRow) || !strings.Contains(err.Error(), tc.want) || reclaim || more || cursor.complete {
+					t.Fatalf("corrupt projection yielded retirement evidence: %t/%t/%v", reclaim, more, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = previous.Close() })
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	entry := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: 3}}
+	at := time.Unix(1_000, 0)
+	lower, upper := at.Add(-time.Second), at.Add(time.Second)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(
+			rows.PutEdge(w, gen, key, entry.Edge),
+			rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1}, nil, &Source{Weight: 1, Expiration: upper}),
+			rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 2}, nil, &Source{Weight: -1, Expiration: upper}),
+			rows.ReplaceSource(w, gen, key, SourceID{ContribID: [24]byte{1}}, nil, &Source{Weight: 3, Expiration: lower}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var complete, partial EdgeSourceRetirementCursor[string]
+	if err := db.WithReadView(func(view *ReadView) error {
+		var liveExplicit EdgeSourceRetirementCursor[string]
+		reclaim, more, err := rows.ScanEdgeSourceRetirementPage(ctx, view, entry, lower.Add(-time.Nanosecond), &liveExplicit)
+		if err != nil || reclaim || more || liveExplicit.complete {
+			t.Fatalf("explicit Source just before expiry yielded retirement evidence: %t/%t/%v", reclaim, more, err)
+		}
+		reclaim, more, err = rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &partial)
+		if err != nil || reclaim || !more {
+			t.Fatalf("pre-coverage proof = %t/%t/%v", reclaim, more, err)
+		}
+		complete = partial
+		reclaim, more, err = rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &complete)
+		if err != nil || !reclaim || more {
+			t.Fatalf("complete discovery = %t/%t/%v", reclaim, more, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertStage := func(proof *EdgeSourceRetirementCursor[string], sample time.Time, want int) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, _ Writer) error {
+			var staged tarp.WriteBatch
+			reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, &staged, gen, entry, sample, proof)
+			if err != nil || reused != (want != 0) || staged.Len() != want {
+				t.Fatalf("proof at %s = %t/%d/%v, want %d staged deletes", sample, reused, staged.Len(), err, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertStage(&partial, at, 0)
+	assertStage(&complete, lower.Add(-time.Nanosecond), 0)
+	assertStage(&complete, lower, 6)
+	assertStage(&complete, upper.Add(-time.Nanosecond), 6)
+	assertStage(&complete, upper, 0)
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, _ Writer) error {
+		var staged tarp.WriteBatch
+		reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, previous.Snapshot, &staged, gen, entry, at, &complete)
+		if err != nil || reused || staged.Len() != 0 {
+			t.Fatalf("current proof accepted a superseded writer snapshot: %t/%d/%v", reused, staged.Len(), err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		reused, err = rows.StageProvenEdgeSourceRetirement(canceled, db, snap, &staged, gen, entry, at, &complete)
+		if !errors.Is(err, context.Canceled) || reused || staged.Len() != 0 {
+			t.Fatalf("canceled writer used retirement proof: %t/%d/%v", reused, staged.Len(), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1},
+			&Source{Weight: 1, Expiration: upper}, &Source{Weight: 2, Expiration: upper})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertStage(&complete, at, 0)
+}

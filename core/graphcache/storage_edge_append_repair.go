@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 )
@@ -20,8 +21,10 @@ type pendingExistingEdgeAppend struct {
 // Its cut is immutable. Only the C2 acknowledgment can release the append
 // for a WAL-only publication.
 type terminalAppendDelete struct {
-	cut          edgeCausalOverlay
-	acknowledged bool
+	cut             edgeCausalOverlay
+	acknowledged    bool
+	retainedAt      time.Time
+	retainedSources graphstore.ExpiredSourceDigest
 }
 
 func (p pendingExistingEdgeAppend) rebasedTopology() pendingEdgeTopologyEdit {
@@ -52,7 +55,36 @@ func (c *GraphCache[S, T]) verifyTerminalAppendCutLocked(
 	if _, present := c.appliedEdgeBucketHeaderLocked(key); present {
 		return fmt.Errorf("%w: terminal C2 still has an applied Edge", graphstore.ErrInvalidRow)
 	}
-	return checkTerminalAppendAbsence(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), pending.terminal.cut.after)
+	rows, physical := c.storage.rows, graphstore.EdgeKey[S](key)
+	terminal := pending.terminal
+	if !terminal.cut.after.present {
+		return checkTerminalAppendAbsence(ctx, rows, view, physical, terminal.cut.after)
+	}
+	selected, err := readStoredEdgeCausalPreimage(ctx, rows, view, physical)
+	if err != nil {
+		return err
+	}
+	retirement, owned := c.storage.contributionEdgeRetirements[key]
+	if !owned || !selected.equal(terminal.cut.after) || !retirement.before.equal(selected) ||
+		!retirement.after.equal(selected.retireBucket().after) || !retirement.appliedAt.Equal(terminal.retainedAt) {
+		return fmt.Errorf("%w: retained terminal C2 differs from its selected Edge or logical retirement", graphstore.ErrInvalidRow)
+	}
+	return verifyRetainedTerminalAppendSources(ctx, rows, view, physical, terminal, nil)
+}
+
+func verifyRetainedTerminalAppendSources[S comparable, T any](
+	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, edge graphstore.EdgeKey[S],
+	terminal *terminalAppendDelete, targets map[graphstore.SourceID]appliedContributionSource,
+) error {
+	entry := graphstore.EdgeEntry[S]{Key: edge, Edge: terminal.cut.after.header}
+	digest, retained, err := rows.RetainedExpiredEdgeSourceDigest(ctx, view, entry, terminal.retainedAt, excludeTerminalContributionTargets(targets))
+	if err != nil {
+		return err
+	}
+	if !retained || digest != terminal.retainedSources {
+		return fmt.Errorf("%w: retained terminal C2 Sources changed", graphstore.ErrInvalidRow)
+	}
+	return nil
 }
 
 func checkTerminalAppendAbsence[S comparable, T any](

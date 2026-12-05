@@ -110,5 +110,5 @@ func (p *pinnedTarpDiskSearch) reserveRankedVertex(ctx context.Context, budget *
 	if header.PayloadBytes > tarpstorage.GraphMaxRecordBytes {
 		return graphstore.ErrInvalidRow
 	}
-	return budget.reserveAttachment(key, header, cache.IsLiveAt(header.Metadata.Expiration, p.input.source.Watermark), 0)
+	return budget.reserveAttachment(key, header, cache.IsLiveAt(header.Metadata.Expiration, p.input.source.Watermark), 0, 0)
 }

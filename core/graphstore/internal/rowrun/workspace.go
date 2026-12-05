@@ -1,8 +1,12 @@
 package rowrun
 
 import (
+	"context"
 	"errors"
+	"os"
 	"sync"
+
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 var errWorkspaceOpenFiles = errors.New("rowrun: open file budget exhausted")
@@ -16,8 +20,42 @@ var ErrByteLeaseExceeded = errors.New("rowrun: write exceeds reserved scratch by
 // ByteLease owns live encoded bytes across one serial sort plan. The writer
 // grants a complete upper bound before writing. A zero limit forbids a spill.
 type ByteLease struct {
-	Limit uint64
-	used  uint64
+	Limit  uint64
+	Volume *scratch.VolumeBudget
+	used   uint64
+	volume *scratch.VolumeLease
+}
+
+func (l *ByteLease) admitFile(ctx context.Context, file *os.File, workspace *Workspace) error {
+	if l == nil || l.Volume == nil {
+		return nil
+	}
+	if workspace == nil || workspace.maxOpenFiles == 0 {
+		return ErrByteLease
+	}
+	if l.volume != nil {
+		if err := l.volume.CheckFile(file); err != nil {
+			return errors.Join(ErrByteLease, err)
+		}
+		return nil
+	}
+	lease, err := l.Volume.Reserve(ctx, file, l.Limit, workspace.maxOpenFiles)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Join(ErrByteLease, err)
+	}
+	l.volume = lease
+	return nil
+}
+
+// CloseVolume returns the shared reservation after every run has closed.
+func (l *ByteLease) CloseVolume() {
+	if l != nil && l.used == 0 {
+		l.volume.Release()
+		l.volume = nil
+	}
 }
 
 func (l *ByteLease) reserve(n uint64) error {

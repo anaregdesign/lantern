@@ -194,12 +194,6 @@ func (c *GraphCache[S, T]) writeGraphOnlyReplayEdgeBase(ctx context.Context, row
 ) error {
 	store := c.storage
 	replay := store.edgeFloorReplay
-	if err := replay.ValidateExportBase(ctx, source); err != nil {
-		if errors.Is(err, graphstore.ErrGenerationChanged) {
-			return err
-		}
-		return c.onlineStorageError(ctx, err)
-	}
 	recovery := store.rows.Recovery(source.Rows())
 	var durableOnly int
 	for row, err := range recovery.Edges(ctx, time.Time{}) {

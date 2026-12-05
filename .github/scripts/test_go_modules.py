@@ -15,7 +15,7 @@ import go_modules
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def server_package_list(production=(), tests=()):
+def server_package_list(production=(), tests=(), runtime=()):
     project = go_modules.LANTERN_MODULE
     app = go_modules.GRAPHREAD_PACKAGE
     test_binary = go_modules.GRAPHREAD_TEST_BINARY
@@ -36,6 +36,7 @@ def server_package_list(production=(), tests=()):
         ("github.com/anaregdesign/tarp", "false", "github.com/anaregdesign/tarp"),
         (server, "false", f"{server}/internal/rpcwire"),
         (server, "false", f"{server}/internal/dataruntime"),
+        (server, "false", go_modules.DATARUNTIME_PACKAGE, "context", *runtime),
         (server, "false", f"{server}/service"),
         (server, "false", app, "context", logical_graph, collections, *production),
         (server, "false", internal_test),
@@ -44,8 +45,19 @@ def server_package_list(production=(), tests=()):
     ))
 
 
+def core_package_list(production=(), tests=()):
+    core = go_modules.module_path("core")
+    graph = go_modules.CORE_GRAPH_PACKAGE
+    return "\n".join("\t".join(row) for row in (
+        ("", "true", "context"),
+        ("", "true", "testing"),
+        (core, "false", graph, "context", *production),
+        (core, "false", f"{graph}.test", "testing", *tests),
+    ))
+
+
 class GoModulesTest(unittest.TestCase):
-    def execute(self, failure: str, modules=go_modules.MODULES, imports="", server_packages=None):
+    def execute(self, failure: str, modules=go_modules.MODULES, imports="", server_packages=None, core_packages=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             for module in go_modules.MODULES:
@@ -65,6 +77,8 @@ if args[0] == 'list':
     print(os.environ['FIXTURE_IMPORTS'])
     if module == 'server':
         print(os.environ['FIXTURE_SERVER_PACKAGE_LIST'])
+    if module == 'core':
+        print(os.environ['FIXTURE_CORE_PACKAGE_LIST'])
 if args[0] == 'test':
     profile = next(a.split('=', 1)[1] for a in args if a.startswith('-coverprofile='))
     Path(profile).write_text('mode: atomic\\nfixture.go:1.1,1.2 1 1\\n')
@@ -77,6 +91,7 @@ sys.exit(1 if f"{module}:{args[0]}" in os.environ['FAILURES'].split(',') else 0)
                                                       "FIXTURE_ROOT": str(root), "FAILURES": failure,
                                                       "FIXTURE_IMPORTS": imports,
                                                       "FIXTURE_SERVER_PACKAGE_LIST": server_package_list() if server_packages is None else server_packages,
+                                                      "FIXTURE_CORE_PACKAGE_LIST": core_package_list() if core_packages is None else core_packages,
                                                       "GO_MODULES": " ".join(modules),
                                                       "GITHUB_STEP_SUMMARY": str(root / "summary.md")})
             calls = [json.loads(s) for s in (root / "calls.jsonl").read_text().splitlines()]
@@ -89,7 +104,8 @@ sys.exit(1 if f"{module}:{args[0]}" in os.environ['FAILURES'].split(',') else 0)
                 self.assertEqual(args[-1], "./...")
                 if args[0] == "list":
                     self.assertEqual(args[1:4], ["-mod=readonly", "-deps", "-test"])
-                    self.assertEqual(args[4:-1], ["-f", go_modules.SERVER_PACKAGE_LIST if module == "server" else go_modules.MODULE_LIST])
+                    listing = {"core": go_modules.CORE_PACKAGE_LIST, "server": go_modules.SERVER_PACKAGE_LIST}.get(module, go_modules.MODULE_LIST)
+                    self.assertEqual(args[4:-1], ["-f", listing])
                 if args[0] == "test":
                     self.assertEqual(args[1:5], ["-race", "-shuffle=on", "-coverpkg=./...", "-covermode=atomic"])
                     self.assertEqual([arg for arg in args if arg.startswith("-timeout=")],
@@ -127,6 +143,8 @@ sys.exit(1 if f"{module}:{args[0]}" in os.environ['FAILURES'].split(',') else 0)
                 kwargs["stdout"].write(f"{go_modules.module_path(module)}\n".encode())
                 if module == "server":
                     kwargs["stdout"].write(server_package_list().encode())
+                if module == "core":
+                    kwargs["stdout"].write(core_package_list().encode())
             return subprocess.CompletedProcess(args[0], 0)
         with tempfile.TemporaryDirectory() as directory, patch.object(go_modules.subprocess, "run", side_effect=run):
             project = Path(directory)
@@ -166,6 +184,26 @@ sys.exit(1 if f"{module}:{args[0]}" in os.environ['FAILURES'].split(',') else 0)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(records[0]["exit"], 1)
         self.assertIn(f"package {go_modules.GRAPHREAD_PACKAGE} missing from the Server package dependency graph", result.stdout)
+
+    def test_core_graph_cannot_depend_on_storage(self):
+        core = go_modules.module_path("core")
+        paths = (f"{core}/graphcache", f"{core}/graphstore", "github.com/anaregdesign/tarp")
+        for phase in ("production", "tests"):
+            with self.subTest(phase=phase):
+                result, records = self.execute("", ("core",), core_packages=core_package_list(**{phase: paths}))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual([r["exit"] for r in records], [1, 0, 0, 0])
+                for path in paths:
+                    self.assertIn(f"forbidden dependency in {go_modules.CORE_GRAPH_PACKAGE}: {path}", result.stdout)
+
+    def test_runtime_cannot_depend_on_composition_and_adapters(self):
+        server = go_modules.module_path("server")
+        paths = (f"{server}/service", f"{server}/provider", f"{server}/backup", f"{server}/cmd/worker")
+        result, records = self.execute("", ("server",), server_packages=server_package_list(runtime=paths))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual([r["exit"] for r in records], [1, 0, 0, 0])
+        for path in paths:
+            self.assertIn(f"forbidden dependency in {go_modules.DATARUNTIME_PACKAGE}: {path}", result.stdout)
 
     def test_sdk_test_dependency_cannot_import_the_root_module(self):
         result, records = self.execute("", ("sdks/go",), imports=go_modules.module_path("."))

@@ -253,7 +253,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 				}
 				break
 			}
-			if err := fold.add(snap, primary, physical[len(bucket):], edge.LastOrdinal, nil); err != nil {
+			if err := fold.add(ctx, snap, primary, physical[len(bucket):], edge.LastOrdinal, nil); err != nil {
 				return err
 			}
 			physical, scanErr, has = next()

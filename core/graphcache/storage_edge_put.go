@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
-// BeginStoredLocalEdgePuts prepares distinct existing Edge resets. Nil
+// BeginStoredLocalEdgePuts prepares ordered Edge resets. Nil
 // declines the whole request without changing the graph.
 func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, admission *WriteAdmission,
@@ -21,7 +22,7 @@ func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission)
 }
 
-// BeginStoredPeerEdgePuts prepares existing Edge resets under peer replay
+// BeginStoredPeerEdgePuts prepares ordered Edge resets under peer replay
 // rules. A supported batch with no accepted effects still has a transaction.
 func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
@@ -54,16 +55,28 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 			c.releaseStagedEdges()
 		}
 	}()
-	hasMissingBucket := slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return c.edges.bucket(item.Tail, item.Head) == nil })
-	if durableHeaders && !hasMissingBucket || !durableHeaders && hasMissingBucket {
-		return nil, nil
-	}
 	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
 		return nil, err
 	}
 	now := c.applicationTime()
 	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission)
+	var endpoints *storedEdgePutEndpoints[S, T]
+	if err == nil && outcomes != nil {
+		var projectedNew []EdgeKey[S]
+		if !durableHeaders {
+			for _, plan := range plans {
+				owner := plan.reader.reset
+				if !owner.before.present && owner.after.present {
+					projectedNew = append(projectedNew, plan.key)
+				}
+			}
+		}
+		endpoints, err = c.planStoredEdgePutEndpointsLocked(ctx, view, items, outcomes, now, projectedNew)
+		if errors.Is(err, ErrStoredEdgePutEndpointUnproved) {
+			return nil, errors.Join(ctx.Err(), view.Close())
+		}
+	}
 	if err := errors.Join(err, ctx.Err(), view.Close()); err != nil || outcomes == nil {
 		return nil, err
 	}
@@ -73,7 +86,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 		owners = make(StoredEdgeResetBatch[S, T], 0, len(plans))
 	}
 	for _, plan := range plans {
-		if plan.bucket == nil {
+		if plan.reader.reset.unprojected {
 			unprojected++
 		}
 		plan.reader.reset.cache = c
@@ -82,25 +95,30 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	if err := c.checkUnprojectedEdgeRetirementsLocked(unprojected); err != nil {
 		return nil, c.storage.fence(err)
 	}
+	if endpoints != nil && len(owners) != 0 {
+		owners[0].putEndpoints = endpoints
+	}
 	transferred = true
 	return &EdgeResetTransaction[S, T]{cache: c, plans: plans, outcomes: outcomes, owners: owners}, nil
 }
 
-type localStoredEdgePutAdmission struct {
-	endpoints     *[2]storedEdgeEndpointBefore
-	denyReduction bool
+// A batch has one HLC and application time. Successive slots can change
+// the zero-ID replacement and D3/D4, but they filter the same named Sources.
+type storedEdgePutSlots[S comparable, T any] struct {
+	owner           *StoredEdgeResetOwner[S, T]
+	bucket          *weight
+	changed         bool
+	hasSuffix       bool
+	checkedSuffix   bool
+	lifetime        lifetimeBefore
+	checkedLifetime bool
 }
 
 func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time, local bool, admission *WriteAdmission,
 ) ([]plannedStoredEdgeReset[S, T], []PutOutcome, error) {
-	seen := make(map[EdgeKey[S]]struct{}, len(items))
-	for _, item := range items {
-		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		if _, duplicate := seen[key]; duplicate || item.DerivedAggregate {
-			return nil, nil, nil
-		}
-		seen[key] = struct{}{}
+	if slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.DerivedAggregate }) {
+		return nil, nil, nil
 	}
 	var endpointProofs map[S]storedEdgeEndpointBefore
 	var denied []bool
@@ -126,30 +144,71 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	if len(denied) != 0 && len(denied) != len(items) {
 		return nil, nil, errors.New("graphcache: lifecycle admission is not input-aligned")
 	}
-	plans := make([]plannedStoredEdgeReset[S, T], 0, len(items))
+	byKey := make(map[EdgeKey[S]]*storedEdgePutSlots[S, T], len(items))
+	order := make([]EdgeKey[S], 0, len(items))
 	outcomes := make([]PutOutcome, len(items))
-	growth := 0
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
-		var localAdmission *localStoredEdgePutAdmission
-		if local {
-			localAdmission = &localStoredEdgePutAdmission{denyReduction: len(denied) != 0 && denied[i]}
-			if endpointProofs != nil {
-				localAdmission.endpoints = &[2]storedEdgeEndpointBefore{endpointProofs[key.Tail], endpointProofs[key.Head]}
+		slots := byKey[key]
+		if slots == nil {
+			var err error
+			slots, err = c.readStoredEdgePutSlotsLocked(ctx, view, key, stamp, now)
+			if errors.Is(err, errStoredEdgeAddNeedsOwner) {
+				return nil, nil, nil
+			}
+			if err != nil {
+				return nil, nil, c.onlineStorageError(ctx, err)
+			}
+			order = append(order, key)
+			byKey[key] = slots
+		}
+		owner := slots.owner
+		effect := owner.after.state().transition(putWriteAt(item.Expiration, item.CausalBarrier, now), stamp, now)
+		outcomes[i] = effect.putOutcome()
+		if effect == supersededWrite {
+			continue
+		}
+		if len(denied) != 0 {
+			if err := slots.checkLifecycle(ctx, view, item, now, denied[i]); err != nil {
+				if errors.Is(err, ErrLifecycleEffectDenied) {
+					return nil, nil, err
+				}
+				return nil, nil, c.onlineStorageError(ctx, err)
 			}
 		}
-		op := putWriteAt(item.Expiration, item.CausalBarrier, now)
-		plan, outcome, err := c.planSettledEdgePutLocked(ctx, view, key, c.edges.bucket(key.Tail, key.Head), item, stamp, op, now, localAdmission)
-		if err != nil || outcome == 0 {
-			return nil, nil, err
+		if endpointProofs != nil && owner.protectedEndpoints == nil {
+			owner.protectedEndpoints = &[2]storedEdgeEndpointBefore{endpointProofs[item.Tail], endpointProofs[item.Head]}
 		}
-		outcomes[i] = outcome
-		if plan.reader != nil {
-			if local && !plan.reader.reset.before.state().hasEdgeCausalIdentity() {
-				growth++
+		if effect == installPayload && item.NoEndpointCreation && owner.protectedEndpoints == nil {
+			proof, err := c.readStoredPutEndpoints(ctx, view, key, now, local || !c.retainDanglingEdgeHistory)
+			if errors.Is(err, ErrEdgeEndpointNotLive) {
+				return nil, nil, nil
 			}
-			plans = append(plans, plan)
+			if err != nil {
+				return nil, nil, err
+			}
+			owner.protectedEndpoints = proof
 		}
+		if err := slots.apply(ctx, view, item, stamp, effect); err != nil {
+			return nil, nil, c.onlineStorageError(ctx, err)
+		}
+	}
+	plans := make([]plannedStoredEdgeReset[S, T], 0, len(order))
+	growth := 0
+	for _, key := range order {
+		slots := byKey[key]
+		if !slots.changed {
+			continue
+		}
+		owner := slots.owner
+		if local && !owner.before.state().hasEdgeCausalIdentity() {
+			growth++
+		}
+		plan, err := slots.finish(ctx, view, key)
+		if err != nil {
+			return nil, nil, c.onlineStorageError(ctx, err)
+		}
+		plans = append(plans, plan)
 	}
 	if err := c.checkEdgeCausalGrowthLocked(growth); err != nil {
 		return nil, nil, err
@@ -157,9 +216,113 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	return plans, outcomes, nil
 }
 
+func (c *GraphCache[S, T]) readStoredEdgePutSlotsLocked(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], stamp hlc.Timestamp, now time.Time,
+) (*storedEdgePutSlots[S, T], error) {
+	bucket := c.edges.bucket(key.Tail, key.Head)
+	before, err := c.readSettledEdgePutPreimageLocked(ctx, view, key, bucket)
+	if err != nil {
+		return nil, err
+	}
+	owner := &StoredEdgeResetOwner[S, T]{
+		cache: c, store: c.storage, key: graphstore.EdgeKey[S](key), lineage: view.Lineage(),
+		certifiedTopology: true, unprojected: bucket == nil && before.present,
+		reelideAfterAck: bucket == nil && c.usesSettledUnprojectedEdgeHeadersLocked(),
+		effect:          storedEdgeResetEffect{dropThrough: stamp, pruneThrough: now},
+	}
+	owner.before.edgeCausalPreimage = before
+	if before.present {
+		owner.before.reset.row, owner.before.reset.present, err = c.storage.rows.GetSource(view.Snapshot, view.Generation, owner.key, graphstore.SourceID{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	owner.after = owner.before
+	return &storedEdgePutSlots[S, T]{owner: owner, bucket: bucket}, nil
+}
+
+func (s *storedEdgePutSlots[S, T]) checkLifecycle(ctx context.Context, view *graphstore.ReadView, item EdgeItem[S], now time.Time, denied bool) error {
+	if denied {
+		if !s.checkedLifetime && s.owner.before.present {
+			old, err := s.owner.store.rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, s.owner.key, s.owner.before.header, now)
+			if err != nil {
+				return err
+			}
+			s.lifetime = lifetimeBefore{expiration: old.Expiration(), live: old.Count != 0}
+		}
+		if lifecycleReduction(s.lifetime, item.Expiration, now) {
+			return ErrLifecycleEffectDenied
+		}
+	}
+	s.checkedLifetime = true
+	s.lifetime = lifetimeBefore{expiration: item.Expiration, live: edgeItemLiveAt(item, now)}
+	return nil
+}
+
+func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.ReadView, item EdgeItem[S], stamp hlc.Timestamp, effect causalEffect) error {
+	owner := s.owner
+	after := &owner.after
+	after.tombstone = tombstoneEntry{}
+	if effect == installPayload {
+		after.present = true
+		after.header.HLC = stamp
+		after.barrier = hlc.Timestamp{}
+		after.reset = storedResetSource{
+			row: graphstore.Source{HLC: stamp, Weight: item.Weight, Expiration: item.Expiration}, present: true,
+		}
+	} else {
+		if !s.checkedSuffix && owner.before.present {
+			for source, err := range owner.store.rows.Sources(ctx, view.Snapshot, view.Generation, owner.key) {
+				if err != nil {
+					return err
+				}
+				if owner.effect.keeps(source.ID, source.Source) {
+					s.hasSuffix = true
+					break
+				}
+			}
+		}
+		s.checkedSuffix = true
+		after.barrier = stamp
+		after.reset = storedResetSource{}
+		after.present = s.hasSuffix
+		if after.present {
+			after.header.HLC = stamp
+		} else {
+			after.header = graphstore.Edge{}
+		}
+	}
+	s.changed = true
+	return ctx.Err()
+}
+
+func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) (plannedStoredEdgeReset[S, T], error) {
+	owner := s.owner
+	owner.effect.header = owner.after.header
+	owner.effect.replacement = owner.after.reset
+	owner.effect.requiresSurvivingSource = owner.after.present && !owner.after.reset.present
+	owner.effect.removeHeader = !owner.after.present
+	reader := &pendingStoredEdgeReader[S, T]{
+		base:       &storedEdgeReader[S, T]{store: owner.store, key: owner.key},
+		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
+		header: owner.before.header, appliedAt: owner.effect.pruneThrough,
+		reset: owner, resetPending: true, reelideAfterAck: owner.reelideAfterAck,
+	}
+	var summary graph.EdgeSummary
+	if owner.after.present {
+		err := reader.walkReset(ctx, view, owner.before.header, owner.before.present, func(id graphstore.SourceID, source graphstore.Source) error {
+			summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))
+			return nil
+		})
+		if err != nil {
+			return plannedStoredEdgeReset[S, T]{}, err
+		}
+	}
+	return plannedStoredEdgeReset[S, T]{key: key, bucket: s.bucket, reader: reader, summary: summary}, nil
+}
+
 func (c *GraphCache[S, T]) planSettledEdgePutLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], bucket *weight, item EdgeItem[S], stamp hlc.Timestamp, op causalWrite, now time.Time,
-	local *localStoredEdgePutAdmission,
 ) (plannedStoredEdgeReset[S, T], PutOutcome, error) {
 	var plan plannedStoredEdgeReset[S, T]
 	before, err := c.readSettledEdgePutPreimageLocked(ctx, view, key, bucket)
@@ -176,36 +339,22 @@ func (c *GraphCache[S, T]) planSettledEdgePutLocked(
 	if effect == supersededWrite {
 		return plan, effect.putOutcome(), nil
 	}
-	if local == nil && !before.header.HLC.Less(stamp) {
+	if !before.header.HLC.Less(stamp) {
 		return plan, 0, nil // Equal peer resets retain their existing replay rules.
 	}
 
 	var endpoints *[2]storedEdgeEndpointBefore
-	if local != nil {
-		endpoints = local.endpoints
-	}
-	if op == resetWrite && endpoints == nil {
-		// Protected replay may keep a dangling Source. A local reset
-		// owns no implicit Vertex writes.
-		requireLive := local != nil || !item.NoEndpointCreation || !c.retainDanglingEdgeHistory
+	if op == resetWrite {
+		requireLive := !item.NoEndpointCreation || !c.retainDanglingEdgeHistory
 		endpoints, err = c.readStoredPutEndpoints(ctx, view, key, now, requireLive)
 		if errors.Is(err, ErrEdgeEndpointNotLive) {
-			return plan, 0, nil // Implicit Vertex writes use the ordinary Put owner.
+			return plan, 0, nil
 		}
 		if err != nil {
 			return plan, 0, err
 		}
 	}
 	physical := graphstore.EdgeKey[S](key)
-	if local != nil && local.denyReduction {
-		old, err := c.storage.rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, physical, before.header, now)
-		if err != nil {
-			return plan, 0, c.onlineStorageError(ctx, err)
-		}
-		if lifecycleReduction(lifetimeBefore{expiration: old.Expiration(), live: old.Count != 0}, item.Expiration, now) {
-			return plan, 0, ErrLifecycleEffectDenied
-		}
-	}
 
 	reset := storedReset{dropThrough: stamp, watermark: stamp}
 	if op == resetWrite {
@@ -233,15 +382,15 @@ func (c *GraphCache[S, T]) planSettledEdgePutLocked(
 func (c *GraphCache[S, T]) readSettledEdgePutPreimageLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], bucket *weight,
 ) (edgeCausalPreimage, error) {
-	if bucket == nil {
+	if bucket == nil && c.usesSettledUnprojectedEdgeHeadersLocked() {
 		header, present, err := c.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
-		if err != nil || !present {
+		if err != nil {
 			return edgeCausalPreimage{}, err
 		}
-		return readStoredEdgeCausalFloors(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), header, true)
+		return readStoredEdgeCausalFloors(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), header, present)
 	}
 	applied := c.appliedEdgeHeaderLocked(key, bucket)
-	if applied.kind != appliedEdgeCold || !c.storage.ownsEdgeReaders(c.edges) {
+	if applied.kind != appliedEdgeUnprojected && (applied.kind != appliedEdgeCold || !c.storage.ownsEdgeReaders(c.edges)) {
 		return edgeCausalPreimage{}, errStoredEdgeAddNeedsOwner
 	}
 	before, err := c.readSettledEdgeWritePreimageLocked(ctx, view, key)
@@ -251,7 +400,7 @@ func (c *GraphCache[S, T]) readSettledEdgePutPreimageLocked(
 	if err := before.requireCompleteProjection(applied); err != nil {
 		return before, err
 	}
-	return before, checkStoredEdgeTopology(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), true)
+	return before, checkStoredEdgeTopology(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), before.present)
 }
 
 func (c *GraphCache[S, T]) readStoredPutEndpoints(

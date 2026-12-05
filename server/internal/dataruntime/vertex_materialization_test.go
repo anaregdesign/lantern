@@ -247,8 +247,11 @@ func TestVertexPageMaterializationCountsOnlyRetainedRows(t *testing.T) {
 	var want = []uint64{base}
 	retained := base
 	for i, key := range keys {
+		// The graph tuple has a 10-byte header and a 2-byte terminator.
+		keyWork := vertexRangeKeyWork(12 + len(key))
+		want = append(want, retained+keyWork, retained+keyWork)
 		shell := base + uint64(len(key))
-		scratch := vertexFetchFactor * (uint64(len(key)) + sizes[i])
+		scratch := keyWork + vertexFetchFactor*(uint64(len(key))+sizes[i])
 		if i == 0 || i == 2 {
 			retained += shell + vertexRetainedFactor*sizes[i]
 		} else {
@@ -360,7 +363,7 @@ func TestVertexPageMaterializationValidatesDiscardedAttachments(t *testing.T) {
 			}, requestbudget.ResponseWorkspace{
 				Reserve: func(uint64) error {
 					calls++
-					if calls == 3 { // response shell, first row, then the second header
+					if calls == 7 { // response shell, then two keys and one attachment per row
 						return refused
 					}
 					return nil

@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -323,6 +324,94 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 type searchJournalPublication struct {
 	digest [32]byte
 	keys   []string
+}
+
+func TestTarpSearchJournalsStagedImplicitPutEndpointsDuringSidecarOutage(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	config := tarpSearchStartup{
+		corpus: "test", fingerprint: "implicit-put/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, config); err != nil {
+		t.Fatal(err)
+	}
+	runtime.tarp.diskAdmission = true
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	before, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := derived.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer := runtime.tarp.stage
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snapshot *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], staged graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if _, ok := staged.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
+			return errors.New("ordinary Edge Put did not stage endpoint postimages")
+		}
+		return writer(ctx, gen, snapshot, batch, keys, staged)
+	}
+	defer func() { runtime.tarp.stage = writer }()
+	expiresAt := timestamppb.New(time.Now().Add(45 * time.Minute))
+	public := executor.Public()
+	got, err := public.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "a", Head: "b", Weight: 3, Expiration: expiresAt},
+		{Tail: "a", Head: "b", Weight: 4, Expiration: timestamppb.New(time.Unix(1, 0))},
+	}})
+	want := []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_EXPIRED}
+	if err != nil || !slices.Equal(got.GetOutcomes(), want) {
+		t.Fatalf("staged ordered Put = %v, %v", got, err)
+	}
+	if result, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("accepted barrier left an Edge = %v, %v", result, err)
+	}
+	for _, key := range []string{"a", "b"} {
+		result, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || result.GetVertex().GetKey() != key {
+			t.Fatalf("first live Put's Vertex %q = %v, %v", key, result, err)
+		}
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		after, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		witness, err := runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || witness.LocalSeq != 1 {
+			t.Fatalf("ordered Put relay = %+v, %v", witness, err)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			return err
+		}
+		for _, key := range []string{"data:a", "data:b"} {
+			row, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || !found || !row.Expiration.Equal(expiresAt.AsTime()) {
+				t.Fatalf("first live Put's selected Vertex %q = %+v, %t, %v", key, row, found, err)
+			}
+		}
+		checkSearchJournalPublications(t, view, before, after, searchJournalPublication{digest: witness.Digest, keys: []string{"data:a", "data:b"}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cut, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || cut != before {
+		t.Fatalf("old pin changed its Search journal = %+v, %v", cut, err)
+	}
 }
 
 func checkSearchJournalPublications(t *testing.T, view *graphstore.ReadView, before, after tarpSearchCut, want ...searchJournalPublication) {

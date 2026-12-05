@@ -76,23 +76,88 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 			if !edit.promoted {
 				continue
 			}
-			bucket := appendBucket.plan.after
-			bucket.changes = make(sourceChanges, len(appendBucket.sources))
-			for _, row := range appendBucket.sources {
-				bucket.changes[row.ID] = sourceChange{source: row.Source}
-			}
-			bucket.reader = &pendingStoredEdgeReader[S, T]{
-				base:       &storedEdgeReader[S, T]{store: c.storage, key: graphstore.EdgeKey[S](key)},
-				generation: appendPlan.generation, lineage: appendPlan.lineage, revision: appendPlan.revision,
-				header: appendBucket.header, appliedAt: now, sources: appendBucket.sources, pruneExpired: appendBucket.pruneExpired,
-				ordinaryEdit: &ordinaryStoredAppendEdit{changes: bucket.changes},
-			}
-			edit.projectedBucket = bucket
+			edit.projectedBucket = c.prepareOrdinaryAppendBucket(appendPlan, appendBucket)
 			owner.causal[key] = edit
 		}
 		return ctx.Err()
 	})
 	return handled, err
+}
+
+func (c *GraphCache[S, T]) prepareOrdinaryAppendBucket(plan *storedEdgeAppend[S], appendBucket *storedEdgeAppendBucket[S]) *weight {
+	bucket := appendBucket.plan.after
+	bucket.changes = make(sourceChanges, len(appendBucket.sources))
+	for _, row := range appendBucket.sources {
+		bucket.changes[row.ID] = sourceChange{source: row.Source}
+	}
+	bucket.reader = &pendingStoredEdgeReader[S, T]{
+		base:       &storedEdgeReader[S, T]{store: c.storage, key: graphstore.EdgeKey[S](appendBucket.plan.key)},
+		generation: plan.generation, lineage: plan.lineage, revision: plan.revision,
+		header: appendBucket.header, appliedAt: plan.appliedAt, sources: appendBucket.sources, pruneExpired: appendBucket.pruneExpired,
+		ordinaryEdit: &ordinaryStoredAppendEdit{changes: bucket.changes},
+	}
+	return bucket
+}
+
+func (s *stagedEdgeAdd[S, T]) planOrdinaryExistingAppend(ctx context.Context, items []EdgeItem[S], endpoints []S, stamp hlc.Timestamp, now time.Time) error {
+	c := s.cache
+	if !c.usesSettledUnprojectedEdgeHeadersLocked() || !c.appliedEdgeTombstoneWitness().Certified() {
+		return nil
+	}
+	for _, item := range items {
+		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+		if item.NoEndpointCreation || c.appliedEdgeHeaderLocked(key, c.edges.bucket(key.Tail, key.Head)).kind != appliedEdgeUnprojected {
+			return nil
+		}
+	}
+	if err := s.planStoredEdgeAppend(ctx, items, stamp, now, nil, nil, nil, false); err != nil {
+		return err
+	}
+	plan := s.storedAppend
+	if plan == nil {
+		return nil
+	}
+	for _, key := range endpoints {
+		if !plan.endpoints[key] {
+			s.storedAppend = nil
+			return nil
+		}
+	}
+	if len(plan.buckets) == 0 || len(plan.buckets) != len(plan.unprojected) || plan.writeDormantEndpoints {
+		s.storedAppend = nil
+	}
+	return nil
+}
+
+// RetainOrdinaryExistingAppend transfers a definitely rejected Source-only
+// stage into the same repair ownership used by the ordinary Append writer.
+// Its prepared buckets already carry the exact physical Source predecessors.
+// A successful transfer must be followed by Commit.
+func (tx *EdgeAddTransaction[S, T]) RetainOrdinaryExistingAppend() (EdgeAddStorageEffects[S], error) {
+	if tx == nil || tx.closed || !tx.ordinaryRecovery || !tx.stage.applied || tx.stage.storedAppend == nil {
+		return EdgeAddStorageEffects[S]{}, errStorageStageClosed
+	}
+	stage := tx.stage
+	c, plan := stage.cache, stage.storedAppend
+	owner := EdgeAppendsPreservingCausalFloors[S]()
+	owner.floorOwner = &edgeFloorPublication{}
+	owner.lineage = plan.lineage
+	owner.causal = make(map[EdgeKey[S]]appliedEdgeCausalEdit, len(plan.buckets))
+	for _, bucket := range plan.buckets {
+		owner.causal[bucket.plan.key] = appliedEdgeCausalEdit{
+			edgeCausalOverlay: edgeCausalOverlay{before: bucket.floorCut},
+			settled:           true, promoted: true, settleProjection: true,
+			projectedBucket: c.prepareOrdinaryAppendBucket(plan, bucket),
+		}
+	}
+	if err := c.installEdgeWritePromotionsLocked(&owner); err != nil {
+		return EdgeAddStorageEffects[S]{}, err
+	}
+	for key, edit := range owner.causal {
+		c.recordAppliedEdgeCausalEditLocked(key, &owner, edit.before)
+	}
+	tx.ordinaryRecovery = false
+	return EdgeAddStorageEffects[S]{Floors: owner}, nil
 }
 
 // A cold ordinary journal owns the original Source predecessors. An

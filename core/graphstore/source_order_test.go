@@ -209,6 +209,64 @@ func TestEdgeSourcesReclaimableStopsAtVerifiedLiveExplicitSource(t *testing.T) {
 	}
 }
 
+func TestEdgeSourcesReclaimableRejectsUnindexedPrimaryAfterBoundedProbe(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	entry := EdgeEntry[string]{Key: EdgeKey[string]{Tail: "tail", Head: "head"}, Edge: Edge{LastOrdinal: 2 * expiryChunkRows}}
+	hiddenID := SourceID{ContribID: [24]byte{1}}
+	hiddenSource := Source{Weight: 3, HLC: hlc.Timestamp{WallNs: 2}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		if err := rows.PutEdge(w, gen, entry.Key, entry.Edge); err != nil {
+			return err
+		}
+		for i := uint64(1); i <= entry.Edge.LastOrdinal; i++ {
+			id := SourceID{Ordinal: i}
+			source := Source{Weight: 2*float32(i%2) - 1}
+			if err := rows.ReplaceSource(w, gen, entry.Key, id, nil, &source); err != nil {
+				return err
+			}
+		}
+		// The omitted explicit Source must keep the bucket live. The ready
+		// marker still exists, so retirement needs positive coverage.
+		return errors.Join(rows.PutSource(w, gen, entry.Key, hiddenID, hiddenSource), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := db.CommittedRevision()
+	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		reclaim, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, w)
+		if err != nil || reclaim || !deferred {
+			t.Fatalf("bounded retirement = %t/%t/%v, want deferred", reclaim, deferred, err)
+		}
+		reclaim, err = rows.EdgeSourcesReclaimable(ctx, snap, gen, entry, now, true)
+		if err != nil || !reclaim {
+			return err
+		}
+		return rows.DeleteSources(ctx, snap, w, gen, entry.Key)
+	})
+	if !errors.Is(err, ErrInvalidRow) || db.CommittedRevision() != before {
+		t.Fatalf("incomplete fold allowed retirement: %v at revision %d, want %d", err, db.CommittedRevision(), before)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		got, found, err := rows.GetSource(view.Snapshot, view.Generation, entry.Key, hiddenID)
+		if err != nil || !found || !got.Equal(hiddenSource) {
+			t.Fatalf("unindexed Source was lost: %+v/%t/%v", got, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

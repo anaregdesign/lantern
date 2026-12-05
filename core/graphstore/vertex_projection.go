@@ -45,8 +45,8 @@ func encodeVertexHeader(attachment []byte) ([]byte, error) {
 }
 
 func parseVertexHeader(data []byte) (VertexHeader, error) {
-	if len(data) != vertexHeaderSize {
-		return VertexHeader{}, fmt.Errorf("%w: invalid Vertex header size", ErrInvalidRow)
+	if err := checkVertexHeaderSize(int64(len(data))); err != nil {
+		return VertexHeader{}, err
 	}
 	expiration, ts, err := rowcodec.ParseMetadata(data)
 	if err != nil {
@@ -57,25 +57,20 @@ func parseVertexHeader(data []byte) (VertexHeader, error) {
 	return result, nil
 }
 
+func checkVertexHeaderSize(bytes int64) error {
+	if bytes != vertexHeaderSize {
+		return fmt.Errorf("%w: invalid Vertex header size", ErrInvalidRow)
+	}
+	return nil
+}
+
 // GetVertexHeader checks the header and exact attachment key on one snapshot.
 // The index proof does not load or verify the attachment's DATA bytes. A full
 // read validates those bytes against the header before decoding them.
 func (r *Rows[K, V]) GetVertexHeader(ctx context.Context, snap *tarp.Snapshot, gen uint64, key K) (VertexHeader, bool, error) {
-	headerKey, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, key)
+	header, found, err := r.readVertexHeader(ctx, snap, gen, key, nil)
 	if err != nil {
 		return VertexHeader{}, false, err
-	}
-	var header VertexHeader
-	data, err := snap.GetContext(ctx, headerKey)
-	found := !errors.Is(err, tarp.ErrNotFound)
-	if found {
-		if err != nil {
-			return VertexHeader{}, false, err
-		}
-		header, err = parseVertexHeader(data)
-		if err != nil {
-			return VertexHeader{}, false, err
-		}
 	}
 	attachmentKey, err := r.vertexKey(gen, rowcodec.VertexFamily, key)
 	if err != nil {
@@ -99,16 +94,27 @@ func (r *Rows[K, V]) GetVertexMetadata(snap *tarp.Snapshot, gen uint64, key K) (
 }
 
 func (r *Rows[K, V]) readVertexMetadata(snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexMetadata, bool, error) {
-	header, found, err := r.readVertexHeader(snap, gen, key, charge)
+	header, found, err := r.readVertexHeader(context.Background(), snap, gen, key, charge)
 	return header.Metadata, found, err
 }
 
-func (r *Rows[K, V]) readVertexHeader(snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexHeader, bool, error) {
+func (r *Rows[K, V]) readVertexHeader(ctx context.Context, snap *tarp.Snapshot, gen uint64, key K, charge func(int) error) (VertexHeader, bool, error) {
 	physical, err := r.vertexKey(gen, rowcodec.VertexMetadataFamily, key)
 	if err != nil {
 		return VertexHeader{}, false, err
 	}
-	return rowcodec.ReadCharged(snap, physical, parseVertexHeader, charge)
+	if charge != nil {
+		return rowcodec.ReadCharged(ctx, snap, physical, parseVertexHeader, charge)
+	}
+	data, err := snap.GetContextWithAdmission(ctx, physical, checkVertexHeaderSize)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return VertexHeader{}, false, nil
+	}
+	if err != nil {
+		return VertexHeader{}, false, err
+	}
+	header, err := parseVertexHeader(data)
+	return header, err == nil, err
 }
 
 func parseVertexProjection(data []byte) (time.Time, hlc.Timestamp, error) {
@@ -145,16 +151,20 @@ func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int)
 	return parseVertexHeader(header.Value)
 }
 
-// ScanRange reads DATA directly. Use the ordered key iterator and the same
-// snapshot's cached point reads for this narrow, repeatedly accessed family.
-func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool) iter.Seq2[tarp.Entry, error] {
+// projectedEntries walks keys before fetching their narrow headers on the
+// same cut. A budgeted caller admits the key before either is materialized.
+func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admitKey func(int) error, verifyData bool) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
-		for k, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper, scanOptions(reverse)...) {
+		read := snap.GetContextWithAdmission
+		if verifyData {
+			read = snap.GetDataWithAdmission
+		}
+		for k, err := range vertexKeysInBounds(ctx, snap, bounds, reverse, admitKey) {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
 			}
-			value, err := snap.Get(k)
+			value, err := read(ctx, k, checkVertexHeaderSize)
 			if err != nil {
 				if errors.Is(err, tarp.ErrNotFound) {
 					err = fmt.Errorf("%w: missing indexed vertex metadata", ErrInvalidRow)
@@ -167,6 +177,14 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 			}
 		}
 	}
+}
+
+func vertexKeysInBounds(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
+	options := scanOptions(reverse)
+	if admit != nil {
+		return snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit, options...)
+	}
+	return snap.KeysRange(ctx, bounds.lower, bounds.upper, options...)
 }
 
 // VerifiedVertexBytes checks the ordered headers and attachments, yielding
@@ -207,13 +225,13 @@ func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *ta
 			}
 		}
 		return prefixBounds(prefix), nil
-	}, nil)
+	}, nil, nil)
 }
 
 // Pair ordered keys from each family on the same snapshot. Keeping the header
 // as the pulled iterator avoids holding two large payloads while advancing it.
 func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
-	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), charge func(K, VertexHeader) error,
+	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), charge func(K, VertexHeader, int) error, admitKey func(int) error,
 ) iter.Seq2[verifiedVertexRecord[K], error] {
 	return func(yield func(verifiedVertexRecord[K], error) bool) {
 		var zero verifiedVertexRecord[K]
@@ -238,19 +256,20 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 			return
 		}
 		options := scanOptions(reverse)
-		metadataRows := r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper, options...), includes)
-		next, stop := iter.Pull2(metadataRows)
-		defer stop()
+		headers := snap.ScanRange(ctx, metadata.lower, metadata.upper, options...)
 		attachments := snap.ScanRange(ctx, vertices.lower, vertices.upper, options...)
 		if charge != nil {
+			headers = projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
 			attachments = func(yield func(tarp.Entry, error) bool) {
-				for key, err := range snap.KeysRange(ctx, vertices.lower, vertices.upper, options...) {
+				for key, err := range vertexKeysInBounds(ctx, snap, vertices, reverse, admitKey) {
 					if !yield(tarp.Entry{Key: key}, err) || err != nil {
 						return
 					}
 				}
 			}
 		}
+		next, stop := iter.Pull2(r.filterVertexRecords(headers, includes))
+		defer stop()
 		for row, err := range attachments {
 			if err != nil {
 				yield(zero, err)
@@ -279,11 +298,11 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 				return
 			}
 			if charge != nil {
-				if err := charge(k, header); err != nil {
+				if err := charge(k, header, len(row.Key)); err != nil {
 					yield(zero, err)
 					return
 				}
-				row.Value, err = scanVertexAttachment(ctx, snap, row.Key)
+				row.Value, err = readAdmittedVertexAttachment(ctx, snap, row.Key, header.PayloadBytes)
 				if err != nil {
 					yield(zero, err)
 					return
@@ -308,14 +327,20 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 	}
 }
 
-// Read the one admitted key through the same authoritative DATA scan as an
-// uncharged range. A cached point value is insufficient for this validation.
-func scanVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key []byte) ([]byte, error) {
-	upper := append(bytes.Clone(key), 0)
-	for row, err := range snap.ScanRange(ctx, key, upper) {
-		return row.Value, err
+// A charged range validates the actual DATA record just like an uncharged
+// range. Reject an indexed width beyond the header's exact admitted width
+// before allocating the raw record.
+func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key []byte, payloadBytes uint64) ([]byte, error) {
+	value, err := snap.GetDataWithAdmission(ctx, key, func(bytes int64) error {
+		if bytes < rowcodec.MetadataSize || uint64(bytes-rowcodec.MetadataSize) != payloadBytes {
+			return fmt.Errorf("%w: indexed Vertex attachment size differs from its header", ErrInvalidRow)
+		}
+		return nil
+	})
+	if errors.Is(err, tarp.ErrNotFound) {
+		return nil, fmt.Errorf("%w: missing indexed Vertex attachment", ErrInvalidRow)
 	}
-	return nil, fmt.Errorf("%w: missing indexed Vertex attachment", ErrInvalidRow)
+	return value, err
 }
 
 func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], includes func(K) bool) iter.Seq2[tarp.Entry, error] {

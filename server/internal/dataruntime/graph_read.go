@@ -320,14 +320,23 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 	for interval := range r.scope.RangesFrom(prefix, graphcache.RangeCursor{Key: after}, false, reverse) {
 		rows := r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now)
 		var refused error
-		if !keysOnly && r.vertexMaterialization != nil {
+		if keysOnly && r.projectedPage != nil {
+			rows = r.rows.LiveVertexKeyRangeWithReadAdmission(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, r.now,
+				func(encodedBytes int) error {
+					refused = r.projectedPage.reserveVertexKeyWork(encodedBytes)
+					return refused
+				})
+		} else if !keysOnly && r.vertexMaterialization != nil {
 			rows = r.rows.LiveVertexRangeWithReadCharge(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, r.now,
-				func(key string, header graphstore.VertexHeader) error {
+				func(encodedBytes int) error {
+					refused = r.vertexMaterialization.reserveRangeKeyWork(encodedBytes)
+					return refused
+				}, func(key string, header graphstore.VertexHeader, encodedBytes int) error {
 					keep := n < limit && cache.IsLiveAt(header.Metadata.Expiration, r.now)
 					// An implicit Vertex uses this ordered key directly in
 					// the response because its attachment has no identity.
 					shell := vertexPositionBytes + uint64(len(key))
-					refused = r.vertexMaterialization.reserveAttachment(key, header, keep, shell)
+					refused = r.vertexMaterialization.reserveAttachment(key, header, keep, shell, vertexRangeKeyWork(encodedBytes))
 					return refused
 				})
 		}

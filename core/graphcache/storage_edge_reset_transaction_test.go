@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -131,6 +132,17 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 				tx := begin()
 				defer tx.Abort()
 				before := db.CommittedRevision()
+				assertTransactionPanics(t, tx.Commit)
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				if err := tx.StoreRows(canceled, rows, old.Snapshot, nil, old.Generation, StorageKeys[string]{}); !errors.Is(err, context.Canceled) {
+					t.Fatalf("an already canceled writer = %v", err)
+				}
+				decisions := tx.Result()
+				decisions[0] = PutOutcomeSuperseded
+				if !slices.Equal(tx.Result(), []PutOutcome{outcome}) {
+					t.Fatal("the returned decisions changed the original transaction")
+				}
 				refusal := errors.New("refuse prepared Reset")
 				for range 2 {
 					if err := write(tx, refusal); !errors.Is(err, refusal) || db.CommittedRevision() != before {
@@ -138,6 +150,11 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 					}
 				}
 				checkUnapplied()
+				tx.Abort()
+				if err := tx.StoreRows(ctx, rows, old.Snapshot, nil, old.Generation, StorageKeys[string]{}); !errors.Is(err, errStorageStageClosed) {
+					t.Fatalf("aborted writer = %v", err)
+				}
+				assertTransactionPanics(t, func() { tx.RetainForRepair() })
 			}()
 			func() {
 				tx := begin()
@@ -150,6 +167,37 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 				}
 				checkUnapplied()
 			}()
+			if name == "Receipt" {
+				func() {
+					tx := begin()
+					defer tx.Abort()
+					original := graphstore.Source{HLC: oldStamp, Weight: 3}
+					foreign := graphstore.Source{HLC: oldStamp, Weight: 18}
+					change := func(from, to graphstore.Source, corrupt bool) {
+						t.Helper()
+						if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+							if corrupt {
+								w = corruptEdgeResetSourceWriter{w}
+							}
+							return rows.ReplaceSource(w, g, key, graphstore.SourceID{}, &from, &to)
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					change(original, foreign, false)
+					before := db.CommittedRevision()
+					if err := write(tx, nil); !errors.Is(err, ErrStoredEdgeResetPreimage) || db.CommittedRevision() != before {
+						t.Fatalf("different Source at the original HLC advanced the cut: %v", err)
+					}
+					change(foreign, original, true)
+					before = db.CommittedRevision()
+					if err := write(tx, nil); !errors.Is(err, graphstore.ErrInvalidRow) || errors.Is(err, ErrStoredEdgeResetPreimage) || db.CommittedRevision() != before {
+						t.Fatalf("malformed Source must surface a storage failure: %v", err)
+					}
+					checkUnapplied()
+					change(original, original, false)
+				}()
+			}
 			func() {
 				tx := begin()
 				defer tx.Abort()
@@ -184,5 +232,254 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 				t.Fatalf("old pin observed a new Reset: %+v/%t/%v", source, found, err)
 			}
 		})
+	}
+}
+
+// A same-HLC ReplaceSource writes only the Source payload.
+type corruptEdgeResetSourceWriter struct{ graphstore.Writer }
+
+func (w corruptEdgeResetSourceWriter) Put(key, _ []byte) { w.Writer.Put(key, nil) }
+
+func TestEdgeResetTransactionRequiresOriginalCut(t *testing.T) {
+	ctx := t.Context()
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	id := graphstore.SourceID{ContribID: ContribID{7}}
+	named := graphstore.Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 11}
+	c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], g uint64, w graphstore.Writer, edge graphstore.EdgeKey[string]) error {
+		return errors.Join(rows.ReplaceSource(w, g, edge, id, nil, &named), rows.MarkSourceOrder(w, g))
+	})
+	if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx),
+		c.CertifyStorageVertexTombstones(ctx), c.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		prepareTestUnprojectedEdges(t, c, view, EdgeKey[string](key))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	begin := func(barrier bool) *EdgeResetTransaction[string, string] {
+		t.Helper()
+		item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: 5, CausalBarrier: barrier, NoEndpointCreation: true}
+		tx, err := c.BeginStoredPeerEdgePuts(ctx, []EdgeItem[string]{item}, hlc.Timestamp{WallNs: 2})
+		if err != nil || tx == nil || len(tx.owners) != 1 {
+			t.Fatalf("prepare Reset, barrier=%t: %v/%v", barrier, tx, err)
+		}
+		return tx
+	}
+	write := func(writer StorageRowWriter[string, string]) (graphstore.EdgeTombstoneWitness, error) {
+		witnesses, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return writer.StoreRows(ctx, rows, snap, w, g, StorageKeys[string]{})
+		}, nil, c.AppliedTombstoneWitnesses())
+		return witnesses.Edge, err
+	}
+
+	func() {
+		tx := begin(true)
+		defer tx.Abort()
+		if tx.owners[0].effect.removeHeader {
+			t.Fatal("the planned barrier must preserve the newer Source")
+		}
+		editNamed := func(before, after *graphstore.Source) {
+			t.Helper()
+			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return rows.ReplaceSource(w, g, key, id, before, after)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		editNamed(&named, nil)
+		before := db.CommittedRevision()
+		if _, err := write(tx); !errors.Is(err, ErrStoredEdgeResetPreimage) || db.CommittedRevision() != before {
+			t.Fatalf("the barrier accepted a cut missing its required survivor: %v", err)
+		}
+		editNamed(nil, &named)
+	}()
+
+	tx := begin(false)
+	defer tx.Abort()
+	previous := c.AppliedTombstoneWitnesses().Edge
+	if _, err := write(tx); err != nil {
+		t.Fatal(err)
+	}
+	selected := db.CommittedRevision()
+	if _, err := write(tx); !errors.Is(err, ErrStoredEdgeResetPreimage) || db.CommittedRevision() != selected {
+		t.Fatalf("a fresh writer accepted its own selected postimage: %v", err)
+	}
+	owners := tx.RetainForRepair()
+	tx.Commit()
+	published, err := write(owners)
+	if err != nil {
+		t.Fatalf("exact repair rejected its original selected postimage: %v", err)
+	}
+	if err := c.StorageRetainedEdgeResetsPublished(previous, published, owners); err != nil {
+		t.Fatal(err)
+	}
+	if got, found := c.GetWeight(key.Tail, key.Head); !found || got != 16 || c.StorageError() != nil {
+		t.Fatalf("expected one replacement and one surviving Source, got %g/%t/%v", got, found, c.StorageError())
+	}
+}
+
+func TestEdgeResetTransactionFoldsOrderedSlotsOverSelectedRows(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	stamp := func(n int64) hlc.Timestamp { return hlc.Timestamp{WallNs: n} }
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := func(head string) graphstore.EdgeKey[string] {
+		return graphstore.EdgeKey[string]{Tail: "tail", Head: head}
+	}
+	withoutSuffix, withSuffix := edge("recreate"), edge("retain")
+	created, floorOnly, blocked := edge("new"), edge("terminal"), edge("blocked")
+	newer := [2]graphstore.SourceID{{ContribID: ContribID{1}}, {ContribID: ContribID{2}}}
+	tombstone := func(key graphstore.EdgeKey[string]) graphstore.FloorKey[string] {
+		return graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{"tail", withoutSuffix.Head, withSuffix.Head, created.Head, floorOnly.Head, blocked.Head} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		for _, key := range []graphstore.EdgeKey[string]{withoutSuffix, withSuffix} {
+			if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp(5), LastOrdinal: 17}, graphstore.Source{HLC: stamp(5), Weight: 9}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.ReplaceSource(w, gen, withSuffix, newer[0], nil, &graphstore.Source{HLC: stamp(6), Weight: 1e20}),
+			rows.ReplaceSource(w, gen, withSuffix, newer[1], nil, &graphstore.Source{HLC: stamp(7), Weight: -1e20}),
+			rows.PutFloor(w, gen, tombstone(floorOnly), graphstore.Floor{HLC: stamp(4), Expiration: now.Add(time.Hour)}),
+			rows.PutFloor(w, gen, tombstone(blocked), graphstore.Floor{HLC: stamp(8), Expiration: now.Add(2 * time.Hour)}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	c := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	item := func(key graphstore.EdgeKey[string], weight float32) EdgeItem[string] {
+		return EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: weight, NoEndpointCreation: true}
+	}
+	barrier := func(key graphstore.EdgeKey[string]) EdgeItem[string] {
+		out := item(key, 0)
+		out.CausalBarrier = true
+		return out
+	}
+	expired := item(floorOnly, 5)
+	expired.Expiration = now
+	finiteCreation := item(created, 4)
+	finiteCreation.Expiration = now.Add(15 * time.Minute)
+	items := []EdgeItem[string]{
+		item(withoutSuffix, 1), item(withSuffix, 1), barrier(withoutSuffix), item(created, 2), barrier(withSuffix),
+		item(blocked, 7), expired, item(withoutSuffix, 6), finiteCreation, item(withSuffix, 3),
+	}
+	want := []PutOutcome{
+		PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeExpired,
+		PutOutcomeSuperseded, PutOutcomeExpired, PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive, PutOutcomeAppliedAndLive,
+	}
+	tx, err := c.BeginStoredPeerEdgePuts(ctx, items, stamp(5))
+	if err != nil || tx == nil {
+		t.Fatalf("ordered stage = %v/%v", tx, err)
+	}
+	defer tx.Abort()
+	if got := tx.Result(); !slices.Equal(got, want) || len(tx.owners) != 4 {
+		t.Fatalf("ordered results = %v, owners = %d, want %v/4", got, len(tx.owners), want)
+	}
+	if c.storage.unprojectedEdgeCount != 2 || c.edges.count() != 0 {
+		t.Fatal("planning changed residency")
+	}
+
+	expected := c.AppliedTombstoneWitnesses()
+	refusal := errors.New("refuse ordered write")
+	if _, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		if err := tx.StoreRows(ctx, rows, snap, w, g, StorageKeys[string]{}); err != nil {
+			return err
+		}
+		return refusal
+	}, nil, expected); !errors.Is(err, refusal) {
+		t.Fatalf("first ordered write = %v", err)
+	}
+	owners := tx.RetainForRepair()
+	tx.Commit()
+	if c.storage.unprojectedEdgeCount != 0 || c.edges.count() != 3 || c.storage.detachedReset(floorOnly) != nil {
+		t.Fatal("a floor-only accepted Put created a temporary Edge projection")
+	}
+	if got, live := c.GetWeight(created.Tail, created.Head); !live || got != 4 {
+		t.Fatalf("retained creation weight = %v/%t", got, live)
+	}
+	createdBucket := c.edges.bucket(created.Tail, created.Head)
+	entries, _, ok := createdBucket.snapshotEntry(now, c.edges.edgeReader(created.Tail, created.Head).load)
+	if !ok || len(entries) != 1 || entries[0].Weight != 4 {
+		t.Fatalf("retained creation Sources = %+v/%t, storage fault %v", entries, ok, c.StorageError())
+	}
+	createdBucket.mu.Lock()
+	atDeadline, readErr := createdBucket.coldSummaryLocked(finiteCreation.Expiration, c.edges.edgeReader(created.Tail, created.Head).load)
+	createdBucket.mu.Unlock()
+	if readErr != nil || atDeadline.Count != 0 || c.StorageError() != nil {
+		t.Fatalf("expired retained creation = %+v/%v, storage fault %v", atDeadline, readErr, c.StorageError())
+	}
+	retained := c.edges.bucket(withSuffix.Tail, withSuffix.Head)
+	if retained == nil || retained.fold.Weight != 0 || retained.fold.Count != 3 {
+		t.Fatalf("canonical replacement-first fold = %+v, want a zero sum over three Sources", retained)
+	}
+
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return owners.StoreRows(ctx, rows, snap, w, g, StorageKeys[string]{})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, owners); err != nil {
+		t.Fatal(err)
+	}
+	if c.storage.unprojectedEdgeCount != 3 || c.edges.count() != 0 || c.StorageError() != nil {
+		t.Fatalf("final residency = %d/%d/%v", c.storage.unprojectedEdgeCount, c.edges.count(), c.StorageError())
+	}
+	if got, visible := c.GetWeight(withSuffix.Tail, withSuffix.Head); visible || got != 0 {
+		t.Fatalf("selected zero-sum Edge visibility = %v/%t", got, visible)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for i, key := range []graphstore.EdgeKey[string]{withoutSuffix, withSuffix, created} {
+			header, present, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+			wantOrdinal := []uint64{0, 17, 0}[i]
+			if err != nil || !present || header != (graphstore.Edge{HLC: stamp(5), LastOrdinal: wantOrdinal}) {
+				t.Fatalf("final Edge %v = %+v/%t/%v", key, header, present, err)
+			}
+			source, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{})
+			if err != nil || !present || source.Weight != []float32{6, 3, 4}[i] {
+				t.Fatalf("final replacement %v = %+v/%t/%v", key, source, present, err)
+			}
+		}
+		for i, key := range []graphstore.EdgeKey[string]{floorOnly, blocked} {
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+				return err
+			}
+			floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+			if err != nil || floors.Barrier != []hlc.Timestamp{stamp(5), {}}[i] || floors.Tombstone.HLC != []hlc.Timestamp{{}, stamp(8)}[i] {
+				t.Fatalf("final floors %v = %+v/%v", key, floors, err)
+			}
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, created); err != nil {
+		t.Fatalf("old pinned cut acquired creation: %v", err)
 	}
 }

@@ -543,6 +543,9 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	keepID, elapsedID := graphstore.SourceID{ContribID: ContribID{1}}, graphstore.SourceID{ContribID: ContribID{2}}
 	initial := graphstore.Edge{HLC: stamp(1), LastOrdinal: 17}
 	kept := graphstore.Source{HLC: stamp(8), Weight: 11}
+	keptFloorKey := EdgeContributionKey[string]{Tail: "tail", Head: "unchanged-floor", ContribID: ContribID{10}}
+	expiredFloorKey := EdgeContributionKey[string]{Tail: "tail", Head: "elapsed-floor", ContribID: ContribID{11}}
+	keptFloor := graphstore.Floor{HLC: stamp(5), Expiration: deadline}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for _, vertex := range []string{edited.Tail, edited.Head, removed.Head, untouched.Head, aging.Head} {
 			if err := rows.PutVertex(w, gen, vertex, graphstore.Vertex[string]{Value: vertex}); err != nil {
@@ -555,6 +558,11 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 			}
 		}
 		return errors.Join(
+			rows.PutVertex(w, gen, "elapsed-vertex", graphstore.Vertex[string]{Value: "prior", HLC: stamp(7), Expiration: expiry}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "elapsed-vertex"}, graphstore.Floor{HLC: stamp(6)}),
+			rows.PutVertex(w, gen, "live-vertex", graphstore.Vertex[string]{Value: "retained", HLC: stamp(3), Expiration: deadline}),
+			rows.PutFloor(w, gen, contributionDeleteFloor(keptFloorKey), keptFloor),
+			rows.PutFloor(w, gen, contributionDeleteFloor(expiredFloorKey), graphstore.Floor{HLC: stamp(6), Expiration: expiry}),
 			rows.ReplaceSource(w, gen, edited, graphstore.SourceID{ContribID: ContribID{3}}, nil, &graphstore.Source{HLC: stamp(5), Weight: 7}),
 			rows.ReplaceSource(w, gen, edited, elapsedID, nil, &graphstore.Source{HLC: stamp(9), Weight: 9, Expiration: expiry}),
 			rows.ReplaceSource(w, gen, edited, graphstore.SourceID{Ordinal: 12}, nil, &graphstore.Source{HLC: stamp(10), Weight: 19}),
@@ -583,14 +591,38 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx)); err != nil {
 		t.Fatal(err)
 	}
 	prepareTestUnprojectedEdges(t, graph, old, edited, removed, untouched, aging)
 	if err := graph.BeginStorageGraphSnapshotReplay(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		t.Fatalf("unqualified mutable replay = %v", err)
 	}
+	vertices := graph.vertices
+	retained := vertices.Count()
 	if err := graph.BeginStorageGraphSnapshotFloorReplay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if graph.vertices != vertices || graph.vertices.Count() != retained || retained >= graph.VertexCount() {
+		t.Fatal("Edge-only floor replay materialized its Vertex base")
+	}
+	if graph.edgeContributionTombstones.Len() != 0 || graph.contributionTombstoneCountLocked() != 2 {
+		t.Fatal("Edge-only floor replay materialized its Contribution D4 base")
+	}
+	vertexReplay, err := graph.BeginStoredSnapshotVertexReplay(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vertexReplay.Put("live-vertex", "invalid", deadline, stamp(10)); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("floor-only replay accepted a Vertex Put: %v", err)
+	}
+	if err := vertexReplay.ApplyBarrier("live-vertex", stamp(10)); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("floor-only replay accepted a Vertex D3: %v", err)
+	}
+	if err := vertexReplay.ApplyTombstone("live-vertex", stamp(10), deadline); !errors.Is(err, graphstore.ErrGenerationChanged) {
+		t.Fatalf("floor-only replay accepted a Vertex D4: %v", err)
+	}
+	if err := vertexReplay.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if graph.AddEdgeWithExpirationContribHLC(untouched.Tail, untouched.Head, 99, time.Time{}, ContribID{4}, stamp(11)) {
@@ -643,6 +675,18 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 		t.Fatalf("same-count Source substitution = %v", err)
 	}
 	tampered.Abort()
+	tampered = export()
+	if err := tampered.Apply(func(gen uint64, w graphstore.Writer) error {
+		wrong := keptFloor
+		wrong.HLC = stamp(9)
+		return rows.PutFloor(w, gen, contributionDeleteFloor(keptFloorKey), wrong)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, tampered, now); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("same-count Contribution D4 substitution = %v", err)
+	}
+	tampered.Abort()
 	target := export()
 	projection, err := graph.PrepareGraphOnlyReplayVertexProjection(ctx, target, now)
 	if err != nil {
@@ -663,7 +707,8 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
 		func(_, _ uint64, _ *tarp.Snapshot) error { return refused }, previous)
 	stage.Abort()
-	if view != nil || selected || !errors.Is(err, refused) || graph.storage.unprojectedEdgeCount != 2 {
+	if view != nil || selected || !errors.Is(err, refused) || graph.storage.unprojectedEdgeCount != 2 ||
+		graph.vertices != vertices || graph.VertexCount() != 7 || graph.contributionTombstoneCountLocked() != 2 {
 		t.Fatalf("refused scoped replay changed ownership: %v/%t/%v", view, selected, err)
 	}
 	stage = begin()
@@ -678,8 +723,34 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	if graph.storage.settledEdgeHeaderLineage != lineage || graph.EdgeCount() != 3 || graph.edges.count() != 1 {
 		t.Fatal("selected scope did not rebind the checked partition")
 	}
+	if graph.edgeContributionTombstones.Len() != 0 || graph.contributionTombstoneCountLocked() != 1 ||
+		!graph.contributionTombstoneMinimumLocked().Equal(deadline) ||
+		graph.edgeContributionTombstoneBytes != edgeContributionEstimatedBytes(keptFloorKey) {
+		t.Fatal("selected scope did not install the durable Contribution D4 census")
+	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		tail := rows.Recovery(view.Rows())
+		if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, "elapsed-vertex"); err != nil || found {
+			t.Fatalf("elapsed Vertex survived its exact export deadline = %t/%v", found, err)
+		}
+		key := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "elapsed-vertex"}
+		if floor, found, err := tail.GetFloor(key); err != nil || !found || floor.HLC != stamp(7) {
+			t.Fatalf("selected Vertex D3 = %+v/%t/%v", floor, found, err)
+		}
+		if vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, "live-vertex"); err != nil ||
+			!found || vertex.Value != "retained" || vertex.HLC != stamp(3) || !vertex.Expiration.Equal(deadline) {
+			t.Fatalf("untouched Vertex = %+v/%t/%v", vertex, found, err)
+		}
+		if watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation); err != nil || !watermark.Equal(expiry) {
+			t.Fatalf("selected Vertex expiry watermark = %v/%v", watermark, err)
+		}
+		if floor, found, err := tail.GetFloor(contributionDeleteFloor(keptFloorKey)); err != nil ||
+			!found || floor.HLC != keptFloor.HLC || !floor.Expiration.Equal(keptFloor.Expiration) {
+			t.Fatalf("untouched Contribution D4 = %+v/%t/%v", floor, found, err)
+		}
+		if _, found, err := tail.GetFloor(contributionDeleteFloor(expiredFloorKey)); err != nil || found {
+			t.Fatalf("elapsed Contribution D4 survived its exact export deadline = %t/%v", found, err)
+		}
 		if header, found, err := tail.GetEdge(edited); err != nil || !found || header != (graphstore.Edge{LastOrdinal: 17}) {
 			t.Fatalf("selected suffix header = %+v/%t/%v", header, found, err)
 		}
@@ -701,5 +772,11 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	}
 	if _, found, err := rows.Recovery(old.Rows()).GetSource(edited, elapsedID); err != nil || !found {
 		t.Fatalf("old pin lost an original Source = %t/%v", found, err)
+	}
+	if vertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, "elapsed-vertex"); err != nil || !found || vertex.Value != "prior" {
+		t.Fatalf("old pin lost an original Vertex = %+v/%t/%v", vertex, found, err)
+	}
+	if _, found, err := rows.Recovery(old.Rows()).GetFloor(contributionDeleteFloor(expiredFloorKey)); err != nil || !found {
+		t.Fatalf("old pin lost an original Contribution D4 = %t/%v", found, err)
 	}
 }

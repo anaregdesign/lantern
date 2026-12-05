@@ -246,12 +246,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 		staged = resetOwner
 	}
 	stagedReset, _ := staged.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
+	contributionStage, _ := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex])
+	scopedContribution := contributionStage.UsesPendingContributionAppend()
 	// A selected absence can remove Search documents and still contributes to
 	// the journal. It cannot introduce a document that requires admission.
 	_, appliedVertexAbsence := staged.(*graphcache.StoredVertexAbsence[string, *pb.Vertex])
-	// Both reset writers own only Edge and Source rows. Keep journal
-	// tracking, without borrowing the Search admission view for these writes.
-	stagedSearchAdmission := staged != nil && contributionDelete == nil && !appliedVertexAbsence && addOwner == nil && resetOwner == nil && stagedReset == nil
+	// Ordinary Edge Put and repair keep Search journal tracking. Their
+	// implicit Vertex effects use the existing journal or rebuild boundary.
+	stagedSearchAdmission := staged != nil && contributionDelete == nil && !scopedContribution && !appliedVertexAbsence && addOwner == nil && resetOwner == nil && stagedReset == nil
 	if edgeAdd, ok := staged.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
 		stagedSearchAdmission = edgeAdd.RequiresSearchAdmission()
 		if edgeAdd.OverlapsStoredEdgeAddOwner() {
@@ -309,6 +311,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 			}
 			keys = graphOnlyAddStorageKeys(keys, effect)
 			keys.EdgeRemovals = effect.addStorage.Floors
+			if r.graph.PendingContributionDeleteBlocksAppend(keys) {
+				return nil, abort(errPendingGraphFirstEdgeRepair)
+			}
 			if !keys.EdgeRemovals.HasWriteScope() {
 				keys.EdgeRemovals = graphcache.EdgeAppendsPreservingCausalFloors[string]()
 			}
@@ -530,7 +535,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return nil, &tarp.OpError{Operation: "acknowledge Edge Add publication", Outcome: tarp.Committed, Err: ackErr}
 			}
 		case resetOwner != nil || stagedReset != nil:
-			// The Edge acknowledgement below settles only the reset's rows.
+			// The reset acknowledgement settles its exact Edge and endpoint rows.
 		case vertexWrite != nil:
 			owner := vertexWrite.owner
 			if owner.absence != nil {
@@ -547,7 +552,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			for _, i := range vertexWrite.floorWrote {
 				r.graph.StorageVertexFloorPublished(owner.items[i].key, graphstore.Floor{HLC: owner.stamp, Expiration: owner.tombstoneExpiration})
 			}
-		case contributionDelete == nil:
+		case contributionDelete == nil && !scopedContribution:
 			if edgeDelete, ok := staged.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); ok {
 				edgeDelete.StorageEdgesPublished()
 			}
@@ -582,7 +587,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 		case stagedReset != nil:
 			err = stagedReset.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge)
 		case resetOwner != nil:
-			err = r.graph.StorageEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge, resetOwner)
+			err = r.graph.StorageRetainedEdgeResetsPublished(expectedD4.Edge, publishedD4.Edge, resetOwner)
+		case scopedContribution:
+			err = contributionStage.StoragePendingContributionEdgesPublished(expectedD4.Edge, publishedD4.Edge)
 		case contributionDelete != nil:
 			err = r.graph.StorageContributionEdgeFloorsPublished(expectedD4.Edge, publishedD4.Edge, contributionDelete)
 		default:
@@ -590,9 +597,6 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		if err != nil {
 			return nil, &tarp.OpError{Operation: "acknowledge Edge tombstone publication", Outcome: tarp.Committed, Err: err}
-		}
-		if resetOwner != nil {
-			resetOwner.StoragePublished()
 		}
 		contributionKeys := keys.Contributions
 		if tx, ok := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {

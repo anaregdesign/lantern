@@ -35,6 +35,54 @@ func TestStagedLimitFallbackRequiresDefiniteCapacityFailure(t *testing.T) {
 	}
 }
 
+func TestStagedInputBytesCountsOnlyEncodedRecords(t *testing.T) {
+	mutations := func(yield func(tarp.StagedMutation, error) bool) {
+		if !yield(tarp.StagedMutation{Key: []byte("write"), Value: []byte("value")}, nil) {
+			return
+		}
+		yield(tarp.StagedMutation{Key: []byte("delete"), Value: []byte("ignored"), Delete: true}, nil)
+	}
+	const want = 2*48 + len("write") + len("value") + len("delete")
+	if got, err := stagedInputBytes(mutations); err != nil || got != uint64(want) {
+		t.Fatalf("encoded staged bytes = %d, %v; want %d", got, err, want)
+	}
+	sourceFailure := errors.New("staged row plan failed on rewind")
+	if got, err := stagedInputBytes(func(yield func(tarp.StagedMutation, error) bool) {
+		yield(tarp.StagedMutation{}, sourceFailure)
+	}); got != 0 || err != sourceFailure {
+		t.Fatalf("sizing a broken plan = %d, %v", got, err)
+	}
+}
+
+func TestStagedInputBytesRefusesOversizedLease(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		row  tarp.StagedMutation
+		n    int
+		kind tarp.BatchLimitKind
+	}{
+		{name: "record count", row: tarp.StagedMutation{Key: []byte("key")}, n: tarp.MaxStagedApplyEntries + 1, kind: tarp.BatchInputCountLimit},
+		{name: "encoded bytes", row: tarp.StagedMutation{Key: []byte("key"), Value: make([]byte, 1<<20)}, n: tarp.MaxStagedApplyBytes/(1<<20) + 1, kind: tarp.BatchRecordBytesLimit},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stream := func(yield func(tarp.StagedMutation, error) bool) {
+				for range test.n {
+					if !yield(test.row, nil) {
+						return
+					}
+				}
+			}
+			got, err := stagedInputBytes(stream)
+			var op *tarp.OpError
+			var limit *tarp.BatchLimitError
+			if got != 0 || !errors.As(err, &op) || op.Outcome != tarp.NotApplied || op.Phase != "input" ||
+				!errors.As(err, &limit) || limit.Kind != test.kind {
+				t.Fatalf("oversized input lease returned %d bytes, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestOversizedUpdateSurvivesReopenAsOneRevision(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

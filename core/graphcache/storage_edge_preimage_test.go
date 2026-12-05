@@ -164,12 +164,20 @@ func TestStoredEdgeMutationsRequireMatchingSelectedProjection(t *testing.T) {
 				t.Fatalf("%s fenced the original owner: %v", test.name, err)
 			}
 		}
-		if err := db.UpdateRows(ctx, func(g uint64, snapshot *tarp.Snapshot, w graphstore.Writer) error {
-			return owner.StoreRows(ctx, rows, snapshot, w, g, StorageKeys[string]{Edges: []EdgeKey[string]{key}})
-		}); err != nil {
+		owners := StoredEdgeResetBatch[string, string]{owner}
+		expected := graph.AppliedTombstoneWitnesses()
+		published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(g uint64, snapshot *tarp.Snapshot, w graphstore.Writer) error {
+			return owners.StoreRows(ctx, rows, snapshot, w, g, StorageKeys[string]{Edges: []EdgeKey[string]{key}})
+		}, nil, expected)
+		if err != nil {
 			t.Fatal(err)
 		}
-		owner.StoragePublished()
+		if err := graph.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, owners); err != nil {
+			t.Fatal(err)
+		}
+		if graph.storage.detachedReset(physical) != nil {
+			t.Fatal("acknowledged terminal owner remained detached")
+		}
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
 			return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical)
 		}); err != nil {

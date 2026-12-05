@@ -1540,7 +1540,7 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			case *pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges:
 				storedOperation, err = s.commitReplicatedStoredAdd(ctx, pending)
 			default:
-				storedOperation, err = s.commitReplicatedStoredDelete(ctx, m)
+				storedOperation, err = s.commitReplicatedStoredDelete(ctx, pending)
 			}
 		}
 		if err != nil {

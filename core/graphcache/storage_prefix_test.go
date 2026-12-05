@@ -482,3 +482,276 @@ func TestGraphOnlyPrefixDeleteOwnsPermanentConnectedPreimage(t *testing.T) {
 		})
 	}
 }
+
+func TestStagedGraphOnlyVertexPrefixDeletePublication(t *testing.T) {
+	for _, causal := range []bool{false, true} {
+		name := "floor-free"
+		if causal {
+			name = "causal"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newGraphOnlyVertexFixture(t)
+			ctx := t.Context()
+			floor := graphstore.Floor{}
+			if causal {
+				floor = graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2}, Expiration: time.Now().Add(time.Hour)}
+			}
+			keys := StorageKeys[string]{Vertices: []string{f.key}}
+			preflight := func(got []string) error {
+				if !slices.Equal(got, keys.Vertices) {
+					t.Fatalf("authorized victims = %q, want %q", got, keys.Vertices)
+				}
+				return nil
+			}
+			unexpected := func(got []string) error {
+				t.Fatalf("preflight called for unaccepted victims %q", got)
+				return nil
+			}
+			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 0, floor.HLC, floor.Expiration, unexpected); err == nil || stage != nil || len(victims) != 0 {
+				stage.Abort()
+				t.Fatalf("zero limit admitted %q, %v", victims, err)
+			}
+			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "missing:", 1, floor.HLC, floor.Expiration, unexpected); err != nil || stage != nil || len(victims) != 0 {
+				stage.Abort()
+				t.Fatalf("empty prefix selection = %q, %v", victims, err)
+			}
+			if causal {
+				if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, floor.Expiration, unexpected); err == nil || stage != nil || len(victims) != 0 {
+					stage.Abort()
+					t.Fatalf("missing causal stamp admitted %q, %v", victims, err)
+				}
+				if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{Logical: 1}, floor.Expiration, unexpected); err != nil || stage != nil || len(victims) != 0 {
+					stage.Abort()
+					t.Fatalf("superseded candidate selected %q, %v", victims, err)
+				}
+			}
+			refused := errors.New("prefix authorization refused")
+			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, func(got []string) error {
+				_ = preflight(got)
+				return refused
+			}); !errors.Is(err, refused) || stage != nil || len(victims) != 0 {
+				stage.Abort()
+				t.Fatalf("refused prefix selection = %q, %v", victims, err)
+			}
+			f.checkSelected(t, f.before.Value, true, graphstore.Floor{})
+
+			write := func(stage *VertexDeleteTransaction[string, string], refusal error) error {
+				return f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := stage.StoreRows(ctx, f.rows, snap, w, gen, keys); err != nil {
+						return err
+					}
+					return refusal
+				})
+			}
+			begin := func() *VertexDeleteTransaction[string, string] {
+				t.Helper()
+				victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, preflight)
+				if err != nil || stage == nil || !slices.Equal(victims, keys.Vertices) || !slices.Equal(stage.Result(), DeleteOutcomes{{Accepted: true, Existed: true}}) {
+					stage.Abort()
+					t.Fatalf("staged selection = %q, %v", victims, err)
+				}
+				return stage
+			}
+			stage := begin()
+			defer stage.Abort()
+			if err := write(stage, refused); !errors.Is(err, refused) {
+				t.Fatalf("definite staged refusal = %v", err)
+			}
+			stage.Abort()
+			f.checkSelected(t, f.before.Value, true, graphstore.Floor{})
+
+			stage = begin()
+			defer stage.Abort()
+			if err := write(stage, nil); err != nil {
+				t.Fatal(err)
+			}
+			stage.StorageVerticesPublished(keys)
+			stage.Commit()
+			f.checkSelected(t, "", false, floor)
+		})
+	}
+}
+
+func TestStagedVertexPrefixOverPendingKeepsOriginalAbsence(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	check := func(want string) func([]string) error {
+		return func(got []string) error {
+			if !slices.Equal(got, []string{want}) {
+				t.Fatalf("authorized victims = %q, want %q", got, want)
+			}
+			return nil
+		}
+	}
+	victims, original, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, time.Time{}, check(f.key))
+	if err != nil || original == nil || !slices.Equal(victims, []string{f.key}) {
+		original.Abort()
+		t.Fatalf("original staged prefix = %q, %v", victims, err)
+	}
+	defer original.Abort()
+	owner := original.StoredAbsence()
+	if owner == nil {
+		t.Fatal("floor-free prefix must retain its exact absence on a refused WAL")
+	}
+	refused := errors.New("original WAL was definitely refused")
+	if err := f.db.UpdateRows(ctx, func(gen uint64, pin *tarp.Snapshot, writer graphstore.Writer) error {
+		if err := original.StoreRows(ctx, f.rows, pin, writer, gen, StorageKeys[string]{Vertices: victims}); err != nil {
+			return err
+		}
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("original WAL refusal = %v", err)
+	}
+	original.Commit()
+	if masked, err := f.graph.StoredEdgePrefixEndpointAbsent(ctx, f.old, f.key); err != nil || !masked {
+		t.Fatalf("earlier selected endpoint was not masked on its pinned cut: %t, %v", masked, err)
+	}
+	if _, stage, err := f.graph.BeginStoredVertexPrefixDelete(ctx, "", 1, hlc.Timestamp{}, time.Time{}, check(f.key)); !errors.Is(err, ErrStoredVertexAbsencePending) || stage != nil {
+		stage.Abort()
+		t.Fatalf("strict prefix allowed an unresolved prior owner: %v", err)
+	}
+	selected, next, err := f.graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, "", 1, hlc.Timestamp{}, time.Time{}, check(f.other), true)
+	if err != nil || next == nil || !slices.Equal(selected, []string{f.other}) {
+		next.Abort()
+		t.Fatalf("allowed bounded prefix over pending = %q, %v", selected, err)
+	}
+	next.Abort()
+	if !f.graph.hasPendingVertexAbsencesLocked() || f.graph.pendingVertexAbsenceLocked(f.key) != owner {
+		t.Fatal("second prefix disturbed the original retained owner")
+	}
+	if err := f.writeAbsence(t, owner, graphstore.Floor{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	owner.StorageVerticesPublished(StorageKeys[string]{Vertices: victims})
+	f.checkSelected(t, "", false, graphstore.Floor{})
+}
+
+func TestStagedStoredVertexPrefixDeleteUsesExactMixedKeys(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const a, zeroSuffix, hidden, later = "p:a", "p:a\x00", "p:b", "p:c"
+	original := []string{a, zeroSuffix, hidden, later}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range original {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	EnableStorageKeyPrefixIndex(graph)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreStorageForServing(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CompleteStorageRecovery(ctx), graph.CertifyStorageVertexTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph.storage.omitsPermanentIsolatedVertices = true
+	if !graph.vertices.Detach(zeroSuffix) {
+		t.Fatal("mixed preimage lacks an omitted durable descriptor")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	view, err := NewQueryView([]KeyRange{{Lower: a, Upper: hidden}, {Lower: later, Upper: "p:d"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := []string{a, zeroSuffix}
+	keys, stage, err := graph.BeginStoredVertexPrefixDelete(WithQueryView(ctx, view), "p:", 2, hlc.Timestamp{}, time.Time{}, func(keys []string) error {
+		if !slices.Equal(keys, selected) {
+			t.Fatalf("scoped ordered prefix = %q, want %q", keys, selected)
+		}
+		return nil
+	})
+	if err != nil || stage == nil || !slices.Equal(keys, selected) {
+		stage.Abort()
+		t.Fatalf("staged mixed prefix = %q, %v", keys, err)
+	}
+	defer stage.Abort()
+	owned := StorageKeys[string]{Vertices: keys}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return stage.StoreRows(ctx, rows, snap, w, gen, owned)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stage.StorageVerticesPublished(owned)
+	stage.Commit()
+	assertKeys := func(pin *graphstore.ReadView, want []string) {
+		t.Helper()
+		var got []string
+		for key, err := range rows.VertexKeysRange(ctx, pin.Rows(), "p:", "p;", nil, false) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, key)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("revision %d keys = %q, want %q", pin.Revision, got, want)
+		}
+	}
+	assertKeys(old, original)
+	if err := db.WithReadView(func(current *graphstore.ReadView) error {
+		assertKeys(current, []string{hidden, later})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if graph.VertexCount() != 2 || graph.hasPendingVertexAbsencesLocked() || graph.StorageError() != nil {
+		t.Fatal("published prefix left an incorrect census, retained owner or storage fence")
+	}
+}
+
+func TestStagedGraphOnlyVertexPrefixRejectsChangedPayload(t *testing.T) {
+	f := newGraphOnlyVertexFixture(t)
+	ctx := t.Context()
+	keys, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, time.Time{}, func([]string) error { return nil })
+	if err != nil || stage == nil || !slices.Equal(keys, []string{f.key}) {
+		stage.Abort()
+		t.Fatalf("staged prefix = %q, %v", keys, err)
+	}
+	defer stage.Abort()
+	replacement := f.before
+	replacement.Value = "replacement"
+	if err := f.db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return f.rows.PutVertex(w, gen, f.key, replacement)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := f.db.CommittedRevision()
+	if err := f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return stage.StoreRows(ctx, f.rows, snap, w, gen, StorageKeys[string]{Vertices: keys})
+	}); !errors.Is(err, ErrStoredVertexWriterPreimage) {
+		t.Fatalf("stale stage overwrote its changed same-size predecessor: %v", err)
+	}
+	stage.Abort()
+	if before, found, err := f.rows.GetVertex(f.old.Snapshot, f.old.Generation, f.key); err != nil || !found || before != f.before {
+		t.Fatalf("pinned prior = %+v/%t/%v", before, found, err)
+	}
+	if err := f.db.WithReadView(func(view *graphstore.ReadView) error {
+		if got, found, err := f.rows.GetVertex(view.Snapshot, view.Generation, f.key); err != nil || !found || got != replacement || view.Revision != revision {
+			t.Fatalf("replacement after refusal = %+v/%t/%v at %d", got, found, err, view.Revision)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

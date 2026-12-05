@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 )
@@ -51,6 +52,15 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	db, err := open(ctx, dir, expected, cacheConfig.TarpBudgets)
 	if err != nil {
 		return nil, err
+	}
+	volumeBudget := cacheConfig.StorageVolumeBudget
+	if volumeBudget == nil && cacheConfig.StorageVolumeBudgetBytes != 0 {
+		volumeBudget = scratch.NewVolumeBudget(cacheConfig.StorageVolumeBudgetBytes)
+	}
+	if volumeBudget != nil {
+		if err := db.SetVolumeBudget(volumeBudget); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
 	}
 	cacheSearch := search
 	cacheSearch.Enabled = false

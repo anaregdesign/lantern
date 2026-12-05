@@ -2,15 +2,20 @@ package graphstore
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -231,5 +236,264 @@ func TestRowRunLeaseSerializesConcurrentPlans(t *testing.T) {
 	if active := db.StorageObservation(); active.GraphRowRunOpenFiles != 0 || active.GraphRowRunEncodedBytes != 0 ||
 		active.GraphRowRunPeakEncodedBytes > budget || db.CommittedRevision() != 2 {
 		t.Fatalf("concurrent plans exceeded one writer's allowance or failed publication: %+v", active)
+	}
+}
+
+func TestRowRunVolumeLeaseRefusesBeforeGraphPublication(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 256 << 10, TargetSegmentBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	owner := scratch.NewVolumeBudget(20 << 20)
+	if err := db.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	snapshotLease, err := owner.Reserve(ctx, other, 14<<20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(snapshotLease.Release)
+
+	value := bytes.Repeat([]byte("v"), 128<<10)
+	prepare := func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for i := range byte(36) {
+			w.Put(append(ServicePrefix(gen), 100, i), value)
+		}
+		return nil
+	}
+	if _, err := db.UpdateRowsWithScratchBudget(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(append(ServicePrefix(gen), 99), []byte("ordinary"))
+		return nil
+	}, nil, TombstoneWitnesses{}, 10<<20); err != nil {
+		t.Fatalf("an ordinary batch required sort space: %v", err)
+	}
+	before := db.CommittedRevision()
+	_, err = db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20)
+	var outcome *tarp.OpError
+	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.Is(err, ErrRowRunScratchBudget) ||
+		!errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied || db.CommittedRevision() != before {
+		t.Fatalf("same-volume refusal = %v at revision %d, want %d", err, db.CommittedRevision(), before)
+	}
+	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 || got.GraphRowRunPeakEncodedBytes != 0 {
+		t.Fatalf("volume refusal retained scratch or wrote payload: %+v", got)
+	}
+	snapshotLease.Release()
+
+	// Leave room for all sorted runs, but insufficient room for the
+	// overlapping Tarp input spool of the same sealed mutation.
+	stagingLease, err := owner.Reserve(ctx, other, 7<<20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stagingLease.Release)
+	allocated := db.head.allocated
+	_, err = db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20)
+	var inputFailure *tarp.OpError
+	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied ||
+		!errors.As(outcome.Err, &inputFailure) || inputFailure.Phase != "input" ||
+		db.CommittedRevision() != before || db.head.allocated != allocated {
+		t.Fatalf("staged input refusal = %v at revision %d, generation allocation %d", err, db.CommittedRevision(), db.head.allocated)
+	}
+	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 || got.GraphRowRunPeakEncodedBytes == 0 {
+		t.Fatalf("staged input did not overlap the sort runs or leaked a run: %+v", got)
+	}
+	stagingLease.Release()
+
+	// The sort and input spool fit. The additional candidate DATA does not.
+	dataLease, err := owner.Reserve(ctx, other, 3<<20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dataLease.Release)
+	_, err = db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20)
+	var dataFailure *tarp.OpError
+	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied ||
+		!errors.As(outcome.Err, &dataFailure) || dataFailure.Phase != "data-admission" ||
+		db.CommittedRevision() != before || db.head.allocated != allocated || db.available() != nil {
+		t.Fatalf("candidate DATA refusal = %v at revision %d, generation allocation %d", err, db.CommittedRevision(), db.head.allocated)
+	}
+	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 {
+		t.Fatalf("DATA refusal leaked sort runs: %+v", got)
+	}
+	dataLease.Release()
+
+	if _, err := db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20); err != nil || db.CommittedRevision() != before+1 {
+		t.Fatalf("retry after releasing the Snapshot reservation = %v at revision %d", err, db.CommittedRevision())
+	}
+	reacquired, err := owner.Reserve(ctx, other, 14<<20, 1)
+	if err != nil {
+		t.Fatalf("committed mutation did not release sort capacity: %v", err)
+	}
+	reacquired.Release()
+}
+
+func TestStagedDataVolumeCustodyRequiresSameAuthenticatedReopen(t *testing.T) {
+	t.Run("create-or-open existing graph", func(t *testing.T) {
+		testStagedDataVolumeCustodyReopen(t, Open)
+	})
+	t.Run("require existing graph", func(t *testing.T) {
+		testStagedDataVolumeCustodyReopen(t, OpenExisting)
+	})
+}
+
+func testStagedDataVolumeCustodyReopen(t *testing.T, open func(context.Context, string, hlc.NodeID) (*DB, error)) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "graph")
+	node := hlc.NodeID{17}
+	owner := scratch.NewVolumeBudget(1 << 20)
+	db, err := Open(ctx, path, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	connection, err := file.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish, err := db.stagedDataLease(ctx, connection, 4096, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish(false)
+	reserved := owner.Observe().AccountedBytes
+	if reserved == 0 || !errors.Is(db.available(), tarp.ErrUnhealthy) {
+		t.Fatalf("DATA recovery omitted custody or writer fence: %d, %v", reserved, db.available())
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertHeld := func() {
+		t.Helper()
+		if got := owner.Observe().AccountedBytes; got != reserved {
+			t.Fatalf("accounted bytes = %d, want retained %d", got, reserved)
+		}
+	}
+	assertHeld()
+	files, err := filepath.Glob(filepath.Join(path, "DATA-*"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("locate DATA identity: %v, %v", files, err)
+	}
+	base := filepath.Base(files[0])
+	prefix := base[:strings.LastIndexByte(base, '-')]
+	writeCandidate := func() string {
+		t.Helper()
+		candidatePath := filepath.Join(path, prefix+"-1000000000000000")
+		if err := os.WriteFile(candidatePath, []byte("unselected candidate"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return candidatePath
+	}
+	writeCandidate()
+	if _, err := OpenExisting(ctx, path, hlc.NodeID{18}); !errors.Is(err, ErrNodeMismatch) {
+		t.Fatalf("foreign node reopened graph: %v", err)
+	}
+	assertHeld()
+	differentPath := filepath.Join(t.TempDir(), "graph")
+	other, err := Open(ctx, differentPath, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	other, err = OpenExisting(ctx, differentPath, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := other.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+	assertHeld()
+	candidate := writeCandidate()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := open(ctx, alias, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if _, err := os.Stat(candidate); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("validated reopen retained candidate: %v", err)
+	}
+	assertHeld()
+	if err := reopened.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+	if got := owner.Observe().AccountedBytes; got != 0 {
+		t.Fatalf("authenticated recovery failed to return %d bytes", got)
+	}
+}
+
+func TestFreshGraphCannotReleaseStagedDataRecoveryCustody(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	node := hlc.NodeID{29}
+	owner := scratch.NewVolumeBudget(1 << 20)
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	connection, err := file.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish, err := owner.ReserveRecoverableDirectory(ctx, connection, path, node, 4096, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish(false)
+	reserved := owner.Observe().AccountedBytes
+	fresh, err := Open(ctx, path, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fresh.Close() })
+	if err := fresh.SetVolumeBudget(owner); err == nil {
+		t.Fatal("fresh graph accepted a pending recovery lease as recovered")
+	}
+	if got := owner.Observe().AccountedBytes; reserved == 0 || got != reserved {
+		t.Fatalf("fresh Open changed the retained charge from %d to %d", reserved, got)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenExisting(ctx, path, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recovered.Close() })
+	if err := recovered.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+	if got := owner.Observe().AccountedBytes; got != 0 {
+		t.Fatalf("recovery retained %d bytes", got)
 	}
 }

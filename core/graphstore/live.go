@@ -115,7 +115,7 @@ func (r *Rows[K, V]) edgeAtFromLiveEndpoint(ctx context.Context, view Generation
 	if err != nil {
 		return result, err
 	}
-	edge, found, err := rowcodec.ReadCharged(view.snapshot, physical, decodeEdge, charge)
+	edge, found, err := rowcodec.ReadCharged(ctx, view.snapshot, physical, decodeEdge, charge)
 	if err != nil || !found {
 		return result, err
 	}

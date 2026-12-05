@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
@@ -33,8 +34,9 @@ func (results EdgeAddOutcomes) RejectedCount() int {
 // EdgeAddTransaction keeps Add effects hidden until the matching receipt/WAL
 // publication commits. Abort restores the exact touched graph and indexes.
 type EdgeAddTransaction[S comparable, T any] struct {
-	stage      *stagedEdgeAdd[S, T]
-	graphFirst bool
+	stage            *stagedEdgeAdd[S, T]
+	graphFirst       bool
+	ordinaryRecovery bool
 	stagedMutationLifecycle
 }
 
@@ -46,6 +48,8 @@ const (
 	edgeAddStoredAppend
 	edgeAddStoredAppendOverPending
 	edgeAddStoredAppendWithCommittedEndpoints
+	edgeAddStoredAppendOnNewBuckets
+	edgeAddStoredExistingAppend
 )
 
 // BeginEdgeAdd stages a locally originated Add batch.
@@ -80,6 +84,54 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []Edge
 		return nil, nil
 	}
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddStoredAppend)
+}
+
+// TryStoredEdgeAppendWithScopedRepair stages an independent Append whose
+// exact accepted rows can survive a definite WAL refusal. The caller proves
+// independence from pending publication owners on the serving cut.
+func (c *GraphCache[S, T]) TryStoredEdgeAppendWithScopedRepair(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
+	tx, err := c.TryStoredEdgeAppend(ctx, items, ts, admission)
+	if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		return nil, nil
+	}
+	if err != nil || tx == nil {
+		return nil, err
+	}
+	owned := false
+	defer func() {
+		if !owned {
+			tx.Abort()
+		}
+	}()
+	tx.stage.captureStoredEdgeAddOwner()
+	if err := c.StorageError(); err != nil {
+		return nil, err
+	}
+	if tx.stage.storedOwner == nil {
+		return nil, nil
+	}
+	owned = true
+	return tx, nil
+}
+
+// TryStoredEdgeAppendOnNewBuckets stages an implicit Append to new buckets
+// when their endpoints are live or absent on the same selected cut. The
+// caller proves the scope is independent of pending publication owners.
+func (c *GraphCache[S, T]) TryStoredEdgeAppendOnNewBuckets(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendOnNewBuckets)
+}
+
+// TryStoredExistingEdgeAppend stages an implicit Source-only Append on
+// selected unprojected buckets. The caller excludes pending publications in
+// this scope. A definite refusal can retain the original ordinary Add owner.
+func (c *GraphCache[S, T]) TryStoredExistingEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredExistingAppend)
 }
 
 // TryStoredEdgeBatchAppendOverPending stages a request on clean or owned
@@ -176,9 +228,11 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			}
 			continue
 		}
+		ordinaryRecovery := plan == edgeAddStoredExistingAppend
+		storedAppend := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOnNewBuckets || ordinaryRecovery
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
 			unlockMu()
-			if plan == edgeAddStoredAppend {
+			if storedAppend {
 				return nil, nil
 			}
 			return nil, search.ErrIndexIncomplete
@@ -190,10 +244,10 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		lockState = 3
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{
-			cache: c, canWriteDormantEndpoints: plan == edgeAddStoredAppend && c.usesSettledUnprojectedEdgeHeadersLocked(),
+			cache: c, canWriteDormantEndpoints: storedAppend && c.usesSettledUnprojectedEdgeHeadersLocked(),
 		}
 		overPending := plan == edgeAddStoredAppendOverPending || plan == edgeAddStoredAppendWithCommittedEndpoints
-		graphFirst := plan == edgeAddStoredAppend || overPending
+		graphFirst := storedAppend || overPending
 		// An acknowledged Contribution Delete can still own a physical
 		// header outside the applied degree until its expired Sources drain.
 		settledGraphFirst := plan == edgeAddStoredAppend && c.storage.readsOmittedVertexSlots() &&
@@ -201,9 +255,14 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		logicalProtected := (plan == edgeAddCommittedView || settledGraphFirst) && c.supportsStoredProtectedAddEndpointsLocked(items)
 		if plan != edgeAddAppliedView && len(items) != 0 {
 			var err error
-			if overPending {
+			switch {
+			case overPending:
 				err = stage.planStoredEdgeAppendOverPending(ctx, items, ts, applicationTime, plan == edgeAddStoredAppendWithCommittedEndpoints)
-			} else {
+			case plan == edgeAddStoredAppendOnNewBuckets:
+				err = stage.planNewStoredEdgeAppend(ctx, items, endpointKeys, ts, applicationTime)
+			case ordinaryRecovery:
+				err = stage.planOrdinaryExistingAppend(ctx, items, endpointKeys, ts, applicationTime)
+			default:
 				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil, logicalProtected)
 			}
 			if err != nil {
@@ -215,8 +274,8 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		if stage.storedAppend != nil {
 			committed = stage.storedAppend.endpoints
 		} else {
-			if overPending {
-				// A declined overlap planner owns no endpoint preimage. The
+			if overPending || plan == edgeAddStoredAppendOnNewBuckets || ordinaryRecovery {
+				// A declined scoped planner owns no endpoint preimage. The
 				// caller's remaining route must qualify its own publication.
 				unlockAll()
 				return nil, nil
@@ -326,8 +385,59 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes, clocks)
 		lockState = 0
-		return &EdgeAddTransaction[S, T]{stage: stage, graphFirst: graphFirst}, nil
+		return &EdgeAddTransaction[S, T]{stage: stage, graphFirst: graphFirst, ordinaryRecovery: ordinaryRecovery}, nil
 	}
+}
+
+func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items []EdgeItem[S], endpoints []S, ts hlc.Timestamp, at time.Time) (err error) {
+	store := s.cache.storage
+	if store == nil || !s.cache.usesSettledUnprojectedEdgeHeadersLocked() {
+		return nil
+	}
+	view, err := store.read()
+	if err != nil {
+		return store.fence(err)
+	}
+	defer func() {
+		if closeErr := view.Close(); closeErr != nil {
+			err = errors.Join(err, store.fence(closeErr))
+		}
+	}()
+	checked := make(map[graphstore.EdgeKey[S]]struct{}, len(items))
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if item.NoEndpointCreation {
+			return nil
+		}
+		key := graphstore.EdgeKey[S]{Tail: item.Tail, Head: item.Head}
+		if _, duplicate := checked[key]; duplicate {
+			continue
+		}
+		_, present, err := store.rows.GetEdge(view.Snapshot, view.Generation, key)
+		if err != nil {
+			return store.fence(err)
+		}
+		if present {
+			return nil
+		}
+		checked[key] = struct{}{}
+	}
+	for _, endpoint := range endpoints {
+		meta, present, err := store.rows.GetVertexMetadata(view.Snapshot, view.Generation, endpoint)
+		if err != nil {
+			return store.fence(err)
+		}
+		if present && !cache.IsLiveAt(meta.Expiration, at) || !present && s.cache.appliedVertexSlotLocked(endpoint).kind != appliedVertexMissing {
+			return nil
+		}
+	}
+	err = s.planStoredEdgeAppend(ctx, items, ts, at, nil, view, nil, false)
+	if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		return nil
+	}
+	return err
 }
 
 // Result returns a detached outcome for every input, in request order.

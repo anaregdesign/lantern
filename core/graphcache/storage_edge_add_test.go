@@ -234,6 +234,145 @@ func TestCertifiedProtectedStagedAddUsesLogicalEndpoints(t *testing.T) {
 	t.Run("graph-first", func(t *testing.T) { testCertifiedProtectedStagedAddUsesLogicalEndpoints(t, true) })
 }
 
+func TestReceiptStoredAppendWithScopedRepairQualifiesWholeBatch(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	_, db, rows := newStoredEdgeReadTestGraph(t, deadline, nil)
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	if graph.appliedVertexSlotLocked("a").kind != appliedVertexMissing {
+		t.Fatal("fixture retained the finite connected Vertex")
+	}
+	stamp := hlc.Timestamp{WallNs: 2}
+	first := EdgeItem[string]{Tail: "a", Head: "b", ContribID: ContribID{1}, Weight: 4}
+	second := EdgeItem[string]{Tail: "b", Head: "new", ContribID: ContribID{2}, Weight: 8}
+	duplicate := first
+	duplicate.Weight = 100
+	items := []EdgeItem[string]{first, second, duplicate}
+	unsupported := second
+	unsupported.ContribID = ContribID{}
+	requiresMissing := &WriteAdmission{RequireLiveEndpoints: true}
+	ctxCancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, trial := range []struct {
+		name      string
+		ctx       context.Context
+		items     []EdgeItem[string]
+		admission *WriteAdmission
+		want      error
+	}{
+		{name: "empty", ctx: ctx},
+		{name: "unidentified Source declines the whole batch", ctx: ctx, items: []EdgeItem[string]{second, unsupported}},
+		{name: "admission error propagates", ctx: ctx, items: items, admission: requiresMissing, want: ErrEdgeEndpointNotLive},
+		{name: "cancellation propagates", ctx: ctxCancelled, items: items, want: context.Canceled},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			tx, err := graph.TryStoredEdgeAppendWithScopedRepair(trial.ctx, trial.items, stamp, trial.admission)
+			if tx != nil {
+				tx.Abort()
+			}
+			if tx != nil || !errors.Is(err, trial.want) || graph.edges.count() != 0 || graph.EdgeCount() != 1 || graph.StorageError() != nil {
+				t.Fatalf("declined scoped stage = %v/%v, want %v; storage error %v", tx, err, trial.want, graph.StorageError())
+			}
+		})
+	}
+	// A new bucket on a finite omitted endpoint may stage, but it cannot
+	// retain an independent Original under the same scope proof.
+	third := EdgeItem[string]{Tail: "a", Head: "other", ContribID: ContribID{3}, Weight: 16}
+	if tx, err := graph.TryStoredEdgeAppendWithScopedRepair(ctx, []EdgeItem[string]{first, third}, stamp, nil); tx != nil || err != nil {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("scoped stage acquired an unqualified finite endpoint owner: %v/%v", tx, err)
+	}
+	if graph.edges.count() != 0 || graph.EdgeCount() != 1 || graph.appliedVertexSlotLocked("other").kind != appliedVertexMissing {
+		t.Fatal("decline did not roll back the entire prepared batch")
+	}
+
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: first.Tail, Head: first.Head}, {Tail: second.Tail, Head: second.Head}}}
+	write := func(writer StorageRowWriter[string, string], refusal error) error {
+		return db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := writer.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			return refusal
+		})
+	}
+	tx, err := graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, stamp, nil)
+	if err != nil || tx == nil {
+		t.Fatalf("mixed scoped stage = %v/%v", tx, err)
+	}
+	defer tx.Abort()
+	const base = 1 << 24
+	want := EdgeAddOutcomes{{Accepted: true, Effective: base + 4}, {Accepted: true, Effective: 8}, {Effective: base + 4}}
+	owner := tx.StoredEdgeAddOwner()
+	if got := tx.Result(); !slices.Equal(got, want) || owner == nil || !owner.RequiresIsolatedStorage() || owner.PreservesEndpoints() || owner.WALOnly() {
+		t.Fatalf("original mixed stage = %v/%+v, want %v with an independent row owner", got, owner, want)
+	}
+	refusal := errors.New("definite WAL refusal")
+	if err := write(tx, refusal); !errors.Is(err, refusal) {
+		t.Fatalf("initial stage did not reach WAL refusal: %v", err)
+	}
+	if ok, err := tx.TryRetainScopedStoredEdgeAppend(); err != nil || !ok || tx.StoredEdgeAddOwner() != owner {
+		t.Fatalf("transfer replaced the prepared original owner: %t/%v", ok, err)
+	}
+	tx.Commit()
+	var slots []int
+	for _, bucket := range owner.buckets {
+		for _, row := range bucket.rows {
+			if !owner.matches(row) {
+				t.Fatal("a retained Source lost its exact owner token")
+			}
+			slots = append(slots, row.requestIndex)
+		}
+	}
+	if !slices.Equal(slots, []int{0, 1}) {
+		t.Fatalf("original owned accepted positions = %v, want [0 1]", slots)
+	}
+	if err := write(owner, nil); err != nil {
+		t.Fatalf("repair original = %v", err)
+	}
+	if err := owner.StorageRepairPublished(); err != nil {
+		t.Fatal(err)
+	}
+	if graph.edges.count() != 0 || graph.EdgeCount() != 2 {
+		t.Fatal("repaired rows left behind a resident bucket")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, item := range items[:2] {
+			key := graphstore.EdgeKey[string]{Tail: item.Tail, Head: item.Head}
+			want := graphstore.Source{HLC: stamp, Weight: item.Weight}
+			got, present, err := rows.GetSource(view.Snapshot, view.Generation, key, graphstore.SourceID{ContribID: item.ContribID})
+			if err != nil || !present || !got.Equal(want) {
+				t.Fatalf("repaired Source at %v = %v/%t/%v, want %v", key, got, present, err, want)
+			}
+		}
+		if _, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, second.Head); err != nil || !present {
+			t.Fatalf("repaired implicit Vertex = %t/%v", present, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	duplicateStage, err := graph.TryStoredEdgeAppendWithScopedRepair(ctx, []EdgeItem[string]{duplicate}, hlc.Timestamp{WallNs: 3}, nil)
+	if err != nil || duplicateStage == nil {
+		t.Fatalf("duplicate-only stage = %v/%v", duplicateStage, err)
+	}
+	defer duplicateStage.Abort()
+	duplicateOwner := duplicateStage.StoredEdgeAddOwner()
+	if outcomes := EdgeAddOutcomes(duplicateStage.Result()); !slices.Equal(outcomes, EdgeAddOutcomes{{Effective: base + 4}}) ||
+		outcomes.RejectedCount() != 1 || duplicateOwner == nil || !duplicateOwner.WALOnly() {
+		t.Fatalf("duplicate retained a row owner or lost its outcome: %v/%+v", outcomes, duplicateOwner)
+	}
+	if ok, err := duplicateStage.TryRetainScopedStoredEdgeAppend(); err != nil || !ok {
+		t.Fatalf("duplicate-only WAL custody = %t/%v", ok, err)
+	}
+	duplicateStage.Commit()
+	if err := write(duplicateOwner, nil); err != nil {
+		t.Fatalf("repair duplicate outcome = %v", err)
+	}
+}
+
 func TestReceiptStoredAppendUsesOmittedFiniteConnectedEndpoint(t *testing.T) {
 	for _, trial := range []struct {
 		name                                      string

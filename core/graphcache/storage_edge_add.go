@@ -1023,7 +1023,7 @@ func (tx *EdgeAddTransaction[S, T]) retainStoredEdgeAppend(scoped, requireOwner 
 		stage.storedAppend = nil
 		return true, nil
 	}
-	if scoped {
+	if scoped && stage.storedOwner == nil {
 		stage.captureStoredEdgeAddOwner()
 	}
 	if requireOwner {

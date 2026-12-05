@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 const (
@@ -64,6 +65,7 @@ type snapshotScratch struct {
 	ctx        context.Context
 	config     GraphSnapshotSpoolConfig
 	dir, lease *os.File
+	volume     *scratch.VolumeLease
 	files      [snapshotScratchSlots]*snapshotScratchFile
 	usedBytes  uint64
 	closed     bool
@@ -77,6 +79,10 @@ type snapshotScratch struct {
 }
 
 func newSnapshotScratch(ctx context.Context, config GraphSnapshotSpoolConfig) (*snapshotScratch, error) {
+	return openSnapshotScratch(ctx, config, nil)
+}
+
+func openSnapshotScratch(ctx context.Context, config GraphSnapshotSpoolConfig, budget *scratch.VolumeBudget) (*snapshotScratch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -87,6 +93,27 @@ func newSnapshotScratch(ctx context.Context, config GraphSnapshotSpoolConfig) (*
 	if err != nil {
 		return nil, err
 	}
+	var volume *scratch.VolumeLease
+	if budget != nil {
+		raw, err := dir.SyscallConn()
+		if err != nil {
+			return nil, errors.Join(err, dir.Close())
+		}
+		// The spool's own allowance already includes its per-file charges.
+		volume, err = budget.ReserveConnection(ctx, raw, config.MaxDiskBytes, 0)
+		if err != nil {
+			if errors.Is(err, scratch.ErrVolumeBudget) {
+				err = connect.NewError(connect.CodeResourceExhausted, err)
+			}
+			return nil, errors.Join(err, dir.Close())
+		}
+	}
+	owned := false
+	defer func() {
+		if !owned {
+			volume.Release()
+		}
+	}()
 	lease, err := lockSnapshotScratchOwner(dir)
 	if err != nil {
 		return nil, errors.Join(err, dir.Close())
@@ -97,8 +124,9 @@ func newSnapshotScratch(ctx context.Context, config GraphSnapshotSpoolConfig) (*
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, lease.Close(), dir.Close())
 	}
+	owned = true
 	return &snapshotScratch{
-		ctx: ctx, config: config, dir: dir, lease: lease,
+		ctx: ctx, config: config, dir: dir, lease: lease, volume: volume,
 		usedBytes: snapshotScratchMetadataBytes,
 		writeAt:   func(f *os.File, p []byte, offset int64) (int, error) { return f.WriteAt(p, offset) },
 		readAt:    func(f *os.File, p []byte, offset int64) (int, error) { return f.ReadAt(p, offset) },
@@ -210,6 +238,8 @@ func (s *snapshotScratch) closeLocked() error {
 	if s.afterOwnerClose != nil {
 		err = errors.Join(err, s.afterOwnerClose())
 	}
+	s.volume.Release()
+	s.volume = nil
 	// No further operation can reuse this terminal owner's credits. File close
 	// failures retained their charge until all descriptors and the lease closed.
 	for i := range s.files {
