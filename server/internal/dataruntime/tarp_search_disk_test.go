@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -25,16 +24,17 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type refusedSearchBuildDocument struct{ search.Text }
+type refusedSearchPreparationDocument struct{ search.Text }
 
-func (d refusedSearchBuildDocument) PreparationSizeHint() (int, int) { return len(d.Text), 1 }
+func (d refusedSearchPreparationDocument) PreparationSizeHint() (int, int) { return len(d.Text), 1 }
 
-func (d refusedSearchBuildDocument) SearchFields() []search.DocumentField {
+func (d refusedSearchPreparationDocument) SearchFields() []search.DocumentField {
 	return []search.DocumentField{{Text: string(d.Text)}}
 }
 
-func (d refusedSearchBuildDocument) SearchFieldsWithWorkspace(reserve func(uint64) error) ([]search.DocumentField, uint64, error) {
-	if err := reserve(math.MaxUint64); err != nil {
+func (d refusedSearchPreparationDocument) SearchFieldsWithWorkspace(reserve func(uint64) error) ([]search.DocumentField, uint64, error) {
+	// Refuse this finite quote without allocating its backing.
+	if err := reserve(1 << 40); err != nil {
 		return nil, 0, err
 	}
 	return d.SearchFields(), 0, nil
@@ -135,7 +135,7 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 	})
 	t.Run("refused document workspace", func(t *testing.T) {
 		input := readBuildInput(t, func(_ string, vertex *pb.Vertex) search.Document {
-			return refusedSearchBuildDocument{Text: search.Text(vertex.GetString_())}
+			return refusedSearchPreparationDocument{Text: search.Text(vertex.GetString_())}
 		})
 		if err := input.build(ctx, derived, 2, analyzer); !errors.Is(err, search.ErrPreparationScratch) {
 			t.Fatalf("oversized preparation = %v, want workspace refusal", err)
@@ -148,6 +148,97 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 			t.Fatalf("refused candidate was sealed: %v", err)
 		}
 	})
+}
+
+func TestTarpDiskSearchAdvanceWorkspaceRefusalPreservesSelectedCut(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	graph := runtime.GraphStore()
+	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	const key = "docs:advance"
+	put := func(text string) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: key, Value: &pb.Vertex_String_{String_: text},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refuse := false
+	cfg := tarpSearchStartup{
+		corpus: "vertices", fingerprint: "advance-workspace/v1", maxChangeBytes: searchJournalMaxBytes, maxChangeKeys: searchJournalMaxKeys,
+		analyzer: search.NewScriptAwareAnalyzer(), options: []search.IndexOption{search.WithPositions()},
+		project: func(_ string, vertex *pb.Vertex) search.Document {
+			text := search.Text(vertex.GetString_())
+			if refuse {
+				return refusedSearchPreparationDocument{Text: text}
+			}
+			return text
+		},
+	}
+	put("original")
+	id, err := runtime.tarp.openDiskSearch(ctx, derived, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := runtime.tarp.diskSearch
+	oldIndex := reader.base.Load()
+	oldRef := tarpSearchBaseRef{ID: id, Source: oldIndex.Source()}
+	oldGraph, err := graph.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = oldGraph.Close() }()
+	oldDerived, err := oldIndex.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = oldDerived.Close() }()
+
+	put("alpha beta")
+	commits := derived.Stats().WriteCommits
+	refuse = true
+	published, retry, err := reader.advance(ctx, graph, derived, id, cfg.analyzer, nil, search.Budget{}, cfg.options...)
+	if !errors.Is(err, search.ErrBudgetExceeded) || !errors.Is(err, search.ErrPreparationScratch) ||
+		published.ID != 0 || retry != nil {
+		t.Fatalf("advance ran without preparation admission: published=%+v retry=%+v err=%v", published, retry, err)
+	}
+	if reader.base.Load() != oldIndex || derived.Stats().WriteCommits != commits || graph.StorageObservation().GraphReadViews != 1 {
+		t.Fatal("refused advance changed the derived cut or retained its Graph pin")
+	}
+	view, err := graph.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, refErr := readTarpSearchBaseRef(ctx, view)
+	cut, cutErr := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+	_ = view.Close()
+	if refErr != nil || ref != oldRef || cutErr != nil || cut.first > oldRef.Source.Sequence+1 || cut.last != oldRef.Source.Sequence+1 {
+		t.Fatalf("refusal changed the Graph selector or lost the accepted suffix: ref=%+v cut=%+v errors=%v/%v", ref, cut, refErr, cutErr)
+	}
+
+	refuse = false
+	published, retry, err = reader.advance(ctx, graph, derived, id, cfg.analyzer, nil, search.Budget{}, cfg.options...)
+	if err != nil || retry != nil || published.ID != id || published.Source.Sequence != cut.last ||
+		published.Source.Digest != cut.digest || derived.Stats().WriteCommits != commits+1 {
+		t.Fatalf("retry did not publish the same accepted suffix: published=%+v retry=%+v err=%v", published, retry, err)
+	}
+	hits, _, err := reader.base.Load().Search(ctx, "alpha beta", 1, nil, search.MatchOptions{}, true, search.Budget{})
+	if err != nil || len(hits) != 1 || hits[0].ID != key {
+		t.Fatalf("retry lost the changed phrase: %v/%v", hits, err)
+	}
+	if got, err := readTarpSearchBaseRef(ctx, oldGraph); err != nil || got != oldRef {
+		t.Fatalf("retry changed the pinned Graph selector: %+v/%v", got, err)
+	}
+	if err := oldDerived.Validate(ctx, oldRef.Source.Watermark, nil, func(yield func(search.DiskDocument, error) bool) {
+		yield(search.DiskDocument{Key: key}, nil)
+	}, search.Budget{}); err != nil {
+		t.Fatalf("retry invalidated the old derived pin: %v", err)
+	}
 }
 
 func TestTarpDiskSearchPublicationWaitIgnoresMutationAdmission(t *testing.T) {

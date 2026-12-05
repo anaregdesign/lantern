@@ -477,7 +477,7 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 		ref := tarpSearchBaseRef{ID: id, Source: input.source}
 		lineage := view.Lineage()
 		changes := input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys)
-		current, err := index.AdvanceDiskBase(ctx, input.source, func(emit func(search.DiskDocument, error) bool) {
+		current, err := index.AdvanceDiskBaseWithWorkspace(ctx, input.source, func(emit func(search.DiskDocument, error) bool) {
 			// Derived preparation and the Graph selector consume the
 			// materialized changes and the source witness, not this view.
 			defer func() { _ = view.Close() }()

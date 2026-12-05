@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/search/internal/analysis"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -23,6 +24,26 @@ import (
 // A bounded-work rejection publishes nothing. Reopen and check the exact
 // certified footer after an uncertain Tarp commit before retrying.
 func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget) (*DiskIndex, error) {
+	return idx.advanceDiskBase(ctx, source, changes, budget, nil)
+}
+
+// AdvanceDiskBaseWithWorkspace uses the rebuild workspace ceiling for the
+// live preparation, overlay, rewrite plan and staged writes. A workspace
+// refusal is ErrBudgetExceeded and leaves the existing footer intact so the
+// caller may rebuild. Source reads, transient encoding and Tarp Apply retain
+// their own limits. Analyzers without a workspace contract use AdvanceDiskBase.
+func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget) (*DiskIndex, error) {
+	if _, ok := idx.config.analyzer.(analysis.WorkspaceDocumentAnalyzer); !ok {
+		return idx.AdvanceDiskBase(ctx, source, changes, budget)
+	}
+	current, err := idx.advanceDiskBase(ctx, source, changes, budget, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes))
+	if errors.Is(err, ErrPreparationScratch) {
+		return nil, errors.Join(ErrBudgetExceeded, err)
+	}
+	return current, err
+}
+
+func (idx *DiskIndex) advanceDiskBase(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget, reserve func(uint64) error) (*DiskIndex, error) {
 	old := idx.footer.Source
 	if !validDiskSource(source) || old.Store != source.Store || old.Corpus != source.Corpus ||
 		old.Fingerprint != source.Fingerprint || old.Epoch != source.Epoch || source.Sequence < old.Sequence ||
@@ -41,7 +62,10 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 		return nil, err
 	}
 	defer snap.Close()
-	q := &diskQuery{index: idx, snap: snap, work: work, now: source.Watermark, stats: idx.footer.Stats, capacity: idx.footer.Capacity, keepVersions: true}
+	q := &diskQuery{
+		index: idx, snap: snap, work: work, now: source.Watermark,
+		stats: idx.footer.Stats, capacity: idx.footer.Capacity, keepVersions: true, reserveWorkspace: reserve,
+	}
 	stored, err := q.required(diskKey(idx.base, diskFooterRow))
 	if err != nil {
 		return nil, err
@@ -96,16 +120,30 @@ type diskAdvanceRow struct {
 }
 
 type diskAdvancePlan struct {
-	query  *diskQuery
-	rows   map[string]diskAdvanceRow
-	terms  map[Token]*diskTermRewrite
-	footer diskFooter
-	bytes  int
+	query       *diskQuery
+	rows        map[string]diskAdvanceRow
+	terms       map[Token]*diskTermRewrite
+	footer      diskFooter
+	bytes       int
+	stagedBytes uint64
+}
+
+func (p *diskAdvancePlan) admitWorkspace(planned int, staged uint64) error {
+	// The existing plan census includes payload and per-row metadata.
+	// Leave room for backing growth and the ordered key vector as well.
+	plan := 2 * uint64(planned)
+	if staged > math.MaxUint64-plan {
+		return ErrPreparationScratch
+	}
+	return p.query.admitWorkspace(plan + staged)
 }
 
 func (p *diskAdvancePlan) reserve(size int) error {
 	if size < 0 || size > diskBuildBatchBytes-p.bytes {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskBuildBatchBytes}
+	}
+	if err := p.admitWorkspace(p.bytes+size, p.stagedBytes); err != nil {
+		return err
 	}
 	p.bytes += size
 	return nil
@@ -267,10 +305,12 @@ type diskAdvanceChange struct {
 func (p *diskAdvancePlan) orderedChanges() iter.Seq2[diskAdvanceChange, error] {
 	return func(yield func(diskAdvanceChange, error) bool) {
 		q := p.query
-		if err := p.reserve(8 * len(q.overlay.excluded)); err != nil {
+		removedBytes := 8 * len(q.overlay.excluded)
+		if err := p.reserve(removedBytes); err != nil {
 			yield(diskAdvanceChange{}, err)
 			return
 		}
+		defer func() { p.bytes -= removedBytes }()
 		keys := make([]string, 0, len(p.rows))
 		for key := range p.rows {
 			keys = append(keys, key)
@@ -331,10 +371,12 @@ func (p *diskAdvancePlan) newForwardRows() iter.Seq2[diskAdvanceChange, error] {
 		}
 		// A token (string header and class) and posting pointer use at most
 		// 32 bytes per reference on supported architectures.
-		if err := p.reserve(32 * n); err != nil {
+		refBytes := 32 * n
+		if err := p.reserve(refBytes); err != nil {
 			yield(diskAdvanceChange{}, err)
 			return
 		}
+		defer func() { p.bytes -= refBytes }()
 		refs := make([]ref, 0, n)
 		for token, term := range p.query.overlay.terms {
 			for i := range term.postings {
@@ -371,6 +413,33 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 	idx := p.query.index
 	var batch tarp.WriteBatch
 	sizer := idx.db.WriteBatchSizer()
+	var payload uint64
+	stage := func(key, value []byte, remove bool) error {
+		size := uint64(len(key)) + uint64(len(value))
+		if err := sizer.Add(uint64(len(key)), uint64(len(value))); err != nil {
+			return errors.Join(ErrBudgetExceeded, err)
+		}
+		if p.query.reserveWorkspace != nil {
+			if size > math.MaxUint64-payload {
+				return ErrPreparationScratch
+			}
+			next, err := diskBatchWorkspaceBytes(payload+size, batch.Len()+1)
+			if err != nil {
+				return err
+			}
+			if err := p.admitWorkspace(p.bytes, next); err != nil {
+				return err
+			}
+			payload += size
+			p.stagedBytes = next
+		}
+		if remove {
+			batch.Delete(key)
+		} else {
+			batch.Put(key, value)
+		}
+		return nil
+	}
 	digest := sha256.New()
 	digest.Write(idx.footer.Digest[:])
 	for change, err := range p.orderedChanges() {
@@ -395,8 +464,8 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 			}
 			p.footer.Records--
 		}
-		if err := sizer.Add(uint64(len(key)), uint64(len(change.value))); err != nil {
-			return nil, errors.Join(ErrBudgetExceeded, err)
+		if err := stage(key, change.value, change.remove); err != nil {
+			return nil, err
 		}
 		var frame [20]byte
 		framing := appendDiskNumber(frame[:0], uint64(len(key)))
@@ -405,23 +474,23 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 		digest.Write(key)
 		if change.remove {
 			digest.Write([]byte{1})
-			batch.Delete(key)
 		} else {
 			digest.Write([]byte{0})
 			digest.Write(change.value)
-			batch.Put(key, change.value)
 		}
 	}
+	// Only the atomic batch and footer remain after the ordered streams end.
+	p.query.overlay = diskQueryOverlay{}
+	p.rows, p.terms, p.bytes = nil, nil, 0
 	p.footer.Digest = [32]byte(digest.Sum(nil))
 	seal, err := json.Marshal(p.footer)
 	if err != nil {
 		return nil, err
 	}
 	key := diskKey(idx.base, diskFooterRow)
-	if err := sizer.Add(uint64(len(key)), uint64(len(seal))); err != nil {
-		return nil, errors.Join(ErrBudgetExceeded, err)
+	if err := stage(key, seal, false); err != nil {
+		return nil, err
 	}
-	batch.Put(key, seal)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

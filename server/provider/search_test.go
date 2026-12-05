@@ -305,7 +305,9 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0].ID != key {
 		t.Fatalf("rebuilt maximum-width JSON lost its phrase hit: %v, %v", hits, err)
 	}
-	doc = vertexSearchDocument(key, &v1.Vertex{Value: &v1.Vertex_String_{String_: text + " "}})
+	wide := doc
+	oversized := vertexSearchDocument(key, &v1.Vertex{Value: &v1.Vertex_String_{String_: text + " "}})
+	doc = oversized
 	out, err := run(64 << 10)
 	var analysisLimit *search.AnalysisLimitError
 	if out != nil || !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
@@ -314,6 +316,26 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	err = search.BuildDiskBaseWithWorkspace(ctx, db, 3, source, changes, analyzer, nil, opts...)
 	if !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
 		t.Fatalf("rebuilding oversized JSON changed the analysis limit: %v", err)
+	}
+
+	doc = wide
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	advanced, err := index.AdvanceDiskBaseWithWorkspace(ctx, next, changes, search.Budget{})
+	if err != nil {
+		t.Fatalf("advancing a base with a legal maximum-width JSON document: %v", err)
+	}
+	hits, _, err = advanced.Search(ctx, "alpha beta", 1, nil, search.MatchOptions{}, true, search.Budget{})
+	if err != nil || len(hits) != 1 || hits[0].ID != key {
+		t.Fatalf("advanced maximum-width JSON lost its phrase hit: %v, %v", hits, err)
+	}
+	doc = oversized
+	next.Sequence++
+	next.Digest[0]++
+	_, err = advanced.AdvanceDiskBaseWithWorkspace(ctx, next, changes, search.Budget{})
+	if !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
+		t.Fatalf("advancing oversized JSON changed the analysis limit: %v", err)
 	}
 }
 

@@ -137,7 +137,8 @@ func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared P
 			}
 		}
 	}
-	if q.reserveWorkspace != nil {
+	// Advance retains versions for writing, but does not rank these keys.
+	if q.reserveWorkspace != nil && !q.keepVersions {
 		extra := uint64(64)
 		if q.overlay.addedKeys == nil {
 			extra += 512

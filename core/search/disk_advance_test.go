@@ -80,7 +80,7 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := old.AdvanceDiskBase(ctx, next, diskTestDocuments(changes), Budget{})
+	sealed, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,13 +131,13 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 		}
 	}
 	beforeCommits = db.Stats().WriteCommits
-	unchanged, err := sealed.AdvanceDiskBase(ctx, next, diskTestDocuments(nil), Budget{})
+	unchanged, err := sealed.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(nil), Budget{})
 	if err != nil || unchanged != sealed || db.Stats().WriteCommits != beforeCommits {
 		t.Fatalf("unchanged source emitted a disk commit: %v", err)
 	}
 	reapedSource := next
 	reapedSource.Watermark = deadline.Add(time.Hour)
-	reaped, err := sealed.AdvanceDiskBase(ctx, reapedSource, nil, Budget{})
+	reaped, err := sealed.AdvanceDiskBaseWithWorkspace(ctx, reapedSource, nil, Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +155,73 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 		t.Fatalf("TTL-only materialized results = %v, statistics = %+v, error = %v", got, stats, err)
 	}
 
+}
+
+func TestAdvanceDiskBaseWorkspaceChargesPlanAndBatchTogether(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(nil), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	old, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var docs []DiskDocument
+	for i := range 32 {
+		// Long keys dominate the plan and the copied batch without relying
+		// on large analyzer or posting-block scratch to cause refusal.
+		key := fmt.Sprintf("doc:%02d:%s", i, strings.Repeat("a", 1024))
+		docs = append(docs, DiskDocument{Key: key, Document: Text("alpha beta")})
+	}
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	commits := db.Stats().WriteCommits
+	const low = 704 << 10
+	refused := errors.New("advance workspace exhausted")
+	var exhaustedAfterChanges bool
+	changesVisited := false
+	changes := func(yield func(DiskDocument, error) bool) {
+		diskTestDocuments(docs)(yield)
+		changesVisited = true
+	}
+	if _, err := old.advanceDiskBase(ctx, next, changes, Budget{}, func(bytes uint64) error {
+		if bytes > low {
+			exhaustedAfterChanges = changesVisited
+			return refused
+		}
+		return nil
+	}); !errors.Is(err, refused) || !exhaustedAfterChanges || db.Stats().WriteCommits != commits {
+		t.Fatalf("shared refusal did not stop publication after preparation: after=%t, err=%v", exhaustedAfterChanges, err)
+	}
+	if _, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions()); err != nil {
+		t.Fatalf("refusal changed the old footer: %v", err)
+	}
+
+	var last, peak uint64
+	got, err := old.advanceDiskBase(ctx, next, diskTestDocuments(docs), Budget{}, func(bytes uint64) error {
+		last, peak = bytes, max(peak, bytes)
+		if bytes > 2*low {
+			return refused
+		}
+		return nil
+	})
+	if err != nil || got == nil || db.Stats().WriteCommits != commits+1 || !sameDiskSource(got.Source(), next) {
+		t.Fatalf("retry did not publish the same cut atomically: %v", err)
+	}
+	if last == 0 || last > low || peak <= low {
+		t.Fatalf("batch alone should fit after releasing the plan: last=%d peak=%d limit=%d", last, peak, low)
+	}
+	hits, _, err := got.Search(ctx, "alpha beta", 2, nil, MatchOptions{}, true, Budget{})
+	if err != nil || len(hits) != 2 || hits[0].ID != docs[0].Key || hits[1].ID != docs[1].Key {
+		t.Fatalf("retried phrase ranking = %v, %v", hits, err)
+	}
 }
 
 func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
@@ -189,7 +256,7 @@ func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 	next.Digest[0]++
 	changes := []DiskDocument{{Key: docs[0].Key, Document: Text(shared + " changed")}}
 	commits := db.Stats().WriteCommits
-	updated, err := idx.AdvanceDiskBase(ctx, next, diskTestDocuments(changes), Budget{})
+	updated, err := idx.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}

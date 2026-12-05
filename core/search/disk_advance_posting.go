@@ -10,6 +10,8 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+const diskRewritePostingBytes = 192
+
 type diskTermRewrite struct {
 	blocks       map[uint64]*diskRewriteBlock
 	removals     []diskPostingRemoval
@@ -53,13 +55,19 @@ func (p *diskAdvancePlan) rawBlock(token Token, term *diskTermRewrite, id uint64
 		if existing := term.blocks[start]; existing != nil {
 			return existing, nil
 		}
-		postings, err := decodeRewriteBlock(row.Value, start, q.index.footer.Documents)
+		var admit func(int) error
+		if q.reserveWorkspace != nil {
+			admit = p.reserve
+		}
+		postings, err := decodeRewriteBlock(row.Value, start, q.index.footer.Documents, admit)
 		if err != nil {
 			return nil, err
 		}
-		size := 192*len(postings) + len(row.Value)
-		if err := p.reserve(size); err != nil {
-			return nil, err
+		size := diskRewritePostingBytes*len(postings) + len(row.Value)
+		if admit == nil {
+			if err := p.reserve(size); err != nil {
+				return nil, err
+			}
 		}
 		term.scratchBytes += size
 		block := &diskRewriteBlock{start: start, postings: postings}
@@ -69,11 +77,16 @@ func (p *diskAdvancePlan) rawBlock(token Token, term *diskTermRewrite, id uint64
 	return nil, diskInvalid("missing block for index advancement")
 }
 
-func decodeRewriteBlock(value []byte, start, largest uint64) ([]diskPosting, error) {
+func decodeRewriteBlock(value []byte, start, largest uint64, admit func(int) error) ([]diskPosting, error) {
 	d := diskDecoder{data: value}
 	count := d.number()
 	if len(value) > diskPostingBlockSize || count == 0 || count > diskPostingBlockDocs {
 		return nil, diskInvalid("invalid posting block size")
+	}
+	if admit != nil {
+		if err := admit(diskRewritePostingBytes*int(count) + len(value)); err != nil {
+			return nil, err
+		}
 	}
 	postings := make([]diskPosting, 0, count)
 	var prior uint64

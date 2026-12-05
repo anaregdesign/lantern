@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	diskBuildBatchBytes   = 4 << 20
-	diskBuildBatchCopies  = 3
-	diskBuildBatchOpBytes = 128
+	diskBuildBatchBytes = 4 << 20
+	diskBatchCopies     = 3
+	diskBatchOpBytes    = 128
 )
 
 // Base zero is outside the build and enumeration domain.
@@ -52,17 +52,24 @@ type diskBuildBatch struct {
 	reserveWorkspace func(uint64) error
 }
 
+func diskBatchWorkspaceBytes(bytes uint64, entries int) (uint64, error) {
+	// Charge the queued payload and allowance for copies, entry metadata
+	// and backing growth. This does not account for Tarp's internal Apply.
+	ops := uint64(entries) * diskBatchOpBytes
+	if bytes > (math.MaxUint64-ops)/diskBatchCopies {
+		return 0, ErrPreparationScratch
+	}
+	return bytes*diskBatchCopies + ops, nil
+}
+
 func (b *diskBuildBatch) admitWorkspace(preparation uint64, bytes, entries int) error {
 	if b.reserveWorkspace == nil {
 		return nil
 	}
-	// Charge the queued payload and allowance for copies, entry metadata
-	// and backing growth. This does not account for Tarp's internal Apply.
-	ops := uint64(entries) * diskBuildBatchOpBytes
-	if uint64(bytes) > (math.MaxUint64-ops)/diskBuildBatchCopies {
-		return ErrPreparationScratch
+	staged, err := diskBatchWorkspaceBytes(uint64(bytes), entries)
+	if err != nil {
+		return err
 	}
-	staged := uint64(bytes)*diskBuildBatchCopies + ops
 	if preparation > math.MaxUint64-staged {
 		return ErrPreparationScratch
 	}
@@ -161,14 +168,20 @@ func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, s
 	return buildDiskBase(ctx, db, base, source, documents, analyzer, reserve, true, opts)
 }
 
-func diskBuildWorkspaceLimit(maxDocumentBytes int) uint64 {
+func newDiskMaintenanceReserve(maxDocumentBytes int) func(uint64) error {
 	// One production projection has at most source bytes + 1 fields. Use
 	// the existing conservative preparation bound as a ceiling, not a
 	// reservation. The batch can be live through any preparation stage.
 	const fixed = uint64(preparationFixedBytes + preparationPerField +
-		diskBuildBatchCopies*diskBuildBatchBytes + diskBuildBatchOpBytes*tarp.MaxWriteBatchEntries)
+		diskBatchCopies*diskBuildBatchBytes + diskBatchOpBytes*tarp.MaxWriteBatchEntries)
 	const perByte = preparationPerInputByte + preparationPerField
-	return fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
+	limit := fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
+	return func(bytes uint64) error {
+		if bytes > limit {
+			return ErrPreparationScratch
+		}
+		return nil
+	}
 }
 
 func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {
@@ -180,13 +193,7 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	if !bounded || workspaceAnalyzer == nil {
 		reserve = nil
 	} else if reserve == nil {
-		limit := diskBuildWorkspaceLimit(config.limits.MaxDocumentBytes)
-		reserve = func(bytes uint64) error {
-			if bytes > limit {
-				return ErrPreparationScratch
-			}
-			return nil
-		}
+		reserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes)
 	}
 	if reserve != nil {
 		defer func() {
