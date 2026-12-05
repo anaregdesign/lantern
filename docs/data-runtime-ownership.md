@@ -475,12 +475,15 @@ Incremental advance uses the same maintenance ceiling for live document
 preparation, the TTL overlay, the rewrite plan and queued writes. New posting
 runs borrow the overlay. Tail growth admits both posting arrays while they
 overlap, and packed positions, rewritten blocks and new forward rows reserve
-their encoded buffers before allocation. Advance drops the overlay and plan
-before sealing the batch. A refusal keeps the current footer and selector and
-leaves the accepted Graph suffix available for retry. The bound does not
-cover loading existing posting blocks or forward rows before admission,
-Graph source and journal reads, individual metadata or footer encoding,
-Tarp Apply, or overlapping physical generations.
+their encoded buffers before allocation. Ordered predecessor and forward
+scans admit reconstructed keys and verified DATA before reading the values.
+The plan takes ownership of the encoded forward value without copying it.
+Advance drops the overlay and plan before sealing the batch. A refusal keeps
+the current footer and selector and leaves the accepted Graph suffix
+available for retry. The bound does not cover the expiry pass's earlier
+document subtraction, Graph source and journal reads, generic publication
+probes and individual metadata or footer encoding, Tarp internals, or
+overlapping physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
