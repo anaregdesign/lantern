@@ -249,11 +249,7 @@ func (r *Rows[K, V]) edgeHeadsRange(ctx context.Context, cut GenerationRows, tai
 			}
 			bounds = bounds.after(k, false)
 		}
-		keys := cut.snapshot.KeysRange(ctx, bounds.lower, bounds.upper)
-		if admit != nil {
-			keys = cut.snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit)
-		}
-		for key, err := range keys {
+		for key, err := range keysInBounds(ctx, cut.snapshot, bounds, false, admit) {
 			if err != nil {
 				yield(zero, err)
 				return

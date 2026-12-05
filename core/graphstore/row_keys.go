@@ -73,6 +73,17 @@ func (r *Rows[K, V]) edgeKey(generation uint64, family byte, key EdgeKey[K]) ([]
 	return rowcodec.EncodeEdgeKey(tuple)
 }
 
+// MinEdgeKeyLogicalBytes bounds the sum of the two projected endpoint
+// widths from an encoded Edge or incoming key, before reconstruction.
+// Ordered fields can use two bytes for a single endpoint byte.
+func MinEdgeKeyLogicalBytes(encodedBytes int) (int, error) {
+	const framingBytes = 1 + 8 + 1 + 2 + 2 // Domain, generation, family, two terminators.
+	if encodedBytes < framingBytes {
+		return 0, fmt.Errorf("%w: short ordered Edge key", ErrInvalidRow)
+	}
+	return (encodedBytes - framingBytes + 1) / 2, nil
+}
+
 func (id SourceID) diskIdentity() (byte, [24]byte, error) {
 	var local [24]byte
 	if id.IsReset() {

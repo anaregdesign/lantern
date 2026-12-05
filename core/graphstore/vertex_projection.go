@@ -159,7 +159,7 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 		if verifyData {
 			read = snap.GetDataWithAdmission
 		}
-		for k, err := range vertexKeysInBounds(ctx, snap, bounds, reverse, admitKey) {
+		for k, err := range keysInBounds(ctx, snap, bounds, reverse, admitKey) {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
@@ -179,7 +179,7 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 	}
 }
 
-func vertexKeysInBounds(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
+func keysInBounds(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
 	options := scanOptions(reverse)
 	if admit != nil {
 		return snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit, options...)
@@ -261,7 +261,7 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 		if charge != nil {
 			headers = projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
 			attachments = func(yield func(tarp.Entry, error) bool) {
-				for key, err := range vertexKeysInBounds(ctx, snap, vertices, reverse, admitKey) {
+				for key, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
 					if !yield(tarp.Entry{Key: key}, err) || err != nil {
 						return
 					}
