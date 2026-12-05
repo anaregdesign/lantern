@@ -36,13 +36,11 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 
@@ -441,8 +439,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 
-	cli := graphv1connect.NewLanternReplicationServiceClient(a.cfg.HTTPClient, baseURL)
-	applied, err := a.catchUp(ctx, addr, cli, peerNID, localSeq+1, target, msg.GetNativeResume())
+	applied, err := a.catchUp(ctx, addr, baseURL, peerNID, localSeq+1, target, msg.GetNativeResume())
 	if err != nil {
 		log.Warn("anti-entropy: catch-up failed", append([]any{
 			slog.Any("err", err), slog.Uint64("applied", applied)}, snapshotFailureAttrs(err)...)...)
@@ -501,7 +498,7 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 // the peer's own origin still resumes from the compared watermark.
 //
 // Returns the number of mutations applied during this call.
-func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1connect.LanternReplicationServiceClient, peerNID hlc.NodeID, fromSeq, target uint64, caps *pb.NativeResumeLimits) (uint64, error) {
+func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID hlc.NodeID, fromSeq, target uint64, caps *pb.NativeResumeLimits) (uint64, error) {
 	tctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
 	var transport *nativeResumeTransport
@@ -527,11 +524,14 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 		}
 		stream, err = transport.open(tctx, addr, a.cfg.NamespaceFormat, snapshotAcceptsReceiptEnvelopes(a.installer), hlc.NodeID{}, resume)
 	} else {
-		request, prepareErr := a.catchUpSubscribeRequest(tctx, addr, peerNID, fromSeq)
+		cursor, prepareErr := a.catchUpOriginCursor(tctx, peerNID, fromSeq)
 		if prepareErr != nil {
 			return 0, prepareErr
 		}
-		stream, err = a.cfg.PeerTransport.subscribe(tctx, cli, addr, request)
+		stream, err = a.cfg.PeerTransport.subscribe(tctx, baseURL, a.cfg.HTTPClient, peerSubscribeRequest{
+			namespace: a.cfg.NamespaceFormat, fromOrigins: cursor, fromLocalSeq: a.snapshotResumeLocal(addr),
+			acceptReceipts: snapshotAcceptsReceiptEnvelopes(a.installer),
+		})
 	}
 	if err != nil {
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
@@ -601,7 +601,7 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr string, cli graphv1conne
 	return applied, recvErr
 }
 
-func (a *AntiEntropy) catchUpSubscribeRequest(ctx context.Context, addr string, peerNID hlc.NodeID, fromSeq uint64) (*connect.Request[pb.SubscribeRequest], error) {
+func (a *AntiEntropy) catchUpOriginCursor(ctx context.Context, peerNID hlc.NodeID, fromSeq uint64) (map[string]uint64, error) {
 	cursor := map[string]uint64{hex.EncodeToString(peerNID[:]): fromSeq}
 	committed, found, err := committedResumeCursor(ctx, a.local)
 	if err != nil {
@@ -618,13 +618,7 @@ func (a *AntiEntropy) catchUpSubscribeRequest(ctx context.Context, addr string, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return connect.NewRequest(&pb.SubscribeRequest{
-		NamespaceFormat:        a.cfg.NamespaceFormat,
-		FromSeqPerOrigin:       cursor,
-		FromLocalSeq:           a.snapshotResumeLocal(addr),
-		AcceptGraphMutations:   true,
-		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
-	}), nil
+	return cursor, nil
 }
 
 func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason error) error {
@@ -676,26 +670,21 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
-	client := graphv1connect.NewLanternReplicationServiceClient(a.cfg.HTTPClient, baseURL)
-	request := connect.NewRequest(&pb.SubscribeRequest{
-		NamespaceFormat:        a.cfg.NamespaceFormat,
-		FromLocalSeq:           from,
-		AcceptGraphMutations:   true,
-		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(a.installer),
+	stream, err := a.cfg.PeerTransport.subscribe(ctx, baseURL, a.cfg.HTTPClient, peerSubscribeRequest{
+		namespace: a.cfg.NamespaceFormat, fromLocalSeq: from, acceptReceipts: snapshotAcceptsReceiptEnvelopes(a.installer),
+		tailToken: token, finiteTail: true,
 	})
-	request.Header().Set(snapshotTailHeader, rpcwire.SnapshotTailFinitePrefix+token)
-	stream, err := a.cfg.PeerTransport.subscribe(ctx, client, baseURL, request)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = stream.Close() }()
+	defer func() { _ = stream.close() }()
 	var through, remaining uint64
 	rangeKnown := false
 	readRange := func() error {
 		if rangeKnown {
 			return nil
 		}
-		last, valid := snapshotTailSequence(stream.ResponseHeader().Values(rpcwire.SnapshotTailThroughHeader))
+		last, valid := stream.snapshotTailThrough()
 		if !valid || last < from-1 || last-(from-1) > rpcwire.SnapshotTailMaxFiniteSpan {
 			return connect.NewError(connect.CodeFailedPrecondition, errors.New("invalid Snapshot tail range"))
 		}
@@ -741,17 +730,9 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 			return applyErr
 		}
 	}
-	completed, valid := snapshotTailSequence(stream.ResponseTrailer().Values(rpcwire.SnapshotTailCompleteTrailer))
+	completed, valid := stream.snapshotTailCompletion()
 	if remaining != 0 || !valid || completed != through {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail lacks exact completion"))
 	}
 	return nil
-}
-
-func snapshotTailSequence(values []string) (uint64, bool) {
-	if len(values) != 1 {
-		return 0, false
-	}
-	seq, err := strconv.ParseUint(values[0], 10, 64)
-	return seq, err == nil && strconv.FormatUint(seq, 10) == values[0]
 }

@@ -1487,8 +1487,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	log.Info("replication pump: peer transition",
 		slog.String("transition", "connect"))
 
-	cli := graphv1connect.NewLanternReplicationServiceClient(p.cfg.HTTPClient, baseURL)
-	err, preparationErr := p.subscribeCommitted(ctx, cli, baseURL, peer, status)
+	err, preparationErr := p.subscribeCommitted(ctx, baseURL, peer, status)
 	if preparationErr != nil {
 		return preparationErr
 	}
@@ -1558,7 +1557,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			if err := p.checkOwnOriginAfterSnapshot(ctx, status); err != nil {
 				return disconnect(err)
 			}
-			err = p.subscribeWithTail(ctx, cli, peer, nil, from, false, tailToken)
+			err = p.subscribeWithTail(ctx, baseURL, peer, nil, from, false, tailToken)
 		} else {
 			resume := resumeAfterSnapshot(header)
 			skipSelf := false
@@ -1589,7 +1588,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 				}
 				skipSelf = own.skip
 			}
-			err = p.subscribe(ctx, cli, peer, resume.origins, resume.local, skipSelf)
+			err = p.subscribe(ctx, baseURL, peer, resume.origins, resume.local, skipSelf)
 		}
 		if err == nil {
 			disconnectPeer("clean")
@@ -1609,7 +1608,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	return disconnect(err)
 }
 
-func (p *Pump) subscribeCommitted(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, baseURL string, peer pumpPeerAttempt, status *pb.PeerStatusResponse) (resultErr, preparationErr error) {
+func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pumpPeerAttempt, status *pb.PeerStatusResponse) (resultErr, preparationErr error) {
 	var transport *nativeResumeTransport
 	if p.cfg.PeerTransport != nil {
 		transport = p.cfg.PeerTransport.resume
@@ -1642,7 +1641,7 @@ func (p *Pump) subscribeCommitted(ctx context.Context, cli graphv1connect.Lanter
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: peer has committed local-origin history beyond this replica's cursor")), nil
 	}
 	if resume == nil {
-		return p.subscribe(ctx, cli, peer, cursor, 0, own.skip), nil
+		return p.subscribe(ctx, baseURL, peer, cursor, 0, own.skip), nil
 	}
 	var exclude hlc.NodeID
 	if own.skip {
@@ -1751,31 +1750,24 @@ func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, next uint64) (selfE
 // retained tail after ring eviction without an unnecessary Snapshot. Snapshot
 // recovery passes the later of the header-derived and committed origin cursors
 // so the live tail starts after the latest verified local cut.
-func (p *Pump) subscribe(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool) error {
-	return p.subscribeWithTail(ctx, cli, peer, cursor, fromLocalSeq, skipSelf, "")
+func (p *Pump) subscribe(ctx context.Context, baseURL string, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool) error {
+	return p.subscribeWithTail(ctx, baseURL, peer, cursor, fromLocalSeq, skipSelf, "")
 }
 
-func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool, tailToken string) error {
+func (p *Pump) subscribeWithTail(ctx context.Context, baseURL string, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool, tailToken string) error {
 	if skipSelf {
 		// The origin cannot advance beyond this cursor; only a proven
 		// locally committed graph-only origin uses the exclusion.
 		cursor = maps.Clone(cursor)
 		cursor[hex.EncodeToString(p.cfg.NodeID[:])] = math.MaxUint64
 	}
-	request := connect.NewRequest(&pb.SubscribeRequest{
-		NamespaceFormat:        p.cfg.NamespaceFormat,
-		FromSeqPerOrigin:       cursor,
-		FromLocalSeq:           fromLocalSeq,
-		AcceptGraphMutations:   true,
-		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(p.installer),
-	})
-	if tailToken != "" {
-		request.Header().Set(snapshotTailHeader, tailToken)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stream, err := p.cfg.PeerTransport.subscribe(ctx, cli, peer.addr, request)
+	stream, err := p.cfg.PeerTransport.subscribe(ctx, baseURL, p.cfg.HTTPClient, peerSubscribeRequest{
+		namespace: p.cfg.NamespaceFormat, fromOrigins: cursor, fromLocalSeq: fromLocalSeq,
+		acceptReceipts: snapshotAcceptsReceiptEnvelopes(p.installer), tailToken: tailToken,
+	})
 	if err != nil {
 		return &peerSubscribeError{err}
 	}

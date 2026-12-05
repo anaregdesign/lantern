@@ -96,41 +96,6 @@ type mutationReceiveStream interface {
 	close() error
 }
 
-type ordinaryMutationStream struct {
-	*connect.ServerStreamForClient[pb.SubscribeResponse]
-	ctx   context.Context
-	codec *peerMutationCodec
-	wire  *peerMutationWireReceive
-}
-
-func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
-	if s.codec != nil {
-		conn, err := s.Conn()
-		if err != nil {
-			return peerMutationReceiveError(s.ctx, err), nil
-		}
-		// Both full-mutation protocols carry Mutation in field 1. Decode
-		// the mutation-only envelope so an unrelated identity map cannot
-		// allocate, and keep the message out of ServerStream.Msg.
-		var response pb.SubscribeWithResumeResponse
-		err = conn.Receive(&response)
-		s.wire.release()
-		if err != nil {
-			return peerMutationReceiveError(s.ctx, err), nil
-		}
-		return consumePeerMutation(&response, s.codec, consume)
-	}
-	if s.Receive() {
-		return nil, consume(s.Msg().GetMutation())
-	}
-	if err := s.Err(); err != nil {
-		return peerMutationReceiveError(s.ctx, err), nil
-	}
-	return peerMutationReceiveError(s.ctx, io.EOF), nil
-}
-
-func (s ordinaryMutationStream) close() error { return s.Close() }
-
 type nativeMutationStream struct {
 	*connect.BidiStreamForClient[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]
 	ctx   context.Context

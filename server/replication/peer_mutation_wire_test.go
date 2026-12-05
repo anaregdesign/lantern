@@ -66,7 +66,7 @@ func TestPeerMutationWireReceiveUnchargedIdleAndTerminalStatus(t *testing.T) {
 	if wire.charge != 0 {
 		t.Fatalf("idle stream acquired %d bytes", wire.charge)
 	}
-	s := ordinaryMutationStream{ServerStreamForClient: raw, ctx: t.Context(), codec: &peerMutationCodec{}, wire: wire}
+	s := ordinaryMutationStream{stream: raw, ctx: t.Context(), codec: &peerMutationCodec{}, wire: wire}
 	t.Cleanup(func() { _ = s.close() })
 	err, _ = s.receiveMutation(func(*pb.Mutation) error {
 		t.Fatal("terminal status reached Apply")
