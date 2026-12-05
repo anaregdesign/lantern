@@ -77,13 +77,14 @@ func TestLantern_PutGetDeleteVertex(t *testing.T) {
 	}
 }
 
-type cancelWireAddBatch struct {
+type cancelWireMutationBatch struct {
 	provider.ExecutorObservations
 	armed <-chan context.CancelFunc
 }
 
-func (m cancelWireAddBatch) OnBatch(op string, size int) {
-	if op == "AddEdges" {
+func (m cancelWireMutationBatch) OnBatch(op string, size int) {
+	switch op {
+	case "AddEdges", "PutVertices", "DeleteVertices":
 		select {
 		case cancel := <-m.armed:
 			cancel()
@@ -93,7 +94,7 @@ func (m cancelWireAddBatch) OnBatch(op string, size int) {
 	m.ExecutorObservations.OnBatch(op, size)
 }
 
-func TestGraphOnlyOrdinaryAddCancellationOverRealConnect(t *testing.T) {
+func TestGraphOnlyMutationCancellationOverRealConnect(t *testing.T) {
 	t.Setenv("LANTERN_AUTH_MODE", "off")
 	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
@@ -114,7 +115,7 @@ func TestGraphOnlyOrdinaryAddCancellationOverRealConnect(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
 	armed := make(chan context.CancelFunc, 1)
-	executor := rt.Executor().WithHotPathMetrics(cancelWireAddBatch{
+	executor := rt.Executor().WithTombstoneTTL(time.Hour).WithHotPathMetrics(cancelWireMutationBatch{
 		ExecutorObservations: provider.ExecutorObservations{DomainMetrics: provider.NewDomainMetrics(prometheus.NewRegistry(), cfg.Observability)},
 		armed:                armed,
 	})
@@ -124,7 +125,7 @@ func TestGraphOnlyOrdinaryAddCancellationOverRealConnect(t *testing.T) {
 	}
 	capture := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			if req.Header().Get("X-Test-Cancel-Add") != "1" {
+			if req.Header().Get("X-Test-Cancel-Mutation") != "1" {
 				return next(ctx, req)
 			}
 			requestCtx, cancel := context.WithCancel(ctx)
@@ -138,7 +139,7 @@ func TestGraphOnlyOrdinaryAddCancellationOverRealConnect(t *testing.T) {
 	add := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 7}}
 	before := executor.LocalSeq(rt.NodeID())
 	request := connect.NewRequest(add)
-	request.Header().Set("X-Test-Cancel-Add", "1")
+	request.Header().Set("X-Test-Cancel-Mutation", "1")
 	if _, err := rpc.AddEdge(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
 		t.Fatalf("canceled Add = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
 	}
@@ -150,6 +151,40 @@ func TestGraphOnlyOrdinaryAddCancellationOverRealConnect(t *testing.T) {
 	if err != nil || got.Msg.GetEffectiveWeight() != 7 || executor.LocalSeq(rt.NodeID()) != before+1 {
 		t.Fatalf("Add retry = %v/%v, want one committed Source", got, err)
 	}
+	t.Run("conditional Put", func(t *testing.T) {
+		put := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{{Key: "new"}}}
+		before := executor.LocalSeq(rt.NodeID())
+		request := connect.NewRequest(put)
+		request.Header().Set("X-Test-Cancel-Mutation", "1")
+		if _, err := rpc.PutVertices(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+			t.Fatalf("canceled Put = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+		}
+		if _, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "new"})); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("canceled Put left a Vertex: %v", err)
+		}
+		got, err := rpc.PutVertices(ctx, connect.NewRequest(put))
+		if err != nil || !slices.Equal(got.Msg.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}) ||
+			executor.LocalSeq(rt.NodeID()) != before+1 {
+			t.Fatalf("Put retry = %v/%v, want one committed Vertex", got, err)
+		}
+	})
+	t.Run("causal Delete", func(t *testing.T) {
+		del := &pb.DeleteVerticesRequest{Keys: []string{"tail", "tail"}}
+		before := executor.LocalSeq(rt.NodeID())
+		request := connect.NewRequest(del)
+		request.Header().Set("X-Test-Cancel-Mutation", "1")
+		if _, err := rpc.DeleteVertices(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+			t.Fatalf("canceled Delete = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+		}
+		if _, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "tail"})); err != nil {
+			t.Fatalf("canceled Delete changed a Vertex: %v", err)
+		}
+		got, err := rpc.DeleteVertices(ctx, connect.NewRequest(del))
+		if err != nil || got.Msg.GetDeleted() != 1 || !slices.Equal(got.Msg.GetExisted(), []bool{true, false}) ||
+			executor.LocalSeq(rt.NodeID()) != before+1 {
+			t.Fatalf("Delete retry = %v/%v, want one committed Delete", got, err)
+		}
+	})
 }
 
 func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {

@@ -84,6 +84,13 @@ the runtime for durable recovery, as does an interruption between Tarp
 selection and visibility release. Pending GraphOnly effects with overlapping
 scope still use their ordered repair proof.
 
+A certified ordinary local Vertex Put or exact Delete in GraphOnly or sparse
+Receipt remains cancelable until the WAL attempt begins. Before then,
+cancellation discards the reversible stage without selecting Graph, Origin
+or Relay. An all-skipped conditional Put also observes cancellation. Once the
+attempt begins, the publisher settles it independently of the request, as it
+does for repair of an already applied Original.
+
 Namespaced GraphOnly prefix Delete stages the ordered victims chosen
 from the authorized Graph cut. A qualified overlap masks the earlier owned
 Vertex absences before counting victims. A definitely refused certified

@@ -195,6 +195,175 @@ func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
 	}
 }
 
+func TestCertifiedLocalVertexCancellationBeforeWAL(t *testing.T) {
+	for _, profile := range []string{"GraphOnly", "Receipt"} {
+		t.Run(profile, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			var rt *ServingRuntime
+			var executor *Executor
+			if profile == "Receipt" {
+				rt, executor = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, certifiedReceiptOrdinaryAddConfig(dir), true, true)
+				if executor.sparseReceiptVertexGraph() == nil {
+					t.Fatal("expected a certified stored Receipt Vertex cut")
+				}
+			} else {
+				rt = openDurableD3SnapshotTestRuntime(t, dir, 1)
+				executor = rt.Executor()
+				if !executor.hasCertifiedGraphOnlyVertexOwner(rt.graph) {
+					t.Fatal("expected a certified GraphOnly Vertex cut")
+				}
+			}
+			executor.WithTombstoneTTL(time.Hour)
+			api := executor.Public()
+			const floorFreeKey = "floor-free"
+			seed := &pb.Vertex{Key: "seed", Value: &pb.Vertex_String_{String_: "original"}}
+			if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{seed, {Key: floorFreeKey}}}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			type selectedCut struct{ relay, origin, revision uint64 }
+			selected := func(t *testing.T) selectedCut {
+				t.Helper()
+				tip, _ := rt.log.LastSeq()
+				return selectedCut{tip, requireCommittedOriginSequence(t, executor, rt.NodeID()), rt.GraphStore().CommittedRevision()}
+			}
+			checkCanceled := func(t *testing.T, apply func(context.Context, context.CancelFunc) error) selectedCut {
+				t.Helper()
+				before := selected(t)
+				views := rt.GraphStore().StorageObservation().GraphReadViews
+				requestCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				err := apply(requestCtx, cancel)
+				after := selected(t)
+				if connect.CodeOf(err) != connect.CodeCanceled || !errors.Is(err, context.Canceled) ||
+					after != before ||
+					rt.GraphStore().StorageObservation().GraphReadViews != views ||
+					executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || executor.receiptCommitFaulted {
+					t.Fatalf("canceled Vertex write = %v; selected cut %+v -> %+v", err, before, after)
+				}
+				return before
+			}
+			checkRetry := func(t *testing.T, before selectedCut, commits uint64) {
+				t.Helper()
+				want := selectedCut{before.relay + commits, before.origin + commits, before.revision + commits}
+				if after := selected(t); after != want {
+					t.Fatalf("retry selected %+v, want %+v", after, want)
+				}
+			}
+			checkCanceledAtBatch := func(t *testing.T, op string, apply func(context.Context) error) selectedCut {
+				t.Helper()
+				return checkCanceled(t, func(ctx context.Context, cancel context.CancelFunc) error {
+					executor.WithHotPathMetrics(cancelOnBatch{operation: op, cancel: cancel})
+					defer executor.WithHotPathMetrics(noopHotPathMetrics{})
+					return apply(ctx)
+				})
+			}
+			for _, tc := range []struct {
+				name    string
+				items   []*pb.Vertex
+				want    []pb.PutOutcome
+				commits uint64
+			}{
+				{"all-skipped Put", []*pb.Vertex{seed}, []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET}, 0},
+				{"conditional Put", []*pb.Vertex{seed, {Key: "fresh"}},
+					[]pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					request := &pb.PutVerticesRequest{IfAbsent: true, Vertices: tc.items}
+					before := checkCanceledAtBatch(t, "PutVertices", func(ctx context.Context) error {
+						_, err := api.PutVertices(ctx, request)
+						return err
+					})
+					reply, err := api.PutVertices(ctx, request)
+					if err != nil || !slices.Equal(reply.GetOutcomes(), tc.want) {
+						t.Fatalf("conditional Put retry = %v/%v", reply, err)
+					}
+					checkRetry(t, before, tc.commits)
+				})
+			}
+			for _, tc := range []struct {
+				name, key string
+				ttl       time.Duration
+			}{{"causal Delete", seed.GetKey(), time.Hour}, {"floor-free Delete", floorFreeKey, 0}} {
+				t.Run(tc.name, func(t *testing.T) {
+					executor.WithTombstoneTTL(tc.ttl)
+					request := &pb.DeleteVerticesRequest{Keys: []string{tc.key, tc.key}}
+					before := checkCanceledAtBatch(t, "DeleteVertices", func(ctx context.Context) error {
+						_, err := api.DeleteVertices(ctx, request)
+						return err
+					})
+					reply, err := api.DeleteVertices(ctx, request)
+					if err != nil || reply.GetDeleted() != 1 || !slices.Equal(reply.GetExisted(), []bool{true, false}) {
+						t.Fatalf("exact Delete retry = %v/%v", reply, err)
+					}
+					checkRetry(t, before, 1)
+				})
+			}
+			if profile == "GraphOnly" {
+				t.Run("after reversible Delete stage", func(t *testing.T) {
+					key := keyspace.DataPrefix + "late"
+					if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "late"}}); err != nil {
+						t.Fatal(err)
+					}
+					before := checkCanceled(t, func(ctx context.Context, cancel context.CancelFunc) error {
+						gate := executor.lockPublicationGate("local_delete", false)
+						defer gate.Unlock()
+						if err := executor.prepareLocalMutationLocked(); err != nil {
+							t.Fatal(err)
+						}
+						keys := []string{key}
+						publication, err := executor.beginLocalVertexPublication(ctx, rt.graph, keys)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer publication.leave()
+						if !publication.rollbackFreshVertex {
+							t.Fatal("Delete did not qualify for certified staging")
+						}
+						stamp := executor.clock.Now()
+						stage, err := rt.graph.BeginGraphOnlyVertexDelete(ctx, keys, stamp, time.Time{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						publication.graph = stage
+						if !slices.Equal(stage.Result().Existed(), []bool{true}) {
+							t.Fatal("stage did not own the live Vertex")
+						}
+						cancel()
+						op := &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: keys}}}
+						_, err = executor.deleteStagedLocalVerticesLocked(ctx, stage, op, stamp, time.Time{}, false, publication)
+						if publication.attempted {
+							t.Fatal("canceled Delete entered the WAL attempt")
+						}
+						return err
+					})
+					reply, err := api.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "late"})
+					if err != nil || !reply.GetExisted() {
+						t.Fatalf("after-stage Delete retry = %v/%v", reply, err)
+					}
+					checkRetry(t, before, 1)
+				})
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+seed.GetKey())
+			if err != nil || !found || row.Value.GetString_() != seed.GetString_() {
+				t.Fatalf("old pin after canceled attempts and retries = %v/%t/%v", row.Value, found, err)
+			}
+		})
+	}
+}
+
 func TestVertexPutPublishesOneCutThroughTarpStagedApply(t *testing.T) {
 	for _, receipt := range []bool{false, true} {
 		name := "GraphOnly"

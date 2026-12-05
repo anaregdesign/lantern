@@ -27,6 +27,18 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+type cancelOnBatch struct {
+	noopHotPathMetrics
+	operation string
+	cancel    context.CancelFunc
+}
+
+func (m cancelOnBatch) OnBatch(op string, _ int) {
+	if op == m.operation {
+		m.cancel()
+	}
+}
+
 func rejectGraphStageAfterRowsForTest(rt *ServingRuntime, refusal error) func() {
 	write := rt.tarp.stage
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,

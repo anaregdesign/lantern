@@ -455,13 +455,13 @@ func (w *localVertexWALWriter) StorageApplicationTime() time.Time {
 }
 
 func (p *stagedPublication) commitLocalVertexWAL(
-	effect mutationlog.MutationOp, mutation *pb.Mutation, ts hlc.Timestamp, writer *localVertexWALWriter, release func(),
+	ctx context.Context, effect mutationlog.MutationOp, mutation *pb.Mutation, ts hlc.Timestamp, writer *localVertexWALWriter, release func(),
 ) (publicationDisposition, error) {
 	s := p.service
 	if !writer.repairing() && writer.requiresSearchAdmission() {
 		p.applyWindow = s.replicationCutMu.priorGraphApplyWindow(s.runtime.tarp.db)
 	}
-	return p.commitGraph(context.Background(), effect, mutation, ts, writer, nil, release)
+	return p.commitGraph(ctx, effect, mutation, ts, writer, nil, release)
 }
 
 func (s *Executor) putLocalVerticesLocked(
@@ -556,14 +556,15 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	ts hlc.Timestamp, ifAbsent bool,
 	admission *graphcache.WriteAdmission, publication *stagedPublication,
 ) (*pb.PutVerticesResponse, error) {
-	// Keep the application and owned WAL attempt together under the executor
-	// gate, even if the original caller is gone.
 	release, err := s.holdDiskSearchAdmission(ctx)
 	if err != nil {
 		return nil, rpcwire.ContextError(err)
 	}
 	publication.releaseSearch = release
-	ctx = context.WithoutCancel(ctx)
+	if !publication.rollbackFreshVertex && !publication.originHeld {
+		// Legacy staging may retain a Graph-first repair on refusal.
+		ctx = context.WithoutCancel(ctx)
+	}
 	var dirty bool
 	if !publication.rollbackFreshVertex {
 		dirty, err = s.localVertexStageUsesAppliedView(graph, keys)
@@ -596,6 +597,9 @@ func (s *Executor) putStagedLocalVerticesLocked(
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
 	}
 	if effect == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, rpcwire.ContextError(err)
+		}
 		return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
 	}
 	if !publication.rollbackFreshVertex {
@@ -625,7 +629,9 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 	}
 	defer publication.leave()
 	if graph != nil && (cut == nil || graph.OmitsPermanentIsolatedVertices()) {
-		ctx = context.WithoutCancel(ctx)
+		if !publication.rollbackFreshVertex && !publication.originHeld {
+			ctx = context.WithoutCancel(ctx)
+		}
 		var dirty bool
 		if !publication.rollbackFreshVertex {
 			dirty, err = s.localVertexStageUsesAppliedView(graph, keys)
@@ -816,7 +822,10 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 	}
 	mutation := effect.GraphMutation()
 	ts := hlcFromProto(mutation.GetHlc())
-	disposition, err := publication.commitLocalVertexWAL(effect, mutation, ts, writer, stage.Commit)
+	if !publication.rollbackFreshVertex {
+		ctx = context.WithoutCancel(ctx)
+	}
+	disposition, err := publication.commitLocalVertexWAL(ctx, effect, mutation, ts, writer, stage.Commit)
 	if err != nil {
 		if !publication.attempted {
 			return err

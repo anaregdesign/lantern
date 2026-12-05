@@ -9744,17 +9744,6 @@ func TestCertifiedReceiptDisjointPutsDuringOrdinaryAddRepair(t *testing.T) {
 	}
 }
 
-type cancelOrdinaryAddBatch struct {
-	noopHotPathMetrics
-	cancel context.CancelFunc
-}
-
-func (m cancelOrdinaryAddBatch) OnBatch(op string, _ int) {
-	if op == "AddEdges" {
-		m.cancel()
-	}
-}
-
 func TestCertifiedOrdinaryAddCancellationBeforeWAL(t *testing.T) {
 	for _, profile := range []string{"GraphOnly", "Receipt"} {
 		t.Run(profile, func(t *testing.T) {
@@ -9776,7 +9765,7 @@ func TestCertifiedOrdinaryAddCancellationBeforeWAL(t *testing.T) {
 			revision := rt.GraphStore().CommittedRevision()
 			attempt, cancel := context.WithCancel(ctx)
 			defer cancel()
-			service.WithHotPathMetrics(cancelOrdinaryAddBatch{cancel: cancel})
+			service.WithHotPathMetrics(cancelOnBatch{operation: "AddEdges", cancel: cancel})
 			response, err := api.AddEdge(attempt, request)
 			service.WithHotPathMetrics(noopHotPathMetrics{})
 			after, _ := rt.log.LastSeq()

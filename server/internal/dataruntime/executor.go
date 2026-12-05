@@ -781,7 +781,7 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 		}
 	} else {
 		publication := stagedPublication{service: s}
-		_, err := publication.commitLocalVertexWAL(effect, mutation, ts, writer, nil)
+		_, err := publication.commitLocalVertexWAL(context.Background(), effect, mutation, ts, writer, nil)
 		if err != nil {
 			return err
 		}
