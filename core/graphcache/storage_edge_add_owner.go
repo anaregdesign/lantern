@@ -635,13 +635,15 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		if retainedContribution && !retained.expiration.IsZero() && now.Before(retained.expiration) {
 			return nil, nil
 		}
+		if _, pendingDuplicate := changes[id]; pendingDuplicate {
+			// The checked live Source already rejects this Add, even when
+			// the incoming stamp is also below the selected Edge floor.
+			continue
+		}
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		effect := state.transition(addWrite, stamp, now)
 		if effect != appendSource {
 			return nil, nil
-		}
-		if _, pendingDuplicate := changes[id]; pendingDuplicate {
-			continue
 		}
 		if _, requestDuplicate := selected[id]; requestDuplicate {
 			continue

@@ -7175,6 +7175,113 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyStalePeerAppendDoesNotTakeRepairOwnership(t *testing.T) {
+	for _, originalFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("original first=%t", originalFirst), func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, s := openNamespacedStoredPrefixRuntime(t, dir)
+			if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
+				t.Fatal(err)
+			}
+			key := graphstore.EdgeKey[string]{Tail: "data:a", Head: "data:b"}
+			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse stale peer Add")}
+			original := holdPeerProtectedAddForTest(t, rt, s, key, true, refused)
+			owner, peer := hlc.NodeID(original.GetOrigin()), hlc.NodeID{3}
+			held := s.provedPeerGraphOwner(owner)
+			record := pendingEdgeRelayRecord(t, s, owner)
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			header, found, err := rows.GetEdge(old.Snapshot, old.Generation, key)
+			if err != nil || !found || header.HLC.WallNs == 0 {
+				t.Fatalf("missing certified Reset predecessor: %+v/%t/%v", header, found, err)
+			}
+			stale := proto.Clone(original).(*pb.Mutation)
+			stale.Origin, stale.Hlc = peer[:], newHLC(header.HLC.WallNs-1, peer)
+			stale.GetOp().GetAddEdge().Edge.Weight = 99
+			_, items := replicatedEdgeAddItems(stale)
+			proof, err := rt.graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], hlcFromProto(stale.Hlc))
+			if err != nil || proof == nil || *proof != (graphcache.EdgeAddOutcome{Effective: 5}) {
+				t.Fatalf("same-cut cold duplicate proof = %+v/%v", proof, err)
+			}
+			tip, _ := rt.log.LastSeq()
+			for range 2 {
+				restore := rejectGraphStageAfterRowsForTest(rt, refused)
+				err := s.ApplyMutation(ctx, stale)
+				restore()
+				pending := s.pendingMutations[peer][1]
+				if last, _ := rt.log.LastSeq(); !errors.Is(err, refused) || last != tip ||
+					rt.GraphStore().CommittedRevision() != old.Revision || s.publicationFaultCount != 1 ||
+					s.provedPeerGraphOwner(owner) != held || requireCommittedOriginSequence(t, s, peer) != 0 ||
+					pending == nil || pending.applied || pending.faulted || pending.walOp != nil || pending.originProof != nil ||
+					!proto.Equal(pending.mutation, stale) {
+					t.Fatalf("definite refusal promoted the stale duplicate to an applied owner: %v", err)
+				}
+			}
+			id := graphstore.SourceID{ContribID: items[0].ContribID}
+			checkSource := func(view *graphstore.ReadView, want bool) {
+				t.Helper()
+				source, found, err := rows.GetSource(view.Snapshot, view.Generation, key, id)
+				if err != nil || found != want || found && !source.Equal(graphstore.Source{HLC: hlcFromProto(original.Hlc), Weight: 3}) {
+					t.Fatalf("stale Add changed original Source = %+v/%t/%v, want present %t", source, found, err, want)
+				}
+			}
+			first, second := stale, original
+			originalSeq := tip + 2
+			if originalFirst {
+				first, second = second, first
+				originalSeq--
+			}
+			if err := s.ApplyMutation(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				checkSource(view, originalFirst)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ApplyMutation(ctx, second); err != nil {
+				t.Fatal(err)
+			}
+			checkSource(old, false)
+			if last, _ := rt.log.LastSeq(); last != tip+2 || s.pendingCount != 0 || s.pendingBytes != 0 ||
+				s.publicationFaultCount != 0 || rt.graph.ResidentEdgeCount() != 0 {
+				t.Fatal("each delivery should select once and release its custody")
+			}
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = openNamespacedStoredPrefixRuntime(t, dir)
+			if requireCommittedOriginSequence(t, s, owner) != 1 || requireCommittedOriginSequence(t, s, peer) != 1 {
+				t.Fatal("reopened cut lost an Origin")
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				checkSource(view, true)
+				assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, originalSeq, record)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			entries := mustRetainedPayloads(t, rt.log)
+			entry := entries[len(entries)-2]
+			if originalFirst {
+				entry = entries[len(entries)-1]
+			}
+			effect, ok := entry.Op.(*graphAddEffectEnvelope)
+			if !ok || len(effect.AcceptedIndexes) != 0 || !proto.Equal(effect.GraphMutation(), stale) {
+				t.Fatal("stale Add did not publish its exact no-row Relay evidence")
+			}
+		})
+	}
+}
+
 func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                                 string
