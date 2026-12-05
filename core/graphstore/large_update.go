@@ -948,7 +948,9 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 		prefix := binary.BigEndian.AppendUint64([]byte{domain}, p.generation)
 		rows := snap.ScanPrefix(ctx, prefix)
 		if domain == rowcodec.GraphDomain && filter.ledger.generation != 0 {
-			rows = graphRangeOutsideSourceRetirement(ctx, snap, filter.ledger, prefixBounds(prefix))
+			rows = scanOutsideSourceRetirement(ctx, snap, filter.ledger, prefixBounds(prefix), func(span scanBounds) iter.Seq2[tarp.Entry, error] {
+				return snap.ScanRange(ctx, span.lower, span.upper)
+			})
 		}
 		for entry, err := range rows {
 			if err != nil {

@@ -43,13 +43,17 @@ Reclamation uses fixed row widths to select up to 128 Source pairs before readin
 
 Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
 
-Native Graph Backup and restore verification match each Vertex attachment to
-its ordered header before reading DATA. The header admits the attachment's
-exact indexed width. The physical digest also checks Vertex and scoped Edge
-header widths, fixed Source widths and empty order rows before DATA. Valid
-rows retain the original byte framing, order and selected Source census.
-This does not admit reconstructed keys or account for opaque service rows,
-other Graph families, concurrent pins, or the native copy and reopen work.
+Native Graph Backup, restore and Snapshot image reads match each Vertex
+attachment to its ordered header and admit its exact indexed width before
+reading DATA. Physical hashing and logical Graph comparison also check the
+known fixed widths of Graph headers, Source, causal floors, adjacency,
+topology, deadline and retirement rows before DATA. Backup requires scoped
+Edge headers for its selected Source census; Snapshot can compare both
+supported header forms. The physical hash still receives exact ordered
+records, including owned retirement debt, while logical comparison skips
+retired Source ranges. This bounds individual Graph reads, not the aggregate
+of reconstructed keys, both sides of a comparison, opaque service rows and
+concurrent pins. It does not account for native copy or reopen work.
 
 ## Derived and transient state
 

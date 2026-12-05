@@ -29,7 +29,8 @@ type Stats struct {
 	NonemptyTails, Edges uint64
 }
 
-const countsSize = 16
+// CountsSize is the encoded width of a topology total or degree row.
+const CountsSize = 16
 
 func (s Stats) Valid() bool {
 	return s.NonemptyTails <= s.Edges && (s.NonemptyTails != 0 || s.Edges == 0)
@@ -46,7 +47,7 @@ func ReadStats(snap *tarp.Snapshot, gen uint64) (Stats, bool, error) {
 			return Stats{}, fmt.Errorf("%w: inconsistent topology totals", rowcodec.ErrInvalidRow)
 		}
 		return stats, nil
-	}, nil, rowcodec.RequireValueWidth(countsSize, "topology totals"))
+	}, nil, rowcodec.RequireValueWidth(CountsSize, "topology totals"))
 }
 
 func ReadDegree(snap *tarp.Snapshot, physical []byte) (Degree, error) {
@@ -56,14 +57,14 @@ func ReadDegree(snap *tarp.Snapshot, physical []byte) (Degree, error) {
 			return Degree{}, fmt.Errorf("%w: empty topology degree row", rowcodec.ErrInvalidRow)
 		}
 		return degree, nil
-	}, nil, rowcodec.RequireValueWidth(countsSize, "topology degree"))
+	}, nil, rowcodec.RequireValueWidth(CountsSize, "topology degree"))
 	return degree, err
 }
 
 // VerifyDegree checks the matched row against its ordered Edge census on DATA,
 // rather than relying on the point-read cache.
 func VerifyDegree(ctx context.Context, snap *tarp.Snapshot, physical []byte, want Degree) error {
-	value, err := snap.GetDataWithAdmission(ctx, physical, rowcodec.RequireValueWidth(countsSize, "topology degree"))
+	value, err := snap.GetDataWithAdmission(ctx, physical, rowcodec.RequireValueWidth(CountsSize, "topology degree"))
 	if err != nil {
 		return err
 	}
@@ -81,7 +82,7 @@ func Key(gen uint64, encoded string) ([]byte, error) {
 }
 
 func EncodeCounts(first, second uint64) []byte {
-	var value [countsSize]byte
+	var value [CountsSize]byte
 	binary.BigEndian.PutUint64(value[:8], first)
 	binary.BigEndian.PutUint64(value[8:], second)
 	return value[:]

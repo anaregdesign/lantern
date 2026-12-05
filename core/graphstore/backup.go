@@ -101,18 +101,11 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 	if err != nil {
 		return [32]byte{}, err
 	}
-	vertexHeaders, err := rowcodec.FamilyPrefix(generation, rowcodec.VertexMetadataFamily)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	nextHeader, stop := iter.Pull2(projectedEntries(ctx, snap, prefixBounds(vertexHeaders), false, nil, true))
-	defer stop()
 	edgeHeaders, err := rowcodec.FamilyPrefix(generation, rowcodec.EdgeFamily)
 	if err != nil {
 		return [32]byte{}, err
 	}
 	edgeWidth := rowcodec.RequireValueWidth(scopedEdgeValueBytes, "scoped Edge header")
-	orderWidth := rowcodec.RequireValueWidth(0, "Source order row")
 	nextEdge, stopEdges := iter.Pull2(rowcodec.ScanSized(ctx, snap, snap.KeysPrefix(ctx, edgeHeaders), edgeWidth))
 	defer stopEdges()
 	census := backupSourceCensus{nextEdge: nextEdge}
@@ -133,66 +126,22 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 		h.Write(row.Value)
 	}
 	graphPrefix := binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, generation)
-	for key, err := range snap.KeysPrefix(ctx, graphPrefix) {
+	for row, err := range scanGraphImageRows(ctx, snap, generation, snap.KeysPrefix(ctx, graphPrefix), true, edgeWidth) {
 		if err != nil {
 			return [32]byte{}, err
 		}
-		if len(key) <= len(graphPrefix) {
-			return [32]byte{}, ErrInvalidManifest
-		}
-		family := key[len(graphPrefix)]
-		var value []byte
-		if family == rowcodec.VertexFamily {
-			header, err, found := nextHeader()
-			if err != nil {
-				return [32]byte{}, err
-			}
-			if !found {
-				return [32]byte{}, fmt.Errorf("%w: Vertex attachment has no backup header", ErrInvalidRow)
-			}
-			proof, err := matchVertexHeader(key, header, len(vertexHeaders))
-			if err != nil {
-				return [32]byte{}, err
-			}
-			value, err = readAdmittedVertexAttachment(ctx, snap, key, proof.PayloadBytes)
-			if err != nil {
-				return [32]byte{}, err
-			}
-			if _, err := matchVertexAttachment(proof, value); err != nil {
-				return [32]byte{}, err
-			}
-		} else {
-			value, err = snap.GetDataWithAdmission(ctx, key, func(width int64) error {
-				switch family {
-				case rowcodec.EdgeFamily:
-					return edgeWidth(width)
-				case rowcodec.SourceFamily:
-					return checkSourceValueWidth(width)
-				case rowcodec.SourceOrderFamily:
-					return orderWidth(width)
-				case rowcodec.VertexMetadataFamily:
-					return checkVertexHeaderSize(width)
-				default:
-					// Other physical families retain their engine record limit.
-					return nil
-				}
-			})
-			if err != nil {
-				return [32]byte{}, err
-			}
-		}
-		if family == rowcodec.SourceFamily {
-			masked, err := retired.matchesSource(ctx, snap, rowcodec.SourceFamily, key)
+		if row.Key[graphImageFamilyOffset] == rowcodec.SourceFamily {
+			masked, err := retired.matchesSource(ctx, snap, rowcodec.SourceFamily, row.Key)
 			if err != nil {
 				return [32]byte{}, err
 			}
 			if !masked {
-				if err := census.visit(key); err != nil {
+				if err := census.visit(row.Key); err != nil {
 					return [32]byte{}, err
 				}
 			}
 		}
-		hashRow(tarp.Entry{Key: key, Value: value})
+		hashRow(row)
 	}
 	for row, err := range snap.ScanPrefix(ctx, ServicePrefix(generation)) {
 		if err != nil {
@@ -202,11 +151,6 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 			return [32]byte{}, ErrInvalidManifest
 		}
 		hashRow(row)
-	}
-	if _, err, more := nextHeader(); err != nil {
-		return [32]byte{}, err
-	} else if more {
-		return [32]byte{}, fmt.Errorf("%w: backup Vertex header has no attachment", ErrInvalidRow)
 	}
 	if err := census.finish(); err != nil {
 		return [32]byte{}, err

@@ -234,8 +234,10 @@ func (v GenerationRows) Records(ctx context.Context) iter.Seq2[tarp.Entry, error
 
 func (v GenerationRows) domainRecords(ctx context.Context, domain byte) iter.Seq2[tarp.Entry, error] {
 	prefix := binary.BigEndian.AppendUint64([]byte{domain}, v.generation)
-	lo, hi := tarp.PrefixRange(prefix)
-	return v.snapshot.ScanRange(ctx, lo, hi)
+	if domain == rowcodec.GraphDomain {
+		return scanGraphImageRows(ctx, v.snapshot, v.generation, v.snapshot.KeysPrefix(ctx, prefix), true, checkEdgeValueWidth)
+	}
+	return v.snapshot.ScanPrefix(ctx, prefix)
 }
 
 // EqualGraph compares the Graph rows and their projection records. Comparing
@@ -296,35 +298,41 @@ func (v GenerationRows) compareGraphRecords(ctx context.Context, other Generatio
 
 func (v GenerationRows) snapshotGraphDomain(ctx context.Context) iter.Seq2[tarp.Entry, error] {
 	bounds := prefixBounds(binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, v.generation))
-	return v.snapshotGraphRecords(ctx, v.logicalGraphRange(ctx, bounds), nil)
+	return v.snapshotGraphRecords(ctx, v.logicalGraphRange(ctx, bounds, true), nil)
 }
 
 // Logical scans seek past retired Source ranges. A physical visitor still
 // receives every underlying row, including those ranges and their ledger.
-func (v GenerationRows) logicalGraphRange(ctx context.Context, bounds scanBounds) iter.Seq2[tarp.Entry, error] {
+func (v GenerationRows) logicalGraphRange(ctx context.Context, bounds scanBounds, includeVertices bool) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
 		head, err := readManifest(ctx, v.snapshot)
 		if err != nil {
 			yield(tarp.Entry{}, err)
 			return
 		}
-		if v.hidden || head.sourceRetirement != v.generation {
-			v.snapshot.ScanRange(ctx, bounds.lower, bounds.upper)(yield)
-			return
+		scan := func(span scanBounds) iter.Seq2[[]byte, error] {
+			return v.snapshot.KeysRange(ctx, span.lower, span.upper)
 		}
-		ledger, err := readSourceRetirementLedger(ctx, v.snapshot, head)
-		if err != nil {
-			yield(tarp.Entry{}, err)
-			return
+		keys := scan(bounds)
+		if !v.hidden && head.sourceRetirement == v.generation {
+			ledger, err := readSourceRetirementLedger(ctx, v.snapshot, head)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			keys = scanOutsideSourceRetirement(ctx, v.snapshot, ledger, bounds, scan)
 		}
-		graphRangeOutsideSourceRetirement(ctx, v.snapshot, ledger, bounds)(yield)
+		scanGraphImageRows(ctx, v.snapshot, v.generation, keys, includeVertices, checkEdgeValueWidth)(yield)
 	}
 }
 
-func graphRangeOutsideSourceRetirement(ctx context.Context, snap *tarp.Snapshot, ledger sourceRetirementLedger, bounds scanBounds) iter.Seq2[tarp.Entry, error] {
-	return func(yield func(tarp.Entry, error) bool) {
+func scanOutsideSourceRetirement[T any](ctx context.Context, snap *tarp.Snapshot, ledger sourceRetirementLedger, bounds scanBounds,
+	read func(scanBounds) iter.Seq2[T, error],
+) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		var zero T
 		scan := func(span scanBounds) bool {
-			for row, err := range snap.ScanRange(ctx, span.lower, span.upper) {
+			for row, err := range read(span) {
 				if !yield(row, err) || err != nil {
 					return false
 				}
@@ -335,7 +343,7 @@ func graphRangeOutsideSourceRetirement(ctx context.Context, snap *tarp.Snapshot,
 		for _, family := range [...]byte{rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
 			prefix, err := rowcodec.FamilyPrefix(ledger.generation, family)
 			if err != nil {
-				yield(tarp.Entry{}, err)
+				yield(zero, err)
 				return
 			}
 			scoped := bounds.intersect(prefixBounds(prefix))
@@ -347,12 +355,12 @@ func graphRangeOutsideSourceRetirement(ctx context.Context, snap *tarp.Snapshot,
 			}
 			ranges, err := sourcesOutsideRetirement(ctx, snap, ledger, family, scoped, nil)
 			if err != nil {
-				yield(tarp.Entry{}, err)
+				yield(zero, err)
 				return
 			}
 			for span, err := range ranges {
 				if err != nil {
-					yield(tarp.Entry{}, err)
+					yield(zero, err)
 					return
 				}
 				if !scan(span) {

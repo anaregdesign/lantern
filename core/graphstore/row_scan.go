@@ -7,6 +7,7 @@ import (
 	"iter"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -41,6 +42,113 @@ func scanOptions(reverse bool) []tarp.ScanOption {
 		return []tarp.ScanOption{tarp.WithReverse()}
 	}
 	return nil
+}
+
+const graphImageFamilyOffset = 1 + 8
+
+// scanGraphImageRows keeps physical key order for image digests and validates
+// indexed widths before loading DATA. A scan that includes Vertices must cover
+// their complete family so its ordered header proof uses the same cut.
+func scanGraphImageRows(ctx context.Context, snap *tarp.Snapshot, gen uint64, keys iter.Seq2[[]byte, error],
+	includeVertices bool, checkEdgeWidth func(int64) error,
+) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		var nextHeader func() (tarp.Entry, error, bool)
+		if includeVertices {
+			prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexMetadataFamily)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			next, stop := iter.Pull2(projectedEntries(ctx, snap, prefixBounds(prefix), false, nil, true))
+			defer stop()
+			nextHeader = next
+		}
+		readAttachment := func(key []byte) ([]byte, error) {
+			if nextHeader == nil {
+				return nil, ErrInvalidRow
+			}
+			header, err, found := nextHeader()
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("%w: Vertex attachment has no image header", ErrInvalidRow)
+			}
+			proof, err := matchVertexHeader(key, header, graphImageFamilyOffset+1)
+			if err != nil {
+				return nil, err
+			}
+			value, err := readAdmittedVertexAttachment(ctx, snap, key, proof.PayloadBytes)
+			if err != nil {
+				return nil, err
+			}
+			_, err = matchVertexAttachment(proof, value)
+			return value, err
+		}
+		for key, err := range keys {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if len(key) <= graphImageFamilyOffset {
+				yield(tarp.Entry{}, ErrInvalidManifest)
+				return
+			}
+			var value []byte
+			if key[graphImageFamilyOffset] == rowcodec.VertexFamily {
+				value, err = readAttachment(key)
+			} else {
+				value, err = snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+					return checkGraphImageWidth(key, width, checkEdgeWidth)
+				})
+			}
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if !yield(tarp.Entry{Key: key, Value: value}, nil) {
+				return
+			}
+		}
+		if nextHeader != nil {
+			if _, err, more := nextHeader(); err != nil {
+				yield(tarp.Entry{}, err)
+			} else if more {
+				yield(tarp.Entry{}, fmt.Errorf("%w: image Vertex header has no attachment", ErrInvalidRow))
+			}
+		}
+	}
+}
+
+func checkGraphImageWidth(key []byte, width int64, checkEdgeWidth func(int64) error) error {
+	family := key[graphImageFamilyOffset]
+	switch family {
+	case rowcodec.EdgeFamily:
+		return checkEdgeWidth(width)
+	case rowcodec.SourceFamily:
+		return checkSourceValueWidth(width)
+	case byte(VertexBarrier), byte(EdgeBarrier), byte(VertexTombstone), byte(EdgeTombstone), byte(ContributionTombstone):
+		return checkFloorWidth(width)
+	case rowcodec.VertexMetadataFamily:
+		return checkVertexHeaderSize(width)
+	case rowcodec.IncomingEdgeFamily, rowcodec.SourceOrderFamily:
+		return rowcodec.RequireValueWidth(0, "Graph index row")(width)
+	case rowcodec.TopologyFamily:
+		return rowcodec.RequireValueWidth(topology.CountsSize, "topology row")(width)
+	case rowcodec.VertexExpiryFamily:
+		return rowcodec.RequireValueWidth(vertexDeadlineTimeBytes, "Vertex expiry watermark")(width)
+	case rowcodec.VertexTombstoneDeadlineFamily, rowcodec.ContributionTombstoneDeadlineFamily, rowcodec.EdgeTombstoneDeadlineFamily:
+		index := tombstoneDeadlineIndexes[family-rowcodec.VertexTombstoneDeadlineFamily]
+		if len(key) == graphImageFamilyOffset+1 {
+			return rowcodec.RequireValueWidth(int64(len(index.marker)), "tombstone deadline marker")(width)
+		}
+		return index.checkProjectedWidth(width)
+	case rowcodec.SourceRetirementFamily:
+		return retirementRecordAdmission(width)
+	default:
+		return nil
+	}
 }
 
 // Vertices walks physical Vertex rows. Prefix applies to the key projection
