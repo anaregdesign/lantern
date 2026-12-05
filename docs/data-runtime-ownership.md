@@ -298,15 +298,19 @@ retry. Proven missing history enters the existing Snapshot recovery workflow.
 
 Pump and anti-entropy query a single Origin on the committed cut. An unscoped
 durable `PeerStatus` returns the complete vector through 128 Origins. Above
-that limit it requires a point query before visiting rows. Anti-entropy
-discards local Snapshot resume positions for peers that have left discovery.
+that limit it requires a point query before visiting rows. Ordinary portable
+resume captures hold at most 128 durable Origin rows and require counted
+Resume for a larger verified frontier. Anti-entropy discards local Snapshot
+resume positions for peers that have left discovery.
 
 An ordinary peer mutation received ahead of its predecessor charges the
 encoded frame and a separate 32 MiB shared logical allowance for retained
 protobuf structure before cloning. Promotion to the frontier keeps that
 charge until publication or discard, including Original repair. A contiguous
-predecessor can enter with its existing allowance when the future buffer is
-full.
+mutation uses a separate 32 MiB structure allowance and one extra slot for a
+wire-admitted frontier when its normal allowance is full. A predecessor can
+enter even when the future buffer is full. The structure allowance remains
+with an Original through repair.
 
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers

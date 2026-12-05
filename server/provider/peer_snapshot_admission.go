@@ -42,9 +42,7 @@ const (
 )
 
 func peerReplicationHandler(replication *dataruntime.Replication, maxReadBytes, fixedMembers int, options ...connect.HandlerOption) (string, http.Handler) {
-	if maxReadBytes <= 0 || maxReadBytes > peerSubscribeMaxRequestBytes {
-		maxReadBytes = peerSubscribeMaxRequestBytes
-	}
+	maxReadBytes = min(maxReadBytes, peerSubscribeMaxRequestBytes)
 	if fixedMembers <= 0 {
 		fixedMembers = peerauth.MaxMembers
 	}
