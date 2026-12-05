@@ -404,6 +404,27 @@ func (s *Executor) receiptGraphFirstAddStorage() *graphcache.GraphCache[string, 
 	return graph
 }
 
+// Both the staged and applied writers require disjoint endpoints on a dirty
+// native Receipt cut. A queued Add without that proof must not move the clock.
+func (s *Executor) checkReceiptEdgeAddCut(m *pb.Mutation) error {
+	switch m.GetOp().GetOp().(type) {
+	case *pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges:
+		if s.publicationFaultCount == 0 || s.receiptGraphFirstAddStorage() == nil {
+			return nil
+		}
+		_, items := replicatedEdgeAddItems(m)
+		if s.canStageDisjointEdgeEndpointsLocked(edgeWriteEndpointSet(items)) {
+			return nil
+		}
+		if err := s.checkPendingGraphFirstEdgeOverlap(m); err != nil {
+			return err
+		}
+		return connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)
+	default:
+		return nil
+	}
+}
+
 func (s *Executor) graphFirstAddStorage() *graphcache.GraphCache[string, *pb.Vertex] {
 	if graph := s.graphFirstEdgeStorage(); graph != nil {
 		return graph
@@ -926,10 +947,7 @@ func (s *Executor) applyOrdinaryStoredEdgeAdd(
 		var owners []*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
 		checked := s.cleanStoredGraphLocked() == graph
 		if !checked && s.publicationFaultCount != 0 {
-			endpoints := make(map[string]struct{}, 2*len(items))
-			for _, item := range items {
-				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
-			}
+			endpoints := edgeWriteEndpointSet(items)
 			checked = s.canStageDisjointEdgeEndpointsLocked(endpoints)
 			if !checked && s.dirtyGraphOnlyStoredEdgeGraphLocked() == graph &&
 				!slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return item.NoEndpointCreation }) {

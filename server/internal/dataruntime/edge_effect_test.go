@@ -9978,7 +9978,7 @@ func TestCertifiedOrdinaryAddCancellationBeforeWAL(t *testing.T) {
 func TestCertifiedReceiptPeerOrdinaryAddCancellationKeepsAppliedOriginal(t *testing.T) {
 	ctx := t.Context()
 	rt, service := openCertifiedReceiptOrdinaryAddRuntime(t)
-	oldOrigin, newOrigin := hlc.NodeID{0xe1}, hlc.NodeID{0xe2}
+	oldOrigin, newOrigin, overlapOrigin := hlc.NodeID{0xe1}, hlc.NodeID{0xe2}, hlc.NodeID{0xe3}
 	add := func(origin hlc.NodeID, wall time.Time, tail, head string, weight float32, protected bool) *pb.Mutation {
 		return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(wall.UnixNano(), origin),
 			Op: &pb.MutationOp{NoEndpointCreation: protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
@@ -10003,6 +10003,20 @@ func TestCertifiedReceiptPeerOrdinaryAddCancellationKeepsAppliedOriginal(t *test
 	startup := rt.receipt.policy
 	startup.ClockHighWater = time.UnixMilli(rt.receipt.store.Stats().HighWaterMillis)
 	wall := startup.ClockHighWater.Add(time.Millisecond)
+	overlap := add(overlapOrigin, wall, "a", "b", 4, true)
+	err = service.ApplyMutation(ctx, overlap)
+	blocked := service.pendingMutations[overlapOrigin][1]
+	tip, _ := rt.log.LastSeq()
+	blockedHighWater, blockedRevision := rt.ReceiptStats().HighWaterMillis, rt.GraphStore().CommittedRevision()
+	if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, errReceiptEdgeAddPreimage) ||
+		blockedHighWater != startup.ClockHighWater.UnixMilli() || blockedRevision != priorRevision || tip != priorTip ||
+		requireCommittedOriginSequence(t, service, overlapOrigin) != 0 ||
+		service.provedPeerGraphOwner(oldOrigin) != held || service.publicationFaultCount != 1 || service.receiptCommitFaulted ||
+		blocked == nil || !proto.Equal(blocked.mutation, overlap) || blocked.applied || blocked.faulted || blocked.walOp != nil || blocked.originProof != nil {
+		t.Fatalf("overlapping peer Add = %v; clock %d -> %d; revision %d -> %d; relay %d -> %d; pending = %+v",
+			err, startup.ClockHighWater.UnixMilli(), blockedHighWater, priorRevision, blockedRevision, priorTip, tip, blocked)
+	}
+
 	fresh := add(newOrigin, wall, "fresh-tail", "fresh-head", 7, false)
 	attempt, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -10020,7 +10034,7 @@ func TestCertifiedReceiptPeerOrdinaryAddCancellationKeepsAppliedOriginal(t *test
 
 	err = service.ApplyMutation(attempt, fresh)
 	pending := service.pendingMutations[newOrigin][1]
-	tip, _ := rt.log.LastSeq()
+	tip, _ = rt.log.LastSeq()
 	revision := rt.GraphStore().CommittedRevision()
 	highWater := store.Stats().HighWaterMillis
 	// The separate clock write advances the manifest but selects no Graph effect.
@@ -10045,10 +10059,21 @@ func TestCertifiedReceiptPeerOrdinaryAddCancellationKeepsAppliedOriginal(t *test
 	}
 	tip, _ = rt.log.LastSeq()
 	got, err := service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "fresh-tail", Head: "fresh-head"})
-	if err != nil || got.GetEdge().GetWeight() != 7 || tip != priorTip+2 || service.pendingCount != 0 ||
+	if err != nil || got.GetEdge().GetWeight() != 7 || tip != priorTip+2 || service.pendingCount != 1 ||
 		service.publicationFaultCount != 0 || requireCommittedOriginSequence(t, service, newOrigin) != 1 ||
 		requireCommittedOriginSequence(t, service, oldOrigin) != 1 {
 		t.Fatalf("retry did not publish the two Originals exactly once: %v/%v; relay %d -> %d", got, err, priorTip, tip)
+	}
+	for i := 0; i < 2; i++ {
+		if err := service.ApplyMutation(ctx, overlap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tip, _ = rt.log.LastSeq()
+	got, err = service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"})
+	if err != nil || got.GetEdge().GetWeight() != 12 || tip != priorTip+3 || service.pendingCount != 0 ||
+		requireCommittedOriginSequence(t, service, overlapOrigin) != 1 {
+		t.Fatalf("deferred Add did not publish once after repair: %v/%v; relay=%d", got, err, tip)
 	}
 }
 

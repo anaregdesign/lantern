@@ -141,9 +141,12 @@ relay or changing the earlier applied effect. A peer retains only its
 unapplied sender delivery. The same rule applies to a staged ordinary Add on a
 certified namespaced Receipt cut, including a disjoint Add while an Original
 remains applied. Receipt peer admission still maintains its separate clock
-high-water; a refused Add does not advance Graph, Origin or relay. An already
-applied renewal keeps its original expiry cut and row digest, and repair
-verifies the selected rows and preserves Source order and deadlines.
+high-water. A peer Add without a disjoint endpoint proof on a dirty native
+Receipt cut stays queued without advancing that clock or the selected cut.
+After admission, a refused stage does not publish Graph effects, Origin or
+Relay. An already applied renewal keeps its original expiry cut and row
+digest, and repair verifies the selected rows and preserves Source order and
+deadlines.
 For a staged ordinary Add, cancellation before the WAL attempt releases the
 stage without selecting Graph, Origin or relay. It does not discard an
 already-applied Original, or undo the separate Receipt peer clock write.
