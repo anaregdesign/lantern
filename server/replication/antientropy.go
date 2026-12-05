@@ -314,27 +314,18 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		observe.record(func() { a.cfg.Metrics.OnAntiEntropyError(addr, reason) })
 	}
 	log := a.cfg.Logger.With(slog.String("peer", addr))
-	baseURL, err := peerURL(addr, a.cfg.PeerTransport)
-	if err != nil {
+	baseURL, msg, err := a.cfg.PeerTransport.peerStatus(ctx, addr, a.cfg.HTTPClient, a.cfg.NamespaceFormat,
+		peerStatusScope{responderOnly: true})
+	if errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
 		log.Warn("anti-entropy: unapproved peer", slog.Any("err", err))
 		reportError("peer_rejected")
 		return
 	}
-
-	cli := graphv1connect.NewLanternReplicationServiceClient(
-		a.cfg.HTTPClient, baseURL,
-	)
-
-	resp, err := cli.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{
-		NamespaceFormat: a.cfg.NamespaceFormat,
-		OriginScope:     &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true},
-	}))
 	if err != nil {
 		log.Warn("anti-entropy: PeerStatus failed", slog.Any("err", err))
 		reportError("peerstatus_failed")
 		return
 	}
-	msg := resp.Msg
 	if err := compatibleDataNamespace(a.cfg.NamespaceFormat, msg.GetNamespaceFormat()); err != nil {
 		log.Error("anti-entropy: peer namespace format is incompatible")
 		reportError("namespace_format_mismatch")
@@ -450,6 +441,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 
+	cli := graphv1connect.NewLanternReplicationServiceClient(a.cfg.HTTPClient, baseURL)
 	applied, err := a.catchUp(ctx, addr, cli, peerNID, localSeq+1, target, msg.GetNativeResume())
 	if err != nil {
 		log.Warn("anti-entropy: catch-up failed", append([]any{

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 )
@@ -68,12 +69,42 @@ func NewVerifiedPeerTransportWithMutationLimit(client *http.Client, approvedOrig
 	}, nil
 }
 
+type peerStatusScope struct {
+	origin        hlc.NodeID
+	responderOnly bool
+}
+
+// peerStatus probes the same origin the workflow can use for follow-up. The
+// owned workload client retains the original TLS admission through the unary
+// response. Only an unsigned peer uses the standalone client and URL policy.
+func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone *http.Client, namespace string, scope peerStatusScope) (string, *pb.PeerStatusResponse, error) {
+	baseURL, err := peerURL(addr, t)
+	if err != nil {
+		return "", nil, err
+	}
+	client := standalone
+	if t != nil {
+		client = t.client
+	}
+	request := &pb.PeerStatusRequest{NamespaceFormat: namespace}
+	switch {
+	case scope.responderOnly:
+		request.OriginScope = &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}
+	case scope.origin != (hlc.NodeID{}):
+		request.OriginScope = &pb.PeerStatusRequest_Origin{Origin: scope.origin[:]}
+	}
+	response, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL).PeerStatus(ctx, connect.NewRequest(request))
+	if err != nil {
+		return "", nil, err
+	}
+	return baseURL, response.Msg, nil
+}
+
 func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.LanternReplicationServiceClient, baseURL string, request *connect.Request[pb.SubscribeRequest]) (ordinaryMutationStream, error) {
 	var codec *peerMutationCodec
 	var wire *peerMutationWireReceive
 	if t != nil && t.maxMutationResponseBytes > 0 {
-		// Only mutation reads use the certified relay frame limit. PeerStatus
-		// and Snapshot use the client selected by their own workflows.
+		// PeerStatus and Snapshot keep their independent wire settings.
 		codec = &peerMutationCodec{budget: t.activeMutationFrames}
 		wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.maxMutationResponseBytes)}
 		client = graphv1connect.NewLanternReplicationServiceClient(wire, baseURL,
@@ -136,13 +167,15 @@ func parsePeerOrigin(peer string) (*url.URL, error) {
 	return u, nil
 }
 
+var errUnapprovedWorkloadPeerOrigin = errors.New("unapproved workload peer origin")
+
 // BaseURL admits only strict HTTPS origins in current operator membership.
 func (t *PeerTransport) BaseURL(addr string) (string, error) {
 	if t == nil || t.approvedOrigin == nil {
-		return "", errors.New("unapproved workload peer origin")
+		return "", errUnapprovedWorkloadPeerOrigin
 	}
 	if _, err := parsePeerOrigin(addr); err != nil || !t.approvedOrigin(addr) {
-		return "", errors.New("unapproved workload peer origin")
+		return "", errUnapprovedWorkloadPeerOrigin
 	}
 	return addr, nil
 }

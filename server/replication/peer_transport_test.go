@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
@@ -67,6 +68,54 @@ func TestVerifiedPeerTransportRequiresOwnedClientAndMembership(t *testing.T) {
 		if _, err := transport.BaseURL("https://localhost:6391"); err == nil {
 			t.Fatal("missing membership admitted an origin")
 		}
+	}
+}
+
+func TestVerifiedPeerStatusCallersUseOwnedClientAndScope(t *testing.T) {
+	own := hlc.NodeID{0x45}
+	peer := &installerTestPeer{
+		requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:     hlc.NodeID{0x46},
+		originSeq:      1,
+	}
+	server, transport := startTailMetadataPeer(t, peer)
+	workerClient := &http.Client{Transport: snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("signed status used the worker's stream client: %s", req.URL.Path)
+		return nil, errors.New("unexpected worker HTTP request")
+	})}
+	pump := NewPump(Config{NodeID: own, PeerTransport: transport, NamespaceFormat: keyspace.Version}, nil, nil)
+	anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version}, fixedLocalState{}, nil, nil)
+	// Exercise status custody independently of the clients still used for streams.
+	pump.cfg.HTTPClient, anti.cfg.HTTPClient = workerClient, workerClient
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	// This fixture replies with the standalone namespace. The workflows must
+	// reject it after the scoped status probe and before opening another RPC.
+	if err := pump.session(ctx, server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		!strings.Contains(err.Error(), "peer namespace format is incompatible") {
+		t.Fatalf("signed Pump accepted incompatible status or bypassed the owned probe: %v", err)
+	}
+	anti.tickPeer(ctx, server.URL)
+	probes := peer.statusRequests()
+	want := []*pb.PeerStatusRequest{
+		{NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_Origin{Origin: own[:]}},
+		{NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}},
+	}
+	if len(probes) != len(want) || !proto.Equal(probes[0], want[0]) || !proto.Equal(probes[1], want[1]) {
+		t.Fatalf("signed status requests = %v, want %v", probes, want)
+	}
+	if subscriptions, snapshots := peer.requests(); len(subscriptions) != 0 || len(snapshots) != 0 {
+		t.Fatalf("incompatible status opened Subscribe/Snapshot: %v / %v", subscriptions, snapshots)
+	}
+
+	transport.approvedOrigin = func(string) bool { return false }
+	if err := pump.session(ctx, server.URL); !errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
+		t.Fatalf("retired Pump peer = %v", err)
+	}
+	anti.tickPeer(ctx, server.URL)
+	if probes := peer.statusRequests(); len(probes) != len(want) {
+		t.Fatalf("retired peer was still probed: %v", probes)
 	}
 }
 

@@ -1220,9 +1220,9 @@ type Config struct {
 	// failure does not tear down established subscriptions.
 	DiscoveryInterval time.Duration
 
-	// PeerTransport is the validated HTTPS client and origin policy shared
-	// with anti-entropy when HA peers use bearer authentication. It takes
-	// precedence over HTTPClient and covers PeerStatus, Subscribe and Snapshot.
+	// PeerTransport is the validated HTTPS client and signed origin policy
+	// shared with anti-entropy. It takes precedence over HTTPClient and covers
+	// PeerStatus, Subscribe and Snapshot.
 	PeerTransport *PeerTransport
 
 	// SearchConfigFingerprint is the local search capability fingerprint.
@@ -1446,40 +1446,25 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	peer := p.beginPeerAttempt(addr)
 	observe := peer.observe
 	log := p.cfg.Logger.With(slog.String("peer", addr))
-	baseURL, err := peerURL(addr, p.cfg.PeerTransport)
-	if err != nil {
+	baseURL, status, err := p.cfg.PeerTransport.peerStatus(ctx, addr, p.cfg.HTTPClient, p.cfg.NamespaceFormat,
+		peerStatusScope{origin: p.cfg.NodeID})
+	if errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
 		return err
 	}
-	// Connect-Go clients are cheap to construct and own no
-	// connection state of their own — the underlying http.Client
-	// pools connections internally. No defer-close needed.
-	//
-	// The default Connect-Go wire protocol is used. Both ends of the
-	// replication channel are Connect handlers in the same process
-	// family, so the gRPC binary framing pin from earlier cutover
-	// builds (§A of #393) is no longer needed.
-	cli := graphv1connect.NewLanternReplicationServiceClient(
-		p.cfg.HTTPClient, baseURL,
-	)
-	statusRequest := &pb.PeerStatusRequest{NamespaceFormat: p.cfg.NamespaceFormat}
-	if p.cfg.NodeID != (hlc.NodeID{}) {
-		statusRequest.OriginScope = &pb.PeerStatusRequest_Origin{Origin: p.cfg.NodeID[:]}
-	}
-	status, err := cli.PeerStatus(ctx, connect.NewRequest(statusRequest))
 	if err != nil {
 		return fmt.Errorf("peer capability status: %w", err)
 	}
-	if err := compatibleDataNamespace(p.cfg.NamespaceFormat, status.Msg.GetNamespaceFormat()); err != nil {
+	if err := compatibleDataNamespace(p.cfg.NamespaceFormat, status.GetNamespaceFormat()); err != nil {
 		return err
 	}
-	if !snapshotInstallerCompatible(p.installer, status.Msg.GetRequiredSnapshotFormat()) {
+	if !snapshotInstallerCompatible(p.installer, status.GetRequiredSnapshotFormat()) {
 		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf(
 			"peer Snapshot format %s is incompatible with installer requiring %s",
-			status.Msg.GetRequiredSnapshotFormat(), requiredSnapshotFormat(p.installer),
+			status.GetRequiredSnapshotFormat(), requiredSnapshotFormat(p.installer),
 		))
 	}
 	if p.cfg.SearchConfigFingerprint != "" {
-		remote := status.Msg.GetSearchConfigFingerprint()
+		remote := status.GetSearchConfigFingerprint()
 		matched := remote != "" && remote == p.cfg.SearchConfigFingerprint
 		observe.record(func() {
 			p.cfg.Metrics.OnSearchConfig(addr, matched)
@@ -1502,7 +1487,8 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	log.Info("replication pump: peer transition",
 		slog.String("transition", "connect"))
 
-	err, preparationErr := p.subscribeCommitted(ctx, cli, baseURL, peer, status.Msg)
+	cli := graphv1connect.NewLanternReplicationServiceClient(p.cfg.HTTPClient, baseURL)
+	err, preparationErr := p.subscribeCommitted(ctx, cli, baseURL, peer, status)
 	if preparationErr != nil {
 		return preparationErr
 	}
@@ -1569,7 +1555,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			if from == 0 {
 				return disconnect(connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted")))
 			}
-			if err := p.checkOwnOriginAfterSnapshot(ctx, status.Msg); err != nil {
+			if err := p.checkOwnOriginAfterSnapshot(ctx, status); err != nil {
 				return disconnect(err)
 			}
 			err = p.subscribeWithTail(ctx, cli, peer, nil, from, false, tailToken)
@@ -1593,7 +1579,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 						resume.origins[origin] = next
 					}
 				}
-				own, planErr := p.selfEchoResume(status.Msg, p.selfResumeNext(fresh))
+				own, planErr := p.selfEchoResume(status, p.selfResumeNext(fresh))
 				if planErr != nil {
 					return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
 				}
