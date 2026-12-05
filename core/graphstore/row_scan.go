@@ -151,6 +151,48 @@ func checkGraphImageWidth(key []byte, width int64, checkEdgeWidth func(int64) er
 	}
 }
 
+// GraphStore owns the final four service families. Keep opaque service
+// records on their streaming scan and admit the fixed controls separately.
+func scanGraphImageServices(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[tarp.Entry, error] {
+	prefix := ServicePrefix(gen)
+	lower, upper := tarp.PrefixRange(prefix)
+	controls := append(prefix, edgeFloorCensusFamily)
+	return func(yield func(tarp.Entry, error) bool) {
+		for row, err := range snap.ScanRange(ctx, lower, controls) {
+			if err == nil && len(row.Key) <= len(lower) {
+				err = ErrInvalidManifest
+			}
+			if !yield(row, err) || err != nil {
+				return
+			}
+		}
+		keys := snap.KeysRangeWithAdmission(ctx, controls, upper, func(width int) error {
+			if width != len(controls) {
+				return fmt.Errorf("%w: malformed Graph service control key", ErrInvalidRow)
+			}
+			return nil
+		})
+		for key, err := range keys {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			width, label := int64(8), "tombstone revision"
+			if key[len(lower)] == edgeFloorCensusFamily {
+				width, label = edgeFloorCensusBytes, "Edge floor census"
+			}
+			value, err := snap.GetDataWithAdmission(ctx, key, rowcodec.RequireValueWidth(width, label))
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if !yield(tarp.Entry{Key: key, Value: value}, nil) {
+				return
+			}
+		}
+	}
+}
+
 // Vertices walks physical Vertex rows. Prefix applies to the key projection
 // before escaping, including embedded NUL. Reverse flips the ordering and
 // direction of the exclusive cursor. The caller evaluates TTL at its read cut.

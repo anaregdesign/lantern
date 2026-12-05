@@ -233,11 +233,11 @@ func (v GenerationRows) Records(ctx context.Context) iter.Seq2[tarp.Entry, error
 }
 
 func (v GenerationRows) domainRecords(ctx context.Context, domain byte) iter.Seq2[tarp.Entry, error] {
-	prefix := binary.BigEndian.AppendUint64([]byte{domain}, v.generation)
 	if domain == rowcodec.GraphDomain {
+		prefix := binary.BigEndian.AppendUint64([]byte{domain}, v.generation)
 		return scanGraphImageRows(ctx, v.snapshot, v.generation, v.snapshot.KeysPrefix(ctx, prefix), true, checkEdgeValueWidth)
 	}
-	return v.snapshot.ScanPrefix(ctx, prefix)
+	return scanGraphImageServices(ctx, v.snapshot, v.generation)
 }
 
 // EqualGraph compares the Graph rows and their projection records. Comparing

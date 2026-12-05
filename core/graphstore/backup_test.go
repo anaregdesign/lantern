@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"os"
@@ -323,6 +324,8 @@ func TestStateDigestAdmitsGraphRowsBeforeDATA(t *testing.T) {
 		{"scoped Edge header", rowcodec.EdgeFamily},
 		{"Source", rowcodec.SourceFamily},
 		{"Source order row", rowcodec.SourceOrderFamily},
+		{"Edge floor census", edgeFloorCensusFamily},
+		{"Vertex tombstone revision", vertexTombstoneRevisionFamily},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -331,6 +334,12 @@ func TestStateDigestAdmitsGraphRowsBeforeDATA(t *testing.T) {
 			source := Source{HLC: hlc.Timestamp{WallNs: 3, NodeID: db.NodeID()}, Weight: -2}
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
 				b.Put(append(ServicePrefix(gen), 'v'), []byte("opaque service record"))
+				if tc.family == edgeFloorCensusFamily {
+					putEdgeFloorCensus(b, gen, 1, EdgeFloorCensus{})
+				}
+				if tc.family == vertexTombstoneRevisionFamily {
+					b.Put(append(ServicePrefix(gen), tc.family), binary.BigEndian.AppendUint64(nil, 1))
+				}
 				return errors.Join(rows.PutVertex(b, gen, edge.Tail, Vertex[string]{Value: strings.Repeat("wide", 256<<10)}),
 					putResetForTest(rows, b, gen, edge, Edge{}, source), rows.MarkSourceOrder(b, gen))
 			}); err != nil {
@@ -351,6 +360,8 @@ func TestStateDigestAdmitsGraphRowsBeforeDATA(t *testing.T) {
 				key, err = rows.vertexKey(old.Generation, tc.family, edge.Tail)
 			case rowcodec.EdgeFamily:
 				key, err = rows.edgeKey(old.Generation, tc.family, edge)
+			case edgeFloorCensusFamily, vertexTombstoneRevisionFamily:
+				key = append(ServicePrefix(old.Generation), tc.family)
 			default:
 				selected, err := rows.SelectedEdgeSources(ctx, old, edge)
 				if err != nil || !selected.found {

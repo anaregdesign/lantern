@@ -30,6 +30,8 @@ func TestGenerationRowsCompareLogicalSourcesAndVisitPhysicalDebt(t *testing.T) {
 	key := EdgeKey[string]{Tail: "tail\x00", Head: "head"}
 	source := Source{Weight: 13, HLC: hlc.Timestamp{WallNs: 2}}
 	write := func(gen uint64, w Writer) error {
+		putEdgeFloorCensus(w, gen, 1, EdgeFloorCensus{})
+		w.Put(append(ServicePrefix(gen), edgeTombstoneRevisionFamily), binary.BigEndian.AppendUint64(nil, 1))
 		return errors.Join(rows.PutEdge(w, gen, key, Edge{LastOrdinal: 1}),
 			rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1}, nil, &source), rows.MarkSourceOrder(w, gen))
 	}
@@ -226,6 +228,10 @@ func TestGenerationRowsEqualGraph(t *testing.T) {
 }
 
 func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
+	visit := func(ctx context.Context, active, staged GenerationRows) error {
+		_, err := staged.VisitRecordsComparingGraph(ctx, active, func(tarp.Entry) {})
+		return err
+	}
 	for _, tc := range []struct {
 		name   string
 		family byte
@@ -247,10 +253,8 @@ func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
 			_, err := staged.EqualGraph(ctx, active)
 			return err
 		}},
-		{"physical order row after difference", rowcodec.SourceOrderFamily, func(ctx context.Context, active, staged GenerationRows) error {
-			_, err := staged.VisitRecordsComparingGraph(ctx, active, func(tarp.Entry) {})
-			return err
-		}},
+		{"physical order row after difference", rowcodec.SourceOrderFamily, visit},
+		{"physical Edge revision after difference", edgeTombstoneRevisionFamily, visit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -259,6 +263,9 @@ func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
 			ts := hlc.Timestamp{WallNs: 3, NodeID: db.NodeID()}
 			seed := func(gen uint64, w Writer, vertex string) error {
 				w.Put(append(ServicePrefix(gen), 'v'), []byte("opaque service record"))
+				if tc.family == edgeTombstoneRevisionFamily {
+					w.Put(append(ServicePrefix(gen), tc.family), binary.BigEndian.AppendUint64(nil, 1))
+				}
 				floor := FloorKey[string]{Kind: VertexBarrier, Key: "retained"}
 				return errors.Join(rows.PutVertex(w, gen, pair.Tail, Vertex[string]{Value: vertex}),
 					rows.PutFloor(w, gen, floor, Floor{HLC: ts}),
@@ -285,7 +292,7 @@ func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
 			}
 			defer target.Abort()
 			if err := target.Apply(func(gen uint64, w Writer) error {
-				if tc.family == rowcodec.SourceOrderFamily {
+				if tc.family == rowcodec.SourceOrderFamily || tc.family == edgeTombstoneRevisionFamily {
 					vertex += "changed"
 				}
 				return seed(gen, w, vertex)
@@ -298,6 +305,11 @@ func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
 				cut := staged
 				if predecessor {
 					cut = active
+				}
+				if tc.family == edgeTombstoneRevisionFamily {
+					key = append(ServicePrefix(cut.ID()), tc.family)
+					original, err = cut.snapshot.Get(key)
+					return err
 				}
 				prefix, err := rowcodec.FamilyPrefix(cut.ID(), tc.family)
 				if err != nil {
@@ -351,6 +363,21 @@ func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
 			}
 			if err := target.Inspect(ctx, func(active, staged GenerationRows) error { return tc.read(ctx, active, staged) }); err != nil {
 				t.Fatalf("corrected Graph row refused on retry: %v", err)
+			}
+			if tc.family == edgeTombstoneRevisionFamily {
+				value := []byte("malformed revision key must not fetch DATA")
+				if err := target.Apply(func(_ uint64, w Writer) error {
+					w.Put(append(bytes.Clone(key), 1), value)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				restore := corruptDATAValue(t, db.Directory(), value)
+				err := target.Inspect(ctx, func(active, staged GenerationRows) error { return tc.read(ctx, active, staged) })
+				restore()
+				if !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("noncanonical revision key reached DATA instead of refusing: %v", err)
+				}
 			}
 		})
 	}

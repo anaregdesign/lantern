@@ -143,12 +143,9 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 		}
 		hashRow(row)
 	}
-	for row, err := range snap.ScanPrefix(ctx, ServicePrefix(generation)) {
+	for row, err := range scanGraphImageServices(ctx, snap, generation) {
 		if err != nil {
 			return [32]byte{}, err
-		}
-		if len(row.Key) <= len(graphPrefix) {
-			return [32]byte{}, ErrInvalidManifest
 		}
 		hashRow(row)
 	}
