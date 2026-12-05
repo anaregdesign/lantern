@@ -209,16 +209,12 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 	if !reset.hasReplacement {
 		// A surviving Source keeps the committed header. A terminal
 		// effect instead needs a distinct floor to certify bucket absence.
-		for source, err := range base.store.rows.Sources(ctx, view.Snapshot, view.Generation, base.key) {
-			if err != nil {
-				return nil, err
-			}
-			if owner.effect.keeps(source.ID, source.Source) {
-				return owner, nil
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		survives, err := owner.hasSurvivingSource(ctx, view)
+		if err != nil {
 			return nil, err
+		}
+		if survives {
+			return owner, nil
 		}
 		// Complete absence alone cannot identify the publication. Require
 		// a distinct D3 or D4 postimage of this original reset.
@@ -239,6 +235,24 @@ func prepareStoredEdgeResetOwner[S comparable, T any](
 		owner.effect.removeHeader = true
 	}
 	return owner, nil
+}
+
+var errFoundStoredResetSurvivor = errors.New("found a surviving Source after the reset")
+
+// hasSurvivingSource checks only the ordered suffix that can survive this
+// reset. Sources at or below the incoming HLC are covered by the reset.
+func (o *StoredEdgeResetOwner[S, T]) hasSurvivingSource(ctx context.Context, view *graphstore.ReadView) (bool, error) {
+	err := o.store.rows.VisitOrderedEdgeSourcesAfter(ctx, view, o.key, o.before.header, o.effect.dropThrough,
+		func(id graphstore.SourceID, row graphstore.Source) error {
+			if o.effect.keeps(id, row) {
+				return errFoundStoredResetSurvivor
+			}
+			return nil
+		})
+	if errors.Is(err, errFoundStoredResetSurvivor) {
+		return true, ctx.Err()
+	}
+	return false, err
 }
 
 func (o *StoredEdgeResetOwner[S, T]) prepareFullRetirement(ctx context.Context, view *graphstore.ReadView) error {

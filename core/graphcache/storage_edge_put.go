@@ -292,14 +292,10 @@ func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.R
 		}
 	} else {
 		if !s.checkedSuffix && owner.before.present {
-			for source, err := range owner.store.rows.Sources(ctx, view.Snapshot, view.Generation, owner.key) {
-				if err != nil {
-					return err
-				}
-				if owner.effect.keeps(source.ID, source.Source) {
-					s.hasSuffix = true
-					break
-				}
+			var err error
+			s.hasSuffix, err = owner.hasSurvivingSource(ctx, view)
+			if err != nil {
+				return err
 			}
 		}
 		s.checkedSuffix = true
