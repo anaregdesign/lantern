@@ -29,23 +29,39 @@ func (b observedSnapshotResponse) Close() error {
 	return b.Closer.Close()
 }
 
+type refusingPeerSnapshotInstaller struct {
+	*scriptedSnapshotInstaller
+	err error
+}
+
+func (i refusingPeerSnapshotInstaller) Install(context.Context, SnapshotStream) (SnapshotInstallResult, error) {
+	return SnapshotInstallResult{}, i.err
+}
+
 func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
+	importErr := errors.New("Snapshot import refused")
 	for _, tc := range []struct {
 		name         string
 		interrupt    bool
 		headerFormat pb.SnapshotFormat
 		installed    bool
+		installErr   error
 	}{
 		{name: "installed", installed: true, headerFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT},
 		{name: "interrupted", headerFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, interrupt: true},
 		{name: "format refused", headerFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1},
+		{name: "import refused", headerFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, installErr: importErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			token := strings.Repeat("ab", 32)
 			peer := &installerTestPeer{header: &pb.SnapshotHeader{Format: tc.headerFormat, CutoffLocalSeq: 41}, snapshotTailValues: []string{token}}
 			server := startInstallerTestPeer(t, peer)
 			installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}
-			receiver := NewPeerSnapshotReceiver(installer)
+			var selected SnapshotInstaller = installer
+			if tc.installErr != nil {
+				selected = refusingPeerSnapshotInstaller{installer, tc.installErr}
+			}
+			receiver := NewPeerSnapshotReceiver(selected)
 			client := defaultH2CClient()
 			next := client.Transport
 			var closed atomic.Bool
@@ -91,6 +107,9 @@ func TestReceivePeerSnapshotResponseLifetime(t *testing.T) {
 				}
 			} else if completed || err == nil || installer.installCount() != 0 {
 				t.Fatalf("failed Snapshot reached completion: %t, %v, installs %d", completed, err, installer.installCount())
+			}
+			if tc.installErr != nil && !errors.Is(err, tc.installErr) {
+				t.Fatalf("Snapshot import returned %v, want %v", err, tc.installErr)
 			}
 			if receiver.active.Load() {
 				t.Fatal("closed Snapshot response still owns its receive slot")

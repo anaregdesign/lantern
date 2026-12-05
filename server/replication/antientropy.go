@@ -146,8 +146,8 @@ type AntiEntropyConfig struct {
 	// NamespaceFormat is the exact classified physical-key representation.
 	NamespaceFormat string
 
-	// HTTPClient is the http.Client used to open Connect-Go streams
-	// against each bearer-free peer. Defaults to defaultH2CClient().
+	// HTTPClient is the standalone peer client when PeerTransport is nil.
+	// Defaults to defaultH2CClient() and never receives a public bearer.
 	HTTPClient *http.Client
 
 	// Logger receives lifecycle events. slog.Default() when nil.
@@ -210,9 +210,7 @@ func NewAntiEntropy(cfg AntiEntropyConfig, local LocalStateProvider, apply Mutat
 	if cfg.Lifecycle == nil {
 		cfg.Lifecycle = nopLifecycle{}
 	}
-	if cfg.PeerTransport != nil {
-		cfg.HTTPClient = cfg.PeerTransport.client
-	} else if cfg.HTTPClient == nil {
+	if cfg.PeerTransport == nil && cfg.HTTPClient == nil {
 		cfg.HTTPClient = defaultH2CClient()
 	}
 	return &AntiEntropy{

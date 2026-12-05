@@ -529,6 +529,8 @@ func TestAntiEntropySnapshotTailClaimedInSameTick(t *testing.T) {
 				subscribeMutation:  &pb.Mutation{Origin: append([]byte(nil), origin[:]...), Seq: 8},
 			}
 			server, transport := startTailMetadataPeer(t, peer)
+			installer := &scriptedSnapshotInstaller{required: format}
+			receiver := NewPeerSnapshotReceiver(installer)
 			next := transport.client.Transport
 			var original atomic.Pointer[snapshotResponseAdmission]
 			var claimUsedOriginal atomic.Bool
@@ -540,18 +542,27 @@ func TestAntiEntropySnapshotTailClaimedInSameTick(t *testing.T) {
 				case graphv1connect.LanternReplicationServiceSubscribeProcedure:
 					if req.Header.Get(snapshotTailHeader) == rpcwire.SnapshotTailFinitePrefix+token {
 						claimUsedOriginal.Store(owner != nil && owner == original.Load() && CheckSnapshotAdmission(req.Context()) == nil)
+						if !receiver.active.Load() {
+							t.Error("receive slot released before finite tail claim")
+						}
 					}
 				}
 				return next.RoundTrip(req)
 			})
-			installer := &scriptedSnapshotInstaller{required: format}
 			state := &tailAppliedState{origin: origin}
-			driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, state, state, installer)
+			driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, state, state, receiver)
+			driver.cfg.HTTPClient = &http.Client{Transport: snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				t.Errorf("verified Snapshot used the worker client: %s", req.URL.Path)
+				return nil, errors.New("unexpected worker HTTP request")
+			})}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			driver.tickPeer(ctx, server.URL)
 			if !claimUsedOriginal.Load() {
 				t.Fatal("tail claim lost the Snapshot request's original admission")
+			}
+			if receiver.active.Load() {
+				t.Fatal("completed finite tail retained the receive slot")
 			}
 			peer.mu.Lock()
 			defer peer.mu.Unlock()

@@ -85,7 +85,6 @@ func TestVerifiedPeerStatusCallersUseOwnedClientAndScope(t *testing.T) {
 	})}
 	pump := NewPump(Config{NodeID: own, PeerTransport: transport, NamespaceFormat: keyspace.Version}, nil, nil)
 	anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version}, fixedLocalState{}, nil, nil)
-	// Exercise status custody independently of the worker's Snapshot client.
 	pump.cfg.HTTPClient, anti.cfg.HTTPClient = workerClient, workerClient
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

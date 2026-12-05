@@ -49,7 +49,6 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
@@ -211,76 +210,6 @@ func snapshotTransportLimitsFor(
 		return SnapshotTransportLimits{}, false, errors.New("snapshot transport limits are invalid")
 	}
 	return limits, true, nil
-}
-
-type boundedSnapshotProtoCodec struct {
-	mu          sync.Mutex
-	remaining   uint64
-	graphOrigin bool
-}
-
-func (*boundedSnapshotProtoCodec) Name() string { return "proto" }
-
-func (*boundedSnapshotProtoCodec) Marshal(message any) ([]byte, error) {
-	value, ok := message.(proto.Message)
-	if !ok {
-		return nil, fmt.Errorf("snapshot transport: %T is not a protobuf message", message)
-	}
-	return proto.Marshal(value)
-}
-
-func (c *boundedSnapshotProtoCodec) Unmarshal(data []byte, message any) error {
-	value, ok := message.(proto.Message)
-	if !ok {
-		return fmt.Errorf("snapshot transport: %T is not a protobuf message", message)
-	}
-	size := uint64(len(data))
-	c.mu.Lock()
-	if size > c.remaining {
-		remaining := c.remaining
-		c.mu.Unlock()
-		return fmt.Errorf(
-			"snapshot transport: decompressed payload size %d exceeds remaining stream budget %d",
-			size,
-			remaining,
-		)
-	}
-	c.remaining -= size
-	c.mu.Unlock()
-	if err := proto.Unmarshal(data, value); err != nil {
-		return err
-	}
-	if frame, ok := value.(*pb.SnapshotResponse); c.graphOrigin && ok {
-		return validateGraphSnapshotOriginWire(data, frame)
-	}
-	return nil
-}
-
-func newSnapshotClient(
-	httpClient connect.HTTPClient,
-	baseURL string,
-	installer SnapshotInstaller,
-	graphOriginsAllowed bool,
-) (graphv1connect.LanternReplicationServiceClient, SnapshotTransportLimits, error) {
-	limits, bounded, err := snapshotTransportLimitsFor(installer)
-	if err != nil {
-		return nil, SnapshotTransportLimits{}, err
-	}
-	options := make([]connect.ClientOption, 0, 2)
-	if bounded {
-		options = append(
-			options,
-			connect.WithReadMaxBytes(limits.MaxFrameBytes),
-			connect.WithCodec(&boundedSnapshotProtoCodec{
-				remaining: limits.MaxStreamBytes, graphOrigin: graphOriginsAllowed && limits.GraphOriginSection,
-			}),
-		)
-	}
-	return graphv1connect.NewLanternReplicationServiceClient(
-		httpClient,
-		baseURL,
-		options...,
-	), limits, nil
 }
 
 type searchIndexRecovery interface {
@@ -1234,9 +1163,8 @@ type Config struct {
 	// NamespaceFormat is the exact classified physical-key representation.
 	NamespaceFormat string
 
-	// HTTPClient is the http.Client used to open Connect-Go streams
-	// against each bearer-free peer. When nil, defaultH2CClient() is
-	// used. This client never receives the HA deployment bearer.
+	// HTTPClient is the standalone peer client when PeerTransport is nil.
+	// Defaults to defaultH2CClient() and never receives a public bearer.
 	HTTPClient *http.Client
 
 	// BackoffMin is the initial reconnect delay after a session
@@ -1298,9 +1226,7 @@ func NewPump(cfg Config, apply MutationApplier, installer SnapshotInstaller) *Pu
 	if cfg.Lifecycle == nil {
 		cfg.Lifecycle = nopLifecycle{}
 	}
-	if cfg.PeerTransport != nil {
-		cfg.HTTPClient = cfg.PeerTransport.client
-	} else if cfg.HTTPClient == nil {
+	if cfg.PeerTransport == nil && cfg.HTTPClient == nil {
 		cfg.HTTPClient = defaultH2CClient()
 	}
 	return &Pump{
