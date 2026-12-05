@@ -56,14 +56,15 @@ func (c *GraphCache[S, T]) BeginStoredGraphOnlyPeerVertexPut(
 	transferred = true
 	return &VertexPutTransaction[S, T]{
 		stage: stage, result: VertexPutStageResult{Outcomes: plan.outcomes},
-		peer: &peerVertexPutRetention[S, T]{items: items, stamp: stamp, plan: plan},
+		peer: &peerVertexPutStage[S, T]{items: items, stamp: stamp, accepted: plan.accepted, before: plan.before},
 	}, nil
 }
 
-type peerVertexPutRetention[S comparable, T any] struct {
-	items []VertexItem[S, T]
-	stamp hlc.Timestamp
-	plan  peerVertexPutPlan[S, T]
+type peerVertexPutStage[S comparable, T any] struct {
+	items    []VertexItem[S, T]
+	stamp    hlc.Timestamp
+	accepted []int
+	before   map[S]storedVertexBefore
 }
 
 // ApplyPreparedPeerPut installs the admitted effects while the publication
@@ -73,28 +74,9 @@ func (tx *VertexPutTransaction[S, T]) ApplyPreparedPeerPut() {
 		panic("graphcache: prepared peer Vertex Put applied in invalid state")
 	}
 	p := tx.peer
-	if p.plan.stage != nil {
-		tx.stage.applyPutLocked(p.items, p.plan.accepted, p.plan.outcomes, p.stamp, p.plan.before)
+	if len(p.accepted) != 0 {
+		tx.stage.applyPutLocked(p.items, p.accepted, tx.result.Outcomes, p.stamp, p.before)
 	}
-}
-
-// RetainPeerPutForRepair arms the exact repair captured on the original
-// preimage. Callers may use it only after a definite WAL refusal, then Commit
-// the applied stage and retain the Original. The final indexes address the
-// same inputs used to begin the transaction.
-func (tx *VertexPutTransaction[S, T]) RetainPeerPutForRepair() ([]int, *StoredVertexPutRepair[S, T], error) {
-	if tx == nil || tx.closed || tx.peer == nil || tx.peer.plan.stage != nil && !tx.stage.applied {
-		return nil, nil, ErrStoredVertexPutPreimage
-	}
-	p := tx.peer
-	if p.plan.repair != nil {
-		if err := tx.stage.retainPeerVertexPutAbsenceLocked(p.plan.repair); err != nil {
-			return nil, nil, err
-		}
-		tx.stage.clearCanceledPeerBarriersLocked(p.items, p.plan)
-	}
-	tx.peer = nil
-	return p.plan.final, p.plan.repair, nil
 }
 
 // TryApplyOwnedPeerVertexPuts uses one committed cut for both admission and

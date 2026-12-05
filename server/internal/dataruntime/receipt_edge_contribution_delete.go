@@ -297,7 +297,7 @@ func (c *receiptCoordinator) commitReplicatedEdgeContributionDelete(
 		Origin:          origin, OriginSeq: seq, HLC: ts,
 		Epoch: e.Epoch, PolicyFingerprint: e.PolicyFingerprint,
 		TombstoneExpiration: e.TombstoneExpiration,
-		OriginalKeys:        append([]graphcache.EdgeContributionKey[string](nil), e.OriginalKeys...),
+		OriginalKeys:        append(make([]graphcache.EdgeContributionKey[string], 0, len(e.OriginalKeys)), e.OriginalKeys...),
 		Accepted:            graphcache.AcceptedDeletes(e.OriginalKeys, result),
 		Receipts:            cloneMutationReceipts(e.Receipts),
 	}

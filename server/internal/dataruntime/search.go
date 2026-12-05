@@ -147,6 +147,13 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 	// finish closes the pin and releases the disk reader before the Graph
 	// recheck. A Graph writer may be waiting for the Search publisher.
 	captured = pinned.finish(ctx, spec)
+	var handedOff bool
+	defer func() {
+		if !handedOff && captured.Settle != nil {
+			clear(captured.Hits)
+			_ = captured.Settle(false)
+		}
+	}()
 	gate := s.lockPublicationGate("generation_probe", true)
 	defer gate.Unlock()
 	if fault := s.storageFault(); fault != nil {
@@ -163,6 +170,7 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 	if captured.BackendError == nil && ctx.Err() != nil {
 		return query.CaptureResult[*pb.SearchHit]{BackendError: ctx.Err()}, nil
 	}
+	handedOff = true
 	return captured, nil
 }
 

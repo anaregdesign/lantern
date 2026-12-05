@@ -59,7 +59,7 @@ func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
 		}
 		return refusal
 	}
-	err := service.ApplyMutation(ctx, put)
+	err := retainPeerGraphOriginalForTest(t, service, put)
 	rt.tarp.stage = stage
 	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, putPeer) != 0 || service.publicationFaultCount != 1 {
 		t.Fatalf("pending ordered Put = %v, faults %d", err, service.publicationFaultCount)
@@ -774,7 +774,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 				return refused
 			}
-			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, otherPeer) != 0 {
+			if err := retainPeerGraphOriginalForTest(t, executor, otherMutation); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, otherPeer) != 0 {
 				t.Fatalf("unrelated write did not retain a pending WAL: %v", err)
 			}
 			resident := runtime.graph.ResidentEdgeCount()

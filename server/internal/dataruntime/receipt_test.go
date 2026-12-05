@@ -126,15 +126,21 @@ func TestReceiptReadSurfaceDisabled(t *testing.T) {
 // new active receipt through the public mutation path.
 func newDurableReceiptStatusFixture(t *testing.T) (*ServingRuntime, *Executor, mutationreceipt.ID, mutationreceipt.ID) {
 	t.Helper()
+	return newDurableReceiptStatusFixtureWithResource(t, mutationreceipt.ResourceIdentity{})
+}
+
+func newDurableReceiptStatusFixtureWithResource(t *testing.T, resource mutationreceipt.ResourceIdentity) (*ServingRuntime, *Executor, mutationreceipt.ID, mutationreceipt.ID) {
+	t.Helper()
 	config := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
 	config.Receipt.MaxEntries = 8
+	config.Receipt.MaxBytes = uint64(max(1<<20, len(resource.Key)+len(resource.Head)+1024))
 	config.Now = time.Now().Add(-time.Minute).Truncate(time.Millisecond)
 	config.Receipt.ClockHighWater = config.Now
 	image := newReceiptBaselineTestImage(t, config)
 	highWater := image.capture.Receipts.ClockHighWaterMillis
 	oldConfig := mutationreceipt.Config{
 		Epoch: mutationreceipt.Epoch{0x55}, Retention: 2 * time.Hour,
-		MaxEntries: 8, MaxBytes: 1 << 20, ClockHighWater: time.UnixMilli(highWater),
+		MaxEntries: 8, MaxBytes: config.Receipt.MaxBytes, ClockHighWater: time.UnixMilli(highWater),
 	}
 	oldStore, err := mutationreceipt.New(oldConfig)
 	if err != nil {
@@ -143,7 +149,7 @@ func newDurableReceiptStatusFixture(t *testing.T) (*ServingRuntime, *Executor, m
 	retiredID := receiptOperationID(t, oldConfig.Epoch, config.Now, 0x44)
 	commitReceiptForStatus(t, oldStore, config.Now, mutationreceipt.Intent{
 		ID: retiredID, Group: mutationreceipt.GroupID{0x32}, Count: 1,
-		Kind: mutationreceipt.DeleteEdge, Digest: mutationreceipt.IntentDigest([]byte("retired")),
+		Kind: mutationreceipt.DeleteEdge, Digest: mutationreceipt.IntentDigest([]byte("retired")), Resource: resource,
 	}, 1)
 	oldState, err := oldStore.Snapshot()
 	if err != nil {

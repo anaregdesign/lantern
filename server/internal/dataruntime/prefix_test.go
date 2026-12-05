@@ -1242,14 +1242,17 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 	}
 	write := rt.tarp.stage
 	vertexRejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Vertex Delete")}
-	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		return vertexRejected
-	}
-	if err := svc.ApplyMutation(ctx, remove); !errors.Is(err, vertexRejected) {
+	err = withStoredEdgePrefixPeerOnDirtyCut(t, rt, svc, func() error {
+		rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			return vertexRejected
+		}
+		return svc.ApplyMutation(ctx, remove)
+	})
+	if !errors.Is(err, vertexRejected) {
 		t.Fatalf("pending Vertex Delete = %v", err)
 	}
-	pending := svc.pendingMutations[peer][remove.Seq]
-	if pending == nil || !pending.applied || !edgePrefixOwnsVertexAbsences(pending.walOp) {
+	pending := svc.provedPeerGraphOwner(peer)
+	if pending == nil || !pending.applied || !edgePrefixOwnsVertexAbsences(pending.walOp) || svc.publicationFaultCount != 1 {
 		t.Fatal("missing original applied endpoint absence")
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Edge prefix Delete")}
@@ -1348,10 +1351,12 @@ func checkCausalEdgePrefixDeleteDefersUnprovedOmittedScope(t *testing.T, rt *Ser
 		}}},
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject overlapping protected Add")}
-	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 4}}, rejected)
-	err := svc.ApplyMutation(ctx, add)
-	restore()
-	if !errors.Is(err, rejected) {
+	err := withStoredEdgePrefixPeerOnDirtyCut(t, rt, svc, func() error {
+		restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 4}}, rejected)
+		defer restore()
+		return svc.ApplyMutation(ctx, add)
+	})
+	if !errors.Is(err, rejected) || svc.provedPeerGraphOwner(peer) == nil || svc.publicationFaultCount != 1 {
 		t.Fatalf("pending overlapping protected Add = %v", err)
 	}
 	seq := svc.LocalSeq(rt.NodeID())
@@ -1366,6 +1371,31 @@ func checkCausalEdgePrefixDeleteDefersUnprovedOmittedScope(t *testing.T, rt *Ser
 	if res, err := svc.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}); err != nil || res.GetEdge().GetWeight() != 4 {
 		t.Fatalf("deferred prefix changed the survivor: %v/%v", res, err)
 	}
+}
+
+// Run the peer attempt with an independent applied Original. Then repair that
+// Original so only the peer's exact owner can affect the prefix ordering proof.
+func withStoredEdgePrefixPeerOnDirtyCut(t *testing.T, rt *ServingRuntime, svc *Executor, apply func() error) error {
+	t.Helper()
+	write := rt.tarp.stage
+	defer func() { rt.tarp.stage = write }()
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("hold independent Vertex Put")}
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return refused
+	}
+	if err := retainLocalVertexOriginalForTest(t, svc, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); !errors.Is(err, refused) || svc.pendingLocalMutation == nil {
+		t.Fatalf("independent Original = %v", err)
+	}
+	rt.tarp.stage = write
+	peerErr := apply()
+	rt.tarp.stage = write
+	gate := svc.lockPublicationGate("test_prefix_seed_repair", false)
+	err := svc.repairLocalOriginWrite(t.Context(), svc.pendingLocalMutation)
+	gate.Unlock()
+	if err != nil || svc.pendingLocalMutation != nil {
+		t.Fatalf("could not isolate the peer Original: %v", err)
+	}
+	return peerErr
 }
 
 func TestStoredAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T) {
@@ -1412,7 +1442,7 @@ func checkStoredAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T, t
 		}}}}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject scoped WAL")}
 	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 5}}, rejected)
-	err = svc.ApplyMutation(ctx, remote)
+	err = retainPeerGraphOriginalForTest(t, svc, remote)
 	restore()
 	if !errors.Is(err, rejected) {
 		t.Fatalf("pending peer Add: %v", err)
@@ -1521,7 +1551,7 @@ func TestGraphOnlyEdgePrefixDeleteChecksPendingCandidateOrder(t *testing.T) {
 						}}}}
 					rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject pending prefix candidate")}
 					restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, rejected)
-					err := svc.ApplyMutation(ctx, remote)
+					err := retainPeerGraphOriginalForTest(t, svc, remote)
 					restore()
 					owner := svc.pendingMutations[peer][remote.Seq]
 					if !errors.Is(err, rejected) || owner == nil || !owner.applied || rt.graph.EdgeCount() != 2 {
@@ -1602,7 +1632,7 @@ func checkStoredEdgePrefixDeleteOutsidePendingProtectedAdd(t *testing.T, ttl tim
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject peer Add")}
 	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 12}}, rejected)
-	err := svc.ApplyMutation(ctx, remote)
+	err := retainPeerGraphOriginalForTest(t, svc, remote)
 	restore()
 	if !errors.Is(err, rejected) {
 		t.Fatalf("peer Add WAL rejection = %v", err)
@@ -3151,7 +3181,7 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				}
 				refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected prefix interval Add")}
 				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refused)
-				err := executor.ApplyMutation(ctx, appendSource)
+				err := retainPeerGraphOriginalForTest(t, executor, appendSource)
 				restore()
 				owner := executor.pendingMutations[peer][1]
 				if !errors.Is(err, refused) || owner == nil || !owner.applied {
@@ -3231,14 +3261,14 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				}
 				return
 			}
-			pending := executor.pendingLocalMutation
-			if reply != nil || !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || writes == 0 || pending == nil || !pending.applied ||
-				!slices.Equal(pending.mutation.GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) || runtime.graph.VertexCount() != vertexCount-1 {
-				t.Fatalf("refused prefix lost its exact accepted victim: result=%v err=%v pending=%v", reply, err, pending)
+			if reply != nil || !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || writes == 0 ||
+				executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || runtime.graph.VertexCount() != vertexCount {
+				t.Fatalf("refused prefix changed the connected cut: %v/%v", reply, err)
 			}
 			if runtime.GraphStore().CommittedRevision() != revision || runtime.log.Len() != logLen || requireCommittedOriginSequence(t, executor, origin) != seq {
 				t.Fatal("refusal partially published prefix rows, relay or Origin")
 			}
+			var selected *pb.Mutation
 			check := func(view *graphstore.ReadView, deleted bool) {
 				t.Helper()
 				v, found, err := rows.GetVertex(view.Snapshot, view.Generation, edge.Tail)
@@ -3247,7 +3277,7 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				}
 				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: edge.Tail})
 				if err != nil || found != (deleted && trial.ttl > 0) || found &&
-					(floor.HLC != hlcFromProto(pending.mutation.GetHlc()) || !floor.Expiration.Equal(pending.mutation.GetTombstoneExpiration().AsTime())) {
+					(floor.HLC != hlcFromProto(selected.GetHlc()) || !floor.Expiration.Equal(selected.GetTombstoneExpiration().AsTime())) {
 					t.Fatalf("prefix D4: %+v/%t/%v", floor, found, err)
 				}
 				source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, id)
@@ -3259,10 +3289,18 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			if reply, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "no match"}); err != nil || reply.GetDeleted() != 0 || executor.pendingLocalMutation != nil {
-				t.Fatalf("original prefix retry reselected or lost work: %v/%v", reply, err)
+				t.Fatalf("unrelated empty prefix = %v/%v", reply, err)
 			}
-			if !slices.Equal(latestPrefixMutation(t, runtime.log).GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) || requireCommittedOriginSequence(t, executor, origin) != seq+1 {
-				t.Fatal("retry did not publish the original bounded prefix once")
+			if runtime.log.Len() != logLen || requireCommittedOriginSequence(t, executor, origin) != seq {
+				t.Fatal("an unrelated prefix published the refused effect")
+			}
+			if reply, err := public.DeleteVerticesByPrefix(ctx, req); err != nil || reply.GetDeleted() != 1 {
+				t.Fatalf("fresh retry of bounded prefix = %v/%v", reply, err)
+			}
+			selected = latestPrefixMutation(t, runtime.log)
+			if !slices.Equal(selected.GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) ||
+				requireCommittedOriginSequence(t, executor, origin) != seq+1 || runtime.log.Len() != logLen+1 {
+				t.Fatal("retry did not publish the bounded prefix once")
 			}
 			check(old, false)
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, true); return nil }); err != nil {
@@ -3342,7 +3380,7 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 					}
 					return operation()
 				}
-				if err := refuse(func() error { return service.ApplyMutation(ctx, reset) }); !errors.Is(err, refusal) {
+				if err := refuse(func() error { return retainPeerGraphOriginalForTest(t, service, reset) }); !errors.Is(err, refusal) {
 					t.Fatalf("protected Reset refusal = %v", err)
 				}
 				pending := service.provedPeerGraphOwner(origin)

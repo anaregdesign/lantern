@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/tarp"
 )
 
 type receiptEdgeDeleteWALFunc func(mutationlog.Entry) error
@@ -1912,4 +1914,117 @@ func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferredEdges int) {
 	if got, _ := runtime.log.LastSeq(); got != tip+1 {
 		t.Fatalf("receipt replay advanced the recovered WAL from %d to %d", tip+1, got)
 	}
+}
+
+func TestReceiptEdgeDeletePromotesSourcesWithExactOriginal(t *testing.T) {
+	ctx := t.Context()
+	runtime, service := openCertifiedReceiptOrdinaryAddRuntime(t)
+	config := certifiedReceiptOrdinaryAddConfig(runtime.GraphStore().Directory())
+	keys := []graphcache.EdgeKey[string]{{Tail: "a", Head: "b"}, {Tail: "x", Head: "y"}}
+	const older = 130
+	add := func(family byte, count int, weight float32) {
+		t.Helper()
+		batch := &pb.AddEdgesRequest{}
+		for i, key := range keys {
+			for j := range count {
+				id := graphcache.ContribID{family, byte(i), byte(j)}
+				batch.Edges = append(batch.Edges, &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: weight})
+				batch.ContribIds = append(batch.ContribIds, id[:])
+			}
+		}
+		if _, err := service.Public().AddEdges(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(0x82, older, 1)
+	stamp := runtime.clock.Now()
+	stamp.NodeID = hlc.NodeID{0x83}
+	add(0x84, 1, 7)
+
+	issued := time.Unix(0, stamp.WallNs).Truncate(time.Millisecond).Add(-time.Second)
+	call := receiptEdgeDeleteCall{Group: mutationreceipt.GroupID{0x85}}
+	for i, key := range keys {
+		id, err := mutationreceipt.NewID(runtime.receipt.epoch, issued, [24]byte{0x86, byte(i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		call.Items = append(call.Items, receiptEdgeDeleteItem{ID: id, Tail: keyspace.DataPrefix + key.Tail, Head: keyspace.DataPrefix + key.Head})
+	}
+	physical, intents, err := prepareEdgeDeleteReceiptCall(call, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope := &edgeDeleteReceiptEnvelope{
+		NamespaceFormat: keyspace.Version, Origin: stamp.NodeID, OriginSeq: 1, HLC: stamp,
+		Epoch: runtime.receipt.epoch, PolicyFingerprint: runtime.receipt.store.PolicyFingerprint(),
+		TombstoneExpiration: time.Unix(0, stamp.WallNs).Add(time.Hour), OriginalKeys: physical,
+	}
+	statusReq := &pb.GetReceiptStatusesRequest{}
+	for i, intent := range intents {
+		envelope.Accepted = append(envelope.Accepted, graphcache.IndexedEdgeDelete[string]{Index: i, Key: physical[i]})
+		envelope.Receipts = append(envelope.Receipts, mutationreceipt.Receipt{
+			Intent: intent, Result: []byte{byte(i)}, DeadlineMillis: issued.Add(runtime.receipt.policy.Retention).UnixMilli(),
+		})
+		statusReq.OperationIds = append(statusReq.OperationIds, intent.ID.Bytes())
+	}
+	wire, err := envelope.ReplicationMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := runtime.log.LastSeq()
+	stages := 0
+	stage := runtime.tarp.stage
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		stages++
+		if _, ok := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !ok {
+			t.Fatalf("native Receipt Delete wrote through %T", writer)
+		}
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		if stages == 1 {
+			return sourceRetirementInputLimitForTest()
+		}
+		return nil
+	}
+	err = service.ApplyMutation(ctx, wire)
+	runtime.tarp.stage = stage
+	if err != nil || stages != 2 {
+		t.Fatalf("promoted native Receipt Delete = %v, preparations %d", err, stages)
+	}
+	if got := runtime.GraphStore().StorageObservation().GraphSourceRetirementPendingPairs; got != uint64(len(keys)*(older+2)) {
+		t.Fatalf("exact old retirement debt = %d", got)
+	}
+	checkSelected := func() {
+		t.Helper()
+		result, err := service.Public().GetReceiptStatuses(ctx, statusReq)
+		if err != nil || len(result.GetStatuses()) != len(keys) {
+			t.Fatalf("selected Original statuses = %v/%v", result, err)
+		}
+		for i, key := range keys {
+			status := result.GetStatuses()[i]
+			if status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+				!bytes.Equal(status.GetOperationId(), statusReq.OperationIds[i]) || status.GetReceipt().GetOriginalResult() == nil || status.GetReceipt().GetOriginalResult().GetDeleteEdgeExisted() != (i == 1) {
+				t.Fatalf("receipt index %d changed: %v", i, status)
+			}
+			view, err := service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head})
+			if err != nil || view.GetEdge().GetWeight() != 7 {
+				t.Fatalf("late Delete lost a newer Source for %v: %v/%v", key, view, err)
+			}
+		}
+		if seq, _ := runtime.log.LastSeq(); seq != before+1 || requireCommittedOriginSequence(t, service, stamp.NodeID) != 1 {
+			t.Fatalf("Receipt promotion advanced relay %d from %d", seq, before)
+		}
+	}
+	checkSelected()
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, service = reopenCertifiedReceiptOrdinaryAddRuntime(t, config, len(keys))
+	if err := service.ApplyMutation(ctx, wire); err != nil {
+		t.Fatal(err)
+	}
+	checkSelected()
 }

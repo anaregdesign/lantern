@@ -191,14 +191,41 @@ func (idx *InvertedIndex[S, D]) scoreCandidateLocked(ord uint32, plan scoringPla
 }
 
 func (s *executorScratch) proximityBonus(lists [][]uint64, work *workTracker) (float64, error) {
+	return s.proximityBonusWithWorkspace(lists, work, nil)
+}
+
+func (s *executorScratch) proximityBytes() uint64 {
+	return 4*uint64(cap(s.instances)) + 24*uint64(cap(s.instance)) + 8*uint64(cap(s.pointers))
+}
+
+func (s *executorScratch) proximityBonusWithWorkspace(lists [][]uint64, work *workTracker, reserve func(uint64) error) (float64, error) {
 	if len(lists) < 2 {
 		return 0, nil
+	}
+	var reserveGrowth func(uint64) error
+	if reserve != nil {
+		reserveGrowth = func(bytes uint64) error {
+			return reserve(s.proximityBytes() + bytes)
+		}
+		// Retain the scratch arrays for the next field, but drop every
+		// borrowed slice into this field's position lists.
+		defer func() {
+			clear(s.instance[:cap(s.instance)])
+			s.instance = s.instance[:0]
+		}()
 	}
 	s.instances = s.instances[:0]
 	for _, positions := range lists {
 		for _, position := range positions {
 			instance := uint32(position >> 32)
 			if len(s.instances) == 0 || s.instances[len(s.instances)-1] != instance {
+				if reserveGrowth != nil && len(s.instances) == cap(s.instances) {
+					grown, err := growProximityScratch(s.instances, 4, reserveGrowth)
+					if err != nil {
+						return 0, err
+					}
+					s.instances = grown
+				}
 				s.instances = append(s.instances, instance)
 			}
 		}
@@ -214,6 +241,13 @@ func (s *executorScratch) proximityBonus(lists [][]uint64, work *workTracker) (f
 			start := sort.Search(len(positions), func(i int) bool { return positions[i] >= lo })
 			end := sort.Search(len(positions), func(i int) bool { return positions[i] > hi })
 			if start < end {
+				if reserveGrowth != nil && len(s.instance) == cap(s.instance) {
+					grown, err := growProximityScratch(s.instance, 24, reserveGrowth)
+					if err != nil {
+						return 0, err
+					}
+					s.instance = grown
+				}
 				s.instance = append(s.instance, positions[start:end])
 			}
 		}
@@ -221,6 +255,11 @@ func (s *executorScratch) proximityBonus(lists [][]uint64, work *workTracker) (f
 			continue
 		}
 		if len(s.pointers) < len(s.instance) {
+			if reserveGrowth != nil {
+				if err := reserveGrowth(8 * uint64(len(s.instance))); err != nil {
+					return 0, err
+				}
+			}
 			s.pointers = make([]int, len(s.instance))
 		}
 		window, err := smallestWindowWithPointersTracked(s.instance, s.pointers[:len(s.instance)], work)
@@ -237,6 +276,20 @@ func (s *executorScratch) proximityBonus(lists [][]uint64, work *workTracker) (f
 		}
 	}
 	return best, nil
+}
+
+// Reserve the next backing array while its old allocation is still live.
+func growProximityScratch[T any](values []T, entryBytes uint64, reserve func(uint64) error) ([]T, error) {
+	capacity := len(values) + 1
+	if len(values) <= math.MaxInt/2 {
+		capacity = max(capacity, 2*len(values))
+	}
+	if err := reserve(uint64(capacity) * entryBytes); err != nil {
+		return nil, err
+	}
+	grown := make([]T, len(values), capacity)
+	copy(grown, values)
+	return grown, nil
 }
 
 type postingCursor struct {

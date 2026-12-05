@@ -448,7 +448,7 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, pending *pe
 		if err != nil {
 			return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 		}
-		if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
+		if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true); err != nil {
 			if retained != nil {
 				effect.ownedReset = retained
 				s.retainReplicatedEdgeReset(pending, name, effect, err)

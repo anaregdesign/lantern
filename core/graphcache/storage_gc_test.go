@@ -3368,3 +3368,126 @@ func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlineStructuralRetirementDefersBucketGrowthAtWriter(t *testing.T) {
+	for _, profile := range []string{"graph only", "receipt"} {
+		t.Run(profile, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			addSources := func(edits *graphstore.EdgeSourceEdits, first, last uint64) error {
+				for ordinal := first; ordinal <= last; ordinal++ {
+					weight := float32(1)
+					if ordinal%2 == 0 {
+						weight = -1
+					}
+					if err := edits.Replace(graphstore.SourceID{Ordinal: ordinal}, nil, &graphstore.Source{Weight: weight}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(w, gen, key.Tail, graphstore.Vertex[string]{}),
+					rows.PutVertex(w, gen, key.Head, graphstore.Vertex[string]{}),
+					rows.StageEdgeSources(ctx, w, key, nil, &graphstore.Edge{LastOrdinal: 2}, func(edits *graphstore.EdgeSourceEdits) error {
+						return addSources(edits, 1, 2)
+					}),
+					rows.MarkSourceOrder(w, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTombstoneDeadlines(ctx), db.EnsureTopologyStats(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			g := NewGraphCacheWithStaging[string, string](0)
+			EnableStorageKeyPrefixIndex(g)
+			if err := g.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1000, 0)
+			g.applicationClock = func() time.Time { return now }
+			g.RetainDanglingEdgeHistory()
+			restore := g.RestoreGraphOnlyStorageWithConnectedOmission
+			if profile == "receipt" {
+				restore = g.RestoreReceiptStorageWithConnectedOmission
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return restore(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.CompleteStorageRecovery(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(g.CertifyStorageVertexTombstones(ctx), g.CertifyStorageContributionTombstones(ctx), g.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			if !g.UsesSettledUnprojectedEdgeHeaders() {
+				t.Fatal("fixture did not select durable Edge topology")
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+
+			const grownSources = 256
+			grew := false
+			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
+				if !grew {
+					grew = true
+					if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return rows.StageEdgeSources(ctx, w, key, nil, &graphstore.Edge{LastOrdinal: grownSources},
+							func(edits *graphstore.EdgeSourceEdits) error { return addSources(edits, 3, grownSources) })
+					}); err != nil {
+						return err
+					}
+				}
+				return commit()
+			}}
+			checkCount := func(view *graphstore.ReadView, want int) {
+				t.Helper()
+				got, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), key, grownSources+1)
+				if err != nil || got != want {
+					t.Fatalf("selected Source count = %d/%v, want %d", got, err, want)
+				}
+			}
+			var stats GCSweepStats
+			removed, dangling, more, err := g.reclaimStoredStructuralEdges(ctx, maintenance, now, &stats)
+			if err != nil || !grew || removed != 0 || dangling != 0 || more || stats.DeferredStructuralEdges != 1 {
+				t.Fatalf("grown writer candidate was not deferred: grown=%t, removed=%d/%d, more=%t, stats=%+v, err=%v",
+					grew, removed, dangling, more, stats, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				checkCount(view, grownSources)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if db.StorageObservation().GraphSourceRetirementPendingPairs != 0 {
+				t.Fatal("writer recheck published retirement without a Source proof")
+			}
+
+			if _, removed, dangling, err := g.reclaimOnlineStorageWithOwner(ctx, maintenance, now); err != nil || removed != 1 || dangling != 0 {
+				t.Fatalf("resumed bounded retirement = %d/%d/%v", removed, dangling, err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkCount(old, 2)
+		})
+	}
+}

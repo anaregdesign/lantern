@@ -46,6 +46,13 @@ func (idx *DiskIndex) SearchAtWithChanges(ctx context.Context, query string, k i
 // the optional accept predicate. It uses the complete live corpus statistics
 // and validates every referenced live document before applying either filter.
 func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error]) ([]Result[string], Stats, error) {
+	return idx.SearchPrefixAtWithWorkspace(ctx, query, keyPrefix, k, accept, opts, phrase, budget, now, changes, nil)
+}
+
+// SearchPrefixAtWithWorkspace lends a temporary workspace for retained
+// overlays, posting cursor blocks and authorized candidate position lists and retained rank results.
+// The caller releases the high-water reservation after ranking returns.
+func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error], reserveWorkspace func(uint64) error) ([]Result[string], Stats, error) {
 	if now.Before(idx.footer.Source.Watermark) {
 		return nil, Stats{}, ErrIndexIncomplete
 	}
@@ -94,7 +101,7 @@ func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyP
 	}
 	defer snap.Close()
 	q := &diskQuery{
-		index: idx, snap: snap, work: work, terms: make(map[Token]*diskQueryTerm),
+		index: idx, snap: snap, work: work, terms: make(map[Token]*diskQueryTerm), reserveWorkspace: reserveWorkspace,
 		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, keyPrefix: keyPrefix,
 	}
 	value, err := q.required(diskKey(idx.base, diskFooterRow))
@@ -166,19 +173,44 @@ func diskPhraseTokens(tokens []Token) []Token {
 }
 
 type diskQuery struct {
-	index        *DiskIndex
-	snap         *tarp.Snapshot
-	work         *workTracker
-	terms        map[Token]*diskQueryTerm
-	cursorBytes  int
-	now          time.Time
-	stats        [numTokenClasses][numDocumentFields]diskFieldStats
-	capacity     diskCapacity
-	overlay      diskQueryOverlay
-	keepVersions bool
-	keyPrefix    string
-	docLookupKey []byte
-	capacityOnly bool // Admission and inspection charge every posting but need only its document frequencies.
+	index            *DiskIndex
+	snap             *tarp.Snapshot
+	work             *workTracker
+	terms            map[Token]*diskQueryTerm
+	cursorBytes      int
+	cursorKeyBytes   uint64
+	rankBackingBytes uint64
+	rankKeyBytes     uint64
+	now              time.Time
+	stats            [numTokenClasses][numDocumentFields]diskFieldStats
+	capacity         diskCapacity
+	overlay          diskQueryOverlay
+	keepVersions     bool
+	keyPrefix        string
+	docLookupKey     []byte
+	reserveWorkspace func(uint64) error
+	capacityOnly     bool // Admission and inspection charge every posting but need only its document frequencies.
+}
+
+// The overlay uses its existing byte census, with room for Go map and slice
+// backing growth. Cursor blocks own their encoded values until the last
+// inline position reference is retired.
+func (q *diskQuery) admitWorkspace(extra uint64) error {
+	if q.reserveWorkspace == nil {
+		return nil
+	}
+	overlay := uint64(q.overlay.bytes) * 4
+	if overlay != 0 {
+		overlay += 2048 // initial backing for the overlay maps
+	}
+	if len(q.overlay.addedKeys) != 0 {
+		overlay += 512 + 64*uint64(len(q.overlay.addedKeys))
+	}
+	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes
+	if extra > math.MaxUint64-owned {
+		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: q.work.budget.MaxDiskReadBytes}
+	}
+	return q.reserveWorkspace(owned + extra)
 }
 
 func (q *diskQuery) read(key []byte) ([]byte, error) {
@@ -237,6 +269,7 @@ func (c *diskPostingCursor) advance(q *diskQuery) (bool, error) {
 		}
 		q.cursorBytes -= c.bytes
 		c.bytes, c.block = 0, diskDecoder{}
+		c.term.posting = diskPosting{}
 		row, err, ok := c.nextBlock(q)
 		if err != nil {
 			return false, err
@@ -290,6 +323,9 @@ func (c *diskPostingCursor) advanceOverlay(q *diskQuery) (bool, error) {
 }
 
 func (c *diskPostingCursor) nextBlock(q *diskQuery) (tarp.Entry, error, bool) {
+	if q.reserveWorkspace != nil {
+		return c.nextAdmittedBlock(q)
+	}
 	for row, err := range q.snap.ScanRange(q.work.ctx, c.lower, c.upper) {
 		if err != nil {
 			return tarp.Entry{}, err, false
@@ -300,15 +336,57 @@ func (c *diskPostingCursor) nextBlock(q *diskQuery) (tarp.Entry, error, bool) {
 	return tarp.Entry{}, q.work.check(), false
 }
 
-func (c *diskPostingCursor) openBlock(q *diskQuery, row tarp.Entry) error {
-	if err := q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value))); err != nil {
+func (c *diskPostingCursor) nextAdmittedBlock(q *diskQuery) (tarp.Entry, error, bool) {
+	keys := q.snap.KeysRangeWithAdmission(q.work.ctx, c.lower, c.upper, func(width int) error {
+		// The admitted cursor already owns the prefix, next encoded key
+		// and range bounds. An ordered DocID adds exactly eight bytes.
+		if width != len(c.prefix)+8 {
+			return diskInvalid("invalid posting block key length")
+		}
+		return nil
+	})
+	for key, err := range keys {
+		if err != nil {
+			return tarp.Entry{}, err, false
+		}
+		value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+			if err := q.checkBlockSize(len(key), width); err != nil {
+				return err
+			}
+			// Retain the encoded block, with room for the overlapping read
+			// and the cursor's independently owned value.
+			return q.admitWorkspace(2 * uint64(width))
+		})
+		if errors.Is(err, tarp.ErrNotFound) {
+			return tarp.Entry{}, diskInvalid("missing published posting block"), false
+		}
+		if err != nil {
+			return tarp.Entry{}, err, false
+		}
+		_, c.lower = tarp.PrefixRange(key)
+		return tarp.Entry{Key: key, Value: value}, nil, true
+	}
+	return tarp.Entry{}, q.work.check(), false
+}
+
+func (q *diskQuery) checkBlockSize(keyBytes int, valueBytes int64) error {
+	if err := q.work.visit(WorkDiskReadBytes, int64(keyBytes)+valueBytes); err != nil {
 		return err
 	}
-	if len(row.Value) > diskPostingBlockSize {
+	if valueBytes > diskPostingBlockSize {
 		return diskInvalid("posting block exceeds size limit")
 	}
-	if len(row.Value) > diskCursorBytes-q.cursorBytes {
+	if valueBytes > int64(diskCursorBytes-q.cursorBytes) {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskCursorBytes}
+	}
+	return nil
+}
+
+func (c *diskPostingCursor) openBlock(q *diskQuery, row tarp.Entry) error {
+	if q.reserveWorkspace == nil {
+		if err := q.checkBlockSize(len(row.Key), int64(len(row.Value))); err != nil {
+			return err
+		}
 	}
 	id, err := diskNumberKey(row.Key, c.prefix)
 	if err != nil {
@@ -340,11 +418,22 @@ func (h *diskCursorHeap) Pop() any {
 	return x
 }
 
+func diskPostingCursorWork(term Token) uint64 {
+	// Cursor and heap slot, plus mutually live escaped key/prefix bounds.
+	return 512 + 16*uint64(len(term.Term))
+}
+
 func (q *diskQuery) execute(plan diskPlan, k int, accept func(string) bool) ([]Result[string], error) {
 	var cursors diskCursorHeap
 	for _, term := range q.terms {
 		if term == nil {
 			continue
+		}
+		if q.reserveWorkspace != nil {
+			q.cursorKeyBytes += diskPostingCursorWork(term.token)
+			if err := q.admitWorkspace(0); err != nil {
+				return nil, err
+			}
 		}
 		prefix := diskKey(q.index.base, diskPostingRow, uint8(term.token.Class), term.token.Term)
 		lower, upper := tarp.PrefixRange(prefix)
@@ -358,10 +447,22 @@ func (q *diskQuery) execute(plan diskPlan, k int, accept func(string) bool) ([]R
 		}
 		if more {
 			cursors = append(cursors, cursor)
+		} else if q.reserveWorkspace != nil {
+			q.cursorKeyBytes -= diskPostingCursorWork(cursor.term.token)
 		}
 	}
 	heap.Init(&cursors)
-	results := topKHeap[string]{entries: make([]Result[string], 0, min(k, 1024)), better: resultOrder[string](strings.Compare).betterResult}
+	if len(cursors) == 0 {
+		return nil, nil
+	}
+	capacity := min(k, 1024)
+	if q.reserveWorkspace != nil {
+		q.rankBackingBytes = 24 * uint64(capacity) // string header and score
+		if err := q.admitWorkspace(0); err != nil {
+			return nil, err
+		}
+	}
+	results := topKHeap[string]{entries: make([]Result[string], 0, capacity), better: resultOrder[string](strings.Compare).betterResult}
 	for len(cursors) != 0 {
 		id := cursors[0].term.posting.id
 		if err := q.selectCandidate(plan, &results, k, id, accept); err != nil {
@@ -375,6 +476,8 @@ func (q *diskQuery) execute(plan diskPlan, k int, accept func(string) bool) ([]R
 			}
 			if more {
 				heap.Push(&cursors, cursor)
+			} else if q.reserveWorkspace != nil {
+				q.cursorKeyBytes -= diskPostingCursorWork(cursor.term.token)
 			}
 		}
 	}
@@ -414,12 +517,52 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 		return q.work.candidateSkip()
 	}
 	result := Result[string]{ID: doc.key, Score: score}
-	if len(results.entries) < k {
-		heap.Push(results, result)
-	} else if results.better(result, results.entries[0]) {
+	replacing := len(results.entries) == k
+	if replacing && !results.better(result, results.entries[0]) {
+		return nil
+	}
+	if q.reserveWorkspace != nil {
+		if err := q.admitRank(results, k, doc.key, replacing); err != nil {
+			return err
+		}
+	}
+	if replacing {
 		results.entries[0] = result
 		heap.Fix(results, 0)
+	} else {
+		heap.Push(results, result)
 	}
+	return nil
+}
+
+func (q *diskQuery) admitRank(results *topKHeap[string], limit int, key string, replacing bool) error {
+	var newKey uint64
+	if _, borrowed := q.overlay.addedKeys[key]; !borrowed {
+		newKey = uint64(len(key))
+	}
+	if !replacing && len(results.entries) == cap(results.entries) {
+		capacity := len(results.entries) + 1
+		if len(results.entries) <= math.MaxInt/2 {
+			capacity = min(limit, max(capacity, 2*len(results.entries)))
+		}
+		newBacking := 24 * uint64(capacity)
+		if err := q.admitWorkspace(newBacking + newKey); err != nil {
+			return err
+		}
+		entries := make([]Result[string], len(results.entries), capacity)
+		copy(entries, results.entries)
+		results.entries = entries
+		q.rankBackingBytes = newBacking
+	} else if err := q.admitWorkspace(newKey); err != nil {
+		return err
+	}
+	if replacing {
+		old := results.entries[0].ID
+		if _, borrowed := q.overlay.addedKeys[old]; !borrowed {
+			q.rankKeyBytes -= uint64(len(old))
+		}
+	}
+	q.rankKeyBytes += newKey
 	return nil
 }
 
@@ -527,7 +670,7 @@ func (q *diskQuery) phraseMatches(terms []*diskQueryTerm, id uint64) (bool, erro
 		if !allPresent {
 			continue
 		}
-		positions, err := q.positionsFor(terms, id, int(field))
+		positions, _, err := q.positionsFor(terms, id, int(field), 0)
 		if err != nil {
 			return false, err
 		}
@@ -542,11 +685,17 @@ func (q *diskQuery) proximity(terms []*diskQueryTerm, id uint64) (float64, error
 	var best float64
 	var scratch executorScratch
 	for field := range numDocumentFields {
-		positions, err := q.positionsFor(terms, id, int(field))
+		positions, held, err := q.positionsFor(terms, id, int(field), scratch.proximityBytes())
 		if err != nil {
 			return 0, err
 		}
-		bonus, err := scratch.proximityBonus(positions, q.work)
+		var reserve func(uint64) error
+		if q.reserveWorkspace != nil {
+			reserve = func(bytes uint64) error {
+				return q.admitWorkspace(held + min(bytes, math.MaxUint64-held))
+			}
+		}
+		bonus, err := scratch.proximityBonusWithWorkspace(positions, q.work, reserve)
 		if err != nil {
 			return 0, err
 		}
@@ -555,35 +704,71 @@ func (q *diskQuery) proximity(terms []*diskQueryTerm, id uint64) (float64, error
 	return best, nil
 }
 
-func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int) ([][]uint64, error) {
-	out := make([][]uint64, 0, len(terms))
-	cache := make(map[*diskQueryTerm][]uint64, len(terms))
+func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int, scratchBytes uint64) ([][]uint64, uint64, error) {
+	var out [][]uint64
+	var cache map[*diskQueryTerm][]uint64
+	var held, retained uint64
 	for _, term := range terms {
 		if term.posting.id != id || term.posting.positions[field] == 0 {
 			continue
 		}
 		count := term.posting.positions[field]
 		if count > uint64(q.work.budget.MaxPositionVisits) {
-			return nil, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
+			return nil, 0, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
 		}
 		if err := q.work.visit(WorkPositionVisits, int64(count)); err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		if out == nil {
+			if q.reserveWorkspace != nil {
+				// The result slice and term map coexist for the field.
+				held = 24 * uint64(len(terms))
+				retained = scratchBytes + 128*uint64(len(terms))
+				if err := q.admitWorkspace(retained); err != nil {
+					return nil, 0, err
+				}
+			}
+			out = make([][]uint64, 0, len(terms))
+			cache = make(map[*diskQueryTerm][]uint64, len(terms))
 		}
 		positions := cache[term]
 		if term.posting.overlay != nil {
 			positions = term.posting.overlay[field]
 		}
 		if positions == nil {
+			if q.reserveWorkspace != nil {
+				// Backing growth and its previous array can coexist. Each
+				// checked chunk has at most ten bytes per position, with an
+				// escaped term key and one independently owned Tarp value.
+				var scratch uint64
+				if len(term.posting.inline[field]) == 0 {
+					scratch = 512 + 16*uint64(len(term.token.Term)) + 40*min(count, diskPositionChunk)
+				}
+				// Four uint64 widths cover capacity rounding and
+				// simultaneous old/new Go backing arrays during growth.
+				if scratch > math.MaxUint64-retained || count > (math.MaxUint64-retained-scratch)/32 {
+					return nil, 0, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
+				}
+				retained += 32 * count
+				if err := q.admitWorkspace(retained + scratch); err != nil {
+					return nil, 0, err
+				}
+			}
 			var err error
 			positions, err = q.readPositions(term.token, id, field, count, term.posting.inline[field])
 			if err != nil {
-				return nil, err
+				return nil, 0, err
+			}
+			if q.reserveWorkspace != nil {
+				// Only this term's decoded backing is newly owned. The
+				// map and decoder temporaries end with the field read.
+				held += 8 * uint64(cap(positions))
 			}
 			cache[term] = positions
 		}
 		out = append(out, positions)
 	}
-	return out, nil
+	return out, held, nil
 }
 
 func (q *diskQuery) readPositions(token Token, id uint64, field int, count uint64, inline []byte) ([]uint64, error) {
@@ -593,11 +778,11 @@ func (q *diskQuery) readPositions(token Token, id uint64, field int, count uint6
 	}
 	for chunk := uint64(0); count != 0; chunk++ {
 		key := diskKey(q.index.base, diskPositionRow, uint8(token.Class), token.Term, id, uint8(field), chunk)
-		value, err := q.required(key)
+		n := min(count, diskPositionChunk)
+		value, err := q.readPositionChunk(key, n)
 		if err != nil {
 			return nil, err
 		}
-		n := min(count, diskPositionChunk)
 		positions, err = decodeDiskPositions(positions, value, n)
 		if err != nil {
 			return nil, err
@@ -605,6 +790,28 @@ func (q *diskQuery) readPositions(token Token, id uint64, field int, count uint6
 		count -= n
 	}
 	return positions, nil
+}
+
+func (q *diskQuery) readPositionChunk(key []byte, count uint64) ([]byte, error) {
+	if q.reserveWorkspace == nil {
+		return q.required(key)
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
+		return nil, err
+	}
+	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+		if err := q.work.visit(WorkDiskReadBytes, width); err != nil {
+			return err
+		}
+		if width < int64(count) || width > 10*int64(count) {
+			return diskInvalid("invalid position chunk length")
+		}
+		return nil
+	})
+	if errors.Is(err, tarp.ErrNotFound) {
+		return nil, diskInvalid("missing published index row")
+	}
+	return value, err
 }
 
 func decodeDiskPositions(positions []uint64, value []byte, count uint64) ([]uint64, error) {

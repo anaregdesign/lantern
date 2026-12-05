@@ -28,7 +28,7 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 		return false, false, err
 	}
 	head := db.head
-	if head.sourceRetirement == 0 {
+	if head.sourceRetirement == 0 || db.sourceCandidate != nil {
 		return false, false, nil
 	}
 	snap, err := db.raw.Snapshot()

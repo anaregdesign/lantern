@@ -755,9 +755,10 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 			}
 			return structuralEdgeLive, nil
 		}
+		// A bucket may have grown since discovery. Its writer recheck
+		// stays bounded; a later sweep can prepare the full Source proof.
 		// Source expiry can shrink oversized buckets without local rows.
-		// Permanent local ordinals can cancel and require the full fold.
-		if entry.Edge.LastOrdinal == 0 {
+		if writer != nil || entry.Edge.LastOrdinal == 0 {
 			return structuralEdgeDeferred, nil
 		}
 		hasLocal, err := c.storage.rows.HasLocalEdgeSources(ctx, snap, gen, entry.Key)
@@ -767,12 +768,7 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		if !hasLocal {
 			return structuralEdgeDeferred, nil
 		}
-		if writer == nil {
-			return structuralEdgeNeedsProbe, nil
-		}
-		if !retainDangling {
-			return structuralEdgeDeferred, nil
-		}
+		return structuralEdgeNeedsProbe, nil
 	}
 	if !known {
 		var err error
@@ -908,8 +904,9 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 	}
 	// A definitely rejected maintenance write leaves the selected rows
 	// intact. Retry on the next tick after compaction or space pressure.
-	if errors.Is(err, graphstore.ErrSourceRetirementPending) ||
-		op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, scratch.ErrVolumeBudget)) {
+	if errors.Is(err, graphstore.ErrSourceRetirementPending) || errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) ||
+		op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(err, tarp.ErrNoSpace) ||
+			errors.Is(err, scratch.ErrVolumeBudget) || errors.Is(err, graphstore.ErrRowRunScratchBudget)) {
 		return err
 	}
 	return c.storage.fence(err)

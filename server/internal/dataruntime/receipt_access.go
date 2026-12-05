@@ -162,23 +162,3 @@ func (s *Executor) authorizeReceiptRows(ctx context.Context, receipts []mutation
 	}
 	return nil
 }
-
-func (s *Executor) authorizeReceiptObservations(ctx context.Context, observations []mutationreceipt.Observation) error {
-	if !s.dataAuthorization {
-		return nil
-	}
-	admission, known := security.AdmissionFromContext(ctx)
-	if !known {
-		return dataPermissionError()
-	}
-	for _, observation := range observations {
-		if observation.Status == mutationreceipt.Confirmed {
-			if !allowsReceiptMutationResource(admission.Access(), observation.Receipt) {
-				return dataPermissionError()
-			}
-		} else if !wholeReceiptAbsence(admission.Access()) {
-			return dataPermissionError()
-		}
-	}
-	return nil
-}

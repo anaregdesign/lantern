@@ -7,7 +7,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
-	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -75,38 +74,13 @@ func (s *Executor) commitReplicatedGraphOnlyVertexPut(
 	if !publication.attempted {
 		return "", err
 	}
-	if disposition == publicationPublished {
-		s.observeReplicatedVertexPut(outcomes)
-		return name, nil
-	}
-
-	if !canRetainStagedGraphWAL(disposition, err) {
+	if disposition != publicationPublished {
+		// A definite refusal leaves the sender's Original queued for a fresh
+		// attempt. The shared publication boundary fences uncertain outcomes.
 		return "", publicationRPCError(err, disposition)
 	}
-
-	final, repair, retainErr := stage.RetainPeerPutForRepair()
-	if retainErr != nil {
-		return "", publicationRPCError(errors.Join(err, retainErr), disposition)
-	}
-	if repair != nil {
-		owner := &storedVertexEffects{
-			stamp: stamp, lineage: repair.Lineage(), items: make([]storedVertexEffect, len(final)),
-			absence: repair.Absence(), putRepair: repair,
-		}
-		for n, i := range final {
-			item := items[i]
-			owner.items[n].key = item.Key
-			if outcomes[i] == graphcache.PutOutcomeAppliedAndLive {
-				owner.items[n].vertex, owner.items[n].expiration = item.Value, item.Expiration
-			}
-		}
-		effect.ownedVertices = owner
-	}
-	stage.Commit()
-	pending.applied, pending.opName, pending.walOp = true, name, effect
-	s.markGraphWALPublicationFault(pending, err)
 	s.observeReplicatedVertexPut(outcomes)
-	return "", publicationRPCError(err, disposition)
+	return name, nil
 }
 
 func (s *Executor) commitReplicatedGraphOnlyVertexDelete(
@@ -141,25 +115,8 @@ func (s *Executor) commitReplicatedGraphOnlyVertexDelete(
 	if !publication.attempted {
 		return "", err
 	}
-	if disposition == publicationPublished {
-		return name, nil
-	}
-	if !canRetainStagedGraphWAL(disposition, err) {
+	if disposition != publicationPublished {
 		return "", publicationRPCError(err, disposition)
 	}
-
-	absence, retainErr := stage.RetainForRepair()
-	if retainErr != nil {
-		return "", publicationRPCError(errors.Join(err, retainErr), disposition)
-	}
-	if expiration.IsZero() {
-		effect.vertexAbsence = absence
-	} else if absence != nil {
-		floor := graphstore.Floor{HLC: stamp, Expiration: expiration}
-		effect.ownedVertices = storedVertexTombstoneEffects(vertexDeleteWALKeys(keys, outcomes), floor, absence)
-	}
-	stage.Commit()
-	pending.applied, pending.opName, pending.walOp = true, name, effect
-	s.markGraphWALPublicationFault(pending, err)
-	return "", publicationRPCError(err, disposition)
+	return name, nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"iter"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -102,13 +104,43 @@ func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.
 // changes resolves final postimages from the pinned Graph state only after
 // the retained accepted suffix is verified. Repeated changes use one key.
 func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int) iter.Seq2[search.DiskDocument, error] {
+	return in.changesWithWorkspace(ctx, base, maxBytes, maxKeys, nil)
+}
+
+func (in tarpDiskSearchInput) changesWithWorkspace(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int, reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
 	return func(yield func(search.DiskDocument, error) bool) {
 		if base.Store != in.source.Store || base.Corpus != in.source.Corpus || base.Fingerprint != in.source.Fingerprint || base.Epoch != in.source.Epoch {
 			yield(search.DiskDocument{}, search.ErrIndexIncomplete)
 			return
 		}
-		seen := make(map[string]struct{})
+		var seen map[string]struct{}
+		var retained uint64
+		var refusal error
+		if reserve != nil {
+			defer func() { _ = reserve(0) }()
+		}
 		err := visitTarpSearchChanges(ctx, in.snapshot, in.generation, in.changeCut, base.Sequence, base.Digest, maxBytes, maxKeys, func(_ uint64, key string) error {
+			if _, known := seen[key]; known || refusal != nil {
+				return nil
+			}
+			if reserve != nil {
+				// The map owns the decoded string, and the sorted vector
+				// later borrows its backing with one slot per unique key.
+				next := retained + 128 + uint64(len(key))
+				if seen == nil {
+					next += 512
+				}
+				refusal = reserve(next)
+				if refusal != nil {
+					// Continue bounded suffix verification. A refused
+					// borrower cannot mask a broken committed proof.
+					return nil
+				}
+				retained = next
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
 			seen[key] = struct{}{}
 			return nil
 		})
@@ -118,6 +150,10 @@ func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSourc
 			} else {
 				yield(search.DiskDocument{}, errors.Join(search.ErrIndexIncomplete, err))
 			}
+			return
+		}
+		if refusal != nil {
+			yield(search.DiskDocument{}, refusal)
 			return
 		}
 		keys := make([]string, 0, len(seen))
@@ -231,16 +267,48 @@ func (pinned *pinnedTarpDiskSearch) close() {
 
 // finish uses the admitted scope and captured time for ranking and detaching
 // full Vertices. It consumes the pin.
-func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) query.CaptureResult[*pb.SearchHit] {
+func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) (result query.CaptureResult[*pb.SearchHit]) {
 	defer pinned.close()
-	var result query.CaptureResult[*pb.SearchHit]
 	reader, index, input := pinned.reader, pinned.index, pinned.input
 	now := input.source.Watermark
 	scope := graphcache.AdmittedQueryView(ctx)
 	budget := spec.Budget
 	budget.MaxQueryBytes = int64(spec.MaxQueryBytes)
-	ranked, stats, err := index.SearchPrefixAtWithChanges(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
-		spec.Options, spec.Phrase, budget, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
+	var reserveWorkspace, reserveCheckpoint func(uint64) error
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	var usedWorkspace bool
+	var checkpointBytes uint64
+	defer func() {
+		if usedWorkspace && result.Settle == nil {
+			if result.BackendError != nil {
+				result.Hits = nil
+			}
+			if finishErr := workspace.Finish(0); result.BackendError == nil {
+				result.BackendError = finishErr
+			}
+		}
+	}()
+	if workspace.Reserve != nil && workspace.Finish != nil {
+		reserveCheckpoint = func(bytes uint64) error {
+			if bytes == 0 {
+				checkpointBytes = 0
+				return nil
+			}
+			usedWorkspace = true
+			if err := workspace.Reserve(bytes); err != nil {
+				return err
+			}
+			checkpointBytes = bytes
+			return nil
+		}
+		reserveWorkspace = func(bytes uint64) error {
+			usedWorkspace = true
+			return workspace.Reserve(checkpointBytes + min(bytes, math.MaxUint64-checkpointBytes))
+		}
+	}
+	changes := input.changesWithWorkspace(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys, reserveCheckpoint)
+	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
+		spec.Options, spec.Phrase, budget, now, changes, reserveWorkspace)
 	var analysisLimit *search.AnalysisLimitError
 	if reader.noteDerivedFault(index, err) || errors.As(err, &analysisLimit) {
 		err = errors.Join(search.ErrIndexIncomplete, err)
@@ -249,7 +317,20 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	if err != nil {
 		return result
 	}
-	result.BackendError = pinned.projectRanks(ctx, spec, ranked, &result)
+	if len(ranked) == 0 && reserveWorkspace != nil {
+		result.Hits = []*pb.SearchHit{}
+		return result
+	}
+	pageBytes, err := pinned.projectRanks(ctx, spec, ranked, reserveWorkspace, &result)
+	result.BackendError = err
+	if err == nil && usedWorkspace {
+		result.Settle = func(keepPage bool) error {
+			if !keepPage {
+				return workspace.Finish(0)
+			}
+			return workspace.Finish(pageBytes)
+		}
+	}
 	return result
 }
 

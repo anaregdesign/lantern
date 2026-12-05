@@ -42,6 +42,10 @@ type CaptureResult[Hit comparable] struct {
 	Stats        search.Stats
 	BackendError error
 	More         bool // ranked hits were omitted from the owned projection
+	// Settle optionally transfers the pre-admitted first page after cursor
+	// publication, or releases the workspace if this capture is discarded.
+	// Failed page settlement leaves credit available for discard.
+	Settle func(keepPage bool) error
 }
 
 // HitOwnership describes the caller's already detached hit representation.

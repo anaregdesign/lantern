@@ -88,19 +88,17 @@ type receiptMutationEnvelope interface {
 	GraphMutation() *pb.Mutation
 }
 
-func (s *Executor) preparePendingGraphStructure(m *pb.Mutation, pending *pendingMutation, future bool) error {
-	if future {
-		charge, err := protoschema.RetainedMessageStructureBytes(m, maxPendingFutureStructure-s.pendingFutureStructure)
-		pending.futureStructure = charge
-		return err
-	}
+// Both future mutations and a direct retry can retain their first admitted
+// evidence through graph publication. Keep one reserved direct frontier for a
+// legal predecessor when ordinary structural room is occupied.
+func (s *Executor) preparePendingMutationStructure(m *pb.Mutation, pending *pendingMutation, future bool) error {
 	regular := maxPendingDirectStructure - s.pendingDirectStructure
 	limit := regular
-	if s.pendingDirectFrontier == nil {
-		// Keep one frontier available for a legal dense predecessor. The
-		// byte check bounds size by maxPendingBytes. The certified schema
-		// uses at most one retained structural node per encoded byte plus
-		// the root, including nil message slots. Reuse the wire envelope.
+	if future {
+		limit = maxPendingFutureStructure - s.pendingFutureStructure
+	} else if s.pendingDirectFrontier == nil {
+		// The encoded byte allowance already admits this frame. The checked
+		// schema supplies a ceiling independent of the ordinary direct pool.
 		encoded := uint64(pending.size)
 		var certified bool
 		limit, certified = protoschema.CheckedBinaryDecodeCharge(m, encoded, encoded+1)
@@ -108,12 +106,22 @@ func (s *Executor) preparePendingGraphStructure(m *pb.Mutation, pending *pending
 			return protoschema.ErrUncertifiedRequestSchema
 		}
 	}
-	charge, err := protoschema.RetainedMessageStructureBytes(m, limit)
+	var charge int64
+	var err error
+	if pending.receipt == nil {
+		charge, err = protoschema.RetainedMessageStructureBytes(m, limit)
+	} else {
+		charge, err = pendingReceiptStructureBytes(pending.receipt, limit)
+	}
 	if err != nil {
 		return err
 	}
-	pending.directStructure = charge
-	pending.directFrontier = charge > regular
+	if future {
+		pending.futureStructure = charge
+	} else {
+		pending.directStructure = charge
+		pending.directFrontier = charge > regular
+	}
 	return nil
 }
 
@@ -1378,10 +1386,14 @@ func (s *Executor) publishRemoteMutation(
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
 		pending := &pendingMutation{receipt: receipt, size: size}
-		if receipt == nil {
-			if err := s.preparePendingGraphStructure(m, pending, future); err != nil {
+		// Mixed receipts already own a conservative pending byte charge
+		// for their intent, receiver WAL, and ordinal postimages.
+		if mixed == nil {
+			if err := s.preparePendingMutationStructure(m, pending, future); err != nil {
 				return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation structure: %w", err))
 			}
+		}
+		if receipt == nil {
 			pending.mutation = cloneQueuedMutation(m)
 		} else {
 			// The decoded envelope owns the original Receipt intent. Its

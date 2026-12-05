@@ -25,7 +25,7 @@ type VertexPutTransaction[S comparable, T any] struct {
 	stage    *stagedVertexMutation[S, T]
 	result   VertexPutStageResult
 	terminal *storedVertexTerminalPreimage
-	peer     *peerVertexPutRetention[S, T]
+	peer     *peerVertexPutStage[S, T]
 	stagedMutationLifecycle
 }
 

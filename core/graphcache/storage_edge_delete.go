@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -17,6 +18,7 @@ type storedEdgeDeletes[S comparable] struct {
 	edits               map[EdgeKey[S]]storedEdgeDeleteEdit[S]
 	terminalUnprojected []graphstore.EdgeKey[S]
 	endpointRelease     []S
+	retirementBudget    *graphstore.EdgeSourceRetirementBudget
 }
 
 type storedEdgeDeleteDegree struct {
@@ -47,6 +49,33 @@ func (tx *EdgeDeleteTransaction[S, T]) StorageEdgesPublished() {
 	if tx != nil && !tx.closed {
 		tx.stage.storageTerminalEdgesPublished()
 	}
+}
+
+// PromoteSourceRetirement prewrites the same prepared survivors. The
+// reversible Delete projection and its request outcomes already own this cut.
+func (tx *EdgeDeleteTransaction[S, T]) PromoteSourceRetirement(ctx context.Context) (bool, error) {
+	if tx == nil || tx.closed || tx.stage.stored == nil || !tx.stage.applied {
+		return false, nil
+	}
+	s, stored := tx.stage, tx.stage.stored
+	budget := stored.retirementBudget
+	if budget.HasCandidate() || !slices.ContainsFunc(s.plans, func(plan *stagedEdgeDeletePlan[S]) bool {
+		edit := stored.edits[plan.key]
+		return edit.removal.CopiesSurvivors()
+	}) {
+		return false, nil
+	}
+	if err := budget.BeginCandidatePromotion(ctx, s.cache.storage.db); err != nil {
+		return false, err
+	}
+	for _, plan := range s.plans {
+		edit := stored.edits[plan.key]
+		if err := s.cache.storage.rows.PromoteSourceRemoval(ctx, budget, &edit.removal); err != nil {
+			return false, err
+		}
+		stored.edits[plan.key] = edit
+	}
+	return true, budget.FinishCandidatePromotion()
 }
 
 func (s *stagedEdgeDelete[S, T]) storageTerminalEdgesPublished() {
@@ -99,17 +128,39 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		if closeErr := view.Close(); closeErr != nil {
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
-		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) &&
-			!errors.Is(err, graphstore.ErrSourceRetirementPending) {
-			err = c.storage.fence(err)
+		if err != nil && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+			err = c.onlineStorageError(ctx, err)
 		}
 	}()
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 		return err
 	}
+	budget := graphstore.NewEdgeSourceRetirementBudget()
+	err = s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
+	if !errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) {
+		return err
+	}
+	if err := budget.Close(); err != nil {
+		return err
+	}
+	budget, err = c.storage.db.BeginEdgeSourceCandidate(ctx)
+	if err != nil {
+		return err
+	}
+	clear(s.outcomes)
+	s.accepted = s.accepted[:0]
+	s.plans = s.plans[:0]
+	return s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
+}
+
+func (s *stagedEdgeDelete[S, T]) planStoredDeletesAt(ctx context.Context, view *graphstore.ReadView,
+	keys []EdgeKey[S], now time.Time, wholeBucket bool, budget *graphstore.EdgeSourceRetirementBudget,
+) error {
+	c := s.cache
 	s.stored = &storedEdgeDeletes[S]{
-		generation: view.Generation,
-		edits:      make(map[EdgeKey[S]]storedEdgeDeleteEdit[S]),
+		generation:       view.Generation,
+		edits:            make(map[EdgeKey[S]]storedEdgeDeleteEdit[S]),
+		retirementBudget: budget,
 	}
 	// Later accepted occurrences see the physical postimage. A bucket with
 	// surviving Source identities may have zero weight and no projection.
@@ -159,8 +210,8 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 				}
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
 				var removal graphstore.SourceRemoval[S]
-				if edit.unprojected {
-					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, keep)
+				if edit.unprojected && budget != nil {
+					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, budget, keep)
 				} else {
 					removal, err = c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
 				}
@@ -196,7 +247,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
 	}
-	if err := view.CheckSourceRetirementCapacity(ctx, retiringScopes); err != nil {
+	if err := budget.CheckSourceRetirementCapacity(ctx, view, retiringScopes); err != nil {
 		return err
 	}
 	if err := c.checkUnprojectedEdgeRetirementsLocked(len(s.stored.terminalUnprojected)); err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -91,9 +92,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	return results, s.publishLocalGraphAddLocked(m, results, effects)
 }
 
-// Callers already own the serving cut. A definite WAL rejection leaves the
-// original accepted effect applied for append-only repair. An uncertain
-// publication fences the runtime and must be reconciled from storage.
+// Callers already own the serving cut. A fresh Add on a clean certified
+// serving cut is accepted at durable selection. Supported applied recovery
+// paths keep their Original, and uncertain publication fences.
 func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, local bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
@@ -129,7 +130,8 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 			return nil, nil, nil
 		}
 	}
-	receiptTopology := s.runtime.ReceiptsEnabled() && graph.UsesSettledUnprojectedEdgeHeaders()
+	settledHeaders := graph.UsesSettledUnprojectedEdgeHeaders()
+	receiptTopology := s.runtime.ReceiptsEnabled() && settledHeaders
 	s.receiptOriginCutMu.Lock()
 	publication := stagedPublication{service: s, originHeld: true}
 	defer publication.leave()
@@ -203,6 +205,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
+	if !overPending && settledHeaders && (local || s.runtime.namespaceFormat == keyspace.Version) {
+		return nil, nil, rpcErr
+	}
 	// Only a definite WAL refusal can transfer an admitted Add to repair.
 	var refused *mutationlog.DefiniteWALAbort
 	if disposition != publicationNotApplied || !errors.As(err, &refused) ||
@@ -358,6 +363,7 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	} else if err := publication.enterOrigin(ctx); err != nil {
 		return nil, err
 	}
+	retainAfterRefusal := disjoint || !graph.UsesSettledUnprojectedEdgeHeaders()
 	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
 	var err error
 	if disjoint {
@@ -386,7 +392,7 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Put publication evidence: %w", err))
 	}
-	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
+	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, retainAfterRefusal); err != nil {
 		if retained != nil {
 			effect.ownedReset = retained
 			return nil, s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
@@ -419,6 +425,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	if graph == nil {
 		return "", nil
 	}
+	retainAfterRefusal := overPending || s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
 	m := pending.mutation
 	name, items, err := replicatedEdgePutItems(m.GetOp())
 	if err != nil || len(items) == 0 {
@@ -459,7 +466,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 	}
-	if retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp); err != nil {
+	if retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp, retainAfterRefusal); err != nil {
 		if retained != nil {
 			effect.ownedReset = retained
 			s.retainReplicatedEdgeReset(pending, name, effect, err)
@@ -472,14 +479,14 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 }
 
 func (p *stagedPublication) commitEdgeReset(ctx context.Context, stage *graphcache.EdgeResetTransaction[string, *pb.Vertex],
-	effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp,
+	effect interface{ GraphMutation() *pb.Mutation }, ts hlc.Timestamp, retainAfterRefusal bool,
 ) (graphcache.StoredEdgeResetBatch[string, *pb.Vertex], error) {
 	disposition, err := p.commitGraph(ctx, effect, effect.GraphMutation(), ts, stage, nil, stage.Commit)
 	if !p.attempted || disposition == publicationPublished {
 		return nil, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
-	if !canRetainStagedGraphWAL(disposition, err) || errors.Is(err, graphstore.ErrInvalidRow) {
+	if !retainAfterRefusal || !canRetainStagedGraphWAL(disposition, err) || errors.Is(err, graphstore.ErrInvalidRow) {
 		return nil, rpcErr
 	}
 	owners := stage.RetainForRepair()
@@ -628,7 +635,7 @@ func (s *Executor) tryCommitLocalStoredEdgeDeleteOverPendingLocked(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Delete evidence: %w", err))
 	}
-	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
+	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true); err != nil {
 		if retained != nil {
 			effect.ownedReset = retained
 			return nil, s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)

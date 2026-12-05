@@ -16,7 +16,7 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 		return errStorageStageClosed
 	}
 	if tx.peer != nil {
-		if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || tx.peer.plan.stage != nil && !tx.stage.applied {
+		if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || len(tx.peer.accepted) != 0 && !tx.stage.applied {
 			return ErrStoredVertexWriterPreimage
 		}
 		// The Original includes every request slot. The row writer owns only

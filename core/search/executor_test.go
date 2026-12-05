@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -253,5 +254,38 @@ func BenchmarkBoundedTopKOneMillion(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestProximityWorkspaceDropsPositionAliasesOnRelease(t *testing.T) {
+	const instance = uint64(1) << 32
+	lists := [][]uint64{{0, instance}, {1, instance + 1}}
+	work := newWorkTracker(t.Context(), Budget{})
+	refusal := errors.New("no shared workspace to grow the list headers")
+	for _, fail := range []bool{false, true} {
+		var scratch executorScratch
+		score, err := scratch.proximityBonusWithWorkspace(lists, work, func(uint64) error {
+			// Refuse when the scratch holds a borrowed position list and
+			// is about to grow the backing for the second header.
+			if fail && len(scratch.instance) == 1 {
+				return refusal
+			}
+			return nil
+		})
+		if fail {
+			if score != 0 || !errors.Is(err, refusal) {
+				t.Fatalf("refused proximity = %v, %v", score, err)
+			}
+		} else if score != 1 || err != nil {
+			t.Fatalf("admitted proximity = %v, %v", score, err)
+		}
+		if cap(scratch.instance) == 0 {
+			t.Fatal("test did not acquire a position-list alias")
+		}
+		for _, alias := range scratch.instance[:cap(scratch.instance)] {
+			if alias != nil {
+				t.Fatal("scoring scratch retained a position list after its field")
+			}
+		}
 	}
 }

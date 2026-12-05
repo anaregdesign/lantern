@@ -82,7 +82,7 @@ func (q *diskQuery) excludeByKey(key string) error {
 }
 
 func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared PreparedDocument) error {
-	if err := q.overlay.reserve(128 + len(input.Key)); err != nil {
+	if err := q.reserveOverlay(128 + len(input.Key)); err != nil {
 		return err
 	}
 	if q.overlay.addedDocs == nil {
@@ -94,7 +94,7 @@ func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared P
 		if len(input.Version) > diskMaxKeyBytes {
 			return diskInvalid("invalid changed document version")
 		}
-		if err := q.overlay.reserve(len(input.Version)); err != nil {
+		if err := q.reserveOverlay(len(input.Version)); err != nil {
 			return err
 		}
 		doc.version = bytes.Clone(input.Version)
@@ -123,18 +123,31 @@ func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared P
 			}
 		}
 	}
+	if q.reserveWorkspace != nil {
+		extra := uint64(64)
+		if q.overlay.addedKeys == nil {
+			extra += 512
+		}
+		if err := q.admitWorkspace(extra); err != nil {
+			return err
+		}
+		if q.overlay.addedKeys == nil {
+			q.overlay.addedKeys = make(map[string]struct{})
+		}
+		q.overlay.addedKeys[doc.key] = struct{}{}
+	}
 	q.overlay.addedDocs[id] = doc
 	return nil
 }
 
 func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term preparedTerm) error {
-	if err := q.overlay.reserve(256); err != nil {
+	if err := q.reserveOverlay(256); err != nil {
 		return err
 	}
 	token := Token{Class: class, Term: term.term}
 	entry := q.overlay.terms[token]
 	if entry == nil {
-		if err := q.overlay.reserve(64 + len(term.term)); err != nil {
+		if err := q.reserveOverlay(64 + len(term.term)); err != nil {
 			return err
 		}
 		entry = &diskOverlayTerm{}
@@ -156,7 +169,7 @@ func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term prepared
 		if len(occurrence.positions) > diskQueryOverlayBytes/8 {
 			return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskQueryOverlayBytes}
 		}
-		if err := q.overlay.reserve(8 * len(occurrence.positions)); err != nil {
+		if err := q.reserveOverlay(8 * len(occurrence.positions)); err != nil {
 			return err
 		}
 		if q.capacityOnly {

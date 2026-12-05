@@ -150,6 +150,13 @@ func (s *Engine[Hit]) SearchVertices(ctx context.Context, in Request, reader Rea
 		FullVertex:            fullVertex,
 		ReserveOutput:         reserveOutput,
 	})
+	settle := captured.Settle
+	defer func() {
+		if settle != nil {
+			clear(captured.Hits)
+			_ = settle(false)
+		}
+	}()
 	if viewErr != nil {
 		observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
 		return Page[Hit]{}, viewErr
@@ -206,6 +213,21 @@ func (s *Engine[Hit]) SearchVertices(ctx context.Context, in Request, reader Rea
 		if !admitted {
 			continuationLimited = true
 		}
+	}
+	if settle != nil {
+		// The page has its own pointer slice when it shares a larger
+		// capture. The session has adopted the tail or declined it.
+		clear(captured.Hits[pageEnd:])
+		if err := settle(true); err != nil {
+			if len(next) != 0 {
+				if payload, decodeErr := s.sessions.decode(next); decodeErr == nil {
+					s.sessions.remove(payload.SessionID)
+				}
+			}
+			observation.Outcome, observation.Reason = "internal", "internal"
+			return Page[Hit]{}, searchFailure(InternalFailure, err)
+		}
+		settle = nil
 	}
 	observation.Results = len(pageHits)
 	observation.Outcome = "ok"

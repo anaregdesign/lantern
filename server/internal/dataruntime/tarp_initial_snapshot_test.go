@@ -2398,7 +2398,7 @@ func testTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T, durabl
 	original := add(owner, committedID, 99)
 	rejectedWAL := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: definite Add WAL rejection")}
 	restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Effective: 3}}, rejectedWAL)
-	err := receiver.ApplyMutation(ctx, original)
+	err := retainPeerGraphOriginalForTest(t, receiver, original)
 	restore()
 	if !errors.Is(err, rejectedWAL) {
 		t.Fatalf("original Add = %v, want definite WAL rejection", err)
@@ -2594,7 +2594,7 @@ func testTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T, durabl
 	rowOwner := hlc.NodeID{0xa4}
 	rowAdd := add(rowOwner, graphcache.ContribID{0xb2}, 5)
 	restore = rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Effective: 8, Accepted: true}}, rejectedWAL)
-	err = receiver.ApplyMutation(ctx, rowAdd)
+	err = retainPeerGraphOriginalForTest(t, receiver, rowAdd)
 	restore()
 	if !errors.Is(err, rejectedWAL) {
 		t.Fatalf("row-bearing Add = %v, want definite WAL rejection", err)
@@ -2682,7 +2682,7 @@ func TestTarpNativeSnapshotReconcilesCoveredNewProtectedEdge(t *testing.T) {
 			failAdd := func(m *pb.Mutation, weight float32) {
 				t.Helper()
 				restore := rejectStoredAddStage(t, target, graphcache.EdgeAddOutcomes{{Accepted: true, Effective: weight}}, rejected)
-				err := receiver.ApplyMutation(ctx, m)
+				err := retainPeerGraphOriginalForTest(t, receiver, m)
 				restore()
 				if !errors.Is(err, rejected) {
 					t.Fatalf("protected Add = %v", err)
@@ -3117,7 +3117,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		{other, [][]byte{otherID[:]}, graphcache.EdgeAddOutcomes{{Accepted: true, Effective: otherAppliedWeight}}, 1},
 	} {
 		restore := rejectStoredAddStage(t, target, fixture.outcomes, rejected)
-		err := receiver.ApplyMutation(ctx, fixture.mutation)
+		err := retainPeerGraphOriginalForTest(t, receiver, fixture.mutation)
 		restore()
 		if !errors.Is(err, rejected) {
 			t.Fatalf("pending Source Add = %v", err)
@@ -3173,7 +3173,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if walOnly {
 		wire := add(walKey, walOrigin, 1, stamp+6, walContribution, 99)
 		restore := rejectStoredAddStage(t, target, []graphcache.EdgeAddOutcome{{Effective: 5}}, rejected)
-		err := receiver.ApplyMutation(ctx, wire)
+		err := retainPeerGraphOriginalForTest(t, receiver, wire)
 		restore()
 		if !errors.Is(err, rejected) {
 			t.Fatalf("extra WAL-only owner = %v", err)
@@ -4274,7 +4274,7 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 			}
 			rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: Add not durable")}
 			restore := rejectStoredAddStage(t, target, wantResults, rejected)
-			err := receiver.ApplyMutation(ctx, batch)
+			err := retainPeerGraphOriginalForTest(t, receiver, batch)
 			restore()
 			if !errors.Is(err, rejected) || requireCommittedOriginSequence(t, receiver, ownerID) != 0 || receiver.publicationFaultCount != 1 {
 				t.Fatalf("failed Add = %v, origin=%d faults=%d", err, requireCommittedOriginSequence(t, receiver, ownerID), receiver.publicationFaultCount)

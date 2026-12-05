@@ -29,6 +29,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
+	"github.com/anaregdesign/tarp"
 )
 
 // ServiceName is the fully-qualified service name used for per-service
@@ -1125,7 +1126,9 @@ func writeError(err error) error {
 		return connect.NewError(connect.CodePermissionDenied, security.ErrPermissionDenied)
 	}
 	var capacity *graphcache.CausalMetadataCapacityError
-	if errors.As(err, &capacity) {
+	var storageOp *tarp.OpError
+	if errors.As(err, &capacity) ||
+		stagedStorageCapacityRefusal(err) && errors.As(err, &storageOp) && storageOp.Outcome == tarp.NotApplied {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if errors.Is(err, search.ErrIndexIncomplete) {

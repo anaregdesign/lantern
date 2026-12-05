@@ -457,7 +457,8 @@ func (r *Rows[K, V]) CheckBoundedDanglingEdgeSourceRetirement(ctx context.Contex
 }
 
 func (r *Rows[K, V]) checkBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer, dangling bool) (bool, bool, error) {
-	retirement := edgeSourceRetirementScan{limit: expiryChunkRows, capture: writer != nil}
+	limit := expiryChunkRows
+	retirement := edgeSourceRetirementScan{limit: &limit, capture: writer != nil}
 	fold := edgeSourceFold{now: now, stopOnLiveExplicit: !dangling, retirement: &retirement}
 	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
 		return false, false, err
@@ -480,7 +481,7 @@ func (r *Rows[K, V]) checkBoundedEdgeSourceRetirement(ctx context.Context, snap 
 }
 
 type edgeSourceRetirementScan struct {
-	limit    int
+	limit    *int // nil scans without a limit; zero admits only lookahead.
 	seen     int
 	deferred bool
 	capture  bool
@@ -577,6 +578,10 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 	if !selected.found {
 		return ctx.Err()
 	}
+	return scanSelectedEdgeSourcesAfter(ctx, cut.snapshot, selected, edge.LastOrdinal, after, &edgeSourceFold{visit: visit})
+}
+
+func scanSelectedEdgeSourcesAfter(ctx context.Context, snap *tarp.Snapshot, selected EdgeSourceSelection, lastOrdinal uint64, after hlc.Timestamp, fold *edgeSourceFold) error {
 	prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
@@ -588,8 +593,7 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 		return ctx.Err()
 	}
 	bounds.lower = lower
-	fold := edgeSourceFold{visit: visit}
-	return fold.scanRange(ctx, cut.snapshot, prefix, bounds, edge.LastOrdinal, nil)
+	return fold.scanRange(ctx, snap, prefix, bounds, lastOrdinal, nil)
 }
 
 func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], lastOrdinal uint64, charge func(int) error, fold *edgeSourceFold) error {
@@ -621,7 +625,7 @@ func (f *edgeSourceFold) scanRange(ctx context.Context, snap *tarp.Snapshot, pre
 			return err
 		}
 		if scan := f.retirement; scan != nil {
-			if scan.limit > 0 && scan.seen == scan.limit {
+			if scan.limit != nil && scan.seen >= *scan.limit {
 				scan.deferred = true
 				break
 			}
@@ -674,7 +678,12 @@ func (f *edgeSourceFold) add(ctx context.Context, snap *tarp.Snapshot, primary, 
 		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
 	}
 	primary = append(primary, identity...)
-	source, found, err := rowcodec.ReadCharged(ctx, snap, primary, id.decode, charge)
+	source, found, err := rowcodec.ReadSized(ctx, snap, primary, id.decode, charge, func(size int64) error {
+		if size != sourceSize {
+			return fmt.Errorf("%w: invalid source", ErrInvalidRow)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}

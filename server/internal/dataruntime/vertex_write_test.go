@@ -28,6 +28,103 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
+	for _, name := range []string{"Put", "causal Delete", "floor-free Delete"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			executor, public := runtime.Executor(), runtime.Executor().Public()
+			if name == "causal Delete" {
+				executor.WithTombstoneTTL(time.Hour)
+			}
+			const key = "vertex"
+			value := func(key, text string) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}}
+			}
+			if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: value(key, "old")}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got proto.Message
+			attempt := func() error {
+				if name == "Put" {
+					response, err := public.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+						value(key, "middle"), value(key, "new"),
+					}})
+					got = response
+					return err
+				}
+				response, err := public.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{key, key, "absent"}})
+				got = response
+				return err
+			}
+			write := runtime.tarp.stage
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("decline staged local Vertex write")}
+			writes := 0
+			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				local, ok := writer.(*localVertexWALWriter)
+				if !ok || local.repairing() {
+					t.Fatalf("fresh local Vertex used %T", writer)
+				}
+				if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				writes++
+				return refusal
+			}
+			err = attempt()
+			runtime.tarp.stage = write
+			if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, refusal) || writes == 0 ||
+				executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || executor.receiptCommitFaulted ||
+				runtime.GraphStore().CommittedRevision() != old.Revision || runtime.log.Len() != 1 ||
+				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != 1 {
+				t.Fatalf("definite refusal changed the selected cut: result %v, error %v", got, err)
+			}
+			if reply, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || reply.GetVertex().GetString_() != "old" {
+				t.Fatalf("refusal changed the readable Vertex: %v/%v", reply, err)
+			}
+			if err := attempt(); err != nil {
+				t.Fatal(err)
+			}
+			switch reply := got.(type) {
+			case *pb.PutVerticesResponse:
+				if !slices.Equal(reply.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}) {
+					t.Fatalf("retry lost request-aligned Put outcomes: %v", reply)
+				}
+			case *pb.DeleteVerticesResponse:
+				if reply.GetDeleted() != 1 || !slices.Equal(reply.GetExisted(), []bool{true, false, false}) {
+					t.Fatalf("retry lost request-aligned Delete outcomes: %v", reply)
+				}
+			}
+			if runtime.GraphStore().CommittedRevision() != old.Revision+1 || runtime.log.Len() != 2 ||
+				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != 2 {
+				t.Fatal("retry did not select a single Graph, relay and Origin cut")
+			}
+			if reply, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); name == "Put" {
+				if err != nil || reply.GetVertex().GetString_() != "new" {
+					t.Fatalf("retry did not publish the final Put value: %v/%v", reply, err)
+				}
+			} else if connect.CodeOf(err) != connect.CodeNotFound {
+				t.Fatalf("retry did not remove the Vertex: %v/%v", reply, err)
+			}
+			row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+key)
+			if err != nil || !found || row.Value.GetString_() != "old" {
+				t.Fatalf("prior pin lost the preimage: %v/%t/%v", row.Value, found, err)
+			}
+		})
+	}
+}
+
 func TestVertexPutPublishesOneCutThroughTarpStagedApply(t *testing.T) {
 	for _, receipt := range []bool{false, true} {
 		name := "GraphOnly"

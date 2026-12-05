@@ -275,7 +275,7 @@ func (c *receiptCoordinator) commitReplicatedVertexDelete(
 		NamespaceFormat: e.NamespaceFormat,
 		Origin:          origin, OriginSeq: seq, HLC: ts, Epoch: e.Epoch,
 		PolicyFingerprint: e.PolicyFingerprint, TombstoneExpiration: e.TombstoneExpiration,
-		OriginalKeys: append([]string(nil), e.OriginalKeys...),
+		OriginalKeys: append(make([]string, 0, len(e.OriginalKeys)), e.OriginalKeys...),
 		Accepted:     graphcache.AcceptedDeletes(e.OriginalKeys, result),
 		Receipts:     cloneMutationReceipts(e.Receipts),
 	}

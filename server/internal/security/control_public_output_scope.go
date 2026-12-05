@@ -112,19 +112,8 @@ func (a *Admission) BindCurrentResourceOutput(ctx context.Context, source [32]by
 				return ErrPermissionDenied
 			}
 		case OutputReceipt:
-			if resource.Provenance == [32]byte{} || resource.Tail != "" || resource.Prefix != "" || resource.Key == "" && resource.Head != "" {
+			if !allowsCurrentReceiptResource(a.Access(), resource) {
 				return ErrPermissionDenied
-			}
-			for _, action := range resource.Actions {
-				allowed := a.Access().AllowsAll(action)
-				if resource.Key != "" && resource.Head == "" {
-					allowed = a.Access().Allows(action, resource.Key)
-				} else if resource.Head != "" {
-					allowed = a.Access().AllowsEdgeAction(action, resource.Key, resource.Head)
-				}
-				if !allowed {
-					return ErrPermissionDenied
-				}
 			}
 		case OutputKey:
 			if resource.Key == "" || resource.Tail != "" || resource.Head != "" || resource.Prefix != "" {

@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
@@ -16,11 +17,12 @@ var ErrStoredEdgeResetPreimage = errors.New("graphcache: stored Edge reset preim
 // a point Delete over retained Add owners. StoreRows streams committed Sources.
 // The caller owns the serving publication cut until Commit or Abort.
 type EdgeResetTransaction[S comparable, T any] struct {
-	cache    *GraphCache[S, T]
-	plans    []plannedStoredEdgeReset[S, T]
-	owners   StoredEdgeResetBatch[S, T]
-	outcomes []PutOutcome
-	applied  bool
+	cache            *GraphCache[S, T]
+	plans            []plannedStoredEdgeReset[S, T]
+	owners           StoredEdgeResetBatch[S, T]
+	outcomes         []PutOutcome
+	retirementBudget *graphstore.EdgeSourceRetirementBudget
+	applied          bool
 	stagedMutationLifecycle
 }
 
@@ -53,6 +55,28 @@ func (tx *EdgeResetTransaction[S, T]) StoreRows(
 	return nil
 }
 
+// PromoteSourceRetirement transfers the fixed survivor postimage to hidden
+// storage after a definite staged input refusal.
+func (tx *EdgeResetTransaction[S, T]) PromoteSourceRetirement(ctx context.Context) (bool, error) {
+	if tx == nil || tx.closed || tx.applied || tx.retirementBudget.HasCandidate() ||
+		!slices.ContainsFunc(tx.owners, func(owner *StoredEdgeResetOwner[S, T]) bool {
+			return owner.retirement.CopiesSurvivors()
+		}) {
+		return false, nil
+	}
+	budget := tx.retirementBudget
+	if err := budget.BeginCandidatePromotion(ctx, tx.cache.storage.db); err != nil {
+		return false, err
+	}
+	rows := tx.cache.storage.rows
+	for _, owner := range tx.owners {
+		if err := rows.PromoteMaskedEdgeSourceRetirement(ctx, budget, owner.retirement); err != nil {
+			return false, err
+		}
+	}
+	return true, budget.FinishCandidatePromotion()
+}
+
 // StorageEdgeResetsPublished installs the prepared projection after Tarp
 // selection and acknowledges only the reset and floor edits in this batch.
 func (tx *EdgeResetTransaction[S, T]) StorageEdgeResetsPublished(previous, published graphstore.EdgeTombstoneWitness) error {
@@ -61,8 +85,13 @@ func (tx *EdgeResetTransaction[S, T]) StorageEdgeResetsPublished(previous, publi
 }
 
 // RetainForRepair installs the admitted effects after a definite WAL refusal.
-// The caller retains the returned owners with the original envelope.
+// The caller retains the returned owners with the original envelope. A plan
+// borrowing a disk section or a candidate requires durable selection before
+// it is accepted.
 func (tx *EdgeResetTransaction[S, T]) RetainForRepair() StoredEdgeResetBatch[S, T] {
+	if tx.retirementBudget.HasSpilled() || tx.retirementBudget.HasCandidate() {
+		return nil
+	}
 	tx.apply(false)
 	return tx.owners
 }
@@ -85,7 +114,7 @@ func (tx *EdgeResetTransaction[S, T]) Commit() {
 	if tx.closed || !tx.applied {
 		panic("graphcache: prepared Edge reset committed in invalid state")
 	}
-	tx.commit(tx.cache.releaseStagedEdges)
+	tx.commit(tx.release)
 }
 
 // Abort releases an unused plan. Once Tarp has selected the rows, a caller
@@ -93,6 +122,12 @@ func (tx *EdgeResetTransaction[S, T]) Commit() {
 func (tx *EdgeResetTransaction[S, T]) Abort() {
 	if tx != nil && !tx.closed {
 		tx.closed = true
-		tx.cache.releaseStagedEdges()
+		tx.release()
 	}
+}
+
+func (tx *EdgeResetTransaction[S, T]) release() {
+	_ = tx.retirementBudget.Close()
+	tx.retirementBudget = nil
+	tx.cache.releaseStagedEdges()
 }

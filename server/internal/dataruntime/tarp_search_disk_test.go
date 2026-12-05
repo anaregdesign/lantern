@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -595,9 +597,17 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 				release()
 				<-searchFinished
 			}()
+			var settled []uint64
+			searchCtx := requestbudget.WithResponseWorkspace(ctx, nil, requestbudget.ResponseWorkspace{
+				Reserve: func(uint64) error { return nil },
+				Finish: func(bytes uint64) error {
+					settled = append(settled, bytes)
+					return nil
+				},
+			})
 			go func() {
 				defer close(searchFinished)
-				response, err := executor.SearchVertices(ctx, &pb.SearchVerticesRequest{
+				response, err := executor.SearchVertices(searchCtx, &pb.SearchVerticesRequest{
 					Query: "needle", Limit: 4, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
 				})
 				searchDone <- searchResult{response, err}
@@ -664,13 +674,13 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 			select {
 			case got := <-searchDone:
 				if tc.code != 0 {
-					if got.response != nil || connect.CodeOf(got.err) != tc.code {
-						t.Fatalf("fault overlapping rank = %v, %v, want %v", got.response, got.err, tc.code)
+					if got.response != nil || connect.CodeOf(got.err) != tc.code || len(settled) != 1 || settled[0] != 0 {
+						t.Fatalf("fault overlapping rank = %v, %v, settled %v, want %v and no retained bytes", got.response, got.err, settled, tc.code)
 					}
 					return
 				}
 				hits := got.response.GetHits()
-				if got.err != nil || len(hits) != 1 || hits[0].GetVertex().GetString_() != "needle before" {
+				if got.err != nil || len(hits) != 1 || hits[0].GetVertex().GetString_() != "needle before" || len(settled) != 1 || settled[0] == 0 {
 					t.Fatalf("pinned Search result = %v, %v", got.response, got.err)
 				}
 			case <-ctx.Done():
@@ -683,5 +693,202 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 				t.Fatalf("next Search did not capture the selected postimage: %v, %v", latest, err)
 			}
 		})
+	}
+}
+
+func TestTarpDiskSearchWorkspaceSettlesFirstPageAndKeepsOldCursor(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	executor.WithSearchLimits(SearchLimits{Enabled: true, PositionsEnabled: true})
+	text := strings.Repeat("alpha beta ", 2050)
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "doc:a", Value: &pb.Vertex_String_{String_: text}},
+		{Key: "doc:b", Value: &pb.Vertex_String_{String_: text}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "position-work/v1",
+		project:  func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer: search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil), options: []search.IndexOption{search.WithPositions()},
+		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	projection := pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX
+	request := &pb.SearchVerticesRequest{Query: "alpha beta", Options: &pb.SearchOptions{Phrase: true}, Limit: 1, Projection: projection}
+	for _, test := range []struct {
+		name string
+		code connect.Code
+	}{
+		{"Refused", connect.CodeResourceExhausted},
+		{"Canceled", connect.CodeCanceled},
+		{"ExactRetryAndOldCursor", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var inUse bool
+			var reserves, finishes, pageClones int
+			var peak, settled uint64
+			requestCtx := requestbudget.WithResponseWorkspace(ctx, func(uint64) error {
+				if inUse {
+					t.Fatal("fresh ranking used an independent output reservation")
+				}
+				pageClones++
+				return nil
+			}, requestbudget.ResponseWorkspace{
+				Reserve: func(bytes uint64) error {
+					inUse = true
+					reserves++
+					peak = max(peak, bytes)
+					// Refuse after the first list has already been read.
+					if bytes > 150<<10 {
+						switch test.code {
+						case connect.CodeResourceExhausted:
+							return connect.NewError(test.code, errors.New("shared search capacity"))
+						case connect.CodeCanceled:
+							cancel()
+							return ctx.Err()
+						}
+					}
+					return nil
+				},
+				Finish: func(retained uint64) error {
+					if !inUse {
+						t.Fatal("settled a workspace without an owner")
+					}
+					settled = retained
+					inUse = false
+					finishes++
+					return nil
+				},
+			})
+			response, err := executor.SearchVertices(requestCtx, request)
+			if reserves < 3 || finishes != 1 || inUse {
+				t.Fatalf("position workspace reserves=%d finishes=%d", reserves, finishes)
+			}
+			if !runtime.tarp.diskSearch.mu.TryLock() {
+				t.Fatal("ranking leaked its selected disk reader")
+			}
+			runtime.tarp.diskSearch.mu.Unlock()
+			if test.code != 0 {
+				if response != nil || connect.CodeOf(err) != test.code || pageClones != 0 || settled != 0 {
+					t.Fatalf("ranking refusal projected results: %v, %v, page clone calls %d", response, err, pageClones)
+				}
+				return
+			}
+			if err != nil || settled <= uint64(len(text)) || settled >= peak || pageClones != 0 || len(response.GetHits()) != 1 || response.GetHits()[0].GetKey() != "doc:a" ||
+				response.GetHits()[0].GetVertex().GetString_() != text || len(response.GetNextCursor()) == 0 {
+				t.Fatalf("admitted phrase rank lost its first page: %v", err)
+			}
+
+			if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: "doc:b", Value: &pb.Vertex_String_{String_: "replacement"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reservesBefore, finishesBefore := reserves, finishes
+			request.Cursor = response.GetNextCursor()
+			response, err = executor.SearchVertices(requestCtx, request)
+			if err != nil || len(response.GetHits()) != 1 || response.GetHits()[0].GetKey() != "doc:b" ||
+				response.GetHits()[0].GetVertex().GetString_() != text || len(response.GetNextCursor()) != 0 ||
+				reserves != reservesBefore || finishes != finishesBefore || pageClones == 0 {
+				t.Fatalf("old cursor reranked or changed its retained result: %v", err)
+			}
+		})
+	}
+}
+
+func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	executor.WithSearchLimits(SearchLimits{Enabled: true})
+	const key = "doc:changed"
+	put := func(value string) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("original")
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "checkpoint-work/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The same key in successive accepted publications must be ranked by
+	// its latest postimage, using one retained checkpoint membership.
+	put("intermediate")
+	put("selected")
+	track := func(allow bool) (*pb.SearchVerticesResponse, []uint64, error) {
+		t.Helper()
+		var quotes []uint64
+		var finishes int
+		var settled uint64
+		ctx := requestbudget.WithResponseWorkspace(ctx, func(uint64) error { return nil }, requestbudget.ResponseWorkspace{
+			Reserve: func(bytes uint64) error {
+				quotes = append(quotes, bytes)
+				if !allow {
+					return connect.NewError(connect.CodeResourceExhausted, errors.New("shared search capacity"))
+				}
+				return nil
+			},
+			Finish: func(retained uint64) error {
+				settled = retained
+				finishes++
+				return nil
+			},
+		})
+		out, err := executor.SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "selected", Limit: 1})
+		if err == nil && settled == 0 || err != nil && settled != 0 {
+			t.Fatalf("checkpoint settled %d bytes for outcome %v", settled, err)
+		}
+		if finishes != 1 || !runtime.tarp.diskSearch.mu.TryLock() {
+			t.Fatal("Search did not return its workspace and disk reader")
+		}
+		runtime.tarp.diskSearch.mu.Unlock()
+		return out, quotes, err
+	}
+	out, refusalQuotes, err := track(false)
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || len(refusalQuotes) != 1 {
+		t.Fatalf("verified refused checkpoint returned %v, %v, with quotes %v", out, err, refusalQuotes)
+	}
+	out, quotes, err := track(true)
+	if err != nil || len(out.GetHits()) != 1 || out.GetHits()[0].GetKey() != key {
+		t.Fatalf("admitted checkpoint lost the latest postimage: %v, %v", out, err)
+	}
+	if len(quotes) < 2 || quotes[0] != refusalQuotes[0] || quotes[1] <= 2048 || quotes[1] <= quotes[0]+2048 {
+		t.Fatalf("overlay growth did not join the single deduplicated checkpoint charge: %v", quotes)
+	}
+
+	if err := runtime.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		batch.Put(tarpSearchChangeKey(gen, cut.last, 0), []byte("corrupt"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, quotes, err = track(false)
+	if out != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || len(quotes) != 1 {
+		t.Fatalf("pressure masked the later broken checkpoint proof: %v, %v, quotes %v", out, err, quotes)
 	}
 }
