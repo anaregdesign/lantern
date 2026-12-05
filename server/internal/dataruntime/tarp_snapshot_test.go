@@ -366,7 +366,7 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer volume.Close()
+	defer func() { _ = volume.Close() }()
 	connection, err := volume.SyscallConn()
 	if err != nil {
 		t.Fatal(err)

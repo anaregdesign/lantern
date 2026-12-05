@@ -136,7 +136,7 @@ func TestVerifyOrderedScratchKeysChargesOnlySpilledProofs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer directory.Close()
+	defer func() { _ = directory.Close() }()
 	connection, err := directory.SyscallConn()
 	if err != nil {
 		t.Fatal(err)
