@@ -437,8 +437,11 @@ Foreground changed-document projection, analysis and preparation reserve
 their allocations against that same workspace before allocating. The
 prepared position backing transfers to the overlay without a second copy;
 temporary backing is released from the live quote when it is no longer
-needed. Background refresh and rebuild, including overlapping old and new
-index generations, are not covered by this admission.
+needed. Full disk base builds bound document projection and analysis together
+with the queued derived write batch. A flush releases the batch backing;
+refusal releases the workspace without sealing or selecting the candidate.
+Source reads, incremental advance, transient row encoding, Tarp Apply and
+overlapping physical generations are outside this build workspace.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next

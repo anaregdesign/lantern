@@ -37,7 +37,11 @@ func TestDiskBuildWorkspaceCountsStagedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
 	projected := false
 	docs := []DiskDocument{
