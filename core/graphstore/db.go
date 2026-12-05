@@ -49,12 +49,17 @@ func (m manifest) encode() []byte {
 	return binary.BigEndian.AppendUint64(b, m.sourceRetirement)
 }
 
-func readManifest(get func([]byte) ([]byte, error)) (manifest, error) {
-	b, err := get([]byte(manifestKey))
+func readManifest(ctx context.Context, snap *tarp.Snapshot) (manifest, error) {
+	b, err := snap.GetContextWithAdmission(ctx, []byte(manifestKey), func(width int64) error {
+		if width != int64(manifestSize) {
+			return ErrInvalidManifest
+		}
+		return nil
+	})
 	if err != nil {
 		return manifest{}, err
 	}
-	if len(b) != manifestSize || string(b[:4]) != manifestFormat {
+	if string(b[:4]) != manifestFormat {
 		return manifest{}, ErrInvalidManifest
 	}
 	m := manifest{
@@ -195,7 +200,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 		return nil, err
 	}
 	defer snap.Close()
-	head, err := readManifest(snap.Get)
+	head, err := readManifest(ctx, snap)
 	recovered := err == nil
 	if errors.Is(err, tarp.ErrNotFound) {
 		// A missing manifest in a database with any committed records is
@@ -435,7 +440,7 @@ func (db *DB) UpdateWithLineage(prepare func(generation, lineage uint64, snapsho
 }
 
 func (db *DB) checkWriterManifest(generation uint64, snapshot *tarp.Snapshot) error {
-	cut, err := readManifest(snapshot.Get)
+	cut, err := readManifest(context.Background(), snapshot)
 	if err != nil {
 		return err
 	}
@@ -493,7 +498,7 @@ func (db *DB) read(query bool) (*ReadView, error) {
 	if err != nil {
 		return nil, err
 	}
-	cut, err := readManifest(snap.Get)
+	cut, err := readManifest(context.Background(), snap)
 	if err != nil {
 		snap.Close()
 		return nil, err

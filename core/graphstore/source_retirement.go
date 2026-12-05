@@ -112,7 +112,7 @@ func (r *Rows[K, V]) captureSourceRetirement(ctx context.Context, view *ReadView
 }
 
 func sealSourceRetirement[K comparable](ctx context.Context, view *ReadView, proof *EdgeSourceRetirementCursor[K]) error {
-	cut, err := readManifest(func(key []byte) ([]byte, error) { return view.Snapshot.GetContext(ctx, key) })
+	cut, err := readManifest(ctx, view.Snapshot)
 	if err != nil {
 		return err
 	}
@@ -138,7 +138,7 @@ func (v *ReadView) CheckSourceRetirementCapacity(ctx context.Context, scopes int
 	if scopes < 0 || uint64(scopes) > sourceRetirementMaximumScopes {
 		return ErrSourceRetirementPending
 	}
-	cut, err := readManifest(func(key []byte) ([]byte, error) { return v.Snapshot.GetContext(ctx, key) })
+	cut, err := readManifest(ctx, v.Snapshot)
 	if err != nil {
 		return err
 	}
@@ -381,7 +381,7 @@ func (r *Rows[K, V]) stageProvenEdgeSourceRetirement(
 		!proof.live.Earliest.IsZero() && !at.Before(proof.live.Earliest) {
 		return false, nil
 	}
-	cut, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	cut, err := readManifest(ctx, snap)
 	if err != nil || cut.active != gen || cut.revision != db.CommittedRevision() ||
 		!proof.matchesRevision(cut.revision, proof.rawRevision) ||
 		!proof.fullMask && cut.sourceRetirement != 0 {

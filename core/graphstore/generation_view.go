@@ -303,7 +303,7 @@ func (v GenerationRows) snapshotGraphDomain(ctx context.Context) iter.Seq2[tarp.
 // receives every underlying row, including those ranges and their ledger.
 func (v GenerationRows) logicalGraphRange(ctx context.Context, bounds scanBounds) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
-		head, err := readManifest(func(key []byte) ([]byte, error) { return v.snapshot.GetContext(ctx, key) })
+		head, err := readManifest(ctx, v.snapshot)
 		if err != nil {
 			yield(tarp.Entry{}, err)
 			return
@@ -372,7 +372,7 @@ func graphRangeOutsideSourceRetirement(ctx context.Context, snap *tarp.Snapshot,
 // to physical hashing and Backup readers.
 func (v GenerationRows) snapshotGraphRecords(ctx context.Context, records iter.Seq2[tarp.Entry, error], visit func(tarp.Entry)) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
-		head, err := readManifest(func(key []byte) ([]byte, error) { return v.snapshot.GetContext(ctx, key) })
+		head, err := readManifest(ctx, v.snapshot)
 		if err != nil {
 			yield(tarp.Entry{}, err)
 			return

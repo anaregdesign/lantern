@@ -389,7 +389,7 @@ func TestSourceRetirementWriterDeniesInvalidOrFullLedger(t *testing.T) {
 				t.Fatalf("rejected writer = %v, head %+v", err, db.head)
 			}
 			if err := db.WithReadView(func(view *ReadView) error {
-				cut, err := readManifest(view.Snapshot.Get)
+				cut, err := readManifest(t.Context(), view.Snapshot)
 				if err != nil {
 					return err
 				}

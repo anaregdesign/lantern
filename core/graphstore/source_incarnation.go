@@ -178,7 +178,7 @@ type sourceRangeProgress struct {
 }
 
 func sourceRangesWithProgress(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte, bounds scanBounds, progress *sourceRangeProgress) (iter.Seq2[scanBounds, error], error) {
-	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +337,7 @@ func (r *Rows[K, V]) activeSourceRevision(ctx context.Context, writer Writer, ge
 	if err != nil {
 		return EdgeSourceSelection{}, 0, err
 	}
-	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return EdgeSourceSelection{}, 0, err
 	}
@@ -452,7 +452,7 @@ func (r *Rows[K, V]) StageEdgeSources(ctx context.Context, writer Writer, key Ed
 	if expected != nil && selected != *expected {
 		return ErrGenerationChanged
 	}
-	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return err
 	}

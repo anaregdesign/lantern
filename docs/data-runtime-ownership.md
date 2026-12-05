@@ -559,9 +559,8 @@ charged even after a stream ends. The local ceiling adds source allowances
 and retained proposal bytes to the derived maintenance ceiling; an external
 reservation quotes live work, not that full ceiling. The Graph journal
 has its own retained limit and integrity proof. Graph-owned certification
-probes, storage Protobuf decode transients, Graph staging outside the
-captured proposal, and Tarp engine or physical capacity are not covered by
-this accounting.
+is separate, as are storage Protobuf decode transients, Graph staging
+outside the captured proposal, and Tarp engine or physical capacity.
 
 The Graph input admits encoded key work, verified postimage DATA and
 overlapping retained decoded Vertex fields before projection. Foreground
@@ -581,6 +580,12 @@ within those widths. Lazy startup borrows the existing Graph row allowance
 to check at most the first verified document. A retained expired row is
 not an empty cut, and a legal wide Binary row can defer startup without
 reserving a sidecar base.
+
+GraphStore bounds the fixed-width LGS6 manifest, Vertex expiry watermark
+and each D4 deadline completion marker and revision before reading their
+DATA. Width-valid rows still need the same content proof on the pinned cut.
+This covers the application reads, not Tarp's verification during open or
+the remaining Graph topology, Source and generation metadata probes.
 
 Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Variable row keys and encoded values
@@ -605,10 +610,9 @@ same budget covers derived document and term reads, the first-deadline scan,
 and existing-row probes as the ordered write batch grows. Advance drops the
 overlay and plan before reserving footer encoding alongside the staged
 writes. A refusal keeps the current footer and selector and leaves the
-accepted Graph suffix available for retry. This scope excludes Graph-owned
-certification probes and writer preparation, transient allocations inside
-storage Protobuf decoding, Tarp internals, and overlapping physical
-generations.
+accepted Graph suffix available for retry. This Search scope excludes
+Graph certification and writer preparation, transient allocations inside
+storage Protobuf decoding, Tarp internals, and overlapping physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next

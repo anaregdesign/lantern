@@ -522,7 +522,7 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 				return err
 			}
 			if !selected.found || selected.header.incarnation != tuple.Incarnation {
-				head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+				head, err := readManifest(ctx, snap)
 				if err != nil {
 					return err
 				}
@@ -729,14 +729,19 @@ func VertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, generation 
 	if err != nil {
 		return time.Time{}, err
 	}
-	value, err := snap.GetContext(ctx, key)
+	value, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width != vertexDeadlineTimeBytes {
+			return ErrInvalidRow
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) {
 		return time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	if len(value) != 12 || binary.BigEndian.Uint32(value[8:]) >= 1e9 {
+	if binary.BigEndian.Uint32(value[8:]) >= 1e9 {
 		return time.Time{}, ErrInvalidRow
 	}
 	return time.Unix(int64(binary.BigEndian.Uint64(value[:8])), int64(binary.BigEndian.Uint32(value[8:]))).UTC(), nil

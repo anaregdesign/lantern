@@ -118,20 +118,30 @@ func (i tombstoneDeadlineIndex) revisionKey(gen uint64) []byte {
 
 func (i tombstoneDeadlineIndex) revision(ctx context.Context, snap *tarp.Snapshot, gen uint64) (uint64, error) {
 	key := deadlineRowPrefix(gen, i.family)
-	value, err := snap.GetContext(ctx, key)
+	value, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width != int64(len(i.marker)) {
+			return ErrInvalidRow
+		}
+		return nil
+	})
 	switch {
 	case errors.Is(err, tarp.ErrNotFound):
 		return 0, nil
+	case errors.Is(err, ErrInvalidRow), err == nil && string(value) != i.marker:
+		return 0, fmt.Errorf("%w: invalid %s tombstone deadline marker", ErrInvalidRow, i.name())
 	case err != nil:
 		return 0, err
-	case string(value) != i.marker:
-		return 0, fmt.Errorf("%w: invalid %s tombstone deadline marker", ErrInvalidRow, i.name())
 	}
-	value, err = snap.GetContext(ctx, i.revisionKey(gen))
-	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
+	value, err = snap.GetContextWithAdmission(ctx, i.revisionKey(gen), func(width int64) error {
+		if width != 8 {
+			return ErrInvalidRow
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, ErrInvalidRow) {
 		return 0, err
 	}
-	if len(value) != 8 || binary.BigEndian.Uint64(value) == 0 {
+	if err != nil || binary.BigEndian.Uint64(value) == 0 {
 		return 0, fmt.Errorf("%w: invalid %s tombstone revision", ErrInvalidRow, i.name())
 	}
 	return binary.BigEndian.Uint64(value), nil

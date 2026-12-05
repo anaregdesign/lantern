@@ -34,7 +34,7 @@ func (db *DB) Backup(ctx context.Context, destination string, bind func(generati
 
 	var sequence uint64
 	inspect := func(s *tarp.Snapshot) error {
-		head, err := readManifest(s.Get)
+		head, err := readManifest(ctx, s)
 		if err != nil {
 			return err
 		}
@@ -90,7 +90,7 @@ func RestoreWithBudgets(ctx context.Context, source, destination string, budgets
 // attachments and selected Edge Source counts on the same cut. Length
 // framing and ordered keys make the digest independent of Tarp compaction.
 func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([32]byte, error) {
-	head, err := readManifest(snap.Get)
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return [32]byte{}, err
 	}

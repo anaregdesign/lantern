@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"testing"
@@ -366,5 +367,122 @@ func TestVerifiedVertexBytesChecksExpiryWatermark(t *testing.T) {
 		if err := db.Delete(malformed); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestVerifiedVertexBytesAdmitsGraphControlWidths(t *testing.T) {
+	const gen = 1
+	watermark, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexExpiryFamily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
+	marker, revision := deadlineRowPrefix(gen, index.family), index.revisionKey(gen)
+	markerValue, revisionValue := []byte(index.marker), binary.BigEndian.AppendUint64(nil, 1)
+	watermarkValue := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, 100), 123)
+	for _, tc := range []struct {
+		name                       string
+		key, valid, invalidContent []byte
+		prerequisite               tarp.Entry
+		readsBefore                uint64
+		cause                      error
+	}{
+		{
+			name: "manifest", key: []byte(manifestKey), valid: manifest{node: hlc.NodeID{1}, active: gen, allocated: gen}.encode(),
+			invalidContent: make([]byte, manifestSize), cause: ErrInvalidManifest,
+		},
+		{
+			name: "deadline marker", key: marker, valid: markerValue, invalidContent: make([]byte, len(markerValue)),
+			prerequisite: tarp.Entry{Key: revision, Value: revisionValue}, cause: ErrInvalidRow,
+		},
+		{
+			name: "deadline revision", key: revision, valid: revisionValue, invalidContent: make([]byte, len(revisionValue)),
+			prerequisite: tarp.Entry{Key: marker, Value: markerValue}, readsBefore: 1, cause: ErrInvalidRow,
+		},
+		{
+			name: "Vertex expiry watermark", key: watermark, valid: watermarkValue,
+			invalidContent: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, 100), 1e9), cause: ErrInvalidRow,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var batch tarp.WriteBatch
+			batch.Put(tc.key, tc.valid)
+			if tc.prerequisite.Key != nil {
+				batch.Put(tc.prerequisite.Key, tc.prerequisite.Value)
+			}
+			if err := rows.PutVertex(&batch, gen, "retained", Vertex[string]{Value: "before"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Apply(&batch); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			verify := func(snap *tarp.Snapshot) (string, int, error) {
+				t.Helper()
+				charged, value := 0, ""
+				charge := func(string, VertexHeader, int) error { charged++; return nil }
+				for row, err := range rows.VerifiedVertexBytesWithReadCharge(ctx, snap, gen, nil, charge) {
+					if err != nil {
+						return value, charged, err
+					}
+					value = string(row.Vertex.Value)
+				}
+				return value, charged, nil
+			}
+			for _, bad := range []struct {
+				value []byte
+				reads uint64
+			}{
+				{make([]byte, 64<<10), tc.readsBefore},
+				{tc.invalidContent, tc.readsBefore + 1},
+			} {
+				if err := db.Put(tc.key, bad.value); err != nil {
+					t.Fatal(err)
+				}
+				cut, err := db.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := db.Stats().ValueCache
+				value, charged, err := verify(cut)
+				after := db.Stats().ValueCache
+				if closeErr := cut.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				if read := after.Hits + after.Misses - before.Hits - before.Misses; !errors.Is(err, tc.cause) ||
+					read != bad.reads || charged != 0 || value != "" {
+					t.Errorf("invalid control (%d bytes) yielded %q after %d DATA reads and %d Graph row charges: %v; want %d DATA reads and %v",
+						len(bad.value), value, read, charged, err, bad.reads, tc.cause)
+				}
+				if v, charged, err := verify(old); err != nil || v != "before" || charged != 1 {
+					t.Fatalf("old pin lost its verified input: %q/%d/%v", v, charged, err)
+				}
+			}
+			if err := db.Put(tc.key, tc.valid); err != nil {
+				t.Fatal(err)
+			}
+			retry, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = retry.Close() }()
+			if v, charged, err := verify(retry); err != nil || v != "before" || charged != 1 {
+				t.Fatalf("corrected cut did not yield the same input: %q/%d/%v", v, charged, err)
+			}
+		})
 	}
 }
