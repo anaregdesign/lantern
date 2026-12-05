@@ -68,7 +68,7 @@ func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec
 		var candidate vertexMaterialization
 		if budget != nil {
 			candidate = *budget
-			if err := p.reserveRankedVertex(ctx, &candidate, rank.ID); err != nil {
+			if err := p.reserveRankedHit(ctx, &candidate, rank.ID, spec.FullVertex); err != nil {
 				return err
 			}
 		}
@@ -97,12 +97,19 @@ func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec
 	return nil
 }
 
-func (p *pinnedTarpDiskSearch) reserveRankedVertex(ctx context.Context, budget *vertexMaterialization, key string) error {
+func (p *pinnedTarpDiskSearch) reserveRankedHit(ctx context.Context, budget *vertexMaterialization, key string, fullVertex bool) error {
 	retained := budget.retained + vertexPositionBytes + uint64(len(key))
-	if err := budget.reserve(retained + vertexFetchFactor*uint64(len(key))); err != nil {
+	work := retained
+	if fullVertex {
+		work += vertexFetchFactor * uint64(len(key))
+	}
+	if err := budget.reserve(work); err != nil {
 		return err
 	}
 	budget.retained = retained
+	if !fullVertex {
+		return nil
+	}
 	header, found, err := p.input.rows.GetVertexHeader(ctx, p.view.Snapshot, p.view.Generation, key)
 	if err != nil || !found {
 		return err
