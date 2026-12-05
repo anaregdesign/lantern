@@ -135,6 +135,16 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppendWithOrdinaryRepair(ctx context.Con
 	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendWithOrdinaryRepair)
 }
 
+// TryStoredEdgeAppendOverProtectedIncidence stages new buckets whose implicit
+// endpoints can borrow incidence from the supplied protected Add Originals.
+// The caller holds the serving cut and proves these are all touching owners.
+func (c *GraphCache[S, T]) TryStoredEdgeAppendOverProtectedIncidence(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, owners []*StoredEdgeAddOwner[S, T]) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 || len(owners) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendWithOrdinaryRepair, owners...)
+}
+
 // TryStoredEdgeBatchAppendOverPending stages a request on clean or owned
 // dirty buckets with exact outcomes for live, duplicate and born-expired
 // inputs. Protected peer requests can also create a header without endpoint
@@ -163,6 +173,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 	ts hlc.Timestamp,
 	admission *WriteAdmission,
 	plan edgeAddPlan,
+	owners ...*StoredEdgeAddOwner[S, T],
 ) (*EdgeAddTransaction[S, T], error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Add requires a publication gate")
@@ -262,7 +273,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			case plan == edgeAddStoredAppendOnNewBuckets:
 				err = stage.planNewStoredEdgeAppend(ctx, items, endpointKeys, ts, applicationTime)
 			case ordinaryRecovery:
-				err = stage.planOrdinaryAppendRepair(ctx, items, endpointKeys, ts, applicationTime)
+				err = stage.planOrdinaryAppendRepair(ctx, items, endpointKeys, ts, applicationTime, owners)
 			default:
 				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil, logicalProtected)
 			}

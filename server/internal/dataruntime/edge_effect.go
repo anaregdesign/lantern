@@ -166,6 +166,10 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 				if !stableEndpoints {
 					owners, complete := s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
 					stableEndpoints = complete && len(owners) == 0
+					if complete && len(owners) != 0 {
+						stage, err = graph.TryStoredEdgeAppendOverProtectedIncidence(ctx, items, ts, owners)
+						ordinaryRecovery = stage != nil
+					}
 				}
 				if stableEndpoints {
 					stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
