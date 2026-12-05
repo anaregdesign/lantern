@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 	"syscall"
 
@@ -35,10 +36,20 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 		return false, false, err
 	}
 	defer func() { _ = snap.Close() }()
-	debt, err := readSourceRetirementDebt(ctx, snap, head)
+	ledger, err := readSourceRetirementLedger(ctx, snap, head)
 	if err != nil {
 		return false, false, err
 	}
+	nextRecord, stop := iter.Pull2(ledger.records(ctx, snap))
+	defer stop()
+	record, err, found := nextRecord()
+	if err != nil {
+		return false, false, err
+	}
+	if !found {
+		return false, false, ErrInvalidManifest
+	}
+	debt := record.debt
 
 	var edits []tarp.StagedMutation
 	var removed, bytes uint64
@@ -62,7 +73,7 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 	if removed == 0 {
 		return false, false, fmt.Errorf("%w: retired Source page made no progress", ErrInvalidManifest)
 	}
-	key, err := sourceRetirementKey(head.sourceRetirement)
+	key, err := sourceRetirementPrefix(head.sourceRetirement)
 	if err != nil {
 		return false, false, err
 	}
@@ -73,28 +84,46 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 	remaining := debt
 	remaining.pairs -= removed
 	remaining.encodedBytes -= bytes
+	ledger.pairs -= removed
+	ledger.encodedBytes -= bytes
 	if remaining.pairs == 0 {
 		if remaining.encodedBytes != 0 {
 			return false, false, ErrInvalidManifest
 		}
 		// All remaining pairs fit in this page. Verify that no extra order
-		// row would be left after clearing the descriptor and its locator.
+		// row would be left when clearing the descriptor.
 		if err := debt.visitOrder(ctx, snap, nil); err != nil {
 			return false, false, err
+		}
+		ledger.scopes--
+		edits = append(edits, tarp.StagedMutation{Key: record.Key, Delete: true})
+	} else {
+		row, err := remaining.descriptor()
+		if err != nil {
+			return false, false, err
+		}
+		edits = append(edits, tarp.StagedMutation{Key: row.Key, Value: row.Value})
+	}
+	if ledger.scopes == 0 {
+		_, err, extra := nextRecord()
+		if err != nil {
+			return false, false, err
+		}
+		if extra || ledger.pairs != 0 || ledger.encodedBytes != 0 {
+			return false, false, fmt.Errorf("%w: invalid final Source retirement descriptor", ErrInvalidManifest)
 		}
 		next.sourceRetirement = 0
 		edits = append(edits, tarp.StagedMutation{Key: key, Delete: true})
 	} else {
-		value, err := remaining.encode()
-		if err != nil {
-			return false, false, err
+		if !ledger.valid() {
+			return false, false, ErrInvalidManifest
 		}
-		edits = append(edits, tarp.StagedMutation{Key: key, Value: value})
+		edits = append(edits, tarp.StagedMutation{Key: key, Value: ledger.encode()})
 	}
 	if err := db.commitSourceRetirementPage(ctx, next, edits); err != nil {
 		return false, false, err
 	}
-	db.setSourceRetirementSample(remaining.sample())
+	db.setSourceRetirementSample(ledger.sourceRetirementSample)
 	if next.sourceRetirement == 0 && head.sourceRetirement != head.active {
 		db.requestReclamation()
 	}

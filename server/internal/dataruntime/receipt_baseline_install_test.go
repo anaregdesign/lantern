@@ -837,7 +837,7 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				if runtime.tarp.uncertainOrigins.prior.view == nil || !primary.origins.Record(image.origin, 1, image.cutoff) {
 					t.Fatal("interrupted Receipt selector retained no prior origin cut")
 				}
-				if cursor, err := primary.SubscribeResumeCursor(); err != nil || len(cursor) != 0 {
+				if cursor, err := primary.SubscribeResumeCursorContext(t.Context()); err != nil || len(cursor) != 0 {
 					t.Fatalf("interrupted Receipt baseline resume cursor = %v, %v", cursor, err)
 				}
 				if seq, err := primary.CommittedOriginSequence(t.Context(), image.origin); err != nil || seq != 0 {
@@ -864,7 +864,7 @@ func TestInstallReceiptBaselineCrashPointsRecoverOrRemainUncommitted(t *testing.
 				delete(primary.origins.m, image.origin)
 				primary.origins.mu.Unlock()
 				want := map[string]uint64{fmt.Sprintf("%x", image.origin[:]): 2}
-				if cursor, err := primary.SubscribeResumeCursor(); err != nil || !maps.Equal(cursor, want) {
+				if cursor, err := primary.SubscribeResumeCursorContext(t.Context()); err != nil || !maps.Equal(cursor, want) {
 					t.Fatalf("published Receipt baseline resume cursor = %v, %v, want %v", cursor, err, want)
 				}
 				if seq, err := primary.CommittedOriginSequence(t.Context(), image.origin); err != nil || seq != 1 {

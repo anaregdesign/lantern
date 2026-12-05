@@ -191,7 +191,7 @@ func TestTarpOriginProofRejectsSubstitutedPrimaryAndInvalidFork(t *testing.T) {
 				t.Fatal(err)
 			}
 			if fault != "fork" {
-				if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+				if cursor, err := s.SubscribeResumeCursorContext(t.Context()); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 					t.Fatalf("unproved healthy Origin cursor = %v, %v", cursor, err)
 				}
 			}
@@ -372,7 +372,7 @@ func TestTarpOriginProofNativeReadsDoNotUseTheMirror(t *testing.T) {
 	go func() {
 		known, a := s.CommittedOriginSequence(ctx, rt.NodeID())
 		absent, b := s.CommittedOriginSequence(ctx, hlc.NodeID{0x80})
-		cursor, c := s.SubscribeResumeCursor()
+		cursor, c := s.SubscribeResumeCursorContext(t.Context())
 		finish, d := s.BeginSnapshotInstallChecked(ctx, func() error { return nil })
 		if d == nil {
 			d = finish(false)
@@ -484,7 +484,7 @@ func TestTarpOriginAcknowledgementWaitsForPostRingRelease(t *testing.T) {
 				s.replicationCutMu.Unlock()
 				locked = false
 				id := rt.NodeID()
-				if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
+				if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
 					t.Fatalf("interrupted ordinary WAL resume cursor = %v, %v", cursor, err)
 				}
 				if seq, err := s.CommittedOriginSequence(ctx, peer); err != nil || seq != 0 {

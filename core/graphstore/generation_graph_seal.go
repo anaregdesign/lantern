@@ -117,6 +117,9 @@ func (g *Generation) MatchesSelectedRead(view *ReadView) bool {
 }
 
 func (g *Generation) sealGraph(ctx context.Context, verify func(GenerationRows) error) error {
+	if err := g.buildSourceCensus(ctx); err != nil {
+		return err
+	}
 	db := g.db
 	db.mu.Lock()
 	err := g.freezeGraphLocked(ctx)
@@ -156,6 +159,9 @@ func (g *Generation) freezeGraphLocked(ctx context.Context) error {
 	}
 	if g.graphSeal != generationGraphOpen {
 		return ErrGenerationGraphSealed
+	}
+	if !g.sourceCensusReady {
+		return ErrGenerationGraphUnverified
 	}
 	g.graphSeal = generationGraphFrozen
 	return nil

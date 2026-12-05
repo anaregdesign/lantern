@@ -23,6 +23,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 func openTarpTestRuntime(t *testing.T, dir string, capacity int) (*ServingRuntime, *Executor) {
@@ -794,17 +795,17 @@ func TestNamespacedTarpReopensCertifiedOriginsWithoutResidentProjection(t *testi
 	put(first, 1)
 	put(other, 1)
 	put(first, 2)
-	want, err := executor.CommittedOriginStates(ctx)
-	if err != nil || len(want) != 2 || executor.origins.m != nil {
-		t.Fatalf("namespaced Origin custody = %v/%v, resident=%v", want, err, executor.origins.m)
+	want := requireTarpPeerOriginFrontier(t, runtime)
+	if len(want) != 2 || executor.origins.m != nil {
+		t.Fatalf("namespaced Origin custody = %v, resident=%v", want, executor.origins.m)
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
 	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
-	got, err := executor.CommittedOriginStates(ctx)
-	if err != nil || !slices.Equal(got, want) || executor.origins.m != nil {
-		t.Fatalf("reopened namespaced frontier = %v/%v, resident=%v", got, err, executor.origins.m)
+	got := requireTarpPeerOriginFrontier(t, runtime)
+	if !slices.EqualFunc(got, want, func(a, b *pb.OriginState) bool { return proto.Equal(a, b) }) || executor.origins.m != nil {
+		t.Fatalf("reopened namespaced frontier = %v, resident=%v", got, executor.origins.m)
 	}
 	seq, err := executor.CommittedOriginSequence(ctx, first)
 	if err != nil || seq != 2 {

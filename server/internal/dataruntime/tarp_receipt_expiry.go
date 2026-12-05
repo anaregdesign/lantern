@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
 	"github.com/anaregdesign/tarp"
@@ -24,7 +25,7 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 	if ms < 0 || ms > math.MaxInt64/int64(time.Millisecond) {
 		return mutationreceipt.ErrInvalidClock
 	}
-	return r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+	return r.db.UpdateServiceRows(context.Background(), func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 		cut, err := readTarpReceiptCut(snap, gen)
 		if err != nil {
 			return err
@@ -83,7 +84,7 @@ func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receip
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	err = r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+	err = r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 		cut, err := readTarpReceiptCut(snap, gen)
 		if err != nil {
 			return err

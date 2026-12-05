@@ -505,10 +505,12 @@ func TestEdgeResetTransactionFoldsOrderedSlotsOverSelectedRows(t *testing.T) {
 
 func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		newer bool
+		name   string
+		newer  bool
+		second bool
 	}{
 		{name: "complete mask"},
+		{name: "two complete masks in request order", second: true},
 		{name: "newer Source survives", newer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -526,6 +528,10 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			}
 			now := time.Unix(5200, 0).UTC()
 			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			keys := []graphstore.EdgeKey[string]{key}
+			if tc.second {
+				keys = append(keys, graphstore.EdgeKey[string]{Tail: "other-tail", Head: "other-head"})
+			}
 			base := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 1}
 			older := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 2}
 			newer := graphstore.Source{HLC: hlc.Timestamp{WallNs: 20}, Weight: 7}
@@ -533,29 +539,31 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			oldID := graphstore.SourceID{ContribID: ContribID{1}}
 			newerID := graphstore.SourceID{ContribID: ContribID{explicitRows}}
 			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-				for _, end := range []string{key.Tail, key.Head} {
-					if err := rows.PutVertex(w, g, end, graphstore.Vertex[string]{Value: end}); err != nil {
-						return err
-					}
-				}
-				edge := graphstore.Edge{HLC: base.HLC}
-				if err := rows.StageEdgeSources(ctx, w, key, nil, &edge, func(edit *graphstore.EdgeSourceEdits) error {
-					if err := edit.Replace(graphstore.SourceID{}, nil, &base); err != nil {
-						return err
-					}
-					for i := 1; i <= explicitRows; i++ {
-						id := graphstore.SourceID{ContribID: ContribID{byte(i)}}
-						source := &older
-						if tc.newer && id == newerID {
-							source = &newer
-						}
-						if err := edit.Replace(id, nil, source); err != nil {
+				for _, key := range keys {
+					for _, end := range []string{key.Tail, key.Head} {
+						if err := rows.PutVertex(w, g, end, graphstore.Vertex[string]{Value: end}); err != nil {
 							return err
 						}
 					}
-					return nil
-				}); err != nil {
-					return err
+					edge := graphstore.Edge{HLC: base.HLC}
+					if err := rows.StageEdgeSources(ctx, w, key, nil, &edge, func(edit *graphstore.EdgeSourceEdits) error {
+						if err := edit.Replace(graphstore.SourceID{}, nil, &base); err != nil {
+							return err
+						}
+						for i := 1; i <= explicitRows; i++ {
+							id := graphstore.SourceID{ContribID: ContribID{byte(i)}}
+							source := &older
+							if tc.newer && id == newerID {
+								source = &newer
+							}
+							if err := edit.Replace(id, nil, source); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
 				}
 				return rows.MarkSourceOrder(w, g)
 			}); err != nil {
@@ -570,7 +578,7 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = old.Close() })
-			checkSource := func(view *graphstore.ReadView, id graphstore.SourceID, want graphstore.Source, present bool) {
+			checkSource := func(view *graphstore.ReadView, key graphstore.EdgeKey[string], id graphstore.SourceID, want graphstore.Source, present bool) {
 				t.Helper()
 				got, found, err := rows.GetSelectedSource(ctx, view, key, id)
 				if err != nil || found != present || found && !got.Equal(want) {
@@ -578,18 +586,26 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				}
 			}
 			replacement := graphstore.Source{HLC: hlc.Timestamp{WallNs: 10}, Weight: 4}
-			item := EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: replacement.Weight, NoEndpointCreation: true}
+			items := make([]EdgeItem[string], 0, len(keys))
+			wantOutcomes := make([]PutOutcome, 0, len(keys))
+			for _, key := range keys {
+				items = append(items, EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: replacement.Weight, NoEndpointCreation: true})
+				wantOutcomes = append(wantOutcomes, PutOutcomeAppliedAndLive)
+			}
 			publish := func(refuse error) (bool, error) {
 				t.Helper()
-				tx, err := graph.BeginStoredLocalEdgePuts(ctx, []EdgeItem[string]{item}, replacement.HLC, &WriteAdmission{RequireLiveEndpoints: true})
+				tx, err := graph.BeginStoredLocalEdgePuts(ctx, items, replacement.HLC, &WriteAdmission{RequireLiveEndpoints: true})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if tx == nil || !slices.Equal(tx.Result(), []PutOutcome{PutOutcomeAppliedAndLive}) {
+				if tx == nil || !slices.Equal(tx.Result(), wantOutcomes) {
 					t.Fatalf("staged Reset = %+v", tx)
 				}
 				defer tx.Abort()
-				proved := tx.owners[0].retirement != nil
+				proved := len(tx.owners) == len(keys)
+				for _, owner := range tx.owners {
+					proved = proved && owner.retirement != nil
+				}
 				expected := graph.AppliedTombstoneWitnesses()
 				selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 					if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
@@ -616,7 +632,7 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				t.Fatalf("published Reset = proof %t, %v", proved, err)
 			}
 
-			wantWeight, wantPairs := replacement.Weight, uint64(explicitRows+1)
+			wantWeight, wantPairs := replacement.Weight, uint64((explicitRows+1)*len(keys))
 			if tc.newer {
 				wantWeight += newer.Weight
 				wantPairs = 0
@@ -627,21 +643,27 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				if obs.GraphSourceRetirementPendingPairs != pairs || (obs.GraphSourceRetirementPendingEncodedBytes > 0) != (pairs > 0) {
 					t.Fatalf("retirement = %d pairs / %d bytes, want %d pairs", obs.GraphSourceRetirementPendingPairs, obs.GraphSourceRetirementPendingEncodedBytes, pairs)
 				}
-				if weight, found := graph.GetWeight(key.Tail, key.Head); !found || weight != wantWeight || graph.edges.count() != 0 {
-					t.Fatalf("selected weight = %v/%t (resident headers %d), want %v", weight, found, graph.edges.count(), wantWeight)
+				for _, key := range keys {
+					if weight, found := graph.GetWeight(key.Tail, key.Head); !found || weight != wantWeight || graph.edges.count() != 0 {
+						t.Fatalf("selected weight for %+v = %v/%t (resident headers %d), want %v", key, weight, found, graph.edges.count(), wantWeight)
+					}
 				}
 				if err := db.WithReadView(func(view *graphstore.ReadView) error {
-					checkSource(view, graphstore.SourceID{}, replacement, true)
-					checkSource(view, oldID, graphstore.Source{}, false)
-					checkSource(view, newerID, newer, tc.newer)
+					for _, key := range keys {
+						checkSource(view, key, graphstore.SourceID{}, replacement, true)
+						checkSource(view, key, oldID, graphstore.Source{}, false)
+						checkSource(view, key, newerID, newer, tc.newer)
+					}
 					return nil
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			checkCurrent(db, graph, wantPairs)
-			checkSource(old, graphstore.SourceID{}, base, true)
-			checkSource(old, oldID, older, true)
+			for _, key := range keys {
+				checkSource(old, key, graphstore.SourceID{}, base, true)
+				checkSource(old, key, oldID, older, true)
+			}
 			if err := old.Close(); err != nil {
 				t.Fatal(err)
 			}

@@ -340,6 +340,9 @@ func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T)
 	sourceID, targetID := hlc.NodeID{0x61}, hlc.NodeID{0x62}
 	source, sender, _, _ := open(sourceID)
 	target, receiver, cache, certified := open(targetID)
+	if !target.GraphCache().UsesSettledUnprojectedEdgeHeaders() || target.GraphCache().VertexCount() != 0 {
+		t.Fatal("fresh provider did not certify its empty Receipt topology")
+	}
 	selection, err := NewSnapshotInstallerSelection(receipts, GraphSnapshotSpoolConfig{}, PeerPlaneConfig{}, cache,
 		searchConfig, target, receiver, slog.New(slog.NewTextHandler(io.Discard, nil)), certified)
 	if err != nil {
@@ -408,6 +411,10 @@ func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T)
 		if err != nil || result.Graph.Vertices != 1 || result.Header.GetCutoffLocalSeq() != seq ||
 			originErr != nil || committed != seq {
 			t.Fatalf("native provider receipt selection = %+v/%v, receiver seq %d/%v", result, err, committed, originErr)
+		}
+		graph := target.GraphCache()
+		if !graph.UsesSettledUnprojectedEdgeHeaders() || len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
+			t.Fatal("selected Receipt graph did not preserve sparse topology")
 		}
 	}
 	search(sender, prior, false)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -152,37 +153,102 @@ func (s EdgeSourceSelection) sourceTuple(id SourceID) (physicalSourceTuple, erro
 	return physicalSourceTuple{tuple}, err
 }
 
-// sourceRanges excludes the exact detached incarnation from a logical scan.
-// Because the active manifest owns at most one debt, at most two ranges are
-// needed. Global certification can still scan the retired namespace itself.
-func sourceRanges(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte, bounds scanBounds) ([]scanBounds, error) {
+func oneSourceRange(bounds scanBounds) iter.Seq2[scanBounds, error] {
+	return func(yield func(scanBounds, error) bool) {
+		yield(bounds, nil)
+	}
+}
+
+// sourceRanges subtracts detached scopes in physical order. Seek to the
+// first candidate descriptor and also check its predecessor, which can
+// contain a resumed lower bound inside its Source scope.
+func sourceRanges(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte, bounds scanBounds) (iter.Seq2[scanBounds, error], error) {
 	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
 	if err != nil {
 		return nil, err
 	}
 	if head.sourceRetirement != gen {
-		return []scanBounds{bounds}, nil
+		return oneSourceRange(bounds), nil
 	}
-	debt, err := readSourceRetirementDebt(ctx, snap, head)
+	ledger, err := readSourceRetirementLedger(ctx, snap, head)
 	if err != nil {
 		return nil, err
 	}
-	prefix, err := rowcodec.SourceScopePrefix(debt.edge, family, debt.incarnation)
+	return sourcesOutsideRetirement(ctx, snap, ledger, family, bounds)
+}
+
+func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger sourceRetirementLedger, family byte, bounds scanBounds) (iter.Seq2[scanBounds, error], error) {
+	prefix, err := sourceRetirementPrefix(ledger.generation)
 	if err != nil {
 		return nil, err
 	}
-	retired := prefixBounds(prefix)
-	if bytes.Compare(retired.upper, bounds.lower) <= 0 || bytes.Compare(retired.lower, bounds.upper) >= 0 {
-		return []scanBounds{bounds}, nil
+	_, upper := tarp.PrefixRange(prefix)
+	start := bytes.Clone(bounds.lower)
+	start[9] = rowcodec.SourceRetirementFamily
+	if bytes.Equal(start, prefix) {
+		start = append(start, 0)
 	}
-	var ranges []scanBounds
-	if bytes.Compare(bounds.lower, retired.lower) < 0 {
-		ranges = append(ranges, scanBounds{bounds.lower, retired.lower})
-	}
-	if bytes.Compare(retired.upper, bounds.upper) < 0 {
-		ranges = append(ranges, scanBounds{retired.upper, bounds.upper})
-	}
-	return ranges, nil
+	return func(yield func(scanBounds, error) bool) {
+		lower := bounds.lower
+		exclude := func(key []byte) bool {
+			masked := bytes.Clone(key)
+			masked[9] = family
+			retired := prefixBounds(masked)
+			if bytes.Compare(retired.lower, bounds.upper) >= 0 {
+				return false
+			}
+			if bytes.Compare(retired.upper, lower) <= 0 {
+				return true
+			}
+			value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+			if err != nil {
+				yield(scanBounds{}, err)
+				lower = bounds.upper
+				return false
+			}
+			debt, err := decodeSourceRetirementDebt(key, value, ledger.generation)
+			if err == nil {
+				var selected EdgeSourceSelection
+				selected, err = readEdgeSourceSelection(ctx, nil, snap, debt.edge)
+				if err == nil && selected.found && selected.header.incarnation == debt.incarnation {
+					err = fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest)
+				}
+			}
+			if err != nil {
+				yield(scanBounds{}, err)
+				lower = bounds.upper
+				return false
+			}
+			if bytes.Compare(lower, retired.lower) < 0 && !yield(scanBounds{lower, retired.lower}, nil) {
+				lower = bounds.upper
+				return false
+			}
+			lower = retired.upper
+			return bytes.Compare(lower, bounds.upper) < 0
+		}
+		for key, err := range snap.KeysRangeWithAdmission(ctx, append(prefix, 0), start, retireDescriptorKeyAdmission, tarp.WithReverse()) {
+			if err != nil {
+				yield(scanBounds{}, err)
+				return
+			}
+			if !exclude(key) {
+				return
+			}
+			break
+		}
+		for key, err := range snap.KeysRangeWithAdmission(ctx, start, upper, retireDescriptorKeyAdmission) {
+			if err != nil {
+				yield(scanBounds{}, err)
+				return
+			}
+			if !exclude(key) {
+				break
+			}
+		}
+		if bytes.Compare(lower, bounds.upper) < 0 {
+			yield(scanBounds{lower, bounds.upper}, nil)
+		}
+	}, nil
 }
 
 type activeSourceWriter interface {
@@ -275,7 +341,8 @@ func (r *Rows[K, V]) edgeValueForWriter(writer Writer, generation uint64, key Ed
 	if revision == 0 {
 		return encodeEdge(edge), nil
 	}
-	return encodeScopedEdge(selectedSourceHeader{edge: edge, incarnation: selected.header.incarnation, revision: revision}), nil
+	selected.header.edge, selected.header.revision = edge, revision
+	return encodeScopedEdge(selected.header), nil
 }
 
 // TouchEdgeSourceRevision co-stages the unchanged logical header after a

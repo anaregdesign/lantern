@@ -1002,16 +1002,17 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 			return nil, receiptBaselineGraphStageError(ctx, err)
 		}
-		verifiedNative := item.capture.GraphSource != nil
-		if verifiedNative {
-			tombstoneAdmission = at
+		tombstoneAdmission = at
+		requiresSelected := s.runtime.receipt.requiresSelectedSnapshotGraph || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
+		var plannedGraph *snapshotProjectionSelection
+		if !requiresSelected {
+			plannedGraph, err = s.reusableReceiptGraph(ctx, rows, target, at)
+			if err != nil {
+				return nil, err
+			}
 		}
-		plannedGraph, err := s.reusableReceiptGraph(ctx, rows, target, at, verifiedNative)
-		if err != nil {
-			return nil, err
-		}
-		if plannedGraph == nil && verifiedNative {
-			plannedGraph, err = s.prepareSelectedReceiptGraph(ctx, rows, target, at)
+		if plannedGraph == nil {
+			plannedGraph, err = s.prepareSelectedReceiptGraph(ctx, rows, target, at, requiresSelected)
 			if err != nil {
 				return nil, err
 			}
@@ -1068,15 +1069,19 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 // A clean base can release its descriptors after a verified native selector.
 // Receivers with a resident topology may also use detached recovery.
 func (s *Executor) prepareSelectedReceiptGraph(
-	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time, requiresSelected bool,
 ) (*snapshotProjectionSelection, error) {
 	var planned *snapshotProjectionSelection
-	var requiresSelected bool
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, _ graphstore.GenerationRows) error {
-		requiresSelected = s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
-		empty, err := active.Rows().EmptyGraph(ctx)
-		if err != nil || empty && !requiresSelected {
-			return err
+		if requiresSelected {
+			if !s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
+				return errReceiptBaselineInstallDrift
+			}
+		} else {
+			empty, err := active.Rows().EmptyGraph(ctx)
+			if err != nil || empty {
+				return err
+			}
 		}
 		certified, err := s.runtime.graph.CertifyColdVertexSnapshotBase(ctx, rows, active)
 		if err != nil {
@@ -1102,7 +1107,13 @@ func (s *Executor) prepareSelectedReceiptGraph(
 		}
 		return nil, nil
 	}
-	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+	seal := rows.SealStagedGraph
+	if requiresSelected {
+		// The native writer normalized this cut at the same time. Reject drift before
+		// selection rather than relying on a materialized rebuild afterward.
+		seal = rows.SealNormalizedStagedGraph
+	}
+	if err := seal(ctx, target, at); err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	return planned, nil
@@ -1111,13 +1122,8 @@ func (s *Executor) prepareSelectedReceiptGraph(
 // reusableReceiptGraph compares and certifies the prepared Graph on one
 // reserved cut. Drift retries before allocating a detached projection.
 func (s *Executor) reusableReceiptGraph(
-	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time, verifiedNative bool,
+	ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, at time.Time,
 ) (*snapshotProjectionSelection, error) {
-	if verifiedNative && s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
-		// An existing partition requires a selected rebuild. Skip the
-		// raw row comparison used to qualify descriptor reuse.
-		return nil, nil
-	}
 	var reused *snapshotProjectionSelection
 	err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		var counts map[graphstore.EdgeKey[string]]int
@@ -1128,16 +1134,9 @@ func (s *Executor) reusableReceiptGraph(
 			// Native namespaced receipt staging accepts only protected
 			// Edge frames. The complete raw proof keeps all other Graph
 			// rows, including the Edge headers and endpoint metadata.
-			if verifiedNative {
-				// The sealed native stage rejects unprotected frames in this
-				// namespace. Its retained Reset rows come from those same
-				// validated bytes, without a merge or endpoint synthesis.
-				counts, resets, matches, err = rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
-				if err != nil {
-					return s.snapshotShapeProbeError(ctx, err)
-				}
-			} else {
-				counts, matches, err = rows.CompareGraphSourceAppends(ctx, staged, active.Rows(), at)
+			counts, resets, matches, err = rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
+			if err != nil {
+				return s.snapshotShapeProbeError(ctx, err)
 			}
 		} else {
 			matches, err = staged.EqualGraph(ctx, active.Rows())
@@ -1149,25 +1148,14 @@ func (s *Executor) reusableReceiptGraph(
 		var edgeInsertion *graphstore.SnapshotEdgeInsertions[string]
 		var edgeRemoval *graphstore.SnapshotEdgeRemoval[string]
 		if !matches {
-			switch {
-			case s.namespaceFormat != "" && verifiedNative:
+			if s.namespaceFormat != "" {
 				var edits *graphstore.SnapshotGraphEdits[string]
 				edits, err = rows.CompareSnapshotGraphEdits(ctx, active.Rows(), staged, at)
 				if edits != nil {
 					counts, vertexReplacement, resets, edgeInsertion = edits.Appends, edits.Vertices, edits.Resets, edits.Insertions
 					edgeRemoval = edits.Removal
 				}
-			case s.namespaceFormat != "":
-				edgeInsertion, err = rows.CompareSnapshotEdgeInsertions(ctx, active.Rows(), staged, at)
-				if err != nil {
-					return s.snapshotShapeProbeError(ctx, err)
-				}
-				if edgeInsertion != nil {
-					counts = edgeInsertion.ExistingSourceAppends()
-				} else {
-					counts, vertexReplacement, err = rows.CompareGraphVertexReplacementWithSourceAppends(ctx, active.Rows(), staged, at)
-				}
-			default:
+			} else {
 				vertexReplacement, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
 			}
 			if err != nil {

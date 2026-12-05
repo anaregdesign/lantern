@@ -3,6 +3,7 @@ package provider
 import (
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -48,7 +49,10 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	gate := NewReadinessGate(ReadinessConfig{MaxLag: 5}, PeerConfig{}, resolver, NewHealthChecker())
 	registry := prometheus.NewRegistry()
 	m := metrics.New(registry, metrics.Options{})
-	if err := bindPeerObservations(resolver, gate, m, m); err != nil {
+	var retired []string
+	if err := bindPeerObservations(resolver, gate, m, m, func(peer string) {
+		retired = append(retired, peer)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	peers, err := source.Resolve(t.Context())
@@ -115,6 +119,9 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	if gate.Ready() {
 		t.Fatal("unchanged renewal lost the current blocking observation")
 	}
+	if len(retired) != 0 {
+		t.Fatalf("unchanged renewal discarded checkpoints: %v", retired)
+	}
 	checkSeries(allSeries)
 	old("", 0, func() { gate.SetSearchConfig(addr, true) })
 	const nextOrigin = "02000000000000000000000000000000"
@@ -175,6 +182,9 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	if peers, err := source.Resolve(t.Context()); err != nil || len(peers) != 0 {
 		t.Fatalf("certified removal = %v, %v", peers, err)
 	}
+	if !slices.Equal(retired, []string{addr}) {
+		t.Fatalf("signed removal retired checkpoints for %v, want [%s]", retired, addr)
+	}
 	checkSeries(nil)
 	if !gate.Ready() {
 		t.Fatal("retired member's prior lag or mismatch still blocks the original bootstrap")
@@ -190,6 +200,9 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	}
 	old(nextOrigin, 99, func() { t.Error("retired lag still admitted") })
 	old("", 0, func() { t.Error("retired peer callback still admitted") })
+	if !slices.Equal(retired, []string{addr}) {
+		t.Fatalf("rejoin unexpectedly retired more checkpoints: %v", retired)
+	}
 	checkSeries(nil)
 	fresh := source.ObservePeer(addr)
 	fresh("", 0, func() { m.OnPumpConnect(addr) })

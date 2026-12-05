@@ -137,7 +137,7 @@ type mixedHAGate struct {
 	sdks          []*client.Lantern
 	originals     []*mixedHAOriginal
 	backupCuts    [3]uint64
-	closedOrigins map[string]uint64
+	closedResume  map[string]uint64
 	cdcCursor     []byte
 	extraVertices int
 }
@@ -741,7 +741,7 @@ func (m *mixedHAGate) captureBackups(t *testing.T) {
 	t.Helper()
 	for node := range m.sdks {
 		rt, tip := mixedBackupView(t, node, fmt.Sprintf("/archive-%d", node+1), 3*len(m.originals), 0)
-		if origins := requireOriginStates(t, rt.Executor()); len(origins) != 2 {
+		if origins := requireOriginResumeCursor(t, rt.Executor()); len(origins) != 2 {
 			t.Fatalf("node %d backup origins %v", node+1, origins)
 		}
 		m.backupCuts[node] = tip
@@ -773,14 +773,11 @@ func (m *mixedHAGate) inspectClosedStores(t *testing.T) {
 		if err := rt.CertifyInstallation(ex, repl); err != nil {
 			t.Fatal(err)
 		}
-		originSeqs := make(map[string]uint64)
-		for _, state := range requireOriginStates(t, ex) {
-			originSeqs[fmt.Sprintf("%x", state.Origin)] = state.LastSeq
+		originResume := requireOriginResumeCursor(t, ex)
+		if m.closedResume != nil && !reflect.DeepEqual(m.closedResume, originResume) {
+			t.Fatal("closed origin prefixes differ", node+1, originResume, m.closedResume)
 		}
-		if m.closedOrigins != nil && !reflect.DeepEqual(m.closedOrigins, originSeqs) {
-			t.Fatal("closed origin prefixes differ", node+1, originSeqs, m.closedOrigins)
-		}
-		m.closedOrigins = originSeqs
+		m.closedResume = originResume
 		groups := make(map[string]bool)
 		var frames uint64
 		done := errors.New("reached captured local relay tip")
@@ -822,17 +819,14 @@ func (m *mixedHAGate) inspectClosedStores(t *testing.T) {
 
 func (m *mixedHAGate) checkRestoredOrigins(t *testing.T) {
 	t.Helper()
-	if len(m.closedOrigins) != 3 {
-		t.Fatal("missing pre-restart three-origin evidence", m.closedOrigins)
+	if len(m.closedResume) != 3 {
+		t.Fatal("missing pre-restart three-origin evidence", m.closedResume)
 	}
 	for node := range m.sdks {
 		rt, _ := mixedBackupView(t, node, fmt.Sprintf("/restore-%d", node+1), 3*len(m.originals), m.backupCuts[node])
-		got := make(map[string]uint64)
-		for _, st := range requireOriginStates(t, rt.Executor()) {
-			got[fmt.Sprintf("%x", st.Origin)] = st.LastSeq
-		}
-		if !reflect.DeepEqual(m.closedOrigins, got) {
-			t.Fatal("restarted origin prefix changed", node+1, got, m.closedOrigins)
+		got := requireOriginResumeCursor(t, rt.Executor())
+		if !reflect.DeepEqual(m.closedResume, got) {
+			t.Fatal("restarted origin prefix changed", node+1, got, m.closedResume)
 		}
 	}
 }

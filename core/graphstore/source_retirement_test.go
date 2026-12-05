@@ -417,7 +417,7 @@ func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing
 		t.Fatalf("old read Cut lost the retired Source: %t/%v", found, err)
 	}
 	if err := db.WithReadView(func(current *ReadView) error {
-		debt, err := readSourceRetirementDebt(ctx, current.Snapshot, db.head)
+		debt, err := readSourceRetirementLedger(ctx, current.Snapshot, db.head)
 		if err != nil || debt.pairs != 3 || debt.encodedBytes != proof.encodedBytes {
 			t.Fatalf("retirement and Edge selector did not commit together: %+v/%v", debt, err)
 		}
@@ -521,5 +521,108 @@ func TestScopedRetirementRefusesRawEditAndExpiryAcrossPages(t *testing.T) {
 				t.Fatalf("stale proof changed selected Graph: %+v/%v", db.head, err)
 			}
 		})
+	}
+}
+
+func TestWholeScopeRetirementRequiresTheExactSelectedSourceRevision(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := Edge{HLC: hlc.Timestamp{WallNs: 2}, LastOrdinal: 130}
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	entry := EdgeEntry[string]{Key: key, Edge: edge}
+	oldSource := Source{HLC: edge.HLC, Weight: 2}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		if err := rows.StageEdgeSources(ctx, writer, key, nil, &edge, func(edits *EdgeSourceEdits) error {
+			for ordinal := uint64(1); ordinal <= edge.LastOrdinal; ordinal++ {
+				if err := edits.Replace(SourceID{Ordinal: ordinal}, nil, &oldSource); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(writer, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	at := time.Unix(6100, 0)
+	prepare := func(view *ReadView) *EdgeSourceRetirementCursor[string] {
+		t.Helper()
+		proof, err := rows.PrepareFullEdgeSourceRetirement(ctx, view, entry, at, hlc.Timestamp{}, nil)
+		if err != nil || proof == nil {
+			t.Fatalf("prepare full mask: %v, %v", proof, err)
+		}
+		return proof
+	}
+	proof := prepare(old)
+	if err := db.UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		writer.Put(append(ServicePrefix(gen), 1), []byte("service-only"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stage := func(proof *EdgeSourceRetirementCursor[string], refuse error) error {
+		return db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, writer Writer) error {
+			applied, err := rows.StageFullEdgeSourceRetirement(ctx, writer, entry, proof, nil, nil)
+			if err != nil {
+				return err
+			}
+			if !applied {
+				t.Fatal("whole Scope plan silently declined")
+			}
+			return refuse
+		})
+	}
+	refusal := errors.New("injected refusal after preparing whole Scope")
+	before := db.CommittedRevision()
+	if err := stage(proof, refusal); !errors.Is(err, refusal) || db.CommittedRevision() != before {
+		t.Fatalf("service-only advance invalidated the exact Source proof: %v", err)
+	}
+	// An independent Source update keeps the logical Edge header byte-for-byte
+	// identical. Only its selected Source witness may distinguish the cuts.
+	newID := SourceID{ContribID: [24]byte{1}}
+	newSource := Source{HLC: hlc.Timestamp{WallNs: 4}, Weight: 5}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		if err := rows.ReplaceSource(writer, gen, key, newID, nil, &newSource); err != nil {
+			return err
+		}
+		return rows.TouchEdgeSourceRevision(ctx, writer, gen, key, edge)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before = db.CommittedRevision()
+	if err := stage(proof, nil); !errors.Is(err, ErrGenerationChanged) || db.CommittedRevision() != before {
+		t.Fatalf("stale Source revision selected part of the operation: %v", err)
+	}
+	current, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = current.Close() })
+	if got, ok, err := rows.GetSelectedSource(ctx, current, key, newID); err != nil || !ok || !got.Equal(newSource) {
+		t.Fatalf("stale proof removed the admitted Source: %v/%t/%v", got, ok, err)
+	}
+	if err := stage(prepare(current), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := rows.GetSelectedSource(ctx, old, key, SourceID{Ordinal: 1}); err != nil || !ok || !got.Equal(oldSource) {
+		t.Fatalf("old pin lost its Original Source: %v/%t/%v", got, ok, err)
+	}
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != edge.LastOrdinal+1 {
+		t.Fatalf("retirement accounting = %d pairs, want %d", got, edge.LastOrdinal+1)
 	}
 }

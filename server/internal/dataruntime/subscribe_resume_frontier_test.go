@@ -309,7 +309,7 @@ func TestCaptureSubscribeResumeFrontierRejectsExhaustedSequence(t *testing.T) {
 		connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), hex.EncodeToString(exhausted[:])) {
 		t.Fatalf("exhausted Origin frontier = %v, %v", captured, err)
 	}
-	if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); cursor != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("legacy cursor accepted exhausted Origin = %v, %v", cursor, err)
 	}
 }

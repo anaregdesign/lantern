@@ -272,8 +272,12 @@ func (v GenerationRows) VisitRecordsComparingGraphWithSourceInsertions(ctx conte
 func (v GenerationRows) compareGraphRecords(ctx context.Context, other GenerationRows, inserts *GraphSourceInsertions, visit func(tarp.Entry)) (bool, error) {
 	staged, active := v.domainRecords(ctx, rowcodec.GraphDomain), other.domainRecords(ctx, rowcodec.GraphDomain)
 	if v.generation != other.generation {
-		staged = v.snapshotGraphRecords(ctx, staged, visit)
-		active = other.snapshotGraphRecords(ctx, active, nil)
+		if visit == nil {
+			staged = v.snapshotGraphDomain(ctx)
+		} else {
+			staged = v.snapshotGraphRecords(ctx, staged, visit)
+		}
+		active = other.snapshotGraphDomain(ctx)
 	} else if visit != nil {
 		physical := staged
 		staged = func(yield func(tarp.Entry, error) bool) {
@@ -291,7 +295,76 @@ func (v GenerationRows) compareGraphRecords(ctx context.Context, other Generatio
 }
 
 func (v GenerationRows) snapshotGraphDomain(ctx context.Context) iter.Seq2[tarp.Entry, error] {
-	return v.snapshotGraphRecords(ctx, v.domainRecords(ctx, rowcodec.GraphDomain), nil)
+	bounds := prefixBounds(binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, v.generation))
+	return v.snapshotGraphRecords(ctx, v.logicalGraphRange(ctx, bounds), nil)
+}
+
+// Logical scans seek past retired Source ranges. A physical visitor still
+// receives every underlying row, including those ranges and their ledger.
+func (v GenerationRows) logicalGraphRange(ctx context.Context, bounds scanBounds) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		head, err := readManifest(func(key []byte) ([]byte, error) { return v.snapshot.GetContext(ctx, key) })
+		if err != nil {
+			yield(tarp.Entry{}, err)
+			return
+		}
+		if v.hidden || head.sourceRetirement != v.generation {
+			v.snapshot.ScanRange(ctx, bounds.lower, bounds.upper)(yield)
+			return
+		}
+		ledger, err := readSourceRetirementLedger(ctx, v.snapshot, head)
+		if err != nil {
+			yield(tarp.Entry{}, err)
+			return
+		}
+		graphRangeOutsideSourceRetirement(ctx, v.snapshot, ledger, bounds)(yield)
+	}
+}
+
+func graphRangeOutsideSourceRetirement(ctx context.Context, snap *tarp.Snapshot, ledger sourceRetirementLedger, bounds scanBounds) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		scan := func(span scanBounds) bool {
+			for row, err := range snap.ScanRange(ctx, span.lower, span.upper) {
+				if !yield(row, err) || err != nil {
+					return false
+				}
+			}
+			return true
+		}
+		lower := bounds.lower
+		for _, family := range [...]byte{rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
+			prefix, err := rowcodec.FamilyPrefix(ledger.generation, family)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			scoped := bounds.intersect(prefixBounds(prefix))
+			if bytes.Compare(scoped.lower, scoped.upper) >= 0 {
+				continue
+			}
+			if bytes.Compare(lower, scoped.lower) < 0 && !scan(scanBounds{lower, scoped.lower}) {
+				return
+			}
+			ranges, err := sourcesOutsideRetirement(ctx, snap, ledger, family, scoped)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			for span, err := range ranges {
+				if err != nil {
+					yield(tarp.Entry{}, err)
+					return
+				}
+				if !scan(span) {
+					return
+				}
+			}
+			lower = scoped.upper
+		}
+		if bytes.Compare(lower, bounds.upper) < 0 {
+			scan(scanBounds{lower, bounds.upper})
+		}
+	}
 }
 
 // snapshotGraphRecords compares logical rows in the same tuple order. Source
@@ -304,9 +377,9 @@ func (v GenerationRows) snapshotGraphRecords(ctx context.Context, records iter.S
 			yield(tarp.Entry{}, err)
 			return
 		}
-		var retiredPrimary, retiredOrder []byte
+		var retired retiredSourceFilter
 		if head.sourceRetirement == v.generation && !v.hidden {
-			retiredPrimary, retiredOrder, err = v.snapshotRetirementPrefixes(ctx, head)
+			retired.ledger, err = readSourceRetirementLedger(ctx, v.snapshot, head)
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
@@ -338,21 +411,43 @@ func (v GenerationRows) snapshotGraphRecords(ctx context.Context, records iter.S
 					row.Value = encodeEdge(header.edge)
 				}
 			case rowcodec.SourceRetirementFamily:
-				if retiredPrimary == nil || len(row.Key) != familyOffset+1 {
+				if retired.ledger.generation == 0 {
 					yield(tarp.Entry{}, fmt.Errorf("%w: unowned Source retirement row", ErrInvalidManifest))
+					return
+				}
+				if len(row.Key) == familyOffset+1 {
+					_, err = decodeSourceRetirementLedger(row.Value, v.generation)
+				} else {
+					_, err = decodeSourceRetirementDebt(row.Key, row.Value, v.generation)
+				}
+				if err != nil {
+					yield(tarp.Entry{}, err)
 					return
 				}
 				continue
 			case rowcodec.SourceFamily, rowcodec.SourceOrderFamily:
-				if retiredPrimary != nil && (bytes.HasPrefix(row.Key, retiredPrimary) || bytes.HasPrefix(row.Key, retiredOrder)) {
-					continue
-				}
 				if family == rowcodec.SourceOrderFamily && len(row.Key) == familyOffset+1 {
 					break
 				}
-				row.Key, err = sourceScope.logicalKey(ctx, v.snapshot, family, row.Key)
-				if errors.Is(err, errUnmatchedSnapshotSource) {
-					if !v.hidden {
+				logicalKey, err := sourceScope.logicalKey(ctx, v.snapshot, family, row.Key)
+				if visit != nil {
+					masked, lookupErr := retired.matchesSource(ctx, v.snapshot, family, row.Key)
+					if lookupErr != nil {
+						yield(tarp.Entry{}, lookupErr)
+						return
+					}
+					if masked {
+						if err == nil {
+							yield(tarp.Entry{}, fmt.Errorf("%w: Snapshot Edge still selects its retired Sources", ErrInvalidManifest))
+							return
+						}
+						if errors.Is(err, errUnmatchedSnapshotSource) || errors.Is(err, errInactiveSnapshotSource) {
+							continue
+						}
+					}
+				}
+				if errors.Is(err, errUnmatchedSnapshotSource) || errors.Is(err, errInactiveSnapshotSource) {
+					if !v.hidden || errors.Is(err, errInactiveSnapshotSource) {
 						yield(tarp.Entry{}, fmt.Errorf("%w: %v", ErrInvalidRow, err))
 						return
 					}
@@ -365,32 +460,13 @@ func (v GenerationRows) snapshotGraphRecords(ctx context.Context, records iter.S
 					yield(tarp.Entry{}, err)
 					return
 				}
+				row.Key = logicalKey
 			}
 			if !yield(row, nil) {
 				return
 			}
 		}
 	}
-}
-
-func (v GenerationRows) snapshotRetirementPrefixes(ctx context.Context, head manifest) ([]byte, []byte, error) {
-	debt, err := readSourceRetirementDebt(ctx, v.snapshot, head)
-	if err != nil {
-		return nil, nil, err
-	}
-	selected, err := readEdgeSourceSelection(ctx, nil, v.snapshot, debt.edge)
-	if err != nil {
-		return nil, nil, err
-	}
-	if selected.found && selected.header.incarnation == debt.incarnation {
-		return nil, nil, fmt.Errorf("%w: Snapshot Edge still selects its retired Sources", ErrInvalidManifest)
-	}
-	primary, err := rowcodec.SourceScopePrefix(debt.edge, rowcodec.SourceFamily, debt.incarnation)
-	if err != nil {
-		return nil, nil, err
-	}
-	order, err := rowcodec.SourceScopePrefix(debt.edge, rowcodec.SourceOrderFamily, debt.incarnation)
-	return primary, order, err
 }
 
 type snapshotSourceScope struct {
@@ -425,7 +501,10 @@ func (s *snapshotSourceScope) logicalKey(ctx context.Context, snap *tarp.Snapsho
 
 // A staged Source without an Edge cannot prove reuse. A hashing caller
 // still needs the complete staged image.
-var errUnmatchedSnapshotSource = errors.New("snapshot Source has no selected Edge")
+var (
+	errUnmatchedSnapshotSource = errors.New("snapshot Source has no selected Edge")
+	errInactiveSnapshotSource  = errors.New("snapshot Source is outside its selected incarnation")
+)
 
 func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix []byte) (uint64, error) {
 	pair, err := rowcodec.EdgeTupleCodec.Decode(prefix)
@@ -457,7 +536,7 @@ func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix 
 		return 0, err
 	}
 	if header.incarnation != incarnation {
-		return 0, fmt.Errorf("%w: Snapshot Source is outside its selected incarnation", ErrInvalidRow)
+		return 0, fmt.Errorf("%w: %w", ErrInvalidRow, errInactiveSnapshotSource)
 	}
 	return incarnation, nil
 }

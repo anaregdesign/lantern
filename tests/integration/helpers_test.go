@@ -534,11 +534,11 @@ func requireOriginSequence(t *testing.T, source *service.LanternService, origin 
 	return seq
 }
 
-func requireOriginStates(t *testing.T, source *service.LanternService) []service.OriginState {
+func requireOriginResumeCursor(t *testing.T, source *service.LanternService) map[string]uint64 {
 	t.Helper()
-	states, err := source.CommittedOriginStates(t.Context())
+	cursor, err := source.SubscribeResumeCursorContext(t.Context())
 	if err != nil {
-		t.Fatalf("read Origin frontier: %v", err)
+		t.Fatalf("read acknowledged Origin resume cursor: %v", err)
 	}
-	return states
+	return cursor
 }

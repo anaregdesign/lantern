@@ -1026,7 +1026,8 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := projection.RestoreStagedStorage(ctx, rows, direct, at); err != nil {
+	projection, err = replayed.PrepareReceiptStorageSnapshotCandidate(ctx, projection, rows, direct, at)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !projection.StorageBoundTo(direct.Database()) || projection.VertexCount() != 552 || projection.EdgeCount() != 1 {

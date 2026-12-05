@@ -25,9 +25,13 @@ type orderedSource struct {
 	entry       SourceEntry
 }
 
-func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, ranges []scanBounds, charge func(int) error) iter.Seq2[orderedSource, error] {
+func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, ranges iter.Seq2[scanBounds, error], charge func(int) error) iter.Seq2[orderedSource, error] {
 	return func(yield func(orderedSource, error) bool) {
-		for _, bounds := range ranges {
+		for bounds, err := range ranges {
+			if err != nil {
+				yield(orderedSource{}, err)
+				return
+			}
 			for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
 				if err != nil {
 					yield(orderedSource{}, err)
@@ -280,6 +284,9 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		}
 		if scanErr != nil {
 			return scanErr
+		}
+		if recovery && uint64(stats.retained.Count) != header.sourcePairs {
+			return fmt.Errorf("%w: retained Source count differs from the selected Edge census", ErrInvalidRow)
 		}
 		key, err := r.decodeEdgeKey(pair)
 		if err != nil {

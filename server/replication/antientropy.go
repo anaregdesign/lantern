@@ -294,6 +294,16 @@ func (a *AntiEntropy) tickAll(ctx context.Context) {
 	wg.Wait()
 }
 
+// ForgetPeerCheckpoints drops observations owned by a retired signed member.
+func (a *AntiEntropy) ForgetPeerCheckpoints(peer string) {
+	a.resumeMu.Lock()
+	delete(a.resumeLocal, peer)
+	a.resumeMu.Unlock()
+	a.observedMu.Lock()
+	delete(a.observedSeq, peer)
+	a.observedMu.Unlock()
+}
+
 // tickPeer runs one PeerStatus probe + optional catch-up against a
 // single peer. Errors are logged and metric'd; the next tick will
 // retry.
@@ -406,7 +416,14 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		reportError("local_origin_unavailable")
 		return
 	}
-	pumpAdvancing := a.pumpAdvancing(addr, localSeq)
+	var pumpAdvancing, currentPeer bool
+	observe.record(func() {
+		pumpAdvancing = a.pumpAdvancing(addr, localSeq)
+		currentPeer = true
+	})
+	if !currentPeer {
+		return
+	}
 	if localSeq >= target {
 		// The live Pump may have caught up since the last probe. Clear
 		// its old observed lag even if anti-entropy did not replay.
@@ -642,12 +659,13 @@ func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
 			if from == 0 {
 				return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted"))
 			}
+			if reservation != "" {
+				return a.catchUpSnapshotTail(ctx, snapshot.baseURL, from, snapshot.tail)
+			}
+			// Standalone peers can resume without reserving a native tail.
 			a.resumeMu.Lock()
 			a.resumeLocal[addr] = from
 			a.resumeMu.Unlock()
-			if snapshot.tail != "" {
-				return a.catchUpSnapshotTail(ctx, snapshot.baseURL, from, snapshot.tail)
-			}
 			return nil
 		})
 }

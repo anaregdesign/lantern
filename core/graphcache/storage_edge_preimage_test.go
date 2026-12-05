@@ -110,7 +110,7 @@ func TestStoredEdgeMutationsRequireMatchingSelectedProjection(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			graph := newGraph()
-			if err := graph.RestoreStagedStorage(ctx, rows, hidden, now); err != nil {
+			if err := graph.restoreStagedTestGraph(ctx, rows, hidden, now); err != nil {
 				t.Fatal(err)
 			}
 			before := graph.edges.bucket(key.Tail, key.Head)
@@ -400,7 +400,16 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 				writeOrphan := func() {
 					t.Helper()
 					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						if err := rows.PutEdge(w, gen, physical, graphstore.Edge{}); err != nil {
+							return err
+						}
 						return rows.ReplaceSource(w, gen, physical, orphan, nil, &graphstore.Source{HLC: stamp, Weight: 7})
+					}); err != nil {
+						t.Fatal(err)
+					}
+					// Drop only the header and incoming key from a valid scoped bucket.
+					if err := db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+						return rows.DeleteEdge(b, gen, physical)
 					}); err != nil {
 						t.Fatal(err)
 					}

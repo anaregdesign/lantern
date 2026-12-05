@@ -223,7 +223,12 @@ func TestSettledEdgeHeaderAbsenceRejectsOrphanSource(t *testing.T) {
 	}
 	key := graphstore.EdgeKey[string]{Tail: "a", Head: "orphan"}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-		return rows.ReplaceSource(w, gen, key, graphstore.SourceID{}, nil, &graphstore.Source{Weight: 1})
+		return putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+		return rows.DeleteEdge(b, gen, key)
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -7452,14 +7452,16 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	defer cancel()
 	sourceOrigin, receiptOrigin := configs[0].NodeID, hlc.NodeID{0x73}
 	sourceHex, receiptHex := hex.EncodeToString(sourceOrigin[:]), hex.EncodeToString(receiptOrigin[:])
-	var lastSeedHLC hlc.Timestamp
-	for _, origin := range requireOriginStates(t, fixture.primary[0]) {
-		if origin.Origin == sourceOrigin {
-			lastSeedHLC = origin.LastHLC
-		}
+	seedStatus, err := replicas[0].PeerStatus(ctx, &pb.PeerStatusRequest{
+		NamespaceFormat: configs[0].NamespaceFormat,
+		OriginScope:     &pb.PeerStatusRequest_Origin{Origin: sourceOrigin[:]},
+	})
+	if err != nil || len(seedStatus.GetOrigins()) != 1 || !bytes.Equal(seedStatus.GetOrigins()[0].GetOrigin(), sourceOrigin[:]) {
+		t.Fatalf("seed did not publish durable source origin: %v/%v", seedStatus, err)
 	}
-	if lastSeedHLC.WallNs == 0 {
-		t.Fatal("seed did not publish durable source origin")
+	lastSeedWall := seedStatus.GetOrigins()[0].GetLastHlc().GetWallNs()
+	if lastSeedWall == 0 {
+		t.Fatal("seed did not publish durable source HLC")
 	}
 	// Build immutable inputs before opening the Snapshot and its original
 	// native deadline. Actual application remains after verified collection.
@@ -7467,7 +7469,7 @@ func testDurableReceiptNativeTailAndRestart(t *testing.T, capacity, subscriberBu
 	operationIDs := make([][]byte, tailWrites)
 	for index := range tailWrites {
 		mutations[index], operationIDs[index] = nativeReceiptTailMutationAt(t, configs[0].Receipt, receiptOrigin, uint64(index+1),
-			time.Unix(0, lastSeedHLC.WallNs).Add(time.Duration(index+1)*time.Millisecond))
+			time.Unix(0, lastSeedWall).Add(time.Duration(index+1)*time.Millisecond))
 	}
 	install := &heldNativeReceiptInstallTarget{primary: fixture.primary[1], validated: make(chan service.ReceiptWholeStateCapture, 1),
 		release: make(chan struct{}), finished: make(chan error, 1)}

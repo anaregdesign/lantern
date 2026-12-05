@@ -318,7 +318,7 @@ func TestOriginResumeCursorChoosesFirstExhaustedOrigin(t *testing.T) {
 	advance(hlc.NodeID{0x30}, math.MaxUint64)
 	advance(hlc.NodeID{0x10}, 8)
 	advance(hlc.NodeID{0x20}, math.MaxUint64)
-	if cursor, err := svc.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+	if cursor, err := svc.SubscribeResumeCursorContext(t.Context()); cursor != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
 		!strings.Contains(err.Error(), "subscribe cursor exhausted for origin 20000000000000000000000000000000") {
 		t.Fatalf("exhausted cursor = %v, %v", cursor, err)
 	}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
@@ -686,18 +687,188 @@ func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) 
 			b.Put(append(ServicePrefix(gen), 100), payload)
 		}
 		writer := b.(sourceRetirementWriter)
-		if err := writer.stageSourceRetirementGeneration(gen, sourceRetirementSample{pairs: 1, encodedBytes: 1}); err != nil {
-			return err
+		debt := sourceRetirementDebt{
+			edge:        rowcodec.EdgeTuple{Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: gen, Family: rowcodec.EdgeFamily}, Tail: "tail", Head: "head"},
+			incarnation: 1, lastOrdinal: uint64(prepares), pairs: 1, encodedBytes: 1,
 		}
-		key, err := sourceRetirementKey(gen)
-		if err != nil {
-			return err
-		}
-		b.Put(key, []byte{prepares})
-		return nil
+		return writer.stageSourceRetirementDebt(debt)
 	})
 	if !errors.Is(err, ErrInvalidManifest) || prepares != 2 || db.CommittedRevision() != 0 || db.head.sourceRetirement != 0 {
 		t.Fatalf("different descriptor published through repeated preparation: tries=%d head=%+v err=%v", prepares, db.head, err)
 	}
 	assertSourceRetirementObservation(t, db, 0, 0)
+}
+
+func TestSourceRetirementWriterAppendsOnOneCut(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	raw, err := tarp.Open(dir, tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openDB(ctx, raw, dir, node, 0, true)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges := [...]EdgeKey[string]{
+		{Tail: "a", Head: "b"}, {Tail: "a", Head: "b\x00"}, {Tail: "c", Head: "d"}, {Tail: "e", Head: "f"},
+	}
+	id := SourceID{Ordinal: 1}
+	source := Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for _, edge := range edges {
+			if err := rows.PutEdge(w, gen, edge, Edge{LastOrdinal: 1}); err != nil {
+				return err
+			}
+			if err := rows.ReplaceSource(w, gen, edge, id, nil, &source); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = before.Close() })
+	var debts [len(edges)]sourceRetirementDebt
+	var oldRows [len(edges)][]byte
+	for i, edge := range edges {
+		selection, err := rows.SelectedEdgeSources(ctx, before, edge)
+		if err != nil || !selection.found || selection.header.sourcePairs != 1 {
+			t.Fatalf("seeded Source scope %d = %+v/%v", i, selection, err)
+		}
+		tuple, err := selection.sourceTuple(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		primary, err := tuple.PrimaryKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		order, err := tuple.OrderKey(source.HLC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		debts[i] = sourceRetirementDebt{
+			edge: selection.pair, incarnation: selection.header.incarnation, lastOrdinal: 1,
+			pairs: 1, encodedBytes: uint64(len(primary) + len(order) + sourceSize),
+		}
+		oldRows[i] = primary
+	}
+	assertLedger := func(indices ...int) {
+		t.Helper()
+		want := make([]sourceRetirementDebt, 0, len(indices))
+		var bytes uint64
+		for _, i := range indices {
+			want = append(want, debts[i])
+			bytes += debts[i].encodedBytes
+		}
+		if err := db.WithReadView(func(view *ReadView) error {
+			ledger, err := readSourceRetirementLedger(ctx, view.Snapshot, db.head)
+			if err != nil {
+				return err
+			}
+			var recorded []sourceRetirementDebt
+			for record, err := range ledger.records(ctx, view.Snapshot) {
+				if err != nil {
+					return err
+				}
+				recorded = append(recorded, record.debt)
+			}
+			if !slices.Equal(recorded, want) {
+				t.Fatalf("scopes = %+v, want %+v", recorded, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertSourceRetirementObservation(t, db, uint64(len(indices)), bytes)
+	}
+	publish := func(prepares int, padding []byte, indices ...int) error {
+		called := 0
+		err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			called++
+			if padding != nil {
+				for i := range 9 {
+					w.Put(append(ServicePrefix(gen), byte(100+i)), padding)
+				}
+			}
+			writer := w.(sourceRetirementWriter)
+			for position := range indices {
+				if called > 1 {
+					position = len(indices) - 1 - position
+				}
+				i := indices[position]
+				if err := writer.stageSourceRetirementDebt(debts[i]); err != nil {
+					return err
+				}
+				if err := rows.DeleteEdge(w, gen, edges[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if called != prepares {
+			t.Fatalf("prepares %d, want %d, error %v", called, prepares, err)
+		}
+		return err
+	}
+	if err := publish(1, nil, 1, 1); !errors.Is(err, ErrInvalidManifest) || db.CommittedRevision() != before.Revision {
+		t.Fatalf("transaction duplicate published: head=%+v err=%v", db.head, err)
+	}
+	if err := publish(1, nil, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	assertLedger(0, 1)
+	retiredRevision := db.CommittedRevision()
+	if err := publish(1, nil, 2, 0); !errors.Is(err, ErrInvalidManifest) || db.CommittedRevision() != retiredRevision {
+		t.Fatalf("committed duplicate published: head=%+v err=%v", db.head, err)
+	}
+	assertLedger(0, 1)
+	if err := publish(2, bytes.Repeat([]byte{1}, 160<<10), 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	assertLedger(0, 1, 2, 3)
+	if db.head.active != before.Generation {
+		t.Fatal("staged retirement changed its owning generation")
+	}
+	for i, edge := range edges {
+		if _, err := before.Snapshot.Get(oldRows[i]); err != nil {
+			t.Fatalf("old pin lost Source %d: %v", i, err)
+		}
+		if err := db.WithReadView(func(view *ReadView) error {
+			selection, err := rows.SelectedEdgeSources(ctx, view, edge)
+			if err == nil && selection.found {
+				t.Fatalf("retired Edge %d remains selected", i)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	generation, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer generation.Abort()
+	if err := generation.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	latest := db.CommittedRevision()
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		debt := debts[0]
+		debt.edge.Header.Generation = gen
+		return w.(sourceRetirementWriter).stageSourceRetirementDebt(debt)
+	}); !errors.Is(err, ErrSourceRetirementPending) || db.CommittedRevision() != latest {
+		t.Fatalf("prior generation lost custody: head=%+v err=%v", db.head, err)
+	}
+	assertLedger(0, 1, 2, 3)
 }

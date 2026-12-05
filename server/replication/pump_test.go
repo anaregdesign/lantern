@@ -404,7 +404,7 @@ type coldSelfEchoState struct {
 	applied     atomic.Int32
 }
 
-func (s *coldSelfEchoState) SubscribeResumeCursor() (map[string]uint64, error) {
+func (s *coldSelfEchoState) SubscribeResumeCursorContext(context.Context) (map[string]uint64, error) {
 	return map[string]uint64{hex.EncodeToString(s.origin[:]): s.seq.Load() + 1}, nil
 }
 

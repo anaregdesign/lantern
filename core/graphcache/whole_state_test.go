@@ -263,7 +263,7 @@ func TestWholeStateInstallBindsColdReadsBeforeRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
-	if err := candidate.RestoreStagedStorage(ctx, rows, target, time.Now()); err != nil {
+	if err := candidate.restoreStagedTestGraph(ctx, rows, target, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	candidate.vertices.SetValueLoader(func(string, time.Time) (string, error) {
@@ -1011,7 +1011,7 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		t.Fatal(err)
 	}
 	candidate := NewGraphCacheWithStaging[string, string](0)
-	if err := candidate.RestoreStagedStorage(ctx, rows, target, expired.Add(time.Second)); err != nil {
+	if err := candidate.restoreStagedTestGraph(ctx, rows, target, expired.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	selectGeneration := func(g *graphstore.Generation, candidate *GraphCache[string, string]) {
@@ -1062,7 +1062,7 @@ func TestServingWholeStateKeepsDerivedBarrierUntilNormalizedSelection(t *testing
 		t.Fatal(err)
 	}
 	recovered := NewGraphCacheWithStaging[string, string](0)
-	if err := recovered.RestoreStagedStorage(ctx, rows, normalized, expired.Add(time.Second)); err != nil {
+	if err := recovered.restoreStagedTestGraph(ctx, rows, normalized, expired.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	deadline, _ := recovered.vertexTombstoneDeadlineLocked(liveD4.Key)
@@ -1320,7 +1320,7 @@ func TestDetachedStorageGenerationAdoptsItsMaterializedEdgeDeadlines(t *testing.
 		t.Fatal(err)
 	}
 	candidate := live.NewStorageSnapshotCandidate()
-	if err := candidate.RestoreStagedStorage(ctx, rows, target, at); err != nil {
+	if err := candidate.restoreStagedTestGraph(ctx, rows, target, at); err != nil {
 		t.Fatal(err)
 	}
 	stage, err := live.BeginRestoredStorageGenerationInstall(candidate, target)

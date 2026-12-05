@@ -44,9 +44,12 @@ func TestStoredTraversalAdmitsAdjacencyBeforeDecodingAndChargesOnce(t *testing.T
 	pair := graphstore.EdgeKey[string]{Tail: "tail\x00", Head: "head\x00\x00"}
 	long := strings.Repeat("x", 32)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
-		if err := rows.PutEdge(writer, gen, pair, graphstore.Edge{}); err != nil {
-			return err
-		}
+		return rows.PutEdge(writer, gen, pair, graphstore.Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Raw fixture edits exercise traversal admission on malformed physical keys.
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, writer *tarp.WriteBatch) error {
 		for i, edge := range []graphstore.EdgeKey[string]{{Tail: "invalid-out", Head: long}, {Tail: long, Head: "invalid-in"}} {
 			var keys edgeKeyFixture
 			if err := rows.PutEdge(&keys, gen, edge, graphstore.Edge{}); err != nil {

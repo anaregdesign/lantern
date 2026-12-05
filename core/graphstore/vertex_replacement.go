@@ -482,7 +482,7 @@ func (v GenerationRows) isolatedVertex(ctx context.Context, encodedKey []byte) (
 func (v GenerationRows) nonVertexGraphRecords(ctx context.Context, removalFloors map[string]struct{}) iter.Seq2[tarp.Entry, error] {
 	return v.snapshotGraphRecords(ctx, func(yield func(tarp.Entry, error) bool) {
 		for _, bounds := range v.nonVertexGraphBounds() {
-			for row, err := range v.snapshot.ScanRange(ctx, bounds.lower, bounds.upper) {
+			for row, err := range v.logicalGraphRange(ctx, bounds) {
 				if err == nil && len(removalFloors) != 0 {
 					if _, matched := removalFloors[string(row.Key)]; matched {
 						continue

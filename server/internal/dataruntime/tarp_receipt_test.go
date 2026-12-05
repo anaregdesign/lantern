@@ -154,9 +154,9 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	origins, err := s.CommittedOriginStates(ctx)
-	if err != nil || len(origins) != 1 || origins[0].LastSeq != 3 {
-		t.Fatalf("seeded Origin = %v/%v", origins, err)
+	origins := requireTarpPeerOriginFrontier(t, seed)
+	if len(origins) != 1 || origins[0].GetLastSeq() != 3 {
+		t.Fatalf("seeded Origin = %v", origins)
 	}
 	seedBytes := assertPublishedRelayStorageBytes(t, seed)
 	if err := seed.Close(); err != nil {
@@ -256,8 +256,8 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.CommittedOriginStates(ctx); err != nil || !slices.Equal(got, origins) {
-		t.Fatalf("admitted Origin changed across trim: %v/%v", got, err)
+	if got := requireTarpPeerOriginFrontier(t, rt); !slices.EqualFunc(got, origins, func(a, b *pb.OriginState) bool { return proto.Equal(a, b) }) {
+		t.Fatalf("admitted Origin changed across trim: %v", got)
 	}
 	if replay, err := s.Public().PutVertices(ctx, request); err != nil || !proto.Equal(replay, result) || s.LocalSeq(cfg.NodeID) != 3 {
 		t.Fatalf("original Receipt after lower-capacity reopen = %v/%v", replay, err)

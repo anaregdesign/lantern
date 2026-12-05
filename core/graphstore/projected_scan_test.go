@@ -398,7 +398,7 @@ func TestProjectedScanResumesEscapedKeysAndDistinctTailsOnPinnedCut(t *testing.T
 		break
 	}
 
-	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, out Writer) error {
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, out *tarp.WriteBatch) error {
 		prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
 		if err != nil {
 			return err
@@ -452,8 +452,13 @@ func TestProjectedEdgeHeadAdmissionPrecedesTupleDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	const tail = "tail\x00"
-	var malformedWidth int
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, out Writer) error {
+		return rows.PutEdge(out, gen, EdgeKey[string]{Tail: tail, Head: "a"}, Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var malformedWidth int
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, out *tarp.WriteBatch) error {
 		prefix, err := rows.vertexKey(gen, rowcodec.EdgeFamily, tail)
 		if err != nil {
 			return err
@@ -462,7 +467,7 @@ func TestProjectedEdgeHeadAdmissionPrecedesTupleDecode(t *testing.T) {
 		malformed := append(prefix, 'b')
 		malformedWidth = len(malformed)
 		out.Put(malformed, nil)
-		return rows.PutEdge(out, gen, EdgeKey[string]{Tail: tail, Head: "a"}, Edge{})
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +515,7 @@ func TestProjectedEdgeTailAdmissionPrecedesTupleDecode(t *testing.T) {
 	}
 	const tail = "tail"
 	var width int
-	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
 		prefix, err := rows.vertexKey(gen, rowcodec.EdgeFamily, tail)
 		if err != nil {
 			return err

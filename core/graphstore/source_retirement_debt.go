@@ -1,19 +1,22 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
 // sourceRetirementDebt describes exactly one inactive Source namespace.
-// The manifest names its generation, so reopen and cleanup only need one
-// descriptor even if the selected graph has already moved to another image.
+// The manifest locates the ledger in the generation that owns its scopes.
 type sourceRetirementDebt struct {
 	edge         rowcodec.EdgeTuple
 	incarnation  uint64
@@ -27,10 +30,6 @@ type sourceRetirementSample struct {
 	encodedBytes uint64
 }
 
-func (d sourceRetirementDebt) sample() sourceRetirementSample {
-	return sourceRetirementSample{pairs: d.pairs, encodedBytes: d.encodedBytes}
-}
-
 // Publish only acknowledged debt so a scrape can read both counts together.
 func (db *DB) setSourceRetirementSample(sample sourceRetirementSample) {
 	if sample.pairs == 0 {
@@ -40,63 +39,107 @@ func (db *DB) setSourceRetirementSample(sample sourceRetirementSample) {
 	db.sourceRetirementSample.Store(&sample)
 }
 
-const sourceRetirementFieldsBytes = 4 * 8
+const (
+	sourceRetirementFieldsBytes   = 3 * 8
+	sourceRetirementMaximumScopes = tarp.MaxStagedApplyEntries
+)
 
-func (d sourceRetirementDebt) encode() ([]byte, error) {
-	if d.edge.Header.Domain != rowcodec.GraphDomain || d.edge.Header.Family != rowcodec.EdgeFamily ||
-		d.edge.Header.Generation == 0 || d.incarnation == 0 || d.pairs == 0 || d.encodedBytes == 0 {
+type sourceRetirementLedger struct {
+	generation uint64
+	scopes     uint64
+	sourceRetirementSample
+}
+
+func (l sourceRetirementLedger) valid() bool {
+	return l.generation != 0 && l.scopes > 0 && l.scopes <= sourceRetirementMaximumScopes &&
+		l.pairs >= l.scopes && l.encodedBytes >= l.pairs
+}
+
+func (l sourceRetirementLedger) encode() []byte {
+	return encodeRetirementCounts(l.scopes, l.pairs, l.encodedBytes)
+}
+
+func encodeRetirementCounts(first, pairs, encodedBytes uint64) []byte {
+	row := binary.BigEndian.AppendUint64(make([]byte, 0, sourceRetirementFieldsBytes), first)
+	row = binary.BigEndian.AppendUint64(row, pairs)
+	return binary.BigEndian.AppendUint64(row, encodedBytes)
+}
+
+func decodeSourceRetirementLedger(raw []byte, generation uint64) (sourceRetirementLedger, error) {
+	if len(raw) != sourceRetirementFieldsBytes {
+		return sourceRetirementLedger{}, ErrInvalidManifest
+	}
+	ledger := sourceRetirementLedger{
+		generation: generation, scopes: binary.BigEndian.Uint64(raw),
+		sourceRetirementSample: sourceRetirementSample{pairs: binary.BigEndian.Uint64(raw[8:]), encodedBytes: binary.BigEndian.Uint64(raw[16:])},
+	}
+	if !ledger.valid() {
+		return sourceRetirementLedger{}, ErrInvalidManifest
+	}
+	return ledger, nil
+}
+
+func sourceRetirementPrefix(generation uint64) ([]byte, error) {
+	return rowcodec.FamilyPrefix(generation, rowcodec.SourceRetirementFamily)
+}
+
+// Descriptor keys have the same tuple order as both scoped Source families.
+func sourceRetirementScopeKey(edge rowcodec.EdgeTuple, incarnation uint64) ([]byte, error) {
+	if edge.Header.Domain != rowcodec.GraphDomain || edge.Header.Family != rowcodec.EdgeFamily ||
+		edge.Header.Generation == 0 || incarnation == 0 {
 		return nil, ErrInvalidManifest
 	}
-	key, err := rowcodec.EncodeEdgeKey(d.edge)
+	edge.Header.Family = rowcodec.SourceRetirementFamily
+	key, err := rowcodec.EncodeEdgeKey(edge)
 	if err != nil {
 		return nil, err
 	}
-	row := make([]byte, 0, sourceRetirementFieldsBytes+len(key))
-	row = binary.BigEndian.AppendUint64(row, d.incarnation)
-	row = binary.BigEndian.AppendUint64(row, d.lastOrdinal)
-	row = binary.BigEndian.AppendUint64(row, d.pairs)
-	row = binary.BigEndian.AppendUint64(row, d.encodedBytes)
-	return append(row, key...), nil
+	return binary.BigEndian.AppendUint64(key, incarnation), nil
 }
 
-func decodeSourceRetirementDebt(raw []byte, generation uint64) (sourceRetirementDebt, error) {
-	if len(raw) <= sourceRetirementFieldsBytes {
+func decodeSourceRetirementDebt(key, raw []byte, generation uint64) (sourceRetirementDebt, error) {
+	if len(key) <= 18 || len(raw) != sourceRetirementFieldsBytes {
 		return sourceRetirementDebt{}, ErrInvalidManifest
 	}
-	edge, err := rowcodec.EdgeTupleCodec.Decode(raw[sourceRetirementFieldsBytes:])
-	if err != nil || edge.Header != (rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: generation, Family: rowcodec.EdgeFamily}) {
+	edge, err := rowcodec.EdgeTupleCodec.Decode(key[:len(key)-8])
+	if err != nil || edge.Header != (rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: generation, Family: rowcodec.SourceRetirementFamily}) {
 		return sourceRetirementDebt{}, ErrInvalidManifest
 	}
+	edge.Header.Family = rowcodec.EdgeFamily
 	debt := sourceRetirementDebt{
-		edge: edge, incarnation: binary.BigEndian.Uint64(raw[:8]), lastOrdinal: binary.BigEndian.Uint64(raw[8:16]),
-		pairs: binary.BigEndian.Uint64(raw[16:24]), encodedBytes: binary.BigEndian.Uint64(raw[24:32]),
+		edge: edge, incarnation: binary.BigEndian.Uint64(key[len(key)-8:]), lastOrdinal: binary.BigEndian.Uint64(raw),
+		pairs: binary.BigEndian.Uint64(raw[8:]), encodedBytes: binary.BigEndian.Uint64(raw[16:]),
 	}
-	if debt.incarnation == 0 || debt.pairs == 0 || debt.encodedBytes == 0 {
+	if debt.incarnation == 0 || debt.pairs == 0 || debt.encodedBytes < debt.pairs {
 		return sourceRetirementDebt{}, ErrInvalidManifest
 	}
 	return debt, nil
 }
 
-func sourceRetirementKey(generation uint64) ([]byte, error) {
-	return rowcodec.FamilyPrefix(generation, rowcodec.SourceRetirementFamily)
+func (d sourceRetirementDebt) descriptor() (tarp.Entry, error) {
+	key, err := sourceRetirementScopeKey(d.edge, d.incarnation)
+	if err != nil || d.pairs == 0 || d.encodedBytes < d.pairs {
+		return tarp.Entry{}, ErrInvalidManifest
+	}
+	return tarp.Entry{Key: key, Value: encodeRetirementCounts(d.lastOrdinal, d.pairs, d.encodedBytes)}, nil
 }
 
-func readSourceRetirementDebt(ctx context.Context, snap *tarp.Snapshot, head manifest) (sourceRetirementDebt, error) {
+func readSourceRetirementLedger(ctx context.Context, snap *tarp.Snapshot, head manifest) (sourceRetirementLedger, error) {
 	if head.sourceRetirement != head.active {
-		activeKey, err := sourceRetirementKey(head.active)
+		activeKey, err := sourceRetirementPrefix(head.active)
 		if err != nil {
-			return sourceRetirementDebt{}, err
+			return sourceRetirementLedger{}, err
 		}
-		found, err := rowExists(ctx, snap, string(activeKey))
-		if err != nil {
-			return sourceRetirementDebt{}, err
-		}
-		if found {
-			return sourceRetirementDebt{}, fmt.Errorf("%w: active Source retirement lacks its manifest locator", ErrInvalidManifest)
+		lower, upper := tarp.PrefixRange(activeKey)
+		for _, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, retireDescriptorKeyAdmission) {
+			if err != nil {
+				return sourceRetirementLedger{}, err
+			}
+			return sourceRetirementLedger{}, fmt.Errorf("%w: active Source retirement lacks its manifest locator", ErrInvalidManifest)
 		}
 	}
 	if head.sourceRetirement == 0 {
-		return sourceRetirementDebt{}, nil
+		return sourceRetirementLedger{}, nil
 	}
 	_, err := snap.GetContextWithAdmission(ctx, generationMarker(head.sourceRetirement), func(width int64) error {
 		if width != 0 {
@@ -105,23 +148,315 @@ func readSourceRetirementDebt(ctx context.Context, snap *tarp.Snapshot, head man
 		return nil
 	})
 	if errors.Is(err, tarp.ErrNotFound) {
-		return sourceRetirementDebt{}, fmt.Errorf("%w: missing retired Source generation", ErrInvalidManifest)
+		return sourceRetirementLedger{}, fmt.Errorf("%w: missing retired Source generation", ErrInvalidManifest)
 	}
 	if err != nil {
-		return sourceRetirementDebt{}, err
+		return sourceRetirementLedger{}, err
 	}
-	key, err := sourceRetirementKey(head.sourceRetirement)
+	key, err := sourceRetirementPrefix(head.sourceRetirement)
 	if err != nil {
-		return sourceRetirementDebt{}, err
+		return sourceRetirementLedger{}, err
 	}
-	raw, err := snap.GetContext(ctx, key)
+	raw, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
 	if errors.Is(err, tarp.ErrNotFound) {
-		return sourceRetirementDebt{}, fmt.Errorf("%w: missing Source retirement descriptor", ErrInvalidManifest)
+		return sourceRetirementLedger{}, fmt.Errorf("%w: missing Source retirement ledger", ErrInvalidManifest)
 	}
 	if err != nil {
-		return sourceRetirementDebt{}, err
+		return sourceRetirementLedger{}, err
 	}
-	return decodeSourceRetirementDebt(raw, head.sourceRetirement)
+	return decodeSourceRetirementLedger(raw, head.sourceRetirement)
+}
+
+func retireDescriptorKeyAdmission(width int) error {
+	if width > maxRecordBytes {
+		return ErrInvalidManifest
+	}
+	return nil
+}
+
+func retirementRecordAdmission(width int64) error {
+	if width != sourceRetirementFieldsBytes {
+		return ErrInvalidManifest
+	}
+	return nil
+}
+
+// Both passes borrow the same pin and must stage the same debt. Only the
+// descriptors added by this writer are remembered. The existing ledger needs
+// one aggregate read and, for each new scope, one exact duplicate check.
+type sourceRetirementPreparation struct {
+	ctx      context.Context
+	snapshot *tarp.Snapshot
+	head     manifest
+	ledger   sourceRetirementLedger
+	loaded   bool
+	seen     map[sourceRetirementIdentity][sha256.Size]byte
+}
+
+type sourceRetirementIdentity struct {
+	edge        rowcodec.EdgeTuple
+	incarnation uint64
+}
+
+type sourceRetirementPostimage struct {
+	ledger sourceRetirementLedger
+	digest [sha256.Size]byte
+}
+
+func (p *sourceRetirementPreparation) sourceRetirementRoom() (uint64, error) {
+	if p.snapshot == nil {
+		return 0, nil
+	}
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if p.head.sourceRetirement != 0 && p.head.sourceRetirement != p.head.active {
+		return 0, nil
+	}
+	if !p.loaded {
+		ledger, err := readSourceRetirementLedger(p.ctx, p.snapshot, p.head)
+		if err != nil {
+			return 0, err
+		}
+		p.ledger, p.loaded = ledger, true
+	}
+	return sourceRetirementMaximumScopes - p.ledger.scopes, nil
+}
+
+func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (tarp.Entry, error) {
+	room, err := p.sourceRetirementRoom()
+	if err != nil {
+		return tarp.Entry{}, err
+	}
+	if room == 0 {
+		return tarp.Entry{}, ErrSourceRetirementPending
+	}
+	if debt.edge.Header.Generation != p.head.active {
+		return tarp.Entry{}, fmt.Errorf("%w: Source retirement belongs to another generation", ErrInvalidManifest)
+	}
+	row, err := debt.descriptor()
+	if err != nil {
+		return tarp.Entry{}, err
+	}
+	if _, err := rowSize(p.head.active, row.Key, row.Value); err != nil {
+		return tarp.Entry{}, err
+	}
+	if debt.pairs > math.MaxUint64-p.ledger.pairs || debt.encodedBytes > math.MaxUint64-p.ledger.encodedBytes {
+		return tarp.Entry{}, fmt.Errorf("%w: Source retirement counters overflow", ErrInvalidManifest)
+	}
+	identity := sourceRetirementIdentity{edge: debt.edge, incarnation: debt.incarnation}
+	if _, duplicate := p.seen[identity]; duplicate {
+		return tarp.Entry{}, fmt.Errorf("%w: Source retirement scope staged twice", ErrInvalidManifest)
+	}
+	if p.head.sourceRetirement != 0 {
+		_, err := p.snapshot.GetContextWithAdmission(p.ctx, row.Key, retirementRecordAdmission)
+		if err == nil {
+			return tarp.Entry{}, fmt.Errorf("%w: Source retirement scope already owned", ErrInvalidManifest)
+		}
+		if !errors.Is(err, tarp.ErrNotFound) {
+			return tarp.Entry{}, err
+		}
+	}
+	if p.seen == nil {
+		p.seen = make(map[sourceRetirementIdentity][sha256.Size]byte)
+	}
+	// Values have a fixed width, so the descriptor hash frames the full key.
+	digest := sha256.New()
+	digest.Write(row.Key)
+	digest.Write(row.Value)
+	var fingerprint [sha256.Size]byte
+	digest.Sum(fingerprint[:0])
+	p.seen[identity] = fingerprint
+	p.ledger.generation = p.head.active
+	p.ledger.scopes++
+	p.ledger.pairs += debt.pairs
+	p.ledger.encodedBytes += debt.encodedBytes
+	return row, nil
+}
+
+func (p *sourceRetirementPreparation) finalizeSourceRetirement() (tarp.Entry, sourceRetirementPostimage, error) {
+	if len(p.seen) == 0 {
+		return tarp.Entry{}, sourceRetirementPostimage{}, nil
+	}
+	key, err := sourceRetirementPrefix(p.ledger.generation)
+	if err != nil {
+		return tarp.Entry{}, sourceRetirementPostimage{}, err
+	}
+	// Compare the same set of descriptors even if preparation changes its
+	// traversal order. Sorting only fingerprints avoids another key arena.
+	fingerprints := make([][sha256.Size]byte, 0, len(p.seen))
+	for _, fingerprint := range p.seen {
+		fingerprints = append(fingerprints, fingerprint)
+	}
+	p.seen = nil
+	slices.SortFunc(fingerprints, func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
+	digest := sha256.New()
+	for _, fingerprint := range fingerprints {
+		digest.Write(fingerprint[:])
+	}
+	postimage := sourceRetirementPostimage{ledger: p.ledger}
+	digest.Sum(postimage.digest[:0])
+	return tarp.Entry{Key: key, Value: p.ledger.encode()}, postimage, nil
+}
+
+func rejectDirectSourceRetirementEdit(key []byte) error {
+	if len(key) >= 10 && key[0] == rowcodec.GraphDomain && key[9] == rowcodec.SourceRetirementFamily {
+		return fmt.Errorf("%w: Source retirement requires its typed writer", ErrInvalidManifest)
+	}
+	return nil
+}
+
+func (b *boundedUpdate) stageSourceRetirementDebt(debt sourceRetirementDebt) error {
+	if b.err == nil {
+		row, err := b.prepareDebt(debt)
+		b.err = err
+		if err == nil {
+			b.put(row.Key, row.Value)
+		}
+	}
+	return b.err
+}
+
+func (p *rowUpdate) stageSourceRetirementDebt(debt sourceRetirementDebt) error {
+	if p.err == nil {
+		row, err := p.prepareDebt(debt)
+		p.err = err
+		if err == nil {
+			p.setOwned(row.Key, row.Value, false)
+		}
+	}
+	return p.err
+}
+
+type sourceRetirementRecord struct {
+	tarp.Entry
+	debt sourceRetirementDebt
+}
+
+func (l sourceRetirementLedger) records(ctx context.Context, snap *tarp.Snapshot) iter.Seq2[sourceRetirementRecord, error] {
+	return func(yield func(sourceRetirementRecord, error) bool) {
+		if l.generation == 0 {
+			return
+		}
+		prefix, err := sourceRetirementPrefix(l.generation)
+		if err != nil {
+			yield(sourceRetirementRecord{}, err)
+			return
+		}
+		_, upper := tarp.PrefixRange(prefix)
+		remaining := l
+		for key, err := range snap.KeysRangeWithAdmission(ctx, append(prefix, 0), upper, retireDescriptorKeyAdmission) {
+			if err != nil {
+				yield(sourceRetirementRecord{}, err)
+				return
+			}
+			value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+			if err != nil {
+				yield(sourceRetirementRecord{}, err)
+				return
+			}
+			debt, err := decodeSourceRetirementDebt(key, value, l.generation)
+			if err != nil || remaining.scopes == 0 || debt.pairs > remaining.pairs || debt.encodedBytes > remaining.encodedBytes {
+				yield(sourceRetirementRecord{}, ErrInvalidManifest)
+				return
+			}
+			remaining.scopes--
+			remaining.pairs -= debt.pairs
+			remaining.encodedBytes -= debt.encodedBytes
+			if !yield(sourceRetirementRecord{Entry: tarp.Entry{Key: key, Value: value}, debt: debt}, nil) {
+				return
+			}
+		}
+		if remaining.scopes != 0 || remaining.pairs != 0 || remaining.encodedBytes != 0 {
+			yield(sourceRetirementRecord{}, fmt.Errorf("%w: Source retirement ledger does not match its descriptors", ErrInvalidManifest))
+		}
+	}
+}
+
+// visitRows verifies every descriptor's exact physical pairs and totals. A
+// physical witness includes the fixed ledger, then each descriptor and its
+// primary and ordered rows in descriptor order.
+func (l sourceRetirementLedger) visitRows(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
+	if l.generation == 0 {
+		return nil
+	}
+	if visit != nil {
+		key, err := sourceRetirementPrefix(l.generation)
+		if err != nil {
+			return err
+		}
+		visit(tarp.Entry{Key: key, Value: l.encode()})
+	}
+	for record, err := range l.records(ctx, snap) {
+		if err != nil {
+			return err
+		}
+		if visit != nil {
+			visit(record.Entry)
+		}
+		if err := record.debt.visitRows(ctx, snap, visit); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// ownsScope verifies a single detached scope without constructing a catalog.
+func (l sourceRetirementLedger) ownsScope(ctx context.Context, snap *tarp.Snapshot, edge rowcodec.EdgeTuple, incarnation uint64) (bool, error) {
+	if l.generation == 0 || edge.Header.Generation != l.generation {
+		return false, nil
+	}
+	key, err := sourceRetirementScopeKey(edge, incarnation)
+	if err != nil {
+		return false, err
+	}
+	value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = decodeSourceRetirementDebt(key, value, l.generation)
+	return err == nil, err
+}
+
+type retiredSourceFilter struct {
+	ledger sourceRetirementLedger
+	prefix []byte
+	owned  bool
+}
+
+// matchesSource borrows and remembers one exact Source scope. Raw hashing can
+// still visit every physical record before a logical comparison filters it.
+func (f *retiredSourceFilter) matchesSource(ctx context.Context, snap *tarp.Snapshot, family byte, key []byte) (bool, error) {
+	if f.ledger.generation == 0 {
+		return false, nil
+	}
+	suffix := rowcodec.SourceIdentitySize
+	if family == rowcodec.SourceOrderFamily {
+		suffix += rowcodec.HLCSize
+	}
+	if len(key) <= 18+suffix { // Includes the empty order-family marker.
+		return false, nil
+	}
+	prefix := key[:len(key)-suffix]
+	if bytes.Equal(prefix, f.prefix) {
+		return f.owned, nil
+	}
+	f.prefix = append(f.prefix[:0], prefix...)
+	f.owned = false
+	edge, err := rowcodec.EdgeTupleCodec.Decode(prefix[:len(prefix)-8])
+	if err != nil { // The caller still validates any unmatched physical row.
+		return false, nil
+	}
+	edge.Header.Family = rowcodec.EdgeFamily
+	incarnation := binary.BigEndian.Uint64(prefix[len(prefix)-8:])
+	if incarnation == 0 {
+		return false, nil
+	}
+	f.owned, err = f.ledger.ownsScope(ctx, snap, edge, incarnation)
+	return f.owned, err
 }
 
 type retiredSourcePair struct {

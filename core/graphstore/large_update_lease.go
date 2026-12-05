@@ -81,6 +81,11 @@ func (c *rowRunCharge) note(key, value []byte) {
 		return
 	}
 	family := key[rowRunKeyHeaderBytes-1]
+	if family == rowcodec.EdgeFamily || family == rowcodec.SourceFamily {
+		// A final Source edit can require one corrected owner header. Its
+		// key is no larger than the primary key that selected the scope.
+		c.add(1, n, scopedEdgeValueBytes)
+	}
 	if id, floor := floorRevisionIndex(family); floor {
 		c.floors[id] = true
 		if family != byte(EdgeBarrier) {

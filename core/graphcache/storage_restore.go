@@ -278,16 +278,6 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	return nil
 }
 
-// RestoreStagedStorage builds a cold candidate using only the unpublished
-// generation's exact row cut. The caller keeps the candidate private and
-// installs it with WholeStateInstall after publishing that generation.
-// Unlike startup recovery, this operation never reclaims the active rows.
-func (c *GraphCache[S, T]) RestoreStagedStorage(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time) error {
-	return c.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
-		return c.restoreStorageLocked(ctx, recovery, now, restoreStorageDefault)
-	})
-}
-
 // PrepareReceiptStorageSnapshotCandidate restores native rows at their fixed
 // application sample using the receiver's storage policy. A zero sample
 // denotes a materialized archive: export it at one sample and retain the dense

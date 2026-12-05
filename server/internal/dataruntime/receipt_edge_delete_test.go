@@ -1771,18 +1771,22 @@ func TestEdgeDeleteReceiptFollowerConvergesAndRecoversAboveCausalLimit(t *testin
 
 func TestStoredEdgeDeleteReceiptSurvivesInterruptedPublication(t *testing.T) {
 	t.Run("ordered duplicate slots", func(t *testing.T) {
-		checkStoredEdgeDeleteReceiptInterruption(t, false)
+		checkStoredEdgeDeleteReceiptInterruption(t, 0)
 	})
 	t.Run("certified singleton with deferred Sources", func(t *testing.T) {
-		checkStoredEdgeDeleteReceiptInterruption(t, true)
+		checkStoredEdgeDeleteReceiptInterruption(t, 1)
+	})
+	t.Run("certified batch with deferred Sources", func(t *testing.T) {
+		checkStoredEdgeDeleteReceiptInterruption(t, 2)
 	})
 }
 
-func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferred bool) {
+func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferredEdges int) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	config := durableRuntimeTestConfig(dir)
+	deferred := deferredEdges != 0
 	if deferred {
 		config.NamespaceFormat = keyspace.Version
 		config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
@@ -1793,22 +1797,31 @@ func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferred bool) {
 	}
 	config.BaselineCodec = &receiptBaselineTestCodec{}
 	runtime, executor := openTarpReceiptTestRuntime(t, dir, config, true)
-	key := &pb.EdgeKey{Tail: "tail", Head: "head"}
-	if _, err := executor.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}}); err != nil {
+	pairs := []*pb.EdgeKey{{Tail: "tail", Head: "head"}}
+	if deferredEdges == 2 {
+		pairs = append(pairs, &pb.EdgeKey{Tail: "other-tail", Head: "other-head"})
+	}
+	put := &pb.PutEdgesRequest{}
+	for _, pair := range pairs {
+		put.Edges = append(put.Edges, &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 3})
+	}
+	if _, err := executor.Public().PutEdges(ctx, put); err != nil {
 		t.Fatal(err)
 	}
-	keys, wantExisted := []*pb.EdgeKey{key, key}, []bool{true, false}
+	keys, wantExisted := []*pb.EdgeKey{pairs[0], pairs[0]}, []bool{true, false}
 	var previous *graphstore.ReadView
-	var selectedKey graphstore.EdgeKey[string]
+	var selectedKeys []graphstore.EdgeKey[string]
 	var priorID graphstore.SourceID
 	var retired uint64
 	if deferred {
 		const adds = 130
 		req := &pb.AddEdgesRequest{}
-		for i := 1; i <= adds; i++ {
-			req.Edges = append(req.Edges, &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 1})
-			id := graphcache.ContribID{byte(i)}
-			req.ContribIds = append(req.ContribIds, id[:])
+		for index, pair := range pairs {
+			for i := 1; i <= adds; i++ {
+				req.Edges = append(req.Edges, &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 1})
+				id := graphcache.ContribID{byte(i), byte(index)}
+				req.ContribIds = append(req.ContribIds, id[:])
+			}
 		}
 		if _, err := executor.Public().AddEdges(ctx, req); err != nil {
 			t.Fatal(err)
@@ -1826,10 +1839,14 @@ func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferred bool) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = previous.Close() })
-		selectedKey = graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + key.Tail, Head: keyspace.DataPrefix + key.Head}
+		keys = pairs
+		wantExisted = make([]bool, len(pairs))
+		for index, pair := range pairs {
+			selectedKeys = append(selectedKeys, graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + pair.Tail, Head: keyspace.DataPrefix + pair.Head})
+			wantExisted[index] = true
+		}
 		priorID.ContribID = graphcache.ContribID{adds}
-		retired = adds + 1
-		keys, wantExisted = keys[:1], wantExisted[:1]
+		retired = uint64((adds + 1) * len(pairs))
 	}
 	request := &pb.DeleteEdgesRequest{Edges: keys, ReceiptContext: publicReceiptContext(t, runtime, 0x65, len(keys))}
 	// Keep the real Tarp WAL and interrupt only its in-memory ring publication.
@@ -1862,8 +1879,11 @@ func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferred bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if source, found, err := rows.GetSelectedSource(ctx, previous, selectedKey, priorID); err != nil || !found || source.Weight != 1 {
-			t.Fatalf("interrupted commit lost the prior selected Source: %+v/%t/%v", source, found, err)
+		for index, key := range selectedKeys {
+			priorID.ContribID[1] = byte(index)
+			if source, found, err := rows.GetSelectedSource(ctx, previous, key, priorID); err != nil || !found || source.Weight != 1 {
+				t.Fatalf("interrupted commit lost the prior selected Source for %+v: %+v/%t/%v", key, source, found, err)
+			}
 		}
 		if err := previous.Close(); err != nil {
 			t.Fatal(err)
@@ -1880,11 +1900,13 @@ func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferred bool) {
 	} else {
 		runtime, executor = openTarpReceiptTestRuntime(t, dir, config, false)
 	}
-	if _, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head}); connect.CodeOf(err) != connect.CodeNotFound {
-		t.Fatalf("recovery did not preserve Edge absence: %v", err)
+	for _, pair := range pairs {
+		if _, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: pair.Tail, Head: pair.Head}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("recovery did not preserve Edge absence for %v: %v", pair, err)
+		}
 	}
 	replay, err := executor.Public().DeleteEdges(ctx, request)
-	if err != nil || replay.GetDeleted() != 1 || !reflect.DeepEqual(replay.GetExisted(), wantExisted) {
+	if err != nil || replay.GetDeleted() != int32(len(pairs)) || !reflect.DeepEqual(replay.GetExisted(), wantExisted) {
 		t.Fatalf("recovered original Delete result = %v, %v", replay, err)
 	}
 	if got, _ := runtime.log.LastSeq(); got != tip+1 {
