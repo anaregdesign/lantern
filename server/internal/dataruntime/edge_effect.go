@@ -203,7 +203,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	var refused *mutationlog.DefiniteWALAbort
 	if disposition != publicationNotApplied || !errors.As(err, &refused) ||
 		errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) ||
-		errors.Is(err, graphstore.ErrRowRunScratchBudget) || diskSearchWriteRejection(err) != nil {
+		stagedStorageCapacityRefusal(err) || diskSearchWriteRejection(err) != nil {
 		return nil, nil, rpcErr
 	}
 	graphOnly := !s.runtime.ReceiptsEnabled()

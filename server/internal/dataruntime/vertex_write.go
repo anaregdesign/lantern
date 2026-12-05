@@ -786,7 +786,7 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		if errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) {
 			return connect.NewError(connect.CodeUnavailable, err)
 		}
-		if errors.Is(err, graphstore.ErrRowRunScratchBudget) {
+		if stagedStorageCapacityRefusal(err) {
 			return publicationRPCError(err, disposition)
 		}
 		if writer.search.required && !writer.search.approved {

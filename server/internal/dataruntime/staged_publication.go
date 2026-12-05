@@ -395,7 +395,11 @@ func canRetainStagedGraphWAL(disposition publicationDisposition, err error) bool
 	var definite *mutationlog.DefiniteWALAbort
 	return disposition == publicationNotApplied && errors.As(err, &definite) &&
 		!errors.Is(err, graphcache.ErrStoredVertexWriterPreimage) && !errors.Is(err, graphcache.ErrStoredEdgeResetPreimage) &&
-		!errors.Is(err, graphstore.ErrRowRunScratchBudget) && !errors.Is(err, tarp.ErrTooLarge) && diskSearchWriteRejection(err) == nil
+		!stagedStorageCapacityRefusal(err) && !errors.Is(err, tarp.ErrTooLarge) && diskSearchWriteRejection(err) == nil
+}
+
+func stagedStorageCapacityRefusal(err error) bool {
+	return errors.Is(err, graphstore.ErrRowRunScratchBudget) || errors.Is(err, tarp.ErrNoSpace)
 }
 
 var errMutationOriginGap = errors.New("mutation origin is not contiguous")
@@ -411,7 +415,7 @@ func publicationRPCError(err error, disposition publicationDisposition) error {
 		if rejection := diskSearchWriteRejection(err); rejection != nil {
 			return rejection
 		}
-		if errors.Is(err, mutationlog.ErrSeqExhausted) || errors.Is(err, graphstore.ErrRowRunScratchBudget) ||
+		if errors.Is(err, mutationlog.ErrSeqExhausted) || stagedStorageCapacityRefusal(err) ||
 			errors.Is(err, errReceiptEdgeDeleteWALCapacity) ||
 			errors.Is(err, errReceiptEdgeContributionDeleteWALCapacity) {
 			return connect.NewError(connect.CodeResourceExhausted, err)

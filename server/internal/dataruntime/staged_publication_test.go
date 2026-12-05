@@ -23,6 +23,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1249,5 +1250,69 @@ func TestStagedOrdinaryPublicationRefusesVolumeBeforeAcceptance(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStagedPublicationKeepsOriginalAcrossPhysicalSpaceRefusal(t *testing.T) {
+	ctx := t.Context()
+	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	executor := rt.Executor()
+	public := executor.Public()
+	primary := rt.tarp.stage
+	failure := tarp.ErrNoSpace
+	rt.tarp.stage = func(ctx context.Context, generation uint64, snap *tarp.Snapshot, writer graphstore.Writer,
+		keys graphcache.StorageKeys[string], rows graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if failure != nil {
+			return &tarp.OpError{Operation: "test staged publication", Outcome: tarp.NotApplied, Err: failure}
+		}
+		return primary(ctx, generation, snap, writer, keys, rows)
+	}
+	defer func() { rt.tarp.stage = primary }()
+	put := func(key string) error {
+		_, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: key, Value: &pb.Vertex_String_{String_: key},
+		}})
+		return err
+	}
+	db := rt.GraphStore()
+	revision := db.CommittedRevision()
+	if err := put("refused"); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, tarp.ErrNoSpace) ||
+		executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || db.CommittedRevision() != revision {
+		t.Fatalf("fresh physical refusal changed publication state: %v", err)
+	}
+
+	failure = errors.New("retain this definitely rejected Original for repair")
+	if err := put("original"); connect.CodeOf(err) != connect.CodeUnavailable || executor.pendingLocalMutation == nil {
+		t.Fatalf("expected an exact Original for repair: %v", err)
+	}
+	original := executor.pendingLocalMutation
+	failure = tarp.ErrNoSpace
+	if err := put("later"); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, tarp.ErrNoSpace) ||
+		executor.pendingLocalMutation != original || executor.publicationFaultCount != 1 || db.CommittedRevision() != revision {
+		t.Fatalf("physical refusal abandoned an already owned Original: %v", err)
+	}
+
+	failure = nil
+	if err := put("later"); err != nil {
+		t.Fatal(err)
+	}
+	if entries := mustRetainedPayloads(t, rt.log); len(entries) != 2 ||
+		!proto.Equal(entries[0].Op.(*graphPutEffectEnvelope).GraphMutation(), original.mutation) ||
+		executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 {
+		t.Fatal("the Original and the later operation did not settle in order")
+	}
+	refused, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "refused"})
+	if connect.CodeOf(err) != connect.CodeNotFound || refused != nil {
+		t.Fatalf("operation refused before acceptance became visible: %v, %v", refused, err)
+	}
+}
+
+func TestStagedStorageSpaceFailureKeepsAmbiguousOutcome(t *testing.T) {
+	err := fmt.Errorf("%w: %w", mutationlog.ErrWALIndeterminate, tarp.ErrNoSpace)
+	disposition := classifyPublication(err)
+	if !disposition.requiresRecovery() || connect.CodeOf(publicationRPCError(err, disposition)) != connect.CodeUnavailable ||
+		canRetainStagedGraphWAL(disposition, err) {
+		t.Fatal("physical space failure hid an indeterminate outcome")
 	}
 }
