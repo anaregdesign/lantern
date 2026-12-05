@@ -783,20 +783,12 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 			write := rt.tarp.stage
 			t.Cleanup(func() { rt.tarp.stage = write })
 			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse staged GraphOnly Reset")}
-			var accepted graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 			calls := 0
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
 				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 			) error {
-				if calls == 0 || remote == nil {
-					if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
-						t.Fatalf("initial GraphOnly PutEdge writer = %T, want staged Reset", writer)
-					}
-				} else {
-					owners, ok := writer.(graphcache.StoredEdgeResetBatch[string, *pb.Vertex])
-					if !ok || !slices.Equal(owners, accepted) {
-						t.Fatalf("repair changed its original Reset scope: %T", writer)
-					}
+				if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
+					t.Fatalf("clean GraphOnly PutEdge writer = %T, want staged Reset", writer)
 				}
 				if err := write(ctx, gen, snap, w, keys, writer); err != nil {
 					return err
@@ -820,39 +812,33 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectLive}, {Index: 1, Kind: graphPutEffectBarrier}}
-			var effect *graphPutEffectEnvelope
+			if service.pendingLocalMutation != nil || service.publicationFaultCount != 0 || rt.graph.ResidentEdgeCount() != 0 {
+				t.Fatal("definitely refused Reset left an applied owner")
+			}
+			for _, check := range []struct {
+				head   string
+				weight float32
+			}{{live, 6}, {terminal, 3}} {
+				if got, err := api.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: check.head}); err != nil || got.GetEdge().GetWeight() != check.weight {
+					t.Fatalf("refused Reset changed %q: %v/%v", check.head, got, err)
+				}
+			}
 			if remote == nil {
-				if service.pendingLocalMutation != nil || service.publicationFaultCount != 0 || rt.graph.ResidentEdgeCount() != 0 {
-					t.Fatal("definitely refused local Reset left an applied owner")
-				}
-				for _, check := range []struct {
-					head   string
-					weight float32
-				}{{live, 6}, {terminal, 3}} {
-					if got, err := api.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: check.head}); err != nil || got.GetEdge().GetWeight() != check.weight {
-						t.Fatalf("refused Reset changed %q: %v/%v", check.head, got, err)
-					}
-				}
 				response, retryErr := api.PutEdges(ctx, request)
 				err = retryErr
 				if err == nil && !slices.Equal(response.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_EXPIRED}) {
 					t.Fatalf("local retry returned different outcomes: %v", response)
 				}
-				entries := mustRetainedPayloads(t, rt.log)
-				effect, _ = entries[len(entries)-1].Op.(*graphPutEffectEnvelope)
 			} else {
 				pending := service.pendingMutations[origin][priorSeq+1]
-				if pending == nil || !pending.applied || !pending.faulted {
-					t.Fatal("definite refusal did not retain the peer Reset")
+				if pending == nil || pending.applied || pending.faulted || pending.walOp != nil || !proto.Equal(pending.mutation, remote) {
+					t.Fatalf("refused Reset changed the sender Original: %+v", pending)
 				}
-				effect, _ = pending.walOp.(*graphPutEffectEnvelope)
-				if effect == nil || len(effect.ownedReset) != 2 {
-					t.Fatalf("retained Put evidence = %+v", pending)
-				}
-				accepted = effect.ownedReset
 				err = service.ApplyMutation(ctx, remote)
 			}
-			if effect == nil || !slices.Equal(effect.Accepted, want) {
+			selectedEntries := mustRetainedPayloads(t, rt.log)
+			effect, _ := selectedEntries[len(selectedEntries)-1].Op.(*graphPutEffectEnvelope)
+			if effect == nil || !slices.Equal(effect.Accepted, want) || remote != nil && !proto.Equal(effect.GraphMutation(), remote) {
 				t.Fatalf("exact Reset evidence = %+v", effect)
 			}
 			rawEffect, encodeErr := encodeRelayRecord(effect, 0)
@@ -908,6 +894,10 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 			if remote == nil {
 				return
 			}
+			if err := recovered.ApplyMutation(ctx, remote); err != nil {
+				t.Fatalf("reopened replay of selected Original: %v", err)
+			}
+			checkSelected(reopened, recovered)
 			staleOrigin := hlc.NodeID{0x76}
 			stale := &pb.Mutation{Origin: staleOrigin[:], Seq: 1, Hlc: newHLC(remote.GetHlc().GetWallNs()-1, staleOrigin), NamespaceFormat: keyspace.Version,
 				Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{

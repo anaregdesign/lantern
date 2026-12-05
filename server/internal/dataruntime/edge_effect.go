@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -424,6 +425,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	if graph == nil {
 		return "", nil
 	}
+	retainAfterRefusal := overPending || s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
 	m := pending.mutation
 	name, items, err := replicatedEdgePutItems(m.GetOp())
 	if err != nil || len(items) == 0 {
@@ -464,7 +466,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 	}
-	if retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp, true); err != nil {
+	if retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp, retainAfterRefusal); err != nil {
 		if retained != nil {
 			effect.ownedReset = retained
 			s.retainReplicatedEdgeReset(pending, name, effect, err)
