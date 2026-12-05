@@ -22,12 +22,14 @@ type EdgeSourceRetirementCursor[K comparable] struct {
 	rows                 any
 	generation, revision uint64
 	entry                EdgeEntry[K]
+	selected             selectedSourceHeader
 	at, latestElapsed    time.Time
 	after                [sourceRetirementOrderSuffix]byte
 	hasAfter             bool
 	coverage             bool
 	complete             bool
 	ordered, primary     int
+	encodedBytes         uint64
 	live                 graph.EdgeSummary
 }
 
@@ -40,6 +42,13 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 	if err := ctx.Err(); err != nil {
 		return false, false, err
 	}
+	selected, err := r.edgeSourceScopeOnCut(ctx, view.Snapshot, view.Generation, entry.Key)
+	if err != nil {
+		return false, false, err
+	}
+	if !selected.found || selected.header.edge != entry.Edge {
+		return false, false, ErrGenerationChanged
+	}
 	if cursor.db == nil {
 		ready, err := hasSourceOrder(view.Snapshot, view.Generation)
 		if err != nil {
@@ -50,10 +59,10 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 		}
 		*cursor = EdgeSourceRetirementCursor[K]{
 			db: view.Database(), rows: r, generation: view.Generation, revision: view.Revision,
-			entry: entry, at: at,
+			entry: entry, selected: selected.header, at: at,
 		}
 	} else if cursor.db != view.Database() || cursor.rows != r || cursor.generation != view.Generation ||
-		cursor.revision != view.Revision || cursor.entry != entry || !cursor.at.Equal(at) {
+		cursor.revision != view.Revision || cursor.entry != entry || cursor.selected != selected.header || !cursor.at.Equal(at) {
 		return false, false, ErrGenerationChanged
 	}
 
@@ -61,7 +70,7 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 	if cursor.coverage {
 		family, suffixBytes = rowcodec.SourceFamily, rowcodec.SourceIdentitySize
 	}
-	prefix, err := r.edgeKey(view.Generation, family, entry.Key)
+	prefix, err := selected.prefix(family)
 	if err != nil {
 		return false, false, err
 	}
@@ -112,6 +121,11 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 			if fold.live.Explicit {
 				return false, false, nil
 			}
+			size := uint64(len(key)) + uint64(len(primary)+rowcodec.SourceIdentitySize+sourceSize)
+			if size > math.MaxUint64-cursor.encodedBytes {
+				return false, false, fmt.Errorf("%w: Source retirement bytes exceed the accounting range", ErrInvalidRow)
+			}
+			cursor.encodedBytes += size
 			cursor.ordered++
 			cursor.live = fold.live
 		}
@@ -136,11 +150,15 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 	return true, false, nil
 }
 
-// StageProvenEdgeSourceRetirement stages all Source removals if a completed
-// proof covers this exact writer cut and application time. The caller holds
-// the GraphStore writer gate and still owns the header and floor effects.
-// A false result without error leaves the writer untouched and requires its
-// ordinary check.
+type sourceRetirementWriter interface {
+	activeSourceWriter
+	stageSourceRetirementGeneration(uint64) error
+}
+
+// StageProvenEdgeSourceRetirement stages a durable Source debt for the exact
+// proved cut. The caller removes the Edge header and stages its topology and
+// floor effects in this same commit. A busy slot or stale proof defers this
+// retirement without touching the current writer.
 func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	ctx context.Context, db *DB, snap *tarp.Snapshot, b Writer, gen uint64,
 	entry EdgeEntry[K], at time.Time, proof *EdgeSourceRetirementCursor[K],
@@ -154,12 +172,40 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 		return false, nil
 	}
 	cut, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
-	if err != nil || cut.active != gen || cut.revision != proof.revision {
+	if err != nil || cut.active != gen || cut.revision != proof.revision || cut.sourceRetirement != 0 {
 		return false, err
 	}
-	if err := r.DeleteSources(ctx, snap, b, gen, entry.Key); err != nil {
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, entry.Key)
+	if err != nil || !selected.found || selected.header != proof.selected || selected.header.incarnation == 0 {
 		return false, err
 	}
+	if proof.ordered == 0 {
+		return true, nil
+	}
+	writer, ok := b.(sourceRetirementWriter)
+	if !ok {
+		return false, fmt.Errorf("%w: Source retirement requires its selected writer", ErrInvalidManifest)
+	}
+	ownerDB, ownerSnap, ownerGen := writer.sourceWriteCut()
+	if ownerDB != db || ownerSnap != snap || ownerGen != gen {
+		return false, ErrGenerationChanged
+	}
+	debt := sourceRetirementDebt{
+		edge: selected.pair, incarnation: selected.header.incarnation, lastOrdinal: entry.Edge.LastOrdinal,
+		pairs: uint64(proof.ordered), encodedBytes: proof.encodedBytes,
+	}
+	key, err := sourceRetirementKey(gen)
+	if err != nil {
+		return false, err
+	}
+	value, err := debt.encode()
+	if err != nil {
+		return false, err
+	}
+	if err := writer.stageSourceRetirementGeneration(gen); err != nil {
+		return false, err
+	}
+	writer.Put(key, value)
 	return true, nil
 }
 

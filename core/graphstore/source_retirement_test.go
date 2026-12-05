@@ -270,45 +270,95 @@ func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertStage := func(proof *EdgeSourceRetirementCursor[string], sample time.Time, want int) {
+	rollback := errors.New("leave positive writer proof uncommitted")
+	assertStage := func(proof *EdgeSourceRetirementCursor[string], sample time.Time, want bool) {
 		t.Helper()
-		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, _ Writer) error {
-			var staged tarp.WriteBatch
-			reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, &staged, gen, entry, sample, proof)
-			if err != nil || reused != (want != 0) || staged.Len() != want {
-				t.Fatalf("proof at %s = %t/%d/%v, want %d staged deletes", sample, reused, staged.Len(), err, want)
+		err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+			reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, w, gen, entry, sample, proof)
+			if err != nil || reused != want {
+				t.Fatalf("proof at %s = %t/%v, want %t", sample, reused, err, want)
 			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
+			return rollback
+		})
+		if err != rollback || db.head.sourceRetirement != 0 {
+			t.Fatalf("probe changed the selected retirement slot: %v", err)
 		}
 	}
-	assertStage(&partial, at, 0)
-	assertStage(&complete, lower.Add(-time.Nanosecond), 0)
-	assertStage(&complete, lower, 6)
-	assertStage(&complete, upper.Add(-time.Nanosecond), 6)
-	assertStage(&complete, upper, 0)
-	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, _ Writer) error {
-		var staged tarp.WriteBatch
-		reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, previous.Snapshot, &staged, gen, entry, at, &complete)
-		if err != nil || reused || staged.Len() != 0 {
-			t.Fatalf("current proof accepted a superseded writer snapshot: %t/%d/%v", reused, staged.Len(), err)
+	assertStage(&partial, at, false)
+	assertStage(&complete, lower.Add(-time.Nanosecond), false)
+	assertStage(&complete, lower, true)
+	assertStage(&complete, upper.Add(-time.Nanosecond), true)
+	assertStage(&complete, upper, false)
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, previous.Snapshot, w, gen, entry, at, &complete)
+		if err != nil || reused {
+			t.Fatalf("current proof accepted a superseded writer snapshot: %t/%v", reused, err)
 		}
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		reused, err = rows.StageProvenEdgeSourceRetirement(canceled, db, snap, &staged, gen, entry, at, &complete)
-		if !errors.Is(err, context.Canceled) || reused || staged.Len() != 0 {
-			t.Fatalf("canceled writer used retirement proof: %t/%d/%v", reused, staged.Len(), err)
+		reused, err = rows.StageProvenEdgeSourceRetirement(canceled, db, snap, w, gen, entry, at, &complete)
+		if !errors.Is(err, context.Canceled) || reused {
+			t.Fatalf("canceled writer used retirement proof: %t/%v", reused, err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+	firstID := SourceID{Ordinal: 1}
+	original := &Source{Weight: 1, Expiration: upper}
+	changed := &Source{Weight: 2, Expiration: upper}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
-		return rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1},
-			&Source{Weight: 1, Expiration: upper}, &Source{Weight: 2, Expiration: upper})
+		return rows.ReplaceSource(w, gen, key, firstID, original, changed)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertStage(&complete, at, 0)
+	assertStage(&complete, at, false)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.ReplaceSource(w, gen, key, firstID, changed, original)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = before.Close() })
+	var proof EdgeSourceRetirementCursor[string]
+	for {
+		reclaimable, more, err := rows.ScanEdgeSourceRetirementPage(ctx, before, entry, at, &proof)
+		if err != nil || !more && !reclaimable {
+			t.Fatalf("fresh proof = %t/%t/%v", reclaimable, more, err)
+		}
+		if !more {
+			break
+		}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		selected, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, w, gen, entry, at, &proof)
+		if err != nil || !selected {
+			t.Fatalf("fresh writer did not stage retirement debt: %t/%v", selected, err)
+		}
+		_, err = rows.StageEdgeRetirement(ctx, snap, w, gen, key, entry.Edge)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := rows.GetSource(before.Snapshot, before.Generation, key, firstID); err != nil || !found {
+		t.Fatalf("old read Cut lost the retired Source: %t/%v", found, err)
+	}
+	if err := db.WithReadView(func(current *ReadView) error {
+		debt, err := readSourceRetirementDebt(ctx, current.Snapshot, db.head)
+		if err != nil || debt.pairs != 3 || debt.encodedBytes != proof.encodedBytes {
+			t.Fatalf("retirement and Edge selector did not commit together: %+v/%v", debt, err)
+		}
+		if err := debt.visitRows(ctx, current.Snapshot, nil); err != nil {
+			return err
+		}
+		if _, found, err := rows.GetSource(current.Snapshot, current.Generation, key, firstID); err != nil || found {
+			t.Fatalf("new read cut still selects retired Source: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

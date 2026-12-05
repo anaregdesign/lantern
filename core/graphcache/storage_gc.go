@@ -800,9 +800,13 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 			if err != nil {
 				return err
 			}
-			if reused {
-				reason = structuralEdgeZero
+			if !reused {
+				// A large bucket must be re-proved on a later turn. Neither
+				// clock drift nor a busy retirement slot expands writer work.
+				reason = structuralEdgeDeferred
+				return nil
 			}
+			reason = structuralEdgeZero
 		}
 		if reason == structuralEdgeLive {
 			reason, err = c.storedStructuralReason(ctx, snap, gen, entry, now, c.retainDanglingEdgeHistory, ownsSettledGraph, b)

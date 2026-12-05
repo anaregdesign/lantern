@@ -529,7 +529,7 @@ func EdgeRetirementBarrier(barrier, watermark hlc.Timestamp) hlc.Timestamp {
 }
 
 // StageEdgeRetirement checks and removes the named header on the writer
-// snapshot. The caller owns Source absence or has staged all Source deletions.
+// snapshot. The caller owns Source absence, exact deletions or retirement debt.
 // The retained D4 deadline companion is verified on a certified cut.
 func (r *Rows[K, V]) StageEdgeRetirement(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, key EdgeKey[K], edge Edge) (EdgeExpiry[K], error) {
 	header, found, err := r.GetEdge(snap, gen, key)
