@@ -157,6 +157,107 @@ func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
 	}
 }
 
+func TestDiscoverEdgeExpiryAdmitsSelectedSourceScope(t *testing.T) {
+	ctx, node := t.Context(), hlc.NodeID{1}
+	db, err := Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := EdgeKey[string]{Tail: "a\x00", Head: strings.Repeat("\x00", 72<<10)}
+	second := EdgeKey[string]{Tail: "b\x00", Head: strings.Repeat("\x00", 136<<10)}
+	gen := db.head.active
+	firstKey, firstIncoming, err := rows.edgeKeys(gen, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey, secondIncoming, err := rows.edgeKeys(gen, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := rows.edgeTuple(gen, rowcodec.EdgeFamily, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstEdge := Edge{HLC: hlc.Timestamp{WallNs: 2, NodeID: node}}
+	secondEdge := Edge{HLC: hlc.Timestamp{WallNs: 3, NodeID: node}}
+	debt := sourceRetirementDebt{edge: pair, incarnation: 1, lastOrdinal: 1, pairs: 1}
+	var batch tarp.WriteBatch
+	retired, _, _ := stageRetiredSourceFixture(t, &batch, &debt, node)
+	putSourceRetirementFixture(t, &batch, gen, debt)
+	batch.Put(firstKey, encodeEdge(firstEdge))
+	batch.Put(firstIncoming, nil)
+	batch.Put(secondKey, encodeScopedEdge(selectedSourceHeader{edge: secondEdge, incarnation: 2, revision: 2}))
+	batch.Put(secondIncoming, nil)
+	next := db.head
+	next.sourceRetirement = gen
+	if err := next.advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.commit(next, &batch); err != nil {
+		t.Fatal(err)
+	}
+
+	at := time.Unix(7000, 0).UTC()
+	start := ExpiryCursor{generation: gen, family: 2}
+	if err := db.WithReadView(func(pin *ReadView) error {
+		plan, err := rows.DiscoverExpiryChunk(ctx, db, at, start)
+		if err != nil || plan.ScannedEdges() != 1 || len(plan.rows) != 1 ||
+			!bytes.Equal(plan.next.after, firstKey) || plan.Next().after != nil || db.CommittedRevision() != next.revision {
+			t.Fatalf("the second Source scope should wait for its own page: scanned=%d, candidates=%d, err=%v",
+				plan.ScannedEdges(), len(plan.rows), err)
+		}
+		cursor, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan)
+		if err != nil || len(effects.Edges) != 1 || effects.Edges[0].Key != first || !bytes.Equal(cursor.after, firstKey) {
+			t.Fatalf("commit first Edge page: %d effects, %v", len(effects.Edges), err)
+		}
+		plan, err = rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+		if err != nil || plan.ScannedEdges() != 1 || len(plan.rows) != 1 ||
+			!bytes.Equal(plan.next.after, secondKey) || !bytes.Equal(plan.Next().after, firstKey) {
+			t.Fatalf("the wide selected scope must progress without its retired Source: scanned=%d, candidates=%d, err=%v",
+				plan.ScannedEdges(), len(plan.rows), err)
+		}
+		refusal := errors.New("reject second expiry page")
+		retry, refused, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, at, plan, TombstoneWitnesses{},
+			func(uint64, *tarp.Snapshot, ExpiryEffects[string]) error { return refusal })
+		if !errors.Is(err, refusal) || len(refused.Edges) != 0 || !bytes.Equal(retry.after, cursor.after) ||
+			db.CommittedRevision() != next.revision+1 {
+			t.Fatalf("refused expiry moved its cursor or revision: %d effects, %v", len(refused.Edges), err)
+		}
+		plan, err = rows.DiscoverExpiryChunk(ctx, db, at, retry)
+		if err != nil || !plan.Pending() {
+			t.Fatalf("rejected Edge did not stay due: %v", err)
+		}
+		_, effects, err = rows.ReclaimExpiredChunk(ctx, db, at, plan)
+		if err != nil || len(effects.Edges) != 1 || effects.Edges[0].Key != second ||
+			effects.Edges[0].BarrierAfter != secondEdge.HLC || db.CommittedRevision() != next.revision+2 {
+			t.Fatalf("commit resumed Edge page: %d effects, %v", len(effects.Edges), err)
+		}
+		for key, want := range map[EdgeKey[string]]Edge{first: firstEdge, second: secondEdge} {
+			if old, found, err := rows.GetEdge(pin.Snapshot, gen, key); err != nil || !found || old != want {
+				t.Fatalf("old pin lost Edge header: %+v, %t, %v", old, found, err)
+			}
+		}
+		return db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+			if _, found, err := rows.GetEdge(snap, gen, second); err != nil || found {
+				t.Fatalf("retired Source blocked expiry of the selected Edge: %t, %v", found, err)
+			}
+			_, err := snap.GetDataWithAdmission(ctx, retired, checkSourceValueWidth)
+			return err
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDiscoverSourceExpiryBoundsRetiredScopes(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

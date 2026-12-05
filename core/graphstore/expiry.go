@@ -19,7 +19,10 @@ const (
 	expiryChunkBytes = 1 << 20
 )
 
-var errExpiryPageFull = errors.New("graphstore: expiry discovery page full")
+var (
+	errExpiryPageFull      = errors.New("graphstore: expiry discovery page full")
+	errExpirySourcePresent = errors.New("graphstore: expiry found a selected Source")
+)
 
 // Visit Sources before Edge headers so finding any remaining Add in a bucket
 // needs just one keys-only seek. Permanent causal barriers have no deadline.
@@ -288,9 +291,9 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 				return expiryDiscoveryError(ctx, err)
 			}
 			row := tarp.Entry{Key: key, Value: value}
-			due, err := r.expiryRowDue(ctx, snap, now, cursor.generation, family, row)
+			due, err := r.expiryRowDue(ctx, snap, now, family, row, page.admit)
 			if err != nil {
-				return err
+				return expiryDiscoveryError(ctx, err)
 			}
 			if page.visit(key, row, due) {
 				return ctx.Err()
@@ -306,7 +309,7 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	return ctx.Err()
 }
 
-func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now time.Time, gen uint64, family byte, row tarp.Entry) (bool, error) {
+func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now time.Time, family byte, row tarp.Entry, admit func(int64) error) (bool, error) {
 	switch family {
 	case rowcodec.VertexMetadataFamily:
 		expiry, _, err := parseVertexProjection(row.Value)
@@ -315,14 +318,14 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 		_, entry, err := decodeSourceRow(row)
 		return !cache.IsLiveAt(entry.Source.Expiration, now), err
 	case rowcodec.EdgeFamily:
-		if _, err := decodeEdge(row.Value); err != nil {
-			return false, err
-		}
-		key, err := r.expiryEdgeKey(row.Key)
+		header, err := decodeSourceSelectionHeader(row.Value)
 		if err != nil {
 			return false, err
 		}
-		hasSources, err := r.expiryEdgeHasSources(ctx, snap, gen, key)
+		if _, err := r.expiryEdgeKey(row.Key); err != nil {
+			return false, err
+		}
+		hasSources, err := expiryEdgeHasSources(ctx, snap, row.Key, header.incarnation, admit)
 		return !hasSources, err
 	default:
 		floor, err := decodeFloor(FloorKind(family), row.Value)
@@ -624,7 +627,7 @@ func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key Flo
 }
 
 func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, row tarp.Entry, effects *ExpiryEffects[K]) error {
-	edge, err := decodeEdge(row.Value)
+	header, err := decodeSourceSelectionHeader(row.Value)
 	if err != nil {
 		return err
 	}
@@ -632,14 +635,14 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 	if err != nil {
 		return err
 	}
-	hasSources, err := r.expiryEdgeHasSources(ctx, snap, gen, key)
+	hasSources, err := expiryEdgeHasSources(ctx, snap, row.Key, header.incarnation, nil)
 	if err != nil {
 		return err
 	}
 	if hasSources {
 		return nil
 	}
-	effect, err := r.stageEdgeRetirement(ctx, snap, b, gen, key, edge)
+	effect, err := r.stageEdgeRetirement(ctx, snap, b, gen, key, header.edge)
 	if err != nil {
 		return err
 	}
@@ -698,19 +701,35 @@ func (r *Rows[K, V]) expiryEdgeKey(raw []byte) (EdgeKey[K], error) {
 	return r.decodeEdgeKey(tuple)
 }
 
-func (r *Rows[K, V]) expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (bool, error) {
-	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
-	if err != nil || !selected.found {
-		return false, err
+func expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapshot, edgeKey []byte, incarnation uint64, admit func(int64) error) (bool, error) {
+	width := len(edgeKey)
+	if incarnation != 0 {
+		width += 8
 	}
-	prefix, err := selected.prefix(rowcodec.SourceFamily)
-	if err != nil {
-		return false, err
+	if admit != nil {
+		// The candidate is already admitted. Reserve the derived prefix and
+		// both bounds cloned by Tarp before building them.
+		if err := admit(3 * int64(width)); err != nil {
+			return false, err
+		}
 	}
-	for _, err := range snap.KeysPrefix(ctx, prefix) {
-		return err == nil, err
+	prefix := make([]byte, width)
+	copy(prefix, edgeKey)
+	prefix[1+8] = rowcodec.SourceFamily // Change only the family of the validated Edge tuple.
+	if incarnation != 0 {
+		binary.BigEndian.PutUint64(prefix[len(edgeKey):], incarnation)
 	}
-	return false, nil
+	lower, upper := tarp.PrefixRange(prefix)
+	// Indexed presence is enough; do not reconstruct the first Source key.
+	for _, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(int) error {
+		return errExpirySourcePresent
+	}) {
+		if err != nil && !errors.Is(err, errExpirySourcePresent) {
+			return false, err
+		}
+		return true, ctx.Err()
+	}
+	return false, ctx.Err()
 }
 
 func (r *Rows[K, V]) preserveExpiryBarrier(snap *tarp.Snapshot, b Writer, gen uint64, key FloorKey[K], ts hlc.Timestamp) (before, after hlc.Timestamp, err error) {

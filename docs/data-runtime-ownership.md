@@ -552,9 +552,13 @@ before reading their DATA. A verified skip resumes at the inclusive end of
 the detached range without visiting its Sources; a resumed primary key
 still checks the preceding scope. The first progress item may exceed the
 byte limit, including the bounded descriptor lookahead needed to locate it.
-A deferred item does not move the cursor. This accounts for encoded inputs,
-not cursor and key-decoding workspace, nested Edge/Source or topology probes,
-writer preparation, or Tarp's internal read workspace.
+Ordinary Edge discovery also charges the selected Source prefix and its bounds
+to the page. It proves presence in the index without rebuilding a Source key or
+rereading the Edge header. The writer repeats the presence check using its
+matched header on the writer cut. A deferred item does not move the cursor.
+These charges do not cover cursor and key-decoding workspace, the retirement
+descriptor's selected-Edge check, topology probes, writer preparation, or
+Tarp's internal read workspace.
 
 For queued peer Receipt delivery, the typed envelope owns the original intent
 and the queue keeps its admitted HLC. A definite WAL rejection can retain the
