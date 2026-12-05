@@ -28,10 +28,11 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 }
 
 // AdvanceDiskBaseWithWorkspace uses the rebuild workspace ceiling for the
-// live preparation, overlay, posting rewrite, plan and staged writes. A workspace
-// refusal is ErrBudgetExceeded and leaves the existing footer intact so the
-// caller may rebuild. Source reads, other row encoding and Tarp Apply retain
-// their own limits. Analyzers without a workspace contract use AdvanceDiskBase.
+// live preparation, overlay, posting rewrites and their input reads, plan and
+// staged writes. A workspace refusal is ErrBudgetExceeded and leaves the
+// existing footer intact so the caller may rebuild. Other source reads and row
+// encoding, and Tarp Apply, retain their own limits. Analyzers without a
+// workspace contract use AdvanceDiskBase.
 func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget) (*DiskIndex, error) {
 	if _, ok := idx.config.analyzer.(analysis.WorkspaceDocumentAnalyzer); !ok {
 		return idx.AdvanceDiskBase(ctx, source, changes, budget)
@@ -120,29 +121,34 @@ type diskAdvanceRow struct {
 }
 
 type diskAdvancePlan struct {
-	query       *diskQuery
-	rows        map[string]diskAdvanceRow
-	terms       map[Token]*diskTermRewrite
-	footer      diskFooter
-	bytes       int
-	stagedBytes uint64
+	query         *diskQuery
+	rows          map[string]diskAdvanceRow
+	terms         map[Token]*diskTermRewrite
+	footer        diskFooter
+	bytes         int
+	stagedBytes   uint64
+	inputKeyBytes uint64 // scan bounds and owned key during the row callback
 }
 
-func (p *diskAdvancePlan) admitWorkspace(planned int, staged uint64) error {
+func (p *diskAdvancePlan) admitWorkspace(planned int, staged, input uint64) error {
 	// The existing plan census includes payload and per-row metadata.
 	// Leave room for backing growth and the ordered key vector as well.
 	plan := 2 * uint64(planned)
-	if staged > math.MaxUint64-plan {
+	if staged > math.MaxUint64-plan || input > math.MaxUint64-plan-staged {
 		return ErrPreparationScratch
 	}
-	return p.query.admitWorkspace(plan + staged)
+	return p.query.admitWorkspace(plan + staged + input)
+}
+
+func (p *diskAdvancePlan) admitInput(bytes uint64) error {
+	return p.admitWorkspace(p.bytes, p.stagedBytes, p.inputKeyBytes+bytes)
 }
 
 func (p *diskAdvancePlan) reserve(size int) error {
 	if size < 0 || size > diskBuildBatchBytes-p.bytes {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskBuildBatchBytes}
 	}
-	if err := p.admitWorkspace(p.bytes+size, p.stagedBytes); err != nil {
+	if err := p.admitWorkspace(p.bytes+size, p.stagedBytes, p.inputKeyBytes); err != nil {
 		return err
 	}
 	p.bytes += size
@@ -224,6 +230,48 @@ func (p *diskAdvancePlan) addDocument(id uint64, doc diskDocValue) error {
 	return nil
 }
 
+func (p *diskAdvancePlan) inputRows(lower, upper []byte, opts ...tarp.ScanOption) iter.Seq2[tarp.Entry, error] {
+	q := p.query
+	if q.reserveWorkspace == nil {
+		return q.snap.ScanRange(q.work.ctx, lower, upper, opts...)
+	}
+	return func(yield func(tarp.Entry, error) bool) {
+		bounds := diskSliceBytes(lower) + diskSliceBytes(upper) + uint64(len(lower)+len(upper))
+		if err := p.admitInput(bounds); err != nil {
+			yield(tarp.Entry{}, err)
+			return
+		}
+		keys := q.snap.KeysRangeWithAdmission(q.work.ctx, lower, upper, func(width int) error {
+			// Cover key reconstruction as well as the lookup that precedes value admission.
+			return p.admitInput(bounds + 2*uint64(width))
+		}, opts...)
+		for key, err := range keys {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			keyBytes := bounds + diskSliceBytes(key)
+			value, err := q.snap.GetDataWithAdmission(q.work.ctx, key, func(width int64) error {
+				// The read holds the lookup string and may verify a separate DATA key.
+				return p.admitInput(keyBytes + 2*uint64(len(key)) + 2*uint64(width))
+			})
+			if errors.Is(err, tarp.ErrNotFound) {
+				err = diskInvalid("missing advance input row")
+			}
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			p.inputKeyBytes = keyBytes
+			more := yield(tarp.Entry{Key: key, Value: value}, nil)
+			p.inputKeyBytes = 0
+			if !more {
+				return
+			}
+		}
+	}
+}
+
 func (p *diskAdvancePlan) removeDocument(id uint64) error {
 	q := p.query
 	base := p.footer.Base
@@ -242,28 +290,42 @@ func (p *diskAdvancePlan) removeDocument(id uint64) error {
 			return err
 		}
 	}
-	prefix := diskKey(base, diskForwardRow, id)
-	for row, err := range diskRange(q.work.ctx, q.snap, prefix) {
+	prefix, upper := tarp.PrefixRange(diskKey(base, diskForwardRow, id))
+	for row, err := range p.inputRows(prefix, upper) {
 		if err != nil {
 			return err
 		}
 		if err := q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value))); err != nil {
 			return err
 		}
-		suffix, err := diskForwardCodec.Decode(row.Key[len(prefix):])
+		encoded := row.Key[len(prefix):]
+		if q.reserveWorkspace != nil {
+			// An escaped term may allocate both a decoded buffer and a string.
+			if err := p.admitInput(diskSliceBytes(row.Value) + 2*uint64(len(encoded))); err != nil {
+				return err
+			}
+		}
+		suffix, err := diskForwardCodec.Decode(encoded)
 		if err != nil || int(suffix.Class) >= numTokenClasses || suffix.Term == "" {
 			return diskInvalid("malformed forward term reference")
 		}
 		token := Token{Class: TokenClass(suffix.Class), Term: suffix.Term}
-		term := p.term(token)
-		// A queued reference includes the encoded posting and room for the
-		// slice's backing array to grow.
+		// The plan owns the encoded posting and, for the first removal of
+		// a term, the decoded term key.
 		size := 64 + len(row.Value)
+		term := p.terms[token]
+		if q.reserveWorkspace != nil && term == nil {
+			size += len(token.Term)
+		}
 		if err := p.reserve(size); err != nil {
 			return err
 		}
+		if term == nil {
+			term = p.term(token)
+		}
 		term.scratchBytes += size
-		term.removals = append(term.removals, diskPostingRemoval{id: id, forward: bytes.Clone(row.Value)})
+		// Transfer the owned DATA bytes directly to the plan.
+		term.removals = append(term.removals, diskPostingRemoval{id: id, forward: row.Value})
 	}
 	return nil
 }
@@ -346,7 +408,9 @@ func (p *diskAdvancePlan) orderedChanges() iter.Seq2[diskAdvanceChange, error] {
 		}
 		slices.Sort(removed)
 		for _, id := range removed {
-			for row, err := range diskRange(q.work.ctx, q.snap, diskKey(p.footer.Base, diskForwardRow, id)) {
+			lower, upper := tarp.PrefixRange(diskKey(p.footer.Base, diskForwardRow, id))
+			// Reverify the old DATA while streaming its deletes from the pinned cut.
+			for row, err := range p.inputRows(lower, upper) {
 				if err == nil {
 					err = q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value)))
 				}
@@ -440,7 +504,7 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 			if err != nil {
 				return err
 			}
-			if err := p.admitWorkspace(p.bytes, next); err != nil {
+			if err := p.admitWorkspace(p.bytes, next, p.inputKeyBytes); err != nil {
 				return err
 			}
 			payload += size

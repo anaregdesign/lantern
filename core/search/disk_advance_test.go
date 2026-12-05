@@ -375,6 +375,129 @@ func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
 	}
 }
 
+func TestAdvanceDiskBaseAdmitsExistingPostingAndForwardRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	docs := make([]DiskDocument, diskPostingBlockDocs+4)
+	text := Text(strings.Repeat("b ", 62))
+	for i := range docs {
+		docs[i] = DiskDocument{Key: fmt.Sprintf("doc%03d", i), Document: text}
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	old, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := prior.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	limit := func(bytes uint64) func(uint64) error {
+		return func(required uint64) error {
+			if required > bytes {
+				return ErrPreparationScratch
+			}
+			return nil
+		}
+	}
+	plan := func(t *testing.T, bytes uint64) *diskAdvancePlan {
+		return &diskAdvancePlan{
+			query:  &diskQuery{index: old, snap: prior, work: newWorkTracker(t.Context(), Budget{}), reserveWorkspace: limit(bytes)},
+			footer: old.footer, rows: make(map[string]diskAdvanceRow), terms: make(map[Token]*diskTermRewrite),
+		}
+	}
+	token := Token{Class: ClassWord, Term: "b"}
+	t.Run("Predecessor", func(t *testing.T) {
+		p := plan(t, 20<<10)
+		block, err := p.rawBlock(token, p.term(token), 100)
+		if block != nil || !errors.Is(err, ErrPreparationScratch) || p.query.work.stats.DiskReadBytes != 0 {
+			t.Fatalf("predecessor reached the DATA read before refusal: work=%d err=%v", p.query.work.stats.DiskReadBytes, err)
+		}
+	})
+	t.Run("Forward", func(t *testing.T) {
+		p := plan(t, 512)
+		if _, err := p.query.document(1, ""); err != nil {
+			t.Fatal(err)
+		}
+		before := p.query.work.stats.DiskReadBytes
+		err := p.removeDocument(1)
+		if !errors.Is(err, ErrPreparationScratch) || len(p.rows) != 2 || p.query.work.stats.DiskReadBytes != 2*before {
+			t.Fatalf("forward DATA materialized beyond the document lookup: work=%d want=%d err=%v",
+				p.query.work.stats.DiskReadBytes, 2*before, err)
+		}
+	})
+
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	changes := diskTestDocuments([]DiskDocument{
+		{Key: docs[0].Key, Document: Text("a m b")},
+		{Key: "new", Document: Text("a d m")},
+	})
+	want, _, err := old.SearchAtWithChanges(ctx, "a m", 2, nil, MatchOptions{}, true, Budget{}, next.Watermark, changes)
+	if err != nil || len(want) != 1 || want[0].ID != docs[0].Key {
+		t.Fatalf("source overlay phrase = %v/%v", want, err)
+	}
+	postingKey := func(id uint64) []byte { return diskKey(1, diskPostingRow, uint8(token.Class), token.Term, id) }
+	original, err := prior.Get(postingKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits := db.Stats().WriteCommits
+	if got, err := old.advanceDiskBase(ctx, next, changes, Budget{}, limit(24<<10)); got != nil ||
+		!errors.Is(err, ErrPreparationScratch) || db.Stats().WriteCommits != commits {
+		t.Fatalf("refusal published the derived suffix: %v", err)
+	}
+	footerKey := diskKey(1, diskFooterRow)
+	if seal, err := db.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
+		t.Fatalf("refusal changed the live footer: %v", err)
+	}
+	idx, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, changes, Budget{})
+	if err != nil || idx == nil || !sameDiskSource(idx.Source(), next) || db.Stats().WriteCommits != commits+1 {
+		t.Fatalf("retry did not publish the same suffix: %v", err)
+	}
+	if seal, err := prior.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
+		t.Fatalf("retry changed the pinned footer: %v", err)
+	}
+	if row, err := prior.Get(postingKey(1)); err != nil || !bytes.Equal(row, original) {
+		t.Fatalf("retry invalidated the pinned posting: %v", err)
+	}
+	if _, err := db.Get(diskKey(1, diskForwardRow, uint64(1), uint8(token.Class), token.Term)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("retired forward row remained after retry: %v", err)
+	}
+	// Removing the first ID changes only the count and the next absolute ID.
+	d := diskDecoder{data: original}
+	count := d.number()
+	d.number()
+	decodeDiskPosting(&d)
+	d.number()
+	remaining := appendDiskNumber(appendDiskNumber(nil, count-1), 2)
+	remaining = append(remaining, d.data...)
+	if row, err := db.Get(postingKey(2)); err != nil || !bytes.Equal(row, remaining) {
+		t.Fatalf("retry changed the remaining posting/position bytes: %v", err)
+	}
+	got, _, err := idx.Search(ctx, "a m", 2, nil, MatchOptions{}, true, Budget{})
+	if err != nil || len(got) != 1 || got[0].ID != want[0].ID || math.Float64bits(got[0].Score) != math.Float64bits(want[0].Score) {
+		t.Fatalf("retried phrase ranking = %v/%v; want %v", got, err, want)
+	}
+}
+
 func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 	ctx := t.Context()
 	db, err := tarp.Open(t.TempDir(), tarp.Options{})

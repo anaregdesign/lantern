@@ -39,9 +39,14 @@ func (p *diskAdvancePlan) term(token Token) *diskTermRewrite {
 
 func (p *diskAdvancePlan) rawBlock(token Token, term *diskTermRewrite, id uint64) (*diskRewriteBlock, error) {
 	q := p.query
+	if q.reserveWorkspace != nil {
+		if err := p.admitInput(diskPostingCursorWork(token)); err != nil {
+			return nil, err
+		}
+	}
 	prefix := diskKey(p.footer.Base, diskPostingRow, uint8(token.Class), token.Term)
 	_, upper := tarp.PrefixRange(diskKey(p.footer.Base, diskPostingRow, uint8(token.Class), token.Term, id))
-	for row, err := range q.snap.ScanRange(q.work.ctx, prefix, upper, tarp.WithReverse()) {
+	for row, err := range p.inputRows(prefix, upper, tarp.WithReverse()) {
 		if err != nil {
 			return nil, err
 		}
