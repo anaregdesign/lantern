@@ -462,12 +462,15 @@ the reusable block (including overlapping backing during growth) share that
 budget with queued Deletes and Puts. A flush releases the batch backing;
 refusal releases the workspace without sealing or selecting the candidate.
 Incremental advance uses the same maintenance ceiling for live document
-preparation, the TTL overlay, the rewrite plan and queued writes. It drops
-the overlay and plan before sealing the batch. A refusal keeps the current
-footer and selector and leaves the accepted Graph suffix available for retry.
-This accounting does not establish a combined bound for Graph source reads,
-individual row encoding, incremental term scratch, Tarp Apply or overlapping
-physical generations.
+preparation, the TTL overlay, the rewrite plan and queued writes. New posting
+runs borrow the overlay. Tail growth admits both posting arrays while they
+overlap, and packed positions, rewritten blocks and new forward rows reserve
+their encoded buffers before allocation. Advance drops the overlay and plan
+before sealing the batch. A refusal keeps the current footer and selector and
+leaves the accepted Graph suffix available for retry. The bound does not
+cover loading existing posting blocks or forward rows before admission,
+Graph source and journal reads, individual metadata or footer encoding,
+Tarp Apply, or overlapping physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next

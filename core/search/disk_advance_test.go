@@ -234,7 +234,11 @@ func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
 	thick := strings.Repeat("b ", 62)
 	// "a" has room for one more document; "b" is already at its size split.
@@ -259,7 +263,11 @@ func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prior.Close()
+	t.Cleanup(func() {
+		if err := prior.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	next := source
 	next.Sequence++
 	next.Digest[0]++
@@ -318,7 +326,11 @@ func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snap.Close()
+	t.Cleanup(func() {
+		if err := snap.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	const addedID = uint64(diskPostingBlockDocs)
 	for offset := 0; offset < anchors; offset += diskPositionChunk {
 		key := diskKey(1, diskPositionRow, uint8(ClassWord), "a", addedID, uint8(FieldDefault), uint64(offset/diskPositionChunk))
