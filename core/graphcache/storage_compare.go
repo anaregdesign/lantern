@@ -136,6 +136,14 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 			return false, nil
 		}
 	}
+	var addEndpoints map[S]struct{}
+	if topology != nil && len(adds) != 0 {
+		addEndpoints = make(map[S]struct{}, len(adds))
+		for key := range adds {
+			addEndpoints[key.Tail] = struct{}{}
+			addEndpoints[key.Head] = struct{}{}
+		}
+	}
 	var vertices, clocks int
 	allCold := coldProjection != nil && c.hasReusableVertexStorageLocked()
 	for row, err := range rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
@@ -157,7 +165,9 @@ func (c *GraphCache[S, T]) matchesStorageGeneration(ctx context.Context, rows *g
 						return false, err
 					}
 					if degree != (graphstore.TopologyDegree{}) {
-						if len(adds) != 0 || !c.storage.omitsPermanentConnectedVertices {
+						// The complete topology still owns incidence for Vertices
+						// that no accepted Source can touch.
+						if _, affected := addEndpoints[row.Key]; affected || !c.storage.omitsPermanentConnectedVertices {
 							return false, nil
 						}
 						err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, row.Key)

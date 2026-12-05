@@ -2846,6 +2846,16 @@ func TestTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "durable-d3")
 		})
 	})
+	t.Run("ElapsedOwnerWithDisjointFiniteConnectedVertex", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "disjoint-finite")
+		})
+	})
+	t.Run("ElapsedOwnerWithOverlappingFiniteConnectedVertex", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, true, "overlapping-finite")
+		})
+	})
 	t.Run("LiveOwnersKeepDurableEdgeD3", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t, false, false, "durable-d3")
@@ -2893,8 +2903,10 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	walOnly := batch == "permanent-plus-wal-only" || mixedDurable
 	permanent := batch == "permanent" || walOnly
 	liveThenExpire := batch == "finite-live"
-	finiteEndpoint := batch == "finite-endpoint"
-	durableD3 := batch == "durable-d3" || mixedDurable
+	disjointFinite := batch == "disjoint-finite"
+	overlappingFinite := batch == "overlapping-finite"
+	finiteEndpoint := batch == "finite-endpoint" || overlappingFinite
+	durableD3 := batch == "durable-d3" || mixedDurable || disjointFinite || overlappingFinite
 	wantReuse := !sameBucket && !multiBucket && !walOnly && !elapsed && !finiteEndpoint && !durableD3
 	receiverNode, sourceNode, seedOrigin := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
 	ownerOrigin, otherOrigin := hlc.NodeID{4}, hlc.NodeID{5}
@@ -2927,6 +2939,12 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
 	otherKey := graphstore.EdgeKey[string]{Tail: "data:other-tail", Head: "data:other-head"}
+	finiteEdge := graphstore.EdgeKey[string]{Tail: "data:finite", Head: "data:finite-anchor"}
+	if overlappingFinite {
+		finiteEdge = otherKey
+	}
+	finiteVertexDeadline := time.Now().UTC().Add(2 * time.Hour)
+	finiteSourceID := graphcache.ContribID{0xc1}
 	walKey := graphstore.EdgeKey[string]{Tail: key.Tail, Head: otherKey.Head}
 	if mixedDurable {
 		walKey = graphstore.EdgeKey[string]{Tail: "data:wal-tail", Head: "data:wal-head"}
@@ -2949,8 +2967,8 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		vertices := make([]*pb.Vertex, 0, len(keys))
 		for _, key := range keys {
 			vertex := &pb.Vertex{Key: key}
-			if finiteEndpoint && key == otherKey.Tail {
-				vertex.Expiration = timestamppb.New(time.Now().Add(2 * time.Hour))
+			if finiteEndpoint && key == otherKey.Tail || disjointFinite && key == finiteEdge.Tail {
+				vertex.Expiration = timestamppb.New(finiteVertexDeadline)
 			}
 			vertices = append(vertices, vertex)
 		}
@@ -2969,6 +2987,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if mixedDurable {
 		endpointKeys = append(endpointKeys, walKey.Tail, walKey.Head)
 	}
+	if disjointFinite {
+		endpointKeys = append(endpointKeys, finiteEdge.Tail, finiteEdge.Head)
+	}
 	seeds := []*pb.Mutation{
 		put(seedOrigin, 1, endpointKeys...),
 		add(key, seedOrigin, 2, stamp+2, graphcache.ContribID{0xa1}, baseWeight),
@@ -2978,6 +2999,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if walOnly {
 		seeds = append(seeds, add(walKey, seedOrigin, 4, stamp+4, walContribution, 5))
+	}
+	if disjointFinite {
+		seeds = append(seeds, add(finiteEdge, seedOrigin, 4, stamp+4, finiteSourceID, 9))
 	}
 	floorKey := graphstore.EdgeKey[string]{Tail: otherKey.Head, Head: key.Tail}
 	floorOrigin := hlc.NodeID{8}
@@ -2995,6 +3019,17 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 				t.Fatal(err)
 			}
 		}
+	}
+	assertFiniteVertexOmitted := func(runtime *ServingRuntime) {
+		t.Helper()
+		for _, vertex := range runtime.graph.SnapshotVertices() {
+			if vertex.Key == finiteEdge.Tail {
+				t.Fatalf("finite connected Vertex retained a descriptor: %v", vertex.Key)
+			}
+		}
+	}
+	if disjointFinite || overlappingFinite {
+		assertFiniteVertexOmitted(target)
 	}
 	const deferredKey = "data:tail-entry"
 	tail := put(ownerOrigin, 2, deferredKey)
@@ -3170,6 +3205,26 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkFiniteCut := func(view *graphstore.ReadView) {
+		t.Helper()
+		vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, finiteEdge.Tail)
+		if err != nil || !found || !vertex.Expiration.Equal(finiteVertexDeadline) {
+			t.Fatalf("connected Vertex no longer has its original deadline: %+v/%t/%v", vertex, found, err)
+		}
+		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, finiteEdge.Tail)
+		if err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+			t.Fatalf("finite Vertex degree changed: %+v/%v", degree, err)
+		}
+		if disjointFinite {
+			source, found, err := rows.GetSource(view.Snapshot, view.Generation, finiteEdge, graphstore.SourceID{ContribID: finiteSourceID})
+			if err != nil || !found || source.Weight != 9 || source.HLC != hlcFromProto(seeds[3].GetHlc()) {
+				t.Fatalf("independent Source changed: %+v/%t/%v", source, found, err)
+			}
+		}
+	}
+	if disjointFinite || overlappingFinite {
+		checkFiniteCut(old)
+	}
 	before, _ := target.log.LastSeq()
 	checkOld := func(wantSnapshotFault bool) {
 		t.Helper()
@@ -3210,7 +3265,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
 	var volumeBudget *storagescratch.VolumeBudget
 	const competingScratchBytes = 8 << 20
-	if mixedDurable {
+	if mixedDurable || disjointFinite {
 		// The received spool and a cooperating holder consume the full
 		// volume limit. The covering selector must still settle its Originals.
 		volumeBudget = storagescratch.NewVolumeBudget(spool.MaxDiskBytes + competingScratchBytes)
@@ -3343,6 +3398,20 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			t.Fatalf("materialized reference tail: %v", err)
 		}
 	}
+	if overlappingFinite || disjointFinite {
+		base, err := target.graph.CertifyColdVertexSnapshotBaseOverAdds(ctx, rows, old, owners)
+		if err != nil || base.CanRebuildCoveredAddProjection(old) != disjointFinite {
+			t.Fatalf("covered Add finite Vertex preimage: certified=%t, err=%v", base.CanRebuildCoveredAddProjection(old), err)
+		}
+	}
+	if overlappingFinite {
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("covering Snapshot accepted an overlapping finite endpoint: %t/%v", probe.installed, err)
+		}
+		checkOld(false)
+		checkFiniteCut(old)
+		return
+	}
 	stageAt := time.Now()
 
 	// Exercise the final authority check on the reuse path and reject
@@ -3456,7 +3525,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
 	}
-	if mixedDurable && volumeBudget.Observe() != (storagescratch.VolumeObservation{AccountedBytes: competingScratchBytes}) {
+	if volumeBudget != nil && volumeBudget.Observe() != (storagescratch.VolumeObservation{AccountedBytes: competingScratchBytes}) {
 		t.Fatal("covering accepted-owner Snapshot left a reservation or refused under pressure")
 	}
 	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
@@ -3517,6 +3586,16 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 		}
 		wantOtherWeight = originalFold
 	}
+	if disjointFinite {
+		assertFiniteVertexOmitted(target)
+		checkFiniteCut(old)
+		if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			checkFiniteCut(view)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -3555,6 +3634,15 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	target = open(dir, receiverNode, true)
 	if durableD3 {
 		assertDurableD3(target)
+	}
+	if disjointFinite {
+		assertFiniteVertexOmitted(target)
+		if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			checkFiniteCut(view)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if walOnly && requireCommittedOriginSequence(t, target.Executor(), walOrigin) != 1 {
 		t.Fatal("reopen lost the additional WAL-only owner cutoff")
