@@ -37,11 +37,12 @@ var (
 // Generation owns an unpublished replacement image. Writes to the active graph
 // can continue while it is assembled. A stale image cannot replace newer state.
 type Generation struct {
-	db               *DB
-	id, baseRevision uint64
-	graphSeal        generationGraphSeal // guarded by db.mu
-	frozenService    serviceFamilySet    // guarded by db.mu
-	verifiedService  serviceFamilySet    // guarded by db.mu
+	db                                      *DB
+	id, baseRevision                        uint64
+	graphSeal                               generationGraphSeal // guarded by db.mu
+	sourceCensusReady, sourceCensusBuilding bool                // guarded by db.mu
+	frozenService                           serviceFamilySet    // guarded by db.mu
+	verifiedService                         serviceFamilySet    // guarded by db.mu
 }
 
 // ID returns the physical generation assigned to this image.
@@ -170,12 +171,14 @@ func (db *DB) beginGeneration(ctx context.Context, managedSnapshot bool) (*Gener
 }
 
 type generationWriter struct {
-	id      uint64
-	batch   tarp.WriteBatch
-	bytes   uint64
-	err     error
-	graph   bool
-	service serviceFamilySet
+	id           uint64
+	batch        tarp.WriteBatch
+	bytes        uint64
+	err          error
+	graph        bool
+	sources      bool
+	sourceCensus bool
+	service      serviceFamilySet
 }
 
 // Keep a generation chunk bounded independently of Tarp's physical segment target.
@@ -205,6 +208,7 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 	w.bytes += cost
 	if key[0] == rowcodec.GraphDomain {
 		w.graph = true
+		w.sources = w.sources || key[9] == rowcodec.EdgeFamily || key[9] == rowcodec.SourceFamily
 	} else {
 		family := key[9]
 		w.service.add(family)
@@ -269,13 +273,25 @@ func (g *Generation) applyWriterLocked(writer *generationWriter) error {
 	if g.frozenService.overlaps(writer.service) {
 		return ErrGenerationServiceSealed
 	}
-	return g.db.apply(&writer.batch)
+	if writer.sources && g.sourceCensusBuilding != writer.sourceCensus {
+		return ErrGenerationGraphUnverified
+	}
+	if err := g.db.apply(&writer.batch); err != nil {
+		return err
+	}
+	if writer.sources && !writer.sourceCensus {
+		g.sourceCensusReady = false
+	}
+	return nil
 }
 
 // Publish verifies the immutable active and staged state under the writer
 // gate, then atomically switches the head. Supply validation for application
 // evidence such as the origin vector, footer, cut, and local admission.
 func (g *Generation) Publish(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
+	if err := g.buildSourceCensus(ctx); err != nil {
+		return err
+	}
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -297,6 +313,9 @@ func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
 func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
 ) (TombstoneWitnesses, error) {
+	if err := g.buildSourceCensus(ctx); err != nil {
+		return TombstoneWitnesses{}, err
+	}
 	g.db.mu.Lock()
 	defer g.db.mu.Unlock()
 	var selected TombstoneWitnesses
@@ -377,7 +396,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := g.checkBaseLocked(); err != nil {
 		return err
 	}
-	if g.graphSeal == generationGraphFrozen {
+	if g.graphSeal == generationGraphFrozen || !g.sourceCensusReady {
 		return ErrGenerationGraphUnverified
 	}
 	if g.frozenService != g.verifiedService {

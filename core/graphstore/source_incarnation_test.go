@@ -45,7 +45,7 @@ func TestEdgeSourceIncarnationBindsActualWriterSelection(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = oldPin.Close() })
 	selection, err := rows.SelectedEdgeSources(ctx, oldPin, key)
-	if err != nil || !selection.found || selection.header.incarnation != oldPin.Revision || selection.header.revision != oldPin.Revision {
+	if err != nil || !selection.found || selection.header.incarnation != oldPin.Revision || selection.header.revision != oldPin.Revision || selection.header.sourcePairs != 1 {
 		t.Fatalf("selected scope = %+v, %v", selection, err)
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
@@ -68,7 +68,7 @@ func TestEdgeSourceIncarnationBindsActualWriterSelection(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if changed.header.incarnation != selection.header.incarnation || changed.header.revision <= selection.header.revision {
+	if changed.header.incarnation != selection.header.incarnation || changed.header.revision <= selection.header.revision || changed.header.sourcePairs != 1 {
 		t.Fatalf("Source edit changed incarnation or reused revision: %+v, %+v", selection, changed)
 	}
 	if err := write(&changed, nil, &replacement, nil); err != nil {
@@ -85,7 +85,7 @@ func TestEdgeSourceIncarnationBindsActualWriterSelection(t *testing.T) {
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		current, err := rows.SelectedEdgeSources(ctx, view, key)
-		if err != nil || current.header.incarnation <= changed.header.incarnation {
+		if err != nil || current.header.incarnation <= changed.header.incarnation || current.header.sourcePairs != 1 {
 			t.Fatalf("recreated Edge reused prior scope: %+v/%v", current, err)
 		}
 		actual, found, err := rows.GetSelectedSource(ctx, view, key, id)
@@ -125,26 +125,31 @@ func TestEdgeSourceIncarnationUsesSameCutForBothWriterPrepares(t *testing.T) {
 		if err := rows.StageEdgeSources(ctx, writer, key, nil, &Edge{}, func(edits *EdgeSourceEdits) error {
 			borrowed = edits
 			incarnations = append(incarnations, edits.incarnation)
-			return edits.Replace(SourceID{}, nil, &Source{Weight: 4})
+			source := &Source{Weight: 4}
+			return errors.Join(edits.Replace(SourceID{}, nil, source), edits.Replace(SourceID{}, nil, source))
 		}); err != nil {
 			return err
 		}
-		// Force a real second preparation, then coalesce these duplicate
-		// records into one before Tarp selects the result.
-		for range 9 {
-			writer.Put(append(ServicePrefix(gen), 100), value)
+		// Force a second preparation that spills, with the repeated
+		// Source identity still counted once in the final plan.
+		for i := range byte(28) {
+			writer.Put(append(ServicePrefix(gen), 100, i), value)
 		}
 		return nil
 	})
 	if err != nil || !slices.Equal(incarnations, []uint64{1, 1}) || len(cuts) != 2 || cuts[0] != cuts[1] {
 		t.Fatalf("second prepare chose another Source scope: %v, %v", incarnations, err)
 	}
+	workspace := db.StorageObservation()
+	if workspace.GraphRowRunPeakEncodedBytes == 0 || workspace.GraphRowRunOpenFiles != 0 {
+		t.Fatalf("spilled Source census did not release its plan: %+v", workspace)
+	}
 	if err := borrowed.Replace(SourceID{}, nil, &Source{Weight: 8}); !errors.Is(err, ErrInvalidRow) {
 		t.Fatalf("borrowed scope remained writable after preparation: %v", err)
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		selected, err := rows.SelectedEdgeSources(ctx, view, key)
-		if err != nil || !selected.found || selected.header.incarnation != 1 {
+		if err != nil || !selected.found || selected.header.incarnation != 1 || selected.header.sourcePairs != 1 {
 			t.Fatalf("selected coalesced scope = %+v, %v", selected, err)
 		}
 		prefix, err := rowcodec.SourceScopePrefix(selected.pair, rowcodec.SourceOrderFamily, 1)
@@ -437,7 +442,7 @@ func TestOrdinarySourceWriterKeepsIncarnationAndTouchesRevision(t *testing.T) {
 	}
 	if err := db.WithReadView(func(view *ReadView) error {
 		selected, err := rows.SelectedEdgeSources(ctx, view, key)
-		if err != nil || selected.header.incarnation != firstRevision || selected.header.revision != view.Revision {
+		if err != nil || selected.header.incarnation != firstRevision || selected.header.revision != view.Revision || selected.header.sourcePairs != 2 {
 			t.Fatalf("ordinary writer selection = %+v, %v", selected, err)
 		}
 		for _, tc := range []struct {
@@ -449,6 +454,42 @@ func TestOrdinarySourceWriterKeepsIncarnationAndTouchesRevision(t *testing.T) {
 				t.Fatalf("ordinary put/read for %v = %+v/%t/%v", tc.id, got, found, err)
 			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pinned.Close() })
+	if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, writer Writer) error {
+		// An expiry page can stage an unchanged Edge once for each Source.
+		// Both edits borrow the same original count.
+		for _, source := range []struct {
+			id  SourceID
+			row Source
+		}{{SourceID{}, reset}, {add, Source{Weight: 9}}} {
+			if err := rows.StageEdgeSources(ctx, writer, key, nil, &Edge{}, func(edits *EdgeSourceEdits) error {
+				return edits.Replace(source.id, &source.row, nil)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertCount := func(view *ReadView, expected uint64) {
+		t.Helper()
+		selection, err := rows.SelectedEdgeSources(ctx, view, key)
+		if err != nil || !selection.found || selection.header.sourcePairs != expected {
+			t.Fatalf("selected Source census = %+v/%v, want %d pairs", selection, err, expected)
+		}
+	}
+	assertCount(pinned, 2)
+	if err := db.WithReadView(func(view *ReadView) error {
+		assertCount(view, 0)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -496,7 +537,7 @@ func TestHiddenBuilderSealsScopedSourcesAcrossWriterBatches(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = view.Close() })
 	header, err := rows.SelectedEdgeSources(ctx, view, key)
-	if err != nil || !header.found || header.header.incarnation != 1 || header.header.revision != 1 {
+	if err != nil || !header.found || header.header.incarnation != 1 || header.header.revision != 1 || header.header.sourcePairs != 1 {
 		t.Fatalf("canonical hidden Source scope = %+v/%v", header, err)
 	}
 	got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, SourceID{})

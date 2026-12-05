@@ -156,6 +156,12 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	// The lease's derived bound already covers the following output families.
 	batch.charge = nil
 	if !batch.oversized && batch.err == nil {
+		if err := batch.finishSourceCensus(db.head.revision + 1); err != nil {
+			return err
+		}
+	}
+	batch.sourceCensus = nil
+	if !batch.oversized && batch.err == nil {
 		if err := batch.finishTombstoneDeadlines(ctx, snap); err != nil {
 			return err
 		}
@@ -242,6 +248,12 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	}
 	if plan.sourceRetirementPreparation != batch.sourceRetirementPreparation {
 		return fmt.Errorf("%w: repeated preparation selected another Source retirement", ErrInvalidManifest)
+	}
+	if err := plan.sorter.Seal(); err != nil {
+		return err
+	}
+	if err := plan.finishSourceCensus(ctx, next.revision); err != nil {
+		return err
 	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err
@@ -529,19 +541,20 @@ func (p *sourceRetirementPreparation) complete() bool {
 // oversized requests need a sorted plan for staged publication.
 type boundedUpdate struct {
 	sourceRetirementPreparation
-	db         *DB
-	generation uint64
-	batch      tarp.WriteBatch
-	sizer      tarp.WriteBatchSizer
-	topology   topology.Changes
-	deadlines  [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate
-	edgeCensus EdgeFloorCensus
-	ctx        context.Context
-	snapshot   *tarp.Snapshot
-	graphBytes uint64
-	charge     *rowRunCharge
-	oversized  bool
-	err        error
+	db           *DB
+	generation   uint64
+	batch        tarp.WriteBatch
+	sizer        tarp.WriteBatchSizer
+	topology     topology.Changes
+	deadlines    [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate
+	sourceCensus map[string]rowrun.Edit
+	edgeCensus   EdgeFloorCensus
+	ctx          context.Context
+	snapshot     *tarp.Snapshot
+	graphBytes   uint64
+	charge       *rowRunCharge
+	oversized    bool
+	err          error
 }
 
 type boundedDeadlineUpdate struct {
@@ -558,6 +571,7 @@ func (b *boundedUpdate) Put(k, v []byte) {
 		b.batch.Put(k, v)
 		b.topology.Note(k, true)
 		b.noteTombstoneDeadline(k, v, false)
+		b.noteSourceCensus(k, v, false)
 	}
 }
 
@@ -569,6 +583,7 @@ func (b *boundedUpdate) Delete(k []byte) {
 		b.batch.Delete(k)
 		b.topology.Note(k, false)
 		b.noteTombstoneDeadline(k, nil, true)
+		b.noteSourceCensus(k, nil, true)
 	}
 }
 

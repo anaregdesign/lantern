@@ -758,6 +758,13 @@ func TestStoredEdgeTerminalDeleteRequiresExactAbsenceAndD4(t *testing.T) {
 		return owner.StoreRows(ctx, rows, snap, writer, gen, StorageKeys[string]{})
 	}
 	apply(putForeign)
+	var foreign tarp.Entry
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		foreign = testPhysicalSourceRow(t, view, rows, key, newID, newer)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.UpdateRows(ctx, write); !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("terminal Delete consumed an unexpected survivor: %v", err)
 	}
@@ -796,9 +803,17 @@ func TestStoredEdgeTerminalDeleteRequiresExactAbsenceAndD4(t *testing.T) {
 	checkWitness(false)
 	putD4(deadline)
 	checkWitness(true)
-	// With no selected header, this deliberately leaves an orphan in a new
-	// incarnation. The matching D4 cannot prove the bucket is absent.
-	apply(putForeign)
+	// Bypass the typed writer to leave an orphan in a new incarnation.
+	// The matching D4 cannot prove the bucket is absent.
+	if err := db.Update(func(_ uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		const scopeBytes, identityBytes = 8, 1 + len(newID.ContribID)
+		offset := len(foreign.Key) - scopeBytes - identityBytes
+		binary.BigEndian.PutUint64(foreign.Key[offset:], db.CommittedRevision()+1)
+		batch.Put(foreign.Key, foreign.Value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	checkWitness(false)
 }
 

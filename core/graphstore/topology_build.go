@@ -28,6 +28,9 @@ func (db *DB) EnsureTopologyStats(ctx context.Context) error {
 // headers and incoming keys have been staged. The caller owns that graph
 // image and must finish this build before publishing or changing its Edges.
 func (g *Generation) BuildTopologyStats(ctx context.Context) error {
+	if err := g.buildSourceCensus(ctx); err != nil {
+		return err
+	}
 	db := g.db
 	db.mu.Lock()
 	if err := g.checkBaseLocked(); err != nil {

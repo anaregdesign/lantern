@@ -285,6 +285,9 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if scanErr != nil {
 			return scanErr
 		}
+		if recovery && uint64(stats.retained.Count) != header.sourcePairs {
+			return fmt.Errorf("%w: retained Source count differs from the selected Edge census", ErrInvalidRow)
+		}
 		key, err := r.decodeEdgeKey(pair)
 		if err != nil {
 			return err

@@ -341,7 +341,8 @@ func (r *Rows[K, V]) edgeValueForWriter(writer Writer, generation uint64, key Ed
 	if revision == 0 {
 		return encodeEdge(edge), nil
 	}
-	return encodeScopedEdge(selectedSourceHeader{edge: edge, incarnation: selected.header.incarnation, revision: revision}), nil
+	selected.header.edge, selected.header.revision = edge, revision
+	return encodeScopedEdge(selected.header), nil
 }
 
 // TouchEdgeSourceRevision co-stages the unchanged logical header after a
