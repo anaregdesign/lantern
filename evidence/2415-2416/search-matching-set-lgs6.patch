@@ -1,0 +1,237 @@
+diff --git a/server/internal/dataruntime/tarp_search_disk_test.go b/server/internal/dataruntime/tarp_search_disk_test.go
+index 927fcaee..952484ee 100644
+--- a/server/internal/dataruntime/tarp_search_disk_test.go
++++ b/server/internal/dataruntime/tarp_search_disk_test.go
+@@ -4,6 +4,9 @@ import (
+ 	"context"
+ 	"crypto/sha256"
+ 	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
+ 	"sync"
+ 	"sync/atomic"
+ 	"testing"
+@@ -15,8 +18,10 @@ import (
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/search"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
++	"github.com/anaregdesign/lantern/server/internal/keyspace"
+ 	"github.com/anaregdesign/lantern/server/internal/query"
+ 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
++	"github.com/anaregdesign/lantern/server/replication"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+ )
+@@ -685,3 +690,211 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// Increasing query matches changes work even when the corpus, vocabulary,
++// document widths, hot keys, and configured admission remain the same.
++func TestTarpDiskSearchMatchingSetAcrossSelectedCut(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
++	defer cancel()
++	const (
++		documents        = 128
++		small            = 8
++		large            = documents - small
++		termsPerDocument = 6 // whole word and its five auxiliary bigrams
++		postingLimit     = 128
++	)
++	receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
++	donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
++	executor := receiver.Executor()
++	limits := query.DefaultLimits()
++	limits.Enabled = true
++	limits.MaxInFlight, limits.DefaultLimit, limits.MaxLimit = 1, 2, 2
++	limits.MaxSessions, limits.MaxSessionHits, limits.MaxSessionBytes = 2, small, 64<<10
++	limits.WorkBudget.MaxPostingVisits = postingLimit
++	limits.WorkBudget.MaxDiskReadBytes = 1 << 20
++	metrics := &fakeHotPathMetrics{}
++	executor.WithSearchLimits(limits).WithHotPathMetrics(metrics)
++	fingerprint := executor.search.ConfigFingerprint()
++	public := executor.Public()
++	key := func(index int) string { return fmt.Sprintf("docs:%03d", index) }
++	seed := func(runtime *ServingRuntime, matches int) {
++		t.Helper()
++		vertices := make([]*pb.Vertex, documents)
++		for i := range vertices {
++			value := "bistro"
++			if i < matches {
++				value = "needle"
++			}
++			vertices[i] = &pb.Vertex{Key: key(i), Value: &pb.Vertex_String_{String_: value}}
++		}
++		result, err := runtime.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices})
++		if err != nil || len(result.GetOutcomes()) != documents {
++			t.Fatalf("seed %d matches: %v", matches, err)
++		}
++		for _, outcome := range result.GetOutcomes() {
++			if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
++				t.Fatalf("seed %d matches: %v", matches, outcome)
++			}
++		}
++	}
++	seed(receiver, small)
++	if err := receiver.StartDiskSearch(ctx, t.TempDir(), false, limits.AnalysisLimits, func(_ string, vertex *pb.Vertex) search.Document {
++		return search.Text(vertex.GetString_())
++	}); err != nil {
++		t.Fatal(err)
++	}
++	ready := func(previous *search.DiskIndex) {
++		t.Helper()
++		var stats search.IndexMemoryStats
++		awaitSearchRefresh(t, func() bool {
++			base := receiver.tarp.diskSearch.base.Load()
++			if base == nil || base == previous {
++				return false
++			}
++			stats = receiver.SearchIndexStats(ctx)
++			return stats.Health == search.IndexHealthy
++		})
++		if stats.PhysicalDocuments != documents || stats.Documents != documents ||
++			stats.LiveTerms != 2*termsPerDocument || stats.Postings != documents*termsPerDocument {
++			t.Fatalf("selected Search census = %+v, want %d documents and %d postings across %d terms", stats, documents, documents*termsPerDocument, 2*termsPerDocument)
++		}
++	}
++	ready(nil)
++	base := receiver.tarp.diskSearch.base.Load()
++	old, err := receiver.GraphStore().Read()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = old.Close() }()
++	checkPins := func(want, retired uint64) {
++		t.Helper()
++		awaitSearchRefresh(t, func() bool {
++			reader := receiver.tarp.diskSearch
++			if !reader.mu.TryLock() {
++				return false
++			}
++			reader.mu.Unlock()
++			stats := receiver.GraphStore().StorageObservation()
++			return stats.GraphReadViews == want && stats.GraphRetiredReadViews == retired
++		})
++	}
++	request := func(query string, cursor []byte) *pb.SearchVerticesRequest {
++		return &pb.SearchVerticesRequest{
++			Query: query, Cursor: cursor, Limit: 2, Prefix: "docs:",
++			Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
++		}
++	}
++	page, err := public.SearchVertices(ctx, request("needle", nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertSearchPage(t, page, []string{key(0), key(1)}, true, false, true)
++	smallWork := metrics.searchExecution[len(metrics.searchExecution)-1].Stats.PostingVisits
++	if smallWork < small || smallWork > postingLimit {
++		t.Fatalf("small match set visited %d postings outside its admitted limit", smallWork)
++	}
++	cursor := page.GetNextCursor()
++	checkPins(1, 0)
++
++	// Ensure donor frame stamps dominate the receiver's copy of the same keys.
++	if err := donor.clock.RestoreFloor(receiver.clock.Now()); err != nil {
++		t.Fatal(err)
++	}
++	seed(donor, large)
++	sink := new(snapshotFrameSink)
++	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
++		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
++	}, sink); err != nil {
++		t.Fatal(err)
++	}
++	spool, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(spool, 0700); err != nil {
++		t.Fatal(err)
++	}
++	installer := replication.NewStoredGraphOnlySnapshotInstaller(executor, receiver.graph, executor,
++		replication.GraphSnapshotSpoolConfig{Directory: spool, MaxDiskBytes: 2 << 20, MaxFrameBytes: 64 << 10})
++	selected, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
++	if err != nil || selected.Graph.Vertices != documents {
++		t.Fatalf("select donor's matching-set generation: %+v/%v", selected, err)
++	}
++	ready(base)
++	if executor.search.ConfigFingerprint() != fingerprint || receiver.graph.VertexCount() != documents ||
++		len(receiver.graph.SnapshotVertices()) != 0 {
++		t.Fatal("selected Snapshot changed policy, corpus cardinality or sparse Vertex ownership")
++	}
++	rows, err := diskRows()
++	if err != nil {
++		t.Fatal(err)
++	}
++	checkCut := func(view *graphstore.ReadView, expectedMatches int) {
++		t.Helper()
++		var total, matches int
++		for entry, err := range rows.Recovery(view.Rows()).Vertices(ctx) {
++			if err != nil {
++				t.Fatal(err)
++			}
++			switch entry.Vertex.Value.GetString_() {
++			case "needle":
++				matches++
++			case "bistro":
++			default:
++				t.Fatalf("unexpected selected Vertex: %+v", entry)
++			}
++			total++
++		}
++		if total != documents || matches != expectedMatches {
++			t.Fatalf("generation %d has %d/exactly %d matches of %d documents", view.Generation, matches, expectedMatches, total)
++		}
++	}
++	checkCut(old, small)
++	if err := receiver.GraphStore().WithReadView(func(active *graphstore.ReadView) error {
++		if active.Generation == old.Generation {
++			t.Fatal("Snapshot did not switch the selected Graph generation")
++		}
++		checkCut(active, large)
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	// Cursor pages borrow the old eight-result ordering from the session.
++	// A fresh query would hit the new generation's posting limit instead.
++	for start := 2; start < small; start += 2 {
++		page, err = public.SearchVertices(ctx, request("needle", cursor))
++		if err != nil {
++			t.Fatal(err)
++		}
++		more := start+2 < small
++		assertSearchPage(t, page, []string{key(start), key(start + 1)}, more, false, more)
++		for _, hit := range page.GetHits() {
++			if hit.GetVertex().GetString_() != "needle" || hit.GetProjectionStatus() != pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_SNAPSHOT {
++				t.Fatalf("old cursor lost the exact full Vertex: %v", hit)
++			}
++		}
++		cursor = page.GetNextCursor()
++	}
++	rejected, err := public.SearchVertices(ctx, request("needle", nil))
++	if rejected != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
++		SearchFailureReasonForTest(err) != pb.SearchErrorReason_SEARCH_WORK_BUDGET_EXHAUSTED {
++		t.Fatalf("large match set escaped deterministic posting admission: %v/%v", rejected, err)
++	}
++	work := metrics.searchExecution[len(metrics.searchExecution)-1]
++	if work.Reason != string(search.WorkPostingVisits) || work.Stats.PostingVisits != postingLimit+1 || work.Results != 0 {
++		t.Fatalf("large match set refusal did not stop at its posting boundary: %+v", work)
++	}
++	checkPins(1, 1)
++	fresh, err := public.SearchVertices(ctx, request("bistro", nil))
++	if err != nil {
++		t.Fatalf("refusal leaked the single fresh Search admission: %v", err)
++	}
++	assertSearchPage(t, fresh, []string{key(large), key(large + 1)}, true, false, true)
++	checkPins(1, 1)
++	if err := old.Close(); err != nil {
++		t.Fatal(err)
++	}
++	checkPins(0, 0)
++	t.Logf("documents=%d terms=%d index postings=%d: matches %d -> %d, Search posting visits %d -> refusal at %d (limit %d)",
++		documents, 2*termsPerDocument, documents*termsPerDocument, small, large, smallWork, work.Stats.PostingVisits, postingLimit)
++}

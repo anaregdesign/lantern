@@ -1,0 +1,274 @@
+diff --git a/server/internal/dataruntime/tarp_receipt_test.go b/server/internal/dataruntime/tarp_receipt_test.go
+index 9588c9f1..ca1456f4 100644
+--- a/server/internal/dataruntime/tarp_receipt_test.go
++++ b/server/internal/dataruntime/tarp_receipt_test.go
+@@ -5,6 +5,8 @@ import (
+ 	"context"
+ 	"encoding/binary"
+ 	"errors"
++	"fmt"
++	"math"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -1189,3 +1191,260 @@ func TestTarpReceiptVertexPublicationUsesCertifiedConnectedTopology(t *testing.T
+ 		t.Fatalf("incident Receipt Delete did not defer before WAL: %v", err)
+ 	}
+ }
++
++type receiptWidthSender func(*pb.SnapshotResponse) error
++
++func (send receiptWidthSender) Send(frame *pb.SnapshotResponse) error { return send(frame) }
++
++func TestTarpReceiptOriginalResultWidthAtFixedCount(t *testing.T) {
++	const groupWidth, groups, pageSize = 16, 4, 8
++	const count = groupWidth * groups
++	resource := mutationreceipt.ResourceIdentity{Key: "t00", Head: "h00"}
++	narrow := mutationreceipt.Receipt{Intent: mutationreceipt.Intent{
++		Kind: mutationreceipt.DeleteEdge, Resource: resource,
++	}, Result: []byte{1}}
++	wide := mutationreceipt.Receipt{Intent: mutationreceipt.Intent{
++		Kind: mutationreceipt.AddEdge, Resource: resource, HasContrib: true,
++	}, Result: make([]byte, 4)}
++	for _, tc := range []struct {
++		name string
++		row  mutationreceipt.Receipt
++	}{
++		{"delete-original-one-byte", narrow},
++		{"add-original-four-bytes", wide},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, dir := t.Context(), t.TempDir()
++			cfg := durableRuntimeTestConfig(dir)
++			cfg.NamespaceFormat, cfg.DefaultTTL = keyspace.Version, 0
++			cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
++				graph.RetainDanglingEdgeHistory()
++				graphcache.EnableStorageKeyPrefixIndex(graph)
++				return nil
++			}
++			cfg.Receipt.MaxEntries, cfg.Receipt.MaxBytes = 4*count, count*wide.LogicalBytes()
++			cfg.Log.Capacity = 4
++			rt, exec := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, true, true)
++
++			// Both profiles apply the same Add and Delete commands in the same
++			// order. The stored Original belongs to one command in each pair.
++			put := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "hot-tail"}, {Key: "hot-head"}}}
++			keys := make([]*pb.EdgeKey, groupWidth)
++			for i := range keys {
++				tail, head := fmt.Sprintf("t%02d", i), fmt.Sprintf("h%02d", i)
++				put.Vertices = append(put.Vertices, &pb.Vertex{Key: tail}, &pb.Vertex{Key: head})
++				keys[i] = &pb.EdgeKey{Tail: tail, Head: head}
++			}
++			if _, err := exec.Public().PutVertices(ctx, put); err != nil {
++				t.Fatal(err)
++			}
++			hot := &pb.Edge{Tail: "hot-tail", Head: "hot-head", Weight: 7}
++			hotID := graphcache.ContribID{0x80}
++			if _, err := exec.Public().AddEdge(ctx, &pb.AddEdgeRequest{Edge: hot, ContribId: hotID[:]}); err != nil {
++				t.Fatal(err)
++			}
++
++			wantResults := make(map[mutationreceipt.ID][]byte, count)
++			ids := make([][]byte, 0, count)
++			var replay func(*Executor)
++			for group := range groups {
++				rc := publicReceiptContext(t, rt, byte(1+group*groupWidth), groupWidth)
++				add := &pb.AddEdgesRequest{}
++				del := &pb.DeleteEdgesRequest{Edges: keys}
++				if tc.row.HasContrib {
++					add.ReceiptContext = rc
++				} else {
++					del.ReceiptContext = rc
++				}
++				for i, key := range keys {
++					add.Edges = append(add.Edges, &pb.Edge{
++						Tail: key.Tail, Head: key.Head, Weight: float32(i+1) / 4,
++					})
++					id := graphcache.ContribID{byte(group + 1), byte(i + 1)}
++					add.ContribIds = append(add.ContribIds, id[:])
++				}
++				added, err := exec.Public().AddEdges(ctx, add)
++				if err != nil || added.GetWritten() != groupWidth {
++					t.Fatalf("Add Original group %d: %v / %v", group, added, err)
++				}
++				deleted, err := exec.Public().DeleteEdges(ctx, del)
++				if err != nil || deleted.GetDeleted() != groupWidth {
++					t.Fatalf("Delete Original group %d: %v / %v", group, deleted, err)
++				}
++				for i, raw := range rc.OperationIds {
++					id, err := mutationreceipt.DecodeID(raw)
++					if err != nil || added.GetEffectiveWeights()[i] != add.Edges[i].Weight || !deleted.GetExisted()[i] {
++						t.Fatalf("bad Original %d/%d: %v / %v / %v", group, i, added, deleted, err)
++					}
++					wantResults[id] = []byte{1}
++					if tc.row.HasContrib {
++						wantResults[id] = binary.BigEndian.AppendUint32(nil, math.Float32bits(add.Edges[i].Weight))
++					}
++					ids = append(ids, raw)
++				}
++				if group == 0 {
++					replay = func(exec *Executor) {
++						t.Helper()
++						if tc.row.HasContrib {
++							if got, err := exec.Public().AddEdges(ctx, add); err != nil || !proto.Equal(got, added) {
++								t.Fatalf("Add replay: %v / %v", got, err)
++							}
++						} else if got, err := exec.Public().DeleteEdges(ctx, del); err != nil || !proto.Equal(got, deleted) {
++							t.Fatalf("Delete replay: %v / %v", got, err)
++						}
++					}
++				}
++			}
++
++			// Retain the same four unrelated relay entries in both profiles.
++			for i := range cfg.Log.Capacity {
++				if _, err := exec.Public().PutVertex(ctx, &pb.PutVertexRequest{
++					Vertex: &pb.Vertex{Key: hot.Tail, Value: &pb.Vertex_Int64{Int64: int64(i)}},
++				}); err != nil {
++					t.Fatal(err)
++				}
++			}
++			seq := exec.LocalSeq(cfg.NodeID)
++			relayBytes := assertPublishedRelayStorageBytes(t, rt)
++			if seq != 2+2*groups+uint64(cfg.Log.Capacity) {
++				t.Fatalf("unexpected local Origin %d", seq)
++			}
++			wantCharge := count * tc.row.LogicalBytes()
++			before := func() tarpReceiptCut {
++				t.Helper()
++				var cut tarpReceiptCut
++				err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++					var err error
++					cut, err = readTarpReceiptCut(view.Snapshot, view.Generation)
++					return err
++				})
++				if err != nil || cut.count != count || cut.bytes != wantCharge || cut.retiredCount != 0 {
++					t.Fatalf("selected Receipt witness = %+v / %v, wanted %d rows and %d bytes", cut, err, count, wantCharge)
++				}
++				return cut
++			}()
++			rc := publicReceiptContext(t, rt, 0x80, count)
++			oversized := &pb.DeleteEdgesRequest{ReceiptContext: rc}
++			for range groups {
++				oversized.Edges = append(oversized.Edges, keys...)
++			}
++			if count*2 > cfg.Receipt.MaxEntries || wantCharge+count*narrow.LogicalBytes() <= cfg.Receipt.MaxBytes {
++				t.Fatal("oversized fixture would not isolate logical byte admission")
++			}
++			if got, err := exec.Public().DeleteEdges(ctx, oversized); got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
++				t.Fatalf("oversized Original produced a response or missed capacity: %v / %v", got, err)
++			}
++			replay(exec)
++			if err := rt.Close(); err != nil {
++				t.Fatal(err)
++			}
++
++			rt, exec = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
++			replay(exec)
++			origins := requireTarpPeerOriginFrontier(t, rt)
++			if len(origins) != 1 || origins[0].GetLastSeq() != seq || exec.LocalSeq(cfg.NodeID) != seq ||
++				len(rt.log.RetainedEntries()) != cfg.Log.Capacity || assertPublishedRelayStorageBytes(t, rt) != relayBytes {
++				t.Fatalf("refusal or replay changed Origin or relay: %v / %d", origins, exec.LocalSeq(cfg.NodeID))
++			}
++			if status, err := exec.Public().GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{
++				OperationId: rc.OperationIds[0],
++			}); err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED {
++				t.Fatalf("rejected Original became observable: %v / %v", status, err)
++			}
++			if got, err := exec.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: hot.Tail, Head: hot.Head}); err != nil || got.GetEdge().GetWeight() != hot.Weight {
++				t.Fatalf("fixed hot Edge changed: %v / %v", got, err)
++			}
++			if got, err := exec.Public().GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{
++				OperationIds: slices.Repeat(ids[:1], MaxReceiptStatusBatchSize+1),
++			}); got != nil || connect.CodeOf(err) != connect.CodeInvalidArgument {
++				t.Fatalf("oversized status request was materialized: %v / %v", got, err)
++			}
++
++			var maxPageBytes int
++			for page := range slices.Chunk(ids, pageSize) {
++				got, err := exec.Public().GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{OperationIds: page})
++				if err != nil || len(got.GetStatuses()) != pageSize {
++					t.Fatalf("status page: %v / %v", got, err)
++				}
++				if size := proto.Size(got); size > 4096 {
++					t.Fatalf("fixed-size test page encoded %d bytes", size)
++				} else {
++					maxPageBytes = max(maxPageBytes, size)
++				}
++				for i, status := range got.GetStatuses() {
++					id, _ := mutationreceipt.DecodeID(page[i])
++					if !bytes.Equal(status.GetOperationId(), page[i]) || status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
++						t.Fatalf("point status identity or state changed: %v", status)
++					}
++					result := status.GetReceipt().GetOriginalResult()
++					switch value := result.GetResult().(type) {
++					case *pb.ReceiptResult_AddEdgeEffectiveWeight:
++						if !tc.row.HasContrib || math.Float32bits(value.AddEdgeEffectiveWeight) != binary.BigEndian.Uint32(wantResults[id]) {
++							t.Fatalf("Add result changed: %v", result)
++						}
++					case *pb.ReceiptResult_DeleteEdgeExisted:
++						if tc.row.HasContrib || !value.DeleteEdgeExisted {
++							t.Fatalf("Delete result changed: %v", result)
++						}
++					default:
++						t.Fatalf("Original result kind changed: %T", value)
++					}
++				}
++			}
++
++			snapshot := &pb.SnapshotRequest{
++				NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
++				ReceiptOriginSection: true, MaxFrameBytes: 4096,
++			}
++			var frames, resultBytes, logicalBytes, sources uint64
++			var footer *pb.SnapshotFooter
++			if err := rt.Replication().Snapshot(ctx, snapshot, receiptWidthSender(func(frame *pb.SnapshotResponse) error {
++				if proto.Size(frame) > int(snapshot.MaxFrameBytes) {
++					t.Fatalf("published oversized Snapshot frame: %d", proto.Size(frame))
++				}
++				if frame.GetEdge() != nil {
++					sources++
++				}
++				if row := frame.GetReceipt(); row != nil {
++					receipt, err := receiptFromSnapshotRow(row)
++					want, present := wantResults[receipt.ID]
++					if err != nil || !present || !bytes.Equal(receipt.Result, want) {
++						t.Fatalf("Snapshot Original %x: %x / %x / %v", receipt.ID, receipt.Result, want, err)
++					}
++					delete(wantResults, receipt.ID)
++					resultBytes += uint64(len(receipt.Result))
++					logicalBytes += receipt.LogicalBytes()
++					frames++
++				}
++				if end := frame.GetFooter(); end != nil {
++					footer = end
++				}
++				return nil
++			})); err != nil {
++				t.Fatal(err)
++			}
++			if frames != count || len(wantResults) != 0 || resultBytes != count*uint64(len(tc.row.Result)) ||
++				logicalBytes != wantCharge || sources != 1 || footer.GetVertexCount() != uint64(len(put.Vertices)) ||
++				footer.GetEdgeCount() != 1 || footer.GetOriginCount() != 1 || footer.GetActiveReceiptCount() != count ||
++				footer.GetRetiredReceiptCount() != 0 || footer.GetEdgeTombstoneCount() != groupWidth {
++				t.Fatalf("selected Snapshot: %d Receipt frames, result=%d charged=%d Sources=%d, %v", frames, resultBytes, logicalBytes, sources, footer)
++			}
++			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++				cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
++				if err != nil || cut.digest != before.digest || cut.count != before.count || cut.bytes != before.bytes {
++					t.Fatalf("Original witness changed after refusal and reopen: %+v / %v", cut, err)
++				}
++				return err
++			}); err != nil {
++				t.Fatal(err)
++			}
++			stats := rt.receipt.store.Stats()
++			if stats.Entries != 0 || stats.Bytes != 0 || rt.receipt.retired != nil || rt.GraphStore().StorageObservation().GraphReadViews != 0 {
++				t.Fatalf("resident ledger or open pin: %+v / %p / %+v", stats, rt.receipt.retired, rt.GraphStore().StorageObservation())
++			}
++			t.Logf("active=%d retired=0 result_bytes=%d charged=%d max_bytes=%d page=%d max_page_proto_bytes=%d graph=%dV/%dE/%dS origin=1(seq=%d) relay=%d(%dB) clock_store_entries=0 clock_store_bytes=0",
++				frames, resultBytes, logicalBytes, cfg.Receipt.MaxBytes, pageSize, maxPageBytes,
++				footer.GetVertexCount(), footer.GetEdgeCount(), sources, seq, cfg.Log.Capacity, relayBytes)
++		})
++	}
++}

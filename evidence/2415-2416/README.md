@@ -57,3 +57,23 @@ The separate Edge test fixes 4,096 permanent Vertex endpoints and both maximum a
 Use the same exact `d0153c282fc4b170124ccdfa84a59e19230bb961` source and commands as the Vertex case. For Contribution D4, substitute `contribution-d4-axis-lgs6.patch` and `TestGraphStoreStructuralContributionD4Axis`. For Edge D3 and D4, use `edge-floor-axes-lgs6.patch` and `TestGraphStoreStructuralEdgeFloorAxes`. Apply each patch in its own clean checkout.
 
 Actual namespaced GraphOnly Full reopens grow each historical floor family independently from 128 to 2,048 selected rows with two fixed Vertices, one live Edge, one live Source, and the same causal cap of 2,048. The Contribution D4 heap and both Edge D4 heaps have zero length and capacity, position indexes are nil and the Edge D3 map is nil. All floor cells have zero retained read pins and the fixed Edge result remains exact. Selected point reads, D4 deadline companions and minima, and the old pin agree with each fixture. The Contribution D4 case also exercises a below-cap staged abort and a distinct ID refusal at capacity. The Edge D3 and D4 cases keep the alternate causal family empty and both verify zero pending edits after reopen. These results identify structural ownership at the selected cuts.
+
+## LGS6 and active Receipt Original result width
+
+Use the same exact `d0153c282fc4b170124ccdfa84a59e19230bb961` source in a clean checkout with `receipt-width-axis-lgs6.patch`.
+
+```sh
+go test -p=1 -race -count=1 -shuffle=on ./server/internal/dataruntime -run '^TestTarpReceiptOriginalResultWidthAtFixedCount$' -v
+```
+
+The certified namespaced Receipt profile holds 64 active Originals and a fixed Graph with 34 Vertices, one Edge, one Source and the same Origin and bounded relay shape. A 1-byte DeleteEdge result and a 4-byte AddEdge result produce 64 and 256 persisted result bytes. Total logical Receipt charges are 8,320 and 13,184 B. The remaining 4,672 B difference belongs to Add reverse bindings. The byte-over-limit Original is rejected before publication. Fixed eight-item status pages, the request item ceiling, native Snapshot Original bytes, exact duplicate results through Full reopen, zero resident Receipt entries and no leaked pins were verified. The case covers active results and in-process status/producer budgets. Current OIDC authorization and transport response accounting retain separate worklist conditions.
+
+## LGS6 and Search matching set
+
+Use the same exact source in its own clean checkout with `search-matching-set-lgs6.patch`.
+
+```sh
+go test -p=1 -race -count=3 -shuffle=on ./server/internal/dataruntime -run '^TestTarpSearchMatchingSetGrowthKeepsCertifiedBoundedPages$' -v
+```
+
+The GraphOnly namespaced corpus keeps 128 documents, 12 analyzed terms, 768 postings, one admitted search and fixed page, session and storage budgets. A selected native Snapshot changes the matching set from 8 to 120 with the initial hot rows unchanged. The query moves from 96 posting visits to a typed ResourceExhausted at visit 129 under a 128-visit limit, without a partial response. The old Graph pin and full-Vertex cursor preserve exact results. A complementary query succeeds after refusal and all Graph pins and disk-reader ownership are released. This case changes per-term document frequency while holding corpus and index size fixed. It exercises the native in-process Snapshot path.
