@@ -35,6 +35,7 @@ func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
 	for _, req := range []*pb.AddEdgeRequest{
 		{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 2}, ContribId: firstID[:]},
 		{Edge: &pb.Edge{Tail: "other-tail", Head: "other-head", Weight: 3}, ContribId: secondID[:]},
+		{Edge: &pb.Edge{Tail: "disjoint-tail", Head: "disjoint-head", Weight: 4}, ContribId: firstID[:]},
 	} {
 		if _, err := setup.Public().AddEdge(ctx, req); err != nil {
 			t.Fatal(err)
@@ -66,11 +67,68 @@ func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
 	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, putPeer) != 0 || service.publicationFaultCount != 1 {
 		t.Fatalf("pending ordered Put = %v, faults %d", err, service.publicationFaultCount)
 	}
-	remoteDelete := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deletePeer[:], Seq: 1,
-		Hlc: newHLC(stamp.UnixNano()+1, deletePeer), TombstoneExpiration: timestamppb.New(stamp.Add(time.Hour).Add(time.Nanosecond)),
-		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{{Tail: tail, Head: head}}}}}}
-	if err := service.ApplyMutation(ctx, remoteDelete); connect.CodeOf(err) != connect.CodeUnavailable || requireCommittedOriginSequence(t, service, deletePeer) != 0 {
-		t.Fatalf("overlapping peer Delete = %v", err)
+	held := service.provedPeerGraphOwner(putPeer)
+	if held == nil {
+		t.Fatal("test did not retain a proved Put Original")
+	}
+	original, err := encodeReceiptWALUnion(held.walOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerDelete := func(origin hlc.NodeID, stamp time.Time, op *pb.MutationOp) *pb.Mutation {
+		return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+			Hlc: newHLC(stamp.UnixNano(), origin), TombstoneExpiration: timestamppb.New(stamp.Add(time.Hour)), Op: op}
+	}
+	pointDelete := func(tail, head string) *pb.MutationOp {
+		return &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{{Tail: tail, Head: head}}}}}
+	}
+	contributionPeer := hlc.NodeID{0x45}
+	overlaps := []struct {
+		name     string
+		origin   hlc.NodeID
+		op       *pb.MutationOp
+		original *pb.Mutation
+	}{
+		{name: "Edge", origin: deletePeer, op: pointDelete(tail, head)},
+		{name: "Contribution", origin: contributionPeer, op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContributions{
+			DeleteEdgeContributions: &pb.DeleteEdgeContributionsRequest{Contributions: []*pb.EdgeContributionKey{
+				{Tail: tail, Head: head, ContribId: firstID[:]},
+			}},
+		}}},
+	}
+	for i := range overlaps {
+		tc := &overlaps[i]
+		t.Run(tc.name, func(t *testing.T) {
+			at := service.remoteValidationWall().Add(hlc.DefaultMaxSkew / 4)
+			request := peerDelete(tc.origin, at, tc.op)
+			tc.original = request
+			highWater := rt.ReceiptStats().HighWaterMillis
+			if at.UnixMilli() <= highWater {
+				t.Fatal("refused delivery would not advance the clock")
+			}
+			tip, _ := rt.log.LastSeq()
+			revision := rt.GraphStore().CommittedRevision()
+			err := service.ApplyMutation(ctx, request)
+			if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, errPendingGraphFirstEdgeRepair) ||
+				requireCommittedOriginSequence(t, service, tc.origin) != 0 {
+				t.Fatalf("overlapping peer Delete = %v", err)
+			}
+			if got := rt.ReceiptStats().HighWaterMillis; got != highWater {
+				t.Errorf("refused Delete advanced high-water from %d to %d", highWater, got)
+			}
+			if after, _ := rt.log.LastSeq(); after != tip || rt.GraphStore().CommittedRevision() != revision ||
+				service.publicationFaultCount != 1 || service.provedPeerGraphOwner(putPeer) != held || service.receiptCommitFaulted {
+				t.Errorf("refused Delete changed the selected cut or earlier Put custody")
+			}
+			pending := service.pendingMutations[tc.origin][1]
+			if pending == nil || pending.applied || pending.walOp != nil || pending.originProof != nil || !proto.Equal(pending.mutation, request) {
+				t.Errorf("refused Delete did not retain only its sender delivery: %+v", pending)
+			}
+			retained, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil || !bytes.Equal(retained, original) {
+				t.Errorf("refused Delete changed the exact Put Original: %v", err)
+			}
+		})
 	}
 	if _, err := service.Public().DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: "tail", Head: "head"}); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("overlapping local Delete = %v", err)
@@ -82,13 +140,29 @@ func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
 	if err != nil || !out.GetExisted() || service.LocalSeq(cfg.NodeID) != before+1 || service.publicationFaultCount != 1 || service.receiptCommitFaulted {
 		t.Fatalf("disjoint Contribution Delete = %v, %v, faults %d", out, err, service.publicationFaultCount)
 	}
+	disjointPeer := hlc.NodeID{0x46}
+	disjoint := peerDelete(disjointPeer, service.remoteValidationWall().Add(hlc.DefaultMaxSkew/4),
+		pointDelete(keyspace.DataPrefix+"disjoint-tail", keyspace.DataPrefix+"disjoint-head"))
+	if err := service.ApplyMutation(ctx, disjoint); err != nil || requireCommittedOriginSequence(t, service, disjointPeer) != 1 ||
+		service.publicationFaultCount != 1 || rt.ReceiptStats().HighWaterMillis < hlcFromProto(disjoint.GetHlc()).WallNs/int64(time.Millisecond) {
+		t.Fatalf("disjoint peer Delete failed while the Put waited: %v", err)
+	}
 	if err := service.ApplyMutation(ctx, put); err != nil || requireCommittedOriginSequence(t, service, putPeer) != 1 {
 		t.Fatalf("original peer Put repair = %v", err)
 	}
-	if err := service.ApplyMutation(ctx, remoteDelete); err != nil || requireCommittedOriginSequence(t, service, deletePeer) != 1 {
-		t.Fatalf("original overlapping peer Delete retry = %v", err)
+	for _, tc := range overlaps {
+		if err := service.ApplyMutation(ctx, tc.original); err != nil || requireCommittedOriginSequence(t, service, tc.origin) != 1 {
+			t.Fatalf("original overlapping peer %s Delete retry = %v", tc.name, err)
+		}
+		tip, _ := rt.log.LastSeq()
+		err := service.ApplyMutation(ctx, tc.original)
+		if got, _ := rt.log.LastSeq(); err != nil || got != tip {
+			t.Fatalf("replayed peer %s Delete changed the relay at %d: %v", tc.name, got, err)
+		}
 	}
-	for _, key := range []*pb.GetEdgeRequest{{Tail: "tail", Head: "head"}, {Tail: "other-tail", Head: "other-head"}} {
+	for _, key := range []*pb.GetEdgeRequest{
+		{Tail: "tail", Head: "head"}, {Tail: "other-tail", Head: "other-head"}, {Tail: "disjoint-tail", Head: "disjoint-head"},
+	} {
 		if _, err := service.Public().GetEdge(ctx, key); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Fatalf("accepted Delete did not retire Edge %v: %v", key, err)
 		}

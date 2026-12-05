@@ -219,6 +219,13 @@ The repaired Add and successful Put retry can select in either order. This
 does not admit shared-endpoint borrowing or detached Reset recovery for
 Receipt Put.
 
+While an Original awaits repair on a certified Receipt cut, an ordinary
+peer Edge or Contribution Delete must also prove its independent preimage
+scope before advancing the durable retention clock. An overlapping delivery
+stays queued without changing the selected cut or the older Original.
+A proved disjoint Delete can still stage and publish; ordinary HLC and
+deadline validation remains in force.
+
 A certified GraphOnly implicit Put can use the selected Vertex rows and
 settled incidence outside an unrelated detached Reset. The writer rechecks
 those rows and the endpoint degree on its cut. It can create a missing

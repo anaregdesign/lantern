@@ -184,6 +184,36 @@ func (s *Executor) needsSettledEdgeDeletePreimage() bool {
 	return graph != nil && graph.UsesSettledUnprojectedEdgeHeaders()
 }
 
+// While a certified Receipt cut has applied Originals awaiting repair, a
+// peer Delete without an independent preimage stays queued. Check its scope
+// before advancing the durable retention clock.
+func (s *Executor) checkReceiptEdgeDeleteCut(m *pb.Mutation) error {
+	if s.publicationFaultCount == 0 || !s.receiptUsesDurableEdgeTopology() {
+		return nil
+	}
+	op := m.GetOp()
+	switch op.GetOp().(type) {
+	case *pb.MutationOp_DeleteEdge, *pb.MutationOp_DeleteEdges:
+		if s.storedExactEdgeDeleteGraphLocked(exactEdgeDeleteMutationKeys(op)) != nil {
+			return nil
+		}
+	case *pb.MutationOp_DeleteEdgeContribution, *pb.MutationOp_DeleteEdgeContributions:
+		if s.tombstoneTTL <= 0 {
+			return nil
+		}
+		keys, _, err := edgeContributionDeleteMutationKeys(op)
+		if err != nil {
+			return connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		if s.storedContributionDeleteGraphLocked(keys) != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+}
+
 func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string], absentOnly bool) bool {
 	pairs := make(map[graphcache.EdgeKey[string]]struct{}, len(keys))
 	endpoints := make(map[string]struct{}, 2*len(keys))

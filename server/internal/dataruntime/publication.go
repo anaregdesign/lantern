@@ -1574,6 +1574,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			if err := s.validateDurableRemoteHLC(ts); err != nil {
 				return err
 			}
+			if err := s.checkReceiptEdgeDeleteCut(m); err != nil {
+				return err
+			}
 			if err := s.persistDurableRemoteClockHighWater(ts); err != nil {
 				return err
 			}
