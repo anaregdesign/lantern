@@ -279,11 +279,14 @@ The namespaced GraphOnly and Receipt peer planes advertise counted Resume on
 authenticated `PeerStatus` when finite message limits permit it. Pump and
 anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
 stream. The responder separately accounts for upload decoding, member-owned
-scratch, the retained-history proof and delivered response bytes. It proves
+scratch, live stream slots, the retained-history proof and delivered response
+bytes. Each certified member can hold two streams within the cohort limit.
+It proves
 continuity against a committed cut before emitting mutations in relay order.
 At the end of the captured relay suffix, a stream with at most one ahead
 Origin releases the upload file and member scratch reservation. It keeps a
-single admitted position when needed to suppress earlier live sequences.
+single admitted position when needed to suppress earlier live sequences and
+holds its stream slot through handler exit.
 Requests with several ahead Origins retain their charged upload until closing.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
@@ -292,6 +295,13 @@ Pump and anti-entropy query a single Origin on the committed cut. An unscoped
 durable `PeerStatus` returns the complete vector through 128 Origins. Above
 that limit it requires a point query before visiting rows. Anti-entropy
 discards local Snapshot resume positions for peers that have left discovery.
+
+An ordinary peer mutation received ahead of its predecessor charges the
+encoded frame and a separate 32 MiB shared logical allowance for retained
+protobuf structure before cloning. Promotion to the frontier keeps that
+charge until publication or discard, including Original repair. A contiguous
+predecessor can enter with its existing allowance when the future buffer is
+full.
 
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
