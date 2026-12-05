@@ -173,29 +173,42 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 					defer tx.Abort()
 					original := graphstore.Source{HLC: oldStamp, Weight: 3}
 					foreign := graphstore.Source{HLC: oldStamp, Weight: 18}
-					change := func(from, to graphstore.Source, corrupt bool) {
-						t.Helper()
-						if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-							if corrupt {
-								w = corruptEdgeResetSourceWriter{w}
-							}
-							return rows.ReplaceSource(w, g, key, graphstore.SourceID{}, &from, &to)
-						}); err != nil {
-							t.Fatal(err)
-						}
+					if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return rows.ReplaceSource(w, g, key, graphstore.SourceID{}, &original, &foreign)
+					}); err != nil {
+						t.Fatal(err)
 					}
-					change(original, foreign, false)
 					before := db.CommittedRevision()
 					if err := write(tx, nil); !errors.Is(err, ErrStoredEdgeResetPreimage) || db.CommittedRevision() != before {
 						t.Fatalf("different Source at the original HLC advanced the cut: %v", err)
 					}
-					change(foreign, original, true)
+
+					// Lend the selected physical key directly so the fixture
+					// corrupts the current Source incarnation and leaves its
+					// order row and Edge header intact.
+					primary := testPhysicalSourceRow(t, old, rows, key, graphstore.SourceID{}, original)
+					writePrimary := func(payload []byte) {
+						t.Helper()
+						if err := db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+							if gen != old.Generation {
+								return graphstore.ErrGenerationChanged
+							}
+							if _, err := snap.Get(primary.Key); err != nil {
+								return err
+							}
+							batch.Put(primary.Key, payload)
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					writePrimary(nil)
 					before = db.CommittedRevision()
 					if err := write(tx, nil); !errors.Is(err, graphstore.ErrInvalidRow) || errors.Is(err, ErrStoredEdgeResetPreimage) || db.CommittedRevision() != before {
 						t.Fatalf("malformed Source must surface a storage failure: %v", err)
 					}
 					checkUnapplied()
-					change(original, original, false)
+					writePrimary(primary.Value)
 				}()
 			}
 			func() {
@@ -227,6 +240,17 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if !projectedReceipt {
+				if err := db.WithReadView(func(view *graphstore.ReadView) error {
+					header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+					if err != nil || !found || header != (graphstore.Edge{HLC: stamp}) {
+						t.Fatalf("selected Reset Edge header = %+v/%t/%v", header, found, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			source, found, err := rows.GetSource(old.Snapshot, old.Generation, key, graphstore.SourceID{})
 			if err != nil || !found || source.Weight != 3 {
 				t.Fatalf("old pin observed a new Reset: %+v/%t/%v", source, found, err)
@@ -234,11 +258,6 @@ func TestEdgeResetTransactionStagesBeforePublishing(t *testing.T) {
 		})
 	}
 }
-
-// A same-HLC ReplaceSource writes only the Source payload.
-type corruptEdgeResetSourceWriter struct{ graphstore.Writer }
-
-func (w corruptEdgeResetSourceWriter) Put(key, _ []byte) { w.Writer.Put(key, nil) }
 
 func TestEdgeResetTransactionRequiresOriginalCut(t *testing.T) {
 	ctx := t.Context()
