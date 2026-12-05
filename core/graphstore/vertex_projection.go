@@ -103,18 +103,7 @@ func (r *Rows[K, V]) readVertexHeader(ctx context.Context, snap *tarp.Snapshot, 
 	if err != nil {
 		return VertexHeader{}, false, err
 	}
-	if charge != nil {
-		return rowcodec.ReadCharged(ctx, snap, physical, parseVertexHeader, charge)
-	}
-	data, err := snap.GetContextWithAdmission(ctx, physical, checkVertexHeaderSize)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return VertexHeader{}, false, nil
-	}
-	if err != nil {
-		return VertexHeader{}, false, err
-	}
-	header, err := parseVertexHeader(data)
-	return header, err == nil, err
+	return rowcodec.ReadSized(ctx, snap, physical, parseVertexHeader, charge, checkVertexHeaderSize)
 }
 
 func parseVertexProjection(data []byte) (time.Time, hlc.Timestamp, error) {
@@ -159,7 +148,7 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 		if verifyData {
 			read = snap.GetDataWithAdmission
 		}
-		for k, err := range vertexKeysInBounds(ctx, snap, bounds, reverse, admitKey) {
+		for k, err := range keysInBounds(ctx, snap, bounds, reverse, admitKey) {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
@@ -179,7 +168,7 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBound
 	}
 }
 
-func vertexKeysInBounds(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
+func keysInBounds(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
 	options := scanOptions(reverse)
 	if admit != nil {
 		return snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit, options...)
@@ -261,7 +250,7 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 		if charge != nil {
 			headers = projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
 			attachments = func(yield func(tarp.Entry, error) bool) {
-				for key, err := range vertexKeysInBounds(ctx, snap, vertices, reverse, admitKey) {
+				for key, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
 					if !yield(tarp.Entry{Key: key}, err) || err != nil {
 						return
 					}
@@ -399,7 +388,25 @@ func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		}
 		_, lower = tarp.PrefixRange(prefix)
 	}
-	if err := unknown(lower, header.upper); err != nil {
+	retirement, err := sourceRetirementKey(gen)
+	if err != nil {
+		return err
+	}
+	if err := unknown(lower, retirement); err != nil {
+		return err
+	}
+	if found, err := rowExists(ctx, snap, string(retirement)); err != nil {
+		return err
+	} else if found {
+		head, err := readManifest(snap.Get)
+		if err != nil {
+			return err
+		}
+		if head.sourceRetirement != gen {
+			return fmt.Errorf("%w: unowned Source retirement descriptor", ErrInvalidRow)
+		}
+	}
+	if err := unknown(append(retirement, 0), header.upper); err != nil {
 		return err
 	}
 	_, err = VertexExpiryWatermark(ctx, snap, gen)

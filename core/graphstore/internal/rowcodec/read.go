@@ -13,27 +13,42 @@ func Read[T any](snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error)
 }
 
 func ReadCharged[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error) (T, bool, error) {
+	return read(ctx, snap, key, decode, charge, nil)
+}
+
+// ReadSized checks the indexed width before Tarp allocates the value. A
+// caller's refusal still takes precedence over decoding an invalid row.
+func ReadSized[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error, checkSize func(int64) error) (T, bool, error) {
+	return read(ctx, snap, key, decode, charge, checkSize)
+}
+
+func read[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error, checkSize func(int64) error) (T, bool, error) {
 	var zero T
 	var value []byte
 	var err error
-	if charge == nil {
+	if charge == nil && checkSize == nil {
 		value, err = snap.GetContext(ctx, key)
 	} else {
-		var chargeErr error
+		var admissionErr error
 		value, err = snap.GetContextWithAdmission(ctx, key, func(valueBytes int64) error {
-			if valueBytes > int64(math.MaxInt-len(key)) {
-				chargeErr = errors.New("graphstore: encoded row exceeds the read charge range")
-			} else {
-				chargeErr = charge(len(key) + int(valueBytes))
+			if charge != nil {
+				if valueBytes > int64(math.MaxInt-len(key)) {
+					admissionErr = errors.New("graphstore: encoded row exceeds the read charge range")
+				} else {
+					admissionErr = charge(len(key) + int(valueBytes))
+				}
 			}
-			return chargeErr
+			if admissionErr == nil && checkSize != nil {
+				admissionErr = checkSize(valueBytes)
+			}
+			return admissionErr
 		})
-		// Only the index can report an absent row. Preserve a refusal even
-		// when the supplied charge error happens to wrap ErrNotFound.
-		if chargeErr != nil {
-			return zero, false, chargeErr
+		// Only the index can report an absent row. Preserve a callback
+		// refusal even when the supplied error wraps ErrNotFound.
+		if admissionErr != nil {
+			return zero, false, admissionErr
 		}
-		if errors.Is(err, tarp.ErrNotFound) {
+		if charge != nil && errors.Is(err, tarp.ErrNotFound) {
 			return zero, false, charge(len(key))
 		}
 	}

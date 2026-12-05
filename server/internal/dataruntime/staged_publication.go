@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"connectrpc.com/connect"
@@ -26,7 +27,7 @@ import (
 type stagedPublication struct {
 	service       *Executor
 	applyWindow   graphstore.RowApplyWindow
-	scratchBytes  uint64 // only a fresh local MutateGraph can refuse a sort-run reservation
+	scratchBytes  uint64 // optional per-operation ceiling for local MutateGraph
 	attempted     bool
 	observe       func(context.Context, string)
 	local         bool
@@ -335,7 +336,13 @@ func (p *stagedPublication) commitStagedMutationLocked(
 			if wal != relay || rows == nil {
 				return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("staged graph publication requires the exact Tarp owner and rows")}
 			}
-			return relay.writeWithApplyWindow(entry, rows, p.applyWindow, &attempt.prepared, p.scratchBytes, plan)
+			scratchBytes := p.scratchBytes
+			vertex, _ := rows.(*localVertexWALWriter)
+			if scratchBytes == 0 && relay.db.VolumeBudget() != nil && (vertex == nil || !vertex.repairing()) {
+				// Use the exact plan charge and the shared volume ceiling.
+				scratchBytes = math.MaxUint64
+			}
+			return relay.writeWithApplyWindow(entry, rows, p.applyWindow, &attempt.prepared, scratchBytes, plan)
 		}
 		p.attempted = true
 		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))

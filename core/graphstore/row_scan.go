@@ -178,15 +178,6 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 	}
 }
 
-func (r *Rows[K, V]) sourceBounds(gen uint64, k EdgeKey[K]) (scanBounds, error) {
-	tuple, err := r.edgeTuple(gen, rowcodec.SourceFamily, k)
-	if err != nil {
-		return scanBounds{}, err
-	}
-	p, err := rowcodec.EdgeTupleCodec.Encode(tuple)
-	return prefixBounds(p), err
-}
-
 // Sources enumerates the reset, local Adds by ordinal, and replicated Adds by
 // ID. Use LiveSourceSummary to fold in canonical HLC and identity order.
 func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) iter.Seq2[SourceEntry, error] {
@@ -195,12 +186,31 @@ func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint6
 
 func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K], charge func(int) error) iter.Seq2[SourceEntry, error] {
 	return func(yield func(SourceEntry, error) bool) {
-		bounds, err := r.sourceBounds(gen, k)
+		selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, k)
 		if err != nil {
 			yield(SourceEntry{}, err)
 			return
 		}
-		for row, err := range scanOrderedSources(ctx, snap, bounds, charge) {
+		selectedSources(ctx, snap, selected, charge)(yield)
+	}
+}
+
+func selectedSources(ctx context.Context, snap *tarp.Snapshot, selected EdgeSourceSelection, charge func(int) error) iter.Seq2[SourceEntry, error] {
+	return func(yield func(SourceEntry, error) bool) {
+		prefix, err := selected.prefix(rowcodec.SourceFamily)
+		if err != nil {
+			yield(SourceEntry{}, err)
+			return
+		}
+		ranges := []scanBounds{prefixBounds(prefix)}
+		if !selected.found {
+			ranges, err = sourceRanges(ctx, snap, selected.pair.Header.Generation, rowcodec.SourceFamily, ranges[0])
+			if err != nil {
+				yield(SourceEntry{}, err)
+				return
+			}
+		}
+		for row, err := range scanOrderedSources(ctx, snap, ranges, charge) {
 			if err != nil {
 				yield(SourceEntry{}, err)
 				return

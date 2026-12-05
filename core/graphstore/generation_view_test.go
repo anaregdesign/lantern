@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +13,134 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestGenerationRowsCompareLogicalSourcesAndVisitPhysicalDebt(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "tail\x00", Head: "head"}
+	source := Source{Weight: 13, HLC: hlc.Timestamp{WallNs: 2}}
+	write := func(gen uint64, w Writer) error {
+		return errors.Join(rows.PutEdge(w, gen, key, Edge{LastOrdinal: 1}),
+			rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1}, nil, &source), rows.MarkSourceOrder(w, gen))
+	}
+	var retired, descriptor []byte
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		// Allocate the active incarnation on a later application revision.
+		w.Put(append(ServicePrefix(gen), 1), []byte("active"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return write(gen, w) }); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		var batch tarp.WriteBatch
+		edge, err := rows.edgeTuple(db.head.active, rowcodec.EdgeFamily, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		debt := sourceRetirementDebt{edge: edge, incarnation: 1, lastOrdinal: 1, pairs: 1}
+		retired, _, _ = stageRetiredSourceFixture(t, &batch, &debt, db.NodeID())
+		descriptor, err = sourceRetirementKey(db.head.active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := debt.encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch.Put(descriptor, encoded)
+		next := db.head
+		next.sourceRetirement = next.active
+		if err := db.commit(next, &batch); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(write); err != nil {
+		t.Fatal(err)
+	}
+	assertComparison := func(match bool) {
+		t.Helper()
+		if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+			for _, cut := range []struct{ raw, other GenerationRows }{{active, staged}, {staged, active}} {
+				var want, got []tarp.Entry
+				for row, err := range cut.raw.Records(ctx) {
+					if err != nil {
+						return err
+					}
+					want = append(want, row)
+				}
+				if cut.raw.ID() == active.ID() && (!slices.ContainsFunc(want, func(row tarp.Entry) bool { return bytes.Equal(row.Key, retired) }) ||
+					!slices.ContainsFunc(want, func(row tarp.Entry) bool { return bytes.Equal(row.Key, descriptor) })) {
+					t.Fatal("physical comparison input lacks its retired Source or descriptor")
+				}
+				equal, err := cut.raw.VisitRecordsComparingGraph(ctx, cut.other, func(row tarp.Entry) { got = append(got, row) })
+				if err != nil || equal != match || !slices.EqualFunc(got, want, func(a, b tarp.Entry) bool {
+					return bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Value, b.Value)
+				}) {
+					t.Fatalf("comparison = %t/%v, visited %d physical rows (want %t/%d)", equal, err, len(got), match, len(want))
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertComparison(true)
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		changed := source
+		changed.Weight++
+		return rows.PutSource(w, gen, key, SourceID{Ordinal: 1}, changed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertComparison(false)
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		if err := write(gen, w); err != nil {
+			return err
+		}
+		pair, err := rows.edgeTuple(gen, rowcodec.EdgeFamily, key)
+		if err != nil {
+			return err
+		}
+		tuple, err := scopedSourceTuple(pair, 99, SourceID{Ordinal: 1})
+		if err != nil {
+			return err
+		}
+		primary, err := tuple.PrimaryKey()
+		if err != nil {
+			return err
+		}
+		w.Put(primary, encodeSource(source))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+		if equal, err := staged.EqualGraph(ctx, active); equal || !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("unowned Source was ignored: %t/%v", equal, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestGenerationRowsEqualGraph(t *testing.T) {
 	ctx := t.Context()
@@ -419,11 +548,11 @@ func TestGenerationComparisonRequiresBothExactSourceInsertionRows(t *testing.T) 
 				if err := rows.ReplaceSource(w, gen, key, last, nil, &b); err != nil {
 					return err
 				}
-				tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, first)
+				tuple, err := rows.sourceTupleForWriter(w, gen, key, first)
 				if err != nil {
 					return err
 				}
-				primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
+				primary, err := tuple.PrimaryKey()
 				if err != nil {
 					return err
 				}

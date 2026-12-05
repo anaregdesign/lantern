@@ -47,7 +47,7 @@ func (r *Rows[K, V]) CompareGraphSourceAppendsAndResets(
 	if !snapshotResetCutsMatch(active, staged) {
 		return nil, nil, false, ctx.Err()
 	}
-	stagedRecords, activeRecords := staged.domainRecords(ctx, rowcodec.GraphDomain), active.domainRecords(ctx, rowcodec.GraphDomain)
+	stagedRecords, activeRecords := staged.snapshotGraphDomain(ctx), active.snapshotGraphDomain(ctx)
 	counts, matched, candidate, err := r.compareSnapshotResetCandidate(ctx, stagedRecords, activeRecords, staged.generation, at)
 	if err != nil || matched || !candidate {
 		return counts, nil, matched, err
@@ -61,7 +61,7 @@ func (r *Rows[K, V]) compareSnapshotResetCandidate(
 ) (map[EdgeKey[K]]int, bool, bool, error) {
 	var candidate bool
 	counts, matched, err := r.compareWithGraphSourceAppends(generation, at, nil, func(inserts *GraphSourceInsertions) (bool, error) {
-		return compareGraphRecordsWithChange(ctx, staged, active, inserts, nil, func(next, previous tarp.Entry) (bool, error) {
+		return compareGraphRecordsWithChange(ctx, staged, active, inserts, false, func(next, previous tarp.Entry) (bool, error) {
 			_, candidate = r.changedSnapshotResetKey(next, previous)
 			return false, nil
 		})
@@ -118,7 +118,7 @@ func (r *Rows[K, V]) compareSnapshotEdgeResetRecords(
 	}, func(insertions *GraphSourceInsertions) (bool, error) {
 		return compareGraphRecordsWithChange(ctx,
 			withoutSnapshotEdgeRecords(stagedRecords, stagedRows),
-			withoutSnapshotEdgeRecords(activeRecords, activeRows), insertions, nil, addReset)
+			withoutSnapshotEdgeRecords(activeRecords, activeRows), insertions, false, addReset)
 	})
 	if err != nil || !matched || proof.Count() == 0 || len(activeRows)+len(stagedRows) != 0 {
 		return nil, nil, err
@@ -191,8 +191,8 @@ func (r *Rows[K, V]) CompareSnapshotEdgeReset(
 	oldRows.expectSources(oldExpected)
 	newRows.expectSources(newExpected)
 	equal, err := compareGraphRecords(ctx,
-		withoutSnapshotEdgeRecords(staged.domainRecords(ctx, rowcodec.GraphDomain), newExpected),
-		withoutSnapshotEdgeRecords(active.domainRecords(ctx, rowcodec.GraphDomain), oldExpected), nil, nil)
+		withoutSnapshotEdgeRecords(staged.snapshotGraphDomain(ctx), newExpected),
+		withoutSnapshotEdgeRecords(active.snapshotGraphDomain(ctx), oldExpected), nil, false)
 	return previous, equal && len(oldExpected) == 0 && len(newExpected) == 0, err
 }
 

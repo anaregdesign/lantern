@@ -138,6 +138,9 @@ func TestVerifyNoEdgeRowsChecksPrimaryAndProjections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := db.Put([]byte(manifestKey), (manifest{node: hlc.NodeID{1}, active: 1, allocated: 1}).encode()); err != nil {
+		t.Fatal(err)
+	}
 	old, err := db.Snapshot()
 	if err != nil {
 		t.Fatal(err)

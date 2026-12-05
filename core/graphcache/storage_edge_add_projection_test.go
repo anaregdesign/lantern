@@ -43,12 +43,12 @@ func TestStagedOrdinaryExistingAppendTransfersExactRepair(t *testing.T) {
 		stamp hlc.Timestamp
 	}{
 		{name: "empty"},
-		{name: "includes a new bucket", items: []EdgeItem[string]{first, newBucket}, stamp: stamp(2)},
+		{name: "pure new bucket has its own repair route", items: []EdgeItem[string]{newBucket}, stamp: stamp(2)},
 		{name: "includes a protected effect", items: []EdgeItem[string]{first, protected}, stamp: stamp(2)},
 		{name: "no selected Append clock", items: items},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
-			tx, err := graph.TryStoredExistingEdgeAppend(ctx, trial.items, trial.stamp)
+			tx, err := graph.TryStoredEdgeAppendWithOrdinaryRepair(ctx, trial.items, trial.stamp)
 			if tx != nil {
 				tx.Abort()
 			}
@@ -59,14 +59,14 @@ func TestStagedOrdinaryExistingAppendTransfersExactRepair(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if tx, err := graph.TryStoredExistingEdgeAppend(cancelled, items, stamp(2)); tx != nil || !errors.Is(err, context.Canceled) {
+	if tx, err := graph.TryStoredEdgeAppendWithOrdinaryRepair(cancelled, items, stamp(2)); tx != nil || !errors.Is(err, context.Canceled) {
 		if tx != nil {
 			tx.Abort()
 		}
 		t.Fatalf("cancelled batch = %v/%v", tx, err)
 	}
 
-	tx, err := graph.TryStoredExistingEdgeAppend(ctx, items, stamp(2))
+	tx, err := graph.TryStoredEdgeAppendWithOrdinaryRepair(ctx, items, stamp(2))
 	if err != nil || tx == nil {
 		t.Fatalf("stage = %v/%v", tx, err)
 	}
@@ -86,12 +86,12 @@ func TestStagedOrdinaryExistingAppendTransfersExactRepair(t *testing.T) {
 	}); !errors.Is(err, refusal) {
 		t.Fatalf("initial staged writer failed before WAL refusal: %v", err)
 	}
-	effects, err := tx.RetainOrdinaryExistingAppend()
+	effects, err := tx.RetainOrdinaryStoredAppend()
 	if err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()
-	if _, err := tx.RetainOrdinaryExistingAppend(); !errors.Is(err, errStorageStageClosed) {
+	if _, err := tx.RetainOrdinaryStoredAppend(); !errors.Is(err, errStorageStageClosed) {
 		t.Fatalf("repeat custody transfer = %v", err)
 	}
 	if owner := effects.Floors.floorOwner; owner == nil || graph.storage.pendingExistingEdgeAppends[key].original.owner != owner ||

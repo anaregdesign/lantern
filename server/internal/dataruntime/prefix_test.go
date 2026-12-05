@@ -766,13 +766,14 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 		firstPageCalls  int
 		lastPageCalls   int
 		firstRetainCall int
+		edge            bool
 		scan            func(*testing.T, context.Context, uint32, []byte) ([]string, []byte, error)
 	}{
-		{"vertex keys", 4, 2, 1, func(_ *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+		{"vertex keys", 4, 2, 1, false, func(_ *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
 			page, err := public.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "scan:", Limit: limit, Cursor: cursor})
 			return page.GetKeys(), page.GetNextCursor(), err
 		}},
-		{"edge keys", 2, 1, 0, func(t *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+		{"edge keys", 13, 7, 6, true, func(t *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
 			t.Helper()
 			page, err := public.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: "tail", HeadPrefix: "scan:", Limit: limit, Cursor: cursor})
 			var heads []string
@@ -811,9 +812,16 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 				return nil
 			})
 			keys, cursor, err := tc.scan(t, admitted, 1, nil)
-			if err != nil || !slices.Equal(keys, []string{"scan:a"}) || len(cursor) == 0 ||
-				len(charges) != tc.firstPageCalls || charges[tc.firstRetainCall] >= charges[len(charges)-1] || slices.Max(charges) >= 32<<10 {
-				t.Fatalf("first page must only retain one key and its cursor, got %v/%d/%v: %v", keys, len(cursor), charges, err)
+			if err != nil || !slices.Equal(keys, []string{"scan:a"}) || len(cursor) == 0 || len(charges) != tc.firstPageCalls {
+				t.Fatalf("first page = %v/%d/%v: %v", keys, len(cursor), charges, err)
+			}
+			if tc.edge {
+				if charges[0] <= 2*vertexPositionBytes || charges[0] >= 32<<10 ||
+					charges[len(charges)-1] >= 32<<10 || charges[tc.firstRetainCall] <= charges[len(charges)-1] {
+					t.Fatalf("Edge read did not separate its raw row allowance from the detached response: %v", charges)
+				}
+			} else if charges[tc.firstRetainCall] >= charges[len(charges)-1] || slices.Max(charges) >= 32<<10 {
+				t.Fatalf("Vertex key page retained more than its key and cursor: %v", charges)
 			}
 			charges = nil
 			keys, cursor, err = tc.scan(t, admitted, 1, cursor)
@@ -822,6 +830,75 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 				t.Fatalf("final page returned %d keys, %d cursor bytes, charges %v: %v", len(keys), len(cursor), charges, err)
 			}
 		})
+	}
+}
+
+func TestStoredEdgePageWorkspaceHidesDeniedPairWidth(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := openStoredPrefixRuntime(t, t.TempDir())
+	const tail, permitted = "tail", "public:a"
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: tail, Head: permitted, Weight: 1},
+		{Tail: tail, Head: "hidden:a", Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	all := []graphcache.KeyRange{{}}
+	scope, err := graphcache.NewQueryViewWithEdgeFilters(all, all, []graphcache.EdgeRangeFilter{
+		{Included: []graphcache.KeyPairRange{{Tail: graphcache.KeyRange{}, Head: graphcache.KeyRange{Lower: "public:", Upper: "public;"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := graphcache.WithQueryView(ctx, scope)
+	quota := 2*edgeTailPivotWork + 24<<10
+	read := func(limit uint64, prefix string) ([]uint64, []uint64, *pb.ScanEdgesResponse, error) {
+		t.Helper()
+		var requested, settled []uint64
+		input := requestbudget.WithResponseWorkspace(scoped, func(uint64) error {
+			t.Fatal("Edge page fell back to the request-lifetime reservation")
+			return nil
+		}, requestbudget.ResponseWorkspace{
+			Reserve: func(current uint64) error {
+				requested = append(requested, current)
+				if current > limit {
+					return connect.NewError(connect.CodeResourceExhausted, errors.New("Edge read budget consumed"))
+				}
+				return nil
+			},
+			Finish: func(retained uint64) error {
+				if pins := rt.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+					t.Fatalf("page released workspace with %d retained read pins", pins)
+				}
+				settled = append(settled, retained)
+				return nil
+			},
+		})
+		resp, err := executor.ScanEdges(input, &pb.ScanEdgesRequest{TailPrefix: tail, HeadPrefix: prefix, Limit: 1})
+		return requested, settled, resp, err
+	}
+	before, retained, response, err := read(quota, "")
+	if err != nil || len(response.GetEdges()) != 1 || response.GetEdges()[0].GetHead() != permitted ||
+		len(retained) != 1 || retained[0] == 0 || retained[0] >= 24<<10 {
+		t.Fatalf("admitted Edge page = %v, %v; retained = %v", response, err, retained)
+	}
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: tail, Head: "hidden:b" + strings.Repeat("x", 16<<10), Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	after, settled, response, err := read(quota, "")
+	if err != nil || len(response.GetEdges()) != 1 || response.GetEdges()[0].GetHead() != permitted ||
+		!slices.Equal(after, before) || !slices.Equal(settled, retained) {
+		t.Fatalf("denied pair influenced admitted page or capacity: %v/%v/%v/%v", response, err, after, settled)
+	}
+	_, settled, response, err = read(2*edgeTailPivotWork, "")
+	if response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !slices.Equal(settled, []uint64{0}) {
+		t.Fatalf("refused fixed workspace yielded a page or owned bytes: %v/%v/%v", response, err, settled)
+	}
+	_, settled, response, err = read(quota, "nonmatching:")
+	if err != nil || len(response.GetEdges()) != 0 || !slices.Equal(settled, []uint64{vertexPositionBytes}) {
+		t.Fatalf("empty page kept transient workspace: %v/%v/%v", response, err, settled)
 	}
 }
 

@@ -127,3 +127,46 @@ func TestStoredSearchProjectionChargesSoftLimitWitnessOnPinnedCut(t *testing.T) 
 		})
 	}
 }
+
+func TestStoredSearchKeyScoreFitsWithoutVertexAttachmentReservation(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vertex := &pb.Vertex{Key: "large", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{7}, 64<<10)}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.PutVertex(writer, gen, vertex.GetKey(), graphstore.Vertex[*pb.Vertex]{Value: vertex})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	pinned := &pinnedTarpDiskSearch{view: view, input: tarpDiskSearchInput{rows: rows, source: search.DiskSource{Watermark: time.Now()}}}
+	ranked := []search.Result[string]{{ID: vertex.GetKey(), Score: 2}}
+	refusal := errors.New("no budget for the ranked Vertex attachment")
+	spec := query.Spec{Limit: 1, ReserveOutput: func(bytes uint64) error {
+		if bytes > 16<<10 {
+			return refusal
+		}
+		return nil
+	}}
+	var result query.CaptureResult[*pb.SearchHit]
+	if err := pinned.projectRanks(ctx, spec, ranked, &result); err != nil || len(result.Hits) != 1 ||
+		result.Hits[0].GetKey() != vertex.GetKey() || result.Hits[0].GetVertex() != nil {
+		t.Fatalf("key-and-score projection = %v, %v", result.Hits, err)
+	}
+	spec.FullVertex = true
+	result = query.CaptureResult[*pb.SearchHit]{}
+	if err := pinned.projectRanks(ctx, spec, ranked, &result); err != refusal || len(result.Hits) != 0 {
+		t.Fatalf("full projection used unreserved attachment: %v, %v", result.Hits, err)
+	}
+}

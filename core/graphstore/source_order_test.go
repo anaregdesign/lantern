@@ -66,6 +66,11 @@ func TestSourceAbsentAtOrderChecksBothPhysicalRows(t *testing.T) {
 	key := EdgeKey[string]{Tail: "a\x00", Head: "b"}
 	id := SourceID{ContribID: [24]byte{1}}
 	stamp := hlc.Timestamp{WallNs: 7, NodeID: hlc.NodeID{2}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		return rows.PutEdge(b, gen, key, Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	type state struct {
 		primary, order bool
 	}
@@ -75,11 +80,11 @@ func TestSourceAbsentAtOrderChecksBothPhysicalRows(t *testing.T) {
 	}{{"Absent", state{}}, {"PrimaryOnly", state{primary: true}}, {"OrderOnly", state{order: true}}, {"Both", state{true, true}}} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
-				tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, id)
+				tuple, err := rows.sourceTupleForWriter(b, gen, key, id)
 				if err != nil {
 					return err
 				}
-				primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
+				primary, err := tuple.PrimaryKey()
 				if err != nil {
 					return err
 				}
@@ -172,14 +177,22 @@ func TestEdgeSourcesReclaimableStopsAtVerifiedLiveExplicitSource(t *testing.T) {
 	}
 	// A missing primary is an oracle for whether the iterator looked beyond
 	// a positive proof. Its order row remains present on the marked cut.
-	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+	if err := db.Update(func(gen uint64, snap *tarp.Snapshot, w *tarp.WriteBatch) error {
 		for _, tc := range cases {
 			key := EdgeKey[string]{Tail: "tail", Head: tc.name}
 			broken := trailing
 			if tc.missingBefore {
 				broken = ordinal
 			}
-			physical, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, broken)
+			selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+			if err != nil {
+				return err
+			}
+			tuple, err := selected.sourceTuple(broken)
+			if err != nil {
+				return err
+			}
+			physical, err := tuple.PrimaryKey()
 			if err != nil {
 				return err
 			}
@@ -331,11 +344,19 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 	}
 	// Missing primaries show that the bound and the positive proof do not
 	// decode the trailing Source rows. Each order key remains present.
-	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+	if err := db.Update(func(gen uint64, snap *tarp.Snapshot, w *tarp.WriteBatch) error {
 		for _, tc := range cases {
 			if tc.breakLast {
 				key := EdgeKey[string]{Tail: "tail", Head: tc.head}
-				physical, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, idFor(tc.count, tc.localLast))
+				selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+				if err != nil {
+					return err
+				}
+				tuple, err := selected.sourceTuple(idFor(tc.count, tc.localLast))
+				if err != nil {
+					return err
+				}
+				physical, err := tuple.PrimaryKey()
 				if err != nil {
 					return err
 				}
@@ -756,7 +777,7 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			return rows.PutSource(b, gen, first, newID, add)
 		}},
 		{name: "order without primary", write: func(gen uint64, b Writer) error {
-			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, first, newID)
+			tuple, err := rows.sourceTupleForWriter(b, gen, first, newID)
 			if err != nil {
 				return err
 			}
@@ -771,7 +792,7 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			if err := rows.PutSource(b, gen, first, newID, add); err != nil {
 				return err
 			}
-			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, first, newID)
+			tuple, err := rows.sourceTupleForWriter(b, gen, first, newID)
 			if err != nil {
 				return err
 			}

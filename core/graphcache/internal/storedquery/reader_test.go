@@ -2,10 +2,13 @@ package storedquery
 
 import (
 	"errors"
+	"iter"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graph/traversal"
+	"github.com/anaregdesign/lantern/core/graphcache/internal/queryscope"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
@@ -26,6 +29,108 @@ func TestStoredTraversalStorageBytesDoNotConsumeRemainingRows(t *testing.T) {
 		t.Fatalf("rejected row charged counters: rows=%d bytes=%d", reader.storageRows, reader.storageBytes)
 	}
 }
+
+func TestStoredTraversalAdmitsAdjacencyBeforeDecodingAndChargesOnce(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := graphstore.EdgeKey[string]{Tail: "tail\x00", Head: "head\x00\x00"}
+	long := strings.Repeat("x", 32)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		if err := rows.PutEdge(writer, gen, pair, graphstore.Edge{}); err != nil {
+			return err
+		}
+		for i, edge := range []graphstore.EdgeKey[string]{{Tail: "invalid-out", Head: long}, {Tail: long, Head: "invalid-in"}} {
+			var keys edgeKeyFixture
+			if err := rows.PutEdge(&keys, gen, edge, graphstore.Edge{}); err != nil {
+				return err
+			}
+			// PutEdge emits the primary followed by the incoming projection.
+			// Keep the chosen range prefix and truncate its second terminator.
+			key := keys[i]
+			writer.Put(key[:len(key)-1], nil)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	all := []queryscope.KeyRange{{}}
+	point := func(key string) queryscope.KeyRange { return queryscope.KeyRange{Lower: key, Upper: key + "\x00"} }
+	scope, err := queryscope.NewViewWithEdgeFilters(all, all, []queryscope.EdgeRangeFilter{{
+		Endpoints: all,
+		Excluded:  []queryscope.KeyPairRange{{Tail: point(pair.Tail), Head: point(pair.Head)}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	for _, tc := range []struct {
+		name, good, bad string
+		scan            func(*Traversal[string], string) iter.Seq2[graphstore.FoldedEdge[string], error]
+	}{
+		{"outgoing", pair.Tail, "invalid-out", func(reader *Traversal[string], tail string) iter.Seq2[graphstore.FoldedEdge[string], error] {
+			return reader.outgoing(ctx, tail, "")
+		}},
+		{"incoming", pair.Head, "invalid-in", func(reader *Traversal[string], head string) iter.Seq2[graphstore.FoldedEdge[string], error] {
+			return reader.incoming(ctx, head)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := func(reader *Traversal[string], endpoint string) error {
+				for edge, err := range tc.scan(reader, endpoint) {
+					if err == nil {
+						t.Fatalf("scan returned a denied or malformed Edge: %+v", edge)
+					}
+					return err
+				}
+				return nil
+			}
+			walk := func(remaining int) *Traversal[string] {
+				reader := NewTraversal(rows, view, time.Time{}, scope, traversal.PPRWorkBudget{MaxTouchedEdges: 1})
+				reader.storageBytes = maxStoredTraversalReadBytes - remaining
+				return reader
+			}
+			logical := len(pair.Tail) + len(pair.Head)
+			reader := walk(logical)
+			if err := read(reader, tc.good); err != nil || reader.storageRows != 1 || reader.storageBytes != maxStoredTraversalReadBytes {
+				t.Fatalf("escaped denied pair charged %d rows/%d bytes, %v", reader.storageRows, reader.storageBytes, err)
+			}
+			reader = walk(logical - 1)
+			if err := read(reader, tc.good); !errors.Is(err, ErrStoredTraversalBudgetExceeded) || reader.storageRows != 0 || reader.storageBytes != maxStoredTraversalReadBytes-logical+1 {
+				t.Fatalf("inexact width accepted a pair beyond the logical budget: %d rows/%d bytes, %v", reader.storageRows, reader.storageBytes, err)
+			}
+			reader = walk(1)
+			if err := read(reader, tc.bad); !errors.Is(err, ErrStoredTraversalBudgetExceeded) || reader.storageRows != 0 {
+				t.Fatalf("malformed key decoded beyond the byte budget: %d rows, %v", reader.storageRows, err)
+			}
+			reader = walk(maxStoredTraversalReadBytes)
+			reader.storageRows = reader.maxStorageRows
+			if err := read(reader, tc.bad); !errors.Is(err, ErrStoredTraversalBudgetExceeded) || reader.storageRows != 1 || reader.storageBytes != 0 {
+				t.Fatalf("malformed key decoded beyond the row budget: %d rows/%d bytes, %v", reader.storageRows, reader.storageBytes, err)
+			}
+			reader = walk(maxStoredTraversalReadBytes)
+			if err := read(reader, tc.bad); !errors.Is(err, graphstore.ErrInvalidRow) || reader.storageRows != 0 {
+				t.Fatalf("admitted malformed key = %d rows, %v", reader.storageRows, err)
+			}
+		})
+	}
+}
+
+type edgeKeyFixture [][]byte
+
+func (f *edgeKeyFixture) Put(key, _ []byte) { *f = append(*f, key) }
+func (*edgeKeyFixture) Delete([]byte)       { panic("unexpected Edge deletion") }
 
 func TestStoredTraversalVertexMaterializationKeepsOnlyLiveOwnedReads(t *testing.T) {
 	ctx := t.Context()

@@ -369,6 +369,11 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 			}
 		}
 		if edit.causal.after.present {
+			if len(removed) != 0 {
+				if err := rows.TouchEdgeSourceRevision(ctx, batch, generation, key, current.header); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if err := rows.DeleteEdge(batch, generation, key); err != nil {
@@ -924,8 +929,18 @@ func (p *AppliedContributionDeletes[S, T]) storeBucket(
 		return nil
 	}
 	survives, err := hasStoredContributionSurvivor(ctx, rows, view, edge, removed)
-	if err != nil || survives {
+	if err != nil {
 		return err
+	}
+	if survives {
+		header, present, err := rows.GetEdge(snapshot, generation, edge)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("%w: contribution Delete found a Source without an Edge", graphstore.ErrInvalidRow)
+		}
+		return rows.TouchEdgeSourceRevision(ctx, batch, generation, edge, header)
 	}
 	preimage, err := readStoredEdgeCausalPreimage(ctx, rows, view, edge)
 	if err != nil {

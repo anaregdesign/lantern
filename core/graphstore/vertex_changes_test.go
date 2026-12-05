@@ -106,3 +106,71 @@ func TestTrackVertexWritesComparesThePinnedPreimage(t *testing.T) {
 		t.Fatalf("rejected row: found=%v err=%v", found, err)
 	}
 }
+
+func TestTrackVertexWritesPreservesEdgeSourceOwnership(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	header := Edge{HLC: hlc.Timestamp{WallNs: 1}}
+	source := Source{HLC: header.HLC, Weight: 3}
+	track := func(snap *tarp.Snapshot, writer Writer) *VertexWriteTracker[string, string] {
+		return rows.TrackVertexWrites(ctx, snap, writer, func(key string, _ bool, _ []byte) error {
+			t.Fatalf("Edge bucket edit observed a Vertex write for %q", key)
+			return nil
+		})
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer Writer) error {
+		tracker := track(snap, writer)
+		if err := rows.PutEdge(tracker, gen, key, header); err != nil {
+			return err
+		}
+		return rows.ReplaceSource(tracker, gen, key, SourceID{}, nil, &source)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	checkSource := func(view *ReadView, want Source) {
+		t.Helper()
+		actual, found, err := rows.GetSelectedSource(ctx, view, key, SourceID{})
+		if err != nil || !found || !actual.Equal(want) {
+			t.Fatalf("selected Source = %+v/%t/%v, want %+v", actual, found, err, want)
+		}
+	}
+	checkSource(old, source)
+	selection, err := rows.SelectedEdgeSources(ctx, old, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := Source{HLC: header.HLC, Weight: 7}
+	if err := db.UpdateRows(ctx, func(_ uint64, snap *tarp.Snapshot, writer Writer) error {
+		tracker := track(snap, track(snap, writer))
+		return rows.StageEdgeSources(ctx, tracker, key, &selection, &header, func(edits *EdgeSourceEdits) error {
+			return edits.Replace(SourceID{}, &source, &next)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		checkSource(view, next)
+		current, err := rows.SelectedEdgeSources(ctx, view, key)
+		if err == nil && (current.header.incarnation != selection.header.incarnation || current.header.revision <= selection.header.revision) {
+			t.Fatalf("tracked writer changed the incarnation or failed to advance the revision: before %+v, after %+v", selection.header, current.header)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkSource(old, source)
+}

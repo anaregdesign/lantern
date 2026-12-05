@@ -169,7 +169,11 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 				if err != nil {
 					return false
 				}
-				primary, err := r.sourceKey(generation, rowcodec.SourceFamily, key, entry.ID)
+				pair, err := r.edgeTuple(generation, rowcodec.SourceFamily, key)
+				if err != nil || pair != tuple.Edge {
+					return false
+				}
+				primary, err := tuple.PrimaryKey()
 				if err != nil || !bytes.Equal(primary, row.Key) {
 					return false
 				}
@@ -207,24 +211,27 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 
 // ReplaceSource co-stages a canonical Source and its ordering key. Before
 // describes this identity on the read cut. A nil value means absence.
+// On the active cut the caller must publish or retire the Edge header, or
+// touch its Source revision in the same transaction. StageEdgeSources owns
+// both the Source edits and the header when they can be prepared together.
 func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id SourceID, before, after *Source) error {
-	tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, key, id)
+	tuple, err := r.sourceTupleForWriter(b, gen, key, id)
 	if err != nil {
 		return err
 	}
-	return replaceSource(b, tuple, before, after)
+	primary, err := tuple.PrimaryKey()
+	if err != nil {
+		return err
+	}
+	return replaceSourceRow(b, tuple.Kind, primary, tuple.OrderKey, before, after)
 }
 
-func replaceSource(b Writer, tuple rowcodec.SourceTuple, before, after *Source) error {
-	if after != nil && after.DerivedAggregate && tuple.Kind != rowcodec.ResetSource {
+func replaceSourceRow(b Writer, kind byte, primary []byte, orderKey func(hlc.Timestamp) ([]byte, error), before, after *Source) error {
+	if after != nil && after.DerivedAggregate && kind != rowcodec.ResetSource {
 		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
-	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
-	if err != nil {
-		return err
-	}
 	if before != nil && (after == nil || before.HLC != after.HLC) {
-		oldOrder, err := tuple.OrderKey(before.HLC)
+		oldOrder, err := orderKey(before.HLC)
 		if err != nil {
 			return err
 		}
@@ -238,7 +245,7 @@ func replaceSource(b Writer, tuple rowcodec.SourceTuple, before, after *Source) 
 	if before != nil && before.HLC == after.HLC {
 		return nil
 	}
-	order, err := tuple.OrderKey(after.HLC)
+	order, err := orderKey(after.HLC)
 	if err != nil {
 		return err
 	}
@@ -280,11 +287,15 @@ func (r *Rows[K, V]) HasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, erro
 // SourceAbsentAtOrder checks absence of the canonical Source and its exact
 // known HLC's projection key. The caller has certified the order projection.
 func (r *Rows[K, V]) SourceAbsentAtOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], id SourceID, stamp hlc.Timestamp) (bool, error) {
-	tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, key, id)
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
 	if err != nil {
 		return false, err
 	}
-	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
+	tuple, err := selected.sourceTuple(id)
+	if err != nil {
+		return false, err
+	}
+	primary, err := tuple.PrimaryKey()
 	if err != nil {
 		return false, err
 	}
@@ -313,7 +324,15 @@ func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, ke
 	if !ready {
 		return false, fmt.Errorf("%w: Source order missing at append cut", ErrInvalidRow)
 	}
-	tuple, err := r.sourceTuple(cut.generation, rowcodec.SourceFamily, key, id)
+	selected, err := r.edgeSourceScopeOnCut(ctx, cut.snapshot, cut.generation, key)
+	if err != nil {
+		return false, err
+	}
+	if !selected.found {
+		err := r.VerifyNoEdgeRows(ctx, cut.snapshot, cut.generation, key)
+		return err == nil, err
+	}
+	tuple, err := selected.sourceTuple(id)
 	if err != nil {
 		return false, err
 	}
@@ -340,12 +359,24 @@ func (r *Rows[K, V]) SummarizeEdgeWithAdd(ctx context.Context, view *ReadView, k
 	if !ready {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: Source order missing at Add cut", ErrInvalidRow)
 	}
-	tuple, err := r.sourceTuple(view.Generation, rowcodec.SourceFamily, key, row.ID)
+	selected, err := r.edgeSourceScopeOnCut(ctx, view.Snapshot, view.Generation, key)
+	if err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	tuple, err := selected.sourceTuple(row.ID)
 	if err != nil {
 		return graph.EdgeSummary{}, err
 	}
 	if tuple.Kind != rowcodec.ExplicitSource || row.Source.DerivedAggregate {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: expected an identified Add", ErrInvalidRow)
+	}
+	if !selected.found {
+		if err := r.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+			return graph.EdgeSummary{}, err
+		}
+		fold := edgeSourceFold{now: now}
+		fold.addSource(row.Source, true)
+		return fold.live, nil
 	}
 	order, err := tuple.OrderKey(row.Source.HLC)
 	if err != nil {
@@ -395,7 +426,11 @@ func (r *Rows[K, V]) EdgeSourcesReclaimable(ctx context.Context, snap *tarp.Snap
 // HasLocalEdgeSources checks the physical local ordinal prefix without decoding
 // any Source. The Edge header's high-water may outlive the local rows.
 func (r *Rows[K, V]) HasLocalEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (bool, error) {
-	prefix, err := r.edgeKey(gen, rowcodec.SourceFamily, key)
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
+	if err != nil || !selected.found {
+		return false, err
+	}
+	prefix, err := selected.prefix(rowcodec.SourceFamily)
 	if err != nil {
 		return false, err
 	}
@@ -410,12 +445,25 @@ func (r *Rows[K, V]) HasLocalEdgeSources(ctx context.Context, snap *tarp.Snapsho
 // after the limit leaves the decision to the caller. When writer is non-nil,
 // stage verified Source deletions only after a complete, reclaimable fold.
 func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimable, deferred bool, err error) {
+	return r.checkBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer, false)
+}
+
+// CheckBoundedDanglingEdgeSourceRetirement checks pair coverage for an Edge
+// whose endpoint was established as missing or dead on snap at now. A
+// complete fold stages the verified deletes when writer is non-nil. Its first
+// result distinguishes weight-based reclaim from dangling-only reclaim.
+func (r *Rows[K, V]) CheckBoundedDanglingEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimableByWeight, deferred bool, err error) {
+	return r.checkBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer, true)
+}
+
+func (r *Rows[K, V]) checkBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer, dangling bool) (bool, bool, error) {
 	retirement := edgeSourceRetirementScan{limit: expiryChunkRows, capture: writer != nil}
-	fold := edgeSourceFold{now: now, stopOnLiveExplicit: true, retirement: &retirement}
+	fold := edgeSourceFold{now: now, stopOnLiveExplicit: !dangling, retirement: &retirement}
 	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
 		return false, false, err
 	}
-	if retirement.deferred || !fold.live.Reclaimable() {
+	reclaimable := fold.live.Reclaimable()
+	if retirement.deferred || !dangling && !reclaimable {
 		return false, retirement.deferred, nil
 	}
 	if writer != nil {
@@ -428,7 +476,7 @@ func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap 
 			return false, false, err
 		}
 	}
-	return true, false, ctx.Err()
+	return reclaimable, false, ctx.Err()
 }
 
 type edgeSourceRetirementScan struct {
@@ -476,7 +524,11 @@ func (r *Rows[K, V]) CountEdgeSourcesUpTo(ctx context.Context, view GenerationRo
 }
 
 func (r *Rows[K, V]) countEdgeSourcesUpTo(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], limit int) (int, error) {
-	prefix, err := r.edgeKey(gen, rowcodec.SourceFamily, key)
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
+	if err != nil || !selected.found {
+		return 0, err
+	}
+	prefix, err := selected.prefix(rowcodec.SourceFamily)
 	if err != nil {
 		return 0, err
 	}
@@ -518,11 +570,14 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 	if !ready {
 		return fmt.Errorf("%w: Source order missing at reset cut", ErrInvalidRow)
 	}
-	tuple, err := r.edgeTuple(cut.generation, rowcodec.SourceOrderFamily, key)
+	selected, err := r.edgeSourceScopeOnCut(ctx, cut.snapshot, cut.generation, key)
 	if err != nil {
 		return err
 	}
-	prefix, err := rowcodec.EdgeTupleCodec.Encode(tuple)
+	if !selected.found {
+		return ctx.Err()
+	}
+	prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
 	}
@@ -537,16 +592,15 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 	return fold.scanRange(ctx, cut.snapshot, prefix, bounds, edge.LastOrdinal, nil)
 }
 
-func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (graph.EdgeSummary, error) {
-	fold := edgeSourceFold{now: now}
-	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, charge, &fold); err != nil {
-		return graph.EdgeSummary{}, err
-	}
-	return fold.live, nil
-}
-
 func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], lastOrdinal uint64, charge func(int) error, fold *edgeSourceFold) error {
-	prefix, err := r.edgeKey(gen, rowcodec.SourceOrderFamily, key)
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
+	if err != nil {
+		return err
+	}
+	if !selected.found {
+		return ctx.Err()
+	}
+	prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
 	}

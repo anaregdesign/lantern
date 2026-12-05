@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,61 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestDisjointEdgeEndpointChecksAbsentPredecessorBeforeAttachment(t *testing.T) {
+	ctx := t.Context()
+	const absent, settled = "future", "a"
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, nil)
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	preimages := make(map[string]storedVertexPhysicalRow)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, key := range []string{absent, settled} {
+			row, err := graph.storage.checkedVertexRow(ctx, view, key)
+			if err != nil {
+				return err
+			}
+			preimages[key] = row
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(key string) error {
+		t.Helper()
+		return db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.checkStoredDisjointEdgeEndpoints(ctx, view, map[EdgeKey[string]]struct{}{{Tail: key, Head: key}: {}}, preimages)
+		})
+	}
+	if err := check(absent); err != nil {
+		t.Fatalf("the original absence did not match: %v", err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{absent, settled} {
+			if err := rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 1}, gen, key, graphstore.Vertex[string]{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(absent); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "Vertex preimage changed") {
+		t.Fatalf("a newly selected pair should refuse through its header, before checking its malformed attachment: %v", err)
+	}
+	if err := check(settled); !errors.Is(err, graphstore.ErrInvalidRow) || strings.Contains(err.Error(), "Vertex preimage changed") {
+		t.Fatalf("a matched header with a corrupted attachment should still fail full verification: %v", err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(&dropMixedVertexAttachment{Writer: w}, gen, absent, graphstore.Vertex[string]{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(absent); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "unpaired Vertex header and attachment") {
+		t.Fatalf("absence accepted a corrupted pair: %v", err)
+	}
+}
 
 func TestEdgeEndpointConstraints(t *testing.T) {
 	now := time.Now()

@@ -415,7 +415,7 @@ func TestCompareGraphVertexReplacementWithSourceAppendsAndResets(t *testing.T) {
 				if err := write(gen, w, true); err != nil || !test.staleOrder {
 					return err
 				}
-				src, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, SourceID{})
+				src, err := rows.sourceTupleForWriter(w, gen, key, SourceID{})
 				if err != nil {
 					return err
 				}

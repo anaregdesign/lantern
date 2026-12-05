@@ -82,14 +82,25 @@ func (r *Rows[K, V]) CheckIncomingEdge(snap *tarp.Snapshot, gen uint64, key Edge
 // tail. It reads only keys. Check HasIncomingEdgeIndex on the same snapshot,
 // and use the primary rows to evaluate Edge liveness.
 func (r *Rows[K, V]) IncomingEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, head K) iter.Seq2[EdgeKey[K], error] {
+	return r.incomingEdges(ctx, snap, gen, head, nil)
+}
+
+// IncomingEdgesWithReadAdmission visits the same pairs as IncomingEdges.
+// It passes the full encoded incoming key width to admit before reconstruction.
+func (r *Rows[K, V]) IncomingEdgesWithReadAdmission(
+	ctx context.Context, snap *tarp.Snapshot, gen uint64, head K, admit func(int) error,
+) iter.Seq2[EdgeKey[K], error] {
+	return r.incomingEdges(ctx, snap, gen, head, admit)
+}
+
+func (r *Rows[K, V]) incomingEdges(ctx context.Context, snap *tarp.Snapshot, gen uint64, head K, admit func(int) error) iter.Seq2[EdgeKey[K], error] {
 	return func(yield func(EdgeKey[K], error) bool) {
 		prefix, err := r.vertexKey(gen, rowcodec.IncomingEdgeFamily, head)
 		if err != nil {
 			yield(EdgeKey[K]{}, err)
 			return
 		}
-		lo, hi := tarp.PrefixRange(prefix)
-		for key, err := range snap.KeysRange(ctx, lo, hi) {
+		for key, err := range keysInBounds(ctx, snap, prefixBounds(prefix), false, admit) {
 			if err != nil {
 				yield(EdgeKey[K]{}, err)
 				return

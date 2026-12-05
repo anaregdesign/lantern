@@ -13,40 +13,47 @@ import (
 // retireStoredEdgeSources deletes expired preimages without keeping a full
 // source bucket or a list of expired identities. Explicit replacements in the
 // same row plan update their primary keys and previous order keys separately.
-func retireStoredEdgeSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S], cutoff time.Time, replaced func(graphstore.SourceID) bool) error {
+func retireStoredEdgeSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, b graphstore.Writer, gen uint64, key graphstore.EdgeKey[S], cutoff time.Time, replaced func(graphstore.SourceID) bool) (bool, error) {
+	removed := false
 	for row, err := range rows.Sources(ctx, snap, gen, key) {
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !cache.IsLiveAt(row.Source.Expiration, cutoff) && !replaced(row.ID) {
 			if err := rows.ReplaceSource(b, gen, key, row.ID, &row.Source, nil); err != nil {
-				return err
+				return false, err
 			}
+			removed = true
 		}
 	}
-	return ctx.Err()
+	return removed, ctx.Err()
 }
 
-func stageOwnedExpiredEdgeSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, key graphstore.EdgeKey[S], cutoff time.Time, want graphstore.ExpiredSourceDigest, replacements []storedEdgeAppendSource) error {
+func stageOwnedExpiredEdgeSources[S comparable, T any](ctx context.Context, rows *graphstore.Rows[S, T], snap *tarp.Snapshot, batch graphstore.Writer, generation uint64, key graphstore.EdgeKey[S], cutoff time.Time, want graphstore.ExpiredSourceDigest, replacements []storedEdgeAppendSource) (bool, error) {
 	replaced := make(map[graphstore.SourceID]struct{}, len(replacements))
 	for _, row := range replacements {
 		if row.before != nil {
 			replaced[row.ID] = struct{}{}
 		}
 	}
+	removed := false
 	got, err := rows.WalkExpiredEdgeSources(ctx, snap, generation, key, cutoff, func(row graphstore.SourceEntry) error {
 		if _, keep := replaced[row.ID]; keep {
 			return nil
 		}
-		return rows.ReplaceSource(batch, generation, key, row.ID, &row.Source, nil)
+		if err := rows.ReplaceSource(batch, generation, key, row.ID, &row.Source, nil); err != nil {
+			return err
+		}
+		removed = true
+		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if got != want {
-		return fmt.Errorf("%w: expired Edge Sources changed before Add publication", graphstore.ErrInvalidRow)
+		return false, fmt.Errorf("%w: expired Edge Sources changed before Add publication", graphstore.ErrInvalidRow)
 	}
-	return nil
+	return removed, nil
 }
 
 // A value loaded from the committed store has a known starting state. Track

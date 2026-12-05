@@ -39,6 +39,9 @@ type storedEdgeAppend[S comparable] struct {
 	// Only the first scoped implicit write checks the omitted endpoints.
 	// After acceptance its original Source-only owner needs no Vertex edit.
 	pendingEndpointPreimages map[S]storedLogicalEndpoint
+	// An ordinary Append carries exact selected Vertex preimages for its
+	// implicit writes through both the first writer and WAL repair.
+	ordinaryRepairEndpoints map[S]storedVertexPhysicalRow
 }
 
 // ErrStoredEdgeAddNeedsStagedEndpoints means a Source-only append plan
@@ -771,6 +774,15 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 	if err := s.checkStoredAppendEndpointRows(ctx, rows, view); err != nil {
 		return err
 	}
+	if len(e.ordinaryRepairEndpoints) != 0 {
+		keys := make(map[EdgeKey[S]]struct{}, len(e.buckets))
+		for _, bucket := range e.buckets {
+			keys[bucket.plan.key] = struct{}{}
+		}
+		if err := s.cache.checkStoredDisjointEdgeEndpoints(ctx, view, keys, e.ordinaryRepairEndpoints); err != nil {
+			return err
+		}
+	}
 	for key, before := range e.unprojected {
 		header, present, err := s.cache.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
 		if err != nil {
@@ -810,21 +822,22 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 				return err
 			}
 		}
+		var changed bool
+		var err error
 		if bucket.pruneDigest != nil {
-			if err := stageOwnedExpiredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, *bucket.pruneDigest, bucket.sources); err != nil {
-				return err
-			}
+			changed, err = stageOwnedExpiredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, *bucket.pruneDigest, bucket.sources)
 		} else if bucket.pruneExpired {
 			replacements := make(map[graphstore.SourceID]struct{}, len(bucket.sources))
 			for _, source := range bucket.sources {
 				replacements[source.ID] = struct{}{}
 			}
-			if err := retireStoredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, func(id graphstore.SourceID) bool {
+			changed, err = retireStoredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, func(id graphstore.SourceID) bool {
 				_, replacing := replacements[id]
 				return replacing
-			}); err != nil {
-				return err
-			}
+			})
+		}
+		if err != nil {
+			return err
 		}
 		for _, source := range bucket.sources {
 			actual, found, err := rows.GetSource(snap, gen, key, source.ID)
@@ -834,12 +847,20 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 			if found != (source.before != nil) || found && !actual.Equal(*source.before) {
 				return fmt.Errorf("%w: Edge Add source changed before publication", graphstore.ErrInvalidRow)
 			}
+			if found && actual.Equal(source.Source) {
+				continue
+			}
 			if err := rows.ReplaceSource(b, gen, key, source.ID, source.before, &source.Source); err != nil {
 				return err
 			}
+			changed = true
 		}
 		if bucket.create {
 			if err := rows.PutEdge(b, gen, key, bucket.header); err != nil {
+				return err
+			}
+		} else if changed {
+			if err := rows.TouchEdgeSourceRevision(ctx, b, gen, key, bucket.header); err != nil {
 				return err
 			}
 		}

@@ -66,7 +66,13 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, view GenerationRo
 // OrderedEdgeAt folds a live Edge through its certified Source order. It
 // refuses a live bucket on an uncertified cut before loading any Sources.
 func (r *Rows[K, V]) OrderedEdgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
-	return r.edgeAt(ctx, view, key, now, nil, true)
+	return r.OrderedEdgeAtWithReadCharge(ctx, view, key, now, nil)
+}
+
+// OrderedEdgeAtWithReadCharge applies the same read charges as EdgeAtWithReadCharge
+// and requires the pinned Source order before folding a live bucket.
+func (r *Rows[K, V]) OrderedEdgeAtWithReadCharge(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
+	return r.edgeAt(ctx, view, key, now, charge, true)
 }
 
 func (r *Rows[K, V]) edgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error, requireOrder bool) (EdgeDetail, error) {
@@ -111,15 +117,20 @@ func (r *Rows[K, V]) edgeAtFromLiveEndpoint(ctx context.Context, view Generation
 			return result, err
 		}
 	}
-	physical, err := r.edgeKey(view.generation, rowcodec.EdgeFamily, key)
+	pair, err := r.edgeTuple(view.generation, rowcodec.EdgeFamily, key)
 	if err != nil {
 		return result, err
 	}
-	edge, found, err := rowcodec.ReadCharged(ctx, view.snapshot, physical, decodeEdge, charge)
+	physical, err := rowcodec.EncodeEdgeKey(pair)
+	if err != nil {
+		return result, err
+	}
+	header, found, err := rowcodec.ReadCharged(ctx, view.snapshot, physical, decodeSourceSelectionHeader, charge)
 	if err != nil || !found {
 		return result, err
 	}
-	summary, err := r.liveSourceSummary(ctx, view, key, edge, now, charge, requireOrder)
+	selected := EdgeSourceSelection{pair: pair, header: header, found: true}
+	summary, err := r.liveSourceSummary(ctx, view, selected, now, charge, requireOrder)
 	return sourceDetail(summary), err
 }
 
@@ -127,26 +138,40 @@ func (r *Rows[K, V]) edgeAtFromLiveEndpoint(ctx context.Context, view Generation
 // of endpoint liveness. A caller that already certified the source order
 // requires its marker on the pinned cut, keeping that fold bounded.
 func (r *Rows[K, V]) LiveSourceSummary(ctx context.Context, view GenerationRows, edge EdgeEntry[K], now time.Time, requireOrder bool) (graph.EdgeSummary, error) {
-	return r.liveSourceSummary(ctx, view, edge.Key, edge.Edge, now, nil, requireOrder)
+	selected, err := r.edgeSourceScopeOnCut(ctx, view.snapshot, view.generation, edge.Key)
+	if err != nil {
+		return graph.EdgeSummary{}, err
+	}
+	if !selected.found || selected.header.edge != edge.Edge {
+		return graph.EdgeSummary{}, ErrInvalidRow
+	}
+	return r.liveSourceSummary(ctx, view, selected, now, nil, requireOrder)
 }
 
-func (r *Rows[K, V]) liveSourceSummary(ctx context.Context, view GenerationRows, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error, requireOrder bool) (graph.EdgeSummary, error) {
+func (r *Rows[K, V]) liveSourceSummary(ctx context.Context, view GenerationRows, selected EdgeSourceSelection, now time.Time, charge func(int) error, requireOrder bool) (graph.EdgeSummary, error) {
 	ordered, err := view.hasSourceOrder()
 	if err != nil {
 		return graph.EdgeSummary{}, err
 	}
+	lastOrdinal := selected.header.edge.LastOrdinal
 	if ordered {
-		return r.foldOrderedSources(ctx, view.snapshot, view.generation, key, edge, now, charge)
+		prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
+		if err != nil {
+			return graph.EdgeSummary{}, err
+		}
+		fold := edgeSourceFold{now: now}
+		err = fold.scanRange(ctx, view.snapshot, prefix, prefixBounds(prefix), lastOrdinal, charge)
+		return fold.live, err
 	}
 	if requireOrder {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: missing certified Source order", ErrInvalidRow)
 	}
 	var sources []SourceEntry
-	for entry, err := range r.sources(ctx, view.snapshot, view.generation, key, charge) {
+	for entry, err := range selectedSources(ctx, view.snapshot, selected, charge) {
 		if err != nil {
 			return graph.EdgeSummary{}, err
 		}
-		sources, err = addLiveSource(sources, edge.LastOrdinal, entry, now)
+		sources, err = addLiveSource(sources, lastOrdinal, entry, now)
 		if err != nil {
 			return graph.EdgeSummary{}, err
 		}

@@ -77,3 +77,33 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 		})
 	}
 }
+
+func TestEdgeRecoveryRejectsUnscopedHeaderInNewManifest(t *testing.T) {
+	ctx := t.Context()
+	db, rows := openGraphSealTestStore(t)
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, writer *tarp.WriteBatch) error {
+		// Inject historical Edge bytes into a current graph. A valid order
+		// marker is not certification of that header shape.
+		physical, err := rows.edgeKey(gen, rowcodec.EdgeFamily, key)
+		if err != nil {
+			return err
+		}
+		writer.Put(physical, encodeEdge(Edge{}))
+		return rows.MarkSourceOrder(writer, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		for entry, err := range rows.EdgeRecoverySummaries(ctx, view.Snapshot, view.Generation, time.Time{}) {
+			if !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("scoped recovery accepted an unscoped header: %+v/%v", entry, err)
+			}
+			return nil
+		}
+		t.Fatal("certified recovery produced no corruption error")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

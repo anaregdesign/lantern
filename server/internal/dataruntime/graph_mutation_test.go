@@ -756,7 +756,7 @@ func TestGraphMutationReservesRowRunBytesBeforeSpill(t *testing.T) {
 		beforeReceipts := rt.ReceiptStats().Entries
 		beforeRuns := db.StorageObservation()
 		request := graphMutationTestRequest(t, rt, 0x91)
-		undoStage := addMixedGraphScratchEdits(rt)
+		undoStage := forceGraphRowRunForTest(rt)
 		response, err := api.MutateGraph(ctx, request)
 		undoStage()
 		if response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
@@ -810,7 +810,7 @@ func TestGraphMutationReservesRowRunBytesBeforeSpill(t *testing.T) {
 		if retained, err := rt.tarp.readCut(old.Snapshot, old.Generation); err != nil || retained != before {
 			t.Fatalf("reopen changed a definitely rejected decision: %+v/%v", retained, err)
 		}
-		undoStage = addMixedGraphScratchEdits(rt)
+		undoStage = forceGraphRowRunForTest(rt)
 		response, err = api.MutateGraph(ctx, request)
 		undoStage()
 		if err != nil || len(response.GetResults()) != 3 ||
@@ -869,7 +869,7 @@ func TestGraphMutationReservesRowRunBytesBeforeSpill(t *testing.T) {
 		}
 		next := graphMutationTestRequest(t, rt, 0xa1)
 		next.Items[2].GetAddEdge().ContribId[0] = 2
-		undoStage = addMixedGraphScratchEdits(rt)
+		undoStage = forceGraphRowRunForTest(rt)
 		nextResponse, err := service.Public().MutateGraph(ctx, next)
 		undoStage()
 		if nextResponse != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
@@ -893,7 +893,7 @@ func TestGraphMutationReservesRowRunBytesBeforeSpill(t *testing.T) {
 		if seq := requireCommittedOriginSequence(t, peer, rt.NodeID()); !errors.Is(err, rejected) || seq != beforeSeq {
 			t.Fatalf("definitely rejected peer original changed Origin: seq=%d, err=%v", seq, err)
 		}
-		undoStage = addMixedGraphScratchEdits(receiver)
+		undoStage = forceGraphRowRunForTest(receiver)
 		err = peer.ApplyMutation(ctx, wire)
 		undoStage()
 		if seq := requireCommittedOriginSequence(t, peer, rt.NodeID()); err != nil || seq != beforeSeq+1 {
@@ -907,27 +907,4 @@ func TestGraphMutationReservesRowRunBytesBeforeSpill(t *testing.T) {
 			t.Fatal("peer repair replaced the accepted original")
 		}
 	})
-}
-
-// Missing service rows force real ordinary-count fallback and a run flush.
-// The coalesced storage effect and original accepted graph envelope are unchanged.
-func addMixedGraphScratchEdits(rt *ServingRuntime) func() {
-	stage := rt.tarp.stage
-	rt.tarp.stage = func(ctx context.Context, generation uint64, snap *tarp.Snapshot, out graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		if err := stage(ctx, generation, snap, out, keys, writer); err != nil {
-			return err
-		}
-		// Sequence zero with a suffix cannot be a retained relay entry.
-		missing := append(tarpEntryKey(generation, 0), 0)
-		for range tarp.MaxWriteBatchEntries {
-			out.Delete(missing)
-		}
-		missing = append(missing, make([]byte, 2048)...)
-		for i := range uint32(2200) {
-			binary.BigEndian.PutUint32(missing[len(missing)-4:], i)
-			out.Delete(missing)
-		}
-		return nil
-	}
-	return func() { rt.tarp.stage = stage }
 }

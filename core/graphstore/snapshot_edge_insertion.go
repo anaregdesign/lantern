@@ -79,12 +79,19 @@ func (r *Rows[K, V]) VerifySnapshotInsertedSources(ctx context.Context, snap *ta
 		return ErrGenerationChanged
 	}
 	for edge, sources := range plan.sources {
+		selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, edge)
+		if err != nil {
+			return err
+		}
+		if !selected.found {
+			return ErrGenerationChanged
+		}
 		for id, source := range sources {
-			tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, edge, SourceID{ContribID: id})
+			tuple, err := selected.sourceTuple(SourceID{ContribID: id})
 			if err != nil {
 				return err
 			}
-			primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
+			primary, err := tuple.PrimaryKey()
 			if err != nil {
 				return err
 			}
@@ -130,7 +137,7 @@ func (r *Rows[K, V]) CompareSnapshotEdgeInsertions(
 		return nil, err
 	}
 	return r.compareSnapshotEdgeInsertionRecords(ctx, active, staged, at, oldStats, newStats,
-		active.domainRecords(ctx, rowcodec.GraphDomain), staged.domainRecords(ctx, rowcodec.GraphDomain), nil)
+		active.snapshotGraphDomain(ctx), staged.snapshotGraphDomain(ctx), nil)
 }
 
 func (r *Rows[K, V]) compareSnapshotEdgeInsertionRecords(
@@ -187,7 +194,7 @@ func (r *Rows[K, V]) compareSnapshotEdgeInsertionRecords(
 	}, func(insertions *GraphSourceInsertions) (bool, error) {
 		return compareGraphRecords(ctx,
 			withoutSnapshotEdgeRecords(stagedRecords, after),
-			withoutSnapshotEdgeRecords(activeRecords, before), insertions, nil)
+			withoutSnapshotEdgeRecords(activeRecords, before), insertions, false)
 	})
 	if err != nil || !matched || len(before) != 0 || len(after) != 0 {
 		return nil, err

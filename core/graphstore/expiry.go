@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -204,28 +205,37 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	if cursor.after != nil {
 		bounds = bounds.after(cursor.after, false)
 	}
+	ranges := []scanBounds{bounds}
+	if family == rowcodec.SourceFamily {
+		ranges, err = sourceRanges(ctx, snap, cursor.generation, family, bounds)
+		if err != nil {
+			return err
+		}
+	}
 	var scannedBytes int
-	for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
-		if err != nil {
-			return err
-		}
-		size := len(row.Key) + len(row.Value)
-		// Always admit one record so large but valid keys make progress.
-		if plan.scanned > 0 && scannedBytes+size > expiryChunkBytes {
-			return nil
-		}
-		due, err := r.expiryRowDue(ctx, snap, now, cursor.generation, family, row)
-		if err != nil {
-			return err
-		}
-		if due {
-			plan.rows = append(plan.rows, row)
-		}
-		cursor.after = row.Key
-		scannedBytes += size
-		plan.scanned++
-		if plan.scanned >= expiryChunkRows || scannedBytes >= expiryChunkBytes {
-			return nil
+	for _, bounds := range ranges {
+		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+			if err != nil {
+				return err
+			}
+			size := len(row.Key) + len(row.Value)
+			// Always admit one record so large but valid keys make progress.
+			if plan.scanned > 0 && scannedBytes+size > expiryChunkBytes {
+				return nil
+			}
+			due, err := r.expiryRowDue(ctx, snap, now, cursor.generation, family, row)
+			if err != nil {
+				return err
+			}
+			if due {
+				plan.rows = append(plan.rows, row)
+			}
+			cursor.after = row.Key
+			scannedBytes += size
+			plan.scanned++
+			if plan.scanned >= expiryChunkRows || scannedBytes >= expiryChunkBytes {
+				return nil
+			}
 		}
 	}
 	cursor.family++
@@ -385,8 +395,41 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
+		if tuple.Incarnation != 0 {
+			selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
+			if err != nil {
+				return err
+			}
+			if !selected.found || selected.header.incarnation != tuple.Incarnation {
+				head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+				if err != nil {
+					return err
+				}
+				debt, err := readSourceRetirementDebt(ctx, snap, head)
+				if err != nil {
+					return err
+				}
+				pair := tuple.Edge
+				pair.Header.Family = rowcodec.EdgeFamily
+				if debt.edge == pair && debt.incarnation == tuple.Incarnation {
+					return nil
+				}
+				return fmt.Errorf("%w: expiring Source outside selected incarnation", ErrInvalidRow)
+			}
+			if err := r.StageEdgeSources(ctx, b, key, nil, &selected.header.edge, func(edits *EdgeSourceEdits) error {
+				return edits.Replace(entry.ID, &entry.Source, nil)
+			}); err != nil {
+				return err
+			}
+			effects.Sources = append(effects.Sources, SourceExpiry[K]{Key: key, Source: entry})
+			return nil
+		}
 		effects.Sources = append(effects.Sources, SourceExpiry[K]{Key: key, Source: entry})
-		return replaceSource(b, tuple, &entry.Source, nil)
+		primary, err := tuple.PrimaryKey()
+		if err != nil {
+			return err
+		}
+		return replaceSourceRow(b, tuple.Kind, primary, tuple.OrderKey, &entry.Source, nil)
 	case rowcodec.EdgeFamily:
 		return r.reclaimExpiredEdge(ctx, snap, b, gen, row, effects)
 	default:
@@ -486,7 +529,7 @@ func EdgeRetirementBarrier(barrier, watermark hlc.Timestamp) hlc.Timestamp {
 }
 
 // StageEdgeRetirement checks and removes the named header on the writer
-// snapshot. The caller owns Source absence or has staged all Source deletions.
+// snapshot. The caller owns Source absence, exact deletions or retirement debt.
 // The retained D4 deadline companion is verified on a certified cut.
 func (r *Rows[K, V]) StageEdgeRetirement(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, key EdgeKey[K], edge Edge) (EdgeExpiry[K], error) {
 	header, found, err := r.GetEdge(snap, gen, key)
@@ -528,11 +571,15 @@ func (r *Rows[K, V]) expiryEdgeKey(raw []byte) (EdgeKey[K], error) {
 }
 
 func (r *Rows[K, V]) expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (bool, error) {
-	bounds, err := r.sourceBounds(gen, key)
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
+	if err != nil || !selected.found {
+		return false, err
+	}
+	prefix, err := selected.prefix(rowcodec.SourceFamily)
 	if err != nil {
 		return false, err
 	}
-	for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
+	for _, err := range snap.KeysPrefix(ctx, prefix) {
 		return err == nil, err
 	}
 	return false, nil

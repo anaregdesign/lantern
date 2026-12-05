@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"strings"
@@ -150,6 +151,44 @@ func putTestResetEdge[K comparable, V any](rows *graphstore.Rows[K, V], batch gr
 	}
 	return rows.ReplaceSource(batch, gen, key, graphstore.SourceID{}, nil, &reset)
 }
+
+// testPhysicalSourceRow locates a fixture's uniquely valued Source in the
+// selected physical cut. A raw write can then corrupt that exact row without
+// wrapping and hiding the typed writer from GraphStore's Source binding.
+func testPhysicalSourceRow(t *testing.T, view *graphstore.ReadView, rows *graphstore.Rows[string, string],
+	key graphstore.EdgeKey[string], id graphstore.SourceID, source graphstore.Source,
+) tarp.Entry {
+	t.Helper()
+	decoded, found, err := rows.GetSelectedSource(t.Context(), view, key, id)
+	if err != nil || !found || !decoded.Equal(source) {
+		t.Fatalf("Source fixture = %+v/%t/%v, want %+v", decoded, found, err, source)
+	}
+	var encoded testSourceValue
+	if err := rows.PutSource(&encoded, view.Generation, key, id, source); err != nil {
+		t.Fatal(err)
+	}
+	var match tarp.Entry
+	for row, err := range view.Rows().Records(t.Context()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(row.Value, encoded) {
+			if match.Key != nil {
+				t.Fatal("Source fixture does not have a unique encoded value")
+			}
+			match = tarp.Entry{Key: bytes.Clone(row.Key), Value: bytes.Clone(row.Value)}
+		}
+	}
+	if match.Key == nil {
+		t.Fatal("selected physical Source was not found")
+	}
+	return match
+}
+
+type testSourceValue []byte
+
+func (v *testSourceValue) Put(_ []byte, value []byte) { *v = bytes.Clone(value) }
+func (*testSourceValue) Delete([]byte)                {}
 
 func newColdSnapshotTestGraph(t *testing.T) (*GraphCache[string, string], SnapshotVertex[string, string], SnapshotVertex[string, string]) {
 	t.Helper()

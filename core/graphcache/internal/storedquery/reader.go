@@ -97,15 +97,32 @@ func NewTraversal[V any](rows *graphstore.Rows[string, V], cut *graphstore.ReadV
 }
 
 func (r *Traversal[V]) chargeStorageRow(bytes int) error {
+	if err := r.checkStorageRow(bytes); err != nil {
+		return err
+	}
+	r.storageRows++
+	r.storageBytes += bytes
+	return nil
+}
+
+func (r *Traversal[V]) checkStorageRow(bytes int) error {
 	if r.storageRows == r.maxStorageRows {
 		return &storedTraversalBudgetError{storedTraversalRows, r.maxStorageRows}
 	}
 	if bytes > maxStoredTraversalReadBytes-r.storageBytes {
 		return &storedTraversalBudgetError{storedTraversalBytes, maxStoredTraversalReadBytes}
 	}
-	r.storageRows++
-	r.storageBytes += bytes
 	return nil
+}
+
+func (r *Traversal[V]) admitStorageEdgeKey(width int) error {
+	bytes, err := graphstore.MinEdgeKeyLogicalBytes(width)
+	if err != nil {
+		return err
+	}
+	// Raw width bounds the decoded cost but does not reveal which bytes
+	// are escaped. Charge the exact logical cost once after decoding.
+	return r.checkStorageRow(bytes)
 }
 
 // PrepareWeighting selects the transform for Neighbor, PageRank and
@@ -261,7 +278,7 @@ func (r *Traversal[V]) outgoingRanges(ctx context.Context, tail string, ranges i
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		var zero graphstore.FoldedEdge[string]
 		for interval := range ranges {
-			for head, err := range r.rows.EdgeHeadsRange(ctx, r.cut.Rows(), tail, interval.Lower, interval.Upper, nil) {
+			for head, err := range r.rows.EdgeHeadsRangeWithReadAdmission(ctx, r.cut.Rows(), tail, interval.Lower, interval.Upper, nil, r.admitStorageEdgeKey) {
 				if err == nil {
 					err = r.chargeStorageRow(len(tail) + len(head))
 				}
@@ -287,7 +304,7 @@ func (r *Traversal[V]) outgoingRanges(ctx context.Context, tail string, ranges i
 
 func (r *Traversal[V]) incoming(ctx context.Context, head string) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
-		for key, err := range r.rows.IncomingEdges(ctx, r.cut.Snapshot, r.cut.Generation, head) {
+		for key, err := range r.rows.IncomingEdgesWithReadAdmission(ctx, r.cut.Snapshot, r.cut.Generation, head, r.admitStorageEdgeKey) {
 			if err == nil {
 				err = r.chargeStorageRow(len(key.Tail) + len(key.Head))
 			}

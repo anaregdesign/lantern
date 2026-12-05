@@ -175,6 +175,9 @@ func (s *stagedEdgeAdd[S, T]) omittedVertexPreimages(keys []S) map[S]storedVerte
 		if !row.present && s.storedAppend != nil {
 			if dormant := s.storedAppend.endpointPreimages[key]; dormant.receiptOmitted != nil {
 				row = dormant
+			} else if ordinary, found := s.storedAppend.ordinaryRepairEndpoints[key]; found &&
+				ordinary.preimage.present && s.cache.appliedVertexSlotLocked(key).kind == appliedVertexMissing {
+				row = storedEdgeEndpointBefore{present: true, meta: ordinary.preimage.meta}
 			}
 		}
 		if row.present {

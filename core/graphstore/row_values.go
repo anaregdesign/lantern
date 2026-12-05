@@ -86,8 +86,44 @@ func encodeEdge(e Edge) []byte {
 }
 
 func decodeEdge(data []byte) (Edge, error) {
+	if len(data) == scopedEdgeValueBytes {
+		header, err := decodeScopedEdge(data)
+		return header.edge, err
+	}
 	if len(data) != rowcodec.HLCSize+8 {
 		return Edge{}, fmt.Errorf("%w: invalid edge header", ErrInvalidRow)
 	}
 	return Edge{HLC: rowcodec.DecodeHLC(data), LastOrdinal: binary.BigEndian.Uint64(data[rowcodec.HLCSize:])}, nil
+}
+
+// selectedSourceHeader is local physical custody, separate from the Edge's
+// logical watermark and Source ordinals. Neither field belongs on the wire.
+type selectedSourceHeader struct {
+	edge        Edge
+	incarnation uint64
+	revision    uint64
+}
+
+const scopedEdgeValueBytes = rowcodec.HLCSize + 8 + 16
+
+func encodeScopedEdge(header selectedSourceHeader) []byte {
+	b := binary.BigEndian.AppendUint64(encodeEdge(header.edge), header.incarnation)
+	return binary.BigEndian.AppendUint64(b, header.revision)
+}
+
+func decodeScopedEdge(data []byte) (selectedSourceHeader, error) {
+	if len(data) != scopedEdgeValueBytes {
+		return selectedSourceHeader{}, fmt.Errorf("%w: invalid scoped Edge header", ErrInvalidRow)
+	}
+	const owner = scopedEdgeValueBytes - 16
+	edge, err := decodeEdge(data[:owner])
+	if err != nil {
+		return selectedSourceHeader{}, err
+	}
+	incarnation := binary.BigEndian.Uint64(data[owner:])
+	revision := binary.BigEndian.Uint64(data[owner+8:])
+	if incarnation == 0 || revision < incarnation {
+		return selectedSourceHeader{}, fmt.Errorf("%w: invalid scoped Edge owner", ErrInvalidRow)
+	}
+	return selectedSourceHeader{edge: edge, incarnation: incarnation, revision: revision}, nil
 }

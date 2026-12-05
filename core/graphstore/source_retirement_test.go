@@ -76,7 +76,29 @@ func TestEdgeSourceRetirementResumesOnePinnedCut(t *testing.T) {
 		t.Fatalf("continuation accepted a changed Rows owner: %v", err)
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
-		return rows.ReplaceSource(w, gen, key, SourceID{Ordinal: count}, &Source{}, &Source{Weight: 2})
+		other := EdgeKey[string]{Tail: "unrelated", Head: "edge"}
+		return errors.Join(rows.PutEdge(w, gen, other, Edge{}), rows.ReplaceSource(w, gen, other, SourceID{}, nil, &Source{Weight: 3}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Revision == original.Revision {
+			t.Fatal("unrelated write did not advance the GraphStore")
+		}
+		continued := cursor
+		reclaim, more, err := rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &continued)
+		if err != nil || reclaim || !more || continued.ordered != 2*expiryChunkRows {
+			t.Fatalf("unrelated scoped writer prevented the next Source page: %t/%t/%v", reclaim, more, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		if err := rows.ReplaceSource(w, gen, key, SourceID{Ordinal: count}, &Source{}, &Source{Weight: 2}); err != nil {
+			return err
+		}
+		return rows.TouchEdgeSourceRevision(ctx, w, gen, key, entry.Edge)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +184,7 @@ func TestEdgeSourceRetirementRejectsInconsistentProjection(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
 				switch tc.name {
 				case "missing marker":
 					return nil
@@ -180,13 +202,25 @@ func TestEdgeSourceRetirementRejectsInconsistentProjection(t *testing.T) {
 				case "extra canonical row":
 					return rows.PutSource(w, gen, key, SourceID{}, Source{})
 				case "malformed ordered key":
-					prefix, err := rows.edgeKey(gen, rowcodec.SourceOrderFamily, key)
+					selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+					if err != nil {
+						return err
+					}
+					prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 					if err != nil {
 						return err
 					}
 					w.Put(append(prefix, 0), nil)
 				case "malformed canonical value":
-					key, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, id)
+					selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+					if err != nil {
+						return err
+					}
+					tuple, err := scopedSourceTuple(selected.pair, selected.header.incarnation, id)
+					if err != nil {
+						return err
+					}
+					key, err := tuple.PrimaryKey()
 					if err != nil {
 						return err
 					}
@@ -270,45 +304,199 @@ func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertStage := func(proof *EdgeSourceRetirementCursor[string], sample time.Time, want int) {
+	rollback := errors.New("leave positive writer proof uncommitted")
+	assertStage := func(proof *EdgeSourceRetirementCursor[string], sample time.Time, want bool) {
 		t.Helper()
-		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, _ Writer) error {
-			var staged tarp.WriteBatch
-			reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, &staged, gen, entry, sample, proof)
-			if err != nil || reused != (want != 0) || staged.Len() != want {
-				t.Fatalf("proof at %s = %t/%d/%v, want %d staged deletes", sample, reused, staged.Len(), err, want)
+		err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+			reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, w, gen, entry, sample, proof)
+			if err != nil || reused != want {
+				t.Fatalf("proof at %s = %t/%v, want %t", sample, reused, err, want)
 			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
+			return rollback
+		})
+		if err != rollback || db.head.sourceRetirement != 0 {
+			t.Fatalf("probe changed the selected retirement slot: %v", err)
 		}
 	}
-	assertStage(&partial, at, 0)
-	assertStage(&complete, lower.Add(-time.Nanosecond), 0)
-	assertStage(&complete, lower, 6)
-	assertStage(&complete, upper.Add(-time.Nanosecond), 6)
-	assertStage(&complete, upper, 0)
-	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, _ Writer) error {
-		var staged tarp.WriteBatch
-		reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, previous.Snapshot, &staged, gen, entry, at, &complete)
-		if err != nil || reused || staged.Len() != 0 {
-			t.Fatalf("current proof accepted a superseded writer snapshot: %t/%d/%v", reused, staged.Len(), err)
+	assertStage(&partial, at, false)
+	assertStage(&complete, lower.Add(-time.Nanosecond), false)
+	assertStage(&complete, lower, true)
+	assertStage(&complete, upper.Add(-time.Nanosecond), true)
+	assertStage(&complete, upper, false)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		writer.Put(append(ServicePrefix(gen), 101), []byte("independent"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertStage(&complete, at, true)
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		reused, err := rows.StageProvenEdgeSourceRetirement(ctx, db, previous.Snapshot, w, gen, entry, at, &complete)
+		if err != nil || reused {
+			t.Fatalf("current proof accepted a superseded writer snapshot: %t/%v", reused, err)
 		}
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		reused, err = rows.StageProvenEdgeSourceRetirement(canceled, db, snap, &staged, gen, entry, at, &complete)
-		if !errors.Is(err, context.Canceled) || reused || staged.Len() != 0 {
-			t.Fatalf("canceled writer used retirement proof: %t/%d/%v", reused, staged.Len(), err)
+		reused, err = rows.StageProvenEdgeSourceRetirement(canceled, db, snap, w, gen, entry, at, &complete)
+		if !errors.Is(err, context.Canceled) || reused {
+			t.Fatalf("canceled writer used retirement proof: %t/%v", reused, err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+	firstID := SourceID{Ordinal: 1}
+	original := &Source{Weight: 1, Expiration: upper}
+	changed := &Source{Weight: 2, Expiration: upper}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
-		return rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1},
-			&Source{Weight: 1, Expiration: upper}, &Source{Weight: 2, Expiration: upper})
+		if err := rows.ReplaceSource(w, gen, key, firstID, original, changed); err != nil {
+			return err
+		}
+		return rows.TouchEdgeSourceRevision(ctx, w, gen, key, entry.Edge)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertStage(&complete, at, 0)
+	assertStage(&complete, at, false)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		if err := rows.ReplaceSource(w, gen, key, firstID, changed, original); err != nil {
+			return err
+		}
+		return rows.TouchEdgeSourceRevision(ctx, w, gen, key, entry.Edge)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = before.Close() })
+	var proof EdgeSourceRetirementCursor[string]
+	for {
+		reclaimable, more, err := rows.ScanEdgeSourceRetirementPage(ctx, before, entry, at, &proof)
+		if err != nil || !more && !reclaimable {
+			t.Fatalf("fresh proof = %t/%t/%v", reclaimable, more, err)
+		}
+		if !more {
+			break
+		}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		selected, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, w, gen, entry, at, &proof)
+		if err != nil || !selected {
+			t.Fatalf("fresh writer did not stage retirement debt: %t/%v", selected, err)
+		}
+		_, err = rows.StageEdgeRetirement(ctx, snap, w, gen, key, entry.Edge)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := rows.GetSource(before.Snapshot, before.Generation, key, firstID); err != nil || !found {
+		t.Fatalf("old read Cut lost the retired Source: %t/%v", found, err)
+	}
+	if err := db.WithReadView(func(current *ReadView) error {
+		debt, err := readSourceRetirementDebt(ctx, current.Snapshot, db.head)
+		if err != nil || debt.pairs != 3 || debt.encodedBytes != proof.encodedBytes {
+			t.Fatalf("retirement and Edge selector did not commit together: %+v/%v", debt, err)
+		}
+		if err := debt.visitRows(ctx, current.Snapshot, nil); err != nil {
+			return err
+		}
+		if _, found, err := rows.GetSource(current.Snapshot, current.Generation, key, firstID); err != nil || found {
+			t.Fatalf("new read cut still selects retired Source: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScopedRetirementRefusesRawEditAndExpiryAcrossPages(t *testing.T) {
+	for _, change := range []string{"raw same-bucket payload", "selected Source expiry"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			db, rows := openGraphSealTestStore(t)
+			key := EdgeKey[string]{Tail: "tail", Head: "head"}
+			const count = expiryChunkRows + 1
+			entry := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: count}}
+			at := time.Unix(100, 0)
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+				if err := rows.PutEdge(writer, gen, key, entry.Edge); err != nil {
+					return err
+				}
+				for i := uint64(1); i <= count; i++ {
+					source := Source{}
+					if i == count {
+						source.Expiration = at
+					}
+					if err := rows.ReplaceSource(writer, gen, key, SourceID{Ordinal: i}, nil, &source); err != nil {
+						return err
+					}
+				}
+				return rows.MarkSourceOrder(writer, gen)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			var partial EdgeSourceRetirementCursor[string]
+			if reclaimed, more, err := rows.ScanEdgeSourceRetirementPage(ctx, old, entry, at, &partial); err != nil || reclaimed || !more {
+				t.Fatalf("first page = %t/%t/%v", reclaimed, more, err)
+			}
+			complete := partial
+			for !complete.complete {
+				reclaimed, more, err := rows.ScanEdgeSourceRetirementPage(ctx, old, entry, at, &complete)
+				if err != nil || !more && !reclaimed {
+					t.Fatalf("original proof = %t/%t/%v", reclaimed, more, err)
+				}
+			}
+			if change == "raw same-bucket payload" {
+				if err := db.UpdateWithLineage(func(gen uint64, _ uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+					selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+					if err != nil {
+						return err
+					}
+					tuple, err := selected.sourceTuple(SourceID{Ordinal: 1})
+					if err != nil {
+						return err
+					}
+					physical, err := tuple.PrimaryKey()
+					if err != nil {
+						return err
+					}
+					batch.Put(physical, encodeSource(Source{Weight: 9}))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := rows.ReclaimExpired(ctx, db, at); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				selected, err := rows.SelectedEdgeSources(ctx, view, key)
+				if err != nil || !selected.found || selected.header.incarnation != complete.selected.incarnation ||
+					(selected.header.revision == complete.selected.revision) != (change == "raw same-bucket payload") {
+					t.Fatalf("same selected Edge after change = %+v/%v", selected, err)
+				}
+				if _, _, err := rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &partial); !errors.Is(err, ErrGenerationChanged) {
+					t.Fatalf("stale partial proof continued: %v", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before := db.CommittedRevision()
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer Writer) error {
+				staged, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, writer, gen, entry, at, &complete)
+				if err != nil || staged {
+					t.Fatalf("writer used stale complete proof: %t/%v", staged, err)
+				}
+				return nil
+			}); err != nil || db.CommittedRevision() != before || db.head.sourceRetirement != 0 {
+				t.Fatalf("stale proof changed selected Graph: %+v/%v", db.head, err)
+			}
+		})
+	}
 }
