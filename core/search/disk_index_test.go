@@ -111,6 +111,82 @@ func TestOpenDiskIndexAdmitsOnlyFooterAndStats(t *testing.T) {
 	}
 }
 
+func TestDiskIndexConsumersVerifyBoundedSeal(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments([]DiskDocument{
+		{Key: "docs:phrase", Document: Text("alpha beta")},
+	}), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	key := diskKey(1, diskFooterRow)
+	seal, err := db.GetContext(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal = append(seal, bytes.Repeat([]byte{' '}, diskMaxFooterBytes-len(seal))...)
+	if err := db.Put(key, seal); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := index.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	reads := func() uint64 {
+		cache := db.Stats().ValueCache
+		return cache.Hits + cache.Misses
+	}
+	for _, tc := range []struct {
+		name  string
+		value []byte
+		read  uint64
+	}{
+		{"oversized", append(bytes.Clone(seal), ' '), 0},
+		{"same width but different seal", append(bytes.Clone(seal[:len(seal)-1]), '\n'), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.Put(key, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			before := reads()
+			pin, err := index.PinAdmission(ctx)
+			if pin != nil {
+				_ = pin.Close()
+			}
+			if pin != nil || !errors.Is(err, ErrIndexIncomplete) || errors.Is(err, ErrDiskIndex) || reads()-before != tc.read {
+				t.Errorf("pin admitted an invalid seal or changed its classification: reads=%d err=%v", reads()-before, err)
+			}
+			before = reads()
+			result, stats, err := index.Search(ctx, "alpha beta", 1, nil, MatchOptions{}, true, Budget{})
+			if result != nil || !errors.Is(err, ErrDiskIndex) || reads()-before != tc.read ||
+				stats.DiskReadBytes != int64(len(key))+int64(tc.read)*int64(len(tc.value)) {
+				t.Errorf("fresh phrase read the wrong seal: reads=%d work=%d err=%v", reads()-before, stats.DiskReadBytes, err)
+			}
+			if pinned, err := old.snapshot.GetContext(ctx, key); err != nil || !bytes.Equal(pinned, seal) {
+				t.Fatalf("rejected seal changed the old pin: %v", err)
+			}
+		})
+	}
+	if err := db.Put(key, seal); err != nil {
+		t.Fatal(err)
+	}
+	result, _, err := index.Search(ctx, "alpha beta", 1, nil, MatchOptions{}, true, Budget{})
+	if err != nil || len(result) != 1 || result[0].ID != "docs:phrase" {
+		t.Fatalf("same-seal retry lost the phrase: %v, %v", result, err)
+	}
+}
+
 func BenchmarkOpenDiskIndex(b *testing.B) {
 	db, err := tarp.Open(b.TempDir(), tarp.Options{})
 	if err != nil {

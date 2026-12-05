@@ -323,6 +323,20 @@ func encodeDiskFooter(footer diskFooter) ([]byte, error) {
 	return value, nil
 }
 
+var errDiskFooterWidth = diskInvalid("incompatible commit footer")
+
+// The fixed footer read allowance covers one bounded value plus the fixed
+// tuple key and read copies. Query and admission discard this comparison
+// copy; Open keeps it as the seal.
+func readDiskFooter(ctx context.Context, snap *tarp.Snapshot, key []byte) ([]byte, error) {
+	return snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width > diskMaxFooterBytes {
+			return errDiskFooterWidth
+		}
+		return nil
+	})
+}
+
 // OpenDiskIndex opens a completed base at an exact source cut. Query snapshots
 // independently verify the chosen footer before reading other rows.
 func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, analyzer Analyzer, scorer Scorer, opts ...IndexOption) (*DiskIndex, error) {
@@ -335,12 +349,7 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return nil, err
 	}
 	defer snap.Close()
-	value, err := snap.GetContextWithAdmission(ctx, diskKey(base, diskFooterRow), func(bytes int64) error {
-		if bytes > diskMaxFooterBytes {
-			return diskInvalid("incompatible commit footer")
-		}
-		return nil
-	})
+	value, err := readDiskFooter(ctx, snap, diskKey(base, diskFooterRow))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil, diskInvalid("missing commit footer")
 	}

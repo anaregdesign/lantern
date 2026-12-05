@@ -258,7 +258,7 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return diskInvalid("base ID is at or below the retired allocation floor")
 	}
 	marker := diskKey(base, diskMarker)
-	_, err = db.GetContext(ctx, marker)
+	_, err = readDiskAllocationRow(ctx, db, marker, admitDiskBaseMarker)
 	if err == nil {
 		return diskInvalid("base ID already allocated")
 	}
@@ -704,17 +704,40 @@ func (idx *DiskIndex) Source() DiskSource { return idx.footer.Source }
 func (idx *DiskIndex) NextDeadline() time.Time { return idx.footer.FirstDeadline }
 
 func readDiskRetiredBaseFloor(ctx context.Context, db *tarp.DB) (uint64, error) {
-	raw, err := db.GetContext(ctx, diskRetiredBaseFloorKey)
+	raw, err := readDiskAllocationRow(ctx, db, diskRetiredBaseFloorKey, func(width int64) error {
+		if width != 8 {
+			return diskInvalid("malformed retired base allocation floor")
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	if len(raw) != 8 {
-		return 0, diskInvalid("malformed retired base allocation floor")
-	}
 	return binary.BigEndian.Uint64(raw), nil
+}
+
+func readDiskAllocationRow(ctx context.Context, db *tarp.DB, key []byte, admit func(int64) error) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	snap, err := db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = snap.Close() }()
+	return snap.GetContextWithAdmission(ctx, key, admit)
+}
+
+func admitDiskBaseMarker(width int64) error {
+	// Layout 3 reserved a base with an empty value; older retirement left
+	// a one-byte terminal marker. Neither form carries a payload.
+	if width > 1 {
+		return diskInvalid("malformed base allocation marker")
+	}
+	return nil
 }
 
 // RetireDiskBase removes an unpublished or superseded base in bounded Tarp
@@ -727,7 +750,7 @@ func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
 		return diskInvalid("missing database or base")
 	}
 	marker := diskKey(base, diskMarker)
-	_, err := db.GetContext(ctx, marker)
+	_, err := readDiskAllocationRow(ctx, db, marker, admitDiskBaseMarker)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil
 	}

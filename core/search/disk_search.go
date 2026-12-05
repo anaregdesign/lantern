@@ -112,12 +112,8 @@ func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, ke
 	}
 	defer snap.Close()
 	q.snap = snap
-	value, err := q.required(diskKey(idx.base, diskFooterRow))
-	if err != nil {
+	if err := q.checkSearchSeal(); err != nil {
 		return nil, work.stats, err
-	}
-	if !bytes.Equal(value, idx.seal) {
-		return nil, work.stats, diskInvalid("commit footer changed")
 	}
 	if tokenBacking != 0 {
 		// The caller's change stream can admit its checkpoint before it
@@ -281,6 +277,27 @@ func (q *diskQuery) required(key []byte) ([]byte, error) {
 		return nil, diskInvalid("missing published index row")
 	}
 	return value, err
+}
+
+func (q *diskQuery) checkSearchSeal() error {
+	key := diskKey(q.index.base, diskFooterRow)
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
+		return err
+	}
+	value, err := readDiskFooter(q.work.ctx, q.snap, key)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return diskInvalid("missing published index row")
+	}
+	if err != nil {
+		return err
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(value))); err != nil {
+		return err
+	}
+	if !bytes.Equal(value, q.index.seal) {
+		return diskInvalid("commit footer changed")
+	}
+	return nil
 }
 
 type diskQueryTerm struct {

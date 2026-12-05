@@ -90,6 +90,25 @@ func (in tarpDiskSearchInput) documents(ctx context.Context) iter.Seq2[search.Di
 	}
 }
 
+func (in tarpDiskSearchInput) requireEmpty(ctx context.Context) error {
+	var result error
+	// Only the first verified input can be live here. Unlike buildDocuments,
+	// this probe leaves the Graph view open for the empty build.
+	in.admittedBuildDocuments(ctx, func(required uint64) error {
+		if required > searchGraphRowWorkspace {
+			return search.ErrPreparationScratch
+		}
+		return nil
+	}, func(_ search.DiskDocument, err error) bool {
+		result = err
+		if err == nil {
+			result = search.ErrIndexIncomplete
+		}
+		return false
+	})
+	return result
+}
+
 func (in tarpDiskSearchInput) buildDocuments(ctx context.Context) search.DiskDocumentSource {
 	return search.DiskDocumentSource{
 		MaxWorkspaceBytes: searchGraphRowWorkspace,

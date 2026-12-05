@@ -26,6 +26,7 @@ const (
 	searchJournalMaxKeys         = 4096
 	searchJournalMaxRows         = 2 * searchJournalMaxKeys // a payload and footer per key in the smallest batch
 	searchChangeFooterBytes      = 4 + 8 + 8 + sha256.Size
+	searchSourceCutBytes         = 4 + 7*8 + sha256.Size + 1
 )
 
 type tarpSearchCut struct {
@@ -89,11 +90,16 @@ func (c tarpSearchCut) encode() []byte {
 }
 
 func readTarpSearchCut(ctx context.Context, snap *tarp.Snapshot, gen uint64) (tarpSearchCut, error) {
-	b, err := snap.GetContext(ctx, tarpServiceKey(gen, tarpSearchSource))
+	b, err := snap.GetContextWithAdmission(ctx, tarpServiceKey(gen, tarpSearchSource), func(width int64) error {
+		if width != searchSourceCutBytes {
+			return errTarpSearchCut
+		}
+		return nil
+	})
 	if err != nil {
 		return tarpSearchCut{}, err
 	}
-	if len(b) != 61+sha256.Size || string(b[:4]) != "LNS2" || b[len(b)-1] > 1 {
+	if string(b[:4]) != "LNS2" || b[len(b)-1] > 1 {
 		return tarpSearchCut{}, errTarpSearchCut
 	}
 	c := tarpSearchCut{

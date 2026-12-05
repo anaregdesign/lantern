@@ -6,11 +6,14 @@ import (
 	"math"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestTarpSearchStartupReopensSelectedBaseAndReplaysAcceptedSuffix(t *testing.T) {
@@ -66,7 +69,7 @@ func TestTarpSearchStartupReopensSelectedBaseAndReplaysAcceptedSuffix(t *testing
 func TestTarpSearchEmptyStartupDefersAbandonedAllocation(t *testing.T) {
 	ctx := t.Context()
 	runtime, _ := openTarpTestRuntime(t, t.TempDir(), 16)
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +90,110 @@ func TestTarpSearchEmptyStartupDefersAbandonedAllocation(t *testing.T) {
 	counter, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter))
 	if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned {
 		t.Fatalf("empty startup changed the durable allocator: %x, %v", counter, err)
+	}
+	key := []byte(diskSearchBaseCounter)
+	if err := derived.Put(key, make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	before := derived.Stats()
+	if id, err := runtime.tarp.openDiskSearch(ctx, derived, config); id != 0 || !errors.Is(err, errTarpSearchCut) {
+		t.Errorf("lazy startup mistook a malformed counter for an allocation: %d, %v", id, err)
+	}
+	if id, err := reserveTarpSearchBase(ctx, derived, 0); id != 0 || !errors.Is(err, errTarpSearchCut) {
+		t.Errorf("allocator accepted a malformed counter: %d, %v", id, err)
+	}
+	after := derived.Stats()
+	if after.WriteCommits != before.WriteCommits || after.ValueCache.Hits+after.ValueCache.Misses != before.ValueCache.Hits+before.ValueCache.Misses {
+		t.Fatalf("malformed counter reached DATA or changed the sidecar")
+	}
+	if err := derived.Put(key, counter); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := reserveTarpSearchBase(ctx, derived, abandoned+1); err != nil || id != abandoned+2 {
+		t.Fatalf("same allocator retry overwrote the selected ID: %d, %v", id, err)
+	}
+}
+
+func TestTarpSearchLazyStartupProbesFirstVerifiedDocument(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		expired   bool
+		bodyBytes int
+	}{
+		{name: "empty"},
+		{name: "expired but retained", expired: true, bodyBytes: 1},
+		{name: "wide Binary", bodyBytes: 7 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+			graph := runtime.GraphStore()
+			derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = derived.Close() })
+			const key = "docs:first"
+			if tc.bodyBytes != 0 {
+				vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: make([]byte, tc.bodyBytes)}}
+				if tc.expired {
+					deadline := time.Unix(1, 0).UTC()
+					vertex.Expiration = timestamppb.New(deadline)
+					rows, err := diskRows()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := graph.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+						return rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: vertex, Expiration: deadline})
+					}); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, err := graph.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			var projected int
+			config := tarpSearchStartup{
+				corpus: "test", fingerprint: "lazy-probe/v1", lazyBoot: true,
+				project: func(k string, v *pb.Vertex) search.Document {
+					projected++
+					if k != key || len(v.GetBytes()) != tc.bodyBytes || graph.StorageObservation().GraphReadViews != 2 {
+						t.Fatal("startup did not project the verified first row on its own Graph cut")
+					}
+					return search.Text("alpha beta")
+				},
+				analyzer: search.NewScriptAwareAnalyzer(), options: []search.IndexOption{search.WithPositions()},
+				maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+			}
+			id, err := runtime.tarp.openDiskSearch(ctx, derived, config)
+			if tc.bodyBytes != 0 {
+				if id != 0 || !errors.Is(err, search.ErrIndexIncomplete) || projected != 1 || derived.Stats().WriteCommits != 0 {
+					t.Fatalf("lazy boot did not defer the nonempty cut: %d, projected=%d, %v", id, projected, err)
+				}
+				if pins := graph.StorageObservation().GraphReadViews; pins != 1 {
+					t.Fatalf("the rejected probe retained %d cuts, want only the old pin", pins)
+				}
+				config.lazyBoot = false
+				id, err = runtime.tarp.openDiskSearch(ctx, derived, config)
+			}
+			if err != nil || id != 1 || graph.StorageObservation().GraphReadViews != 1 {
+				t.Fatalf("startup did not build one base and release its own pin: %d, %v", id, err)
+			}
+			index := runtime.tarp.diskSearch.base.Load()
+			hits, _, err := index.Search(ctx, "alpha beta", 1, nil, search.MatchOptions{}, true, search.Budget{})
+			wantHit := tc.bodyBytes != 0 && !tc.expired
+			if err != nil || wantHit && (len(hits) != 1 || hits[0].ID != key) || !wantHit && len(hits) != 0 {
+				t.Fatalf("lazy boot changed the indexed live corpus: %v, %v", hits, err)
+			}
+			if _, err := readTarpSearchBaseRef(ctx, old); !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("startup changed the older pinned selector: %v", err)
+			}
+		})
 	}
 }
 

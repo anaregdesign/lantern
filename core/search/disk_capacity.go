@@ -161,14 +161,13 @@ func (idx *DiskIndex) PinAdmission(ctx context.Context) (*DiskAdmission, error) 
 	if err != nil {
 		return nil, err
 	}
-	value, err := snapshot.GetContext(ctx, diskKey(idx.base, diskFooterRow))
-	if err != nil {
+	value, err := readDiskFooter(ctx, snapshot, diskKey(idx.base, diskFooterRow))
+	if err != nil || !bytes.Equal(value, idx.seal) {
 		_ = snapshot.Close()
+		if err == nil || errors.Is(err, errDiskFooterWidth) {
+			return nil, ErrIndexIncomplete
+		}
 		return nil, errors.Join(ErrIndexIncomplete, err)
-	}
-	if !bytes.Equal(value, idx.seal) {
-		_ = snapshot.Close()
-		return nil, ErrIndexIncomplete
 	}
 	return &DiskAdmission{index: idx, snapshot: snapshot}, nil
 }

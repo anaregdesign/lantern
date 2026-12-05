@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
@@ -417,6 +418,61 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 	if stats := db.Stats(); stats.LiveKeys != 1 {
 		t.Fatalf("retirement kept %d live rows; want only the ID reservation", stats.LiveKeys)
 	}
+}
+
+func TestDiskBuildBoundsAllocationRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	build := func(id uint64) error {
+		return BuildDiskBase(ctx, db, id, source, diskTestDocuments(nil), analyzer)
+	}
+	put := func(key, value []byte) {
+		t.Helper()
+		if err := db.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRefusal := func(wantReads uint64, attempt func() error) {
+		t.Helper()
+		before := db.Stats()
+		err := attempt()
+		after := db.Stats()
+		reads := after.ValueCache.Hits + after.ValueCache.Misses - before.ValueCache.Hits - before.ValueCache.Misses
+		if !errors.Is(err, ErrDiskIndex) || reads != wantReads || after.WriteCommits != before.WriteCommits {
+			t.Errorf("invalid allocator row: read %d values, wrote %d commits, returned %v", reads, after.WriteCommits-before.WriteCommits, err)
+		}
+	}
+	oversized := make([]byte, 64<<10)
+	put(diskRetiredBaseFloorKey, oversized)
+	checkRefusal(0, func() error { return build(2) })
+	put(diskRetiredBaseFloorKey, binary.BigEndian.AppendUint64(nil, 1))
+	checkRefusal(1, func() error { return build(1) })
+	if err := build(2); err != nil {
+		t.Fatalf("corrected floor did not allow the same allocation: %v", err)
+	}
+
+	marker := diskKey(2, diskMarker)
+	put(marker, oversized)
+	checkRefusal(1, func() error { return build(2) }) // Only the floor is read.
+	checkRefusal(0, func() error { return RetireDiskBase(ctx, db, 2) })
+	if _, err := OpenDiskIndex(ctx, db, 2, source, analyzer, nil); err != nil {
+		t.Fatalf("refused retirement withdrew a sealed base: %v", err)
+	}
+	put(marker, nil)
+	if err := RetireDiskBase(ctx, db, 2); err != nil {
+		t.Fatalf("same-ID retirement after a marker repair: %v", err)
+	}
+	// Older completed retirements left just a one-byte marker.
+	put(diskKey(3, diskMarker), []byte{1})
+	if err := RetireDiskBase(ctx, db, 3); err != nil {
+		t.Fatalf("could not retire an old terminal marker: %v", err)
+	}
+	checkRefusal(1, func() error { return build(3) })
 }
 
 func TestDiskBuildRetirementKeepsOneReservationAcrossReplacements(t *testing.T) {
