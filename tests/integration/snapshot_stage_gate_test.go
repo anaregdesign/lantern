@@ -309,7 +309,11 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer view.Close()
+				defer func() {
+					if err := view.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
 				digest, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
 				if err != nil {
 					t.Fatal(err)
