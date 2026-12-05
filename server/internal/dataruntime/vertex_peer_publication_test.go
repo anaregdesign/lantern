@@ -786,49 +786,15 @@ func TestGraphOnlyVertexOverPendingFloorOnlyContributionDelete(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			addOrigin, deleteOrigin, putOrigin := hlc.NodeID{2}, hlc.NodeID{3}, hlc.NodeID{4}
-			addID, deleteID := graphcache.ContribID{5}, graphcache.ContribID{6}
-			stamp := rt.clock.Now().WallNs
-			add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(stamp, addOrigin),
-				Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-					Edge: &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 3}, ContribId: addID[:],
-				}}},
-			}
-			deletion := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(stamp+1, deleteOrigin),
-				TombstoneExpiration: timestamppb.New(time.Unix(0, stamp+1).Add(time.Hour)),
-				Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{
-					Tail: pair.Tail, Head: physical, ContribId: deleteID[:],
-				}}},
-			}
 			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse exact Graph WAL")}
-			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 5}}, refused)
-			err := retainPeerGraphOriginalForTest(t, s, add)
-			restore()
-			if !errors.Is(err, refused) {
-				t.Fatal(err)
-			}
-			write := rt.tarp.stage
-			refuse := func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
-				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
-			) error {
-				if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
-					return err
-				}
-				return refused
-			}
-			rt.tarp.stage = refuse
-			err = s.ApplyMutation(ctx, deletion)
-			rt.tarp.stage = write
+			add, deletion := holdPeerFloorOnlyContributionDeleteForTest(t, rt, s, pair, graphstore.EdgeKey[string]{Tail: pair.Tail, Head: physical}, refused)
+			deleteOrigin, putOrigin := hlc.NodeID(deletion.GetOrigin()), hlc.NodeID{4}
+			addID := graphcache.ContribID(add.GetOp().GetAddEdge().GetContribId())
+			deleteID := graphcache.ContribID(deletion.GetOp().GetDeleteEdgeContribution().GetContribId())
 			held := s.provedPeerGraphOwner(deleteOrigin)
-			if !errors.Is(err, refused) || held == nil || !held.walOp.(*graphDeleteEffectEnvelope).contributionRows.FloorOnly() {
-				t.Fatalf("fixture did not retain the applied point Delete Original: %+v/%v", held, err)
-			}
 			c2Frame, err := encodeRelayRecord(held.walOp, 0)
 			if err != nil {
 				t.Fatal(err)
-			}
-			if err := s.ApplyMutation(ctx, add); err != nil || s.publicationFaultCount != 1 {
-				t.Fatalf("protected Add did not settle independently: %v", err)
 			}
 			rows, err := diskRows()
 			if err != nil {
@@ -880,7 +846,7 @@ func TestGraphOnlyVertexOverPendingFloorOnlyContributionDelete(t *testing.T) {
 			}()
 			tip, _ := rt.log.LastSeq()
 			next := &pb.Vertex{Key: physical, Value: &pb.Vertex_String_{String_: "next"}, Expiration: expiration}
-			peerPut := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putOrigin[:], Seq: 1, Hlc: newHLC(stamp+2, putOrigin),
+			peerPut := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: putOrigin[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, putOrigin),
 				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: next}}},
 			}
 			put := func() error {
@@ -900,7 +866,7 @@ func TestGraphOnlyVertexOverPendingFloorOnlyContributionDelete(t *testing.T) {
 				origin = rt.NodeID()
 			}
 			previous := requireCommittedOriginSequence(t, s, origin)
-			rt.tarp.stage = refuse
+			restore := rejectGraphStageAfterRowsForTest(rt, refused)
 			for range 2 {
 				err = put()
 				after, _ := rt.log.LastSeq()
@@ -917,7 +883,7 @@ func TestGraphOnlyVertexOverPendingFloorOnlyContributionDelete(t *testing.T) {
 				}
 				current(false, false)
 			}
-			rt.tarp.stage = write
+			restore()
 			if tc.putFirst {
 				if err := put(); err != nil || requireCommittedOriginSequence(t, s, origin) != previous+1 || s.provedPeerGraphOwner(deleteOrigin) != held {
 					t.Fatalf("fresh Put could not select independently: %v", err)

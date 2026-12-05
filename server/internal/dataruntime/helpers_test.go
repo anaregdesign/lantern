@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -25,6 +26,59 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 )
+
+func rejectGraphStageAfterRowsForTest(rt *ServingRuntime, refusal error) func() {
+	write := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return refusal
+	}
+	return func() { rt.tarp.stage = write }
+}
+
+// Establish an applied C2 on an absent pair through the ordinary fallback.
+// The earlier protected Append temporarily blocks the reversible C2 path by
+// sharing an endpoint; settling the Append leaves only the C2's own floor.
+func holdPeerFloorOnlyContributionDeleteForTest(
+	t *testing.T, rt *ServingRuntime, s *Executor, live, absent graphstore.EdgeKey[string], refused error,
+) (add, deletion *pb.Mutation) {
+	t.Helper()
+	addOrigin, deleteOrigin := hlc.NodeID{2}, hlc.NodeID{3}
+	addID, deleteID := graphcache.ContribID{5}, graphcache.ContribID{6}
+	stamp := rt.clock.Now().WallNs
+	add = &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(stamp, addOrigin),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: live.Tail, Head: live.Head, Weight: 3}, ContribId: addID[:],
+		}}},
+	}
+	deletion = &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(stamp+1, deleteOrigin),
+		TombstoneExpiration: timestamppb.New(time.Unix(0, stamp+1).Add(time.Hour)),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{
+			Tail: absent.Tail, Head: absent.Head, ContribId: deleteID[:],
+		}}},
+	}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 5}}, refused)
+	err := retainPeerGraphOriginalForTest(t, s, add)
+	restore()
+	if !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	restore = rejectGraphStageAfterRowsForTest(rt, refused)
+	err = s.ApplyMutation(t.Context(), deletion)
+	restore()
+	held := s.provedPeerGraphOwner(deleteOrigin)
+	if !errors.Is(err, refused) || held == nil || !held.walOp.(*graphDeleteEffectEnvelope).contributionRows.FloorOnly() {
+		t.Fatalf("fixture did not retain the applied point Delete Original: %+v/%v", held, err)
+	}
+	if err := s.ApplyMutation(t.Context(), add); err != nil || s.publicationFaultCount != 1 {
+		t.Fatalf("protected Add did not settle independently: %v", err)
+	}
+	return add, deletion
+}
 
 // retainLocalVertexOriginalForTest uses the graph-first staged handoff still
 // supported by the embedded runtime. The caller supplies the WAL refusal.

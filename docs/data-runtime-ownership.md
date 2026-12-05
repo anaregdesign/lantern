@@ -184,6 +184,11 @@ selected. A definite refusal leaves the earlier Original and the selected
 Graph unchanged. The earlier Original and a successful retry can select in
 either order.
 
+For an implicit Edge Put beside a retained floor-only Contribution Delete,
+the same staged owner can borrow the shared endpoint. A Put on a pair
+owned by that Delete does not qualify. The Delete keeps its floor and
+Original, independently of the new Source and any new endpoint.
+
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The
 writer selects a retirement descriptor for the old incarnation and selects

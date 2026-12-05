@@ -573,8 +573,8 @@ func (s *Executor) applyGraphFirstEdgePuts(ctx context.Context, items []graphcac
 
 // An Edge write can borrow shared endpoint rows when the complete tracked WAL
 // census proves those owners preserve the Vertex rows. Implicit writes borrow the
-// exact protected Add owners for any uncommitted incidence. Accepted Edge pairs
-// scope every Source identity in either case.
+// exact protected Add owners for any uncommitted incidence. A floor-only C2
+// adds no such incidence but still owns its exact Edge pairs.
 func (s *Executor) stageEdgeWriteSharedEndpointOwnersLocked(items []graphcache.EdgeItem[string], endpoints map[string]struct{}) ([]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex], bool) {
 	if len(items) == 0 {
 		return nil, false
@@ -599,6 +599,9 @@ func (s *Executor) stageEdgeWriteSharedEndpointOwnersLocked(items []graphcache.E
 			return false
 		}
 		if protected {
+			return true
+		}
+		if deletion, ok := op.(*graphDeleteEffectEnvelope); ok && deletion != nil && deletion.contributionRows.FloorOnly() {
 			return true
 		}
 		add, ok := op.(*graphAddEffectEnvelope)
