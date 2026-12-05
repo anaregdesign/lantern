@@ -50,7 +50,7 @@ func hasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return rowcodec.ReadEmpty(context.Background(), snap, marker, "incoming Edge marker")
+	return rowcodec.ReadEmpty(context.Background(), snap, marker, "incoming index marker")
 }
 
 // CheckIncomingEdge verifies one retained pair's exact projection row.

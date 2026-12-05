@@ -35,7 +35,12 @@ func RequireValueWidth(want int64, row string) func(int64) error {
 // ReadEmpty distinguishes an absent projection row from a malformed one
 // without materializing any unexpected value.
 func ReadEmpty(ctx context.Context, snap *tarp.Snapshot, key []byte, row string) (bool, error) {
-	_, err := snap.GetContextWithAdmission(ctx, key, RequireValueWidth(0, row))
+	_, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width != 0 {
+			return fmt.Errorf("%w: nonempty %s", ErrInvalidRow, row)
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) {
 		return false, nil
 	}
