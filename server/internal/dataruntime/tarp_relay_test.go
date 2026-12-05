@@ -148,3 +148,97 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 		}
 	}
 }
+
+func TestTarpRelayPromotesPreparedSourcesAfterDefiniteInputLimit(t *testing.T) {
+	ctx := t.Context()
+	runtime, service := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	public := service.Public()
+	key := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "tail", Head: keyspace.DataPrefix + "head"}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	const older = 130
+	masked := &pb.AddEdgesRequest{}
+	for i := 1; i <= older; i++ {
+		id := graphcache.ContribID{0x48, byte(i)}
+		masked.Edges = append(masked.Edges, &pb.Edge{Tail: "tail", Head: "head", Weight: 1})
+		masked.ContribIds = append(masked.ContribIds, id[:])
+	}
+	if _, err := public.AddEdges(ctx, masked); err != nil {
+		t.Fatal(err)
+	}
+	peer := hlc.NodeID{0x46}
+	stamp := runtime.clock.Now()
+	stamp.NodeID = peer
+	survivor := graphcache.ContribID{0x47}
+	if _, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: survivor[:],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if later, found, err := rows.GetSelectedSource(ctx, old, key, graphstore.SourceID{ContribID: survivor}); err != nil || !found || !stamp.Less(later.HLC) {
+		t.Fatalf("fixture has no selected suffix after the cutoff: %+v/%t/%v", later, found, err)
+	}
+	before, _ := runtime.log.LastSeq()
+	mutation := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: prototime.EncodeHLC(stamp), NamespaceFormat: keyspace.Version,
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+			Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 4},
+		}}},
+	}
+	limit := &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: errors.Join(
+		graphstore.ErrSourceRetirementStagedLimit,
+		&tarp.BatchLimitError{Kind: tarp.BatchInputCountLimit, Limit: tarp.MaxStagedApplyEntries, Actual: tarp.MaxStagedApplyEntries + 1},
+	)}
+	stage := runtime.tarp.stage
+	defer func() { runtime.tarp.stage = stage }()
+	var stages int
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		stages++
+		if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
+			t.Fatalf("late Reset bypassed its scoped transaction: %T", writer)
+		}
+		if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		if stages == 1 {
+			return limit
+		}
+		if reset, found, err := rows.GetSource(snap, gen, key, graphstore.SourceID{}); err != nil || !found || reset.Weight != 2 {
+			t.Fatalf("provisional survivors changed the selected Reset: %+v/%t/%v", reset, found, err)
+		}
+		return nil
+	}
+	if err := service.ApplyMutation(ctx, mutation); err != nil || stages != 2 {
+		t.Fatalf("promoted Reset = %v, graph writes prepared %d times", err, stages)
+	}
+	runtime.tarp.stage = stage
+	for range 2 {
+		if err := service.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after, _ := runtime.log.LastSeq(); after != before+1 || requireCommittedOriginSequence(t, service, peer) != 1 {
+		t.Fatalf("promoted publication advanced relay to %d from %d", after, before)
+	}
+	if graph, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"}); err != nil || graph.GetEdge().GetWeight() != 7 {
+		t.Fatalf("promoted Reset lost the selected survivor: %v/%v", graph, err)
+	}
+	if reset, found, err := rows.GetSelectedSource(ctx, old, key, graphstore.SourceID{}); err != nil || !found || reset.Weight != 2 {
+		t.Fatalf("old pin lost original Reset: %+v/%t/%v", reset, found, err)
+	}
+	if got := runtime.GraphStore().StorageObservation().GraphSourceRetirementPendingPairs; got != older+2 {
+		t.Fatalf("promoted scope left %d inactive pairs, want %d", got, older+2)
+	}
+}

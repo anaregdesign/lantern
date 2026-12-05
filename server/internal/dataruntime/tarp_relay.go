@@ -500,14 +500,38 @@ func (r *tarpRelay) writeWithApplyWindow(
 		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
 		return nil
 	}
+	ctx := context.Background()
 	expectedD4 := r.graph.AppliedTombstoneWitnesses()
 	var publishedD4 graphstore.TombstoneWitnesses
-	if scratchBytes != 0 {
-		publishedD4, err = r.db.UpdateRowsWithScratchBudget(context.Background(), prepare, window, expectedD4, scratchBytes)
-	} else if expectedD4.Certified() {
-		publishedD4, err = r.db.UpdateRowsWithTombstoneWitnesses(context.Background(), prepare, window, expectedD4)
-	} else {
-		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
+	update := func() error {
+		var err error
+		switch {
+		case scratchBytes != 0:
+			publishedD4, err = r.db.UpdateRowsWithScratchBudget(ctx, prepare, window, expectedD4, scratchBytes)
+		case expectedD4.Certified():
+			publishedD4, err = r.db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, window, expectedD4)
+		default:
+			err = r.db.UpdateRowsWithApplyWindow(ctx, prepare, window)
+		}
+		return err
+	}
+	err = update()
+	var limit *tarp.OpError
+	if errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) && errors.As(err, &limit) &&
+		limit.Outcome == tarp.NotApplied && !errors.Is(err, tarp.ErrUnhealthy) && !errors.Is(err, tarp.ErrCommitUncertain) {
+		if source, ok := staged.(interface {
+			PromoteSourceRetirement(context.Context) (bool, error)
+		}); ok {
+			// The first attempt definitively refused the physical input.
+			// Keep the staged graph outcome, exact relay entry and Receipt
+			// transaction while moving the survivors out of the batch.
+			promoted, promotionErr := source.PromoteSourceRetirement(ctx)
+			if promotionErr != nil {
+				err = promotionErr
+			} else if promoted {
+				err = update()
+			}
+		}
 	}
 	if err == nil {
 		interrupt := func(operation string, cause error) error {
@@ -673,7 +697,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 		!errors.Is(err, mutationlog.ErrWALIndeterminate) && !errors.Is(err, mutationlog.ErrPublicationInterrupted) {
 		return nil, abort(err)
 	}
-	if errors.Is(err, tarp.ErrTooLarge) {
+	if errors.Is(err, tarp.ErrTooLarge) || errors.Is(err, graphstore.ErrSourceRetirementPending) {
 		return nil, abort(err)
 	}
 	return nil, err

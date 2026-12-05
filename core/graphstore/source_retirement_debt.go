@@ -185,14 +185,15 @@ func retirementRecordAdmission(width int64) error {
 // descriptors added by this writer are remembered. The existing ledger needs
 // one aggregate read and, for each new scope, one exact duplicate check.
 type sourceRetirementPreparation struct {
-	ctx       context.Context
-	snapshot  *tarp.Snapshot
-	head      manifest
-	ledger    sourceRetirementLedger
-	loaded    bool
-	seen      map[sourceRetirementIdentity][sha256.Size]byte
-	candidate *sourceCandidate
-	seeds     map[string]sourceRetirementDebt
+	ctx             context.Context
+	snapshot        *tarp.Snapshot
+	head            manifest
+	ledger          sourceRetirementLedger
+	loaded          bool
+	seen            map[sourceRetirementIdentity][sha256.Size]byte
+	candidate       *sourceCandidate
+	seeds           map[string]sourceRetirementDebt
+	copiesSurvivors bool
 }
 
 type sourceRetirementIdentity struct {
@@ -201,9 +202,12 @@ type sourceRetirementIdentity struct {
 }
 
 type sourceRetirementPostimage struct {
-	ledger sourceRetirementLedger
-	digest [sha256.Size]byte
+	ledger          sourceRetirementLedger
+	digest          [sha256.Size]byte
+	copiesSurvivors bool
 }
+
+func (p *sourceRetirementPreparation) noteCopiedSurvivors() { p.copiesSurvivors = true }
 
 func (p *sourceRetirementPreparation) sourceRetirementRoom() (uint64, error) {
 	if p.snapshot == nil {
@@ -345,7 +349,7 @@ func (p *sourceRetirementPreparation) finalizeSourceRetirement() (tarp.Entry, so
 	for _, fingerprint := range fingerprints {
 		digest.Write(fingerprint[:])
 	}
-	postimage := sourceRetirementPostimage{ledger: p.ledger}
+	postimage := sourceRetirementPostimage{ledger: p.ledger, copiesSurvivors: p.copiesSurvivors}
 	digest.Sum(postimage.digest[:0])
 	return tarp.Entry{Key: key, Value: p.ledger.encode()}, postimage, nil
 }

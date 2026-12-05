@@ -221,6 +221,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
 	plan.db, plan.snapshot = db, snap
 	plan.sourceRetirementPreparation = sourceRetirementPreparation{ctx: ctx, snapshot: snap, head: db.head}
+	stagedAttempted := false
 	if chargeScratch {
 		// This writer gate covers every user of rowRunFiles. One lease
 		// covers the primary sorter, both derived sorters and merge overlap.
@@ -242,6 +243,9 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		plan.byteLease.CloseVolume()
 		if errors.Is(result, ErrRowRunScratchBudget) || errors.Is(result, rowrun.ErrByteLeaseExceeded) {
 			result = &tarp.OpError{Operation: "update graph rows", Phase: "scratch", Outcome: tarp.NotApplied, Err: result}
+		}
+		if stagedAttempted {
+			result = classifyStagedSourceCopyLimit(result, retirement.copiesSurvivors)
 		}
 	}()
 	if err := prepare(db.head.active, snap, &plan); err != nil {
@@ -293,6 +297,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err != nil || applied {
 		return err
 	}
+	stagedAttempted = true
 	err = db.commitStagedRows(ctx, snap, next, &plan)
 	if !limits.finitePage && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
@@ -487,6 +492,25 @@ func canReplaceStagedLimit(err error) bool {
 	}
 	return op.Phase == "input" && canCoalesce(op.Err) ||
 		op.Phase == "prepare" && errors.Is(op.Err, tarp.ErrTooLarge)
+}
+
+// Candidate promotion can remove copied Source rows from a finalized stream.
+// A smaller input lease, an individual entry and other late errors need their
+// own handling. A combined error means cleanup did not prove a clean retry.
+func classifyStagedSourceCopyLimit(err error, copiesSurvivors bool) error {
+	if !copiesSurvivors || !canReplaceStagedLimit(err) {
+		return err
+	}
+	op := err.(*tarp.OpError)
+	limit, ok := op.Err.(*tarp.BatchLimitError)
+	if op.Phase != "input" || !ok || limit.Actual <= limit.Limit {
+		return err
+	}
+	if limit.Kind == tarp.BatchInputCountLimit && limit.Limit == tarp.MaxStagedApplyEntries ||
+		limit.Kind == tarp.BatchRecordBytesLimit && limit.Limit == tarp.MaxStagedApplyBytes {
+		return errors.Join(ErrSourceRetirementStagedLimit, err)
+	}
+	return err
 }
 
 // Ordinary requests write directly into Tarp's owned batch arena. Only

@@ -8,6 +8,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -19,7 +20,9 @@ type EdgeSourceRetirementBudget struct {
 	pairs, bytes               uint64
 	stagedEntries, stagedBytes uint64
 	spool                      sourceSurvivorSpool
+	db                         *DB
 	candidate                  *sourceCandidate
+	promoting                  bool
 	closed                     bool
 }
 
@@ -34,6 +37,32 @@ func (b *EdgeSourceRetirementBudget) HasSpilled() bool { return b != nil && b.sp
 
 // HasCandidate reports whether this fresh operation owns unpublished Sources.
 func (b *EdgeSourceRetirementBudget) HasCandidate() bool { return b != nil && b.candidate != nil }
+
+// BeginCandidatePromotion reserves an unselected incarnation for the exact
+// survivors prepared by this operation. The existing sections remain available
+// until every copied scope is promoted or the operation closes.
+func (b *EdgeSourceRetirementBudget) BeginCandidatePromotion(ctx context.Context, db *DB) error {
+	if b == nil || b.closed || b.candidate != nil || b.stagedEntries == 0 || db == nil || b.db != db {
+		return ErrInvalidRow
+	}
+	owner, err := db.beginEdgeSourceCandidate(ctx)
+	if err != nil {
+		return err
+	}
+	b.candidate, b.promoting = owner, true
+	return nil
+}
+
+// FinishCandidatePromotion releases the survivor spool after every copying plan
+// has been promoted. The candidate is still owned until Close, including if
+// the caller cannot publish or the spool close fails.
+func (b *EdgeSourceRetirementBudget) FinishCandidatePromotion() error {
+	if b == nil || b.closed || !b.promoting {
+		return ErrInvalidRow
+	}
+	b.promoting = false
+	return b.spool.Close()
+}
 
 // Close releases every section and its shared volume charge after the final
 // writer replay, or after aborting the operation. A nil owner can be closed.
@@ -64,6 +93,7 @@ func (b *EdgeSourceRetirementBudget) noteStagedPairs(pairBytes, count uint64) {
 // incarnation, Source revision and application time. It owns no read pin.
 type MaskedEdgeSourceRetirement[K comparable] struct {
 	proof     *EdgeSourceRetirementCursor[K]
+	budget    *EdgeSourceRetirementBudget
 	through   hlc.Timestamp
 	survivors []SourceEntry
 	section   *sourceSurvivorSection
@@ -73,6 +103,47 @@ type MaskedEdgeSourceRetirement[K comparable] struct {
 // HasSurvivors reports whether the selected mask retains an explicit Source.
 func (p *MaskedEdgeSourceRetirement[K]) HasSurvivors() bool {
 	return p != nil && (len(p.survivors) != 0 || p.section != nil && p.section.count != 0 || p.candidate != nil)
+}
+
+// CopiesSurvivors reports whether this plan still emits its survivors in the
+// final staged publication.
+func (p *MaskedEdgeSourceRetirement[K]) CopiesSurvivors() bool {
+	return p.HasSurvivors() && p.candidate == nil
+}
+
+// PromoteMaskedEdgeSourceRetirement prewrites the exact sealed survivor rows.
+// The candidate verifies the originally selected Source scope before writing
+// each page. Plans without copied survivors need no change.
+func (r *Rows[K, V]) PromoteMaskedEdgeSourceRetirement(ctx context.Context, b *EdgeSourceRetirementBudget,
+	plan *MaskedEdgeSourceRetirement[K],
+) error {
+	if !plan.CopiesSurvivors() {
+		return nil
+	}
+	if b == nil || b.closed || !b.promoting || plan.budget != b {
+		return ErrInvalidRow
+	}
+	proof := plan.proof
+	owner := b.candidate
+	if proof == nil || !proof.complete || proof.rows != r || proof.db != owner.db || proof.generation != owner.generation {
+		return ErrGenerationChanged
+	}
+	pair, err := r.edgeTuple(proof.generation, rowcodec.EdgeFamily, proof.entry.Key)
+	if err != nil {
+		return err
+	}
+	selected := EdgeSourceSelection{pair: pair, header: proof.selected, found: true}
+	candidate, err := owner.capture(ctx, selected, proof.rawRevision, func(visit func(SourceID, Source) error) error {
+		return plan.visit(ctx, visit)
+	})
+	if err != nil {
+		return err
+	}
+	if candidate == nil {
+		return ErrInvalidRow
+	}
+	plan.candidate, plan.section, plan.survivors = candidate, nil, nil
+	return nil
 }
 
 // Summary folds the optional Reset followed by its exact ordered survivors.
@@ -108,9 +179,9 @@ func (p *MaskedEdgeSourceRetirement[K]) visit(ctx context.Context, visit func(So
 	return ctx.Err()
 }
 
-// ErrSourceRetirementStagedLimit means the survivor copy alone exceeds the
-// hard staged envelope. A caller may replan the whole operation without a
-// retirement edit before applying any effects.
+// ErrSourceRetirementStagedLimit reports that copying survivors would
+// exceed the hard staged input envelope. The prepared outcome can use an
+// unselected Source incarnation before the selector commit.
 var ErrSourceRetirementStagedLimit = errors.New("Source survivor copy exceeds the staged operation limit")
 
 // PrepareMaskedEdgeSourceRetirement seeks strictly past the complete HLC and
@@ -125,14 +196,14 @@ func (r *Rows[K, V]) PrepareMaskedEdgeSourceRetirement(ctx context.Context, view
 	if budget == nil {
 		return nil, ctx.Err()
 	}
-	if budget.closed {
+	if budget.closed || budget.db != nil && budget.db != view.db {
 		return nil, ErrInvalidRow
 	}
 	proof, selected, pairBytes, err := r.captureSourceRetirement(ctx, view, entry, at)
 	if err != nil || proof == nil {
 		return nil, err
 	}
-	plan := &MaskedEdgeSourceRetirement[K]{proof: proof, through: through}
+	plan := &MaskedEdgeSourceRetirement[K]{proof: proof, budget: budget, through: through}
 	visitSuffix := func(bound *edgeSourceRetirementScan, visit func(SourceID, Source) error) error {
 		fold := edgeSourceFold{retirement: bound, visit: func(id SourceID, source Source) error {
 			if id.ContribID != ([24]byte{}) && cache.IsLiveAt(source.Expiration, at) {
@@ -207,6 +278,9 @@ func (r *Rows[K, V]) PrepareMaskedEdgeSourceRetirement(ctx context.Context, view
 		}
 	}
 	budget.noteStagedPairs(pairBytes, count)
+	if count != 0 {
+		budget.db = view.db
+	}
 	return plan, nil
 }
 
@@ -233,10 +307,13 @@ func (r *Rows[K, V]) StageMaskedEdgeSourceRetirement(ctx context.Context, b Writ
 	if plan == nil || plan.proof == nil || (after == nil) != (replacement == nil && !plan.HasSurvivors()) {
 		return ErrInvalidRow
 	}
+	if plan.budget != nil && plan.budget.promoting {
+		return ErrInvalidRow
+	}
 	if replacement != nil && (replacement.HLC != plan.through || !cache.IsLiveAt(replacement.Expiration, plan.proof.at)) {
 		return ErrInvalidRow
 	}
-	return r.stageRetiredEdgeSourceScope(ctx, b, entry, plan.proof, after, plan.candidate, func(stage *EdgeSourceEdits) error {
+	return r.stageRetiredEdgeSourceScope(ctx, b, entry, plan.proof, after, plan.candidate, plan.CopiesSurvivors(), func(stage *EdgeSourceEdits) error {
 		if replacement != nil {
 			if err := stage.Replace(SourceID{}, nil, replacement); err != nil {
 				return err

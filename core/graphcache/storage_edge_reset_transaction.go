@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/tarp"
@@ -52,6 +53,28 @@ func (tx *EdgeResetTransaction[S, T]) StoreRows(
 		}
 	}
 	return nil
+}
+
+// PromoteSourceRetirement transfers the fixed survivor postimage to hidden
+// storage after a definite staged input refusal.
+func (tx *EdgeResetTransaction[S, T]) PromoteSourceRetirement(ctx context.Context) (bool, error) {
+	if tx == nil || tx.closed || tx.applied || tx.retirementBudget.HasCandidate() ||
+		!slices.ContainsFunc(tx.owners, func(owner *StoredEdgeResetOwner[S, T]) bool {
+			return owner.retirement.CopiesSurvivors()
+		}) {
+		return false, nil
+	}
+	budget := tx.retirementBudget
+	if err := budget.BeginCandidatePromotion(ctx, tx.cache.storage.db); err != nil {
+		return false, err
+	}
+	rows := tx.cache.storage.rows
+	for _, owner := range tx.owners {
+		if err := rows.PromoteMaskedEdgeSourceRetirement(ctx, budget, owner.retirement); err != nil {
+			return false, err
+		}
+	}
+	return true, budget.FinishCandidatePromotion()
 }
 
 // StorageEdgeResetsPublished installs the prepared projection after Tarp

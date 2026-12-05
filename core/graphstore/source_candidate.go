@@ -31,6 +31,14 @@ type sourceCandidateScope struct {
 // closes the returned budget after settlement or abort. A stopped process
 // leaves all recorded pairs with ordinary inactive retirement custody.
 func (db *DB) BeginEdgeSourceCandidate(ctx context.Context) (*EdgeSourceRetirementBudget, error) {
+	owner, err := db.beginEdgeSourceCandidate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &EdgeSourceRetirementBudget{candidate: owner}, nil
+}
+
+func (db *DB) beginEdgeSourceCandidate(ctx context.Context) (*sourceCandidate, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
@@ -59,7 +67,7 @@ func (db *DB) BeginEdgeSourceCandidate(ctx context.Context) (*EdgeSourceRetireme
 	}
 	owner := &sourceCandidate{db: db, generation: head.active, incarnation: head.revision}
 	db.sourceCandidate = owner
-	return &EdgeSourceRetirementBudget{candidate: owner}, nil
+	return owner, nil
 }
 
 func (c *sourceCandidate) close() {

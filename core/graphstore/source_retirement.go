@@ -281,6 +281,7 @@ type sourceRetirementWriter interface {
 	sourceRetirementRoom() (uint64, error)
 	stageSourceRetirementDebt(sourceRetirementDebt) error
 	consumeSourceCandidate(*sourceCandidateScope) error
+	noteCopiedSurvivors()
 }
 
 // EdgeEndpointsLiveAt checks each endpoint's header and attachment
@@ -312,7 +313,8 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 }
 
 func (r *Rows[K, V]) stageRetiredEdgeSourceScope(ctx context.Context, b Writer,
-	entry EdgeEntry[K], proof *EdgeSourceRetirementCursor[K], after *Edge, candidate *sourceCandidateScope, edit func(*EdgeSourceEdits) error,
+	entry EdgeEntry[K], proof *EdgeSourceRetirementCursor[K], after *Edge, candidate *sourceCandidateScope,
+	copiesSurvivors bool, edit func(*EdgeSourceEdits) error,
 ) error {
 	// A GraphCache owner can borrow a separate ReadView at the same sequence.
 	// Recheck the complete selected Source header against this writer's pin.
@@ -346,7 +348,13 @@ func (r *Rows[K, V]) stageRetiredEdgeSourceScope(ctx context.Context, b Writer,
 	if candidate != nil {
 		incarnation = candidate.debt.incarnation
 	}
-	return r.stageEdgeSourceRows(b, entry.Key, pair, incarnation, revision, after, edit)
+	if err := r.stageEdgeSourceRows(b, entry.Key, pair, incarnation, revision, after, edit); err != nil {
+		return err
+	}
+	if copiesSurvivors {
+		writer.noteCopiedSurvivors()
+	}
+	return nil
 }
 
 func (r *Rows[K, V]) stageProvenEdgeSourceRetirement(

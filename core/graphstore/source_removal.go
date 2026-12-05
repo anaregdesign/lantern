@@ -34,6 +34,21 @@ func (p SourceRemoval[K]) Remaining() graph.EdgeSummary { return p.remaining }
 // RetiresScope reports whether the selected commit requires a retirement slot.
 func (p SourceRemoval[K]) RetiresScope() bool { return p.retirement != nil }
 
+// CopiesSurvivors reports whether the selected mask still has to write these
+// survivor rows in the final publication.
+func (p *SourceRemoval[K]) CopiesSurvivors() bool {
+	return p != nil && p.retirement.CopiesSurvivors()
+}
+
+// PromoteSourceRemoval prewrites the same survivors without changing the
+// prepared Delete postimage or its sampled application time.
+func (r *Rows[K, V]) PromoteSourceRemoval(ctx context.Context, budget *EdgeSourceRetirementBudget, plan *SourceRemoval[K]) error {
+	if plan == nil {
+		return nil
+	}
+	return r.PromoteMaskedEdgeSourceRetirement(ctx, budget, plan.retirement)
+}
+
 // PlanSourceRemoval folds the selected survivors in the canonical float32
 // order. The supplied headers and predicate belong to this pinned edit. Keep
 // must be deterministic and use the caller's sampled application time.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -48,6 +49,33 @@ func (tx *EdgeDeleteTransaction[S, T]) StorageEdgesPublished() {
 	if tx != nil && !tx.closed {
 		tx.stage.storageTerminalEdgesPublished()
 	}
+}
+
+// PromoteSourceRetirement prewrites the same prepared survivors. The
+// reversible Delete projection and its request outcomes already own this cut.
+func (tx *EdgeDeleteTransaction[S, T]) PromoteSourceRetirement(ctx context.Context) (bool, error) {
+	if tx == nil || tx.closed || tx.stage.stored == nil || !tx.stage.applied {
+		return false, nil
+	}
+	s, stored := tx.stage, tx.stage.stored
+	budget := stored.retirementBudget
+	if budget.HasCandidate() || !slices.ContainsFunc(s.plans, func(plan *stagedEdgeDeletePlan[S]) bool {
+		edit := stored.edits[plan.key]
+		return edit.removal.CopiesSurvivors()
+	}) {
+		return false, nil
+	}
+	if err := budget.BeginCandidatePromotion(ctx, s.cache.storage.db); err != nil {
+		return false, err
+	}
+	for _, plan := range s.plans {
+		edit := stored.edits[plan.key]
+		if err := s.cache.storage.rows.PromoteSourceRemoval(ctx, budget, &edit.removal); err != nil {
+			return false, err
+		}
+		stored.edits[plan.key] = edit
+	}
+	return true, budget.FinishCandidatePromotion()
 }
 
 func (s *stagedEdgeDelete[S, T]) storageTerminalEdgesPublished() {
