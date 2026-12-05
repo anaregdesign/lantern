@@ -353,11 +353,11 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 		vertexHLCBefore := len(c.vertexHLC)
 		c.vertexHLCHighWater = max(c.vertexHLCHighWater, vertexHLCBefore)
 		c.mu.Unlock()
-		sweep = &onlineStorageExpiry{at: now, vertexHLCBefore: vertexHLCBefore}
+		sweep = &onlineStorageExpiry{at: now, cursor: graphstore.NewOnlineExpiryCursor(), vertexHLCBefore: vertexHLCBefore}
 		storage.onlineExpiry = sweep
 	} else if now.Before(sweep.at) {
 		sweep.at = now
-		sweep.advance(graphstore.ExpiryCursor{})
+		sweep.advance(graphstore.NewOnlineExpiryCursor())
 		c.mu.Lock()
 		storage.structuralCursor = storageStructuralCursor[S]{}
 		c.mu.Unlock()

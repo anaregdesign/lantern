@@ -38,9 +38,59 @@ type ExpiryCursor struct {
 	family           int
 	after            []byte
 	afterSourceScope bool // after is the inclusive upper bound of a checked retired scope.
+	online           *onlineExpiryRound
 }
 
-// Done reports completion of the current pass. Use a zero cursor to start another.
+type onlineExpiryRound struct {
+	completed uint8
+	positions [len(expiryFamilies)]struct {
+		after            []byte
+		afterSourceScope bool
+	}
+}
+
+// NewOnlineExpiryCursor interleaves bounded pages across unfinished families.
+// Startup and standalone scans use the zero cursor's sequential order.
+func NewOnlineExpiryCursor() ExpiryCursor {
+	return ExpiryCursor{online: &onlineExpiryRound{}}
+}
+
+func (c ExpiryCursor) restart(generation uint64) ExpiryCursor {
+	next := ExpiryCursor{generation: generation}
+	if c.online != nil {
+		next.online = &onlineExpiryRound{}
+	}
+	return next
+}
+
+func (c *ExpiryCursor) rotateAfterPage(scanned int) {
+	// A plan may be refused, so never mutate the input cursor's round.
+	round := *c.online
+	position := &round.positions[scanned]
+	position.after, position.afterSourceScope = c.after, c.afterSourceScope
+	if c.family != scanned {
+		round.completed |= 1 << scanned
+		position.after, position.afterSourceScope = nil, false
+	}
+	c.online = &round
+	c.family, c.after, c.afterSourceScope = len(expiryFamilies), nil, false
+	for offset := 1; offset <= len(expiryFamilies); offset++ {
+		family := (scanned + offset) % len(expiryFamilies)
+		if round.completed&(1<<family) != 0 {
+			continue
+		}
+		// Classify empty Edges only after the Vertex and Source passes
+		// finish. Deadline reclamation need not wait for those passes.
+		if prior := uint8(1<<family) - 1; expiryFamilies[family] == rowcodec.EdgeFamily && round.completed&prior != prior {
+			continue
+		}
+		position := round.positions[family]
+		c.family, c.after, c.afterSourceScope = family, position.after, position.afterSourceScope
+		return
+	}
+}
+
+// Done reports completion of the current pass.
 func (c ExpiryCursor) Done() bool { return c.family == len(expiryFamilies) }
 
 // Generation identifies the graph generation visited by this cursor.
@@ -228,12 +278,19 @@ func (r *Rows[K, V]) DiscoverExpiryChunk(ctx context.Context, db *DB, now time.T
 	}
 	err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 		if cursor.generation != gen {
-			plan.next = ExpiryCursor{generation: gen}
+			plan.next = cursor.restart(gen)
 		}
 		if plan.next.Done() {
 			return nil
 		}
-		return r.discoverExpiryRows(ctx, snap, now, &plan)
+		family := plan.next.family
+		if err := r.discoverExpiryRows(ctx, snap, now, &plan); err != nil {
+			return err
+		}
+		if plan.next.online != nil {
+			plan.next.rotateAfterPage(family)
+		}
+		return nil
 	})
 	if err != nil {
 		return ExpiryPlan{start: cursor, next: cursor}, err
@@ -403,7 +460,7 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 		effects = ExpiryEffects[K]{}
 		next = plan.next
 		if gen != plan.next.generation {
-			next = ExpiryCursor{generation: gen}
+			next = plan.next.restart(gen)
 			return nil
 		}
 		var reclaimedDeadline time.Time

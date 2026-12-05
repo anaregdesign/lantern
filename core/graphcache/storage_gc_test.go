@@ -42,6 +42,171 @@ func TestStorageExpirySurvivesClockRollback(t *testing.T) {
 	}
 }
 
+func TestOnlineExpiryReachesSourcesAndFloorsBeforeVertexScanCompletes(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(7000, 0).UTC()
+	due := now.Add(time.Minute)
+	stamp, older := hlc.Timestamp{WallNs: 5}, hlc.Timestamp{WallNs: 3}
+	edge := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	liveEdge := graphstore.EdgeKey[string]{Tail: "z-live", Head: edge.Head}
+	lastEdge := graphstore.EdgeKey[string]{Tail: "zz-last-edge", Head: edge.Head}
+	floors := []graphstore.FloorKey[string]{
+		{Kind: graphstore.VertexTombstone, Key: "zz-last"},
+		{Kind: graphstore.EdgeTombstone, Tail: edge.Tail, Head: edge.Head},
+		{Kind: graphstore.ContributionTombstone, Tail: edge.Tail, Head: edge.Head, ContribID: ContribID{1}},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for i := range 800 {
+			if err := rows.PutVertex(w, gen, fmt.Sprintf("vertex-%03d", i), graphstore.Vertex[string]{}); err != nil {
+				return err
+			}
+		}
+		for _, key := range []string{"a-first", "zz-last"} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Expiration: due, HLC: stamp}); err != nil {
+				return err
+			}
+		}
+		for _, key := range floors {
+			if err := rows.PutFloor(w, gen, key, graphstore.Floor{Expiration: due, HLC: older}); err != nil {
+				return err
+			}
+		}
+		if err := rows.PutEdge(w, gen, liveEdge, graphstore.Edge{}); err != nil {
+			return err
+		}
+		for i := 1; i <= 130; i++ {
+			id := graphstore.SourceID{ContribID: ContribID{byte(i)}}
+			if err := rows.ReplaceSource(w, gen, liveEdge, id, nil, &graphstore.Source{HLC: stamp, Weight: 1}); err != nil {
+				return err
+			}
+		}
+		source := graphstore.Source{Expiration: due, HLC: stamp, Weight: 1}
+		return errors.Join(
+			rows.PutVertex(w, gen, edge.Tail, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, liveEdge.Tail, graphstore.Vertex[string]{}),
+			rows.PutVertex(w, gen, lastEdge.Tail, graphstore.Vertex[string]{}),
+			putTestResetEdge(rows, w, gen, edge, graphstore.Edge{HLC: stamp}, source),
+			putTestResetEdge(rows, w, gen, lastEdge, graphstore.Edge{HLC: stamp}, source),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CompleteStorageRecovery(ctx), graph.CertifyStorageVertexTombstones(ctx),
+		graph.CertifyStorageEdgeTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	check := func(view *graphstore.ReadView, first, last, header, source bool, floorCount int) {
+		t.Helper()
+		snap, gen := view.Snapshot, view.Generation
+		_, haveFirst, firstErr := rows.GetVertexMetadata(snap, gen, "a-first")
+		_, haveLast, lastErr := rows.GetVertexMetadata(snap, gen, "zz-last")
+		_, haveHeader, headerErr := rows.GetEdge(snap, gen, edge)
+		_, haveSource, sourceErr := rows.GetSource(snap, gen, edge, graphstore.SourceID{})
+		if err := errors.Join(firstErr, lastErr, headerErr, sourceErr); err != nil ||
+			haveFirst != first || haveLast != last || haveHeader != header || haveSource != source {
+			t.Fatalf("selected vertices/header/source = %t/%t/%t/%t, want %t/%t/%t/%t: %v",
+				haveFirst, haveLast, haveHeader, haveSource, first, last, header, source, err)
+		}
+		count := 0
+		for _, key := range floors {
+			if floor, found, err := rows.GetFloor(snap, gen, key); err != nil {
+				t.Fatal(err)
+			} else if found {
+				if !floor.Expiration.Equal(due) || floor.HLC != older {
+					t.Fatalf("floor changed in place: %v", floor)
+				}
+				count++
+			}
+		}
+		if count != floorCount {
+			t.Fatalf("visible floors = %d, want %d", count, floorCount)
+		}
+	}
+	selected := func(first, last, header, source bool, floors int) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			check(view, first, last, header, source, floors)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = due
+	run := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error { return commit() }}
+	turn := func() {
+		t.Helper()
+		if result, err := graph.reclaimOnlineStorageTurn(ctx, run, now, 1); err != nil || !result.more {
+			t.Fatalf("ongoing expiry turn = %+v/%v", result, err)
+		}
+	}
+	turn()
+	selected(false, true, true, true, 3)
+	turn()
+	selected(false, true, true, false, 3)
+	revision := db.CommittedRevision()
+	refused := errors.New("refuse the due floor's writer turn")
+	reject := storageMaintenance{ownsSettledGraph: true, run: func(func() error) error { return refused }}
+	if _, err := graph.reclaimOnlineStorageTurn(ctx, reject, now, 1); !errors.Is(err, refused) || db.CommittedRevision() != revision {
+		t.Fatalf("refused floor turn published or lost its candidate: %v", err)
+	}
+	selected(false, true, true, false, 3)
+	for remaining := 2; remaining >= 0; remaining-- {
+		turn()
+		selected(false, true, true, false, remaining)
+	}
+	vertices, edges, dangling, err := graph.reclaimOnlineStorageWithOwner(ctx, run, now)
+	if err != nil || vertices != 2 || edges != 2 || dangling != 0 || graph.gcLastSweep.ExpiredContributions != 2 {
+		t.Fatalf("completed expiry = %d/%d/%d/%v, stats %+v", vertices, edges, dangling, err, graph.gcLastSweep)
+	}
+	selected(false, false, false, false, 0)
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, lastEdge); err != nil {
+			return err
+		}
+		count, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), liveEdge, 131)
+		if err != nil || count != 130 {
+			t.Fatalf("live Sources after resuming = %d/%v", count, err)
+		}
+		key := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "zz-last"}
+		if floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, key); err != nil || !found || floor.HLC != stamp {
+			t.Fatalf("expiry lost the Vertex clock after earlier D4 reclamation: %v/%t/%v", floor, found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(old, true, true, true, true, 3)
+}
+
 func TestOnlineStorageExpiryWatchResumesWithSafeCutoff(t *testing.T) {
 	for _, scenario := range []struct {
 		name                  string

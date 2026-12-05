@@ -571,6 +571,13 @@ Ordinary Edge discovery also charges the selected Source prefix and its bounds
 to the page. It proves presence in the index without rebuilding a Source key or
 rereading the Edge header. The writer repeats the presence check using its
 matched header on the writer cut. A deferred item does not move the cursor.
+Online expiry rotates by page among the remaining Vertex, Source and D4
+families at one cutoff. Between pages it keeps one resume position per family and
+does not wait for the large primary scans to finish before reclaiming due
+D4. Empty-Edge discovery still follows both Vertex and Source scans. A
+refused writer retains the original round and candidate position; generation
+change or clock rollback restarts discovery. Startup keeps its sequential
+scan order.
 These charges do not cover cursor and key-decoding workspace, topology probes,
 writer preparation, or Tarp's internal read workspace.
 
