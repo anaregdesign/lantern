@@ -856,15 +856,20 @@ func TestGraphOnlyMissingContributionDeleteOverPendingVertexPut(t *testing.T) {
 	}
 }
 
-func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *testing.T) {
+func TestGraphOnlyContributionDeleteBesideIncidencePreservingOriginal(t *testing.T) {
 	for _, tc := range []struct {
-		name                      string
-		peer, priorFirst, hasEdge bool
+		name                                          string
+		peer, priorFirst, hasEdge, addHeld, newHeader bool
 	}{
 		{name: "local floor only before prior"},
 		{name: "peer floor only after prior", peer: true, priorFirst: true},
 		{name: "local terminal after prior", priorFirst: true, hasEdge: true},
 		{name: "peer terminal before prior", peer: true, hasEdge: true},
+		{name: "local floor only before protected Source", addHeld: true},
+		{name: "peer floor only after protected Source", peer: true, priorFirst: true, addHeld: true},
+		{name: "local terminal after protected Source", priorFirst: true, hasEdge: true, addHeld: true},
+		{name: "peer terminal before protected Source", peer: true, hasEdge: true, addHeld: true},
+		{name: "unpublished protected header does not qualify", addHeld: true, newHeader: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
@@ -874,8 +879,16 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 			absent := graphstore.EdgeKey[string]{Tail: live.Tail, Head: "data:prior"}
 			target := graphstore.EdgeKey[string]{Tail: live.Tail, Head: "data:victim"}
 			id := graphcache.ContribID{9}
-			if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
+			deadline := timestamppb.New(time.Now().Add(time.Hour))
+			if _, err := s.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+				{Key: "a", Expiration: deadline}, {Key: "victim", Expiration: deadline},
+			}}); err != nil {
 				t.Fatal(err)
+			}
+			if !tc.newHeader {
+				if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.hasEdge {
 				if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{
@@ -885,7 +898,14 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 				}
 			}
 			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse adjacent C2 publication")}
-			_, prior := holdPeerFloorOnlyContributionDeleteForTest(t, rt, s, live, absent, refused)
+			priorPair := absent
+			var prior *pb.Mutation
+			if tc.addHeld {
+				priorPair = live
+				prior = holdPeerProtectedAddForTest(t, rt, s, live, !tc.newHeader, refused)
+			} else {
+				_, prior = holdPeerFloorOnlyContributionDeleteForTest(t, rt, s, live, absent, refused)
+			}
 			priorOrigin := hlc.NodeID(prior.GetOrigin())
 			held := s.provedPeerGraphOwner(priorOrigin)
 			priorFrame, err := encodeRelayRecord(held.walOp, 0)
@@ -893,13 +913,22 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 				t.Fatal(err)
 			}
 			gate := s.lockPublicationGate("test_c2_scope", false)
+			disjointPair := s.canStageDisjointContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{
+				{Tail: target.Tail, Head: target.Head, ContribID: id},
+			})
 			samePair := s.canStageDisjointContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{
 				{Tail: target.Tail, Head: target.Head, ContribID: id},
-				{Tail: absent.Tail, Head: absent.Head, ContribID: id},
+				{Tail: priorPair.Tail, Head: priorPair.Head, ContribID: id},
 			})
 			gate.Unlock()
 			if samePair {
-				t.Fatal("a Delete on the held pair cannot bypass the original C2 even with a different contribution ID")
+				t.Fatal("a Delete on the held pair cannot bypass its Original even with a different contribution ID")
+			}
+			if disjointPair == tc.newHeader {
+				t.Fatalf("disjoint pair admission = %t, prior new header = %t", disjointPair, tc.newHeader)
+			}
+			if tc.newHeader {
+				return
 			}
 			origin := rt.NodeID()
 			if tc.peer {
@@ -944,20 +973,29 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 			}
 			check := func(view *graphstore.ReadView, wantPrior, wantDelete bool) {
 				t.Helper()
-				for _, floor := range []struct {
-					key    graphstore.EdgeKey[string]
-					id     graphcache.ContribID
-					origin hlc.NodeID
-					want   bool
-				}{
-					{absent, graphcache.ContribID(prior.GetOp().GetDeleteEdgeContribution().GetContribId()), priorOrigin, wantPrior},
-					{target, id, origin, wantDelete},
-				} {
-					if got, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{
-						Kind: graphstore.ContributionTombstone, Tail: floor.key.Tail, Head: floor.key.Head, ContribID: floor.id,
-					}); err != nil || found != floor.want || found && (got.HLC.NodeID != floor.origin || got.Expiration.IsZero()) {
-						t.Fatalf("C2 floor for %v = %+v/%t/%v, want Origin %x, present %t", floor.key, got, found, err, floor.origin, floor.want)
+				snap, gen := view.Snapshot, view.Generation
+				if tc.addHeld {
+					addID := graphcache.ContribID(prior.GetOp().GetAddEdge().GetContribId())
+					source, found, err := rows.GetSource(snap, gen, priorPair, graphstore.SourceID{ContribID: addID})
+					if err != nil || found != wantPrior ||
+						found && !source.Equal(graphstore.Source{Weight: 3, HLC: hlcFromProto(prior.GetHlc())}) {
+						t.Fatalf("protected Source = %+v/%t/%v, want selected %t", source, found, err, wantPrior)
 					}
+				} else {
+					priorID := graphcache.ContribID(prior.GetOp().GetDeleteEdgeContribution().GetContribId())
+					floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{
+						Kind: graphstore.ContributionTombstone, Tail: priorPair.Tail, Head: priorPair.Head, ContribID: priorID,
+					})
+					if err != nil || found != wantPrior || found &&
+						(floor.HLC != hlcFromProto(prior.GetHlc()) || !floor.Expiration.Equal(prior.GetTombstoneExpiration().AsTime())) {
+						t.Fatalf("prior C2 floor = %+v/%t/%v, want selected %t", floor, found, err, wantPrior)
+					}
+				}
+				floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{
+					Kind: graphstore.ContributionTombstone, Tail: target.Tail, Head: target.Head, ContribID: id,
+				})
+				if err != nil || found != wantDelete || found && (floor.HLC.NodeID != origin || floor.Expiration.IsZero()) {
+					t.Fatalf("selected C2 floor = %+v/%t/%v, want Origin %x, present %t", floor, found, err, origin, wantDelete)
 				}
 				if tc.hasEdge && !wantDelete {
 					source, found, err := rows.GetSource(view.Snapshot, view.Generation, target, graphstore.SourceID{ContribID: id})
@@ -973,6 +1011,21 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 				if err := rows.CheckIncomingEdge(view.Snapshot, view.Generation, live); err != nil {
 					t.Fatal(err)
 				}
+				degrees := [2]graphstore.TopologyDegree{{Out: 1}, {}}
+				if tc.hasEdge && !wantDelete {
+					degrees[0].Out++
+					degrees[1].In++
+				}
+				for i, key := range [...]string{live.Tail, target.Head} {
+					degree, err := rows.GetTopologyDegree(snap, gen, key)
+					if err != nil || degree != degrees[i] {
+						t.Fatalf("selected degree %q = %+v/%v, want %+v", key, degree, err, degrees[i])
+					}
+					vertex, found, err := rows.GetVertexMetadata(snap, gen, key)
+					if err != nil || !found || !vertex.Expiration.Equal(deadline.AsTime()) {
+						t.Fatalf("terminal C2 changed the Vertex row %q: %+v/%t/%v", key, vertex, found, err)
+					}
+				}
 			}
 			current := func(wantPrior, wantDelete bool) {
 				t.Helper()
@@ -984,17 +1037,23 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 				}
 			}
 			tip, _ := rt.log.LastSeq()
+			resident := rt.GraphCache().ResidentEdgeCount()
 			restore := rejectGraphStageAfterRowsForTest(rt, refused)
-			err = apply()
-			restore()
-			pending := s.pendingMutations[origin][seq+1]
-			if !errors.Is(err, refused) || s.pendingLocalMutation != nil || s.publicationFaultCount != 1 ||
-				s.provedPeerGraphOwner(priorOrigin) != held || rt.GraphStore().CommittedRevision() != old.Revision ||
-				requireCommittedOriginSequence(t, s, origin) != seq ||
-				pending != nil && (pending.applied || pending.walOp != nil || pending.originProof != nil) {
-				t.Fatalf("definitely refused C2 changed the cut or took a second owner: %v, faults=%d", err, s.publicationFaultCount)
+			for range 2 {
+				err = apply()
+				pending := s.pendingMutations[origin][seq+1]
+				last, _ := rt.log.LastSeq()
+				if !errors.Is(err, refused) || s.pendingLocalMutation != nil || s.publicationFaultCount != 1 ||
+					s.provedPeerGraphOwner(priorOrigin) != held || rt.GraphStore().CommittedRevision() != old.Revision ||
+					requireCommittedOriginSequence(t, s, origin) != seq || requireCommittedOriginSequence(t, s, priorOrigin) != 0 ||
+					last != tip || rt.GraphCache().ResidentEdgeCount() != resident ||
+					tc.peer && (pending == nil || pending.applied || pending.faulted ||
+						pending.walOp != nil || pending.originProof != nil || !proto.Equal(pending.mutation, original)) {
+					t.Fatalf("definitely refused C2 changed the cut or took a second owner: %v, faults=%d", err, s.publicationFaultCount)
+				}
+				current(false, false)
 			}
-			current(false, false)
+			restore()
 			if tc.priorFirst {
 				if err := s.ApplyMutation(ctx, prior); err != nil {
 					t.Fatal(err)
@@ -1011,6 +1070,9 @@ func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *
 				}
 			}
 			current(true, true)
+			if got := rt.GraphCache().ResidentEdgeCount(); got != 0 {
+				t.Fatalf("completed C2 and prior Original left %d temporary Edge buckets", got)
+			}
 			check(old, false, false)
 			if err := errors.Join(old.Close(), rt.Close()); err != nil {
 				t.Fatal(err)

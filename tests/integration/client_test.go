@@ -186,9 +186,24 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight || got.Msg.GetEdge().GetExpiration() != nil {
 		t.Fatalf("first retained Edge on isolated endpoints = %v/%v", got, err)
 	}
+	contributionID := graphcache.ContribID{7}
+	adjacent := &pb.Edge{Tail: edge.Tail, Head: "side", Weight: 3}
+	if _, err := second.AddEdge(ctx, connect.NewRequest(&pb.AddEdgeRequest{Edge: adjacent, ContribId: contributionID[:]})); err != nil {
+		t.Fatal(err)
+	}
+	key := wireContributionKey(adjacent.Tail, adjacent.Head, contributionID[:])
+	deleted, err := second.DeleteEdgeContributions(ctx, connect.NewRequest(&pb.DeleteEdgeContributionsRequest{
+		Contributions: []*pb.EdgeContributionKey{key, key, wireContributionKey(adjacent.Tail, "absent", contributionID[:])},
+	}))
+	if err != nil || deleted.Msg.GetDeleted() != 1 || !slices.Equal(deleted.Msg.GetExisted(), []bool{true, false, false}) {
+		t.Fatalf("terminal C2 beside a live Edge = %v/%v", deleted, err)
+	}
 	closeSecond()
 
 	third, closeThird := open()
+	if got, err := third.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: adjacent.Tail, Head: adjacent.Head})); got != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("C2 victim reopened = %v/%v", got, err)
+	}
 	got, err = third.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
 	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight {
 		t.Fatalf("Edge with a reopened permanent endpoint = %v/%v", got, err)

@@ -192,11 +192,12 @@ the same staged owner can borrow the shared endpoint. A Put on a pair
 owned by that Delete does not qualify. The Delete keeps its floor and
 Original, independently of the new Source and any new endpoint.
 
-A fresh Contribution Delete can use the selected Source preimage beside a
-floor-only Original on a different pair, even with a shared endpoint.
-This covers a second floor-only write and a terminal Source removal. The
-earlier Original keeps its exact pair dependency; the new stage takes no
-repair ownership on definite refusal.
+A fresh GraphOnly Contribution Delete can use the selected Source preimage
+beside a floor-only Original or a protected Source-only Original on a
+different pair, even with a shared endpoint. For a terminal Source removal,
+the selected degree still includes the protected Add's existing header. An
+unpublished header does not qualify. The earlier Original keeps its exact
+pair dependency; the new stage takes no repair ownership on definite refusal.
 
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The

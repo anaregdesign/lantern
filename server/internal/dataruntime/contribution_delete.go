@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
 // A graph-first mutation can still own an applied postimage missing from the
@@ -201,14 +202,19 @@ func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.Ed
 	for _, key := range keys {
 		pairs[graphcache.EdgeKey[string]{Tail: key.Tail, Head: key.Head}] = struct{}{}
 	}
+	touchesPair := func(key graphcache.EdgeKey[string]) bool {
+		_, overlap := pairs[key]
+		return overlap
+	}
+	certifiedGraphOnly := s.runtime.namespaceFormat == keyspace.Version && !s.runtime.ReceiptsEnabled()
 	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
 		if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows.FloorOnly() {
-			// A floor-only Original has no incidence to borrow, but still
-			// owns the causal preimage of its exact pairs.
-			return !effect.contributionRows.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
-				_, overlap := pairs[key]
-				return overlap
-			})
+			return !effect.contributionRows.TouchesEdges(touchesPair)
+		}
+		if add, ok := op.(*graphAddEffectEnvelope); certifiedGraphOnly && ok && add != nil && add.ownedRows.PreservesEndpointIncidence() {
+			// Its selected header still counts toward endpoint degree. The
+			// C2 may retire another header, but cannot borrow this Source journal.
+			return !add.ownedRows.TouchesEdges(touchesPair)
 		}
 		return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
 	})

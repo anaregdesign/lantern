@@ -40,42 +40,59 @@ func rejectGraphStageAfterRowsForTest(rt *ServingRuntime, refusal error) func() 
 	return func() { rt.tarp.stage = write }
 }
 
-// Establish an applied C2 on an absent pair through the ordinary fallback.
-// The earlier protected Append temporarily blocks the reversible C2 path by
-// sharing an endpoint; settling the Append leaves only the C2's own floor.
+func holdPeerProtectedAddForTest(
+	t *testing.T, rt *ServingRuntime, s *Executor, pair graphstore.EdgeKey[string], sourceOnly bool, refused error,
+) *pb.Mutation {
+	t.Helper()
+	addOrigin, addID := hlc.NodeID{2}, graphcache.ContribID{5}
+	stamp := rt.clock.Now().WallNs
+	add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(stamp, addOrigin),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: pair.Tail, Head: pair.Head, Weight: 3}, ContribId: addID[:],
+		}}},
+	}
+	effective := float32(3)
+	if sourceOnly {
+		effective += 2
+	}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: effective}}, refused)
+	err := retainPeerGraphOriginalForTest(t, s, add)
+	restore()
+	held := s.provedPeerGraphOwner(addOrigin)
+	if !errors.Is(err, refused) || held == nil {
+		t.Fatalf("fixture did not retain a protected Add: %+v/%v", held, err)
+	}
+	effect, ok := held.walOp.(*graphAddEffectEnvelope)
+	if !ok || !effect.ownedRows.PreservesEndpoints() || effect.ownedRows.PreservesEndpointIncidence() != sourceOnly {
+		t.Fatalf("fixture did not establish requested protected custody: %T", held.walOp)
+	}
+	return add
+}
+
+// Establish an applied C2 on an absent pair explicitly. A fresh point write
+// can refuse without creating the earlier C2 repair owner required by the test.
 func holdPeerFloorOnlyContributionDeleteForTest(
 	t *testing.T, rt *ServingRuntime, s *Executor, live, absent graphstore.EdgeKey[string], refused error,
 ) (add, deletion *pb.Mutation) {
 	t.Helper()
-	addOrigin, deleteOrigin := hlc.NodeID{2}, hlc.NodeID{3}
-	addID, deleteID := graphcache.ContribID{5}, graphcache.ContribID{6}
-	stamp := rt.clock.Now().WallNs
-	add = &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(stamp, addOrigin),
-		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-			Edge: &pb.Edge{Tail: live.Tail, Head: live.Head, Weight: 3}, ContribId: addID[:],
-		}}},
+	add = holdPeerProtectedAddForTest(t, rt, s, live, true, refused)
+	if err := s.ApplyMutation(t.Context(), add); err != nil {
+		t.Fatal(err)
 	}
-	deletion = &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(stamp+1, deleteOrigin),
-		TombstoneExpiration: timestamppb.New(time.Unix(0, stamp+1).Add(time.Hour)),
+	deleteOrigin, deleteID := hlc.NodeID{3}, graphcache.ContribID{6}
+	stamp := rt.clock.Now().WallNs
+	deletion = &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: deleteOrigin[:], Seq: 1, Hlc: newHLC(stamp, deleteOrigin),
+		TombstoneExpiration: timestamppb.New(time.Unix(0, stamp).Add(time.Hour)),
 		Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContribution{DeleteEdgeContribution: &pb.DeleteEdgeContributionRequest{
 			Tail: absent.Tail, Head: absent.Head, ContribId: deleteID[:],
 		}}},
 	}
-	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 5}}, refused)
-	err := retainPeerGraphOriginalForTest(t, s, add)
-	restore()
-	if !errors.Is(err, refused) {
-		t.Fatal(err)
-	}
-	restore = rejectGraphStageAfterRowsForTest(rt, refused)
-	err = s.ApplyMutation(t.Context(), deletion)
+	restore := rejectGraphStageAfterRowsForTest(rt, refused)
+	err := retainPeerGraphOriginalForTest(t, s, deletion)
 	restore()
 	held := s.provedPeerGraphOwner(deleteOrigin)
-	if !errors.Is(err, refused) || held == nil || !held.walOp.(*graphDeleteEffectEnvelope).contributionRows.FloorOnly() {
+	if !errors.Is(err, refused) || held == nil || s.publicationFaultCount != 1 {
 		t.Fatalf("fixture did not retain the applied point Delete Original: %+v/%v", held, err)
-	}
-	if err := s.ApplyMutation(t.Context(), add); err != nil || s.publicationFaultCount != 1 {
-		t.Fatalf("protected Add did not settle independently: %v", err)
 	}
 	return add, deletion
 }
@@ -163,6 +180,15 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 		}
 		if effect, ok := pending.walOp.(*graphPutEffectEnvelope); !ok || effect.ownedVertices == nil {
 			t.Fatalf("peer Vertex Put fixture has no exact repair owner: %T", pending.walOp)
+		}
+		executor.markGraphWALPublicationFault(pending, refusal)
+		return refusal
+	case *pb.MutationOp_DeleteEdgeContribution, *pb.MutationOp_DeleteEdgeContributions:
+		if err := executor.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
+			t.Fatalf("apply accepted Contribution Delete: %v", err)
+		}
+		if effect, ok := pending.walOp.(*graphDeleteEffectEnvelope); !ok || !effect.contributionRows.FloorOnly() {
+			t.Fatalf("peer Contribution Delete fixture has no exact floor-only repair owner: %T", pending.walOp)
 		}
 		executor.markGraphWALPublicationFault(pending, refusal)
 		return refusal
