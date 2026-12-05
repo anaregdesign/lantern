@@ -99,7 +99,7 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 			return err
 		}},
 		{name: "missing Source-order key", key: added, change: func(gen uint64, w Writer) error {
-			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, added, id)
+			tuple, err := rows.sourceTupleForWriter(w, gen, added, id)
 			if err != nil {
 				return err
 			}
@@ -296,7 +296,7 @@ func TestCompareSnapshotEdgeInsertion(t *testing.T) {
 			}
 			verifyRefusal()
 			if err := target.Apply(func(gen uint64, w Writer) error {
-				tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, existing, appendID)
+				tuple, err := rows.sourceTupleForWriter(w, gen, existing, appendID)
 				if err != nil {
 					return err
 				}

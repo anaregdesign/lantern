@@ -78,7 +78,7 @@ func TestCompareSnapshotEdgeReset(t *testing.T) {
 				case "second Source":
 					return rows.ReplaceSource(w, gen, key, SourceID{ContribID: [24]byte{1}}, nil, &Source{HLC: next.HLC, Weight: 3})
 				case "missing order", "obsolete order":
-					tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, key, SourceID{})
+					tuple, err := rows.sourceTupleForWriter(w, gen, key, SourceID{})
 					if err != nil {
 						return err
 					}
@@ -214,17 +214,21 @@ func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 					if tc.name == "obsolete second order" {
 						want = prior
 					}
-					raw, err := rows.snapshotResetRecords(gen, second, want)
+					tuple, err := rows.sourceTupleForWriter(w, gen, second, SourceID{})
+					if err != nil {
+						return err
+					}
+					order, err := tuple.OrderKey(want.HLC)
 					if err != nil {
 						return err
 					}
 					switch tc.name {
 					case "missing second order":
-						w.Delete(raw.order.Key)
+						w.Delete(order)
 					case "noncanonical second order":
-						w.Put(raw.order.Key, []byte{1})
+						w.Put(order, []byte{1})
 					case "obsolete second order":
-						w.Put(raw.order.Key, nil)
+						w.Put(order, nil)
 					}
 				case "unrelated retained Vertex D4":
 					return rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: "other"}, Floor{HLC: selected.HLC, Expiration: at.Add(time.Minute)})

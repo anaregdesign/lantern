@@ -238,9 +238,9 @@ func (v GenerationRows) domainRecords(ctx context.Context, domain byte) iter.Seq
 	return v.snapshot.ScanRange(ctx, lo, hi)
 }
 
-// EqualGraph compares the exact physical Graph rows, including projection
-// keys and their completion records. Generation IDs and service rows do not
-// contribute to this comparison.
+// EqualGraph compares the Graph rows and their projection records. Comparing
+// two cuts of one physical generation also requires the same Source custody.
+// A replacement generation has its own local incarnations and revisions.
 func (v GenerationRows) EqualGraph(ctx context.Context, other GenerationRows) (bool, error) {
 	return v.compareGraphRecords(ctx, other, nil, nil)
 }
@@ -270,17 +270,192 @@ func (v GenerationRows) VisitRecordsComparingGraphWithSourceInsertions(ctx conte
 }
 
 func (v GenerationRows) compareGraphRecords(ctx context.Context, other GenerationRows, inserts *GraphSourceInsertions, visit func(tarp.Entry)) (bool, error) {
-	return compareGraphRecords(ctx, v.domainRecords(ctx, rowcodec.GraphDomain), other.domainRecords(ctx, rowcodec.GraphDomain), inserts, visit)
+	staged, active := v.domainRecords(ctx, rowcodec.GraphDomain), other.domainRecords(ctx, rowcodec.GraphDomain)
+	if v.generation != other.generation {
+		staged = v.snapshotGraphRecords(ctx, staged, visit)
+		active = other.snapshotGraphRecords(ctx, active, nil)
+	} else if visit != nil {
+		physical := staged
+		staged = func(yield func(tarp.Entry, error) bool) {
+			for row, err := range physical {
+				if err == nil {
+					visit(row)
+				}
+				if !yield(row, err) || err != nil {
+					return
+				}
+			}
+		}
+	}
+	return compareGraphRecords(ctx, staged, active, inserts, visit != nil)
+}
+
+func (v GenerationRows) snapshotGraphDomain(ctx context.Context) iter.Seq2[tarp.Entry, error] {
+	return v.snapshotGraphRecords(ctx, v.domainRecords(ctx, rowcodec.GraphDomain), nil)
+}
+
+// snapshotGraphRecords compares logical rows in the same tuple order. Source
+// ownership is local to one generation. Its exact durable debt stays visible
+// to physical hashing and Backup readers.
+func (v GenerationRows) snapshotGraphRecords(ctx context.Context, records iter.Seq2[tarp.Entry, error], visit func(tarp.Entry)) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		head, err := readManifest(func(key []byte) ([]byte, error) { return v.snapshot.GetContext(ctx, key) })
+		if err != nil {
+			yield(tarp.Entry{}, err)
+			return
+		}
+		var retiredPrimary, retiredOrder []byte
+		if head.sourceRetirement == v.generation && !v.hidden {
+			retiredPrimary, retiredOrder, err = v.snapshotRetirementPrefixes(ctx, head)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+		}
+		var sourceScope snapshotSourceScope
+		for row, err := range records {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if visit != nil {
+				visit(row)
+			}
+			const familyOffset = 1 + 8
+			if len(row.Key) <= familyOffset {
+				yield(tarp.Entry{}, ErrInvalidRow)
+				return
+			}
+			family := row.Key[familyOffset]
+			switch family {
+			case rowcodec.EdgeFamily:
+				if len(row.Value) == scopedEdgeValueBytes {
+					header, err := decodeScopedEdge(row.Value)
+					if err != nil {
+						yield(tarp.Entry{}, err)
+						return
+					}
+					row.Value = encodeEdge(header.edge)
+				}
+			case rowcodec.SourceRetirementFamily:
+				if retiredPrimary == nil || len(row.Key) != familyOffset+1 {
+					yield(tarp.Entry{}, fmt.Errorf("%w: unowned Source retirement row", ErrInvalidManifest))
+					return
+				}
+				continue
+			case rowcodec.SourceFamily, rowcodec.SourceOrderFamily:
+				if retiredPrimary != nil && (bytes.HasPrefix(row.Key, retiredPrimary) || bytes.HasPrefix(row.Key, retiredOrder)) {
+					continue
+				}
+				if family == rowcodec.SourceOrderFamily && len(row.Key) == familyOffset+1 {
+					break
+				}
+				row.Key, err = sourceScope.logicalKey(ctx, v.snapshot, family, row.Key)
+				if err != nil {
+					yield(tarp.Entry{}, err)
+					return
+				}
+			}
+			if !yield(row, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (v GenerationRows) snapshotRetirementPrefixes(ctx context.Context, head manifest) ([]byte, []byte, error) {
+	debt, err := readSourceRetirementDebt(ctx, v.snapshot, head)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected, err := readEdgeSourceSelection(ctx, nil, v.snapshot, debt.edge)
+	if err != nil {
+		return nil, nil, err
+	}
+	if selected.found && selected.header.incarnation == debt.incarnation {
+		return nil, nil, fmt.Errorf("%w: Snapshot Edge still selects its retired Sources", ErrInvalidManifest)
+	}
+	primary, err := rowcodec.SourceScopePrefix(debt.edge, rowcodec.SourceFamily, debt.incarnation)
+	if err != nil {
+		return nil, nil, err
+	}
+	order, err := rowcodec.SourceScopePrefix(debt.edge, rowcodec.SourceOrderFamily, debt.incarnation)
+	return primary, order, err
+}
+
+type snapshotSourceScope struct {
+	prefix      []byte
+	incarnation uint64
+}
+
+func (s *snapshotSourceScope) logicalKey(ctx context.Context, snap *tarp.Snapshot, family byte, raw []byte) ([]byte, error) {
+	suffix := rowcodec.SourceIdentitySize
+	if family == rowcodec.SourceOrderFamily {
+		suffix += rowcodec.HLCSize
+	}
+	if len(raw) <= suffix {
+		return nil, fmt.Errorf("%w: short Snapshot Source key", ErrInvalidRow)
+	}
+	prefix := raw[:len(raw)-suffix]
+	if !bytes.Equal(s.prefix, prefix) {
+		incarnation, err := snapshotSourceIncarnation(ctx, snap, prefix)
+		if err != nil {
+			return nil, err
+		}
+		s.prefix = append(s.prefix[:0], prefix...)
+		s.incarnation = incarnation
+	}
+	if s.incarnation == 0 {
+		return raw, nil
+	}
+	logical := make([]byte, 0, len(raw)-8)
+	logical = append(logical, prefix[:len(prefix)-8]...)
+	return append(logical, raw[len(prefix):]...), nil
+}
+
+func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix []byte) (uint64, error) {
+	pair, err := rowcodec.EdgeTupleCodec.Decode(prefix)
+	var incarnation uint64
+	if err != nil && len(prefix) > 8 {
+		pair, err = rowcodec.EdgeTupleCodec.Decode(prefix[:len(prefix)-8])
+		incarnation = binary.BigEndian.Uint64(prefix[len(prefix)-8:])
+		if incarnation == 0 {
+			return 0, fmt.Errorf("%w: zero incarnation on a scoped Snapshot Source", ErrInvalidRow)
+		}
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: malformed Snapshot Source prefix", ErrInvalidRow)
+	}
+	pair.Header.Family = rowcodec.EdgeFamily
+	key, err := rowcodec.EncodeEdgeKey(pair)
+	if err != nil {
+		return 0, err
+	}
+	value, err := snap.GetContext(ctx, key)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return 0, fmt.Errorf("%w: Snapshot Source has no selected Edge", ErrInvalidRow)
+	}
+	if err != nil {
+		return 0, err
+	}
+	header, err := decodeSourceSelectionHeader(value)
+	if err != nil {
+		return 0, err
+	}
+	if header.incarnation != incarnation {
+		return 0, fmt.Errorf("%w: Snapshot Source is outside its selected incarnation", ErrInvalidRow)
+	}
+	return incarnation, nil
 }
 
 func compareGraphRecords(
-	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, visit func(tarp.Entry),
+	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, consumeAll bool,
 ) (bool, error) {
-	return compareGraphRecordsWithChange(ctx, staged, active, inserts, visit, nil)
+	return compareGraphRecordsWithChange(ctx, staged, active, inserts, consumeAll, nil)
 }
 
 func compareGraphRecordsWithChange(
-	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, visit func(tarp.Entry),
+	ctx context.Context, staged, active iter.Seq2[tarp.Entry, error], inserts *GraphSourceInsertions, consumeAll bool,
 	allowChange func(staged, active tarp.Entry) (bool, error),
 ) (bool, error) {
 	next, stop := iter.Pull2(active)
@@ -319,13 +494,10 @@ func compareGraphRecordsWithChange(
 			}
 			if !equal {
 				stop()
-				if visit == nil {
+				if !consumeAll {
 					return false, ctx.Err()
 				}
 			}
-		}
-		if visit != nil {
-			visit(left)
 		}
 	}
 	if !equal {

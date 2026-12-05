@@ -83,10 +83,11 @@ func (r *Rows[K, V]) compareSnapshotEdgeRemoval(
 	if err != nil || before == nil {
 		return nil, err
 	}
-	header, found, err := r.GetEdge(active.snapshot, active.generation, key)
-	if err != nil || !found || header.LastOrdinal != 0 {
+	selected, err := r.edgeSourceScopeOnCut(ctx, active.snapshot, active.generation, key)
+	if err != nil || !selected.found || selected.header.edge.LastOrdinal != 0 {
 		return nil, err
 	}
+	header := selected.header.edge
 	if err := r.VerifyNoEdgeRows(ctx, staged.snapshot, staged.generation, key); err != nil {
 		return nil, err
 	}
@@ -145,11 +146,11 @@ func (r *Rows[K, V]) compareSnapshotEdgeRemoval(
 		key: key, header: header, tombstone: tombstone, staged: staged.generation, deadlineIndexed: indexed,
 	}
 	proof := snapshotRemovedSources{
-		snap: active.snapshot, sourcePrefix: source, orderPrefix: order,
+		snap: active.snapshot, selected: selected, sourcePrefix: source, orderPrefix: order,
 	}
-	activeRecords := withoutSnapshotEdgeRecords(active.domainRecords(ctx, rowcodec.GraphDomain), before)
+	activeRecords := withoutSnapshotEdgeRecords(active.snapshotGraphDomain(ctx), before)
 	kept := proof.filter(ctx, activeRecords, tombstone)
-	matches, err := compareGraphRecords(ctx, withoutSnapshotEdgeRecords(staged.domainRecords(ctx, rowcodec.GraphDomain), after), kept, nil, nil)
+	matches, err := compareGraphRecords(ctx, withoutSnapshotEdgeRecords(staged.snapshotGraphDomain(ctx), after), kept, nil, false)
 	if err != nil || !matches || len(before)+len(after) != 0 || proof.sourceCount == 0 || proof.sourceCount != proof.orderCount {
 		return nil, err
 	}
@@ -159,6 +160,7 @@ func (r *Rows[K, V]) compareSnapshotEdgeRemoval(
 
 type snapshotRemovedSources struct {
 	snap                      *tarp.Snapshot
+	selected                  EdgeSourceSelection
 	sourcePrefix, orderPrefix []byte
 	sourceCount, orderCount   int
 }
@@ -188,8 +190,12 @@ func (p *snapshotRemovedSources) filter(ctx context.Context, rows iter.Seq2[tarp
 }
 
 func (p *snapshotRemovedSources) retiredSource(ctx context.Context, raw tarp.Entry, floor Floor) (bool, error) {
-	tuple, row, err := decodeSourceRow(raw)
+	_, row, err := decodeSourceRow(raw)
 	if err != nil || row.ID.Ordinal != 0 || floor.HLC.Less(row.Source.HLC) {
+		return false, err
+	}
+	tuple, err := p.selected.sourceTuple(row.ID)
+	if err != nil {
 		return false, err
 	}
 	key, err := tuple.OrderKey(row.Source.HLC)

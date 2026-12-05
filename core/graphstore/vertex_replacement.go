@@ -123,7 +123,7 @@ func (r *Rows[K, V]) compareGraphVertexReplacementShape(
 	if err != nil || comparison == nil {
 		return nil, err
 	}
-	matched, err := compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx, comparison.removalFloors), active.nonVertexGraphRecords(ctx, nil), inserts, nil)
+	matched, err := compareGraphRecords(ctx, staged.nonVertexGraphRecords(ctx, comparison.removalFloors), active.nonVertexGraphRecords(ctx, nil), inserts, false)
 	if !matched || err != nil {
 		return nil, err
 	}
@@ -480,7 +480,7 @@ func (v GenerationRows) isolatedVertex(ctx context.Context, encodedKey []byte) (
 // remaining ranges in one key order, including Source primary and order
 // families on opposite sides of the Vertex metadata.
 func (v GenerationRows) nonVertexGraphRecords(ctx context.Context, removalFloors map[string]struct{}) iter.Seq2[tarp.Entry, error] {
-	return func(yield func(tarp.Entry, error) bool) {
+	return v.snapshotGraphRecords(ctx, func(yield func(tarp.Entry, error) bool) {
 		for _, bounds := range v.nonVertexGraphBounds() {
 			for row, err := range v.snapshot.ScanRange(ctx, bounds.lower, bounds.upper) {
 				if err == nil && len(removalFloors) != 0 {
@@ -493,7 +493,7 @@ func (v GenerationRows) nonVertexGraphRecords(ctx context.Context, removalFloors
 				}
 			}
 		}
-	}
+	}, nil)
 }
 
 func (v GenerationRows) nonVertexGraphBounds() [2]scanBounds {
