@@ -28,3 +28,20 @@ All seven passed under the race detector and shuffle. The selected scopes and ob
 The existing `TestNativeTarpPhysicalENOSPC` in `server/internal/dataruntime/staged_publication_test.go` also passed for this app tree on Linux arm64. It requires an empty disposable filesystem on a separate mount and device of at most 256 MiB. Set `LANTERN_TEST_PHYSICAL_ENOSPC_DIR` to that mount and `LANTERN_TEST_PHYSICAL_ENOSPC_CONFIRM=disposable-fs-only`, then run `go test ./server/internal/dataruntime -run '^TestNativeTarpPhysicalENOSPC$' -count=1 -v`. The original test used a 192 MiB temporary filesystem and verified real ENOSPC plus `NotApplied` for startup expiry and retained peer Original. Both recovered after releasing capacity.
 
 [#2415 verification](https://github.com/anaregdesign/lantern/issues/2415#issuecomment-7381021822) · [#2416 verification](https://github.com/anaregdesign/lantern/issues/2416#issuecomment-7409566079) · [implementation handoff](https://github.com/anaregdesign/lantern/issues/2415#issuecomment-7434765460)
+
+## LGS6 and independent settled Vertices
+
+The independent Vertex fixture passed on the published [#2463](https://github.com/anaregdesign/lantern/pull/2463) head `d0153c282fc4b170124ccdfa84a59e19230bb961`. Keep this exact source for the new patch.
+
+```sh
+git fetch origin work/2415-structural-evidence
+evidence=$(git rev-parse FETCH_HEAD)
+git worktree add --detach lantern-vertex-structural d0153c282fc4b170124ccdfa84a59e19230bb961
+git show "${evidence}:evidence/2415-2416/vertex-axis-lgs6.patch" | git -C lantern-vertex-structural apply
+cd lantern-vertex-structural
+go test -p=1 -race -shuffle=on ./server/provider -run '^TestGraphStoreStructuralVertexAxis$' -count=1 -v
+```
+
+The case grows settled Vertices from 258 to 4,098 with a fixed 1:1 permanent/finite mix, zero Edges and Sources, two fixed hot rows, and the same caps and admitted concurrency. Both Full Receipt reopens retain zero resident Vertex and Edge descriptors. The first and retained-value continuation pages charge 11,091 B and 11,109 B respectively in each cell, under 16,384 B. The oversized request returns ResourceExhausted before it returns a response. Old point reads remain exact across growth, and the provider releases its read pins.
+
+The original Source and degree fixtures also passed on the LGS6 production tree at `c56bee9e5aeb225d8eb42dbe0bd4babbcf2f68bb`. Apply the same named patches to that commit. Each touched only its paired test file. These checks cover the finite applied structures and requested work charges; process-wide memory and delayed partial masks retain separate worklist entries.

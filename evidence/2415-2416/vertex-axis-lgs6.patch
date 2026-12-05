@@ -1,0 +1,211 @@
+diff --git a/server/provider/graph_storage_test.go b/server/provider/graph_storage_test.go
+index fbd736fd..09e1b0bf 100644
+--- a/server/provider/graph_storage_test.go
++++ b/server/provider/graph_storage_test.go
+@@ -2,6 +2,7 @@ package provider
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -15,12 +16,14 @@ import (
+ 	"github.com/anaregdesign/lantern/core/graphstore"
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
++	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/backup"
+ 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+ 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+ 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+ 	"github.com/anaregdesign/lantern/server/internal/query"
++	"github.com/anaregdesign/lantern/server/internal/requestbudget"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+@@ -590,3 +593,183 @@ func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t
+ 		check(runtime, 1)
+ 	})
+ }
++
++func TestGraphStoreStructuralVertexAxis(t *testing.T) {
++	ctx := t.Context()
++	const (
++		smallCold        = 256
++		largeCold        = 4096
++		chunk            = 128
++		pageLimit        = 2
++		workCap   uint64 = 16 << 10
++	)
++	cache := CacheConfig{
++		CacheSettings: CacheSettings{
++			DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour,
++			MaxVertices: largeCold + 2, MaxEdges: 4,
++			TarpBudgets: tarpstorage.Budgets{BTreeMemoryBytes: 8 << 20, ValueCacheBytes: 40 << 20},
++		},
++		namespaceFormat: keyspace.Version,
++	}
++	node := hlc.NodeID{0x53}
++	replication := ReplicationConfig{NodeID: node, nodeIDExplicit: true}
++	log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
++	open := func(mode ReceiptMode) (*dataruntime.ServingRuntime, func()) {
++		t.Helper()
++		runtime, closeRuntime, err := NewServingRuntime(validReceiptProviderConfig(mode), cache, SearchConfig{}, log, replication, backup.Config{}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(closeRuntime)
++		return runtime, closeRuntime
++	}
++	_, closeFresh := open(ReceiptModeFresh)
++	closeFresh()
++	rows, err := graphstorage.Rows()
++	if err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
++	makeVertex := func(key string, finite bool) *pb.Vertex {
++		result := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "fixed payload"}}
++		if finite {
++			result.Expiration = timestamppb.New(deadline)
++		}
++		return result
++	}
++	hot := []*pb.Vertex{makeVertex("a-hot/0", false), makeVertex("a-hot/1", true)}
++	cold := func(i int) *pb.Vertex { return makeVertex(fmt.Sprintf("cold/%05d", i), i%2 == 0) }
++	put := func(w graphstore.Writer, gen uint64, logical *pb.Vertex) error {
++		payload := proto.CloneOf(logical)
++		payload.Key = keyspace.DataPrefix + payload.Key
++		var expiration time.Time
++		if logical.GetExpiration() != nil {
++			expiration = logical.GetExpiration().AsTime()
++		}
++		return rows.PutVertex(w, gen, payload.Key, graphstore.Vertex[*pb.Vertex]{Value: payload, Expiration: expiration})
++	}
++	checkCount := func(view *graphstore.ReadView, expected int) {
++		t.Helper()
++		stats, err := view.Rows().VerifyTopology(ctx)
++		if err != nil || stats != (graphstore.TopologyStats{}) {
++			t.Fatalf("independent Vertex topology = %+v/%v", stats, err)
++		}
++		count := 0
++		for _, err := range rows.VertexKeysRange(ctx, view.Rows(), "", "", nil, false) {
++			if err != nil {
++				t.Fatal(err)
++			}
++			count++
++		}
++		if count != expected {
++			t.Fatalf("cut contains %d Vertex keys, want %d", count, expected)
++		}
++	}
++	seed := func(first, last int) {
++		t.Helper()
++		db, err := graphstore.OpenExistingWithBudgets(ctx, cache.DataDir, node, cache.TarpBudgets)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer func() { _ = db.Close() }()
++		if first == 0 {
++			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++				return errors.Join(put(w, gen, hot[0]), put(w, gen, hot[1]))
++			}); err != nil {
++				t.Fatal(err)
++			}
++		} else {
++			old, err := db.Read()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer func() {
++				checkCount(old, first+len(hot))
++				freshKey := keyspace.DataPrefix + cold(first).GetKey()
++				if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, freshKey); err != nil || found {
++					t.Fatalf("old pin observed newly seeded Vertex: %t/%v", found, err)
++				}
++				if err := old.Close(); err != nil {
++					t.Error(err)
++				}
++			}()
++		}
++		for start := first; start < last; start += chunk {
++			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++				for i := start; i < min(last, start+chunk); i++ {
++					if err := put(w, gen, cold(i)); err != nil {
++						return err
++					}
++				}
++				return nil
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	checkServing := func(coldCount int) [2]uint64 {
++		t.Helper()
++		runtime, closeRuntime := open(ReceiptModeRestart)
++		defer closeRuntime()
++		graph := runtime.GraphCache()
++		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() ||
++			graph.VertexCount() != coldCount+len(hot) || graph.EdgeCount() != 0 ||
++			len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
++			t.Fatalf("Full Receipt reopen retained descriptors or wrong counts: vertices %d/%d, edges %d/%d",
++				graph.VertexCount(), len(graph.SnapshotVertices()), graph.EdgeCount(), graph.ResidentEdgeCount())
++		}
++		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++			checkCount(view, coldCount+len(hot))
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++		public := runtime.Executor().Public()
++		want := cold(coldCount - 1)
++		got, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: want.GetKey()})
++		if err != nil || !proto.Equal(got.GetVertex(), want) {
++			t.Fatalf("point read = %v/%v, want %v", got, err, want)
++		}
++		refused := connect.NewError(connect.CodeResourceExhausted, errors.New("fixture response-workspace limit"))
++		first := &pb.ScanVerticesRequest{Limit: pageLimit}
++		if page, err := public.ScanVertices(requestbudget.WithResponseMaterialization(ctx, func(uint64) error { return refused }), first); page != nil || !errors.Is(err, refused) {
++			t.Fatalf("ScanVertices bypassed a response refusal: %v/%v", page, err)
++		}
++		var peak [2]uint64
++		scan := func(i int, cursor []byte, expect []*pb.Vertex) []byte {
++			t.Helper()
++			charged := requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
++				peak[i] = max(peak[i], n)
++				if n > workCap {
++					return refused
++				}
++				return nil
++			})
++			page, err := public.ScanVertices(charged, &pb.ScanVerticesRequest{Limit: pageLimit, Cursor: cursor})
++			if err != nil || len(page.GetVertices()) != len(expect) || len(page.GetNextCursor()) == 0 || peak[i] == 0 {
++				t.Fatalf("page %d = %v/%v with peak %d of %d bytes", i, page, err, peak[i], workCap)
++			}
++			for offset, want := range expect {
++				if !proto.Equal(page.GetVertices()[offset], want) {
++					t.Fatalf("page %d row %d = %v, want %v", i, offset, page.GetVertices()[offset], want)
++				}
++			}
++			return page.GetNextCursor()
++		}
++		cursor := scan(0, nil, hot)
++		scan(1, cursor, []*pb.Vertex{cold(0), cold(1)})
++		if len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
++			t.Fatal("point/scan/refusal retained a descriptor or read pin")
++		}
++		t.Logf("Full Receipt reopen: selected vertices=%d edges=0, resident Vertex/Edge=0/0, first/resumed page peaks=%v/%d bytes",
++			coldCount+len(hot), peak, workCap)
++		return peak
++	}
++	seed(0, smallCold)
++	before := checkServing(smallCold)
++	seed(smallCold, largeCold)
++	after := checkServing(largeCold)
++	if before != after {
++		t.Fatalf("independent Vertex growth changed the fixed-page workspace: %v -> %v", before, after)
++	}
++}
