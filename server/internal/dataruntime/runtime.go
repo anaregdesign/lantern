@@ -68,6 +68,8 @@ type receiptServingRuntime struct {
 	backupSource            *ReceiptWholeStateSource
 	publicExecutor          atomic.Pointer[Executor]
 	noLongerProvableLookups atomic.Uint64
+
+	requiresSelectedSnapshotGraph bool
 }
 
 // ReceiptDatabaseConfig is the validated input for a fresh or

@@ -402,6 +402,9 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	}
 	rt.receipt = &receiptServingRuntime{receiptLedger: &receiptLedger{store: store}, policy: policy, epoch: policy.Epoch, generation: cut.endpoint, operationAdmission: newReceiptOperationAdmission(), baselineCodec: config.BaselineCodec, retiredSpoolPath: retiredSpoolPath, defaultTTL: config.DefaultTTL, configureGraph: config.ConfigureGraph}
 	rt.receipt.mixedRowRunScratchBytes = config.MixedRowRunScratchBytes
+	// The startup certificate fixes this serving profile for the runtime.
+	// A later failed cold-base probe can retry without creating a dense copy.
+	rt.receipt.requiresSelectedSnapshotGraph = graph.UsesSettledUnprojectedEdgeHeaders()
 	if cut.baselineDigest != ([32]byte{}) {
 		rt.receipt.committedBaseline = cut.baselineDigest
 	}
