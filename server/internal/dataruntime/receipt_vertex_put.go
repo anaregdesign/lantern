@@ -502,7 +502,11 @@ func cloneMutationReceipts(receipts []mutationreceipt.Receipt) []mutationreceipt
 	cloned := make([]mutationreceipt.Receipt, len(receipts))
 	for i, receipt := range receipts {
 		cloned[i] = receipt
-		cloned[i].Result = append([]byte(nil), receipt.Result...)
+		cloned[i].Result = nil
+		if len(receipt.Result) != 0 {
+			cloned[i].Result = make([]byte, len(receipt.Result))
+			copy(cloned[i].Result, receipt.Result)
+		}
 	}
 	return cloned
 }

@@ -320,13 +320,9 @@ func (c *receiptCoordinator) commitReplicatedEdgeDelete(
 		Epoch:               e.Epoch,
 		PolicyFingerprint:   e.PolicyFingerprint,
 		TombstoneExpiration: e.TombstoneExpiration,
-		OriginalKeys:        append([]graphcache.EdgeKey[string](nil), e.OriginalKeys...),
+		OriginalKeys:        append(make([]graphcache.EdgeKey[string], 0, len(e.OriginalKeys)), e.OriginalKeys...),
 		Accepted:            graphcache.AcceptedDeletes(e.OriginalKeys, result),
-		Receipts:            make([]mutationreceipt.Receipt, len(e.Receipts)),
-	}
-	for i, receipt := range e.Receipts {
-		localEnvelope.Receipts[i] = receipt
-		localEnvelope.Receipts[i].Result = append([]byte(nil), receipt.Result...)
+		Receipts:            cloneMutationReceipts(e.Receipts),
 	}
 
 	if _, err := validateReceiptEdgeDeleteWALEnvelope(localEnvelope); err != nil {

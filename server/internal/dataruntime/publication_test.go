@@ -2156,6 +2156,120 @@ func TestPublishRemoteMutation_BoundsFutureStructureWithoutBlockingPredecessor(t
 	}
 }
 
+func TestPublishRemoteMutation_BoundsReceiptStructureThroughPromotion(t *testing.T) {
+	ctx := t.Context()
+	originConfig := certifiedReceiptOrdinaryAddConfig(t.TempDir())
+	origin, sender := openTarpReceiptTestRuntime(t, originConfig.Path, originConfig, true)
+	receiverConfig := certifiedReceiptOrdinaryAddConfig(t.TempDir())
+	receiverConfig.NodeID = hlc.NodeID{0x33}
+	seed, _ := openTarpReceiptTestRuntime(t, receiverConfig.Path, receiverConfig, true)
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receiver, target := openCertifiedReceiptGraph(t, receiverConfig)
+	target.frames = &certifiedReplicationFrames{maxBytes: 1 << 20}
+
+	for i := range 3 {
+		key := fmt.Sprintf("queue-%d", i+1)
+		result, err := sender.Public().PutVertices(ctx, &pb.PutVerticesRequest{
+			Vertices:       []*pb.Vertex{{Key: key, Value: &pb.Vertex_String_{String_: key}}},
+			ReceiptContext: publicReceiptContext(t, origin, 0x70+byte(i), 1),
+		})
+		if err != nil || !slices.Equal(result.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}) {
+			t.Fatalf("author Original %s = %v/%v", key, result, err)
+		}
+	}
+	var wire []*pb.Mutation
+	for _, entry := range mustRetainedPayloads(t, origin.log) {
+		mutation, err := entry.Op.(*vertexPutReceiptEnvelope).ReplicationMutation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire = append(wire, mutation)
+	}
+	if len(wire) != 3 {
+		t.Fatalf("original relay count = %d, want 3", len(wire))
+	}
+	second, err := decodeReceiptVertexPutMutation(wire[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	charge, err := pendingReceiptStructureBytes(second, maxPendingFutureStructure)
+	if err != nil || charge <= int64(proto.Size(wire[1])) {
+		t.Fatalf("fixture must distinguish retained structure and wire bytes: %d/%v", charge, err)
+	}
+	// Simulate other Origins owning the available pools without generating
+	// a dataset-sized test. No wire or mutation-count limit is under pressure.
+	futureOwners := int64(maxPendingFutureStructure) - charge
+	target.pendingFutureStructure = futureOwners
+	target.pendingDirectStructure = maxPendingDirectStructure
+	id := origin.NodeID()
+
+	for range 2 {
+		if err := target.ApplyMutation(ctx, wire[1]); err != nil {
+			t.Fatalf("admit an exact future Original and its duplicate: %v", err)
+		}
+	}
+	admitted := target.pendingMutations[id][2]
+	if admitted == nil || admitted.futureStructure != charge || target.pendingCount != 1 ||
+		target.pendingBytes != proto.Size(wire[1]) || target.pendingFutureStructure != maxPendingFutureStructure {
+		t.Fatal("future Original did not own its structure exactly once")
+	}
+	if err := target.ApplyMutation(ctx, wire[2]); connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		!errors.Is(err, protoschema.ErrRequestStructureLimit) {
+		t.Fatalf("future queue overflow = %v", err)
+	}
+	if target.pendingMutations[id][3] != nil || target.pendingCount != 1 ||
+		requireCommittedOriginSequence(t, target, id) != 0 || receiver.log.Len() != 0 {
+		t.Fatal("structural refusal changed the pending queue or published evidence")
+	}
+
+	stage := receiver.tarp.stage
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("test: refuse the promoted Receipt Original")}
+	receiver.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, out graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := stage(ctx, gen, snap, out, keys, writer); err != nil {
+			return err
+		}
+		if slices.Contains(keys.Vertices, keyspace.DataPrefix+"queue-2") {
+			return refused
+		}
+		return nil
+	}
+	err = target.ApplyMutation(ctx, wire[0])
+	receiver.tarp.stage = stage
+	if !errors.Is(err, refused) || requireCommittedOriginSequence(t, target, id) != 1 ||
+		receiver.log.Len() != 1 || target.pendingDirectFrontier != nil {
+		t.Fatalf("reserved predecessor did not publish before promoted refusal: %v", err)
+	}
+	retained, ok := admitted.localReceipt.(*vertexPutReceiptEnvelope)
+	if !ok || target.pendingMutations[id][2] != admitted || target.pendingFutureStructure != maxPendingFutureStructure {
+		t.Fatal("promotion lost the original structure charge or local WAL owner")
+	}
+	prior := admitted.receipt.(*vertexPutReceiptEnvelope)
+	if &retained.Original[0] != &prior.Original[0] || &retained.Receipts[0] != &prior.Receipts[0] {
+		t.Fatal("receiver WAL duplicated the already charged Original or Receipt")
+	}
+	want, err := encodeRelayRecord(retained, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.ApplyMutation(ctx, wire[1]); err != nil {
+		t.Fatalf("retry the admitted Original under unchanged pressure: %v", err)
+	}
+	entries := mustRetainedPayloads(t, receiver.log)
+	if len(entries) != 2 || requireCommittedOriginSequence(t, target, id) != 2 ||
+		target.pendingCount != 0 || target.pendingBytes != 0 || target.pendingFutureStructure != futureOwners ||
+		target.pendingDirectStructure != maxPendingDirectStructure || target.pendingDirectFrontier != nil {
+		t.Fatal("settlement did not release exactly the admitted queue work")
+	}
+	got, err := encodeRelayRecord(entries[1].Op, 0)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("exact receiver WAL changed on retry: %v", err)
+	}
+}
+
 func TestPublishRemoteMutation_BoundsDirectStructureThroughOriginalRepair(t *testing.T) {
 	ctx := t.Context()
 	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
