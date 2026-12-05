@@ -234,7 +234,7 @@ func TestNativeStagedGraphPublicationReopensAfterInterruptedRelease(t *testing.T
 		}()
 		gate := s.lockPublicationGate("test_native_interrupted_put", false)
 		defer gate.Unlock()
-		if err := s.admitOriginWrite(ctx, rt.NodeID(), 1); err != nil {
+		if err := s.admitOriginWrite(ctx, rt.NodeID(), 1, false); err != nil {
 			t.Fatal(err)
 		}
 		stamp = s.clock.Now()

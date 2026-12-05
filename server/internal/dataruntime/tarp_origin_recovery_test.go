@@ -9,7 +9,11 @@ import (
 	"sync"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
 func TestOriginRecoveryScratchReservesBeforeBuildAndRefundsAfterCleanup(t *testing.T) {
@@ -55,6 +59,99 @@ func TestOriginRecoveryScratchReservesBeforeBuildAndRefundsAfterCleanup(t *testi
 		if err := image.close(); err != nil || scratch.reserved.Load() != 0 {
 			t.Fatalf("confirmed cleanup retained scratch: %d/%v", scratch.reserved.Load(), err)
 		}
+	}
+}
+
+func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	state := &rt.tarp.recoveryOrigins
+	// One distinct committed Origin fills the otherwise production-shaped
+	// delta. A fresh local write will need to build a successor image.
+	state.delta = make([]OriginState, 0, 1)
+	peer := hlc.NodeID{2}
+	if err := executor.ApplyMutation(ctx, &pb.Mutation{
+		NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1,
+		Hlc: newHLC(rt.clock.Now().WallNs, peer),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "original"},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prior := rt.tarp.acknowledgedOrigins.Load()
+	base, db := state.base, rt.GraphStore()
+	revision, entries := db.CommittedRevision(), rt.log.Len()
+	checkPrior := func() {
+		t.Helper()
+		owned, seq, err := state.point(ctx, prior, peer)
+		if !owned || seq != 1 || err != nil {
+			t.Fatalf("independent Origin proof = %t/%d/%v", owned, seq, err)
+		}
+		if db.CommittedRevision() != revision || rt.log.Len() != entries ||
+			executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 ||
+			executor.receiptCommitFaulted || rt.tarp.acknowledgedOrigins.Load() != prior {
+			t.Fatal("failed preparation changed the selected operation cut")
+		}
+	}
+	const capacity = 32 << 20
+	budget := scratch.NewVolumeBudget(capacity)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	volume, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = volume.Close() }()
+	raw, err := volume.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := budget.ReserveConnection(ctx, raw, capacity, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Release()
+	request := &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "fresh"}}
+	public := executor.Public()
+	if _, err := public.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("fresh operation under full volume = %v", err)
+	}
+	checkPrior()
+	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) ||
+		state.base != base || len(state.delta) != 1 || state.rotationCleanup.image != nil {
+		t.Fatalf("refused Origin rotation changed ownership: %+v", got)
+	}
+	full.Release()
+
+	// Leave a named-retirement failure once. The replacement is equivalent
+	// and readable, while the unfinished old file's overlap is still charged.
+	blocked := t.TempDir()
+	child := filepath.Join(blocked, "child")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	base.path = blocked
+	if _, err := public.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("fresh operation with unfinished retirement = %v", err)
+	}
+	checkPrior()
+	if got := budget.Observe(); got.AccountedBytes == 0 || got.Refusals != 1 ||
+		state.base == base || len(state.delta) != 0 || state.rotationCleanup.image != base {
+		t.Fatalf("retirement did not hold its exact overlap charge: %+v", got)
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.PutVertex(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) ||
+		state.rotationCleanup.image != nil || db.CommittedRevision() != revision+1 ||
+		rt.log.Len() != entries+1 || requireCommittedOriginSequence(t, executor, rt.NodeID()) != 1 ||
+		requireCommittedOriginSequence(t, executor, peer) != 1 {
+		t.Fatalf("retry did not settle once and release the overlap: %+v", got)
 	}
 }
 

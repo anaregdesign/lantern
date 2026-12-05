@@ -160,7 +160,7 @@ func (s *Executor) commitReplicatedReceipt(
 	ts hlc.Timestamp,
 	pending *pendingMutation,
 ) (string, error) {
-	if err := s.admitOriginWrite(ctx, origin, seq-1); err != nil {
+	if err := s.admitOriginWrite(ctx, origin, seq-1, false); err != nil {
 		return "", err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
@@ -715,7 +715,7 @@ func (s *Executor) prepareLocalMutationLocked() error {
 		return connect.NewError(connect.CodeInternal, errors.New("mutation origin state is unavailable"))
 	}
 	localSeq := s.localOriginSequence()
-	if err := s.admitOriginWrite(context.Background(), origin, localSeq); err != nil {
+	if err := s.admitOriginWrite(context.Background(), origin, localSeq, true); err != nil {
 		return err
 	}
 	if localSeq == ^uint64(0) {
@@ -734,7 +734,7 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 		if !bytes.Equal(m.GetOrigin(), origin[:]) || m.GetSeq() == 0 {
 			return connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
 		}
-		if err := s.admitOriginWrite(ctx, origin, m.GetSeq()-1); err != nil {
+		if err := s.admitOriginWrite(ctx, origin, m.GetSeq()-1, false); err != nil {
 			return err
 		}
 		defer s.replicationCutMu.closeAdmittedOrigin()
@@ -1502,7 +1502,7 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 // The ordinary peer drain owns one admitted cut per operation. Later queued
 // entries begin only after the previous entry's ring and Origin release.
 func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
-	if err := s.admitOriginWrite(ctx, origin, seq-1); err != nil {
+	if err := s.admitOriginWrite(ctx, origin, seq-1, false); err != nil {
 		return err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()

@@ -11,6 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -57,7 +58,7 @@ func (r *tarpRelay) beginOriginWALAttempt(ctx context.Context) (*tarpOriginWALAt
 	return &tarpOriginWALAttempt{prior: prior}, nil
 }
 
-func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, previousSeq uint64) error {
+func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, previousSeq uint64, freshLocal bool) error {
 	if s.runtime == nil || s.runtime.tarp == nil {
 		return nil
 	}
@@ -84,7 +85,11 @@ func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, prev
 	relay := cut.relay
 	attempt := &tarpOriginWALAttempt{prior: cut, origin: origin, next: previousSeq + 1, previous: previous}
 	if relay.requiresOriginRecovery() {
-		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin); err != nil {
+		var volume *scratch.VolumeBudget
+		if freshLocal && s.publicationFaultCount == 0 {
+			volume = relay.db.VolumeBudget()
+		}
+		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin, volume); err != nil {
 			cut.close()
 			return originRecoveryReadError(err)
 		}
@@ -117,7 +122,7 @@ func (s *Executor) beginNativeOriginWALAttempt(ctx context.Context, op mutationl
 		id := hlc.NodeID(m.GetOrigin())
 		relay := attempt.prior.relay
 		if !attempt.recoveryReserved {
-			err = relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), attempt.prior.acknowledged, id)
+			err = relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), attempt.prior.acknowledged, id, nil)
 			if err != nil && relay.requiresOriginRecovery() {
 				attempt.close()
 				return nil, &mutationlog.DefiniteWALAbort{Cause: err}
