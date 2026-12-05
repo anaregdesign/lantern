@@ -125,12 +125,16 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		disjoint = s.canStageDisjointEdgeEndpointsLocked(endpoints)
 	}
 	receiptTopology := !graphOnly && settledHeaders
-	if overPending && !graphOnly && (!receiptTopology || !disjoint) {
+	if overPending && !graphOnly && !disjoint {
 		return nil, nil, nil
 	}
-	rollbackRefusal := !overPending && settledHeaders && (local || s.runtime.namespaceFormat == keyspace.Version)
-	if disjoint && graphOnly && s.runtime.namespaceFormat == keyspace.Version {
+	namespaced := s.runtime.namespaceFormat == keyspace.Version
+	rollbackRefusal := !overPending && settledHeaders && (local || namespaced)
+	if disjoint && namespaced {
 		rollbackRefusal = graph.StorageBoundTo(s.runtime.GraphStore())
+		if !graphOnly && !rollbackRefusal {
+			return nil, nil, connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)
+		}
 	}
 	s.receiptOriginCutMu.Lock()
 	publication := stagedPublication{service: s, originHeld: true}
@@ -142,14 +146,19 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var err error
 	var ordinaryRecovery bool
-	if overPending && receiptTopology {
-		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
-	} else if overPending {
+	switch {
+	case overPending && graphOnly:
 		stage, ordinaryRecovery, err = s.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, ts, admission, endpoints, disjoint)
-	} else {
+	case overPending && !rollbackRefusal:
+		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
+	default:
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}
 	if err != nil {
+		if overPending && receiptTopology && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||
+			errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints)) {
+			return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(errReceiptEdgeAddPreimage, err))
+		}
 		return nil, nil, writeError(err)
 	}
 	if stage == nil {

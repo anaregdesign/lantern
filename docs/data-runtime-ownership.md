@@ -98,12 +98,15 @@ On certified GraphOnly cuts, a fresh ordinary Add stages its Source and
 implicit endpoint edits against checked selected rows. The same publisher
 handles disjoint Adds while other Originals await repair. A definite refusal
 discards the stage without advancing Origin or relay. A peer retains only its
-unapplied sender delivery. An already applied renewal keeps its original
-expiry cut and row digest, and repair verifies the selected rows and
-preserves Source order and deadlines. Receipt-bearing peer Add shares the
-queue-owned original Edge, Contribution IDs and Receipt data with its receiver
-decision. The receiver retains its own accepted positions and detaches outward
-wire messages.
+unapplied sender delivery. The same rule applies to a staged ordinary Add on a
+certified namespaced Receipt cut, including a disjoint Add while an Original
+remains applied. Receipt peer admission still maintains its separate clock
+high-water; a refused Add does not advance Graph, Origin or relay. An already
+applied renewal keeps its original expiry cut and row digest, and repair
+verifies the selected rows and preserves Source order and deadlines.
+Receipt-bearing peer Add shares the queue-owned original Edge, Contribution
+IDs and Receipt data with its receiver decision. The receiver retains its own
+accepted positions and detaches outward wire messages.
 
 A disjoint ordinary Add can also revive an expired endpoint for a selected
 Edge. It retains a compact predecessor consisting of the selected Vertex
