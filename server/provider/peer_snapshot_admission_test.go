@@ -13,6 +13,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +34,11 @@ import (
 func startPrivateReplicationAdmissionWire(t *testing.T) (*nativeResumeWireFixture, *dataruntime.ServingRuntime) {
 	t.Helper()
 	peerConfig, _, _ := generatedPeerIdentityFixture(t, 1)
+	return startPrivateReplicationAdmissionWireWithConfig(t, peerConfig)
+}
+
+func startPrivateReplicationAdmissionWireWithConfig(t *testing.T, peerConfig PeerIdentityConfig) (*nativeResumeWireFixture, *dataruntime.ServingRuntime) {
+	t.Helper()
 	peer, closePeer, err := NewPeerIdentityRuntime(peerConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -342,6 +350,105 @@ func TestPrivatePeerStatusAdmissionBoundsDecodeAcrossConnections(t *testing.T) {
 		t.Fatalf("point PeerStatus lost the committed Origin: %v, %v", point, err)
 	}
 	checkWireError(malformed(), connect.CodeInvalidArgument)
+}
+
+func TestPrivateSubscribeRefundsIdleSlotsAfterSignedRejoin(t *testing.T) {
+	cfg, manifest, key := generatedPeerIdentityFixture(t, 2)
+	// Use the loopback workload certificate in OFF, where the signed roster
+	// can remove and rejoin this exact member without rebuilding the listener.
+	cfg.AuthMode, cfg.CurrentProfile = "off", ""
+	cfg.ExpectedDomain, cfg.ExpectedOperatorKey = peerauth.Domain{}, [32]byte{}
+	cfg.FixedMembers, cfg.SecurityGeneration = nil, [16]byte{}
+	manifest.Domain.AuthMode, manifest.Domain.CurrentProfile = "off", ""
+	manifest.Domain.SecurityGeneration, manifest.Domain.WriterPublicKey = [16]byte{}, [32]byte{}
+	all := manifest.Members
+	withoutSelf := slices.DeleteFunc(slices.Clone(all), func(member peerauth.Member) bool {
+		return member.Identity == cfg.SelfIdentity
+	})
+	write := func(members []peerauth.Member) {
+		t.Helper()
+		manifest.Members = members
+		raw, err := peerauth.SignManifest(manifest, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.ManifestFile, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(all)
+	wire, runtime := startPrivateReplicationAdmissionWireWithConfig(t, cfg)
+	advance := func(members []peerauth.Member) {
+		t.Helper()
+		manifest.Version++
+		write(members)
+		if err := wire.peer.ReloadMembership(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := wire.ctx
+	if _, err := runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "committed"}}); err != nil {
+		t.Fatal(err)
+	}
+	client := graphv1connect.NewLanternReplicationServiceClient(wire.httpClient(t, true), wire.url)
+	origin := runtime.NodeID()
+	open := func() (*connect.ServerStreamForClient[pb.SubscribeResponse], error) {
+		t.Helper()
+		request := connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: keyspace.Version, FromLocalSeq: 1})
+		request.Header().Set(peerauth.DomainHeader, wire.domain)
+		stream, err := client.Subscribe(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if !stream.Receive() {
+			err = stream.Err()
+			_ = stream.Close()
+			if err == nil {
+				t.Fatal("Subscribe closed without replaying the committed mutation")
+			}
+			return nil, err
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		if mutation := stream.Msg().GetMutation(); mutation.GetSeq() != 1 || !bytes.Equal(mutation.GetOrigin(), origin[:]) {
+			t.Fatalf("Subscribe replay = %v, want the committed Origin sequence 1", mutation)
+		}
+		return stream, nil
+	}
+	fill := func() []*connect.ServerStreamForClient[pb.SubscribeResponse] {
+		t.Helper()
+		streams := make([]*connect.ServerStreamForClient[pb.SubscribeResponse], 0, peerSubscribeStreamsPerMember)
+		for len(streams) < cap(streams) {
+			stream, err := open()
+			if err == nil {
+				streams = append(streams, stream)
+				continue
+			}
+			if connect.CodeOf(err) != connect.CodeResourceExhausted {
+				t.Fatal(err)
+			}
+			// The HTTP owner can finish releasing its slot after the
+			// client has observed the terminal response.
+			select {
+			case <-ctx.Done():
+				t.Fatalf("only %d ordinary Subscribe slots became available: %v", len(streams), err)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if _, err := open(); connect.CodeOf(err) != connect.CodeResourceExhausted ||
+			!strings.Contains(err.Error(), "private Subscribe stream capacity exhausted") {
+			t.Fatalf("additional ordinary Subscribe did not hit its member limit: %v", err)
+		}
+		return streams
+	}
+	old := fill()
+	advance(withoutSelf)
+	advance(all)
+	for _, stream := range old {
+		if stream.Receive() || stream.Err() == nil || ctx.Err() != nil {
+			t.Fatalf("old idle Subscribe did not terminate on signed rejoin: %v (client: %v)", stream.Err(), ctx.Err())
+		}
+	}
+	fill()
 }
 
 type stalledSnapshotResponse struct {
