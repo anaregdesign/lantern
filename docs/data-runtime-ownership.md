@@ -449,15 +449,17 @@ their allocations against that same workspace before allocating. The
 prepared position backing transfers to the overlay without a second copy;
 temporary backing is released from the live quote when it is no longer
 needed. Full disk base builds bound document projection and analysis together
-with the queued derived write batch. A flush releases the batch backing;
+with the queued derived write batch. Sorted posting input, term decoding and
+the reusable block (including overlapping backing during growth) share that
+budget with queued Deletes and Puts. A flush releases the batch backing;
 refusal releases the workspace without sealing or selecting the candidate.
 Incremental advance uses the same maintenance ceiling for live document
 preparation, the TTL overlay, the rewrite plan and queued writes. It drops
 the overlay and plan before sealing the batch. A refusal keeps the current
 footer and selector and leaves the accepted Graph suffix available for retry.
-This accounting does not establish a combined bound for source reads, all
-term and transient encoding scratch, Tarp Apply or overlapping physical
-generations.
+This accounting does not establish a combined bound for Graph source reads,
+individual row encoding, incremental term scratch, Tarp Apply or overlapping
+physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next

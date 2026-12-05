@@ -109,7 +109,11 @@ func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
 	thick := strings.Repeat("thick ", 62)
 	docs := make([]DiskDocument, diskPostingBlockDocs+4)
@@ -169,7 +173,11 @@ func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snap.Close()
+	defer func() {
+		if err := snap.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	for _, term := range []string{"alpha", "thick"} {
 		prefix := diskKey(2, diskPostingRow, uint8(ClassWord), term)
 		next, blocks := uint64(1), 0
