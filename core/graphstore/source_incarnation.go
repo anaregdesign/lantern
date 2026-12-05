@@ -1,0 +1,198 @@
+package graphstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/tarp"
+)
+
+// EdgeSourceSelection captures the selected local Source namespace and its
+// revision on a pinned cut. An absent Edge is also an exact selection.
+type EdgeSourceSelection struct {
+	db     *DB
+	pair   rowcodec.EdgeTuple
+	header selectedSourceHeader
+	found  bool
+}
+
+// Header returns the logical header witnessed by the Source selection.
+func (s EdgeSourceSelection) Header() (Edge, bool) { return s.header.edge, s.found }
+
+// SelectedEdgeSources captures an Edge without reading Sources. The caller
+// retains the read pin while using the selection for point or ordered reads.
+func (r *Rows[K, V]) SelectedEdgeSources(ctx context.Context, view *ReadView, key EdgeKey[K]) (EdgeSourceSelection, error) {
+	pair, err := r.edgeTuple(view.Generation, rowcodec.EdgeFamily, key)
+	if err != nil {
+		return EdgeSourceSelection{}, err
+	}
+	return readEdgeSourceSelection(ctx, view.db, view.Snapshot, pair)
+}
+
+// GetSelectedSource reads one identity from the Edge selected by the read pin.
+func (r *Rows[K, V]) GetSelectedSource(ctx context.Context, view *ReadView, key EdgeKey[K], id SourceID) (Source, bool, error) {
+	selection, err := r.SelectedEdgeSources(ctx, view, key)
+	if err != nil || !selection.found {
+		return Source{}, false, err
+	}
+	tuple, err := scopedSourceTuple(selection.pair, selection.header.incarnation, id)
+	if err != nil {
+		return Source{}, false, err
+	}
+	primary, err := tuple.PrimaryKey()
+	if err != nil {
+		return Source{}, false, err
+	}
+	value, err := view.Snapshot.GetContextWithAdmission(ctx, primary, func(n int64) error {
+		if n != sourceSize {
+			return fmt.Errorf("%w: invalid scoped Source size", ErrInvalidRow)
+		}
+		return nil
+	})
+	if errors.Is(err, tarp.ErrNotFound) {
+		return Source{}, false, nil
+	}
+	if err != nil {
+		return Source{}, false, err
+	}
+	source, err := id.decode(value)
+	return source, err == nil, err
+}
+
+func readEdgeSourceSelection(ctx context.Context, db *DB, snap *tarp.Snapshot, pair rowcodec.EdgeTuple) (EdgeSourceSelection, error) {
+	physical, err := rowcodec.EncodeEdgeKey(pair)
+	if err != nil {
+		return EdgeSourceSelection{}, err
+	}
+	selection := EdgeSourceSelection{db: db, pair: pair}
+	value, err := snap.GetContext(ctx, physical)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return selection, nil
+	}
+	if err != nil {
+		return EdgeSourceSelection{}, err
+	}
+	selection.header, err = decodeScopedEdge(value)
+	selection.found = err == nil
+	return selection, err
+}
+
+type activeSourceWriter interface {
+	Writer
+	sourceWriteCut() (*DB, *tarp.Snapshot, uint64)
+}
+
+func (b *boundedUpdate) sourceWriteCut() (*DB, *tarp.Snapshot, uint64) {
+	return b.db, b.snapshot, b.generation
+}
+
+func (p *rowUpdate) sourceWriteCut() (*DB, *tarp.Snapshot, uint64) {
+	return p.db, p.snapshot, p.generation
+}
+
+// EdgeSourceEdits lends one exact Source incarnation for the current writer
+// callback. SourceID retains its logical meaning within that incarnation.
+type EdgeSourceEdits struct {
+	writer      Writer
+	pair        rowcodec.EdgeTuple
+	incarnation uint64
+}
+
+// Replace writes the exact primary and derived order change within this scope.
+func (b *EdgeSourceEdits) Replace(id SourceID, before, after *Source) error {
+	if b.writer == nil {
+		return fmt.Errorf("%w: Source write scope released", ErrInvalidRow)
+	}
+	tuple, err := scopedSourceTuple(b.pair, b.incarnation, id)
+	if err != nil {
+		return err
+	}
+	primary, err := tuple.PrimaryKey()
+	if err != nil {
+		return err
+	}
+	return replaceSourceRow(b.writer, tuple.Kind, primary, tuple.OrderKey, before, after)
+}
+
+func scopedSourceTuple(pair rowcodec.EdgeTuple, incarnation uint64, id SourceID) (rowcodec.ScopedSourceTuple, error) {
+	kind, identity, err := id.diskIdentity()
+	return rowcodec.ScopedSourceTuple{Edge: pair, Incarnation: incarnation, Kind: kind, Identity: identity}, err
+}
+
+// StageEdgeSources binds the Source edits to the physical writer preimage.
+// The nil expected value accepts this writer cut, while a prior selection
+// must still describe the same database, generation, Edge and Source revision.
+// A nil after removes the Edge header after the caller stages Source removal.
+func (r *Rows[K, V]) StageEdgeSources(ctx context.Context, writer Writer, key EdgeKey[K], expected *EdgeSourceSelection, after *Edge, edit func(*EdgeSourceEdits) error) error {
+	owner, ok := writer.(activeSourceWriter)
+	if !ok {
+		return fmt.Errorf("%w: Source changes require an active graph writer", ErrInvalidRow)
+	}
+	db, snap, generation := owner.sourceWriteCut()
+	if db == nil || snap == nil {
+		return fmt.Errorf("%w: Source writer has no selected cut", ErrInvalidRow)
+	}
+	pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
+	if err != nil {
+		return err
+	}
+	selected, err := readEdgeSourceSelection(ctx, db, snap, pair)
+	if err != nil {
+		return err
+	}
+	if expected != nil && selected != *expected {
+		return ErrGenerationChanged
+	}
+	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	if err != nil {
+		return err
+	}
+	if head.active != generation || head.revision == math.MaxUint64 {
+		return ErrGenerationChanged
+	}
+	incarnation, revision := selected.header.incarnation, head.revision+1
+	if selected.found && selected.header.revision > head.revision {
+		return fmt.Errorf("%w: Source revision is ahead of the writer cut", ErrInvalidRow)
+	}
+	if !selected.found {
+		if after == nil {
+			return fmt.Errorf("%w: Source deletion has no selected Edge", ErrInvalidRow)
+		}
+		incarnation = revision
+	}
+	return r.stageEdgeSourceRows(writer, key, pair, incarnation, revision, after, edit)
+}
+
+// StageFreshGenerationEdgeSources builds a bucket in a hidden generation's
+// own namespace. The generation must contain no other incarnation for it.
+func (r *Rows[K, V]) StageFreshGenerationEdgeSources(writer *GenerationBatch, key EdgeKey[K], edge Edge, edit func(*EdgeSourceEdits) error) error {
+	pair, err := r.edgeTuple(writer.ID(), rowcodec.EdgeFamily, key)
+	if err != nil {
+		return err
+	}
+	return r.stageEdgeSourceRows(writer, key, pair, 1, 1, &edge, edit)
+}
+
+func (r *Rows[K, V]) stageEdgeSourceRows(writer Writer, key EdgeKey[K], pair rowcodec.EdgeTuple, incarnation, revision uint64, after *Edge, edit func(*EdgeSourceEdits) error) error {
+	stage := EdgeSourceEdits{writer: writer, pair: pair, incarnation: incarnation}
+	defer func() { stage.writer = nil }()
+	if edit != nil {
+		if err := edit(&stage); err != nil {
+			return err
+		}
+	}
+	generation := pair.Header.Generation
+	if after == nil {
+		return r.DeleteEdge(writer, generation, key)
+	}
+	primary, incoming, err := r.edgeKeys(generation, key)
+	if err != nil {
+		return err
+	}
+	writer.Put(primary, encodeScopedEdge(selectedSourceHeader{edge: *after, incarnation: incarnation, revision: revision}))
+	writer.Put(incoming, nil)
+	return nil
+}

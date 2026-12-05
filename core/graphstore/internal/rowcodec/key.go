@@ -53,6 +53,15 @@ type SourceTuple struct {
 	Identity [24]byte
 }
 
+// ScopedSourceTuple identifies a Source inside the incarnation selected by
+// its Edge header. Non-Source families retain their original identity tuple.
+type ScopedSourceTuple struct {
+	Edge        EdgeTuple
+	Incarnation uint64
+	Kind        byte
+	Identity    [24]byte
+}
+
 const (
 	ResetSource byte = iota
 	LocalSource
@@ -60,10 +69,11 @@ const (
 )
 
 var (
-	HeaderCodec      = orderedTuple[Header]()
-	VertexTupleCodec = orderedTuple[VertexTuple]()
-	EdgeTupleCodec   = orderedTuple[EdgeTuple]()
-	SourceTupleCodec = orderedTuple[SourceTuple]()
+	HeaderCodec            = orderedTuple[Header]()
+	VertexTupleCodec       = orderedTuple[VertexTuple]()
+	EdgeTupleCodec         = orderedTuple[EdgeTuple]()
+	SourceTupleCodec       = orderedTuple[SourceTuple]()
+	ScopedSourceTupleCodec = orderedTuple[ScopedSourceTuple]()
 )
 
 func orderedTuple[K any]() tarp.Codec[K] {

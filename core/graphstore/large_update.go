@@ -102,7 +102,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err != nil {
 		return err
 	}
-	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap}
+	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap, db: db}
 	var charge rowRunCharge
 	if scratchBytes != 0 {
 		batch.charge = &charge
@@ -180,6 +180,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	batch.topology = topology.Changes{}
 	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
 	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
+	plan.db, plan.snapshot = db, snap
 	if scratchBytes != 0 {
 		// This writer gate covers every user of rowRunFiles. One lease
 		// covers the primary sorter, both derived sorters and merge overlap.
@@ -432,6 +433,7 @@ func canReplaceStagedLimit(err error) bool {
 // Ordinary requests write directly into Tarp's owned batch arena. Only
 // oversized requests need a sorted plan for staged publication.
 type boundedUpdate struct {
+	db         *DB
 	generation uint64
 	batch      tarp.WriteBatch
 	sizer      tarp.WriteBatchSizer
@@ -593,6 +595,8 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 }
 
 type rowUpdate struct {
+	db                *DB
+	snapshot          *tarp.Snapshot
 	sorter            *rowrun.Sorter
 	workspace         *rowrun.Workspace
 	byteLease         *rowrun.ByteLease

@@ -216,15 +216,19 @@ func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id Sour
 }
 
 func replaceSource(b Writer, tuple rowcodec.SourceTuple, before, after *Source) error {
-	if after != nil && after.DerivedAggregate && tuple.Kind != rowcodec.ResetSource {
-		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
-	}
 	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
 	if err != nil {
 		return err
 	}
+	return replaceSourceRow(b, tuple.Kind, primary, tuple.OrderKey, before, after)
+}
+
+func replaceSourceRow(b Writer, kind byte, primary []byte, orderKey func(hlc.Timestamp) ([]byte, error), before, after *Source) error {
+	if after != nil && after.DerivedAggregate && kind != rowcodec.ResetSource {
+		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
+	}
 	if before != nil && (after == nil || before.HLC != after.HLC) {
-		oldOrder, err := tuple.OrderKey(before.HLC)
+		oldOrder, err := orderKey(before.HLC)
 		if err != nil {
 			return err
 		}
@@ -238,7 +242,7 @@ func replaceSource(b Writer, tuple rowcodec.SourceTuple, before, after *Source) 
 	if before != nil && before.HLC == after.HLC {
 		return nil
 	}
-	order, err := tuple.OrderKey(after.HLC)
+	order, err := orderKey(after.HLC)
 	if err != nil {
 		return err
 	}
