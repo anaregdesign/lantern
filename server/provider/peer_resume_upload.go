@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	// Retain two complete portable windows, for Pump and AntiEntropy.
+	// Two decoders can receive uploads concurrently across all members.
 	peerResumeUploadSlots = 2
+	// A member can run a Pump and an AntiEntropy subscription concurrently.
+	peerResumeStreamsPerMember = 2
 	// Match the bounded write window in snapshotorigin.
 	peerResumeMaxFrame = 64 << 10
 	// A valid legacy Subscribe map entry takes at least 38 Protobuf bytes:
@@ -39,7 +41,7 @@ type peerResumeUploadHandler struct {
 	errorWriter *connect.ErrorWriter
 	uploads     chan struct{}
 	limits      dataruntime.ResumeUploadLimits
-	scratch     peerResumeScratch
+	capacity    peerResumeCapacity
 	consume     peerResumeConsumer
 }
 
@@ -49,8 +51,7 @@ type peerResumeRequestKey struct{}
 // A live stream does not hold a decoder slot after the upload half-close.
 type peerResumeRequest struct {
 	transport      *http.ResponseController
-	member         [16]byte
-	scratch        *peerResumeScratch
+	capacity       *peerResumeCapacity
 	releaseDecoder func()
 	hasScratch     bool
 }
@@ -59,7 +60,7 @@ func (s *peerResumeRequest) reserveScratch(bytes uint64) func() {
 	if s.hasScratch {
 		return nil
 	}
-	release := s.scratch.reserve(s.member, bytes)
+	release := s.capacity.reserveScratch(bytes)
 	if release == nil {
 		return nil
 	}
@@ -77,33 +78,45 @@ func (s *peerResumeRequest) finishDecode() {
 	}
 }
 
-// Up to two retained cursors per certified member cover Pump and AntiEntropy.
-// The exported membership cap also covers dynamic OFF cohorts.
-type peerResumeScratch struct {
-	mu        sync.Mutex
-	perMember map[[16]byte]int
-	count     int
-	maxSlots  int
-	remaining uint64
+// Stream credit covers the HTTP handler and its follower through return.
+// Scratch credit can be returned as soon as the exact frontier is no longer needed.
+type peerResumeCapacity struct {
+	mu               sync.Mutex
+	streamsPerMember map[[16]byte]int
+	streams          int
+	maxStreams       int
+	scratchRemaining uint64
 }
 
-func (s *peerResumeScratch) reserve(member [16]byte, size uint64) func() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.count == s.maxSlots || s.perMember[member] == 2 || size > s.remaining {
+func (c *peerResumeCapacity) reserveStream(member [16]byte) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.streams == c.maxStreams || c.streamsPerMember[member] == peerResumeStreamsPerMember {
 		return nil
 	}
-	s.count++
-	s.perMember[member]++
-	s.remaining -= size
+	c.streams++
+	c.streamsPerMember[member]++
 	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.count--
-		if s.perMember[member]--; s.perMember[member] == 0 {
-			delete(s.perMember, member)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.streams--
+		if c.streamsPerMember[member]--; c.streamsPerMember[member] == 0 {
+			delete(c.streamsPerMember, member)
 		}
-		s.remaining += size
+	}
+}
+
+func (c *peerResumeCapacity) reserveScratch(size uint64) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if size > c.scratchRemaining {
+		return nil
+	}
+	c.scratchRemaining -= size
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.scratchRemaining += size
 	}
 }
 
@@ -116,15 +129,18 @@ func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipt
 		return h
 	}
 	h.uploads = make(chan struct{}, peerResumeUploadSlots)
+	// Dynamically approved members share the same signed membership ceiling.
 	if fixedMembers <= 0 {
 		fixedMembers = peerauth.MaxMembers
 	}
-	maxSlots := 2 * fixedMembers
+	maxStreams := peerResumeStreamsPerMember * fixedMembers
 	maxScratch := uint64(math.MaxUint64)
-	if scratchBytes <= maxScratch/uint64(maxSlots) {
-		maxScratch = scratchBytes * uint64(maxSlots)
+	if scratchBytes <= maxScratch/uint64(maxStreams) {
+		maxScratch = scratchBytes * uint64(maxStreams)
 	}
-	h.scratch = peerResumeScratch{perMember: make(map[[16]byte]int), maxSlots: maxSlots, remaining: maxScratch}
+	h.capacity = peerResumeCapacity{
+		streamsPerMember: make(map[[16]byte]int), maxStreams: maxStreams, scratchRemaining: maxScratch,
+	}
 	h.limits = dataruntime.ResumeUploadLimits{
 		NamespaceFormat: namespace, ScratchDirectory: dir,
 		RequireReceiptEnvelopes: receipts, MaxChunkBytes: frameBytes, MaxScratchBytes: scratchBytes,
@@ -216,9 +232,16 @@ func (h *peerResumeUploadHandler) ServeHTTP(w http.ResponseWriter, req *http.Req
 		return
 	}
 	credit := &peerResumeRequest{
-		transport: transport, member: admission.Member().ID, scratch: &h.scratch,
+		transport: transport, capacity: &h.capacity,
 		releaseDecoder: func() { <-h.uploads },
 	}
+	releaseStream := h.capacity.reserveStream(admission.Member().ID)
+	if releaseStream == nil {
+		credit.finishDecode()
+		reject(connect.NewError(connect.CodeResourceExhausted, errors.New("native Resume stream capacity exhausted")))
+		return
+	}
+	defer releaseStream()
 	defer credit.finishDecode()
 	ctx = context.WithValue(ctx, peerResumeRequestKey{}, credit)
 	h.native.ServeHTTP(w, req.WithContext(ctx))
