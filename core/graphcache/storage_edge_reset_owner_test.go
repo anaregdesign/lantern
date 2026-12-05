@@ -41,7 +41,7 @@ func TestStoredEdgeResetSourcePruneAdvancesUnchangedHeaderOnce(t *testing.T) {
 		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			return graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
 				effect := storedEdgeResetEffect{header: header, replacement: reset, dropThrough: header.HLC, pruneThrough: at}
-				return stageStoredEdgeResetRows(ctx, rows, view, w, key, header, reset, effect)
+				return stageStoredEdgeResetRows(ctx, rows, view, w, key, header, reset, effect, nil)
 			})
 		}); err != nil {
 			t.Fatal(err)

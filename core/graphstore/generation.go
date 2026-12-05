@@ -569,7 +569,7 @@ func (db *DB) StartMaintenanceWithApplicationTurn(turn func(context.Context)) {
 	db.reclaimDone = make(chan struct{})
 	sample := db.layoutSample()
 	go db.reclaimLoop(ctx, sample, turn)
-	if db.head.allocated > 1 {
+	if db.head.allocated > 1 || db.head.sourceRetirement != 0 {
 		db.requestReclamation()
 	}
 }

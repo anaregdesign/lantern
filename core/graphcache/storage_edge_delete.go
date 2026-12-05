@@ -156,7 +156,11 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 					return !floorFree && !wholeBucket && id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
 				}
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
-				removal, err := c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
+				planRemoval := c.storage.rows.PlanSourceRemoval
+				if len(keys) == 1 && edit.unprojected {
+					planRemoval = c.storage.rows.PlanSourceRemovalWithRetirement
+				}
+				removal, err := planRemoval(ctx, view, physical, before.header, after, now, keep)
 				if err != nil {
 					return err
 				}

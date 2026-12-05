@@ -224,7 +224,7 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 		if local && !owner.before.state().hasEdgeCausalIdentity() {
 			growth++
 		}
-		plan, err := slots.finish(ctx, view, key)
+		plan, err := slots.finish(ctx, view, key, len(items) == 1 && !disjoint)
 		if err != nil {
 			return nil, nil, c.onlineStorageError(ctx, err)
 		}
@@ -316,12 +316,17 @@ func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.R
 	return ctx.Err()
 }
 
-func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) (plannedStoredEdgeReset[S, T], error) {
+func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], retireFullScope bool) (plannedStoredEdgeReset[S, T], error) {
 	owner := s.owner
 	owner.effect.header = owner.after.header
 	owner.effect.replacement = owner.after.reset
 	owner.effect.requiresSurvivingSource = owner.after.present && !owner.after.reset.present
 	owner.effect.removeHeader = !owner.after.present
+	if retireFullScope && owner.unprojected && owner.store.settledEdgeHeaderLineage != 0 {
+		if err := owner.prepareFullRetirement(ctx, view); err != nil {
+			return plannedStoredEdgeReset[S, T]{}, err
+		}
+	}
 	reader := &pendingStoredEdgeReader[S, T]{
 		base:       &storedEdgeReader[S, T]{store: owner.store, key: owner.key},
 		generation: view.Generation, lineage: view.Lineage(), revision: view.Revision,
@@ -329,7 +334,10 @@ func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.
 		reset: owner, resetPending: true, reelideAfterAck: owner.reelideAfterAck,
 	}
 	var summary graph.EdgeSummary
-	if owner.after.present {
+	if owner.after.present && owner.retirement != nil {
+		replacement := owner.after.reset.row
+		summary.AddSource(replacement.Weight, replacement.Expiration, false)
+	} else if owner.after.present {
 		err := reader.walkReset(ctx, view, owner.before.header, owner.before.present, func(id graphstore.SourceID, source graphstore.Source) error {
 			summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))
 			return nil
