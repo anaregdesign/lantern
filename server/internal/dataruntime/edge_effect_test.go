@@ -5767,6 +5767,10 @@ func TestSparseGraphFirstProtectedAddRefusalAndOriginalRepair(t *testing.T) {
 					t.Fatalf("unselected Source changed applied weight: %g/%t", weight, found)
 				}
 				if tc.outcome == tarp.Unknown {
+					if pending == nil || !proto.Equal(pending.mutation, operation) || pending.directStructure == 0 ||
+						service.pendingDirectStructure != pending.directStructure || service.pendingDirectFrontier != nil {
+						t.Fatalf("ambiguous publish released or changed its charged original: %+v", pending)
+					}
 					return
 				}
 			} else {

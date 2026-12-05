@@ -2121,12 +2121,7 @@ func TestPublishRemoteMutation_BoundsFutureStructureWithoutBlockingPredecessor(t
 	svc.namespaceFormat = keyspace.Version
 	svc.frames = &certifiedReplicationFrames{maxBytes: 16 << 20}
 	origin := bytes16("structural owner")
-	entries := make([]*pb.ReplicatedPutVertex, 10_000)
-	for index := range entries {
-		entries[index] = &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{
-			Live: &pb.Vertex{Key: fmt.Sprintf("%s%04x", keyspace.DataPrefix, index)},
-		}}
-	}
+	entries := densePeerVertexEntries(keyspace.DataPrefix)
 	mutation := func(seq uint64) *pb.Mutation {
 		return &pb.Mutation{
 			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: seq, Hlc: newHLC(int64(seq), origin),
@@ -2159,6 +2154,97 @@ func TestPublishRemoteMutation_BoundsFutureStructureWithoutBlockingPredecessor(t
 		t.Fatalf("drain = seq %d, entries %d, wire %d, structure %d",
 			svc.LocalSeq(origin), svc.pendingCount, svc.pendingBytes, svc.pendingFutureStructure)
 	}
+}
+
+func TestPublishRemoteMutation_BoundsDirectStructureThroughOriginalRepair(t *testing.T) {
+	ctx := t.Context()
+	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	s := rt.Executor()
+	s.frames = &certifiedReplicationFrames{maxBytes: 16 << 20}
+	ids := [...]hlc.NodeID{{2}, {3}, {4}}
+	var mutations [len(ids)]*pb.Mutation
+	for index, id := range ids {
+		entries := densePeerVertexEntries(fmt.Sprintf("%speer-%d-", keyspace.DataPrefix, index))
+		mutations[index] = &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: id[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, id),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}}},
+		}
+	}
+	key := func(index int) string {
+		return mutations[index].GetOp().GetReplicatedPutVertices().GetEntries()[0].GetLive().GetKey()
+	}
+	rejection := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse pre-commit WAL")}
+	write := rt.tarp.stage
+	t.Cleanup(func() { rt.tarp.stage = write })
+	reject := [len(ids)]bool{true, true, true}
+	var attempts [len(ids)]int
+	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		scope graphcache.StorageKeys[string], owner graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := write(ctx, gen, snap, batch, scope, owner); err != nil {
+			return err
+		}
+		for index := range ids {
+			if slices.Contains(scope.Vertices, key(index)) {
+				attempts[index]++
+				if reject[index] {
+					return rejection
+				}
+			}
+		}
+		return nil
+	}
+	for index := range 2 {
+		if err := s.ApplyMutation(ctx, mutations[index]); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, rejection) {
+			t.Fatalf("WAL refusal for disjoint Original %d = %v", index, err)
+		}
+		pending := s.pendingMutations[ids[index]][1]
+		if pending == nil || !pending.applied || !pending.faulted || pending.walOp == nil ||
+			!proto.Equal(pending.mutation, mutations[index]) || pending.directFrontier != (index == 1) {
+			t.Fatalf("Original %d lost its exact ownership: %+v", index, pending)
+		}
+	}
+	regular, frontier := s.pendingDirectStructure, s.pendingDirectFrontier
+	if regular <= maxPendingDirectStructure/2 || regular > maxPendingDirectStructure ||
+		frontier != s.pendingMutations[ids[1]][1] || frontier.directStructure <= maxPendingDirectStructure-regular ||
+		s.pendingCount != 2 || s.pendingFutureStructure != 0 {
+		t.Fatalf("direct accounting = regular %d, frontier %+v, pending %d", regular, frontier, s.pendingCount)
+	}
+	revision := rt.GraphStore().CommittedRevision()
+	if err := s.ApplyMutation(ctx, mutations[2]); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, protoschema.ErrRequestStructureLimit) {
+		t.Fatalf("fresh contiguous peer at structural capacity = %v", err)
+	}
+	if _, exists := rt.graph.GetVertex(key(2)); exists || attempts[2] != 0 || rt.GraphStore().CommittedRevision() != revision ||
+		s.pendingCount != 2 || s.pendingDirectStructure != regular || s.pendingDirectFrontier != frontier ||
+		s.pendingMutations[ids[2]] != nil || s.publicationFaultCount != 2 {
+		t.Fatal("structural refusal touched a new scope or changed the existing Originals")
+	}
+	reject[1] = false
+	if err := s.ApplyMutation(ctx, mutations[1]); err != nil || s.pendingDirectFrontier != nil ||
+		s.pendingDirectStructure != regular || requireCommittedOriginSequence(t, s, ids[1]) != 1 {
+		t.Fatalf("exact frontier repair did not release its structure: %v", err)
+	}
+	reject[2] = false
+	if err := s.ApplyMutation(ctx, mutations[2]); err != nil || attempts[2] == 0 ||
+		s.pendingDirectFrontier != nil || s.pendingDirectStructure != regular || requireCommittedOriginSequence(t, s, ids[2]) != 1 {
+		t.Fatalf("new peer did not use the released frontier: %v", err)
+	}
+	reject[0] = false
+	if err := s.ApplyMutation(ctx, mutations[0]); err != nil || s.pendingDirectStructure != 0 ||
+		s.pendingDirectFrontier != nil || s.pendingCount != 0 || s.pendingBytes != 0 ||
+		s.publicationFaultCount != 0 || requireCommittedOriginSequence(t, s, ids[0]) != 1 {
+		t.Fatalf("exact regular repair did not release its structure: %v", err)
+	}
+}
+
+func densePeerVertexEntries(prefix string) []*pb.ReplicatedPutVertex {
+	entries := make([]*pb.ReplicatedPutVertex, 10_000)
+	for index := range entries {
+		entries[index] = &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{
+			Live: &pb.Vertex{Key: fmt.Sprintf("%s%04x", prefix, index)},
+		}}
+	}
+	return entries
 }
 
 func TestColdEdgePutRepairDefersOverlappingPeerAdd(t *testing.T) {

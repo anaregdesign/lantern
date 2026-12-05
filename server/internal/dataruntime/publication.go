@@ -33,6 +33,7 @@ const (
 	maxPendingMutations       = 4096
 	maxPendingBytes           = 32 << 20
 	maxPendingFutureStructure = 32 << 20
+	maxPendingDirectStructure = 32 << 20
 	maxPendingSeqGap          = 4096
 )
 
@@ -75,7 +76,9 @@ type pendingMutation struct {
 	vertexApproval  *localVertexWALApproval
 	originProof     *pendingOriginProof
 	size            int
-	futureStructure int  // held through promotion and any Original repair
+	futureStructure int64 // held through promotion and any Original repair
+	directStructure int64
+	directFrontier  bool
 	applied         bool // graph committed; retry the log append without applying twice
 	faulted         bool // relay WAL failed after graph apply; all CDC streams are gapped
 	released        bool // the Origin and relay have both published
@@ -84,6 +87,35 @@ type pendingMutation struct {
 
 type receiptMutationEnvelope interface {
 	GraphMutation() *pb.Mutation
+}
+
+func (s *Executor) preparePendingGraphStructure(m *pb.Mutation, pending *pendingMutation, future bool) error {
+	if future {
+		charge, err := protoschema.RetainedMessageStructureBytes(m, maxPendingFutureStructure-s.pendingFutureStructure)
+		pending.futureStructure = charge
+		return err
+	}
+	regular := maxPendingDirectStructure - s.pendingDirectStructure
+	limit := regular
+	if s.pendingDirectFrontier == nil {
+		// Keep one frontier available for a legal dense predecessor. The
+		// byte check bounds size by maxPendingBytes. The certified schema
+		// uses at most one retained structural node per encoded byte plus
+		// the root, including nil message slots. Reuse the wire envelope.
+		encoded := uint64(pending.size)
+		var certified bool
+		limit, certified = protoschema.CheckedBinaryDecodeCharge(m, encoded, encoded+1)
+		if !certified {
+			return protoschema.ErrUncertifiedRequestSchema
+		}
+	}
+	charge, err := protoschema.RetainedMessageStructureBytes(m, limit)
+	if err != nil {
+		return err
+	}
+	pending.directStructure = charge
+	pending.directFrontier = charge > regular
+	return nil
 }
 
 func (s *Executor) validateReplicatedReceiptEnvelope(envelope receiptMutationEnvelope) error {
@@ -1348,11 +1380,8 @@ func (s *Executor) publishRemoteMutation(
 		}
 		pending := &pendingMutation{receipt: receipt, size: size}
 		if receipt == nil {
-			if future {
-				pending.futureStructure, err = protoschema.RetainedMessageStructureBytes(m, maxPendingFutureStructure-s.pendingFutureStructure)
-				if err != nil {
-					return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation structure: %w", err))
-				}
+			if err := s.preparePendingGraphStructure(m, pending, future); err != nil {
+				return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation structure: %w", err))
 			}
 			pending.mutation = cloneQueuedMutation(m)
 		} else {
@@ -1375,6 +1404,11 @@ func (s *Executor) publishRemoteMutation(
 		s.pendingCount++
 		s.pendingBytes += size
 		s.pendingFutureStructure += pending.futureStructure
+		if pending.directFrontier {
+			s.pendingDirectFrontier = pending
+		} else {
+			s.pendingDirectStructure += pending.directStructure
+		}
 	}
 	result.released, err = s.drainRemoteOriginFrom(ctx, origin, committed)
 	return result, err
@@ -1655,6 +1689,11 @@ func (s *Executor) dropPending(origin hlc.NodeID, seq uint64) {
 		s.pendingCount--
 		s.pendingBytes -= pending.size
 		s.pendingFutureStructure -= pending.futureStructure
+		if s.pendingDirectFrontier == pending {
+			s.pendingDirectFrontier = nil
+		} else {
+			s.pendingDirectStructure -= pending.directStructure
+		}
 		s.clearPublicationFault(pending)
 	}
 	if len(queue) == 0 {

@@ -41,14 +41,17 @@ func TestRetainedMessageStructureBytes(t *testing.T) {
 	message := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{nil, {
 		Key: "key", Value: &pb.Vertex_Timestamp{Timestamp: &timestamppb.Timestamp{Seconds: 1}},
 	}}}
-	// Account for the request, list field, two slots, two Vertex messages,
+	// Account for the request, two slots, two Vertex messages,
 	// key field, timestamp field, timestamp message and its seconds field.
-	const wish = 10 * decodeNodeBytes
+	const wish = 9 * decodeNodeBytes
 	if charge, err := RetainedMessageStructureBytes(message, wish); charge != wish || err != nil {
 		t.Fatalf("retained structure = %d/%v, want %d", charge, err, wish)
 	}
 	if charge, err := RetainedMessageStructureBytes(message, wish-1); charge != 0 || err != ErrRequestStructureLimit {
 		t.Fatalf("insufficient structural allowance = %d/%v", charge, err)
+	}
+	if charge, err := RetainedMessageStructureBytes(message, int64(proto.Size(message)+1)*decodeNodeBytes); charge != wish || err != nil {
+		t.Fatalf("wire bound did not admit the same retained structure: %d/%v", charge, err)
 	}
 	if _, err := RetainedMessageStructureBytes(&pb.SubscribeResponse{}, wish); err != ErrUncertifiedRequestSchema {
 		t.Fatalf("identity map schema was certified for retention: %v", err)

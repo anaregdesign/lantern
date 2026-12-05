@@ -112,7 +112,9 @@ type Executor struct {
 	pendingGraphOwners     map[hlc.NodeID]*pendingMutation // proved peer graph-first faults only
 	pendingCount           int
 	pendingBytes           int
-	pendingFutureStructure int
+	pendingFutureStructure int64
+	pendingDirectStructure int64
+	pendingDirectFrontier  *pendingMutation
 	// One failed local graph-first mutation is kept for append-only repair
 	// before any later local write can claim its origin seq.
 	pendingLocalMutation *pendingMutation
