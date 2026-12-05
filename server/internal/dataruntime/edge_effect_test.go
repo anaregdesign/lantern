@@ -7833,24 +7833,24 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 					}}},
 				}
 				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("hold the original owner")}
-				refuse := func(m *pb.Mutation) {
+				holdOriginal := func(m *pb.Mutation) {
 					t.Helper()
 					stage := rt.tarp.stage
+					defer func() { rt.tarp.stage = stage }()
 					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 						if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
 							return err
 						}
 						return refusal
 					}
-					err := service.ApplyMutation(ctx, m)
-					rt.tarp.stage = stage
+					err := retainPeerGraphOriginalForTest(t, service, m)
 					origin := hlcFromProto(m.GetHlc()).NodeID
 					pending := service.pendingMutations[origin][1]
 					if !errors.Is(err, refusal) || pending == nil || !pending.applied || requireCommittedOriginSequence(t, service, origin) != 0 {
 						t.Fatalf("failed to retain original %x: %v", origin, err)
 					}
 				}
-				refuse(reset)
+				holdOriginal(reset)
 				pending := service.pendingMutations[resetOrigin][1]
 				if len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || rt.graph.EdgeCount() != 0 {
 					t.Fatal("terminal Put did not retain a detached Reset owner")
@@ -7874,7 +7874,7 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 					}}},
 				}
 				if resetFirst {
-					refuse(add)
+					holdOriginal(add)
 					acknowledge(reset)
 					if requireCommittedOriginSequence(t, service, addOrigin) != 0 {
 						t.Fatal("Reset acknowledgement crossed the pending Add")
