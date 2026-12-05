@@ -555,6 +555,16 @@ candidate key stays charged alongside live cursors, positions and rank
 backing until it is dropped or transferred to the rank window. Ranking
 does not retain the encoded document version.
 
+Native public disk Search continuations reserve detached page backing
+before copying hits or promoting the cursor session, for both key/score
+(including the default) and full-Vertex projection. A refused reservation
+leaves the same cursor position available for retry. The existing response
+owner holds the detached backing together with encoding credit through
+handler return: the public Data reservation in OFF and `CurrentOutput` in
+OIDC. Fresh queries keep their existing ranking and projection budgets.
+Paging acquires no additional Graph or Search index pin, and the policy and
+authority checks still apply to the outgoing page.
+
 Native status inspects the committed Search cut with a bounded workspace
 in both OFF and OIDC. It releases that work with `Finish(0)` before encoding
 the fixed-shape counters. A work refusal reports an incomplete view without
