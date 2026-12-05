@@ -30,10 +30,6 @@ type sourceRetirementSample struct {
 	encodedBytes uint64
 }
 
-func (d sourceRetirementDebt) sample() sourceRetirementSample {
-	return sourceRetirementSample{pairs: d.pairs, encodedBytes: d.encodedBytes}
-}
-
 // Publish only acknowledged debt so a scrape can read both counts together.
 func (db *DB) setSourceRetirementSample(sample sourceRetirementSample) {
 	if sample.pairs == 0 {

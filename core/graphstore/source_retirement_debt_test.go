@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -102,6 +103,8 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 		markRetired    bool
 		missingOrder   bool
 		extraOrder     bool
+		ledgerPairs    uint64
+		selected       bool
 		valid          bool
 	}{
 		{name: "active", locator: 2, rowGeneration: 2, edgeGeneration: 2, valid: true},
@@ -114,6 +117,9 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 		{name: "future locator", locator: 3},
 		{name: "missing order", locator: 2, rowGeneration: 2, edgeGeneration: 2, missingOrder: true},
 		{name: "extra order", locator: 2, rowGeneration: 2, edgeGeneration: 2, extraOrder: true},
+		{name: "ledger undercounts pairs", locator: 2, rowGeneration: 2, edgeGeneration: 2, ledgerPairs: 1},
+		{name: "ledger overcounts pairs", locator: 2, rowGeneration: 2, edgeGeneration: 2, ledgerPairs: 3},
+		{name: "retirement still selected", locator: 2, rowGeneration: 2, edgeGeneration: 2, selected: true},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -166,7 +172,19 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 						batch.Put(orphan, nil)
 					}
 				}
-				putSourceRetirementFixture(t, &batch, trial.rowGeneration, want)
+				ledgerKey := putSourceRetirementFixture(t, &batch, trial.rowGeneration, want)
+				if trial.ledgerPairs != 0 {
+					batch.Put(ledgerKey, encodeRetirementCounts(1, trial.ledgerPairs, want.encodedBytes))
+				}
+				if trial.selected {
+					edge, err := rowcodec.EncodeEdgeKey(want.edge)
+					if err != nil {
+						t.Fatal(err)
+					}
+					batch.Put(edge, encodeScopedEdge(selectedSourceHeader{
+						edge: Edge{LastOrdinal: want.lastOrdinal}, incarnation: want.incarnation, revision: head.revision, sourcePairs: want.pairs,
+					}))
+				}
 			}
 			if err := errors.Join(raw.Apply(&batch), raw.Close()); err != nil {
 				t.Fatal(err)
@@ -284,5 +302,102 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSourceRetirementWriterDeniesInvalidOrFullLedger(t *testing.T) {
+	for _, trial := range []struct {
+		name       string
+		ledger     []byte
+		preflight  error
+		want       error
+		direct     bool
+		wrongScope bool
+	}{
+		{name: "direct aggregate edit", direct: true, want: ErrInvalidManifest},
+		{name: "wrong generation scope", wrongScope: true, want: ErrInvalidManifest},
+		{name: "truncated aggregate", ledger: []byte{1}, preflight: ErrInvalidManifest, want: ErrInvalidManifest},
+		{name: "over-limit aggregate", ledger: encodeRetirementCounts(sourceRetirementMaximumScopes+1, sourceRetirementMaximumScopes+1, math.MaxUint64), preflight: ErrInvalidManifest, want: ErrInvalidManifest},
+		{name: "full aggregate", ledger: encodeRetirementCounts(sourceRetirementMaximumScopes, sourceRetirementMaximumScopes, math.MaxUint64), preflight: ErrSourceRetirementPending, want: ErrSourceRetirementPending},
+		{name: "aggregate byte overflow", ledger: encodeRetirementCounts(1, 1, math.MaxUint64), want: ErrInvalidManifest},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			head := db.head
+			ledgerKey, err := sourceRetirementPrefix(head.active)
+			if err != nil {
+				t.Fatal(err)
+			}
+			serviceKey := append(ServicePrefix(head.active), 100)
+			if trial.ledger != nil {
+				// These boundary counts avoid materializing a maximum-size ledger.
+				// Writer admission must use the committed aggregate before staging rows.
+				var raw tarp.WriteBatch
+				raw.Put(ledgerKey, trial.ledger)
+				head.sourceRetirement = head.active
+				if err := head.advance(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.commit(head, &raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				if err := view.CheckSourceRetirementCapacity(ctx, sourceRetirementMaximumScopes+1); !errors.Is(err, ErrSourceRetirementPending) {
+					t.Fatalf("over-limit request preflight = %v", err)
+				}
+				return view.CheckSourceRetirementCapacity(ctx, 1)
+			}); !errors.Is(err, trial.preflight) {
+				t.Fatalf("one-scope preflight = %v, want %v", err, trial.preflight)
+			}
+			err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				w.Put(serviceKey, []byte("discard this edit"))
+				if trial.direct {
+					w.Put(ledgerKey, encodeRetirementCounts(1, 1, 1))
+					return nil
+				}
+				if trial.wrongScope {
+					gen++
+				}
+				debt := sourceRetirementDebt{
+					edge: rowcodec.EdgeTuple{
+						Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: gen, Family: rowcodec.EdgeFamily},
+						Tail:   "tail", Head: "head",
+					},
+					incarnation: 1, lastOrdinal: 1, pairs: 1, encodedBytes: 100,
+				}
+				return w.(sourceRetirementWriter).stageSourceRetirementDebt(debt)
+			})
+			if !errors.Is(err, trial.want) || db.head != head {
+				t.Fatalf("rejected writer = %v, head %+v", err, db.head)
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				cut, err := readManifest(view.Snapshot.Get)
+				if err != nil {
+					return err
+				}
+				if cut != head {
+					t.Fatalf("refused writer changed persisted manifest to %+v", cut)
+				}
+				if got, err := view.Snapshot.Get(ledgerKey); trial.ledger == nil {
+					if !errors.Is(err, tarp.ErrNotFound) {
+						t.Fatalf("refused writer created ledger %x/%v", got, err)
+					}
+				} else if err != nil || !bytes.Equal(got, trial.ledger) {
+					t.Fatalf("refused writer changed ledger: %x/%v", got, err)
+				}
+				if got, err := view.Snapshot.Get(serviceKey); !errors.Is(err, tarp.ErrNotFound) {
+					t.Fatalf("refused writer published the unrelated service edit: %x/%v", got, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
