@@ -3,11 +3,13 @@ package graphstore
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -139,4 +141,95 @@ func stageRetiredSourceFixture(t *testing.T, batch *tarp.WriteBatch, debt *sourc
 		debt.encodedBytes += bytesPerPair
 	}
 	return first, last, bytesPerPair
+}
+
+func TestStageSourceRetirementPageSharesPublicationVolume(t *testing.T) {
+	ctx, directory := t.Context(), t.TempDir()
+	node := hlc.NodeID{1}
+	db, err := Open(ctx, directory, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	debt := sourceRetirementDebt{
+		edge: rowcodec.EdgeTuple{
+			Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: 1, Family: rowcodec.EdgeFamily},
+			Tail:   "tail",
+			Head:   "head",
+		},
+		incarnation: 1, lastOrdinal: 1, pairs: 1,
+	}
+	var batch tarp.WriteBatch
+	primary, _, _ := stageRetiredSourceFixture(t, &batch, &debt, node)
+	tuple, err := scopedSourceTuple(debt.edge, debt.incarnation, SourceID{Ordinal: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := tuple.OrderKey(hlc.Timestamp{WallNs: 1, NodeID: node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := sourceRetirementKey(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := debt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.Put(descriptor, encoded)
+	seed := db.head
+	seed.sourceRetirement = 1
+	if err := seed.advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.commit(seed, &batch); err != nil {
+		t.Fatal(err)
+	}
+	const capacity = 4 << 20
+	budget := scratch.NewVolumeBudget(capacity)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dir.Close() })
+	connection, err := dir.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := budget.ReserveConnection(ctx, connection, capacity, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Release()
+	next := seed
+	next.sourceRetirement = 0
+	if err := next.advance(); err != nil {
+		t.Fatal(err)
+	}
+	apply := func() error {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		return db.stageSourceRetirementPage(ctx, next, []tarp.StagedMutation{
+			{Key: primary, Delete: true}, {Key: order, Delete: true}, {Key: descriptor, Delete: true},
+		})
+	}
+	if err := apply(); !errors.Is(err, scratch.ErrVolumeBudget) || db.head != seed {
+		t.Fatalf("staged source retirement under pressure = %v, head %+v", err, db.head)
+	}
+	if _, err := db.raw.Get(primary); err != nil {
+		t.Fatalf("refused retirement lost the selected debt: %v", err)
+	}
+	full.Release()
+	if err := apply(); err != nil || db.head != next || budget.Observe().AccountedBytes != 0 {
+		t.Fatalf("staged source retirement retry = %v, head %+v, volume %+v", err, db.head, budget.Observe())
+	}
+	for _, key := range [][]byte{primary, order, descriptor} {
+		if _, err := db.raw.Get(key); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("completed retirement retained %x: %v", key, err)
+		}
+	}
 }
