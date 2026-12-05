@@ -446,8 +446,13 @@ temporary backing is released from the live quote when it is no longer
 needed. Full disk base builds bound document projection and analysis together
 with the queued derived write batch. A flush releases the batch backing;
 refusal releases the workspace without sealing or selecting the candidate.
-Source reads, incremental advance, transient row encoding, Tarp Apply and
-overlapping physical generations are outside this build workspace.
+Incremental advance uses the same maintenance ceiling for live document
+preparation, the TTL overlay, the rewrite plan and queued writes. It drops
+the overlay and plan before sealing the batch. A refusal keeps the current
+footer and selector and leaves the accepted Graph suffix available for retry.
+This accounting does not establish a combined bound for source reads, all
+term and transient encoding scratch, Tarp Apply or overlapping physical
+generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
@@ -455,7 +460,7 @@ selector reference. Retirement replaces per-base reservation markers with
 one durable allocation floor, atomically with removing the finished markers.
 Startup processes at most 64 marker-only bases per turn, preserving selected
 and pending bases and the views of old pins. This bounds logical retired-ID
-reservations, not old physical Tarp DATA/INDEX or background workspaces.
+reservations, not old physical Tarp DATA/INDEX.
 
 Query emits one bounded terminal Search observation. The serving provider
 records it in Prometheus and on the original request trace.
