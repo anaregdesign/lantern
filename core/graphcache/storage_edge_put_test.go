@@ -668,14 +668,20 @@ func TestStoredEdgePutPreflightKeepsSelectedState(t *testing.T) {
 		if before == nil {
 			t.Fatal("fixture did not project the existing Edge")
 		}
-		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := rows.DeleteSources(ctx, snap, w, gen, physical); err != nil {
+				return err
+			}
 			return rows.DeleteEdge(w, gen, physical)
 		}); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
 			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-				return rows.PutEdge(w, gen, physical, graphstore.Edge{HLC: initial})
+				return errors.Join(
+					putTestResetEdge(rows, w, gen, physical, graphstore.Edge{HLC: initial}, graphstore.Source{HLC: initial, Weight: 1 << 24}),
+					rows.ReplaceSource(w, gen, physical, namedID, nil, &named),
+				)
 			}); err != nil {
 				t.Error(err)
 			}
@@ -760,19 +766,24 @@ func TestStoredEdgePutPreflightKeepsSelectedState(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			graph := newProjected(t)
-			write := func(corrupt bool) {
+			var row tarp.Entry
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				row = testPhysicalSourceRow(t, view, rows, physical, tc.id, tc.source)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			write := func(value []byte) {
 				t.Helper()
-				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					if corrupt {
-						w = corruptStoredPutSourceWriter{w}
-					}
-					return rows.PutSource(w, gen, physical, tc.id, tc.source)
+				if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					w.Put(row.Key, value)
+					return nil
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			write(true)
-			defer write(false)
+			write(nil)
+			defer write(row.Value)
 			revision, before := db.CommittedRevision(), graph.edges.bucket(live.Tail, live.Head)
 			item := live
 			item.CausalBarrier = tc.barrier
@@ -788,10 +799,4 @@ func TestStoredEdgePutPreflightKeepsSelectedState(t *testing.T) {
 			}
 		})
 	}
-}
-
-type corruptStoredPutSourceWriter struct{ graphstore.Writer }
-
-func (w corruptStoredPutSourceWriter) Put(key, _ []byte) {
-	w.Writer.Put(key, nil)
 }

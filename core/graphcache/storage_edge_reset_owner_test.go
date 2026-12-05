@@ -787,13 +787,18 @@ func TestStoredEdgeTerminalDeleteRequiresExactAbsenceAndD4(t *testing.T) {
 		}
 	}
 	checkWitness(true)
-	apply(putForeign) // Same-lineage D4 survives, but there is now an orphan Source.
+	putD4 := func(expiration time.Time) {
+		apply(func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			return rows.PutFloor(writer, gen, floor, graphstore.Floor{HLC: cutoff, Expiration: expiration})
+		})
+	}
+	putD4(deadline.Add(time.Second))
 	checkWitness(false)
-	apply(removeForeign)
+	putD4(deadline)
 	checkWitness(true)
-	apply(func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
-		return rows.PutFloor(writer, gen, floor, graphstore.Floor{HLC: cutoff, Expiration: deadline.Add(time.Second)})
-	})
+	// With no selected header, this deliberately leaves an orphan in a new
+	// incarnation. The matching D4 cannot prove the bucket is absent.
+	apply(putForeign)
 	checkWitness(false)
 }
 
