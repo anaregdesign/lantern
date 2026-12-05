@@ -7076,19 +7076,26 @@ func TestGraphOnlyEdgePutBesidePendingFloorOnlyContributionDelete(t *testing.T) 
 
 func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 	for _, tc := range []struct {
-		name                    string
-		c2, peer, originalFirst bool
+		name                                string
+		c2, peer, originalFirst, expiredNew bool
 	}{
 		{name: "local before floor-only C2", c2: true},
 		{name: "peer after floor-only C2", c2: true, peer: true, originalFirst: true},
 		{name: "peer before protected Source", peer: true},
 		{name: "local after protected Source", originalFirst: true},
+		{name: "local revives endpoint before floor-only C2", c2: true, expiredNew: true},
+		{name: "peer revives endpoint before floor-only C2", c2: true, peer: true, expiredNew: true},
+		{name: "peer revives endpoint after floor-only C2", c2: true, peer: true, originalFirst: true, expiredNew: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
 			s := rt.Executor().WithTombstoneTTL(time.Hour)
-			for _, head := range []string{"b", "target"} {
+			heads := []string{"b"}
+			if !tc.expiredNew {
+				heads = append(heads, "target")
+			}
+			for _, head := range heads {
 				if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: head, Weight: 2}}); err != nil {
 					t.Fatal(err)
 				}
@@ -7111,16 +7118,31 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 			}
 			priorOrigin, peer := hlc.NodeID(prior.GetOrigin()), hlc.NodeID{4}
 			held := s.provedPeerGraphOwner(priorOrigin)
+			if tc.c2 {
+				effect, ok := held.walOp.(*graphDeleteEffectEnvelope)
+				if !ok || !effect.contributionRows.FloorOnly() {
+					t.Fatal("fixture did not hold a floor-only C2")
+				}
+			}
 			priorFrame, err := encodeRelayRecord(held.walOp, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
 			id := graphcache.ContribID{7}
 			origin := rt.NodeID()
+			effective := float32(9)
+			sourceExpiry := timestamppb.New(deadline.Add(-time.Minute))
+			if tc.expiredNew {
+				time.Sleep(time.Until(deadline))
+				if _, live, err := rt.graph.ReadVertex(target.Tail); err != nil || live {
+					t.Fatalf("setup did not retain an elapsed connected Vertex: %t/%v", live, err)
+				}
+				effective = 7
+				sourceExpiry = timestamppb.New(deadline.Add(time.Minute))
+			}
 			if tc.peer {
 				origin = peer
 			}
-			sourceExpiry := timestamppb.New(deadline.Add(-time.Minute))
 			request := &pb.AddEdgesRequest{
 				Edges: []*pb.Edge{
 					{Tail: target.Tail, Head: target.Head, Weight: 7, Expiration: sourceExpiry},
@@ -7140,7 +7162,7 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 					return s.ApplyMutation(ctx, original)
 				}
 				out, err := s.Public().AddEdges(ctx, logical)
-				if err == nil && (out.GetWritten() != 2 || !slices.Equal(out.GetEffectiveWeights(), []float32{9, 9})) {
+				if err == nil && (out.GetWritten() != 2 || !slices.Equal(out.GetEffectiveWeights(), []float32{effective, effective})) {
 					t.Fatalf("local staged Append = %v", out)
 				}
 				return err
@@ -7161,6 +7183,10 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 			if err != nil || degree == (graphstore.TopologyDegree{}) {
 				t.Fatalf("initial shared incidence = %+v/%v", degree, err)
 			}
+			before, present, err := rows.GetVertex(old.Snapshot, old.Generation, target.Tail)
+			if err != nil || !present || before.Value.GetString_() != "shared" || !before.Expiration.Equal(deadline) {
+				t.Fatalf("missing original shared Vertex: %+v/%t/%v", before, present, err)
+			}
 			check := func(view *graphstore.ReadView, added, repaired bool) {
 				t.Helper()
 				source, found, err := rows.GetSource(view.Snapshot, view.Generation, target, graphstore.SourceID{ContribID: id})
@@ -7169,11 +7195,29 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 					t.Fatalf("selected Append Source = %+v/%t/%v, want %t", source, found, err, added)
 				}
 				endpoint, found, err := rows.GetVertex(view.Snapshot, view.Generation, target.Tail)
-				if err != nil || !found || endpoint.Value.GetString_() != "shared" || !endpoint.Expiration.Equal(deadline) {
-					t.Fatalf("shared Vertex or TTL changed: %t/%v", found, err)
+				wantExpiry, wantValue, wantDegree := deadline, before.Value, degree
+				if tc.expiredNew && added {
+					wantExpiry, wantValue = sourceExpiry.AsTime(), nil
+					wantDegree.Out++
 				}
-				if got, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, target.Tail); err != nil || got != degree {
-					t.Fatalf("shared incidence = %+v/%v, want %+v", got, err, degree)
+				if err != nil || !found || endpoint.HLC != before.HLC || !proto.Equal(endpoint.Value, wantValue) || !endpoint.Expiration.Equal(wantExpiry) {
+					t.Fatalf("shared Vertex = %+v/%t/%v, want lifetime %v and value %v", endpoint, found, err, wantExpiry, wantValue)
+				}
+				if got, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, target.Tail); err != nil || got != wantDegree {
+					t.Fatalf("shared incidence = %+v/%v, want %+v", got, err, wantDegree)
+				}
+				if tc.expiredNew {
+					head, found, err := rows.GetVertex(view.Snapshot, view.Generation, target.Head)
+					if err != nil || found != added || found && (head.Value != nil || !head.Expiration.Equal(wantExpiry)) {
+						t.Fatalf("implicit head = %+v/%t/%v, want %t", head, found, err, added)
+					}
+					if !added {
+						if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, target); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := rows.CheckIncomingEdge(view.Snapshot, view.Generation, target); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if tc.c2 {
 					floorKey := graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: absent.Tail, Head: absent.Head,
@@ -7216,6 +7260,13 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 					if pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
 						pending.originProof != nil || !proto.Equal(pending.mutation, original) {
 						t.Fatalf("refusal lost or published the peer's queued delivery: %+v", pending)
+					}
+				}
+				if tc.expiredNew {
+					for _, endpoint := range []string{target.Tail, target.Head} {
+						if _, present, err := rt.graph.ReadVertex(endpoint); err != nil || present {
+							t.Fatalf("refusal left an applied endpoint %s: %t/%v", endpoint, present, err)
+						}
 					}
 				}
 				current(false, false)
@@ -7265,6 +7316,13 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 				tc.peer && !proto.Equal(effect.GraphMutation(), original) || requireCommittedOriginSequence(t, s, priorOrigin) != 1 ||
 				requireCommittedOriginSequence(t, s, origin) != previous+1 {
 				t.Fatalf("reopen lost exact Originals or their frontiers: prior=%v, Add=%v", err, second)
+			}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.expiredNew {
+				synctest.Test(t, run)
+			} else {
+				run(t)
 			}
 		})
 	}

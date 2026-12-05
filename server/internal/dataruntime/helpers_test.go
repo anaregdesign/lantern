@@ -242,7 +242,7 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 	var err error
 	if pendingEndpoints != nil {
 		disjoint := executor.canStageDisjointEdgeEndpointsLocked(pendingEndpoints)
-		stage, ordinary, err = executor.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, stamp, nil, pendingEndpoints, disjoint)
+		stage, ordinary, err = executor.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, stamp, nil, pendingEndpoints, disjoint, false)
 	} else {
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
 	}

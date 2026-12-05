@@ -148,12 +148,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	var ordinaryRecovery bool
 	switch {
 	case overPending && graphOnly:
-		stage, ordinaryRecovery, err = s.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, ts, admission, endpoints, disjoint)
-		if err == nil && stage == nil && disjoint && rollbackRefusal && !items[0].NoEndpointCreation {
-			// Repair planners can decline batches with settled duplicates.
-			// A disjoint batch can use its selected outcomes directly.
-			stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
-		}
+		stage, ordinaryRecovery, err = s.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, ts, admission, endpoints, disjoint, rollbackRefusal)
 	case overPending && !rollbackRefusal:
 		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
 	default:
@@ -244,7 +239,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 // restricts the embedded profile to its existing scoped planner.
 func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.EdgeItem[string],
-	ts hlc.Timestamp, admission *graphcache.WriteAdmission, endpoints map[string]struct{}, disjoint bool,
+	ts hlc.Timestamp, admission *graphcache.WriteAdmission, endpoints map[string]struct{}, disjoint, rollbackRefusal bool,
 ) (*graphcache.EdgeAddTransaction[string, *pb.Vertex], bool, error) {
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var err error
@@ -276,10 +271,17 @@ func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 	if err != nil || stage != nil {
 		return stage, false, err
 	}
-	// Sharing endpoints is safe here: any touching Original owns neither
-	// these buckets nor an endpoint edit or unpublished incidence.
+	// Any touching Original owns neither these buckets nor an endpoint
+	// edit or unpublished incidence.
 	stage, err = graph.TryStoredEdgeAppendWithOrdinaryRepair(ctx, items, ts)
-	return stage, stage != nil, err
+	if err != nil || stage != nil || !rollbackRefusal {
+		return stage, stage != nil, err
+	}
+	// Repair planners can decline settled duplicates or a new bucket with
+	// an elapsed endpoint. A proved selected cut can stage either without
+	// retaining its effects on a definite refusal.
+	stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+	return stage, false, err
 }
 
 func (s *Executor) pendingEffectsPreserveAppendEndpointsLocked(items []graphcache.EdgeItem[string]) bool {

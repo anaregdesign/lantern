@@ -172,6 +172,15 @@ nor an endpoint edit or unpublished incidence. Core rechecks the selected
 bucket and endpoint preimages in the staged writer. A definite refusal does
 not transfer custody, and either Original can select first.
 
+A certified namespaced GraphOnly Add to a new bucket can also revive an
+elapsed connected Vertex beside a floor-only Contribution Delete on another
+pair. The complete owner census must exclude edits to the new pair, endpoint
+rows and unpublished incidence. When the repair-specific planners decline,
+the selected-row stage owns the new Source and implicit endpoints together.
+Definite refusal leaves the earlier Delete applied, the fresh graph cut
+unchanged and only the peer Add's sender delivery queued. An exact retry can
+publish before or after the earlier Delete selects its floor.
+
 With an exact live pending Source on a selected bucket, a peer Add that
 duplicates that identity is a staged no-row decision even if its HLC is
 below the selected Edge floor. If an implicit Add cannot stage against a
