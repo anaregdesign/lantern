@@ -530,6 +530,13 @@ forward inputs before reading DATA. Outer inputs remain charged through
 nested reads, term decoding and overlay growth. A retained term key transfers
 to the overlay without a second scratch charge.
 
+Public ranking admits stored candidate DATA before reading it, even for
+candidates later excluded by prefix, authorization or rank. A detached
+candidate key stays charged alongside live cursors, positions and rank
+backing until it is dropped or transferred to the rank window. Ranking
+does not retain the encoded document version. This does not account for
+status or mutation capacity checks that run without a workspace.
+
 The Graph input admits encoded key work, verified postimage DATA and
 overlapping retained decoded Vertex fields before projection. Foreground
 reads share the request quote with the verified change checkpoint. The
