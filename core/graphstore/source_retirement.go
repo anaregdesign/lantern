@@ -28,6 +28,7 @@ type EdgeSourceRetirementCursor[K comparable] struct {
 	hasAfter             bool
 	coverage             bool
 	complete             bool
+	dangling             bool
 	ordered, primary     int
 	encodedBytes         uint64
 	live                 graph.EdgeSummary
@@ -38,6 +39,27 @@ type EdgeSourceRetirementCursor[K comparable] struct {
 // every primary was covered. A candidate still needs writer-cut validation.
 func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 	ctx context.Context, view *ReadView, entry EdgeEntry[K], at time.Time, cursor *EdgeSourceRetirementCursor[K],
+) (reclaimable, more bool, err error) {
+	return r.scanEdgeSourceRetirementPage(ctx, view, entry, at, cursor, false)
+}
+
+// ScanDanglingEdgeSourceRetirementPage checks complete pair coverage for an
+// Edge nominated for dangling collection. Live Sources still count toward
+// the debt. The final writer rechecks whether an endpoint is absent or dead.
+func (r *Rows[K, V]) ScanDanglingEdgeSourceRetirementPage(
+	ctx context.Context, view *ReadView, entry EdgeEntry[K], at time.Time, cursor *EdgeSourceRetirementCursor[K],
+) (reclaimable, more bool, err error) {
+	return r.scanEdgeSourceRetirementPage(ctx, view, entry, at, cursor, true)
+}
+
+// ReclaimableByWeight reports whether a complete proof also satisfies the
+// structural weight rule at its observation time.
+func (c *EdgeSourceRetirementCursor[K]) ReclaimableByWeight() bool {
+	return c.complete && c.live.Reclaimable()
+}
+
+func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
+	ctx context.Context, view *ReadView, entry EdgeEntry[K], at time.Time, cursor *EdgeSourceRetirementCursor[K], dangling bool,
 ) (reclaimable, more bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, false, err
@@ -59,10 +81,11 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 		}
 		*cursor = EdgeSourceRetirementCursor[K]{
 			db: view.Database(), rows: r, generation: view.Generation, revision: view.Revision,
-			entry: entry, selected: selected.header, at: at,
+			entry: entry, selected: selected.header, at: at, dangling: dangling,
 		}
 	} else if cursor.db != view.Database() || cursor.rows != r || cursor.generation != view.Generation ||
-		cursor.revision != view.Revision || cursor.entry != entry || cursor.selected != selected.header || !cursor.at.Equal(at) {
+		cursor.revision != view.Revision || cursor.entry != entry || cursor.selected != selected.header ||
+		cursor.dangling != dangling || !cursor.at.Equal(at) {
 		return false, false, ErrGenerationChanged
 	}
 
@@ -118,7 +141,7 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 			if err := fold.add(ctx, view.Snapshot, primary, suffix, entry.Edge.LastOrdinal, nil); err != nil {
 				return false, false, err
 			}
-			if fold.live.Explicit {
+			if !dangling && fold.live.Explicit {
 				return false, false, nil
 			}
 			size := uint64(len(key)) + uint64(len(primary)+rowcodec.SourceIdentitySize+sourceSize)
@@ -137,7 +160,7 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 		return false, false, err
 	}
 	if !cursor.coverage {
-		if !cursor.live.Reclaimable() {
+		if !dangling && !cursor.live.Reclaimable() {
 			return false, false, nil
 		}
 		cursor.coverage, cursor.hasAfter = true, false
@@ -153,6 +176,18 @@ func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
 type sourceRetirementWriter interface {
 	activeSourceWriter
 	stageSourceRetirementGeneration(uint64) error
+}
+
+// EdgeEndpointsLiveAt checks each endpoint's header and attachment
+// identity without materializing its Vertex value.
+func (r *Rows[K, V]) EdgeEndpointsLiveAt(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], at time.Time) (bool, error) {
+	for _, endpoint := range [...]K{key.Tail, key.Head} {
+		row, found, err := r.GetVertexHeader(ctx, snap, gen, endpoint)
+		if err != nil || !found || !cache.IsLiveAt(row.Metadata.Expiration, at) {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // StageProvenEdgeSourceRetirement stages a durable Source debt for the exact
@@ -178,6 +213,12 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, entry.Key)
 	if err != nil || !selected.found || selected.header != proof.selected || selected.header.incarnation == 0 {
 		return false, err
+	}
+	if proof.dangling {
+		live, err := r.EdgeEndpointsLiveAt(ctx, snap, gen, entry.Key, at)
+		if err != nil || live {
+			return false, err
+		}
 	}
 	if proof.ordered == 0 {
 		return true, nil

@@ -39,10 +39,11 @@ type structuralSourceRetirementRotation[S comparable] struct {
 }
 
 type structuralSourceRetirementProbe[S comparable] struct {
-	active bool
-	ready  bool
-	entry  graphstore.EdgeEntry[S]
-	cursor graphstore.EdgeSourceRetirementCursor[S]
+	active   bool
+	ready    bool
+	dangling bool
+	entry    graphstore.EdgeEntry[S]
+	cursor   graphstore.EdgeSourceRetirementCursor[S]
 }
 
 const (
@@ -114,6 +115,7 @@ const (
 	structuralEdgeDangling
 	structuralEdgeDeferred
 	structuralEdgeNeedsProbe
+	structuralEdgeNeedsDanglingProbe
 )
 
 // CompleteStorageRecovery makes observed expiry durable in bounded chunks
@@ -496,8 +498,7 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expire
 // cut so a resurrected endpoint saves the whole bucket. Discovery can
 // also keep one partial anonymous Source fold while it scans later Edges.
 // A revision change defers a partial fold to a later sweep. A finished
-// proof can save the writer's fold on the same cut. Whole-bucket atomic
-// deletion can still grow with the bucket.
+// proof lets the writer retire a large bucket using a bounded debt record.
 func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, maintenance storageMaintenance, now time.Time, stats *GCSweepStats) (zero, dangling int, more bool, err error) {
 	c.mu.RLock()
 	cursor := c.storage.structuralCursor
@@ -546,7 +547,11 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 					*probe = structuralSourceRetirementProbe[S]{}
 					stats.DeferredStructuralEdges++
 				} else {
-					reclaim, more, err := c.storage.rows.ScanEdgeSourceRetirementPage(ctx, view, probe.entry, now, &probe.cursor)
+					scan := c.storage.rows.ScanEdgeSourceRetirementPage
+					if probe.dangling {
+						scan = c.storage.rows.ScanDanglingEdgeSourceRetirementPage
+					}
+					reclaim, more, err := scan(ctx, view, probe.entry, now, &probe.cursor)
 					if errors.Is(err, graphstore.ErrGenerationChanged) {
 						stats.DeferredStructuralEdges++
 					} else if err != nil {
@@ -592,7 +597,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				if err != nil {
 					return err
 				}
-				if reason == structuralEdgeNeedsProbe {
+				if reason == structuralEdgeNeedsProbe || reason == structuralEdgeNeedsDanglingProbe {
 					if cursor.probe.active || pageScanned {
 						stats.DeferredStructuralEdges++
 						continue
@@ -609,7 +614,9 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 					}
 					// Continue ordinary candidates before borrowing this
 					// bucket's first Source page on the next turn.
-					cursor.probe = structuralSourceRetirementProbe[S]{active: true, entry: entry}
+					cursor.probe = structuralSourceRetirementProbe[S]{
+						active: true, dangling: reason == structuralEdgeNeedsDanglingProbe, entry: entry,
+					}
 					cursor.rotation = structuralSourceRetirementRotation[S]{generation: gen, after: entry.Key, nominated: true}
 					pageScanned = true
 					continue
@@ -716,8 +723,31 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 			w.mu.Unlock()
 		}
 	}
-	if !known && retainDangling && ownsSettledGraph && c.storage.sourceOrderVerified.Load() {
-		zero, deferred, err := c.storage.rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer)
+	rows := c.storage.rows
+	if ownsSettledGraph && c.storage.sourceOrderVerified.Load() && (!retainDangling || !known) {
+		if !retainDangling {
+			live, err := rows.EdgeEndpointsLiveAt(ctx, snap, gen, entry.Key, now)
+			if err != nil {
+				return structuralEdgeLive, err
+			}
+			if !live {
+				zero, deferred, err := rows.CheckBoundedDanglingEdgeSourceRetirement(ctx, snap, gen, entry, now, writer)
+				if err != nil {
+					return structuralEdgeLive, err
+				}
+				switch {
+				case !deferred && zero:
+					return structuralEdgeZero, nil
+				case !deferred:
+					return structuralEdgeDangling, nil
+				case writer == nil:
+					return structuralEdgeNeedsDanglingProbe, nil
+				default:
+					return structuralEdgeDeferred, nil
+				}
+			}
+		}
+		zero, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer)
 		if err != nil {
 			return structuralEdgeLive, err
 		}
@@ -741,6 +771,9 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		}
 		if writer == nil {
 			return structuralEdgeNeedsProbe, nil
+		}
+		if !retainDangling {
+			return structuralEdgeDeferred, nil
 		}
 	}
 	if !known {
@@ -806,7 +839,11 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 				reason = structuralEdgeDeferred
 				return nil
 			}
-			reason = structuralEdgeZero
+			if sourceProof.ReclaimableByWeight() {
+				reason = structuralEdgeZero
+			} else {
+				reason = structuralEdgeDangling
+			}
 		}
 		if reason == structuralEdgeLive {
 			reason, err = c.storedStructuralReason(ctx, snap, gen, entry, now, c.retainDanglingEdgeHistory, ownsSettledGraph, b)

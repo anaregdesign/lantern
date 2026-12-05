@@ -2605,6 +2605,174 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 	}
 }
 
+func TestOnlineStructuralRetirementPagesLargeDanglingEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		writerEarlier bool
+		retain        bool
+		zero          bool
+	}{
+		{name: "live explicit Sources retire while an endpoint is expired"},
+		{name: "writer time makes the same endpoint live", writerEarlier: true},
+		{name: "retained history keeps live explicit Sources", retain: true},
+		{name: "canceling local Sources retain zero retirement classification", zero: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Unix(900, 0).UTC()
+			deadline := start.Add(time.Hour)
+			writerTime := start
+			key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			stamp := hlc.Timestamp{WallNs: 1}
+			const sources = 256
+			identity := func(i uint64) graphstore.SourceID {
+				if tc.zero {
+					return graphstore.SourceID{Ordinal: i}
+				}
+				return graphstore.SourceID{ContribID: ContribID{byte(i >> 8), byte(i)}}
+			}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+				header := graphstore.Edge{HLC: stamp}
+				if tc.zero {
+					header.LastOrdinal = sources
+				}
+				if err := errors.Join(
+					rows.PutVertex(writer, gen, key.Tail, graphstore.Vertex[string]{Value: "finite endpoint", HLC: stamp, Expiration: deadline}),
+					rows.PutVertex(writer, gen, key.Head, graphstore.Vertex[string]{Value: "permanent endpoint", HLC: stamp}),
+					rows.PutEdge(writer, gen, key, header),
+				); err != nil {
+					return err
+				}
+				for i := uint64(1); i <= sources; i++ {
+					weight := float32(1)
+					if tc.zero && i%2 == 0 {
+						weight = -1
+					}
+					if err := rows.ReplaceSource(writer, gen, key, identity(i), nil, &graphstore.Source{
+						Weight: weight, HLC: hlc.Timestamp{WallNs: int64(i + 1)},
+					}); err != nil {
+						return err
+					}
+				}
+				return rows.MarkSourceOrder(writer, gen)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTombstoneDeadlines(ctx), db.EnsureTopologyStats(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			graph := NewGraphCacheWithStaging[string, string](0)
+			EnableStorageKeyPrefixIndex(graph)
+			graph.applicationClock = func() time.Time { return writerTime }
+			if tc.retain {
+				graph.RetainDanglingEdgeHistory()
+			}
+			if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(graph.CompleteStorageRecovery(ctx), graph.CertifyStorageVertexTombstones(ctx),
+				graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.EdgeCount() != 1 {
+				t.Fatal("fixture requires a selected unprojected Edge")
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			writerTime = deadline
+			writes := 0
+			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
+				writes++
+				if tc.writerEarlier {
+					// Keep the revision and all Source lifetimes unchanged.
+					// Only the writer's endpoint sample makes this Edge live.
+					writerTime = deadline.Add(-time.Nanosecond)
+				}
+				return commit()
+			}}
+			var stats GCSweepStats
+			var zero, dangling, paged int
+			for turn := 0; ; turn++ {
+				if turn == 12 {
+					t.Fatal("bounded retirement did not finish")
+				}
+				prunedZero, prunedDangling, more, err := graph.reclaimStoredStructuralEdges(ctx, maintenance, deadline, &stats)
+				if err != nil {
+					t.Fatal(err)
+				}
+				zero, dangling = zero+prunedZero, dangling+prunedDangling
+				if graph.storage.structuralCursor.probe.ready {
+					if !graph.storage.structuralCursor.probe.dangling || db.CommittedRevision() != old.Revision {
+						t.Fatal("a partial dangling proof changed the selected cut or used the weight-only predicate")
+					}
+					paged++
+				}
+				if !more {
+					break
+				}
+			}
+			wantZero, wantDangling := 0, 0
+			switch {
+			case tc.retain:
+				if writes != 0 || paged != 0 {
+					t.Fatalf("retained history entered structural Source retirement: writers=%d pages=%d", writes, paged)
+				}
+			case tc.writerEarlier:
+				if writes != 1 || paged < 3 || stats.DeferredStructuralEdges != 1 || db.CommittedRevision() != old.Revision {
+					t.Fatalf("endpoint revalidation changed the selected cut: writers=%d pages=%d stats=%+v", writes, paged, stats)
+				}
+			default:
+				if writes != 1 || paged < 3 || db.CommittedRevision() != old.Revision+1 {
+					t.Fatalf("structural retirement = writers=%d pages=%d revision=%d", writes, paged, db.CommittedRevision())
+				}
+				if tc.zero {
+					wantZero = 1
+				} else {
+					wantDangling = 1
+				}
+			}
+			if zero != wantZero || dangling != wantDangling {
+				t.Fatalf("retirements = %d zero/%d dangling, want %d/%d", zero, dangling, wantZero, wantDangling)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if zero+dangling > 0 {
+					return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+				}
+				count, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), key, sources+1)
+				if err != nil || count != sources {
+					t.Fatalf("protected Edge lost its Sources: %d/%v", count, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Reclaim(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, identity(1)); err != nil || !found || got.Weight != 1 {
+				t.Fatalf("old read pin lost its first Source: %+v/%t/%v", got, found, err)
+			}
+		})
+	}
+}
+
 func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

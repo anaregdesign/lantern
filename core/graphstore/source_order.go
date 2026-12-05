@@ -442,12 +442,25 @@ func (r *Rows[K, V]) HasLocalEdgeSources(ctx context.Context, snap *tarp.Snapsho
 // after the limit leaves the decision to the caller. When writer is non-nil,
 // stage verified Source deletions only after a complete, reclaimable fold.
 func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimable, deferred bool, err error) {
+	return r.checkBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer, false)
+}
+
+// CheckBoundedDanglingEdgeSourceRetirement checks pair coverage for an Edge
+// whose endpoint was established as missing or dead on snap at now. A
+// complete fold stages the verified deletes when writer is non-nil. Its first
+// result distinguishes weight-based reclaim from dangling-only reclaim.
+func (r *Rows[K, V]) CheckBoundedDanglingEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimableByWeight, deferred bool, err error) {
+	return r.checkBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, writer, true)
+}
+
+func (r *Rows[K, V]) checkBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer, dangling bool) (bool, bool, error) {
 	retirement := edgeSourceRetirementScan{limit: expiryChunkRows, capture: writer != nil}
-	fold := edgeSourceFold{now: now, stopOnLiveExplicit: true, retirement: &retirement}
+	fold := edgeSourceFold{now: now, stopOnLiveExplicit: !dangling, retirement: &retirement}
 	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
 		return false, false, err
 	}
-	if retirement.deferred || !fold.live.Reclaimable() {
+	reclaimable := fold.live.Reclaimable()
+	if retirement.deferred || !dangling && !reclaimable {
 		return false, retirement.deferred, nil
 	}
 	if writer != nil {
@@ -460,7 +473,7 @@ func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap 
 			return false, false, err
 		}
 	}
-	return true, false, ctx.Err()
+	return reclaimable, false, ctx.Err()
 }
 
 type edgeSourceRetirementScan struct {
