@@ -52,7 +52,7 @@ func (g *Generation) Database() *DB { return g.db }
 
 // ServicePrefix returns the ordered prefix for the caller's private service
 // records. Append a family byte and its key components before storing.
-// Family 255 is reserved for GraphStore.
+// Families 251 through 255 are reserved for GraphStore.
 func ServicePrefix(generation uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{'S'}, generation)
 }

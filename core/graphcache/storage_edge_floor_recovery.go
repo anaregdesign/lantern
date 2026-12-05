@@ -169,22 +169,25 @@ func sameEdgeFloorCensus(a, b graphstore.EdgeFloorCensus) bool {
 func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error {
 	store := c.storage
 	startup := store.startupEdgeFloors
-	if startup == nil {
-		return store.rows.ReclaimExpiredWithCheckedEffects(ctx, store.db, store.recoveryAt, c.checkExpiryEffectsLocked, c.installStartupExpiryLocked)
-	}
 	var cursor graphstore.ExpiryCursor
 	for !cursor.Done() {
 		plan, err := store.rows.DiscoverExpiryChunk(ctx, store.db, store.recoveryAt, cursor)
 		if err != nil {
 			return err
 		}
-		expected := graphstore.TombstoneWitnesses{Edge: startup.witness}
-		if topology := startup.topology; topology != nil {
-			expected.Vertex, expected.Contribution = topology.vertex, topology.contribution
+		var expected graphstore.TombstoneWitnesses
+		if startup != nil {
+			expected.Edge = startup.witness
+			if topology := startup.topology; topology != nil {
+				expected.Vertex, expected.Contribution = topology.vertex, topology.contribution
+			}
 		}
 		var release []S
-		next, effects, selected, err := store.rows.ReclaimExpiredChunkChecked(ctx, store.db, store.recoveryAt, plan,
+		next, effects, selected, err := store.rows.ReclaimStartupExpiryChunkChecked(ctx, store.db, store.recoveryAt, plan,
 			expected, func(gen uint64, snap *tarp.Snapshot, effects graphstore.ExpiryEffects[S]) error {
+				if startup == nil {
+					return c.checkExpiryEffectsLocked(effects)
+				}
 				if startup.omitBarriers && (gen != startup.writerCut.generation || store.db.CommittedRevision() != startup.writerCut.revision) {
 					return fmt.Errorf("%w: private Edge barrier recovery cut drifted before expiry", graphstore.ErrInvalidRow)
 				}
@@ -205,12 +208,14 @@ func (c *GraphCache[S, T]) reclaimStartupExpiryLocked(ctx context.Context) error
 		if err != nil {
 			return err
 		}
-		if startup.omitBarriers && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
-			if err := c.advanceStartupExpiryCutLocked(ctx, startup, selected, len(effects.Edges)); err != nil {
-				return err
+		if startup != nil {
+			if startup.omitBarriers && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
+				if err := c.advanceStartupExpiryCutLocked(ctx, startup, selected, len(effects.Edges)); err != nil {
+					return err
+				}
 			}
+			startup.witness = selected.Edge
 		}
-		startup.witness = selected.Edge
 		c.installStartupExpiryLocked(effects)
 		if err := c.StorageError(); err != nil {
 			return err
