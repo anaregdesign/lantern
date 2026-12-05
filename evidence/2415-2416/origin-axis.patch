@@ -1,0 +1,125 @@
+diff --git a/server/internal/dataruntime/tarp_origin_read_test.go b/server/internal/dataruntime/tarp_origin_read_test.go
+index 7e1e1f93..fc607646 100644
+--- a/server/internal/dataruntime/tarp_origin_read_test.go
++++ b/server/internal/dataruntime/tarp_origin_read_test.go
+@@ -2,6 +2,7 @@ package dataruntime
+ 
+ import (
+ 	"context"
++	"encoding/binary"
+ 	"encoding/hex"
+ 	"errors"
+ 	"maps"
+@@ -18,10 +19,112 @@ import (
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/internal/keyspace"
++	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
++// Local structural qualification with fixed graph and relay settings.
++func TestHistoricalOriginStructuralAnchors(t *testing.T) {
++	ctx, dir := t.Context(), t.TempDir()
++	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
++	const small, large = 128, 1_024
++	id := func(index int) hlc.NodeID {
++		var origin hlc.NodeID
++		origin[0] = 0xc4
++		binary.BigEndian.PutUint64(origin[8:], uint64(index))
++		return origin
++	}
++	startWall := runtime.clock.Now().WallNs
++	put := func(index int) {
++		t.Helper()
++		origin := id(index)
++		if err := executor.ApplyMutation(ctx, &pb.Mutation{
++			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
++			Hlc: newHLC(startWall+int64(index), origin), Op: &pb.MutationOp{
++				Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
++					Key: keyspace.DataPrefix + "one", Value: &pb.Vertex_Int64{Int64: int64(index)},
++				}}},
++			},
++		}); err != nil {
++			t.Fatalf("Origin %d: %v", index, err)
++		}
++	}
++	check := func(count int, reopened bool) [32]byte {
++		t.Helper()
++		recovery := &runtime.tarp.recoveryOrigins
++		liftedRows := len(executor.origins.m)
++		if executor.origins.m != nil || runtime.log.Len() != 16 || runtime.graph.VertexCount() != 1 || executor.OriginStatesCount() != count {
++			t.Fatalf("count/relay/vertices/resident = %d/%d/%d/%d", executor.OriginStatesCount(), runtime.log.Len(), runtime.graph.VertexCount(), liftedRows)
++		}
++		if reopened && (len(recovery.delta) != 0 || runtime.OriginRecoveryScratchBytes() != uint64(count)*originRecoveryRecordBytes) {
++			t.Fatalf("reopen recovery delta/bytes = %d/%d", len(recovery.delta), runtime.OriginRecoveryScratchBytes())
++		}
++		request := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
++		status, err := runtime.Replication().PeerStatus(ctx, request)
++		if count == small && (err != nil || len(status.GetOrigins()) != small) {
++			t.Fatalf("small diagnostic vector = %d/%v", len(status.GetOrigins()), err)
++		}
++		if count == large && (status != nil || connect.CodeOf(err) != connect.CodeResourceExhausted) {
++			t.Fatalf("large diagnostic vector = %v/%v", status, err)
++		}
++		origin := id(count)
++		request.OriginScope = &pb.PeerStatusRequest_Origin{Origin: origin[:]}
++		if status, err := runtime.Replication().PeerStatus(ctx, request); err != nil || len(status.GetOrigins()) != 1 || status.GetOrigins()[0].GetLastSeq() != 1 {
++			t.Fatalf("scoped status = %v/%v", status, err)
++		}
++		size, ok := snapshotorigin.GraphStorageBytes(uint64(count))
++		if !ok {
++			t.Fatal("expected finite portable scratch accounting")
++		}
++		if work, err := executor.CaptureSubscribeResumeFrontier(ctx, size-1); work != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
++			t.Fatalf("undersized upload hold = %v/%v", work, err)
++		}
++		work, err := executor.CaptureSubscribeResumeFrontier(ctx, size)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer func() { _ = work.Close() }()
++		rows, digest := work.Witness()
++		next := 1
++		for row, err := range work.Rows(ctx) {
++			if err != nil || row.Origin != id(next) || row.LastSeq != 1 {
++				t.Fatalf("portable row %d = %+v/%v", next, row, err)
++			}
++			next++
++		}
++		if rows != uint64(count) || next != count+1 {
++			t.Fatalf("portable count = %d/%d", rows, next-1)
++		}
++		t.Logf("Origins=%d reopen=%t residentOrigins=%d delta=%d/%d relay=%d vertices=%d recoveryBytes=%d fullResumeBytes=%d", count, reopened, liftedRows, len(recovery.delta), cap(recovery.delta), runtime.log.Len(), runtime.graph.VertexCount(), runtime.OriginRecoveryScratchBytes(), size)
++		return digest
++	}
++	for i := 1; i <= small; i++ {
++		put(i)
++	}
++	check(small, false)
++	old, err := executor.pinPublishedOrigins(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer old.close()
++	for i := small + 1; i <= large; i++ {
++		put(i)
++	}
++	digest := check(large, false)
++	if prior, err := old.origin(ctx, id(large)); err != nil || prior != (originRow{}) {
++		t.Fatalf("old pin saw a later Origin: %+v/%v", prior, err)
++	}
++	old.close()
++	if err := runtime.Close(); err != nil {
++		t.Fatal(err)
++	}
++	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
++	if got := check(large, true); got != digest {
++		t.Fatal("Full reopen changed the certified portable Origin frontier")
++	}
++}
++
+ func TestFreshPeerOriginRotationRespectsSharedVolume(t *testing.T) {
+ 	t.Run("GraphOnly", func(t *testing.T) { testFreshPeerOriginRotation(t, false) })
+ 	t.Run("Receipt", func(t *testing.T) { testFreshPeerOriginRotation(t, true) })

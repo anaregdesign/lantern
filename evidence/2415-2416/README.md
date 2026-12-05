@@ -1,0 +1,30 @@
+# Reproduce #2415 and #2416 structural checks
+
+The patches were run against `7c5510d1573dfb80ddc636a8e93de526f80a41ab`, the published head of [#2462](https://github.com/anaregdesign/lantern/pull/2462), with the Go toolchain pinned by that source. Each patch contains a paired test using deterministic fixture records. Apply one patch to a clean exact-source worktree.
+
+```sh
+git fetch origin work/2415-structural-evidence
+evidence=$(git rev-parse FETCH_HEAD)
+git worktree add --detach lantern-structural 7c5510d1573dfb80ddc636a8e93de526f80a41ab
+git show "${evidence}:evidence/2415-2416/source-axis.patch" | git -C lantern-structural apply
+cd lantern-structural
+go test -race -shuffle=on ./server/provider -run '^TestGraphStoreStructuralSourceAxis$' -count=1 -v
+```
+
+For the other checks, use a clean worktree at the same commit and substitute the patch and test listed below. The Source and degree fixtures both touch the provider test file, so run them in separate clean worktrees.
+
+| Patch | Go package | Test name |
+| --- | --- | --- |
+| `source-axis.patch` | `./server/provider` | `TestGraphStoreStructuralSourceAxis` |
+| `degree-axis.patch` | `./server/provider` | `TestGraphStoreStructuralDegreeAxis` |
+| `receipt-axis.patch` | `./server/internal/dataruntime` | `TestTarpReceiptRetentionIndependentGrowth` |
+| `origin-axis.patch` | `./server/internal/dataruntime` | `TestHistoricalOriginStructuralAnchors` |
+| `vertex-d4-axis.patch` | `./core/graphcache` | `TestVertexD4StructuralAnchors` |
+| `search-axis.patch` | `./server/internal/dataruntime` | `TestTarpSearchUnrelatedIndexGrowthKeepsCertifiedBoundedPages` |
+| `backup-writer-overlap.patch` | `./core/graphstore` | `TestHeldNativeBackupAndStagedWriterShareVolume` |
+
+All seven passed under the race detector and shuffle. The selected scopes and observed counts are in the linked issue evidence. Aggregate memory qualification and performance comparison have separate completion conditions.
+
+The existing `TestNativeTarpPhysicalENOSPC` in `server/internal/dataruntime/staged_publication_test.go` also passed for this app tree on Linux arm64. It requires an empty disposable filesystem on a separate mount and device of at most 256 MiB. Set `LANTERN_TEST_PHYSICAL_ENOSPC_DIR` to that mount and `LANTERN_TEST_PHYSICAL_ENOSPC_CONFIRM=disposable-fs-only`, then run `go test ./server/internal/dataruntime -run '^TestNativeTarpPhysicalENOSPC$' -count=1 -v`. The original test used a 192 MiB temporary filesystem and verified real ENOSPC plus `NotApplied` for startup expiry and retained peer Original. Both recovered after releasing capacity.
+
+[#2415 verification](https://github.com/anaregdesign/lantern/issues/2415#issuecomment-7381021822) · [#2416 verification](https://github.com/anaregdesign/lantern/issues/2416#issuecomment-7409566079) · [implementation handoff](https://github.com/anaregdesign/lantern/issues/2415#issuecomment-7434765460)

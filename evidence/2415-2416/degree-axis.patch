@@ -1,0 +1,244 @@
+diff --git a/server/provider/graph_storage_test.go b/server/provider/graph_storage_test.go
+index fbd736fd..ce405193 100644
+--- a/server/provider/graph_storage_test.go
++++ b/server/provider/graph_storage_test.go
+@@ -1,7 +1,9 @@
+ package provider
+ 
+ import (
++	"encoding/binary"
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -15,12 +17,14 @@ import (
+ 	"github.com/anaregdesign/lantern/core/graphstore"
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
++	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/backup"
+ 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+ 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+ 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+ 	"github.com/anaregdesign/lantern/server/internal/query"
++	"github.com/anaregdesign/lantern/server/internal/requestbudget"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+@@ -590,3 +594,214 @@ func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t
+ 		check(runtime, 1)
+ 	})
+ }
++
++func TestGraphStoreStructuralDegreeAxis(t *testing.T) {
++	ctx := t.Context()
++	const (
++		tails         = 256
++		edges         = 4096
++		chunk         = 128
++		balancedOut   = edges / tails
++		traversalRows = 256
++		workCap       = uint64(64 << 10)
++	)
++	cache := CacheConfig{
++		CacheSettings: CacheSettings{
++			DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour,
++			MaxVertices: tails + edges, MaxEdges: edges,
++			TarpBudgets: tarpstorage.Budgets{BTreeMemoryBytes: 8 << 20, ValueCacheBytes: 40 << 20},
++		},
++		namespaceFormat: keyspace.Version,
++	}
++	node := hlc.NodeID{0x51}
++	replication := ReplicationConfig{NodeID: node, nodeIDExplicit: true}
++	log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
++	open := func(mode ReceiptMode) (*dataruntime.ServingRuntime, func()) {
++		t.Helper()
++		runtime, closeRuntime, err := NewServingRuntime(validReceiptProviderConfig(mode), cache, SearchConfig{}, log, replication, backup.Config{}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(closeRuntime)
++		return runtime, closeRuntime
++	}
++	rows, err := graphstorage.Rows()
++	if err != nil {
++		t.Fatal(err)
++	}
++	tail := func(i int) string { return fmt.Sprintf("tail-%04d", i) }
++	head := func(i int) string { return fmt.Sprintf("head-%04d", i) }
++	physical := func(key string) string { return keyspace.DataPrefix + key }
++	edgeKey := func(t, i int) graphstore.EdgeKey[string] {
++		return graphstore.EdgeKey[string]{Tail: physical(tail(t)), Head: physical(head(i))}
++	}
++	oldTail := func(i int) int { return i / balancedOut }
++	source := func(i int) (graphstore.SourceID, graphstore.Source) {
++		var id graphstore.SourceID
++		binary.BigEndian.PutUint64(id.ContribID[16:], uint64(i+1))
++		return id, graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(i + 1), NodeID: node}, Weight: float32(i + 1)}
++	}
++	_, closeFresh := open(ReceiptModeFresh)
++	closeFresh()
++
++	checkCut := func(view *graphstore.ReadView, expectedDegree, expectedTails uint64) {
++		t.Helper()
++		topology, err := view.Rows().VerifyTopology(ctx)
++		if err != nil || topology.Edges != edges || topology.NonemptyTails != expectedTails {
++			t.Fatalf("selected topology = %+v/%v", topology, err)
++		}
++		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, physical(tail(0)))
++		if err != nil || degree != (graphstore.TopologyDegree{Out: expectedDegree}) {
++			t.Fatalf("selected root degree = %+v/%v, want %d", degree, err, expectedDegree)
++		}
++		selectedSources := 0
++		for edge, err := range rows.Edges(ctx, view.Snapshot, view.Generation, "", "", nil, false) {
++			if err != nil {
++				t.Fatal(err)
++			}
++			n, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), edge.Key, 2)
++			if err != nil || n != 1 {
++				t.Fatalf("selected Edge %v owns %d Sources: %v", edge.Key, n, err)
++			}
++			selectedSources += n
++		}
++		if selectedSources != edges {
++			t.Fatalf("selected Sources = %d, want %d", selectedSources, edges)
++		}
++	}
++	reshape := func(concentrate bool) {
++		t.Helper()
++		db, err := graphstore.OpenExistingWithBudgets(ctx, cache.DataDir, node, cache.TarpBudgets)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer func() { _ = db.Close() }()
++		if !concentrate {
++			for start := 0; start < tails+edges; start += chunk {
++				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++					for i := start; i < min(tails+edges, start+chunk); i++ {
++						name := tail(i)
++						if i >= tails {
++							name = head(i - tails)
++						}
++						key := physical(name)
++						if err := rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}); err != nil {
++							return err
++						}
++					}
++					return nil
++				}); err != nil {
++					t.Fatal(err)
++				}
++			}
++		}
++		var previous *graphstore.ReadView
++		if concentrate {
++			previous, err = db.Read()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer func() { _ = previous.Close() }()
++		}
++		for start := 0; start < edges; start += chunk {
++			if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++				for i := start; i < min(edges, start+chunk); i++ {
++					from, to := oldTail(i), oldTail(i)
++					id, row := source(i)
++					if concentrate {
++						to = 0
++						if from == to {
++							continue
++						}
++						if err := rows.StageEdgeSources(ctx, w, edgeKey(from, i), nil, nil, func(edits *graphstore.EdgeSourceEdits) error {
++							return edits.Replace(id, &row, nil)
++						}); err != nil {
++							return err
++						}
++					}
++					if err := rows.StageEdgeSources(ctx, w, edgeKey(to, i), nil, &graphstore.Edge{}, func(edits *graphstore.EdgeSourceEdits) error {
++						return edits.Replace(id, nil, &row)
++					}); err != nil {
++						return err
++					}
++				}
++				return nil
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if previous != nil {
++			checkCut(previous, balancedOut, tails)
++			id, _ := source(edges - 1)
++			if _, found, err := rows.GetSelectedSource(ctx, previous, edgeKey(0, edges-1), id); err != nil || found {
++				t.Fatalf("older cut observed moved Edge Source: %t/%v", found, err)
++			}
++		}
++	}
++	checkServing := func(concentrated bool) {
++		t.Helper()
++		runtime, closeRuntime := open(ReceiptModeRestart)
++		defer closeRuntime()
++		graph := runtime.GraphCache()
++		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() ||
++			graph.VertexCount() != tails+edges || graph.EdgeCount() != edges ||
++			len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
++			t.Fatalf("resident descriptors or selected counts drifted: vertices %d/%d, edges %d/%d",
++				graph.VertexCount(), len(graph.SnapshotVertices()), graph.EdgeCount(), graph.ResidentEdgeCount())
++		}
++		degree, nonemptyTails := uint64(balancedOut), uint64(tails)
++		point := balancedOut - 1
++		if concentrated {
++			degree, nonemptyTails = edges, 1
++			point = edges - 1
++		}
++		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++			checkCut(view, degree, nonemptyTails)
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++		public := runtime.Executor().WithTraversalLimits(dataruntime.TraversalLimits{
++			WorkBudget: graphcache.PPRWorkBudget{MaxPushes: 64, MaxTouchedEdges: traversalRows}, MaxResults: 4,
++		}).Public()
++		detail, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail(0), Head: head(point)})
++		if err != nil || detail.GetEdge().GetWeight() != float32(point+1) {
++			t.Fatalf("selected point Edge = %v/%v, want %d", detail, err, point+1)
++		}
++		var peak uint64
++		refused := connect.NewError(connect.CodeResourceExhausted, errors.New("fixture workspace cap"))
++		charged := requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
++			peak = max(peak, bytes)
++			if bytes > workCap {
++				return refused
++			}
++			return nil
++		})
++		walk, err := public.Illuminate(charged, &pb.IlluminateRequest{
++			Seed: tail(0), Weighting: pb.Weighting_WEIGHTING_RAW,
++			Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
++		})
++		if concentrated {
++			if walk != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, graphcache.ErrStoredTraversalBudgetExceeded) {
++				t.Fatalf("concentrated traversal did not refuse at the row budget: %v/%v", walk, err)
++			}
++		} else {
++			emitted := walk.GetGraph().GetEdges()
++			if err != nil || len(walk.GetGraph().GetVertices()) != 2 || len(emitted) != 1 ||
++				emitted[0].GetTail() != tail(0) || emitted[0].GetHead() != head(point) ||
++				emitted[0].GetWeight() != float32(point+1) {
++				t.Fatalf("balanced traversal returned %v/%v", walk, err)
++			}
++		}
++		if peak == 0 || peak > workCap || graph.ResidentEdgeCount() != 0 || len(graph.SnapshotVertices()) != 0 ||
++			runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
++			t.Fatalf("traversal exceeded workspace or left a resident descriptor/pin: peak=%d", peak)
++		}
++		t.Logf("Full Receipt: vertices=%d edges=%d sources=%d nonempty tails=%d focused out-degree=%d resident Vertex/Edge=0/0 traversal=%v peak=%d/%d bytes",
++			tails+edges, edges, edges, nonemptyTails, degree, connect.CodeOf(err), peak, workCap)
++	}
++	reshape(false)
++	checkServing(false)
++	reshape(true)
++	checkServing(true)
++}

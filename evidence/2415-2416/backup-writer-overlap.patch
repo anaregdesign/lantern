@@ -1,0 +1,126 @@
+diff --git a/core/graphstore/backup_test.go b/core/graphstore/backup_test.go
+index 03023eef..dee5c5e9 100644
+--- a/core/graphstore/backup_test.go
++++ b/core/graphstore/backup_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"io/fs"
+ 	"os"
+ 	"path/filepath"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -15,6 +16,113 @@ import (
+ 	"github.com/anaregdesign/tarp"
+ )
+ 
++func TestHeldNativeBackupAndStagedWriterShareVolume(t *testing.T) {
++	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{0x29}
++	dbDir := filepath.Join(dir, "source")
++	raw, err := tarp.Open(dbDir, tarp.Options{MaxRecordBytes: 256 << 10, TargetSegmentBytes: 1 << 20})
++	if err != nil {
++		t.Fatal(err)
++	}
++	db, err := openDB(ctx, raw, dbDir, node, 0, true)
++	if err != nil {
++		_ = raw.Close()
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = db.Close() })
++	value := make([]byte, 128<<10)
++	for batch := range 7 {
++		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
++			for index := range 16 {
++				w.Put(append(ServicePrefix(gen), 92, byte(batch), byte(index)), value)
++			}
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	const capacity = 20 << 20
++	owner := scratch.NewVolumeBudget(capacity)
++	if err := db.SetVolumeBudget(owner); err != nil {
++		t.Fatal(err)
++	}
++	before, image := db.CommittedRevision(), filepath.Join(dir, "image")
++	reserved := make(chan uint64, 1)
++	release := make(chan struct{})
++	unblock := sync.OnceFunc(func() { close(release) })
++	defer unblock()
++	done := make(chan error, 1)
++	go func() {
++		_, err := db.Backup(ctx, image, func(_ uint64, revision uint64, _ *tarp.Snapshot) error {
++			if revision != before {
++				return errors.New("Backup pinned the wrong revision")
++			}
++			reserved <- owner.Observe().AccountedBytes
++			select {
++			case <-release:
++				return nil
++			case <-ctx.Done():
++				return ctx.Err()
++			}
++		})
++		done <- err
++	}()
++	var held uint64
++	select {
++	case held = <-reserved:
++	case err := <-done:
++		t.Fatalf("Backup ended before its owned cut: %v", err)
++	case <-ctx.Done():
++		t.Fatal(ctx.Err())
++	}
++	if held < 14<<20 || held > capacity {
++		t.Fatalf("actual Backup charged %d bytes", held)
++	}
++	key := func(gen uint64, index byte) []byte { return append(ServicePrefix(gen), 93, index) }
++	prepare := func(gen uint64, _ *tarp.Snapshot, w Writer) error {
++		for index := range byte(36) {
++			w.Put(key(gen, index), value)
++		}
++		return nil
++	}
++	_, err = db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20)
++	var outcome *tarp.OpError
++	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied || db.CommittedRevision() != before {
++		t.Fatalf("staged writer under held Backup = %v at revision %d", err, db.CommittedRevision())
++	}
++	if got := owner.Observe(); got.AccountedBytes != held || got.Refusals != 1 || db.StorageObservation().GraphRowRunOpenFiles != 0 {
++		t.Fatalf("refusal disturbed the live Backup or retained writer workspace: %+v", got)
++	}
++	unblock()
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	if _, err := db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20); err != nil || db.CommittedRevision() != before+1 {
++		t.Fatalf("writer retry = %v at revision %d", err, db.CommittedRevision())
++	}
++	if got := owner.Observe(); got.AccountedBytes != 0 || got.Refusals != 1 {
++		t.Fatalf("retry retained shared workspace: %+v", got)
++	}
++	archiveDir := filepath.Join(dir, "restored")
++	if err := Restore(ctx, image, archiveDir); err != nil {
++		t.Fatal(err)
++	}
++	archived, err := OpenExisting(ctx, archiveDir, node)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = archived.Close() }()
++	if err := archived.WithReadView(func(view *ReadView) error {
++		_, err := view.Snapshot.GetContext(ctx, key(view.Generation, 0))
++		if view.Revision != before || !errors.Is(err, tarp.ErrNotFound) {
++			t.Fatalf("restored Backup contained the post-retry writer: %d/%v", view.Revision, err)
++		}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	t.Logf("shared cap=%d actual Backup hold=%d refused before revision %d; retry selected revision %d; image restores revision %d", capacity, held, before+1, db.CommittedRevision(), archived.CommittedRevision())
++}
++
+ func TestBackupDestinationVolumeLeaseCoversCopyAndReleasesBeforeRetention(t *testing.T) {
+ 	ctx := t.Context()
+ 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

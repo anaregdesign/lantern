@@ -1,0 +1,154 @@
+diff --git a/server/internal/dataruntime/tarp_search_startup_test.go b/server/internal/dataruntime/tarp_search_startup_test.go
+index bb9c79c9..d20778d6 100644
+--- a/server/internal/dataruntime/tarp_search_startup_test.go
++++ b/server/internal/dataruntime/tarp_search_startup_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"math"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/anaregdesign/lantern/core/search"
+@@ -128,3 +129,141 @@ func TestReserveTarpSearchBaseSkipsOnlyTheSelectedIDAndNeverWraps(t *testing.T)
+ 		})
+ 	}
+ }
++
++func TestTarpSearchUnrelatedIndexGrowthKeepsCertifiedBoundedPages(t *testing.T) {
++	var smallRows, smallBytes int
++	for _, tc := range []struct {
++		name  string
++		terms int
++	}{{"small", 8}, {"large", 768}} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := t.Context()
++			dir := t.TempDir()
++			graphDir, indexDir := filepath.Join(dir, "graph"), filepath.Join(dir, "search")
++			runtime, executor := openTarpTestRuntime(t, graphDir, 16)
++			var noise strings.Builder
++			// The analyzer emits word and gram terms. Use an alphabet
++			// disjoint from "needle" so these grow only unrelated rows.
++			const alphabet = "qxyzvjkfwg"
++			for i := range tc.terms {
++				noise.WriteString(" qxy")
++				noise.WriteByte(alphabet[i/100])
++				noise.WriteByte(alphabet[i/10%10])
++				noise.WriteByte(alphabet[i%10])
++			}
++			put := func(key, body string) {
++				t.Helper()
++				if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
++					Key: key, Value: &pb.Vertex_String_{String_: body},
++				}}); err != nil {
++					t.Fatal(err)
++				}
++			}
++			for _, key := range []string{"docs:a", "docs:b", "docs:c", "docs:d"} {
++				put(key, "needle initial")
++			}
++			put("unmatched", noise.String())
++			derived, err := tarp.Open(indexDir, searchStorageOptions(t))
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() { _ = derived.Close() })
++			plan := tarpSearchStartup{
++				corpus: "test", fingerprint: "independent-index-axis/v1",
++				project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
++				analyzer:       search.NewScriptAwareAnalyzer(),
++				maxChangeBytes: 1 << 20, maxChangeKeys: 64,
++			}
++			baseID, err := runtime.tarp.openDiskSearch(ctx, derived, plan)
++			if err != nil || baseID == 0 {
++				t.Fatalf("sealing the derived base: %d/%v", baseID, err)
++			}
++			source := runtime.tarp.diskSearch.base.Load().Source()
++			var indexRows, indexBytes int
++			for row, err := range derived.Scan(ctx) {
++				if err != nil {
++					t.Fatal(err)
++				}
++				indexRows++
++				indexBytes += len(row.Key) + len(row.Value)
++			}
++			if tc.terms == 8 {
++				smallRows, smallBytes = indexRows, indexBytes
++			} else if indexRows < 10*smallRows || indexBytes < 10*smallBytes {
++				t.Fatalf("unrelated corpus did not grow: %d/%d rows, %d/%d encoded bytes", indexRows, smallRows, indexBytes, smallBytes)
++			}
++			put("docs:b", "needle updated")
++			check := func() {
++				t.Helper()
++				view, err := runtime.GraphStore().Read()
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer view.Close()
++				ref, err := readTarpSearchBaseRef(ctx, view)
++				if err != nil || ref.ID != baseID || ref.Source.Digest != source.Digest || ref.Source.Sequence != source.Sequence {
++					t.Fatalf("Graph-selected base changed: %+v/%v", ref, err)
++				}
++				cut, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
++				if err != nil || cut.epoch != source.Epoch || cut.last != source.Sequence+1 {
++					t.Fatalf("the selected cut must extend the known base by one accepted change: %+v/%v", cut, err)
++				}
++				captured, err := (searchReader{service: executor}).Capture(ctx, query.Spec{
++					Query: "needle", Limit: 2, FullVertex: true,
++					Budget: search.Budget{MaxPostingVisits: 128},
++				})
++				if err != nil || captured.BackendError != nil || len(captured.Hits) != 2 ||
++					captured.Hits[0].GetKey() != "docs:b" || captured.Hits[0].GetVertex().GetString_() != "needle updated" ||
++					captured.Stats.PostingVisits == 0 || captured.Stats.PostingVisits > 128 || captured.Stats.ChangeVisits != 1 {
++					t.Fatalf("query did not join the one accepted suffix to a bounded base probe: %+v/%v", captured, err)
++				}
++				limits := query.DefaultLimits()
++				limits.Enabled = true
++				limits.DefaultLimit, limits.MaxLimit = 1, 1
++				limits.MaxSessionHits, limits.MaxSessionBytes = 2, 4096
++				limits.WorkBudget.MaxPostingVisits = 128
++				executor.WithSearchLimits(limits)
++				request := &pb.SearchVerticesRequest{Query: "needle", Limit: 1,
++					Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX}
++				first, err := executor.SearchVertices(ctx, request)
++				if err != nil {
++					t.Fatal(err)
++				}
++				assertSearchPage(t, first, []string{"docs:b"}, true, true, true)
++				request.Cursor = first.GetNextCursor()
++				second, err := executor.SearchVertices(ctx, request)
++				if err != nil {
++					t.Fatal(err)
++				}
++				assertSearchPage(t, second, []string{"docs:a"}, true, true, false)
++				if first.GetHits()[0].GetVertex().GetString_() != "needle updated" ||
++					second.GetHits()[0].GetVertex().GetString_() != "needle initial" {
++					t.Fatal("retained projection did not carry the certified Graph cut")
++				}
++				if got := runtime.GraphStore().StorageObservation().GraphReadViews; got != 1 {
++					t.Fatalf("the cursor retained a Graph view after the page returned: %d views", got)
++				}
++				t.Logf("fixed vertices=5 terms_in_unmatched_vertex=%d sidecar_rows=%d encoded_sidecar_bytes=%d posting_visits=%d retained_pages=2",
++					tc.terms, indexRows, indexBytes, captured.Stats.PostingVisits)
++			}
++			check()
++			if err := runtime.Close(); err != nil {
++				t.Fatal(err)
++			}
++			if err := derived.Close(); err != nil {
++				t.Fatal(err)
++			}
++			runtime, executor = openTarpTestRuntime(t, graphDir, 16)
++			after, err := tarp.OpenExisting(ctx, indexDir, searchStorageOptions(t))
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() { _ = after.Close() })
++			reused, err := runtime.tarp.openDiskSearch(ctx, after, plan)
++			if err != nil || reused != baseID {
++				t.Fatalf("derived reopen did not reuse the selected base: %d/%v", reused, err)
++			}
++			check()
++		})
++	}
++}

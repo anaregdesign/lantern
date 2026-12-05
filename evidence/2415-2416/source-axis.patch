@@ -1,0 +1,203 @@
+diff --git a/server/provider/graph_storage_test.go b/server/provider/graph_storage_test.go
+index fbd736fd..b9d6f21f 100644
+--- a/server/provider/graph_storage_test.go
++++ b/server/provider/graph_storage_test.go
+@@ -1,6 +1,7 @@
+ package provider
+ 
+ import (
++	"encoding/binary"
+ 	"errors"
+ 	"os"
+ 	"path/filepath"
+@@ -15,12 +16,14 @@ import (
+ 	"github.com/anaregdesign/lantern/core/graphstore"
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
++	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/backup"
+ 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+ 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+ 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+ 	"github.com/anaregdesign/lantern/server/internal/query"
++	"github.com/anaregdesign/lantern/server/internal/requestbudget"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+@@ -590,3 +593,175 @@ func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t
+ 		check(runtime, 1)
+ 	})
+ }
++
++func TestGraphStoreStructuralSourceAxis(t *testing.T) {
++	ctx := t.Context()
++	const (
++		small          = 4096
++		large          = 32768
++		chunk          = 128
++		workCap uint64 = 16 << 10
++	)
++	cache := CacheConfig{
++		CacheSettings: CacheSettings{
++			DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour,
++			MaxVertices: 4, MaxEdges: 2,
++			TarpBudgets: tarpstorage.Budgets{BTreeMemoryBytes: 8 << 20, ValueCacheBytes: 40 << 20},
++		},
++		namespaceFormat: keyspace.Version,
++	}
++	node := hlc.NodeID{0x52}
++	replication := ReplicationConfig{NodeID: node, nodeIDExplicit: true}
++	log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
++	open := func(mode ReceiptMode) (*dataruntime.ServingRuntime, func()) {
++		t.Helper()
++		runtime, closeRuntime, err := NewServingRuntime(validReceiptProviderConfig(mode), cache, SearchConfig{}, log, replication, backup.Config{}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(closeRuntime)
++		return runtime, closeRuntime
++	}
++	rows, err := graphstorage.Rows()
++	if err != nil {
++		t.Fatal(err)
++	}
++	key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
++	header := graphstore.Edge{}
++	source := func(i uint64) (graphstore.SourceID, graphstore.Source) {
++		var id graphstore.SourceID
++		binary.BigEndian.PutUint64(id.ContribID[16:], i)
++		return id, graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(i), NodeID: node}, Weight: float32(1 + i%8)}
++	}
++	fresh, closeFresh := open(ReceiptModeFresh)
++	if _, err := fresh.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "tail"}, {Key: "head"}}}); err != nil {
++		t.Fatal(err)
++	}
++	closeFresh()
++
++	checkCut := func(view *graphstore.ReadView, n int) {
++		t.Helper()
++		stats, err := view.Rows().VerifyTopology(ctx)
++		if err != nil || stats.Edges != 1 || stats.NonemptyTails != 1 {
++			t.Fatalf("selected topology = %+v/%v", stats, err)
++		}
++		degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key.Tail)
++		if err != nil || degree.Out != 1 || degree.In != 0 {
++			t.Fatalf("fixed Tail degree = %+v/%v", degree, err)
++		}
++		canonicalCount, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), key, n+1)
++		if err != nil || canonicalCount != n {
++			t.Fatalf("canonical Source count = %d/%v, want %d", canonicalCount, err, n)
++		}
++		orderCount := 0
++		err = rows.VisitOrderedEdgeSources(ctx, view, key, header, func(graphstore.SourceID, graphstore.Source) error {
++			orderCount++
++			return nil
++		})
++		if err != nil || orderCount != n {
++			t.Fatalf("ordered Source count = %d/%v, want %d", orderCount, err, n)
++		}
++		for _, sample := range []uint64{1, uint64(n / 2), uint64(n)} {
++			id, want := source(sample)
++			got, found, err := rows.GetSelectedSource(ctx, view, key, id)
++			if err != nil || !found || !got.Equal(want) {
++				t.Fatalf("Source %d = %+v/%t/%v, want %+v", sample, got, found, err, want)
++			}
++		}
++	}
++
++	// Direct, bounded fixture writes preserve one relay history; only the
++	// selected Source cardinality changes between Full provider opens.
++	seed := func(first, last uint64) {
++		t.Helper()
++		db, err := graphstore.OpenExistingWithBudgets(ctx, cache.DataDir, node, cache.TarpBudgets)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer func() { _ = db.Close() }()
++		var previous *graphstore.ReadView
++		if first > 1 {
++			previous, err = db.Read()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer func() { _ = previous.Close() }()
++		}
++		for start := first; start <= last; start += chunk {
++			if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++				return rows.StageEdgeSources(ctx, w, key, nil, &header, func(edits *graphstore.EdgeSourceEdits) error {
++					for i := start; i <= min(last, start+chunk-1); i++ {
++						id, row := source(i)
++						if err := edits.Replace(id, nil, &row); err != nil {
++							return err
++						}
++					}
++					return nil
++				})
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if previous != nil {
++			checkCut(previous, small)
++			next, _ := source(small + 1)
++			if _, found, err := rows.GetSelectedSource(ctx, previous, key, next); err != nil || found {
++				t.Fatalf("older pin observed the enlarged Source scope: %t/%v", found, err)
++			}
++		}
++	}
++	checkServing := func(n int) uint64 {
++		t.Helper()
++		runtime, closeRuntime := open(ReceiptModeRestart)
++		defer closeRuntime()
++		graph := runtime.GraphCache()
++		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() ||
++			graph.VertexCount() != 2 || graph.EdgeCount() != 1 ||
++			len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
++			t.Fatalf("reopen did not retain the certified sparse cut: vertices %d/%d, edges %d/%d",
++				graph.VertexCount(), len(graph.SnapshotVertices()), graph.EdgeCount(), graph.ResidentEdgeCount())
++		}
++		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++			checkCut(view, n)
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++		wantWeight := float32(n * 36 / 8)
++		public := runtime.Executor().Public()
++		detail, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
++		if err != nil || detail.GetEdge().GetWeight() != wantWeight {
++			t.Fatalf("point Edge = %v/%v, want weight %v", detail, err, wantWeight)
++		}
++		refused := connect.NewError(connect.CodeResourceExhausted, errors.New("fixture response-workspace limit"))
++		scan := &pb.ScanEdgesRequest{TailPrefix: "tail", HeadPrefix: "head", Limit: 2}
++		if page, err := public.ScanEdges(requestbudget.WithResponseMaterialization(ctx, func(uint64) error { return refused }), scan); page != nil || !errors.Is(err, refused) {
++			t.Fatalf("ScanEdges bypassed denied response work: %v/%v", page, err)
++		}
++		var peak uint64
++		charged := requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
++			peak = max(peak, n)
++			if n > workCap {
++				return refused
++			}
++			return nil
++		})
++		page, err := public.ScanEdges(charged, scan)
++		if err != nil || len(page.GetEdges()) != 1 || page.GetEdges()[0].GetWeight() != wantWeight || len(page.GetNextCursor()) != 0 || peak == 0 {
++			t.Fatalf("charged Edge scan = %v/%v, want weight %v within %d bytes (peak %d)", page, err, wantWeight, workCap, peak)
++		}
++		if graph.ResidentEdgeCount() != 0 || len(graph.SnapshotVertices()) != 0 || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
++			t.Fatal("point/scan retained an Edge bucket, Vertex descriptor or read pin")
++		}
++		t.Logf("Full Receipt reopen: selected vertices=2 edges=1 degree=1 sources=%d resident Vertex=0 Edge=0 weight=%v charged peak=%d/%d bytes", n, wantWeight, peak, workCap)
++		return peak
++	}
++
++	seed(1, small)
++	before := checkServing(small)
++	seed(small+1, large)
++	after := checkServing(large)
++	if before != after {
++		t.Fatalf("Source count changed the application workspace peak: %d -> %d", before, after)
++	}
++}

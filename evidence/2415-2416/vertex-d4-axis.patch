@@ -1,0 +1,135 @@
+diff --git a/core/graphcache/storage_vertex_tombstone_witness_test.go b/core/graphcache/storage_vertex_tombstone_witness_test.go
+index 4c823ad1..e4cd7b4b 100644
+--- a/core/graphcache/storage_vertex_tombstone_witness_test.go
++++ b/core/graphcache/storage_vertex_tombstone_witness_test.go
+@@ -2,6 +2,7 @@ package graphcache
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+@@ -10,6 +11,122 @@ import (
+ 	"github.com/anaregdesign/tarp"
+ )
+ 
++func TestVertexD4StructuralAnchors(t *testing.T) {
++	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
++	now := time.Unix(20_000, 0).UTC()
++	const small, large = 4_096, 32_768
++	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	db, err := graphstore.Open(ctx, dir, node)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = db.Close() })
++	floorKey := func(index int) graphstore.FloorKey[string] {
++		return graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: fmt.Sprintf("retired:%05d", index)}
++	}
++	floor := func(index int) graphstore.Floor {
++		return graphstore.Floor{HLC: hlc.Timestamp{WallNs: int64(index), NodeID: node}, Expiration: now.Add(time.Hour + time.Duration(index)*time.Second)}
++	}
++	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
++		return rows.PutVertex(b, gen, "one", graphstore.Vertex[string]{Value: "fixed"})
++	}); err != nil {
++		t.Fatal(err)
++	}
++	seed := func(first, last int) {
++		t.Helper()
++		for start := first; start <= last; start += 128 {
++			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
++				for index := start; index < min(start+128, last+1); index++ {
++					if err := rows.PutFloor(b, gen, floorKey(index), floor(index)); err != nil {
++						return err
++					}
++				}
++				return nil
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check := func(count int) {
++		t.Helper()
++		c := NewGraphCacheWithStaging[string, string](time.Hour)
++		c.RetainDanglingEdgeHistory()
++		EnableStorageKeyPrefixIndex(c)
++		c.applicationClock = func() time.Time { return now }
++		c.SetCausalMetadataLimits(CausalMetadataLimits{MaxVertexEntries: large})
++		if err := db.WithReadView(func(v *graphstore.ReadView) error {
++			return c.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, v)
++		}); err != nil {
++			t.Fatal(err)
++		}
++		if err := c.CompleteStorageRecovery(ctx); err != nil {
++			t.Fatal(err)
++		}
++		if err := c.CertifyStorageVertexTombstones(ctx); err != nil {
++			t.Fatal(err)
++		}
++		stats := c.CausalMetadataStats()
++		if c.VertexCount() != 1 || stats.VertexEntries != count || !stats.OldestVertexRetentionDeadline.Equal(floor(1).Expiration) ||
++			len(c.vertexTombstones) != 0 || len(c.vertexTombstoneEdits) != 0 || c.vertexTombstoneDeadlines.entries != nil || c.vertexTombstoneDeadlines.positions != nil {
++			t.Fatalf("D4 count stats=%+v tombstones=%d edits=%d heap=%d clock=%d", stats, len(c.vertexTombstones), len(c.vertexTombstoneEdits), len(c.vertexTombstoneDeadlines.entries), len(c.vertexHLC))
++		}
++		for _, index := range []int{1, count / 2, count} {
++			if err := db.WithReadView(func(view *graphstore.ReadView) error {
++				got, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey(index))
++				if err != nil || !found || got.HLC != floor(index).HLC || !got.Expiration.Equal(floor(index).Expiration) {
++					t.Fatalf("D4 %d = %+v/%t/%v", index, got, found, err)
++				}
++				return nil
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		stamp := hlc.Timestamp{WallNs: int64(large + 1), NodeID: node}
++		tx, err := c.BeginVertexPutContext(ctx, []VertexItem[string, string]{{Key: "new", Value: "new"}}, stamp, false, nil)
++		if tx != nil {
++			tx.Abort()
++		}
++		if count == small && err != nil {
++			t.Fatalf("small D4 census refused admitted growth: %v", err)
++		}
++		if count == large {
++			var exhausted *CausalMetadataCapacityError
++			if !errors.As(err, &exhausted) || exhausted.Current != large || exhausted.Requested != 1 {
++				t.Fatalf("configured D4 cap refusal = %v", err)
++			}
++		}
++		if c.CausalMetadataStats().VertexEntries != count {
++			t.Fatal("admission probe changed causal ownership")
++		}
++		t.Logf("D4=%d vertices=%d residentD4=%d deadlineEntries=%d pendingEdits=%d logicalCausalBytes=%d", count, c.VertexCount(), len(c.vertexTombstones), len(c.vertexTombstoneDeadlines.entries), len(c.vertexTombstoneEdits), stats.VertexEstimatedBytes)
++	}
++	seed(1, small)
++	check(small)
++	old, err := db.Read()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = old.Close() }()
++	seed(small+1, large)
++	if value, present, err := rows.GetFloor(old.Snapshot, old.Generation, floorKey(large)); err != nil || present {
++		t.Fatalf("old D4 pin observed a newly written floor: %+v/%t/%v", value, present, err)
++	}
++	if err := errors.Join(old.Close(), db.Close()); err != nil {
++		t.Fatal(err)
++	}
++	db, err = graphstore.OpenExisting(ctx, dir, node)
++	if err != nil {
++		t.Fatal(err)
++	}
++	check(large)
++}
++
+ func TestDurableVertexTombstoneMinimumAndCapacityFollowAppliedOverlay(t *testing.T) {
+ 	ctx := t.Context()
+ 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

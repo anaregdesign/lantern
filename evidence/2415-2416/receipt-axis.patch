@@ -1,0 +1,237 @@
+diff --git a/server/internal/dataruntime/tarp_receipt_test.go b/server/internal/dataruntime/tarp_receipt_test.go
+index ef13b13d..48f4f15e 100644
+--- a/server/internal/dataruntime/tarp_receipt_test.go
++++ b/server/internal/dataruntime/tarp_receipt_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"context"
+ 	"encoding/binary"
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -1189,3 +1190,224 @@ func TestTarpReceiptVertexPublicationUsesCertifiedConnectedTopology(t *testing.T
+ 		t.Fatalf("incident Receipt Delete did not defer before WAL: %v", err)
+ 	}
+ }
++
++type receiptGrowthSender func(*pb.SnapshotResponse) error
++
++func (send receiptGrowthSender) Send(frame *pb.SnapshotResponse) error { return send(frame) }
++
++func TestTarpReceiptRetentionIndependentGrowth(t *testing.T) {
++	const groupWidth = 16
++	for _, tc := range []struct {
++		name         string
++		activeGroups int
++		retiredCount int
++	}{
++		{"small", 1, 16},
++		{"active-growth", 20, 16},
++		{"retired-growth", 1, 320},
++		{"retired-multi-run", 1, 5000},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, dir := t.Context(), t.TempDir()
++			config := baselineRuntimeTestConfig(dir)
++			config.Receipt.MaxEntries = 8192
++			config.Log.Capacity = 4
++			image := newReceiptBaselineTestImage(t, config)
++			issued := image.capture.Receipts.ClockHighWater()
++			retiredPolicy := config.Receipt
++			retiredPolicy.Epoch = mutationreceipt.Epoch{0x47}
++			retiredPolicy.ClockHighWater = issued
++			retired, err := mutationreceipt.New(retiredPolicy)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var firstRetired, lastRetired mutationreceipt.ID
++			for i := 1; i <= tc.retiredCount; i++ {
++				var nonce [24]byte
++				var group mutationreceipt.GroupID
++				binary.BigEndian.PutUint64(nonce[:], uint64(i))
++				binary.BigEndian.PutUint64(group[:], uint64(i))
++				id, err := mutationreceipt.NewID(retiredPolicy.Epoch, issued, nonce)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if i == 1 {
++					firstRetired = id
++				}
++				lastRetired = id
++				tx, err := retired.Begin(issued)
++				if err != nil {
++					t.Fatal(err)
++				}
++				intent := mutationreceipt.Intent{ID: id, Group: group, Count: 1, Kind: mutationreceipt.PutVertex, Digest: mutationreceipt.IntentDigest(nonce[:])}
++				if mode, _, err := tx.Classify([]mutationreceipt.Intent{intent}); err != nil || mode != mutationreceipt.Fresh {
++					t.Fatalf("retired row %d: %v/%v", i, mode, err)
++				}
++				outcome := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
++				if i%2 == 0 {
++					outcome = pb.PutOutcome_PUT_OUTCOME_EXPIRED
++				}
++				if err := tx.Reserve([][]byte{{byte(outcome)}}); err != nil {
++					t.Fatal(err)
++				}
++				if err := tx.Stage(); err != nil {
++					t.Fatal(err)
++				}
++				tx.Commit()
++			}
++			history, err := retired.Snapshot()
++			if err != nil {
++				t.Fatal(err)
++			}
++			setReceiptBaselineTestRetired(&image, mutationreceipt.RetiredCatalogSnapshot{
++				Version: 1, ClockHighWaterMillis: history.ClockHighWaterMillis,
++				Epochs: []mutationreceipt.RetiredEpochSnapshot{{Policy: tarpRetiredEpochPolicy(retiredPolicy), State: history}},
++			})
++			config.BaselineCodec = image.codec
++			rt, exec := openTarpReceiptTestRuntime(t, dir, config, true)
++			if err := exec.InstallReceiptBaseline(ctx, image.capture); err != nil {
++				t.Fatal(err)
++			}
++			var first *pb.PutVerticesRequest
++			var original *pb.PutVerticesResponse
++			var lastActive []byte
++			var logicalBytes uint64
++			for i := 0; i < tc.activeGroups; i++ {
++				receiptContext := publicReceiptContext(t, rt, byte(i+1), groupWidth)
++				for j := range groupWidth {
++					var nonce [24]byte
++					binary.BigEndian.PutUint64(nonce[:], uint64(i*groupWidth+j+1))
++					id, err := mutationreceipt.NewID(config.Receipt.Epoch, time.Now().Add(-time.Second), nonce)
++					if err != nil {
++						t.Fatal(err)
++					}
++					receiptContext.OperationIds[j] = id.Bytes()
++					lastActive = id.Bytes()
++				}
++				request := &pb.PutVerticesRequest{ReceiptContext: receiptContext}
++				for j := range groupWidth {
++					vertex := &pb.Vertex{Key: fmt.Sprintf("fixed-%02d", j), Value: &pb.Vertex_Int64{Int64: int64(j)}}
++					if j == 0 {
++						vertex.Expiration = timestamppb.New(issued.Add(-time.Hour))
++					}
++					request.Vertices = append(request.Vertices, vertex)
++				}
++				response, err := exec.PutVertices(ctx, request)
++				if err != nil || len(response.GetOutcomes()) != groupWidth || response.Outcomes[0] != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
++					t.Fatalf("active batch %d: %v/%v", i, response, err)
++				}
++				if first == nil {
++					first, original = request, response
++				}
++			}
++			// Evict all Receipt relay entries and leave the same fixed relay
++			// count and even the same payload shape in all three cases.
++			for i := range config.Log.Capacity {
++				if _, err := exec.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "fixed-01", Value: &pb.Vertex_Int64{Int64: int64(i)}}}); err != nil {
++					t.Fatal(err)
++				}
++			}
++			wantActive := uint64(tc.activeGroups*groupWidth + 1)
++			seq := exec.LocalSeq(config.NodeID)
++			if err := rt.Close(); err != nil {
++				t.Fatal(err)
++			}
++			rt, exec = openTarpReceiptTestRuntime(t, dir, config, false)
++			if _, err := os.Stat(rt.receipt.retiredSpoolPath); !errors.Is(err, os.ErrNotExist) {
++				t.Fatalf("retired relationship scratch not cleaned after reopen: %v", err)
++			}
++			assertCold := func() {
++				t.Helper()
++				stats := rt.receipt.store.Stats()
++				if stats.Entries != 0 || stats.Bytes != 0 || rt.receipt.retired != nil {
++					t.Fatalf("resident receipt mirror: %+v, retired=%p", stats, rt.receipt.retired)
++				}
++				if _, err := rt.receipt.store.Snapshot(); !errors.Is(err, mutationreceipt.ErrTransactionState) {
++					t.Fatalf("runtime unexpectedly exposes a detached active Store: %v", err)
++				}
++			}
++			assertCold()
++			if n := len(rt.log.RetainedEntries()); n != config.Log.Capacity {
++				t.Fatalf("unexpected reopened relay length %d", n)
++			}
++			view, err := rt.GraphStore().Read()
++			if err != nil {
++				t.Fatal(err)
++			}
++			cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
++			if closeErr := view.Close(); err != nil || closeErr != nil || cut.count != wantActive || cut.retiredCount != uint64(tc.retiredCount)+1 {
++				t.Fatalf("selected witness after reopen: %+v, %v/%v", cut, err, closeErr)
++			}
++			statuses, err := exec.GetReceiptStatuses(ctx, &pb.GetReceiptStatusesRequest{OperationIds: [][]byte{
++				first.ReceiptContext.OperationIds[0], firstRetired.Bytes(), lastActive, lastRetired.Bytes(),
++			}})
++			if err != nil || len(statuses.GetStatuses()) != 4 {
++				t.Fatalf("point statuses after reopen: %v/%v", statuses, err)
++			}
++			for i, got := range statuses.GetStatuses() {
++				outcome := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
++				if i == 0 || i == 3 {
++					outcome = pb.PutOutcome_PUT_OUTCOME_EXPIRED
++				}
++				if got.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
++					got.GetReceipt().GetOriginalResult().GetPutVertexOutcome() != outcome {
++					t.Fatalf("point status changed: %v", got)
++				}
++			}
++			if replay, err := exec.PutVertices(ctx, first); err != nil || !proto.Equal(replay, original) || exec.LocalSeq(config.NodeID) != seq {
++				t.Fatalf("original replay selected another effect: %v/%v", replay, err)
++			}
++			var previous mutationreceipt.ID
++			var activeFrames, retiredFrames uint64
++			var receivedFooter bool
++			sender := receiptGrowthSender(func(frame *pb.SnapshotResponse) error {
++				if row := frame.GetReceipt(); row != nil {
++					receipt, err := receiptFromSnapshotRow(row)
++					if err != nil || bytes.Compare(previous[:], receipt.ID[:]) >= 0 {
++						t.Fatalf("noncanonical receipt order at %x: %v", receipt.ID, err)
++					}
++					previous = receipt.ID
++					outcome := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
++					switch receiptSnapshotReceiptEpoch(receipt.ID) {
++					case config.Receipt.Epoch:
++						activeFrames++
++						logicalBytes += receipt.LogicalBytes()
++						if receipt.Index == 0 {
++							outcome = pb.PutOutcome_PUT_OUTCOME_EXPIRED
++						}
++					case retiredPolicy.Epoch:
++						retiredFrames++
++						if binary.BigEndian.Uint64(receipt.Group[:])%2 == 0 {
++							outcome = pb.PutOutcome_PUT_OUTCOME_EXPIRED
++						}
++					default:
++						t.Fatalf("unexpected receipt epoch in stream: %x", receipt.ID)
++					}
++					want := []byte{byte(outcome)}
++					if receipt.ID == image.id {
++						want = image.capture.Receipts.Receipts[0].Result
++					}
++					if !bytes.Equal(receipt.Result, want) {
++						t.Fatalf("original bytes changed for %x: %x != %x", receipt.ID, receipt.Result, want)
++					}
++				}
++				if footer := frame.GetFooter(); footer != nil {
++					receivedFooter = true
++					if footer.GetActiveReceiptCount() != wantActive || footer.GetRetiredReceiptCount() != uint64(tc.retiredCount) {
++						t.Fatalf("snapshot count mismatch: %v", footer)
++					}
++				}
++				return nil
++			})
++			if err = rt.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}, sender); err != nil {
++				t.Fatal(err)
++			}
++			if !receivedFooter || activeFrames != wantActive || retiredFrames != uint64(tc.retiredCount) || logicalBytes != cut.bytes {
++				t.Fatalf("native stream differs from selected cut: %d/%d active/retired, %d/%d logical bytes", activeFrames, retiredFrames, logicalBytes, cut.bytes)
++			}
++			assertCold()
++			t.Logf("active=%d retired=%d logical_active_bytes=%d clock_store_entries=0 clock_store_bytes=0 retired_mirror=false relay_length=%d",
++				activeFrames, retiredFrames, logicalBytes, len(rt.log.RetainedEntries()))
++		})
++	}
++}
