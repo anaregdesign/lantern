@@ -84,15 +84,15 @@ the runtime for durable recovery, as does an interruption between Tarp
 selection and visibility release. Pending GraphOnly effects with overlapping
 scope still use their ordered repair proof.
 
-On a certified namespaced sparse Receipt cut, an ordinary peer Vertex Put
+On a certified namespaced sparse Receipt cut, an ordinary local or peer Vertex Put
 or exact Delete can also stage while an unrelated Original awaits repair.
 The full fault-owner census must exclude the requested Vertex rows and
-their incident Edge effects. Overlap is refused before the durable peer clock
-is observed. Admitted mutations retain ordinary clock handling; a definite
-WAL refusal leaves Graph, Origin and Relay unselected and only the immutable
-sender delivery queued. The earlier Original keeps its repair proof, and
-either operation can select first. This does not admit shared-endpoint
-borrowing on Receipt cuts.
+their incident Edge effects. Peer overlap is refused before the durable
+remote clock is observed; admitted operations retain ordinary clock handling.
+A definite WAL refusal leaves Graph, Origin and Relay unselected. The local
+caller can retry as fresh work, and the peer keeps only its immutable delivery
+queued. The earlier Original keeps its proof, and either operation can select
+first. This does not admit shared-endpoint borrowing on Receipt cuts.
 
 A certified ordinary local Vertex Put or exact Delete in GraphOnly or sparse
 Receipt remains cancelable until the WAL attempt begins. Before then,
