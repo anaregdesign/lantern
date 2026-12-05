@@ -79,9 +79,7 @@ func (f diskFooter) validateCapacity() error {
 }
 
 func (q *diskQuery) effectiveCapacity() (diskCapacity, error) {
-	return q.effectiveCapacityReading(func(token Token) ([]byte, error) {
-		return q.read(diskKey(q.index.base, diskTermRow, uint8(token.Class), token.Term))
-	})
+	return q.effectiveCapacityReading(q.readTerm)
 }
 
 func (q *diskQuery) effectiveCapacityReading(readTerm func(Token) ([]byte, error)) (diskCapacity, error) {

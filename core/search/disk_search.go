@@ -197,6 +197,7 @@ type diskQuery struct {
 	cursorKeyBytes   uint64
 	rankBackingBytes uint64
 	rankKeyBytes     uint64
+	rankInputBytes   uint64
 	planningBytes    uint64
 	preparedBytes    uint64
 	overlayReadBytes uint64 // active input frames across nested absolute quotes
@@ -225,7 +226,8 @@ func (q *diskQuery) admitWorkspace(extra uint64) error {
 	if len(q.overlay.addedKeys) != 0 {
 		overlay += 512 + 64*uint64(len(q.overlay.addedKeys))
 	}
-	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.planningBytes + q.preparedBytes + q.overlayReadBytes
+	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.rankInputBytes
+	owned += q.planningBytes + q.preparedBytes + q.overlayReadBytes
 	if extra > math.MaxUint64-owned {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: q.work.budget.MaxDiskReadBytes}
 	}
@@ -549,6 +551,12 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 	if doc.key == "" {
 		return q.work.candidateSkip()
 	}
+	if q.reserveWorkspace != nil && id <= q.index.footer.Documents {
+		// The row read covered the detached key. Keep it charged during
+		// scoring until the rank window adopts it or this candidate ends.
+		q.rankInputBytes = uint64(len(doc.key))
+		defer func() { q.rankInputBytes = 0 }()
+	}
 	contains := candidateFilterFromContext[string](q.work.ctx)
 	if (contains != nil && !contains(doc.key)) || (accept != nil && !accept(doc.key)) {
 		return q.work.candidateSkip()
@@ -566,7 +574,7 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 		return nil
 	}
 	if q.reserveWorkspace != nil {
-		if err := q.admitRank(results, k, doc.key, replacing); err != nil {
+		if err := q.admitRank(results, k, replacing); err != nil {
 			return err
 		}
 	}
@@ -579,25 +587,21 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 	return nil
 }
 
-func (q *diskQuery) admitRank(results *topKHeap[string], limit int, key string, replacing bool) error {
-	var newKey uint64
-	if _, borrowed := q.overlay.addedKeys[key]; !borrowed {
-		newKey = uint64(len(key))
-	}
+func (q *diskQuery) admitRank(results *topKHeap[string], limit int, replacing bool) error {
 	if !replacing && len(results.entries) == cap(results.entries) {
 		capacity := len(results.entries) + 1
 		if len(results.entries) <= math.MaxInt/2 {
 			capacity = min(limit, max(capacity, 2*len(results.entries)))
 		}
 		newBacking := 24 * uint64(capacity)
-		if err := q.admitWorkspace(newBacking + newKey); err != nil {
+		if err := q.admitWorkspace(newBacking); err != nil {
 			return err
 		}
 		entries := make([]Result[string], len(results.entries), capacity)
 		copy(entries, results.entries)
 		results.entries = entries
 		q.rankBackingBytes = newBacking
-	} else if err := q.admitWorkspace(newKey); err != nil {
+	} else if err := q.admitWorkspace(0); err != nil {
 		return err
 	}
 	if replacing {
@@ -606,7 +610,8 @@ func (q *diskQuery) admitRank(results *topKHeap[string], limit int, key string, 
 			q.rankKeyBytes -= uint64(len(old))
 		}
 	}
-	q.rankKeyBytes += newKey
+	q.rankKeyBytes += q.rankInputBytes
+	q.rankInputBytes = 0
 	return nil
 }
 
@@ -621,11 +626,18 @@ func (q *diskQuery) document(id uint64, keyPrefix string) (diskDocValue, error) 
 		}
 		return doc, nil
 	}
-	value, err := q.required(q.documentLookupKey(id))
+	key := q.documentLookupKey(id)
+	// The read quote covers the owned row and the copy of its matching key.
+	value, err := q.readAdmittedValue(key, diskSliceBytes(key), q.admitWorkspace)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return diskDocValue{}, diskInvalid("missing published index row")
+	}
 	if err != nil {
 		return diskDocValue{}, err
 	}
-	return decodeDiskDocWithinPrefix(value, keyPrefix)
+	doc, err := decodeDiskDocWithinPrefix(value, keyPrefix)
+	doc.version = nil // Ranking keeps no borrowed view of the encoded row.
+	return doc, err
 }
 
 func (q *diskQuery) documentLookupKey(id uint64) []byte {

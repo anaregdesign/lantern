@@ -812,6 +812,7 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	t.Setenv("LANTERN_DATA_DIR", t.TempDir())
+	t.Setenv("LANTERN_MAX_KEY_LEN", "1048576")
 	config, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
@@ -831,11 +832,14 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	}
 	seed, closeSeed := open(false)
 	owned := bytes.Repeat([]byte{0xfe}, 64<<10) // payload is binary, so keys own rank evidence
+	wideCandidate := "discard:" + strings.Repeat("-", 900<<10)
 	if _, err := seed.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "huge:alpha", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xff}, 400<<10)}},
 		{Key: "held:alpha", Value: &pb.Vertex_Bytes{Bytes: owned}},
 		{Key: "held:bravo", Value: &pb.Vertex_Bytes{Bytes: owned}},
 		{Key: "held:charlie", Value: &pb.Vertex_Bytes{Bytes: owned}},
+		{Key: wideCandidate, Value: &pb.Vertex_String_{String_: "witness"}},
+		{Key: "retained:a", Value: &pb.Vertex_String_{String_: "witness"}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -925,6 +929,19 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	final, err := call(request)
 	if err != nil || len(final.Msg.GetHits()) != 1 || final.Msg.GetHits()[0].GetKey() != "held:charlie" || len(final.Msg.GetNextCursor()) != 0 {
 		t.Fatalf("terminal cursor changed: %t/%v", final != nil, err)
+	}
+
+	request = &pb.SearchVerticesRequest{Query: "witness", Prefix: "retained:", Limit: 1, Projection: pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE}
+	// Enough to encode the small result, but not to materialize the wide
+	// stored candidate that must be checked before applying the key prefix.
+	headroom(1280 << 10)
+	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("wide stored candidate bypassed Search workspace admission: %t/%v", response != nil, err)
+	}
+	headroom(3 << 20)
+	retried, err := call(request)
+	if err != nil || len(retried.Msg.GetHits()) != 1 || retried.Msg.GetHits()[0].GetKey() != "retained:a" || len(retried.Msg.GetNextCursor()) != 0 {
+		t.Fatalf("retry changed the prefix-scoped rank: %t/%v", retried != nil, err)
 	}
 }
 

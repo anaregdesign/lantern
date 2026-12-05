@@ -544,12 +544,12 @@ func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
 		t.Fatalf("metered changed cut = %v / %v / %v, want %v / %v", ranked, stats, err, plain, plainStats)
 	}
 	// Each term fits in one block. The first candidate follows two
-	// cursor shell/value pairs and the rank heap quote, not the overlay
-	// phase, which can read values of the same width.
-	if firstCandidate < 5 {
+	// cursor shell/value pairs, the rank heap, and the document key/row
+	// quotes, not the overlay phase, which can read similar widths.
+	if firstCandidate < 7 {
 		t.Fatalf("no metered cursor setup before ranking: %v", quotes)
 	}
-	setup := quotes[firstCandidate-5 : firstCandidate]
+	setup := quotes[firstCandidate-7 : firstCandidate-2]
 	firstWidth, secondWidth := 2*uint64(len(first)), 2*uint64(len(second))
 	growth := [2]uint64{setup[1] - setup[0], setup[3] - setup[2]}
 	if (growth != [2]uint64{firstWidth, secondWidth} && growth != [2]uint64{secondWidth, firstWidth}) ||
@@ -651,10 +651,13 @@ func TestDiskSearchRankWorkspaceRefusesOnlyOwnedAdmittedKeys(t *testing.T) {
 	source := diskTestSource()
 	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
 	short := "a"
-	long := "b:" + strings.Repeat("k", 64<<10)
+	const keyBytes = 64 << 10
+	long := "b:" + strings.Repeat("k", keyBytes)
+	last := "c:" + strings.Repeat("k", keyBytes)
 	docs := []DiskDocument{
 		{Key: short, Document: Text("needle")},
 		{Key: long, Document: Text("needle")},
+		{Key: last, Document: Text("needle")},
 	}
 	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
 		t.Fatal(err)
@@ -666,21 +669,69 @@ func TestDiskSearchRankWorkspaceRefusesOnlyOwnedAdmittedKeys(t *testing.T) {
 
 	refusal := errors.New("ranked key cannot fit in the shared search workspace")
 	limit := func(bytes uint64) error {
-		if bytes >= uint64(len(long)) {
+		// Each row can be read in isolation, but not while keeping the
+		// previous wide, winning key in the ranked window.
+		if bytes > 5*keyBytes/2 {
 			return refusal
 		}
 		return nil
 	}
-	ranked, _, err := index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 2, nil, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
+	ranked, _, err := index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 3, nil, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
 	if ranked != nil || !errors.Is(err, refusal) {
 		t.Fatalf("unadmitted ranked key returned partial results: %v, %v", ranked, err)
 	}
-	ranked, _, err = index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 2, func(key string) bool { return key == short }, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
-	if err != nil || len(ranked) != 1 || ranked[0].ID != short {
+	ranked, _, err = index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 3, func(key string) bool { return key != long }, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
+	if err != nil || len(ranked) != 2 || ranked[0].ID != short || ranked[1].ID != last {
 		t.Fatalf("hidden key consumed retained-rank capacity: %v, %v", ranked, err)
 	}
 	ranked, _, err = index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 1, nil, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
 	if err != nil || len(ranked) != 1 || ranked[0].ID != short {
 		t.Fatalf("non-winning key consumed retained-rank capacity: %v, %v", ranked, err)
+	}
+}
+
+func TestDiskSearchWorkspaceAdmitsStoredCandidateBeforeDecode(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewScriptAwareAnalyzer()
+	wide := "doc:a:" + strings.Repeat("k", 128<<10)
+	documents := []DiskDocument{
+		{Key: wide, Document: Text("alpha beta")},
+		{Key: "doc:b", Document: Text("alpha beta")},
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(documents), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refusal := errors.New("shared workspace cannot read the stored rank candidate")
+	query := func(reserve func(uint64) error) ([]Result[string], Stats, error) {
+		return index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "doc:b", 2, nil, MatchOptions{}, true, Budget{}, source.Watermark, nil, reserve)
+	}
+	ranked, stats, err := query(func(bytes uint64) error {
+		if bytes > 64<<10 {
+			return refusal
+		}
+		return nil
+	})
+	if ranked != nil || !errors.Is(err, refusal) || stats.CandidateVisits != 1 || stats.DiskReadBytes >= int64(len(wide)) {
+		t.Fatalf("rank candidate materialized outside its workspace: %v, %+v, %v", ranked, stats, err)
+	}
+
+	want, _, err := query(nil)
+	if err != nil || len(want) != 1 || want[0].ID != "doc:b" {
+		t.Fatalf("invalid phrase fixture: %v, %v", want, err)
+	}
+	ranked, _, err = query(func(uint64) error { return nil })
+	if err != nil || !slices.Equal(ranked, want) {
+		t.Fatalf("rank changed after candidate refusal: got %v, want %v, err %v", ranked, want, err)
 	}
 }
