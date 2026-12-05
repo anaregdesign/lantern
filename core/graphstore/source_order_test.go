@@ -331,11 +331,19 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 	}
 	// Missing primaries show that the bound and the positive proof do not
 	// decode the trailing Source rows. Each order key remains present.
-	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+	if err := db.Update(func(gen uint64, snap *tarp.Snapshot, w *tarp.WriteBatch) error {
 		for _, tc := range cases {
 			if tc.breakLast {
 				key := EdgeKey[string]{Tail: "tail", Head: tc.head}
-				physical, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, idFor(tc.count, tc.localLast))
+				selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+				if err != nil {
+					return err
+				}
+				tuple, err := selected.sourceTuple(idFor(tc.count, tc.localLast))
+				if err != nil {
+					return err
+				}
+				physical, err := tuple.PrimaryKey()
 				if err != nil {
 					return err
 				}

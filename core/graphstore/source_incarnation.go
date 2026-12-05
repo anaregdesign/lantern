@@ -198,6 +198,81 @@ func (p *rowUpdate) sourceWriteCut() (*DB, *tarp.Snapshot, uint64) {
 	return p.db, p.snapshot, p.generation
 }
 
+// activeSourceRevision binds ordinary row helpers to the same manifest and
+// selected header as StageEdgeSources. Hidden/raw writers use their own
+// generation construction until that path switches to scoped output.
+func (r *Rows[K, V]) activeSourceRevision(ctx context.Context, writer Writer, generation uint64, key EdgeKey[K]) (EdgeSourceSelection, uint64, error) {
+	owner, ok := writer.(activeSourceWriter)
+	if !ok {
+		pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
+		return EdgeSourceSelection{pair: pair}, 0, err
+	}
+	_, snap, actual := owner.sourceWriteCut()
+	if snap == nil || actual != generation {
+		return EdgeSourceSelection{}, 0, ErrGenerationChanged
+	}
+	selected, err := r.edgeSourceScopeOnCut(ctx, snap, generation, key)
+	if err != nil {
+		return EdgeSourceSelection{}, 0, err
+	}
+	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	if err != nil {
+		return EdgeSourceSelection{}, 0, err
+	}
+	if head.active != generation || head.revision == math.MaxUint64 || selected.header.revision > head.revision {
+		return EdgeSourceSelection{}, 0, ErrGenerationChanged
+	}
+	revision := head.revision + 1
+	if !selected.found {
+		selected.header.incarnation = revision
+	}
+	if selected.header.incarnation == 0 {
+		revision = 0
+	}
+	return selected, revision, nil
+}
+
+func (r *Rows[K, V]) sourceTupleForWriter(writer Writer, generation uint64, key EdgeKey[K], id SourceID) (physicalSourceTuple, error) {
+	selected, _, err := r.activeSourceRevision(context.Background(), writer, generation, key)
+	if err != nil {
+		return physicalSourceTuple{}, err
+	}
+	return selected.sourceTuple(id)
+}
+
+func (r *Rows[K, V]) edgeValueForWriter(writer Writer, generation uint64, key EdgeKey[K], edge Edge) ([]byte, error) {
+	selected, revision, err := r.activeSourceRevision(context.Background(), writer, generation, key)
+	if err != nil {
+		return nil, err
+	}
+	if revision == 0 {
+		return encodeEdge(edge), nil
+	}
+	return encodeScopedEdge(selectedSourceHeader{edge: edge, incarnation: selected.header.incarnation, revision: revision}), nil
+}
+
+// TouchEdgeSourceRevision co-stages the unchanged logical header after a
+// primary/order change when the caller will not otherwise write that header.
+// Existing ownership rules may rebase a logical effect before calling this
+// method. The revision belongs to the selected writer cut, not that effect's
+// original read or WAL record.
+func (r *Rows[K, V]) TouchEdgeSourceRevision(ctx context.Context, writer Writer, generation uint64, key EdgeKey[K], expected Edge) error {
+	selected, revision, err := r.activeSourceRevision(ctx, writer, generation, key)
+	if err != nil || revision == 0 {
+		return err
+	}
+	if !selected.found || selected.header.edge != expected {
+		return ErrGenerationChanged
+	}
+	physical, err := rowcodec.EncodeEdgeKey(selected.pair)
+	if err != nil {
+		return err
+	}
+	selected.header.revision = revision
+	writer.Put(physical, encodeScopedEdge(selected.header))
+	return nil
+}
+
 // EdgeSourceEdits lends one exact Source incarnation for the current writer
 // callback. SourceID retains its logical meaning within that incarnation.
 type EdgeSourceEdits struct {

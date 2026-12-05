@@ -290,7 +290,11 @@ func (r *Rows[K, V]) PutEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) error {
 	if err != nil {
 		return err
 	}
-	b.Put(key, encodeEdge(e))
+	value, err := r.edgeValueForWriter(b, gen, k, e)
+	if err != nil {
+		return err
+	}
+	b.Put(key, value)
 	b.Put(incoming, nil)
 	return nil
 }
@@ -302,7 +306,11 @@ func (r *Rows[K, V]) UpdateEdge(b Writer, gen uint64, k EdgeKey[K], e Edge) erro
 	if err != nil {
 		return err
 	}
-	b.Put(key, encodeEdge(e))
+	value, err := r.edgeValueForWriter(b, gen, k, e)
+	if err != nil {
+		return err
+	}
+	b.Put(key, value)
 	return nil
 }
 
@@ -371,7 +379,11 @@ func (r *Rows[K, V]) PutSource(b Writer, gen uint64, k EdgeKey[K], id SourceID, 
 	if s.DerivedAggregate && !id.IsReset() {
 		return fmt.Errorf("%w: aggregate provenance on Add", ErrInvalidRow)
 	}
-	key, err := r.sourceKey(gen, rowcodec.SourceFamily, k, id)
+	tuple, err := r.sourceTupleForWriter(b, gen, k, id)
+	if err != nil {
+		return err
+	}
+	key, err := tuple.PrimaryKey()
 	if err != nil {
 		return err
 	}
@@ -382,7 +394,11 @@ func (r *Rows[K, V]) PutSource(b Writer, gen uint64, k EdgeKey[K], id SourceID, 
 // DeleteSource removes an identity from an uncertified generation. Use
 // ReplaceSource with the previous value when the order projection exists.
 func (r *Rows[K, V]) DeleteSource(b Writer, gen uint64, k EdgeKey[K], id SourceID) error {
-	key, err := r.sourceKey(gen, rowcodec.SourceFamily, k, id)
+	tuple, err := r.sourceTupleForWriter(b, gen, k, id)
+	if err != nil {
+		return err
+	}
+	key, err := tuple.PrimaryKey()
 	if err != nil {
 		return err
 	}

@@ -90,6 +90,9 @@ func (r *Rows[K, V]) StageSourceRemoval(ctx context.Context, snap *tarp.Snapshot
 	if plan.after != header {
 		return r.UpdateEdge(b, gen, plan.key, plan.after)
 	}
+	if total != kept {
+		return r.TouchEdgeSourceRevision(ctx, b, gen, plan.key, header)
+	}
 	return nil
 }
 

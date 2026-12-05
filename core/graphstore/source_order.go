@@ -212,15 +212,11 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 // ReplaceSource co-stages a canonical Source and its ordering key. Before
 // describes this identity on the read cut. A nil value means absence.
 func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id SourceID, before, after *Source) error {
-	tuple, err := r.sourceTuple(gen, rowcodec.SourceFamily, key, id)
+	tuple, err := r.sourceTupleForWriter(b, gen, key, id)
 	if err != nil {
 		return err
 	}
-	return replaceSource(b, tuple, before, after)
-}
-
-func replaceSource(b Writer, tuple rowcodec.SourceTuple, before, after *Source) error {
-	primary, err := rowcodec.SourceTupleCodec.Encode(tuple)
+	primary, err := tuple.PrimaryKey()
 	if err != nil {
 		return err
 	}

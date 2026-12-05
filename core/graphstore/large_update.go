@@ -3,6 +3,7 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -161,12 +162,24 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			return err
 		}
 	}
-	if batch.err != nil || batch.batch.Len() == 0 && !batch.oversized {
+	if batch.err != nil {
 		return batch.err
+	}
+	if batch.sourceRetirement != 0 && !batch.hasDescriptor {
+		return fmt.Errorf("%w: Source retirement has no staged descriptor", ErrInvalidManifest)
+	}
+	if batch.batch.Len() == 0 && !batch.oversized {
+		return nil
 	}
 	next := db.head
 	if err := next.advance(); err != nil {
 		return err
+	}
+	if batch.sourceRetirement != 0 {
+		if batch.sourceRetirement != next.active || next.sourceRetirement != 0 {
+			return fmt.Errorf("%w: Source retirement has no vacant selector slot", ErrInvalidManifest)
+		}
+		next.sourceRetirement = batch.sourceRetirement
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -210,6 +223,9 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if plan.err != nil {
 		return plan.err
 	}
+	if plan.sourceRetirementPreparation != batch.sourceRetirementPreparation {
+		return fmt.Errorf("%w: repeated preparation selected another Source retirement", ErrInvalidManifest)
+	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err
 	}
@@ -236,7 +252,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	err = db.commitStagedRows(ctx, snap, next, &plan)
-	if canReplaceStagedLimit(err) {
+	if batch.sourceRetirement == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
 			// Full-generation copy has a different publication footprint.
 			return errors.Join(ErrRowRunScratchBudget, err)
@@ -430,9 +446,39 @@ func canReplaceStagedLimit(err error) bool {
 		op.Phase == "prepare" && errors.Is(op.Err, tarp.ErrTooLarge)
 }
 
+// Both passes must select the same descriptor before its locator can publish.
+// The digest bounds what the ordinary writer retains after its batch overflows.
+type sourceRetirementPreparation struct {
+	sourceRetirement uint64
+	hasDescriptor    bool
+	descriptor       [sha256.Size]byte
+}
+
+func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64) error {
+	if gen == 0 || p.sourceRetirement != 0 {
+		return fmt.Errorf("%w: duplicate or invalid Source retirement intent", ErrInvalidManifest)
+	}
+	p.sourceRetirement = gen
+	return nil
+}
+
+func (p *sourceRetirementPreparation) noteSourceRetirement(key, value []byte, deleted bool) error {
+	if len(key) < 10 || key[0] != rowcodec.GraphDomain || key[9] != rowcodec.SourceRetirementFamily {
+		return nil
+	}
+	if deleted || len(key) != 10 || len(value) == 0 || p.hasDescriptor || p.sourceRetirement == 0 ||
+		binary.BigEndian.Uint64(key[1:9]) != p.sourceRetirement {
+		return fmt.Errorf("%w: Source retirement descriptor outside its intent", ErrInvalidManifest)
+	}
+	p.hasDescriptor = true
+	p.descriptor = sha256.Sum256(value)
+	return nil
+}
+
 // Ordinary requests write directly into Tarp's owned batch arena. Only
 // oversized requests need a sorted plan for staged publication.
 type boundedUpdate struct {
+	sourceRetirementPreparation
 	db         *DB
 	generation uint64
 	batch      tarp.WriteBatch
@@ -455,6 +501,9 @@ type boundedDeadlineUpdate struct {
 }
 
 func (b *boundedUpdate) Put(k, v []byte) {
+	if b.err == nil {
+		b.err = b.noteSourceRetirement(k, v, false)
+	}
 	if b.fits(k, v) {
 		b.batch.Put(k, v)
 		b.topology.Note(k, true)
@@ -463,6 +512,9 @@ func (b *boundedUpdate) Put(k, v []byte) {
 }
 
 func (b *boundedUpdate) Delete(k []byte) {
+	if b.err == nil {
+		b.err = b.noteSourceRetirement(k, nil, true)
+	}
 	if b.fits(k, nil) {
 		b.batch.Delete(k)
 		b.topology.Note(k, false)
@@ -595,6 +647,7 @@ func rowSize(gen uint64, k, v []byte) (uint64, error) {
 }
 
 type rowUpdate struct {
+	sourceRetirementPreparation
 	db                *DB
 	snapshot          *tarp.Snapshot
 	sorter            *rowrun.Sorter
@@ -705,6 +758,9 @@ func (p *rowUpdate) Put(key, value []byte) { p.set(key, value, false) }
 func (p *rowUpdate) Delete(key []byte)     { p.set(key, nil, true) }
 
 func (p *rowUpdate) set(key, value []byte, remove bool) {
+	if p.err == nil {
+		p.err = p.noteSourceRetirement(key, value, remove)
+	}
 	if p.err != nil {
 		return
 	}
@@ -751,6 +807,29 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 		if !ready {
 			uncertified[id] = index
 		}
+	}
+	var retiredKeys [3][]byte
+	if db.head.sourceRetirement == p.generation {
+		debt, err := readSourceRetirementDebt(ctx, snap, db.head)
+		if err != nil {
+			return err
+		}
+		// A raw replacement borrows active rows only. The manifest locator
+		// continues to point to the old generation until its debt is reclaimed.
+		retiredKeys[0], err = sourceRetirementKey(p.generation)
+		if err != nil {
+			return err
+		}
+		for index, family := range [...]byte{rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
+			retiredKeys[index+1], err = rowcodec.SourceScopePrefix(debt.edge, family, debt.incarnation)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	retired := func(key []byte) bool {
+		return retiredKeys[0] != nil && (bytes.Equal(key, retiredKeys[0]) ||
+			bytes.HasPrefix(key, retiredKeys[1]) || bytes.HasPrefix(key, retiredKeys[2]))
 	}
 	allocation := db.head
 	if allocation.allocated == math.MaxUint64 {
@@ -799,6 +878,9 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			if key != "" && change.Key >= key {
 				break
 			}
+			if retired([]byte(change.Key)) {
+				return fmt.Errorf("%w: row replacement edits retired Source debt", ErrInvalidRow)
+			}
 			if !change.Deleted {
 				if err := write([]byte(change.Key), change.Value); err != nil {
 					return err
@@ -818,7 +900,7 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			if err := writeEditsBefore(key); err != nil {
 				return err
 			}
-			if !more || change.Key != key {
+			if (!more || change.Key != key) && !retired(entry.Key) {
 				if err := write(entry.Key, entry.Value); err != nil {
 					return err
 				}

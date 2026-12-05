@@ -334,4 +334,109 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, SourceID{}); err != nil || !found || !got.Equal(original) {
 		t.Fatalf("old pin selected the wrong original Source: %+v/%t/%v", got, found, err)
 	}
+	// Exercise the actual generation replacement assembler. The retired
+	// namespace and its locator stay with the old physical generation.
+	func() {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		snap, err := db.raw.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		next := db.head
+		if err := next.advance(); err != nil {
+			t.Fatal(err)
+		}
+		plan := newRowUpdate(ctx, old.Generation, db.planDir, &db.rowRunFiles)
+		defer plan.sorter.Close()
+		plan.Put(append(ServicePrefix(old.Generation), 100), []byte("replacement"))
+		if err := plan.sorter.Seal(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.replaceRows(ctx, snap, &plan, next); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation == old.Generation || db.head.sourceRetirement != old.Generation {
+			t.Fatalf("replacement moved old debt: %+v", db.head)
+		}
+		head, err := readManifest(view.Snapshot.Get)
+		if err != nil {
+			return err
+		}
+		stillOwned, err := readSourceRetirementDebt(ctx, view.Snapshot, head)
+		if err != nil {
+			return err
+		}
+		if stillOwned != debt {
+			t.Fatalf("replacement changed retired Source identity: %+v", stillOwned)
+		}
+		activePair := debt.edge
+		activePair.Header.Generation = view.Generation
+		oldPrefix, err := rowcodec.SourceScopePrefix(activePair, rowcodec.SourceFamily, debt.incarnation)
+		if err != nil {
+			return err
+		}
+		for _, err := range view.Snapshot.KeysPrefix(ctx, oldPrefix) {
+			t.Fatalf("replacement copied an unselected Source into its active range: %v", err)
+		}
+		got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, SourceID{})
+		if err != nil || !found || !got.Equal(current) {
+			t.Fatalf("replacement lost its selected Source: %+v/%t/%v", got, found, err)
+		}
+		return debt.visitRows(ctx, view.Snapshot, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+}
+
+func TestOrdinarySourceWriterKeepsIncarnationAndTouchesRevision(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	reset := Source{Weight: 2}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		return errors.Join(rows.PutEdge(writer, gen, key, Edge{}), rows.ReplaceSource(writer, gen, key, SourceID{}, nil, &reset))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	firstRevision := db.CommittedRevision()
+	add := SourceID{ContribID: [24]byte{1}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
+		if err := rows.ReplaceSource(writer, gen, key, add, nil, &Source{Weight: 9}); err != nil {
+			return err
+		}
+		return rows.TouchEdgeSourceRevision(ctx, writer, gen, key, Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		selected, err := rows.SelectedEdgeSources(ctx, view, key)
+		if err != nil || selected.header.incarnation != firstRevision || selected.header.revision != view.Revision {
+			t.Fatalf("ordinary writer selection = %+v, %v", selected, err)
+		}
+		for _, tc := range []struct {
+			id     SourceID
+			weight float32
+		}{{SourceID{}, 2}, {add, 9}} {
+			got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, tc.id)
+			if err != nil || !found || got.Weight != tc.weight {
+				t.Fatalf("ordinary put/read for %v = %+v/%t/%v", tc.id, got, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

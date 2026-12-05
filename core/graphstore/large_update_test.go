@@ -664,3 +664,39 @@ func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	raw, err := tarp.Open(dir, tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	payload := bytes.Repeat([]byte{1}, 160<<10)
+	prepares := byte(0)
+	err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		prepares++
+		for range 9 {
+			b.Put(append(ServicePrefix(gen), 100), payload)
+		}
+		writer := b.(sourceRetirementWriter)
+		if err := writer.stageSourceRetirementGeneration(gen); err != nil {
+			return err
+		}
+		key, err := sourceRetirementKey(gen)
+		if err != nil {
+			return err
+		}
+		b.Put(key, []byte{prepares})
+		return nil
+	})
+	if !errors.Is(err, ErrInvalidManifest) || prepares != 2 || db.CommittedRevision() != 0 || db.head.sourceRetirement != 0 {
+		t.Fatalf("different descriptor published through repeated preparation: tries=%d head=%+v err=%v", prepares, db.head, err)
+	}
+}
