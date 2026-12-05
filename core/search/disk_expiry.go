@@ -19,6 +19,7 @@ type diskQueryOverlay struct {
 	excluded         map[uint64]struct{}
 	removedDF        map[Token][numDocumentFields]int
 	addedDocs        map[uint64]diskDocValue
+	addedKeys        map[string]struct{} // borrowed key identities for ranked ownership
 	terms            map[Token]*diskOverlayTerm
 	bytes            int
 	removedDeadlines uint64

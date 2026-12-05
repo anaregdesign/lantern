@@ -267,9 +267,8 @@ func (pinned *pinnedTarpDiskSearch) close() {
 
 // finish uses the admitted scope and captured time for ranking and detaching
 // full Vertices. It consumes the pin.
-func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) query.CaptureResult[*pb.SearchHit] {
+func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) (result query.CaptureResult[*pb.SearchHit]) {
 	defer pinned.close()
-	var result query.CaptureResult[*pb.SearchHit]
 	reader, index, input := pinned.reader, pinned.index, pinned.input
 	now := input.source.Watermark
 	scope := graphcache.AdmittedQueryView(ctx)
@@ -279,6 +278,16 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
 	var usedWorkspace bool
 	var checkpointBytes uint64
+	defer func() {
+		if usedWorkspace && result.Settle == nil {
+			if result.BackendError != nil {
+				result.Hits = nil
+			}
+			if finishErr := workspace.Finish(0); result.BackendError == nil {
+				result.BackendError = finishErr
+			}
+		}
+	}()
 	if workspace.Reserve != nil && workspace.Finish != nil {
 		reserveCheckpoint = func(bytes uint64) error {
 			if bytes == 0 {
@@ -300,13 +309,6 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	changes := input.changesWithWorkspace(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys, reserveCheckpoint)
 	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
 		spec.Options, spec.Phrase, budget, now, changes, reserveWorkspace)
-	if usedWorkspace {
-		// Ranking workspace is local to this cut. The ranked keys and hydrated
-		// response/session have their existing, independent ownership.
-		if finishErr := workspace.Finish(0); err == nil {
-			err = finishErr
-		}
-	}
 	var analysisLimit *search.AnalysisLimitError
 	if reader.noteDerivedFault(index, err) || errors.As(err, &analysisLimit) {
 		err = errors.Join(search.ErrIndexIncomplete, err)
@@ -315,7 +317,20 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	if err != nil {
 		return result
 	}
-	result.BackendError = pinned.projectRanks(ctx, spec, ranked, &result)
+	if len(ranked) == 0 && reserveWorkspace != nil {
+		result.Hits = []*pb.SearchHit{}
+		return result
+	}
+	pageBytes, err := pinned.projectRanks(ctx, spec, ranked, reserveWorkspace, &result)
+	result.BackendError = err
+	if err == nil && usedWorkspace {
+		result.Settle = func(keepPage bool) error {
+			if !keepPage {
+				return workspace.Finish(0)
+			}
+			return workspace.Finish(pageBytes)
+		}
+	}
 	return result
 }
 

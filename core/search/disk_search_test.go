@@ -405,19 +405,24 @@ func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
 		plainStats.ExpirationVisits != stats.ExpirationVisits || plainStats.ChangeVisits != stats.ChangeVisits {
 		t.Fatalf("metered changed cut = %v / %v / %v, want %v / %v", ranked, stats, err, plain, plainStats)
 	}
-	// The last two reservations quote the second cursor shell and value
-	// while the first value plus the exact overlay remain live.
-	if len(quotes) < 6 {
-		t.Fatalf("missing checkpoint quotes: %v", quotes)
+	// Two value quotes follow their cursor shells, before the ranking
+	// heap is allocated. The second carries the first held block and
+	// the complete overlay as well.
+	var blockQuotes []uint64
+	for i := 1; i < len(quotes); i++ {
+		if quotes[i] <= quotes[i-1] {
+			continue
+		}
+		growth := quotes[i] - quotes[i-1]
+		if growth == 2*uint64(len(first)) || growth == 2*uint64(len(second)) {
+			blockQuotes = append(blockQuotes, quotes[i])
+		}
 	}
-	quoteBeforeValue := quotes[len(quotes)-2]
-	largest := quotes[len(quotes)-1]
-	if largest-quoteBeforeValue != 2*uint64(len(second)) && largest-quoteBeforeValue != 2*uint64(len(first)) {
-		t.Fatalf("did not quote a new block before reconstruction: %v", quotes)
+	if len(blockQuotes) != 2 || blockQuotes[1] <= blockQuotes[0]+uint64(len(first)+len(second)) ||
+		blockQuotes[0] <= quotes[0]+uint64(len(first)+len(second)) {
+		t.Fatalf("two cursor quotes did not compose with the overlay: %v", quotes)
 	}
-	if quoteBeforeValue <= quotes[0]+uint64(len(first)+len(second)) {
-		t.Fatalf("cursor quote omitted the coexisting overlay: %v", quotes)
-	}
+	largest := blockQuotes[1]
 	refused := errors.New("shared search ranking workspace")
 	res, _, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
 		if n >= largest {
@@ -499,5 +504,49 @@ func TestDiskSearchProximityWorkspaceAccountsHeldPositionsAndPriorField(t *testi
 	})
 	if gotScore != 0 || gotVisits != 6 || !errors.Is(err, refusal) || !slices.Equal(quotes, wantQuotes[:4]) {
 		t.Fatalf("scoring refusal returned partial state: %v / %v / %v, quotes %v", gotScore, gotVisits, err, quotes)
+	}
+}
+
+func TestDiskSearchRankWorkspaceRefusesOnlyOwnedAdmittedKeys(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
+	short := "a"
+	long := "b:" + strings.Repeat("k", 64<<10)
+	docs := []DiskDocument{
+		{Key: short, Document: Text("needle")},
+		{Key: long, Document: Text("needle")},
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refusal := errors.New("ranked key cannot fit in the shared search workspace")
+	limit := func(bytes uint64) error {
+		if bytes >= uint64(len(long)) {
+			return refusal
+		}
+		return nil
+	}
+	ranked, _, err := index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 2, nil, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
+	if ranked != nil || !errors.Is(err, refusal) {
+		t.Fatalf("unadmitted ranked key returned partial results: %v, %v", ranked, err)
+	}
+	ranked, _, err = index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 2, func(key string) bool { return key == short }, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
+	if err != nil || len(ranked) != 1 || ranked[0].ID != short {
+		t.Fatalf("hidden key consumed retained-rank capacity: %v, %v", ranked, err)
+	}
+	ranked, _, err = index.SearchPrefixAtWithWorkspace(ctx, "needle", "", 1, nil, MatchOptions{}, false, Budget{}, source.Watermark, nil, limit)
+	if err != nil || len(ranked) != 1 || ranked[0].ID != short {
+		t.Fatalf("non-winning key consumed retained-rank capacity: %v, %v", ranked, err)
 	}
 }

@@ -123,6 +123,19 @@ func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared P
 			}
 		}
 	}
+	if q.reserveWorkspace != nil {
+		extra := uint64(64)
+		if q.overlay.addedKeys == nil {
+			extra += 512
+		}
+		if err := q.admitWorkspace(extra); err != nil {
+			return err
+		}
+		if q.overlay.addedKeys == nil {
+			q.overlay.addedKeys = make(map[string]struct{})
+		}
+		q.overlay.addedKeys[doc.key] = struct{}{}
+	}
 	q.overlay.addedDocs[id] = doc
 	return nil
 }

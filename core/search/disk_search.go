@@ -50,7 +50,7 @@ func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyP
 }
 
 // SearchPrefixAtWithWorkspace lends a temporary workspace for retained
-// overlays, posting cursor blocks and authorized candidate position lists.
+// overlays, posting cursor blocks and authorized candidate position lists and retained rank results.
 // The caller releases the high-water reservation after ranking returns.
 func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error], reserveWorkspace func(uint64) error) ([]Result[string], Stats, error) {
 	if now.Before(idx.footer.Source.Watermark) {
@@ -179,6 +179,8 @@ type diskQuery struct {
 	terms            map[Token]*diskQueryTerm
 	cursorBytes      int
 	cursorKeyBytes   uint64
+	rankBackingBytes uint64
+	rankKeyBytes     uint64
 	now              time.Time
 	stats            [numTokenClasses][numDocumentFields]diskFieldStats
 	capacity         diskCapacity
@@ -201,7 +203,10 @@ func (q *diskQuery) admitWorkspace(extra uint64) error {
 	if overlay != 0 {
 		overlay += 2048 // initial backing for the overlay maps
 	}
-	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes)
+	if len(q.overlay.addedKeys) != 0 {
+		overlay += 512 + 64*uint64(len(q.overlay.addedKeys))
+	}
+	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes
 	if extra > math.MaxUint64-owned {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: q.work.budget.MaxDiskReadBytes}
 	}
@@ -447,7 +452,17 @@ func (q *diskQuery) execute(plan diskPlan, k int, accept func(string) bool) ([]R
 		}
 	}
 	heap.Init(&cursors)
-	results := topKHeap[string]{entries: make([]Result[string], 0, min(k, 1024)), better: resultOrder[string](strings.Compare).betterResult}
+	if len(cursors) == 0 {
+		return nil, nil
+	}
+	capacity := min(k, 1024)
+	if q.reserveWorkspace != nil {
+		q.rankBackingBytes = 24 * uint64(capacity) // string header and score
+		if err := q.admitWorkspace(0); err != nil {
+			return nil, err
+		}
+	}
+	results := topKHeap[string]{entries: make([]Result[string], 0, capacity), better: resultOrder[string](strings.Compare).betterResult}
 	for len(cursors) != 0 {
 		id := cursors[0].term.posting.id
 		if err := q.selectCandidate(plan, &results, k, id, accept); err != nil {
@@ -502,12 +517,52 @@ func (q *diskQuery) selectCandidate(plan diskPlan, results *topKHeap[string], k 
 		return q.work.candidateSkip()
 	}
 	result := Result[string]{ID: doc.key, Score: score}
-	if len(results.entries) < k {
-		heap.Push(results, result)
-	} else if results.better(result, results.entries[0]) {
+	replacing := len(results.entries) == k
+	if replacing && !results.better(result, results.entries[0]) {
+		return nil
+	}
+	if q.reserveWorkspace != nil {
+		if err := q.admitRank(results, k, doc.key, replacing); err != nil {
+			return err
+		}
+	}
+	if replacing {
 		results.entries[0] = result
 		heap.Fix(results, 0)
+	} else {
+		heap.Push(results, result)
 	}
+	return nil
+}
+
+func (q *diskQuery) admitRank(results *topKHeap[string], limit int, key string, replacing bool) error {
+	var newKey uint64
+	if _, borrowed := q.overlay.addedKeys[key]; !borrowed {
+		newKey = uint64(len(key))
+	}
+	if !replacing && len(results.entries) == cap(results.entries) {
+		capacity := len(results.entries) + 1
+		if len(results.entries) <= math.MaxInt/2 {
+			capacity = min(limit, max(capacity, 2*len(results.entries)))
+		}
+		newBacking := 24 * uint64(capacity)
+		if err := q.admitWorkspace(newBacking + newKey); err != nil {
+			return err
+		}
+		entries := make([]Result[string], len(results.entries), capacity)
+		copy(entries, results.entries)
+		results.entries = entries
+		q.rankBackingBytes = newBacking
+	} else if err := q.admitWorkspace(newKey); err != nil {
+		return err
+	}
+	if replacing {
+		old := results.entries[0].ID
+		if _, borrowed := q.overlay.addedKeys[old]; !borrowed {
+			q.rankKeyBytes -= uint64(len(old))
+		}
+	}
+	q.rankKeyBytes += newKey
 	return nil
 }
 

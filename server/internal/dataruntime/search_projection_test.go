@@ -114,7 +114,7 @@ func TestStoredSearchProjectionChargesSoftLimitWitnessOnPinnedCut(t *testing.T) 
 				return nil
 			}
 			var result query.CaptureResult[*pb.SearchHit]
-			err = pinned.projectRanks(ctx, spec, ranked, &result)
+			_, err = pinned.projectRanks(ctx, spec, ranked, nil, &result)
 			if fixture.closeOnRead {
 				if !errors.Is(err, tarp.ErrClosed) {
 					t.Fatalf("soft limit hid an unreadable attachment: %v", err)
@@ -160,13 +160,13 @@ func TestStoredSearchKeyScoreFitsWithoutVertexAttachmentReservation(t *testing.T
 		return nil
 	}}
 	var result query.CaptureResult[*pb.SearchHit]
-	if err := pinned.projectRanks(ctx, spec, ranked, &result); err != nil || len(result.Hits) != 1 ||
+	if _, err := pinned.projectRanks(ctx, spec, ranked, nil, &result); err != nil || len(result.Hits) != 1 ||
 		result.Hits[0].GetKey() != vertex.GetKey() || result.Hits[0].GetVertex() != nil {
 		t.Fatalf("key-and-score projection = %v, %v", result.Hits, err)
 	}
 	spec.FullVertex = true
 	result = query.CaptureResult[*pb.SearchHit]{}
-	if err := pinned.projectRanks(ctx, spec, ranked, &result); err != refusal || len(result.Hits) != 0 {
+	if _, err := pinned.projectRanks(ctx, spec, ranked, nil, &result); err != refusal || len(result.Hits) != 0 {
 		t.Fatalf("full projection used unreserved attachment: %v, %v", result.Hits, err)
 	}
 }

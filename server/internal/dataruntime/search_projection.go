@@ -52,31 +52,47 @@ func (p *searchProjectionCapture) add(hit *pb.SearchHit) bool {
 // projectRanks hydrates the ranked window on the already admitted Graph cut.
 // The exact soft session byte check still follows the authoritative read, so
 // a discarded candidate cannot conceal a read or attachment validation error.
-func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec, ranked []search.Result[string], result *query.CaptureResult[*pb.SearchHit]) error {
+func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec, ranked []search.Result[string], reserveWorkspace func(uint64) error, result *query.CaptureResult[*pb.SearchHit]) (uint64, error) {
+	reserve := spec.ReserveOutput
+	var rankBytes, pageBytes uint64
+	if reserveWorkspace != nil {
+		reserve = reserveWorkspace
+		// Every rank key is live until projection ends; Hits borrow those
+		// strings. A hydrated Vertex has its separate attachment budget.
+		rankBytes = 24 * uint64(cap(ranked))
+		for _, rank := range ranked {
+			rankBytes += uint64(len(rank.ID))
+		}
+		pageBytes = vertexPositionBytes
+	}
 	var budget *vertexMaterialization
-	if reserve := spec.ReserveOutput; reserve != nil {
+	if reserve != nil {
 		// Budget for the capture, first-page transfer and retained-session
 		// pointer slices. Per-hit shells and attachment bytes follow below.
-		base := vertexPositionBytes + 3*8*uint64(len(ranked))
+		base := vertexPositionBytes + 3*8*uint64(len(ranked)) + rankBytes
 		if err := reserve(base); err != nil {
-			return err
+			return 0, err
 		}
 		budget = &vertexMaterialization{reserve: reserve, retained: base}
 	}
 	projection := newSearchProjectionCapture(spec, len(ranked), result)
+	pageLimit := spec.FirstPageLimit
+	if pageLimit <= 0 {
+		pageLimit = projection.limit
+	}
 	for _, rank := range ranked[:projection.limit] {
 		var candidate vertexMaterialization
 		if budget != nil {
 			candidate = *budget
-			if err := p.reserveRankedHit(ctx, &candidate, rank.ID, spec.FullVertex); err != nil {
-				return err
+			if err := p.reserveRankedHit(ctx, &candidate, rank.ID, spec.FullVertex, reserveWorkspace != nil); err != nil {
+				return 0, err
 			}
 		}
 		hit := &pb.SearchHit{Key: rank.ID, Score: rank.Score, ProjectionStatus: pb.SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_KEY_SCORE}
 		if spec.FullVertex {
 			vertex, found, err := p.input.rows.VertexAt(p.view.Rows(), rank.ID, p.input.source.Watermark)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if found && vertex != nil {
 				hit.Vertex = vertex // VertexAt decoded an owned value from the pinned row.
@@ -86,19 +102,23 @@ func (p *pinnedTarpDiskSearch) projectRanks(ctx context.Context, spec query.Spec
 			}
 		}
 		if !projection.add(hit) {
-			// The soft limit discarded the tail and ends hydration. The HTTP
-			// owner retains its prior high-water for the request lifetime.
 			break
 		}
 		if budget != nil {
+			if reserveWorkspace != nil && len(result.Hits) <= pageLimit {
+				pageBytes += candidate.retained - budget.retained + uint64(len(rank.ID)) + 8
+			}
 			budget.retained = candidate.retained
 		}
 	}
-	return nil
+	return pageBytes, nil
 }
 
-func (p *pinnedTarpDiskSearch) reserveRankedHit(ctx context.Context, budget *vertexMaterialization, key string, fullVertex bool) error {
-	retained := budget.retained + vertexPositionBytes + uint64(len(key))
+func (p *pinnedTarpDiskSearch) reserveRankedHit(ctx context.Context, budget *vertexMaterialization, key string, fullVertex, keyAdmitted bool) error {
+	retained := budget.retained + vertexPositionBytes
+	if !keyAdmitted {
+		retained += uint64(len(key))
+	}
 	work := retained
 	if fullVertex {
 		work += vertexFetchFactor * uint64(len(key))
