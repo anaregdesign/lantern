@@ -244,3 +244,222 @@ func TestCertifyColdVertexSnapshotBaseChecksOmittedDescriptors(t *testing.T) {
 		t.Fatalf("mismatch with an omitted finite descriptor certified an active cut: %v/%v", base, err)
 	}
 }
+
+func TestCoveredProtectedAddSnapshotChecksExactReplacementOwners(t *testing.T) {
+	ctx := t.Context()
+	_, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, _ graphstore.EdgeKey[string]) error {
+		return errors.Join(rows.PutVertex(w, gen, "c", graphstore.Vertex[string]{Value: "left"}),
+			rows.PutVertex(w, gen, "d", graphstore.Vertex[string]{Value: "right"}))
+	})
+	at := time.Unix(3000, 0).UTC()
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return at }
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.edges.count() != 0 {
+		t.Fatal("fixture did not certify durable topology")
+	}
+
+	existing, created := EdgeKey[string]{Tail: "a", Head: "b"}, EdgeKey[string]{Tail: "c", Head: "d"}
+	adds := make(map[EdgeContributionKey[string]]StoredEdgeAddSnapshotSource[string, string])
+	retain := func(key EdgeKey[string], ids []byte, stamps hlc.Timestamp, overPending bool) {
+		t.Helper()
+		items := make([]EdgeItem[string], 0, len(ids))
+		for _, id := range ids {
+			items = append(items, EdgeItem[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{id},
+				Weight: float32(id), NoEndpointCreation: true})
+		}
+		var tx *EdgeAddTransaction[string, string]
+		var err error
+		if overPending {
+			tx, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, stamps)
+		} else {
+			tx, err = graph.TryStoredEdgeAppend(ctx, items, stamps, &WriteAdmission{RequireLiveEndpoints: true})
+		}
+		if err != nil || tx == nil {
+			t.Fatalf("stage protected Add %v: %v", key, err)
+		}
+		defer tx.Abort()
+		refused := errors.New("test: definitely refuse exact Graph WAL")
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true}); err != nil {
+				return err
+			}
+			return refused
+		}); !errors.Is(err, refused) {
+			t.Fatalf("definite writer refusal %v: %v", key, err)
+		}
+		if err := tx.RetainStoredEdgeAppend(true); err != nil {
+			t.Fatal(err)
+		}
+		owner := tx.StoredEdgeAddOwner()
+		tx.Commit()
+		if owner == nil || !owner.WalkSnapshotSources(func(proof StoredEdgeAddSnapshotSource[string, string]) bool {
+			key, row, _ := proof.Source()
+			adds[EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: row.ID.ContribID}] = proof
+			return true
+		}) {
+			t.Fatalf("missing immutable Source owner for %v", key)
+		}
+	}
+	retain(existing, []byte{2, 3}, hlc.Timestamp{WallNs: 2}, false)
+	retain(created, []byte{4}, hlc.Timestamp{WallNs: 3}, true)
+	if len(adds) != 3 {
+		t.Fatalf("retained Source witnesses = %d", len(adds))
+	}
+
+	readBase := func() (*graphstore.ReadView, *ColdVertexSnapshotBase) {
+		t.Helper()
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		base, err := graph.CertifyColdVertexSnapshotBaseOverAdds(ctx, rows, view, adds)
+		if err != nil || !base.CanRebuildCoveredAddProjection(view) || base.CanReuseDescriptors(view) {
+			t.Fatalf("replacement capability did not prove only the exact cut: %v", err)
+		}
+		return view, base
+	}
+	_, stale := readBase()
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		w.Put(append(graphstore.ServicePrefix(gen), 42), []byte("unrelated revision"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, base := readBase()
+	target, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	decline := func(t *testing.T, base *ColdVertexSnapshotBase) {
+		t.Helper()
+		selected, err := graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+		if selected != nil {
+			selected.Abort()
+			t.Fatal("prepared replacement accepted an unproved predecessor")
+		}
+		if !errors.Is(err, graphstore.ErrGenerationChanged) || db.CommittedRevision() != old.Revision {
+			t.Fatalf("refused replacement changed the selected cut: %v", err)
+		}
+	}
+	if stale.CanRebuildCoveredAddProjection(old) {
+		t.Fatal("old capability matched a later revision")
+	}
+	decline(t, stale)
+
+	builder, eligible, err := BeginVertexGraphSnapshot(ctx, rows, target, at, base)
+	if err != nil || !eligible {
+		t.Fatalf("begin covered hidden Graph: %t/%v", eligible, err)
+	}
+	defer func() { _ = builder.Close() }()
+	if err := builder.Seed(graph); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.SealNormalizedStagedGraph(ctx, target, at); err != nil {
+		t.Fatal(err)
+	}
+
+	bucket := graph.edges.bucket(existing.Tail, existing.Head)
+	pending := bucket.reader.(*pendingStoredEdgeReader[string, string])
+	t.Run("wrong frozen header", func(t *testing.T) {
+		expected := pending.header
+		pending.header.LastOrdinal++
+		defer func() { pending.header = expected }()
+		decline(t, base)
+	})
+	t.Run("unordered same-clock Sources", func(t *testing.T) {
+		pending.sources[0], pending.sources[1] = pending.sources[1], pending.sources[0]
+		defer func() { pending.sources[0], pending.sources[1] = pending.sources[1], pending.sources[0] }()
+		decline(t, base)
+	})
+	witnessID := EdgeContributionKey[string]{Tail: existing.Tail, Head: existing.Head, ContribID: ContribID{2}}
+	owned := adds[witnessID]
+	t.Run("identical Source with unrelated owner", func(t *testing.T) {
+		foreign := *owned.owner
+		foreign.token = &storedEdgeAddOwnership{}
+		forged := owned
+		forged.owner = &foreign
+		adds[witnessID] = forged
+		defer func() { adds[witnessID] = owned }()
+		decline(t, base)
+	})
+	t.Run("unrelated pending endpoint owner", func(t *testing.T) {
+		incidence := &graph.storage.pendingProtectedIncidence
+		buckets := incidence.byEndpoint[created.Tail]
+		previous := buckets[created]
+		buckets[created] = map[*storedEdgeAddOwnership]struct{}{owned.owner.token: {}}
+		defer func() { buckets[created] = previous }()
+		decline(t, base)
+	})
+
+	previous := graph.AppliedTombstoneWitnesses()
+	stage, err := graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := errors.New("test: refuse final selector")
+	view, _, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx,
+		func(_, _ uint64, _ *tarp.Snapshot) error { return denied }, previous)
+	stage.Abort()
+	if view != nil || selected || !errors.Is(err, denied) || graph.AppliedTombstoneWitnesses() != previous ||
+		db.CommittedRevision() != old.Revision || graph.edges.bucket(existing.Tail, existing.Head) != bucket {
+		t.Fatalf("selector refusal consumed the previous Graph or Original: %t/%v", selected, err)
+	}
+
+	stage, err = graph.BeginSelectedGraphOnlyStorageRebuild(base, target, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Abort()
+	view, published, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, previous)
+	if err != nil || !selected {
+		t.Fatalf("select covered Graph: %t/%v", selected, err)
+	}
+	if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.EdgeCount() != 2 || graph.edges.count() != 0 ||
+		graph.AppliedTombstoneWitnesses() != published || graph.storage.settledEdgeHeaderLineage == old.Lineage() {
+		t.Fatal("selected Graph lost durable topology or floor ownership")
+	}
+	if err := db.WithReadView(func(current *graphstore.ReadView) error {
+		reset, found, err := rows.GetSource(current.Snapshot, current.Generation, graphstore.EdgeKey[string](existing), graphstore.SourceID{})
+		if want := (graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 1 << 24}); err != nil || !found || !reset.Equal(want) {
+			t.Fatalf("selected Graph lost the settled reset: %v/%t/%v", reset, found, err)
+		}
+		for _, owner := range adds {
+			key, want, _ := owner.Source()
+			if _, found, err := rows.GetSource(old.Snapshot, old.Generation, key, want.ID); err != nil || found {
+				t.Fatalf("old pin now contains Original %v: %t/%v", want.ID, found, err)
+			}
+			got, found, err := rows.GetSource(current.Snapshot, current.Generation, key, want.ID)
+			if err != nil || !found || !got.Equal(want.Source) {
+				t.Fatalf("selected Graph lost Original %v: %v/%t/%v", want.ID, got, found, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
