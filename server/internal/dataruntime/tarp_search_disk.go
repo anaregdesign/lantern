@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"iter"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -103,13 +104,43 @@ func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.
 // changes resolves final postimages from the pinned Graph state only after
 // the retained accepted suffix is verified. Repeated changes use one key.
 func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int) iter.Seq2[search.DiskDocument, error] {
+	return in.changesWithWorkspace(ctx, base, maxBytes, maxKeys, nil)
+}
+
+func (in tarpDiskSearchInput) changesWithWorkspace(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int, reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
 	return func(yield func(search.DiskDocument, error) bool) {
 		if base.Store != in.source.Store || base.Corpus != in.source.Corpus || base.Fingerprint != in.source.Fingerprint || base.Epoch != in.source.Epoch {
 			yield(search.DiskDocument{}, search.ErrIndexIncomplete)
 			return
 		}
-		seen := make(map[string]struct{})
+		var seen map[string]struct{}
+		var retained uint64
+		var refusal error
+		if reserve != nil {
+			defer func() { _ = reserve(0) }()
+		}
 		err := visitTarpSearchChanges(ctx, in.snapshot, in.generation, in.changeCut, base.Sequence, base.Digest, maxBytes, maxKeys, func(_ uint64, key string) error {
+			if _, known := seen[key]; known || refusal != nil {
+				return nil
+			}
+			if reserve != nil {
+				// The map owns the decoded string, and the sorted vector
+				// later borrows its backing with one slot per unique key.
+				next := retained + 128 + uint64(len(key))
+				if seen == nil {
+					next += 512
+				}
+				refusal = reserve(next)
+				if refusal != nil {
+					// Continue bounded suffix verification. A refused
+					// borrower cannot mask a broken committed proof.
+					return nil
+				}
+				retained = next
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
 			seen[key] = struct{}{}
 			return nil
 		})
@@ -119,6 +150,10 @@ func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSourc
 			} else {
 				yield(search.DiskDocument{}, errors.Join(search.ErrIndexIncomplete, err))
 			}
+			return
+		}
+		if refusal != nil {
+			yield(search.DiskDocument{}, refusal)
 			return
 		}
 		keys := make([]string, 0, len(seen))
@@ -240,19 +275,33 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	scope := graphcache.AdmittedQueryView(ctx)
 	budget := spec.Budget
 	budget.MaxQueryBytes = int64(spec.MaxQueryBytes)
-	var reservePositions func(uint64) error
+	var reserveWorkspace, reserveCheckpoint func(uint64) error
 	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
 	var usedWorkspace bool
+	var checkpointBytes uint64
 	if workspace.Reserve != nil && workspace.Finish != nil {
-		reservePositions = func(bytes uint64) error {
+		reserveCheckpoint = func(bytes uint64) error {
+			if bytes == 0 {
+				checkpointBytes = 0
+				return nil
+			}
 			usedWorkspace = true
-			return workspace.Reserve(bytes)
+			if err := workspace.Reserve(bytes); err != nil {
+				return err
+			}
+			checkpointBytes = bytes
+			return nil
+		}
+		reserveWorkspace = func(bytes uint64) error {
+			usedWorkspace = true
+			return workspace.Reserve(checkpointBytes + min(bytes, math.MaxUint64-checkpointBytes))
 		}
 	}
-	ranked, stats, err := index.SearchPrefixAtWithPositionWorkspace(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
-		spec.Options, spec.Phrase, budget, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys), reservePositions)
+	changes := input.changesWithWorkspace(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys, reserveCheckpoint)
+	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
+		spec.Options, spec.Phrase, budget, now, changes, reserveWorkspace)
 	if usedWorkspace {
-		// Position lists are local to ranking. The ranked keys and hydrated
+		// Ranking workspace is local to this cut. The ranked keys and hydrated
 		// response/session have their existing, independent ownership.
 		if finishErr := workspace.Finish(0); err == nil {
 			err = finishErr

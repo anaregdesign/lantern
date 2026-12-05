@@ -793,3 +793,89 @@ func TestTarpDiskSearchPositionWorkspaceRefundsBeforeProjectionAndCursor(t *test
 		})
 	}
 }
+
+func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	executor.WithSearchLimits(SearchLimits{Enabled: true})
+	const key = "doc:changed"
+	put := func(value string) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("original")
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "checkpoint-work/v1",
+		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The same key in successive accepted publications must be ranked by
+	// its latest postimage, using one retained checkpoint membership.
+	put("intermediate")
+	put("selected")
+	track := func(allow bool) (*pb.SearchVerticesResponse, []uint64, error) {
+		t.Helper()
+		var quotes []uint64
+		var finishes int
+		ctx := requestbudget.WithResponseWorkspace(ctx, func(uint64) error { return nil }, requestbudget.ResponseWorkspace{
+			Reserve: func(bytes uint64) error {
+				quotes = append(quotes, bytes)
+				if !allow {
+					return connect.NewError(connect.CodeResourceExhausted, errors.New("shared search capacity"))
+				}
+				return nil
+			},
+			Finish: func(retained uint64) error {
+				if retained != 0 {
+					t.Fatal("ranking retained checkpoint bytes after return")
+				}
+				finishes++
+				return nil
+			},
+		})
+		out, err := executor.SearchVertices(ctx, &pb.SearchVerticesRequest{Query: "selected", Limit: 1})
+		if finishes != 1 || !runtime.tarp.diskSearch.mu.TryLock() {
+			t.Fatal("Search did not return its workspace and disk reader")
+		}
+		runtime.tarp.diskSearch.mu.Unlock()
+		return out, quotes, err
+	}
+	out, refusalQuotes, err := track(false)
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || len(refusalQuotes) != 1 {
+		t.Fatalf("verified refused checkpoint returned %v, %v, with quotes %v", out, err, refusalQuotes)
+	}
+	out, quotes, err := track(true)
+	if err != nil || len(out.GetHits()) != 1 || out.GetHits()[0].GetKey() != key {
+		t.Fatalf("admitted checkpoint lost the latest postimage: %v, %v", out, err)
+	}
+	if len(quotes) < 2 || quotes[0] != refusalQuotes[0] || quotes[1] <= 2048 || quotes[1] <= quotes[0]+2048 {
+		t.Fatalf("overlay growth did not join the single deduplicated checkpoint charge: %v", quotes)
+	}
+
+	if err := runtime.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		cut, err := readTarpSearchCut(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		batch.Put(tarpSearchChangeKey(gen, cut.last, 0), []byte("corrupt"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, quotes, err = track(false)
+	if out != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || len(quotes) != 1 {
+		t.Fatalf("pressure masked the later broken checkpoint proof: %v, %v, quotes %v", out, err, quotes)
+	}
+}

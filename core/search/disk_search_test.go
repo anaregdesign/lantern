@@ -299,19 +299,26 @@ func TestDiskSearchPositionWorkspaceFollowsAuthorizedCandidateAndExistingLimit(t
 			t.Fatalf("unmetered rank = %v, %v", base, err)
 		}
 		reservations = nil
-		metered, stats, err := index.SearchPrefixAtWithPositionWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, phrase, Budget{}, source.Watermark, nil, func(bytes uint64) error {
+		metered, stats, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, phrase, Budget{}, source.Watermark, nil, func(bytes uint64) error {
 			reservations = append(reservations, bytes)
 			return nil
 		})
 		if err != nil || !slices.Equal(base, metered) || stats.PositionVisits != baseStats.PositionVisits || stats.DiskReadBytes != baseStats.DiskReadBytes {
 			t.Fatalf("metered rank, work = %v %v %v, want %v %v", metered, stats, err, base, baseStats)
 		}
-		if len(reservations) != 3 || reservations[1]-reservations[0] < 8*occurrences ||
-			reservations[2]-reservations[1] < 32*occurrences-16 || reservations[2]-reservations[1] > 32*occurrences+16 {
+		var positionQuotes []uint64
+		for _, quote := range reservations {
+			if quote > 8*occurrences {
+				positionQuotes = append(positionQuotes, quote)
+			}
+		}
+		if len(positionQuotes) != 2 ||
+			positionQuotes[1]-positionQuotes[0] < 32*occurrences-16 ||
+			positionQuotes[1]-positionQuotes[0] > 32*occurrences+16 {
 			t.Fatalf("did not admit the two coexisting permitted position lists: %v", reservations)
 		}
-		refusal := reservations[2] - 1
-		result, _, err := index.SearchPrefixAtWithPositionWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, phrase, Budget{}, source.Watermark, nil, func(bytes uint64) error {
+		refusal := positionQuotes[1] - 1
+		result, _, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, phrase, Budget{}, source.Watermark, nil, func(bytes uint64) error {
 			if bytes > refusal {
 				return exhausted
 			}
@@ -322,15 +329,17 @@ func TestDiskSearchPositionWorkspaceFollowsAuthorizedCandidateAndExistingLimit(t
 		}
 	}
 
-	neverReserve := func(uint64) error {
-		t.Fatal("charged denied candidate or refused local work budget")
+	noPositions := func(bytes uint64) error {
+		if bytes > 8*occurrences {
+			t.Fatal("charged positions for a denied candidate or refused local position budget")
+		}
 		return nil
 	}
-	result, _, err := index.SearchPrefixAtWithPositionWorkspace(ctx, "alpha beta", "", 4, func(string) bool { return false }, MatchOptions{}, true, Budget{}, source.Watermark, nil, neverReserve)
+	result, _, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 4, func(string) bool { return false }, MatchOptions{}, true, Budget{}, source.Watermark, nil, noPositions)
 	if err != nil || len(result) != 0 {
 		t.Fatalf("denied candidate returned rank %v, %v", result, err)
 	}
-	result, _, err = index.SearchPrefixAtWithPositionWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, true, Budget{MaxPositionVisits: 1}, source.Watermark, nil, neverReserve)
+	result, _, err = index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, true, Budget{MaxPositionVisits: 1}, source.Watermark, nil, noPositions)
 	var limit *BudgetExceededError
 	if result != nil || !errors.As(err, &limit) || limit.Kind != WorkPositionVisits {
 		t.Fatalf("existing position budget returned rank %v, %v", result, err)
@@ -343,8 +352,102 @@ func TestDiskSearchPositionWorkspaceFollowsAuthorizedCandidateAndExistingLimit(t
 	if err := db.Put(oversized, make([]byte, 10*diskPositionChunk+1)); err != nil {
 		t.Fatal(err)
 	}
-	result, _, err = index.SearchPrefixAtWithPositionWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, true, Budget{}, source.Watermark, nil, func(uint64) error { return nil })
+	result, _, err = index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 4, accept, MatchOptions{}, true, Budget{}, source.Watermark, nil, func(uint64) error { return nil })
 	if result != nil || !errors.Is(err, ErrDiskIndex) {
 		t.Fatalf("oversized position chunk returned rank %v, %v", result, err)
 	}
+}
+
+func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	now := source.Watermark.Add(time.Minute)
+	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
+	docs := []DiskDocument{
+		{Key: "changed", Document: Text("alpha beta old")},
+		{Key: "due", Document: Text("alpha beta elapsed"), Expiration: now},
+		{Key: "standing", Document: Text("alpha beta live")},
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := diskTestDocuments([]DiskDocument{{Key: "changed", Document: Text("alpha beta replacement")}})
+	keyA := diskKey(1, diskPostingRow, uint8(ClassWord), "alpha", uint64(1))
+	keyB := diskKey(1, diskPostingRow, uint8(ClassWord), "beta", uint64(1))
+	first, err := db.Get(keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := db.Get(keyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plain, plainStats, err := index.SearchAtWithChanges(ctx, "alpha beta", 8, nil, MatchOptions{}, false, Budget{}, now, changes)
+	if err != nil || len(plain) != 2 {
+		t.Fatalf("unmetered changed cut = %v, %v", plain, err)
+	}
+	var quotes []uint64
+	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
+		quotes = append(quotes, n)
+		return nil
+	})
+	if err != nil || !slices.Equal(ranked, plain) || plainStats.DiskReadBytes != stats.DiskReadBytes ||
+		plainStats.ExpirationVisits != stats.ExpirationVisits || plainStats.ChangeVisits != stats.ChangeVisits {
+		t.Fatalf("metered changed cut = %v / %v / %v, want %v / %v", ranked, stats, err, plain, plainStats)
+	}
+	// The last two reservations quote the second cursor shell and value
+	// while the first value plus the exact overlay remain live.
+	if len(quotes) < 6 {
+		t.Fatalf("missing checkpoint quotes: %v", quotes)
+	}
+	quoteBeforeValue := quotes[len(quotes)-2]
+	largest := quotes[len(quotes)-1]
+	if largest-quoteBeforeValue != 2*uint64(len(second)) && largest-quoteBeforeValue != 2*uint64(len(first)) {
+		t.Fatalf("did not quote a new block before reconstruction: %v", quotes)
+	}
+	if quoteBeforeValue <= quotes[0]+uint64(len(first)+len(second)) {
+		t.Fatalf("cursor quote omitted the coexisting overlay: %v", quotes)
+	}
+	refused := errors.New("shared search ranking workspace")
+	res, _, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
+		if n >= largest {
+			return refused
+		}
+		return nil
+	})
+	if res != nil || !errors.Is(err, refused) {
+		t.Fatalf("pressure returned a partial rank: %v, %v", res, err)
+	}
+
+	res, _, err = index.SearchPrefixAtWithWorkspace(ctx, " ", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(uint64) error {
+		t.Fatal("empty ranking reserved a workspace")
+		return nil
+	})
+	if err != nil || len(res) != 0 {
+		t.Fatalf("empty ranking = %v, %v", res, err)
+	}
+
+	if err := db.Put(keyA, make([]byte, diskPostingBlockSize+1)); err != nil {
+		t.Fatal(err)
+	}
+	res, _, err = index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
+		if n >= largest {
+			return refused
+		}
+		return nil
+	})
+	if res != nil || !errors.Is(err, ErrDiskIndex) {
+		t.Fatalf("pressure masked malformed posting width: %v, %v", res, err)
+	}
+
 }

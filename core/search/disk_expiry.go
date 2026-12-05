@@ -32,7 +32,6 @@ func (q *diskQuery) applyDueDeadlines() error {
 	}
 	prefix := diskKey(q.index.base, diskDeadlineRow)
 	_, upper := tarp.PrefixRange(diskKey(q.index.base, diskDeadlineRow, q.now))
-	q.overlay.initRemovals()
 	seenDeadline := false
 	for row, err := range q.snap.ScanRange(q.work.ctx, prefix, upper) {
 		if err != nil {
@@ -82,22 +81,22 @@ func (o *diskQueryOverlay) initRemovals() {
 	}
 }
 
-func (o *diskQueryOverlay) reserve(size int) error {
-	if size < 0 || size > diskQueryOverlayBytes-o.bytes {
+func (q *diskQuery) reserveOverlay(size int) error {
+	if size < 0 || size > diskQueryOverlayBytes-q.overlay.bytes {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskQueryOverlayBytes}
 	}
-	o.bytes += size
-	return nil
+	q.overlay.bytes += size
+	return q.admitWorkspace(0)
 }
 
 func (q *diskQuery) excludeDocument(id uint64, doc diskDocValue) error {
-	q.overlay.initRemovals()
 	if _, excluded := q.overlay.excluded[id]; excluded {
 		return nil
 	}
-	if err := q.overlay.reserve(16); err != nil {
+	if err := q.reserveOverlay(16); err != nil {
 		return err
 	}
+	q.overlay.initRemovals()
 	if err := q.subtractDocument(id, doc); err != nil {
 		return err
 	}
@@ -152,7 +151,7 @@ func (q *diskQuery) subtractDocument(id uint64, doc diskDocValue) error {
 		}
 		counts, known := q.overlay.removedDF[token]
 		if !known {
-			if err := q.overlay.reserve(len(token.Term) + 64); err != nil {
+			if err := q.reserveOverlay(len(token.Term) + 64); err != nil {
 				return err
 			}
 		}
