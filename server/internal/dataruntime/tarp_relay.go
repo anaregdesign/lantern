@@ -223,7 +223,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
 	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
-	var addOwner *graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
+	addOwner, _ := staged.(*graphcache.StoredEdgeAddOwner[string, *pb.Vertex])
 	var resetOwner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
 	if effect, ok := entry.Op.(*graphDeleteEffectEnvelope); staged == nil && ok && effect != nil {
 		switch {

@@ -174,8 +174,11 @@ not transfer custody, and either Original can select first.
 
 With an exact live pending Source on a selected bucket, a peer Add that
 duplicates that identity is a staged no-row decision even if its HLC is
-below the selected Edge floor. A refused relay write leaves the peer
-delivery unapplied and does not acquire a second repair owner.
+below the selected Edge floor. If an implicit Add cannot stage against a
+cold finite endpoint, an exact singleton proof on the original Graph
+revision can still select Origin and Relay without reading or writing
+endpoint rows. A refused relay write leaves the peer delivery unapplied
+and does not acquire a second repair owner.
 
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed

@@ -161,16 +161,32 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		}
 		return nil, nil, writeError(err)
 	}
-	if stage == nil {
+	var results graphcache.EdgeAddOutcomes
+	var writer graphcache.StorageRowWriter[string, *pb.Vertex]
+	var release func()
+	switch {
+	case stage != nil:
+		publication.graph = stage
+		results, writer, release = stage.Result(), stage, stage.Commit
+	case overPending && graphOnly && !local && len(items) == 1:
+		// A cold duplicate can be proved without admitting an endpoint edit.
+		// Its exact rejection belongs to Origin and Relay, not applied Graph.
+		duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
+		if err != nil {
+			return nil, nil, writeError(err)
+		}
+		if duplicate == nil {
+			return nil, nil, nil
+		}
+		results, writer = graphcache.EdgeAddOutcomes{duplicate.Outcome}, duplicate.Rows
+	default:
 		return nil, nil, nil
 	}
-	publication.graph = stage
-	results := stage.Result()
 	effect, err := buildGraphAddEffectEnvelope(m, results, local)
 	if err != nil {
 		return nil, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
 	}
-	disposition, err := publication.commitGraph(ctx, effect, effect.GraphMutation(), ts, stage, nil, stage.Commit)
+	disposition, err := publication.commitGraph(ctx, effect, effect.GraphMutation(), ts, writer, nil, release)
 	if disposition == publicationPublished {
 		return results, nil, nil
 	}
@@ -178,7 +194,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
-	if rollbackRefusal {
+	if stage == nil || rollbackRefusal {
 		return nil, nil, rpcErr
 	}
 	// Only a supported applied path can keep its Original on definite refusal.
@@ -826,18 +842,6 @@ func (s *Executor) applyReplicatedEdgeDeletes(ctx context.Context, m *pb.Mutatio
 }
 
 func (s *Executor) applyReplicatedEdgeAdd(ctx context.Context, items []graphcache.EdgeItem[string], ts hlc.Timestamp) (graphcache.EdgeAddOutcomes, graphcache.EdgeAddStorageEffects[string], error) {
-	if len(items) == 1 && s.publicationFaultCount != 0 && s.runtime != nil &&
-		s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() {
-		if graph, ok := s.mutations.(*graphcache.GraphCache[string, *pb.Vertex]); ok && s.runtime.graph == graph {
-			duplicate, err := graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], ts)
-			if err != nil {
-				return nil, graphcache.EdgeAddStorageEffects[string]{}, writeError(err)
-			}
-			if duplicate != nil {
-				return graphcache.EdgeAddOutcomes{*duplicate}, graphcache.EdgeAddStorageEffects[string]{}, nil
-			}
-		}
-	}
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, graphcache.EdgeAddStorageEffects[string]{}, err
 	}

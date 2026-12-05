@@ -1169,11 +1169,16 @@ func (stage *stagedEdgeAdd[S, T]) storageNewEdgesSettled(ctx context.Context) er
 	return nil
 }
 
+// StoredEdgeAddDuplicate is an exact rejection and its WAL-only row writer.
+type StoredEdgeAddDuplicate[S comparable, T any] struct {
+	Outcome EdgeAddOutcome
+	Rows    *StoredEdgeAddOwner[S, T]
+}
+
 // TryPendingStoredEdgeAddDuplicate proves an applied-view rejection without
-// loading the committed Source bucket. The caller owns its serving publication
-// cut, validates request admission and appends the rejection without graph-row
-// or residency changes. A nil result leaves the operation on the usual path.
-func (c *GraphCache[S, T]) TryPendingStoredEdgeAddDuplicate(ctx context.Context, item EdgeItem[S], ts hlc.Timestamp) (result *EdgeAddOutcome, err error) {
+// loading the committed Source bucket. The caller holds the serving cut from
+// admission through the WAL-only publication. Nil leaves the usual path.
+func (c *GraphCache[S, T]) TryPendingStoredEdgeAddDuplicate(ctx context.Context, item EdgeItem[S], ts hlc.Timestamp) (result *StoredEdgeAddDuplicate[S, T], err error) {
 	if item.ContribID.IsZero() || ts == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil
 	}
@@ -1246,5 +1251,8 @@ func (c *GraphCache[S, T]) TryPendingStoredEdgeAddDuplicate(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &EdgeAddOutcome{Effective: bucket.fold.Weight}, nil
+	return &StoredEdgeAddDuplicate[S, T]{
+		Outcome: EdgeAddOutcome{Effective: bucket.fold.Weight},
+		Rows:    newNoRowStoredEdgeAddOwner[S, T](),
+	}, nil
 }

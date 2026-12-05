@@ -7176,12 +7176,30 @@ func TestGraphOnlyAdjacentAppendStagesSelectedBucket(t *testing.T) {
 }
 
 func TestGraphOnlyStalePeerAppendDoesNotTakeRepairOwnership(t *testing.T) {
-	for _, originalFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("original first=%t", originalFirst), func(t *testing.T) {
+	for _, tc := range []struct{ originalFirst, implicit bool }{
+		{false, false}, {true, false}, {false, true}, {true, true},
+	} {
+		originalFirst := tc.originalFirst
+		t.Run(fmt.Sprintf("original first=%t/implicit=%t", originalFirst, tc.implicit), func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			rt, s := openNamespacedStoredPrefixRuntime(t, dir)
+			var finiteUntil time.Time
+			if tc.implicit {
+				finiteUntil = time.Now().UTC().Add(time.Hour)
+				if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: "a", Value: &pb.Vertex_String_{String_: "finite endpoint"}, Expiration: timestamppb.New(finiteUntil),
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
 				t.Fatal(err)
+			}
+			if tc.implicit {
+				if err := rt.Close(); err != nil {
+					t.Fatal(err)
+				}
+				rt, s = openNamespacedStoredPrefixRuntime(t, dir)
 			}
 			key := graphstore.EdgeKey[string]{Tail: "data:a", Head: "data:b"}
 			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse stale peer Add")}
@@ -7204,10 +7222,11 @@ func TestGraphOnlyStalePeerAppendDoesNotTakeRepairOwnership(t *testing.T) {
 			}
 			stale := proto.Clone(original).(*pb.Mutation)
 			stale.Origin, stale.Hlc = peer[:], newHLC(header.HLC.WallNs-1, peer)
+			stale.GetOp().NoEndpointCreation = !tc.implicit
 			stale.GetOp().GetAddEdge().Edge.Weight = 99
 			_, items := replicatedEdgeAddItems(stale)
 			proof, err := rt.graph.TryPendingStoredEdgeAddDuplicate(ctx, items[0], hlcFromProto(stale.Hlc))
-			if err != nil || proof == nil || *proof != (graphcache.EdgeAddOutcome{Effective: 5}) {
+			if err != nil || proof == nil || proof.Outcome != (graphcache.EdgeAddOutcome{Effective: 5}) || !proof.Rows.WALOnly() {
 				t.Fatalf("same-cut cold duplicate proof = %+v/%v", proof, err)
 			}
 			tip, _ := rt.log.LastSeq()
@@ -7230,6 +7249,15 @@ func TestGraphOnlyStalePeerAppendDoesNotTakeRepairOwnership(t *testing.T) {
 				source, found, err := rows.GetSource(view.Snapshot, view.Generation, key, id)
 				if err != nil || found != want || found && !source.Equal(graphstore.Source{HLC: hlcFromProto(original.Hlc), Weight: 3}) {
 					t.Fatalf("stale Add changed original Source = %+v/%t/%v, want present %t", source, found, err, want)
+				}
+				if tc.implicit {
+					vertex, present, err := rows.GetVertex(view.Snapshot, view.Generation, key.Tail)
+					degree, degreeErr := rows.GetTopologyDegree(view.Snapshot, view.Generation, key.Tail)
+					if err != nil || !present || vertex.Value.GetString_() != "finite endpoint" ||
+						!vertex.Expiration.Equal(finiteUntil) || degreeErr != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+						t.Fatalf("stale duplicate edited the finite endpoint or degree: %+v/%t/%+v/%v",
+							vertex, present, degree, errors.Join(err, degreeErr))
+					}
 				}
 			}
 			first, second := stale, original

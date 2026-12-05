@@ -1576,7 +1576,8 @@ func TestPendingStoredEdgeAddDuplicateLeavesOriginalOwnerCold(t *testing.T) {
 	duplicate.Weight = 5
 	duplicate.Expiration = deadline
 	got, err := c.TryPendingStoredEdgeAddDuplicate(ctx, duplicate, stamp(5))
-	if err != nil || got == nil || got.Accepted || math.Float32bits(got.Effective) != math.Float32bits(wantOwner.Effective) {
+	if err != nil || got == nil || got.Outcome.Accepted || math.Float32bits(got.Outcome.Effective) != math.Float32bits(wantOwner.Effective) ||
+		!got.Rows.WALOnly() {
 		t.Fatalf("proven duplicate = %+v/%v, want rejected with %g", got, err, wantOwner.Effective)
 	}
 	if bucket.reader != pending || cap(bucket.values) != 0 || len(bucket.changes) != 1 || !bucket.cold {
