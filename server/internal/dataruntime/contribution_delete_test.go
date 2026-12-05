@@ -59,7 +59,7 @@ func TestReceiptStoredDeletesKeepPendingOrderedEdgePut(t *testing.T) {
 		}
 		return refusal
 	}
-	err := service.ApplyMutation(ctx, put)
+	err := retainPeerGraphOriginalForTest(t, service, put)
 	rt.tarp.stage = stage
 	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, putPeer) != 0 || service.publicationFaultCount != 1 {
 		t.Fatalf("pending ordered Put = %v, faults %d", err, service.publicationFaultCount)

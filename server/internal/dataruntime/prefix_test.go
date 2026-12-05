@@ -3380,7 +3380,7 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 					}
 					return operation()
 				}
-				if err := refuse(func() error { return service.ApplyMutation(ctx, reset) }); !errors.Is(err, refusal) {
+				if err := refuse(func() error { return retainPeerGraphOriginalForTest(t, service, reset) }); !errors.Is(err, refusal) {
 					t.Fatalf("protected Reset refusal = %v", err)
 				}
 				pending := service.provedPeerGraphOwner(origin)
