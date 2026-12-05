@@ -360,16 +360,6 @@ func (r *Rows[K, V]) StageEdgeSources(ctx context.Context, writer Writer, key Ed
 	return r.stageEdgeSourceRows(writer, key, pair, incarnation, revision, after, edit)
 }
 
-// StageFreshGenerationEdgeSources builds a bucket in a hidden generation's
-// own namespace. The generation must contain no other incarnation for it.
-func (r *Rows[K, V]) StageFreshGenerationEdgeSources(writer *GenerationBatch, key EdgeKey[K], edge Edge, edit func(*EdgeSourceEdits) error) error {
-	pair, err := r.edgeTuple(writer.ID(), rowcodec.EdgeFamily, key)
-	if err != nil {
-		return err
-	}
-	return r.stageEdgeSourceRows(writer, key, pair, 1, 1, &edge, edit)
-}
-
 func (r *Rows[K, V]) stageEdgeSourceRows(writer Writer, key EdgeKey[K], pair rowcodec.EdgeTuple, incarnation, revision uint64, after *Edge, edit func(*EdgeSourceEdits) error) error {
 	stage := EdgeSourceEdits{writer: writer, pair: pair, incarnation: incarnation}
 	defer func() { stage.writer = nil }()

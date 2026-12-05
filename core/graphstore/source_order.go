@@ -325,6 +325,10 @@ func (r *Rows[K, V]) SourceFollowsBucket(ctx context.Context, view *ReadView, ke
 	if err != nil {
 		return false, err
 	}
+	if !selected.found {
+		err := r.VerifyNoEdgeRows(ctx, cut.snapshot, cut.generation, key)
+		return err == nil, err
+	}
 	tuple, err := selected.sourceTuple(id)
 	if err != nil {
 		return false, err
@@ -362,6 +366,14 @@ func (r *Rows[K, V]) SummarizeEdgeWithAdd(ctx context.Context, view *ReadView, k
 	}
 	if tuple.Kind != rowcodec.ExplicitSource || row.Source.DerivedAggregate {
 		return graph.EdgeSummary{}, fmt.Errorf("%w: expected an identified Add", ErrInvalidRow)
+	}
+	if !selected.found {
+		if err := r.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+			return graph.EdgeSummary{}, err
+		}
+		fold := edgeSourceFold{now: now}
+		fold.addSource(row.Source, true)
+		return fold.live, nil
 	}
 	order, err := tuple.OrderKey(row.Source.HLC)
 	if err != nil {
@@ -546,6 +558,9 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 	if err != nil {
 		return err
 	}
+	if !selected.found {
+		return ctx.Err()
+	}
 	prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 	if err != nil {
 		return err
@@ -573,6 +588,9 @@ func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snap
 	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
 	if err != nil {
 		return err
+	}
+	if !selected.found {
+		return ctx.Err()
 	}
 	prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 	if err != nil {

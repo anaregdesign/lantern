@@ -288,7 +288,9 @@ func (o *EdgeFloorReplayOverlay[K, V]) replace(ctx context.Context, edge EdgeKey
 				if err != nil {
 					return err
 				}
-				batch.Put(key, encodeEdge(header))
+				// The replay range owns no Source rows or serving incarnation.
+				// Its private header witnesses only the predecessor's floor.
+				batch.Put(key, encodeScopedEdge(selectedSourceHeader{edge: header, incarnation: 1, revision: 1}))
 			}
 		}
 		if before.Barrier != after.Barrier {

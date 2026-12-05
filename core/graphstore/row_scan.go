@@ -178,15 +178,6 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 	}
 }
 
-func (r *Rows[K, V]) sourceBounds(gen uint64, k EdgeKey[K]) (scanBounds, error) {
-	tuple, err := r.edgeTuple(gen, rowcodec.SourceFamily, k)
-	if err != nil {
-		return scanBounds{}, err
-	}
-	p, err := rowcodec.EdgeTupleCodec.Encode(tuple)
-	return prefixBounds(p), err
-}
-
 // Sources enumerates the reset, local Adds by ordinal, and replicated Adds by
 // ID. Use LiveSourceSummary to fold in canonical HLC and identity order.
 func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) iter.Seq2[SourceEntry, error] {

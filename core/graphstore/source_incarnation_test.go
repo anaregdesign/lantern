@@ -284,7 +284,20 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 		}
 	}()
 	if err := db.WithReadView(func(view *ReadView) error {
-		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+			return err
+		}
+		id := SourceID{ContribID: [24]byte{1}}
+		stamp := hlc.Timestamp{WallNs: 1}
+		follows, err := rows.SourceFollowsBucket(ctx, view, key, id, stamp)
+		if err != nil || !follows {
+			t.Fatalf("retired Sources blocked the first new append: %t/%v", follows, err)
+		}
+		fold, err := rows.SummarizeEdgeWithAdd(ctx, view, key, Edge{}, SourceEntry{ID: id, Source: Source{Weight: 23, HLC: stamp}}, time.Unix(1, 0))
+		if err != nil || fold.Weight != 23 || fold.Count != 1 {
+			t.Fatalf("new Edge fold included debt: %+v/%v", fold, err)
+		}
+		return nil
 	}); err != nil {
 		t.Fatalf("retired namespace blocked a logically absent Edge: %v", err)
 	}
