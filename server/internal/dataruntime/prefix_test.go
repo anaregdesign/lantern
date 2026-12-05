@@ -816,7 +816,7 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 				t.Fatalf("first page = %v/%d/%v: %v", keys, len(cursor), charges, err)
 			}
 			if tc.edge {
-				if charges[0] != uint64(vertexPositionBytes)+edgeTailPivotWork ||
+				if charges[0] <= 2*vertexPositionBytes || charges[0] >= 32<<10 ||
 					charges[len(charges)-1] >= 32<<10 || charges[tc.firstRetainCall] <= charges[len(charges)-1] {
 					t.Fatalf("Edge read did not separate its raw row allowance from the detached response: %v", charges)
 				}

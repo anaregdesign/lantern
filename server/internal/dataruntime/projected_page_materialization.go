@@ -83,16 +83,16 @@ func (p *projectedPageMaterialization) reserveVertexKeyWork(encodedBytes int) er
 	return p.reserve(p.retained + vertexPositionBytes + 4*uint64(encodedBytes))
 }
 
-func (p *projectedPageMaterialization) reserveEdgeKeys(scoped bool) error {
-	if p == nil {
-		return nil
-	}
-	p.rawEdgeWork = edgeTailPivotWork
-	if scoped {
-		// Range admission can leave pair filters and Vertex grants to the
-		// decoded pair check. Cover those Head candidates before any probe.
-		p.rawEdgeWork += edgeTailPivotWork
-	}
+func (p *projectedPageMaterialization) reserveScopedEdgeKeys() error {
+	// Range admission can leave pair filters and Vertex grants to the
+	// decoded pair check. Cover those Tail and Head keys before any probe.
+	p.rawEdgeWork = 2 * edgeTailPivotWork
+	return p.reserve(p.retained + p.rawEdgeWork)
+}
+
+func (p *projectedPageMaterialization) reserveEdgeTailWork(encodedBytes int) error {
+	p.rawEdgeWork = vertexPositionBytes + 6*uint64(encodedBytes)
+	p.headWork = 0
 	return p.reserve(p.retained + p.rawEdgeWork)
 }
 

@@ -496,3 +496,57 @@ func TestProjectedEdgeHeadAdmissionPrecedesTupleDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestProjectedEdgeTailAdmissionPrecedesTupleDecode(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail = "tail"
+	var width int
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		prefix, err := rows.vertexKey(gen, rowcodec.EdgeFamily, tail)
+		if err != nil {
+			return err
+		}
+		// This pivot has a complete Tail and a long unterminated Head.
+		key := append(prefix, strings.Repeat("h", 52<<10)...)
+		width = len(key)
+		w.Put(key, nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		refused := errors.New("tail workspace unavailable")
+		for _, tc := range []struct {
+			reject, want error
+		}{{refused, refused}, {nil, ErrInvalidRow}} {
+			admissions, results := 0, 0
+			for got, err := range rows.EdgeTailsRangeWithReadAdmission(ctx, view.Rows(), tail, "taim", func(encoded int) error {
+				admissions++
+				if encoded != width {
+					t.Fatalf("admitted pivot width = %d, want %d", encoded, width)
+				}
+				return tc.reject
+			}) {
+				results++
+				if got != "" || !errors.Is(err, tc.want) {
+					t.Fatalf("tail pivot after admission = %q/%v, want %v", got, err, tc.want)
+				}
+			}
+			if admissions != 1 || results != 1 {
+				t.Fatalf("invalid tail pivot yielded %d admissions and %d results", admissions, results)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

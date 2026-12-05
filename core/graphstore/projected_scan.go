@@ -174,6 +174,14 @@ func (r *Rows[K, V]) VertexKeysRange(ctx context.Context, cut GenerationRows, lo
 // EdgeTailsRange seeks distinct actual tails within the projected interval.
 // Lower is inclusive so a pair cursor can resume within its last tail.
 func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, lower, upper string) iter.Seq2[K, error] {
+	return r.EdgeTailsRangeWithReadAdmission(ctx, cut, lower, upper, nil)
+}
+
+// EdgeTailsRangeWithReadAdmission reserves each distinct tail's first encoded
+// Edge key before Tarp reconstructs it. The key includes the first Head.
+func (r *Rows[K, V]) EdgeTailsRangeWithReadAdmission(
+	ctx context.Context, cut GenerationRows, lower, upper string, admit func(int) error,
+) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
 		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.EdgeFamily)
@@ -184,7 +192,7 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, low
 		bounds := projectedBounds(p, lower, upper)
 		for {
 			var first []byte
-			for key, err := range cut.snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
+			for key, err := range keysInBounds(ctx, cut.snapshot, bounds, false, admit) {
 				if err != nil {
 					yield(zero, err)
 					return

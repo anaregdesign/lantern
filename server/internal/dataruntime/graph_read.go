@@ -371,9 +371,6 @@ func (r graphRead) VisitEdgePage(ctx context.Context, page graphread.EdgePage, v
 			})
 		return more, rpcwire.ContextError(ctx.Err())
 	}
-	if err := r.projectedPage.reserveEdgeKeys(r.scope != nil); err != nil {
-		return false, err
-	}
 	n := 0
 	for e, err := range r.scopedEdges(ctx, page.TailPrefix, page.HeadPrefix, page.After.Tail, page.After.Head) {
 		if err != nil {
@@ -423,15 +420,19 @@ func (r graphRead) scopedEdges(ctx context.Context, tailPrefix, headPrefix, afte
 
 func (r graphRead) scopedEdgesWithEndpointMask(ctx context.Context, tailPrefix, headPrefix, afterTail, afterHead string, mask func(string) (bool, error)) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
-		var admitHead, chargeFold func(int) error
+		var admitTail, admitHead, chargeFold func(int) error
 		if work := r.projectedPage; work != nil {
 			chargeFold = work.reserveEdgeFoldWork
 			if r.scope == nil && mask == nil {
+				admitTail = work.reserveEdgeTailWork
 				admitHead = work.reserveEdgeHeadWork
+			} else if err := work.reserveScopedEdgeKeys(); err != nil {
+				yield(graphstore.FoldedEdge[string]{}, err)
+				return
 			}
 		}
 		for tails := range r.scope.RangesFrom(tailPrefix, graphcache.RangeCursor{Key: afterTail, Inclusive: true}, true, false) {
-			for tail, err := range r.rows.EdgeTailsRange(ctx, r.cut.Rows(), tails.Lower, tails.Upper) {
+			for tail, err := range r.rows.EdgeTailsRangeWithReadAdmission(ctx, r.cut.Rows(), tails.Lower, tails.Upper, admitTail) {
 				if err != nil {
 					yield(graphstore.FoldedEdge[string]{}, err)
 					return
