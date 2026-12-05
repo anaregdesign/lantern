@@ -360,6 +360,32 @@ func (s *Store) ObserveManyFrom(
 	now time.Time,
 	lookup func(id ID, epoch Epoch, issuedMillis int64, effective time.Time) (Receipt, bool, error),
 ) (time.Time, []Observation, error) {
+	var observations []Observation
+	clock, err := s.VisitObservationsFrom(ids, now, lookup, func(i int, observation Observation) {
+		if observations == nil {
+			observations = make([]Observation, len(ids))
+		}
+		observations[i] = observation
+	})
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	if observations == nil {
+		return clock, []Observation{}, nil
+	}
+	return clock, observations, nil
+}
+
+// VisitObservationsFrom classifies one request on the same clock and cut as
+// ObserveManyFrom. The visitor may keep bounded projections; the request has
+// no successful result until the entire visit completes. Both callbacks run
+// under the Store lock and must not reenter it.
+func (s *Store) VisitObservationsFrom(
+	ids []ID,
+	now time.Time,
+	lookup func(id ID, epoch Epoch, issuedMillis int64, effective time.Time) (Receipt, bool, error),
+	visit func(index int, observation Observation),
+) (time.Time, error) {
 	type identity struct {
 		epoch  Epoch
 		issued int64
@@ -368,7 +394,7 @@ func (s *Store) ObserveManyFrom(
 	for i, id := range ids {
 		epoch, issued, err := id.parts()
 		if err != nil {
-			return time.Time{}, nil, err
+			return time.Time{}, err
 		}
 		identities[i] = identity{epoch: epoch, issued: issued}
 	}
@@ -377,43 +403,42 @@ func (s *Store) ObserveManyFrom(
 	defer s.mu.Unlock()
 	effective, err := s.effectiveHighWaterLocked(now)
 	if err != nil {
-		return time.Time{}, nil, err
+		return time.Time{}, err
 	}
 	for _, identity := range identities {
 		if identity.issued > math.MaxInt64-s.retentionMS ||
 			tooFarFuture(identity.issued, effective) {
-			return time.Time{}, nil, ErrInvalidID
+			return time.Time{}, ErrInvalidID
 		}
 	}
 	if err := s.persistHighWaterLocked(effective); err != nil {
-		return time.Time{}, nil, err
+		return time.Time{}, err
 	}
 	s.expireLocked(effective)
 
 	clock := time.UnixMilli(effective)
-	observations := make([]Observation, len(ids))
 	var unknown uint64
 	for i, id := range ids {
 		identity := identities[i]
 		receipt, found, err := lookup(id, identity.epoch, identity.issued, clock)
 		if err != nil {
-			return time.Time{}, nil, err
+			return time.Time{}, err
 		}
 		// Retained old-epoch evidence is authoritative through its own
 		// original deadline. Absence in an old epoch never permits execution.
 		if found && receipt.DeadlineMillis > effective {
-			observations[i] = Observation{Status: Confirmed, Receipt: receipt}
+			visit(i, Observation{Status: Confirmed, Receipt: receipt})
 			continue
 		}
 		if found || identity.issued+s.retentionMS <= effective || identity.epoch != s.epoch {
 			unknown++
-			observations[i].Status = NoLongerProvable
+			visit(i, Observation{Status: NoLongerProvable})
 			continue
 		}
-		observations[i].Status = NotYetObserved
+		visit(i, Observation{Status: NotYetObserved})
 	}
 	s.unknownLookups += unknown
-	return clock, observations, nil
+	return clock, nil
 }
 
 // WithClock borrows the persisted high-water without advancing it. The caller

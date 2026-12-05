@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -758,4 +759,15 @@ func forceGraphRowRunForTest(rt *ServingRuntime) func() {
 		return nil
 	}
 	return func() { rt.tarp.stage = stage }
+}
+
+func (r *tarpRelay) observeReceiptStatuses(ctx context.Context, runtime *receiptServingRuntime, ids []mutationreceipt.ID, now time.Time) ([]mutationreceipt.Observation, error) {
+	observations := make([]mutationreceipt.Observation, len(ids))
+	err := r.visitReceiptStatuses(ctx, runtime, ids, now, false, func(i int, observation mutationreceipt.Observation, _ [sha256.Size]byte) {
+		observations[i] = observation
+	})
+	if err != nil {
+		return nil, err
+	}
+	return observations, nil
 }

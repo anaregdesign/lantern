@@ -22,6 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
@@ -1093,4 +1094,69 @@ func TestPublicDataStoredDegreeMaterializationSharesHTTPReservation(t *testing.T
 	if len(entries) != 2 || entries[0].GetKey() != "n:a" || entries[1].GetKey() != "n:b" {
 		t.Fatalf("Degree wire ties changed: %v", entries)
 	}
+}
+
+func TestPublicDataStoredReceiptStatusSharesHTTPReservation(t *testing.T) {
+	node := openCountedPumpTestNode(t, t.TempDir(), hlc.NodeID{1}, true, true, NetConfig{})
+	capability, err := node.primary.GetReceiptCapability(t.Context(), &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() {
+		t.Fatal("native Receipt capability", err)
+	}
+	var epoch mutationreceipt.Epoch
+	copy(epoch[:], capability.GetPolicy().GetDeploymentEpoch())
+	id, err := mutationreceipt.NewID(epoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), [24]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	admission.maxBytes = admission.decodeCharge + 1<<20
+	handler := admission.handler(service.NewLanternServiceConnectHandler(node.primary))
+	done := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { done <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL)
+	singular := connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: id.Bytes()})
+	plural := connect.NewRequest(&pb.GetReceiptStatusesRequest{OperationIds: [][]byte{id.Bytes(), id.Bytes()}})
+	waitReleased := func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("receipt status did not release its request", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.bytes != 0 || admission.active != 0 {
+			t.Fatalf("finished receipt status retained %d bytes in %d owners", admission.bytes, admission.active)
+		}
+	}
+	out, err := client.GetReceiptStatus(ctx, singular)
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("singular absence read escaped fixed work admission: %v", err)
+	}
+	waitReleased()
+	many, err := client.GetReceiptStatuses(ctx, plural)
+	if many != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("plural absence read escaped fixed work admission: %v", err)
+	}
+	waitReleased()
+	admission.mu.Lock()
+	admission.maxBytes = publicDataPoolBytes
+	admission.mu.Unlock()
+	many, err = client.GetReceiptStatuses(ctx, plural)
+	if err != nil || len(many.Msg.GetStatuses()) != 2 {
+		t.Fatal("admitted retry lost request-order status", err)
+	}
+	for _, status := range many.Msg.GetStatuses() {
+		if status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED ||
+			!bytes.Equal(status.GetOperationId(), id.Bytes()) {
+			t.Fatalf("admitted absence response = %v", status)
+		}
+	}
+	waitReleased()
 }

@@ -15,7 +15,6 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
-	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
 // MaxReceiptStatusBatchSize is the handler-private ceiling for status
@@ -181,13 +180,10 @@ func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptSta
 	if len(rawIDs) == 0 || len(rawIDs) > MaxReceiptStatusBatchSize {
 		return nil, invalidReceiptRequest(mutationreceipt.ErrInvalidBatch)
 	}
-	ids := make([]mutationreceipt.ID, len(rawIDs))
 	for i, raw := range rawIDs {
-		id, err := mutationreceipt.DecodeID(raw)
-		if err != nil {
+		if _, err := mutationreceipt.DecodeID(raw); err != nil {
 			return nil, invalidReceiptRequest(fmt.Errorf("operation_ids[%d]: %w", i, err))
 		}
-		ids[i] = id
 	}
 
 	runtime, release, err := s.acquirePublicReceiptRuntime()
@@ -196,45 +192,57 @@ func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptSta
 	}
 	defer release()
 
-	var observations []mutationreceipt.Observation
+	workspace, err := reserveReceiptStatusWork(ctx, len(rawIDs), s.runtime.tarp != nil)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, rpcwire.ContextError(ctx.Err())
+		}
+		return nil, err
+	}
+	defer func() { _ = workspace.settle(0) }()
+	ids := make([]mutationreceipt.ID, len(rawIDs))
+	for i, raw := range rawIDs {
+		copy(ids[i][:], raw)
+	}
+	projection, err := newReceiptStatusProjection(ctx, req, s.dataAuthorization)
+	if err != nil {
+		return nil, err
+	}
+
+	var inMemory []mutationreceipt.Observation
 	err = s.withCommittedView(func() error {
 		now := time.Now()
-		var err error
 		if s.runtime.tarp != nil {
-			observations, err = s.runtime.tarp.observeReceiptStatuses(ctx, runtime, ids, now)
-		} else {
-			observations, err = runtime.observeInMemoryReceiptStatuses(ids, now)
+			return s.runtime.tarp.visitReceiptStatuses(ctx, runtime, ids, now, projection.proof != nil, projection.observe)
 		}
+		var err error
+		inMemory, err = runtime.observeInMemoryReceiptStatuses(ids, now)
 		return err
 	})
 	if err != nil {
 		return nil, receiptLookupError(err)
 	}
-
-	if err := s.authorizeReceiptObservations(ctx, observations); err != nil {
-		return nil, err
+	for i, observation := range inMemory {
+		projection.observeInMemory(i, observation)
 	}
-	// Whole-batch projection avoids leaking hidden outcomes through alignment,
-	// item counts or otherwise-readable neighbours in the same logical reply.
-	if admission, known := security.AdmissionFromContext(ctx); s.dataAuthorization && known {
-		blind := false
-		for _, observation := range observations {
-			blind = blind || observation.Status == mutationreceipt.Confirmed && !allowsReceiptResource(admission.Access(), observation.Receipt)
-		}
-		if err := bindCurrentReceiptOutput(ctx, admission, req, observations, blind); err != nil {
-			return nil, err
-		}
-		if blind {
-			statuses := make([]*pb.ReceiptStatus, len(ids))
-			for i, id := range ids {
-				statuses[i] = &pb.ReceiptStatus{OperationId: id.Bytes(), State: pb.MutationReceiptState_MUTATION_RECEIPT_STATE_EFFECT_UNDISCLOSED}
-			}
-			return &pb.GetReceiptStatusesResponse{Statuses: statuses}, nil
-		}
+	if projection.denied {
+		return nil, dataPermissionError()
+	}
+	if projection.proofErr != nil {
+		return nil, projection.proofErr
+	}
+	// Bind only the chosen whole-batch projection after releasing the Store
+	// and graph cut. The output owner revalidates its immutable authorization.
+	if err := projection.proof.Bind(ctx, projection.blind); err != nil {
+		return nil, err
 	}
 	statuses := make([]*pb.ReceiptStatus, len(ids))
 	var noLongerProvable uint64
-	for i, observation := range observations {
+	for i, observation := range projection.observations {
+		if projection.blind {
+			statuses[i] = &pb.ReceiptStatus{OperationId: ids[i].Bytes(), State: pb.MutationReceiptState_MUTATION_RECEIPT_STATE_EFFECT_UNDISCLOSED}
+			continue
+		}
 		status, err := receiptStatusProto(ids[i], observation)
 		if err != nil {
 			return nil, err
@@ -243,6 +251,9 @@ func (s *Executor) GetReceiptStatuses(ctx context.Context, req *pb.GetReceiptSta
 			noLongerProvable++
 		}
 		statuses[i] = status
+	}
+	if err := workspace.settle(receiptStatusReplyBytes * uint64(len(statuses))); err != nil {
+		return nil, err
 	}
 	runtime.noLongerProvableLookups.Add(noLongerProvable)
 	return &pb.GetReceiptStatusesResponse{Statuses: statuses}, nil
