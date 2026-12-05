@@ -441,7 +441,7 @@ func (c *GraphCache[S, T]) beginStorageGraphSnapshotReplay(ctx context.Context, 
 		c.publicationGate.Lock()
 		defer c.publicationGate.Unlock()
 		var err error
-		dense, err = c.prepareDenseVertexReplayProjectionLocked(ctx)
+		dense, err = c.prepareVertexReplayBaseLocked(ctx, !durableBase)
 		if err != nil {
 			return err
 		}
@@ -519,8 +519,10 @@ func (c *GraphCache[S, T]) beginStorageGraphSnapshotReplay(ctx context.Context, 
 	if err := c.materializeVertexFloorsForReplayLocked(ctx, overlay != nil, overlay.TracksBarriers()); err != nil {
 		return err
 	}
-	if err := c.materializeContributionTombstonesForReplayLocked(ctx); err != nil {
-		return err
+	if !durableBase || c.edgeContributionTombstones.Len() != 0 {
+		if err := c.materializeContributionTombstonesForReplayLocked(ctx); err != nil {
+			return err
+		}
 	}
 	if dense != nil {
 		c.vertices = dense

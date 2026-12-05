@@ -17,6 +17,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
@@ -80,6 +81,8 @@ type DB struct {
 	revision      atomic.Uint64 // selected GraphStore revision after a successful commit
 	graphInput    uint64        // estimated bytes of committed graph-row mutations since Open
 	rowRunFiles   rowrun.Workspace
+	volumeBudget  atomic.Pointer[scratch.VolumeBudget]
+	recovered     bool // Tarp reopened and GraphStore verified an existing manifest
 	staging       *Generation
 	pinMu         sync.Mutex
 	pins          map[uint64]generationReadPins
@@ -178,6 +181,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	}
 	defer snap.Close()
 	head, err := readManifest(snap.Get)
+	recovered := err == nil
 	if errors.Is(err, tarp.ErrNotFound) {
 		// A missing manifest in a database with any committed records is
 		// corruption, even if every other key has since been deleted.
@@ -222,7 +226,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	// coexist with the level inputs.
 	rowRunLevels := bits.Len(uint(tarp.MaxStagedApplyEntries))
 	db := &DB{
-		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head,
+		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, recovered: recovered,
 		rowRunFiles:            rowrun.NewWorkspace(rowRunLevels, uint64(rowRunLevels)+4),
 		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
 		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),
@@ -252,6 +256,9 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation.GraphRowRunEncodedBytes = rowRuns.EncodedBytes
 	observation.GraphRowRunPeakOpenFiles = rowRuns.PeakOpenFiles
 	observation.GraphRowRunPeakEncodedBytes = rowRuns.PeakEncodedBytes
+	volume := db.volumeBudget.Load().Observe()
+	observation.GraphScratchVolumeAccountedBytes = volume.AccountedBytes
+	observation.GraphScratchVolumeRefusals = volume.Refusals
 	db.pinMu.Lock()
 	observation.GraphPinnedGenerations = uint64(len(db.pins))
 	var oldest, oldestRetired time.Time

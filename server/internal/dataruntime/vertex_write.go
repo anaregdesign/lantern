@@ -791,7 +791,7 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		}
 		// Match graph-first semantics after admission. A definite write
 		// failure leaves the graph-applied candidate for append-only repair.
-		ownsDefiniteRejection := !dirty && !s.runtime.ReceiptsEnabled()
+		ownsDefiniteRejection := (!dirty || publication.requireExactVertexRepair) && !s.runtime.ReceiptsEnabled()
 		if ownsDefiniteRejection {
 			retainedExactScope := false
 			switch op := effect.(type) {

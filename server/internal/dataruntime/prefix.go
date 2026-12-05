@@ -202,7 +202,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 		cleanGraphOnly := graph != nil && !s.runtime.ReceiptsEnabled() &&
 			s.namespaceFormat == keyspace.Version && graph.UsesSettledUnprojectedEdgeHeaders()
 		if limit != 0 && (sparseReceipt != nil || cleanGraphOnly) {
-			deleted, err := s.commitStoredVertexPrefixDelete(ctx, graph, in.GetPrefix(), limit, ts, tombExp)
+			deleted, err := s.commitStoredVertexPrefixDelete(ctx, graph, in.GetPrefix(), limit, ts, tombExp, false, true)
 			if err != nil {
 				return nil, err
 			}
@@ -217,6 +217,14 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 			exactVertices, exactIncidence := true, true
 			if pending {
 				exactVertices, exactIncidence = s.prefixDeletePendingScope(ctx, in.GetPrefix())
+			}
+			if pending && exactVertices && !s.runtime.ReceiptsEnabled() && graph.UsesStorageKeyPrefixIndex() && graph.StorageBoundTo(s.runtime.GraphStore()) {
+				deleted, err := s.commitStoredVertexPrefixDelete(ctx, graph, in.GetPrefix(), limit, ts, tombExp, true, exactIncidence)
+				if err != nil {
+					return nil, err
+				}
+				s.metrics.OnScan("DeleteVerticesByPrefix", deleted, time.Since(start))
+				return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
 			}
 			if !s.runtime.ReceiptsEnabled() && graph.StorageBoundTo(s.runtime.GraphStore()) &&
 				exactVertices {
@@ -275,22 +283,28 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
 }
 
-func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time) (int, error) {
+func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time, overPending, exactIncidence bool) (int, error) {
 	publication := stagedPublication{service: s}
 	defer publication.leave()
-	begin := graph.BeginGraphOnlyVertexPrefixDelete
-	if s.runtime.ReceiptsEnabled() {
-		if err := publication.enterOrigin(ctx); err != nil {
-			return 0, err
-		}
-		begin = graph.BeginStoredVertexPrefixDelete
-	}
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {
 		op = vertexPrefixDeleteOp(keys)
 		return s.preflightLocalGraphDeleteLocked(op, ts, expiration)
 	}
-	keys, stage, err := begin(ctx, prefix, limit, ts, expiration, preflight)
+	var keys []string
+	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
+	var err error
+	switch {
+	case s.runtime.ReceiptsEnabled():
+		if err := publication.enterOrigin(ctx); err != nil {
+			return 0, err
+		}
+		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+	case overPending:
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, preflight, exactIncidence)
+	default:
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+	}
 	if err != nil {
 		return 0, prefixDeleteError(err)
 	}
@@ -307,7 +321,7 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 	} else {
 		publication.requireExactVertexRepair = true
 		effect.vertexAbsence = stage.StoredAbsence()
-		err = s.publishStagedLocalVertexWALLocked(ctx, effect, false, &publication)
+		err = s.publishStagedLocalVertexWALLocked(ctx, effect, overPending, &publication)
 	}
 	if err != nil {
 		return 0, err
@@ -587,10 +601,7 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 	}
 	applied := pending.hasAdd || pending.maskAbsences && !expiration.IsZero()
 	if applied && !graph.UsesUnprojectedEdgePrefixCandidates(candidates) {
-		if expiration.IsZero() {
-			return s.commitAppliedEdgePrefixDelete(ctx, graph, candidates, ts)
-		}
-		return s.commitAppliedCausalEdgePrefixDelete(ctx, graph, candidates, ts, expiration)
+		return s.commitStoredEdgePrefixReset(ctx, graph, candidates, ts, expiration)
 	}
 
 	s.receiptOriginCutMu.Lock()
@@ -624,38 +635,43 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 	return len(accepted), nil
 }
 
-func (s *Executor) commitAppliedCausalEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], candidates []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (int, error) {
-	var op *pb.MutationOp
-	accepted, removals, err := graph.DeleteCausalEdgePrefixCandidates(ctx, candidates, ts, expiration, func(keys []graphcache.EdgeKey[string]) error {
-		op = edgePrefixDeleteOp(keys)
-		return s.preflightLocalGraphDeleteLocked(op, ts, expiration)
-	})
+func (s *Executor) commitStoredEdgePrefixReset(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], candidates []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (int, error) {
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	publication := stagedPublication{service: s}
+	defer publication.failClosedOnPanic()
+	stage, outcomes, err := graph.PrepareStoredEdgePrefixReset(ctx, candidates, ts, expiration)
 	if err != nil {
 		return 0, prefixDeleteError(err)
 	}
-	if err := s.publishAppliedEdgePrefixDeleteLocked(op, ts, expiration, len(accepted), removals); err != nil {
+	if stage == nil {
+		return 0, rpcwire.ContextError(ctx.Err())
+	}
+	defer stage.Abort()
+	accepted := candidates[:0]
+	for i, outcome := range outcomes {
+		if outcome.Accepted {
+			accepted = append(accepted, candidates[i])
+		}
+	}
+	op := edgePrefixDeleteOp(accepted)
+	if err := s.preflightLocalGraphDeleteLocked(op, ts, expiration); err != nil {
 		return 0, err
 	}
-	return len(accepted), nil
-}
-
-func (s *Executor) commitAppliedEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], keys []graphcache.EdgeKey[string], ts hlc.Timestamp) (int, error) {
-	op := edgePrefixDeleteOp(keys)
-	if err := s.preflightLocalGraphDeleteLocked(op, ts, time.Time{}); err != nil {
-		return 0, err
-	}
-	outcomes, removals, err := graph.DeleteEdgesCapturingRemovals(ctx, keys, ts, time.Time{}, true)
-	if err != nil {
-		return 0, prefixDeleteError(err)
-	}
-	accepted := outcomes.AcceptedIndexes()
-	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, time.Time{}, accepted)
+	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, allAcceptedIndexes(len(accepted)))
 	if err != nil {
 		return 0, err
 	}
-	effect.edgeRemovals = removals
-	if err := s.publishLocalGraphEffectLocked(effect); err != nil {
+	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts)
+	if err != nil {
+		if len(retained) != 0 {
+			effect.ownedReset = retained
+			return 0, s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
+		}
 		return 0, err
+	}
+	if s.onAppend != nil {
+		s.onAppend()
 	}
 	return len(accepted), nil
 }

@@ -18,7 +18,7 @@ import (
 var errPeerMutationReceiveCapacity = errors.New("active peer mutation receive capacity exhausted")
 
 // peerMutationReceiveBudget covers decoded frames and their synchronous
-// consumers. Connect owns the raw and decompressed bytes before codec entry.
+// consumers. The transport separately admits the Connect envelope buffers.
 type peerMutationReceiveBudget struct {
 	mu           sync.Mutex
 	limit        int64

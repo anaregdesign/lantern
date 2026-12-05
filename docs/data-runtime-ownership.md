@@ -27,6 +27,10 @@ lower-level internal packages. Dataruntime imports neither service nor backup.
 Backup retains its small source/install/legacy consumer interfaces. Its codec
 implements the runtime's baseline contract. Metrics already uses callbacks and
 query observations without importing service; retain those contracts.
+The existing Go dependency check enforces these adapter boundaries for
+production dataruntime. It also verifies that Core graph rules and the Server
+graphread application depend only on logical graph and collection code plus the
+standard library. Dataruntime's external tests can use Backup for fixtures.
 
 ## Identity and publication
 
@@ -74,9 +78,10 @@ refusal. An indeterminate write fences the runtime for durable recovery, as
 does an interruption between Tarp selection and visibility release. Pending
 GraphOnly effects with overlapping scope still use their ordered repair proof.
 
-Clean namespaced GraphOnly prefix Delete stages the ordered victims chosen
-from the authorized Graph cut. Its Relay mutation contains those exact
-Vertex keys. A peer exact Delete stages the original slots it accepts under
+Namespaced GraphOnly prefix Delete stages the ordered victims chosen
+from the authorized Graph cut. A qualified overlap masks the earlier owned
+Vertex absences before counting victims. Its Relay mutation contains those
+exact Vertex keys. A peer exact Delete stages the original slots it accepts under
 replica ordering, including an empty Graph effect when all slots are
 superseded. Both publish through the same owner as Vertex Put. After a
 definite WAL refusal, repair uses the original keys and floor deadline.
@@ -103,12 +108,13 @@ Edge and endpoint plans to original-owner repair. A changed preimage discards
 the plan, and a failure after selection fences serving until recovery. An
 older peer Put can advance Origin and Relay with no Edge writes.
 
-Eligible peer Put and exact Delete can use that same writer while an earlier
-Edge Add awaits WAL repair. The reset borrows its committed predecessor and
-keeps the Add's original Source owner. An aborted stage leaves the Add
-untouched. An eligible definite refusal retains the accepted reset for
+Eligible peer Put and local or peer exact Delete can use that same writer
+while an earlier Edge Add awaits WAL repair. The reset borrows its committed
+predecessor and keeps the Add's original Source owner. An aborted stage leaves
+the Add untouched. An eligible definite refusal retains the accepted reset for
 repair. Each operation publishes its own Origin and Relay record in either
-repair order.
+repair order. Qualified dirty Edge Prefix Delete uses the same writer when
+the ordered victim window and the entire victim bucket are proved.
 
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut

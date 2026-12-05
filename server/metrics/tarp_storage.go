@@ -61,6 +61,10 @@ func newTarpStorageCollector() *tarpStorageCollector {
 				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunPeakOpenFiles }),
 			gauge("graph_row_run_peak_encoded_bytes", "High water of logical encoded bytes held by open GraphStore scratch runs for ordinary oversized updates since open.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphRowRunPeakEncodedBytes }),
+			gauge("graph_scratch_volume_accounted_bytes", "Accounted scratch bytes currently leased by the Server across its participating filesystems.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphScratchVolumeAccountedBytes }),
+			counter("graph_scratch_volume_refusals_total", "Reservations refused by the Server's shared scratch volume cap since the owner was created.",
+				func(s tarpstorage.Observation) uint64 { return s.GraphScratchVolumeRefusals }),
 		},
 		stats: []tarpStorageMetric{
 			gauge("btree_memory_budget_bytes", "Tarp B+tree workspace budget including maintenance, in bytes.",

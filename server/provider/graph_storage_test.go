@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -24,6 +25,83 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestNewConfigEnablesStorageVolumeBudgetForGraphOnlyBackup(t *testing.T) {
+	ctx := t.Context()
+	const key = "LANTERN_STORAGE_VOLUME_BUDGET_BYTES"
+	for _, test := range []struct {
+		name, value string
+		enabled     bool
+	}{
+		{name: "default"},
+		{name: "explicit zero", value: "0"},
+		{name: "bounded", value: "1048576", enabled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := []string{"LANTERN_STRICT_CONFIG=true", "LANTERN_DATA_DIR=" + t.TempDir()}
+			if test.value != "" {
+				input = append(input, key+"="+test.value)
+			}
+			config, err := NewConfig(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime, closeRuntime, err := NewServingRuntime(config.Receipts, NewCacheConfig(config), config.Search,
+				config.MutationLog, config.Replication, config.Backup, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeRuntime)
+			db := runtime.GraphStore()
+			owner := db.VolumeBudget()
+			if (owner != nil) != test.enabled {
+				t.Fatalf("storage volume admission enabled = %t, want %t", owner != nil, test.enabled)
+			}
+			if owner == nil {
+				return
+			}
+			destination := t.TempDir()
+			file, err := os.Open(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			raw, err := file.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := owner.ReserveConnection(ctx, raw, 1<<20, 0)
+			if err != nil {
+				t.Fatalf("configured budget did not admit its own cap: %v", err)
+			}
+			defer lease.Release()
+			inspect := func(uint64, uint64, *tarp.Snapshot) error {
+				t.Fatal("backup passed admission while the quota was occupied")
+				return nil
+			}
+			if _, err := db.Backup(ctx, filepath.Join(destination, "image"), inspect); !errors.Is(err, scratch.ErrVolumeBudget) {
+				t.Fatalf("GraphOnly backup bypassed the configured storage volume owner: %v", err)
+			}
+			if sample := db.StorageObservation(); sample.GraphScratchVolumeAccountedBytes != 1<<20 ||
+				sample.GraphScratchVolumeRefusals != 1 {
+				t.Fatalf("startup owner did not expose its reservation and refusal: %+v", sample)
+			}
+			closeRuntime()
+			reopened, closeReopened, err := NewServingRuntime(config.Receipts, NewCacheConfig(config), config.Search,
+				config.MutationLog, config.Replication, config.Backup, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeReopened)
+			if reopened.GraphStore().VolumeBudget() != owner || owner.Observe().AccountedBytes != 1<<20 {
+				t.Fatal("reopen replaced the configured owner or released an unrelated reservation")
+			}
+		})
+	}
+	if _, err := NewConfig([]string{"LANTERN_STRICT_CONFIG=true", key + "=-1"}); err == nil {
+		t.Fatal("strict configuration accepted a negative storage volume budget")
+	}
+}
 
 func TestGraphStoreRequiredRestoreNeedsInitializedLanternManifest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "uninitialized")

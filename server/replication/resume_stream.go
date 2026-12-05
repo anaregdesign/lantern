@@ -26,6 +26,7 @@ type nativeResumeTransport struct {
 	maxBytes             uint64
 	responseBytes        int
 	activeMutationFrames *peerMutationReceiveBudget
+	mutationWire         *peerMutationWireBudget
 	captures             chan struct{}
 }
 
@@ -99,6 +100,7 @@ type ordinaryMutationStream struct {
 	*connect.ServerStreamForClient[pb.SubscribeResponse]
 	ctx   context.Context
 	codec *peerMutationCodec
+	wire  *peerMutationWireReceive
 }
 
 func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
@@ -111,7 +113,9 @@ func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error
 		// the mutation-only envelope so an unrelated identity map cannot
 		// allocate, and keep the message out of ServerStream.Msg.
 		var response pb.SubscribeWithResumeResponse
-		if err := conn.Receive(&response); err != nil {
+		err = conn.Receive(&response)
+		s.wire.release()
+		if err != nil {
 			return peerMutationReceiveError(s.ctx, err), nil
 		}
 		return consumePeerMutation(&response, s.codec, consume)
@@ -131,10 +135,12 @@ type nativeMutationStream struct {
 	*connect.BidiStreamForClient[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]
 	ctx   context.Context
 	codec *peerMutationCodec
+	wire  *peerMutationWireReceive
 }
 
 func (s nativeMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
 	response, err := s.Receive()
+	s.wire.release()
 	if err != nil {
 		return peerMutationReceiveError(s.ctx, err), nil
 	}
@@ -161,8 +167,14 @@ func (t *nativeResumeTransport) open(ctx context.Context, baseURL, namespace str
 		codec = &peerMutationCodec{budget: t.activeMutationFrames}
 		opts = append(opts, connect.WithCodec(codec))
 	}
-	client := graphv1connect.NewLanternNativeResumeServiceClient(t.client, baseURL, opts...)
-	stream := nativeMutationStream{BidiStreamForClient: client.SubscribeWithResume(ctx), ctx: ctx, codec: codec}
+	var httpClient connect.HTTPClient = t.client
+	var wire *peerMutationWireReceive
+	if t.mutationWire != nil {
+		wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.responseBytes)}
+		httpClient = wire
+	}
+	client := graphv1connect.NewLanternNativeResumeServiceClient(httpClient, baseURL, opts...)
+	stream := nativeMutationStream{BidiStreamForClient: client.SubscribeWithResume(ctx), ctx: ctx, codec: codec, wire: wire}
 	err := sendNativeResume(ctx, stream.Send, resume, namespace, acceptReceipts, exclude)
 	if err == nil {
 		err = stream.CloseRequest()

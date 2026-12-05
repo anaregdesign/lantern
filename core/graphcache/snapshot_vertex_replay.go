@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -11,10 +12,9 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 )
 
-// prepareDenseVertexReplayProjectionLocked restores the exact committed
-// descriptors needed by the legacy replay and its in-place Delete rules. It
-// builds a private corpus-sized map; cancellation leaves the serving map intact.
-func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.Context) (_ *cache.Cache[S, T], err error) {
+// prepareVertexReplayBaseLocked checks the committed Vertex preimages. Only
+// replay that may edit Vertices needs descriptors for its in-place mutations.
+func (c *GraphCache[S, T]) prepareVertexReplayBaseLocked(ctx context.Context, materialize bool) (_ *cache.Cache[S, T], err error) {
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
@@ -30,8 +30,11 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
 	}()
-	dense := cache.NewCache[S, T](c.defaultTTL)
-	dense.SetValueLoader(c.storage.vertex)
+	var dense *cache.Cache[S, T]
+	if materialize {
+		dense = cache.NewCache[S, T](c.defaultTTL)
+		dense.SetValueLoader(c.storage.vertex)
+	}
 	var seen, resident, clocks int
 	for row, err := range c.storage.rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
 		if err != nil {
@@ -65,7 +68,7 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 			// The paired row walk proves the payload and expiration. For
 			// a connected slot miss, also prove that its incidence and
 			// applied floors still belong to this committed cut before
-			// constructing the private legacy replay descriptor.
+			// borrowing or reconstructing the omitted descriptor.
 			if !c.isolatedVertexLocked(key) {
 				if err := c.checkConnectedVertexReadLocked(ctx, view, key); err != nil {
 					return nil, err
@@ -77,9 +80,11 @@ func (c *GraphCache[S, T]) prepareDenseVertexReplayProjectionLocked(ctx context.
 			}
 			cold = true
 		}
-		dense.UpsertWithExpiration(key, value, row.Vertex.Expiration)
-		if cold {
-			dense.ReleaseValue(key)
+		if dense != nil {
+			dense.UpsertWithExpiration(key, value, row.Vertex.Expiration)
+			if cold {
+				dense.ReleaseValue(key)
+			}
 		}
 		seen++
 	}
@@ -100,6 +105,7 @@ type GraphOnlyReplayVertexProjection[S comparable, T any] struct {
 	at                time.Time
 	vertexCount       int
 	causal            *replayVertexCausalAccounting
+	contributions     *replayContributionAccounting
 	edgeFloors        *graphstore.EdgeFloorReplayOverlay[S, T]
 	edgeFloorRevision uint64
 	durableEdgeBase   bool
@@ -113,6 +119,12 @@ type replayVertexCausalAccounting struct {
 	identityBytes uint64
 	durableD4     durableVertexTombstoneStats
 	d4Bytes       uint64
+}
+
+type replayContributionAccounting struct {
+	stats   durableContributionTombstones
+	witness graphstore.ContributionTombstoneWitness
+	bytes   uint64
 }
 
 // PrepareGraphOnlyReplayVertexProjection verifies the normalized hidden cut at
@@ -172,7 +184,14 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 		return nil, err
 	}
 	if projection.edgeFloors != nil {
-		if err := target.InspectBase(ctx, func(_ *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		if err := target.InspectBase(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
+			if projection.durableEdgeBase && c.durableContributionTombstones.active {
+				accounting, err := c.prepareReplayContributionAccounting(ctx, active, store.rows.Recovery(staged), at)
+				if err != nil {
+					return err
+				}
+				projection.contributions = accounting
+			}
 			accounting, err := c.prepareReplayEdgeCausalAccounting(ctx, staged, at)
 			projection.edgeCausal = accounting
 			return err
@@ -181,6 +200,44 @@ func (c *GraphCache[S, T]) PrepareGraphOnlyReplayVertexProjection(ctx context.Co
 		}
 	}
 	return projection, nil
+}
+
+// Edge-only effects leave Contribution floors unchanged except for expiry at
+// export. Check the two ordered streams and carry only the selected census.
+func (c *GraphCache[S, T]) prepareReplayContributionAccounting(ctx context.Context, active *graphstore.ReadView, staged graphstore.RecoveryRows[S, T], at time.Time,
+) (*replayContributionAccounting, error) {
+	accounting := &replayContributionAccounting{
+		stats:   durableContributionTombstones{active: true},
+		witness: c.AppliedContributionTombstoneWitness(),
+	}
+	next, stop := iter.Pull2(staged.FloorsOfKind(ctx, graphstore.ContributionTombstone))
+	defer stop()
+	var originals int
+	if err := c.visitContributionTombstonesLocked(ctx, active, func(key EdgeContributionKey[S], floor tombstoneEntry) error {
+		originals++
+		if !floor.expiration.After(at) {
+			return nil
+		}
+		actual, err, found := next()
+		if err != nil {
+			return err
+		}
+		if !found || actual.Key != contributionDeleteFloor(key) || !floor.matchesFloor(actual.Floor) {
+			return fmt.Errorf("%w: selected Contribution D4 differs from the Edge floor replay base", graphstore.ErrInvalidRow)
+		}
+		accounting.stats.count++
+		accounting.stats.oldest = earlierContributionDeadline(accounting.stats.oldest, floor.expiration)
+		accounting.bytes += edgeContributionEstimatedBytes(key)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if _, err, more := next(); err != nil {
+		return nil, err
+	} else if more || originals != c.durableContributionTombstones.count {
+		return nil, fmt.Errorf("%w: selected Contribution D4 census differs from the Edge floor replay base", graphstore.ErrInvalidRow)
+	}
+	return accounting, ctx.Err()
 }
 
 // The deadline index and materialized stamps already belong to the replay.
@@ -317,6 +374,7 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) Begin(graph *GraphCache[S, T], t
 	ownsCausalAccounting := !p.store.omitsPermanentIsolatedVertices || p.store.omitsFiniteIsolatedVertices || p.store.vertexFloorReplay != nil
 	if graph.storage != p.store || graph.vertices != p.before || !p.store.graphSnapshotReplay || graph.hasPendingVertexAbsencesLocked() ||
 		ownsCausalAccounting != (p.causal != nil) || p.store.edgeFloorReplay != p.edgeFloors ||
+		p.contributions != nil && p.contributions.witness != graph.AppliedContributionTombstoneWitness() ||
 		p.store.edgeFloorReplayStats.revision != p.edgeFloorRevision || graph.StorageError() != nil {
 		graph.searchCommitMu.Unlock()
 		graph.publicationGate.Unlock()
@@ -409,6 +467,11 @@ func (p *GraphOnlyReplayVertexProjection[S, T]) complete(ctx context.Context, vi
 	if p.edgeCausal != nil {
 		c.installSelectedEdgeCausalAccountingLocked(p.edgeCausal)
 	}
+	if p.contributions != nil {
+		c.durableContributionTombstones = p.contributions.stats
+		c.edgeContributionTombstoneBytes = p.contributions.bytes
+		c.contributionTombstonesPresent.Store(p.contributions.stats.count != 0)
+	}
 	c.gcSweepPlan = nil
 	c.gcSweepPos = 0
 	return c.StorageError()
@@ -489,6 +552,9 @@ func (r *StoredSnapshotVertexReplay[S, T]) beforeLocked(key S) (storedVertexBefo
 }
 
 func (c *GraphCache[S, T]) vertexReplayStateLocked(key S, readBefore func() (storedVertexBefore, error)) (causalState, bool, error) {
+	if c.hasEdgeFloorReplayLocked() && c.storage.edgeFloorReplayStats.durableBase {
+		return causalState{}, false, graphstore.ErrGenerationChanged
+	}
 	if readBefore != nil {
 		item, err := readBefore()
 		return item.causalState(), item.coldClocked, err

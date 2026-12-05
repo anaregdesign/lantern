@@ -179,6 +179,9 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) StoreRows(ctx context.Context
 	if tx == nil || tx.closed || !tx.stage.base.applied {
 		return errStorageStageClosed
 	}
+	if tx.stage.point != nil {
+		return tx.stage.point.storeRows(ctx, rows, snapshot, batch, generation, true)
+	}
 	if tx.stage.stored != nil {
 		return tx.stage.storeContributionRows(ctx, rows, snapshot, batch, generation)
 	}

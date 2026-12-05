@@ -270,6 +270,9 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 			err = errors.Join(err, run.close())
 		}
 	}()
+	if err := s.byteLease.admitFile(s.ctx, file, s.workspace); err != nil {
+		return nil, err
+	}
 	w := bufio.NewWriter(run)
 	var header [EditHeaderBytes]byte
 	for row, err := range rows {

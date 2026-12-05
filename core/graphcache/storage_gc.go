@@ -28,6 +28,21 @@ type storageStructuralCursor[S comparable] struct {
 	after      graphstore.EdgeKey[S]
 	hasAfter   bool
 	remaining  int
+	probe      structuralSourceRetirementProbe[S]
+	rotation   structuralSourceRetirementRotation[S]
+}
+
+type structuralSourceRetirementRotation[S comparable] struct {
+	generation uint64
+	after      graphstore.EdgeKey[S]
+	nominated  bool
+}
+
+type structuralSourceRetirementProbe[S comparable] struct {
+	active bool
+	ready  bool
+	entry  graphstore.EdgeEntry[S]
+	cursor graphstore.EdgeSourceRetirementCursor[S]
 }
 
 const (
@@ -98,6 +113,7 @@ const (
 	structuralEdgeZero
 	structuralEdgeDangling
 	structuralEdgeDeferred
+	structuralEdgeNeedsProbe
 )
 
 // CompleteStorageRecovery makes observed expiry durable in bounded chunks
@@ -477,8 +493,11 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneAfterExpiryLocked(expire
 // The ordinary TTL pass above can remove an individual Source. Structural
 // deletion removes the header and every surviving Source of one Edge together.
 // Discover that work on a read cut and repeat the exact predicate on the writer
-// cut so a resurrected endpoint saves the whole bucket. A cooperative turn
-// keeps only the last processed Edge between bounded groups of candidates.
+// cut so a resurrected endpoint saves the whole bucket. Discovery can
+// also keep one partial anonymous Source fold while it scans later Edges.
+// A revision change defers a partial fold to a later sweep. A finished
+// proof can save the writer's fold on the same cut. Whole-bucket atomic
+// deletion can still grow with the bucket.
 func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, maintenance storageMaintenance, now time.Time, stats *GCSweepStats) (zero, dangling int, more bool, err error) {
 	c.mu.RLock()
 	cursor := c.storage.structuralCursor
@@ -487,12 +506,22 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 	tail, haveTail := cursor.after.Tail, cursor.hasAfter && stats.ScannedTails > 0
 	started := time.Now()
 	visited := 0
+	pageScanned := false
 	for {
 		var pending, paused, budgetReached bool
 		var candidate graphstore.EdgeKey[S]
-		err := c.storage.db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		var sourceProof *graphstore.EdgeSourceRetirementCursor[S]
+		err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
+			gen, snap := view.Generation, view.Snapshot
 			if gen != cursor.generation {
-				cursor = storageStructuralCursor[S]{generation: gen}
+				if cursor.probe.active {
+					stats.DeferredStructuralEdges++
+				}
+				rotation := cursor.rotation
+				if rotation.generation != gen {
+					rotation = structuralSourceRetirementRotation[S]{}
+				}
+				cursor = storageStructuralCursor[S]{generation: gen, rotation: rotation}
 				if budget > 0 {
 					remaining, err := c.structuralTailCount(snap, gen)
 					if err != nil {
@@ -502,6 +531,38 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				}
 				haveTail = false
 				stats.ScannedTails = 0
+			}
+			if cursor.probe.ready && !pageScanned {
+				pageScanned = true
+				probe := &cursor.probe
+				key := probe.entry.Key
+				header, found, err := c.storage.rows.GetEdge(snap, gen, key)
+				if err != nil {
+					return err
+				}
+				if !found {
+					*probe = structuralSourceRetirementProbe[S]{}
+				} else if header != probe.entry.Edge {
+					*probe = structuralSourceRetirementProbe[S]{}
+					stats.DeferredStructuralEdges++
+				} else {
+					reclaim, more, err := c.storage.rows.ScanEdgeSourceRetirementPage(ctx, view, probe.entry, now, &probe.cursor)
+					if errors.Is(err, graphstore.ErrGenerationChanged) {
+						stats.DeferredStructuralEdges++
+					} else if err != nil {
+						return err
+					}
+					if reclaim {
+						proof := probe.cursor
+						sourceProof = &proof
+						candidate, pending = key, true
+						*probe = structuralSourceRetirementProbe[S]{}
+						return nil
+					}
+					if !more {
+						*probe = structuralSourceRetirementProbe[S]{}
+					}
+				}
 			}
 			var after *graphstore.EdgeKey[S]
 			if cursor.hasAfter {
@@ -531,6 +592,28 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				if err != nil {
 					return err
 				}
+				if reason == structuralEdgeNeedsProbe {
+					if cursor.probe.active || pageScanned {
+						stats.DeferredStructuralEdges++
+						continue
+					}
+					if cursor.rotation.generation != 0 {
+						after, err := c.storage.rows.EdgeKeyFollows(gen, entry.Key, cursor.rotation.after)
+						if err != nil {
+							return err
+						}
+						if !after {
+							stats.DeferredStructuralEdges++
+							continue
+						}
+					}
+					// Continue ordinary candidates before borrowing this
+					// bucket's first Source page on the next turn.
+					cursor.probe = structuralSourceRetirementProbe[S]{active: true, entry: entry}
+					cursor.rotation = structuralSourceRetirementRotation[S]{generation: gen, after: entry.Key, nominated: true}
+					pageScanned = true
+					continue
+				}
 				if reason == structuralEdgeDeferred {
 					stats.DeferredStructuralEdges++
 					continue
@@ -546,8 +629,22 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			return zero, dangling, false, c.onlineStorageError(ctx, err)
 		}
 		if !pending {
-			if !paused && !budgetReached {
-				cursor = storageStructuralCursor[S]{}
+			// Later small candidates get their normal turn before the
+			// probe fixes a revision. Their own commits cannot then
+			// invalidate an otherwise quiescent anonymous bucket.
+			if cursor.probe.active && !paused {
+				cursor.probe.ready = true
+			}
+			more := paused || cursor.probe.active
+			if !more && !budgetReached {
+				rotation := cursor.rotation
+				if !rotation.nominated {
+					// There are no more anonymous candidates after the
+					// previous nomination. Wrap on the next sweep.
+					rotation = structuralSourceRetirementRotation[S]{}
+				}
+				rotation.nominated = false
+				cursor = storageStructuralCursor[S]{rotation: rotation}
 			}
 			c.mu.Lock()
 			if c.gcEdgeBudget == budget {
@@ -555,7 +652,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				stats.BacklogTails = cursor.remaining
 			}
 			c.mu.Unlock()
-			return zero, dangling, paused, nil
+			return zero, dangling, more, nil
 		}
 		err = maintenance.run(func() error {
 			c.mu.Lock()
@@ -567,7 +664,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			if fault := c.StorageError(); fault != nil {
 				return fault
 			}
-			reason, err := c.pruneStoredStructuralEdge(ctx, cursor.generation, candidate, now, maintenance.ownsSettledGraph)
+			reason, err := c.pruneStoredStructuralEdge(ctx, cursor.generation, candidate, now, maintenance.ownsSettledGraph, sourceProof)
 			switch reason {
 			case structuralEdgeZero:
 				zero++
@@ -642,6 +739,9 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 		if !hasLocal {
 			return structuralEdgeDeferred, nil
 		}
+		if writer == nil {
+			return structuralEdgeNeedsProbe, nil
+		}
 	}
 	if !known {
 		var err error
@@ -674,22 +774,39 @@ func (c *GraphCache[S, T]) storedStructuralReason(ctx context.Context, snap *tar
 }
 
 // Caller owns the publication gate and c.mu.
-func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, generation uint64, key graphstore.EdgeKey[S], now time.Time, ownsSettledGraph bool) (structuralEdgeExpiry, error) {
+func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, generation uint64, key graphstore.EdgeKey[S], now time.Time, ownsSettledGraph bool, sourceProof *graphstore.EdgeSourceRetirementCursor[S]) (structuralEdgeExpiry, error) {
 	var reason structuralEdgeExpiry
 	var retirement storedEdgeRetirement[S]
 	var topology terminalEdgeTopology[S]
 	var endpointRelease []S
 	rows := c.storage.rows
+	sampleWriterTime := sourceProof != nil
 	prepare := func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 		reason, topology, endpointRelease = structuralEdgeLive, nil, nil
 		if gen != generation {
 			return nil
 		}
+		if sampleWriterTime {
+			// A row-run retry on the same writer cut retains this sample.
+			now, sampleWriterTime = c.applicationTime().Round(0), false
+		}
 		edge, found, err := rows.GetEdge(snap, gen, key)
 		if err != nil || !found {
 			return err
 		}
-		reason, err = c.storedStructuralReason(ctx, snap, gen, graphstore.EdgeEntry[S]{Key: key, Edge: edge}, now, c.retainDanglingEdgeHistory, ownsSettledGraph, b)
+		entry := graphstore.EdgeEntry[S]{Key: key, Edge: edge}
+		if sourceProof != nil {
+			reused, err := rows.StageProvenEdgeSourceRetirement(ctx, c.storage.db, snap, b, gen, entry, now, sourceProof)
+			if err != nil {
+				return err
+			}
+			if reused {
+				reason = structuralEdgeZero
+			}
+		}
+		if reason == structuralEdgeLive {
+			reason, err = c.storedStructuralReason(ctx, snap, gen, entry, now, c.retainDanglingEdgeHistory, ownsSettledGraph, b)
+		}
 		if err != nil || reason == structuralEdgeLive || reason == structuralEdgeDeferred {
 			return err
 		}

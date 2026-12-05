@@ -18,7 +18,8 @@ func (r *Rows[K, V]) EnsureSourceOrder(ctx context.Context, db *DB) error {
 
 // BuildSourceOrder builds a missing order projection before recovery pins
 // a read cut. A marked generation is validated by EdgeRecoverySummaries.
-// An empty Source family needs no migration before runtime certification.
+// An empty Source family in an uninitialized cut needs no marker before
+// runtime certification. Existing cuts need proof of empty Source order.
 func (r *Rows[K, V]) BuildSourceOrder(ctx context.Context, db *DB) error {
 	return r.buildSourceOrder(ctx, db, false)
 }
@@ -50,7 +51,7 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 		if err != nil {
 			return err
 		}
-		if count == 0 && !verifyReady {
+		if count == 0 && !verifyReady && db.head.revision == 0 {
 			return ctx.Err()
 		}
 		if err := builder.Flush(); err != nil {

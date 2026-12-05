@@ -23,7 +23,7 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 		{name: "large committed bucket", surviving: 128},
 		{name: "physically retired prior header"},
 		{name: "pending ID replaces an expired selected Source", surviving: 2, expiredPredecessor: true},
-		{name: "independent Source expires after Add", surviving: 2, expiresAfterAdd: true},
+		{name: "staged C2 crosses settled and pending Source expiry", surviving: 2, expiresAfterAdd: true},
 		{name: "original repair precedes point publication", surviving: 128, addRepairs: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -34,6 +34,7 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 			header := graphstore.Edge{HLC: stamp(1), LastOrdinal: 7}
 			reset := graphstore.Source{HLC: stamp(1), Weight: 1 << 24}
 			target, masked, surviving := ContribID{1}, ContribID{250}, ContribID{251}
+			expiringAppend := graphstore.SourceID{ContribID: ContribID{253}}
 			now := time.Now().UTC()
 			c, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, edge graphstore.EdgeKey[string]) error {
 				if err := rows.UpdateEdge(w, gen, edge, header); err != nil {
@@ -64,6 +65,11 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 			if err := c.CertifyStorageEdgeTombstones(ctx); err != nil {
 				t.Fatal(err)
 			}
+			if tc.expiresAfterAdd {
+				if err := c.CertifyStorageContributionTombstones(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
@@ -75,8 +81,13 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 				{Tail: key.Tail, Head: key.Head, ContribID: masked, Weight: 8},
 				{Tail: key.Tail, Head: key.Head, ContribID: surviving, Weight: 7},
 			}
+			if tc.expiresAfterAdd {
+				initial = append(initial, EdgeItem[string]{
+					Tail: key.Tail, Head: key.Head, ContribID: expiringAppend.ContribID, Weight: 32, Expiration: now.Add(time.Hour),
+				})
+			}
 			outcomes, effects, err := c.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, initial, stamp(3), nil, nil)
-			if err != nil || len(outcomes) != 2 || !outcomes[0].Accepted || !outcomes[1].Accepted {
+			if err != nil || len(outcomes) != len(initial) || slices.ContainsFunc(outcomes, func(result EdgeAddOutcome) bool { return !result.Accepted }) {
 				t.Fatalf("ordinary Add = %v/%v", outcomes, err)
 			}
 			bucket := c.edges.bucket(key.Tail, key.Head)
@@ -102,14 +113,49 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 			if tc.expiresAfterAdd {
 				now = now.Add(2 * time.Hour)
 			}
-			decisions, point, err := c.ApplyContributionDeletesCapturingRows(deletes, stamp(4), now.Add(time.Hour), false)
+			var stage *EdgeContributionDeleteTransaction[string, string]
+			var point *AppliedContributionDeletes[string, string]
+			var decisions DeleteOutcomes
+			journalExtra := 0
+			if tc.expiresAfterAdd {
+				owners := map[EdgeKey[string]]AppliedEdgeRemovals[string]{key: effects.Floors}
+				prepare := func() *EdgeContributionDeleteTransaction[string, string] {
+					t.Helper()
+					tx, err := c.PrepareStoredEdgeContributionDeleteOverPending(ctx, deletes, stamp(4), now.Add(time.Hour), false, owners)
+					if err != nil || tx == nil {
+						t.Fatalf("expired Source did not qualify the staged C2: %v", err)
+					}
+					t.Cleanup(tx.Abort)
+					return tx
+				}
+				reader := bucket.reader.(*pendingStoredEdgeReader[string, string])
+				beforeFold := bucket.fold
+				beforeEntry := bucket.changes[expiringAppend]
+				aborted := prepare()
+				aborted.Apply()
+				if !reader.ordinaryEdit.cutoff.Equal(now) || !bucket.changes[expiringAppend].deleted {
+					t.Fatal("staged fold lost the pending Source expiry")
+				}
+				aborted.Abort()
+				if !reader.ordinaryEdit.cutoff.IsZero() || bucket.changes[expiringAppend] != beforeEntry ||
+					bucket.fold != beforeFold || len(bucket.changes) != len(initial) ||
+					c.storage.pendingContributionDeletes[key] != 0 {
+					t.Fatal("aborted fold changed the original cutoff, Source journal, or C2 custody")
+				}
+				stage = prepare()
+				decisions = stage.Result()
+				stage.Apply()
+				journalExtra = 1
+			} else {
+				decisions, point, err = c.ApplyContributionDeletesCapturingRows(deletes, stamp(4), now.Add(time.Hour), false)
+			}
 			if err != nil || !slices.Equal(decisions, DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true, Existed: true}, {Accepted: true}}) {
 				t.Fatalf("point Delete = %v/%v", decisions, err)
 			}
 			want := float32(tc.surviving*2 + 7)
 			assertCold := func(changeCount int) {
 				t.Helper()
-				if !bucket.cold || len(bucket.values) != 0 || len(bucket.changes) != changeCount || bucket.fold.Weight != want ||
+				if !bucket.cold || len(bucket.values) != 0 || len(bucket.changes) != changeCount+journalExtra || bucket.fold.Weight != want ||
 					c.storage.pendingExistingEdgeAppends[key].original.owner != original {
 					t.Fatalf("C2 lost the bounded original Add: cold %t, values %d, journal %d, weight %g", bucket.cold, len(bucket.values), len(bucket.changes), bucket.fold.Weight)
 				}
@@ -118,13 +164,27 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 			publishPoint := func(refuse error) error {
 				before := c.AppliedTombstoneWitnesses()
 				after, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-					if err := point.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
+					var writer StorageRowWriter[string, string] = point
+					if stage != nil {
+						writer = stage
+					}
+					if err := writer.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{}); err != nil {
 						return err
 					}
 					return refuse
 				}, nil, before)
 				if err != nil {
 					return err
+				}
+				if stage != nil {
+					if err := stage.StoragePendingContributionEdgesPublished(before.Edge, after.Edge); err != nil {
+						return err
+					}
+					if err := stage.StorageContributionTombstonesPublished(before.Contribution, after.Contribution, deletes); err != nil {
+						return err
+					}
+					stage.Commit()
+					return nil
 				}
 				if err := c.StorageContributionEdgeFloorsPublished(before.Edge, after.Edge, point); err != nil {
 					return err
@@ -171,8 +231,10 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 				}
 				if tc.expiresAfterAdd {
 					id := graphstore.SourceID{ContribID: ContribID{252}}
-					if _, found, err := rows.GetSource(view.Snapshot, view.Generation, physical, id); err != nil || found {
-						t.Fatalf("original WAL kept an elapsed Source: %t/%v", found, err)
+					for _, id := range []graphstore.SourceID{id, expiringAppend} {
+						if _, found, err := rows.GetSource(view.Snapshot, view.Generation, physical, id); err != nil || found {
+							t.Fatalf("original WAL kept elapsed Source %v: %t/%v", id, found, err)
+						}
 					}
 				}
 				summary, err := rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, physical, header, now)

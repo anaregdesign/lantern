@@ -931,16 +931,10 @@ func checkEdgePrefixWholeBucket(t *testing.T, unprojected, floorFree bool) {
 		expiration = time.Time{}
 		want = before
 	}
-	accepted := func(actual []EdgeKey[string]) error {
-		t.Helper()
-		if !slices.Equal(actual, candidates) {
-			t.Fatalf("causal prefix preflight = %+v", actual)
-		}
-		return nil
-	}
 	keys := StorageKeys[string]{Edges: candidates, SkipImplicitVertices: true}
-	var writer StorageRowWriter[string, string] = graph
+	var writer StorageRowWriter[string, string]
 	var staged *EdgeDeleteTransaction[string, string]
+	var reset *EdgeResetTransaction[string, string]
 	if unprojected {
 		prepareTestUnprojectedEdges(t, graph, old, key)
 		if !graph.UsesUnprojectedEdgePrefixCandidates(candidates) {
@@ -952,9 +946,6 @@ func checkEdgePrefixWholeBucket(t *testing.T, unprojected, floorFree bool) {
 		}
 		if rejected, owner, err := graph.DeleteEdgesByPrefixCapturingRemovals(ctx, key.Tail, key.Head, 1, stamp(5), expiration, decline); !errors.Is(err, ErrStoredEdgePrefixPreimage) || len(rejected) != 0 || len(owner.causal) != 0 {
 			t.Fatalf("unproved resident scan = %+v/has captured rows=%t/%v", rejected, len(owner.causal) != 0, err)
-		}
-		if rejected, owner, err := graph.DeleteCausalEdgePrefixCandidates(ctx, candidates, stamp(5), at.Add(2*time.Hour), decline); !errors.Is(err, ErrStoredEdgePrefixPreimage) || len(rejected) != 0 || owner.HasWriteScope() || graph.StorageError() != nil {
-			t.Fatalf("unprojected applied candidate = %+v/%t/%v", rejected, owner.HasWriteScope(), err)
 		}
 		prepare := func() *EdgeDeleteTransaction[string, string] {
 			t.Helper()
@@ -986,11 +977,13 @@ func checkEdgePrefixWholeBucket(t *testing.T, unprojected, floorFree bool) {
 		staged = prepare()
 		writer = staged
 	} else {
-		victims, owner, err := graph.DeleteCausalEdgePrefixCandidates(ctx, candidates, stamp(5), expiration, accepted)
-		if err != nil || !slices.Equal(victims, candidates) || !owner.HasWriteScope() {
-			t.Fatalf("causal prefix accepted %+v, owner %t, err %v", victims, owner.HasWriteScope(), err)
+		var outcomes DeleteOutcomes
+		reset, outcomes, err = graph.PrepareStoredEdgePrefixReset(ctx, candidates, stamp(5), expiration)
+		if err != nil || reset == nil || !slices.Equal(outcomes, DeleteOutcomes{{Accepted: true, Existed: true}}) {
+			t.Fatalf("causal prefix stage = %t, outcomes = %+v, err = %v", reset != nil, outcomes, err)
 		}
-		keys.EdgeRemovals = owner
+		defer reset.Abort()
+		writer = reset
 	}
 	expected := graph.AppliedTombstoneWitnesses()
 	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
@@ -999,10 +992,15 @@ func checkEdgePrefixWholeBucket(t *testing.T, unprojected, floorFree bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys); err != nil {
-		t.Fatal(err)
-	}
-	if staged != nil {
+	if reset != nil {
+		if err := reset.StorageEdgeResetsPublished(expected.Edge, published.Edge); err != nil {
+			t.Fatal(err)
+		}
+		reset.Commit()
+	} else {
+		if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys); err != nil {
+			t.Fatal(err)
+		}
 		staged.StorageEdgesPublished()
 		staged.Commit()
 	}

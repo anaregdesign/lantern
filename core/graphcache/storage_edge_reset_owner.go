@@ -30,10 +30,11 @@ type storedEdgeResetEffect struct {
 	pruneThrough            time.Time
 	requiresSurvivingSource bool
 	removeHeader            bool
+	removeEverySource       bool
 }
 
 func (e storedEdgeResetEffect) keeps(id graphstore.SourceID, row graphstore.Source) bool {
-	return keepsStoredResetSource(id, row, e.dropThrough, e.pruneThrough)
+	return !e.removeEverySource && keepsStoredResetSource(id, row, e.dropThrough, e.pruneThrough)
 }
 
 // stageStoredEdgeResetRows reads only the committed bucket. The caller
@@ -648,8 +649,24 @@ func (c *GraphCache[S, T]) readStoredResetEndpoint(
 func (c *GraphCache[S, T]) BeginStoredPeerEdgeDeletesOverPending(
 	ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time,
 ) (*EdgeResetTransaction[S, T], error) {
+	tx, _, err := c.prepareStoredEdgeDeletesOverPending(ctx, keys, stamp, expiration, false)
+	return tx, err
+}
+
+// PrepareStoredLocalEdgeDeletesOverPending shares the exact peer preimage
+// planner and also admits local causal growth. Duplicate slots see the
+// previous slot's result without claiming another copy of the original rows.
+func (c *GraphCache[S, T]) PrepareStoredLocalEdgeDeletesOverPending(
+	ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time,
+) (*EdgeResetTransaction[S, T], DeleteOutcomes, error) {
+	return c.prepareStoredEdgeDeletesOverPending(ctx, keys, stamp, expiration, true)
+}
+
+func (c *GraphCache[S, T]) prepareStoredEdgeDeletesOverPending(
+	ctx context.Context, keys []EdgeKey[S], stamp hlc.Timestamp, expiration time.Time, local bool,
+) (*EdgeResetTransaction[S, T], DeleteOutcomes, error) {
 	if len(keys) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	c.mu.Lock()
 	c.publicationGate.Lock()
@@ -661,36 +678,55 @@ func (c *GraphCache[S, T]) BeginStoredPeerEdgeDeletesOverPending(
 	}()
 	now := c.applicationTime()
 	if !now.Before(expiration) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	view, err := c.storedEdgeResetView(ctx)
 	if err != nil || view == nil {
-		return nil, err
+		return nil, nil, err
 	}
-	seen := make(map[EdgeKey[S]]struct{}, len(keys))
+	remaining := make(map[EdgeKey[S]]bool, len(keys))
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(keys))
+	var outcomes DeleteOutcomes
+	if local {
+		outcomes = make(DeleteOutcomes, len(keys))
+	}
 	hasPendingAdds := false
-	for _, key := range keys {
-		if _, duplicate := seen[key]; duplicate {
-			return nil, view.Close()
+	newCausal := 0
+	for i, key := range keys {
+		if existed, duplicate := remaining[key]; duplicate {
+			if !local {
+				return nil, nil, view.Close()
+			}
+			outcomes[i] = DeleteOutcome{Accepted: true, Existed: existed}
+			continue
 		}
-		seen[key] = struct{}{}
 		plan, err := c.planStoredEdgeResetOverPending(ctx, view, key, storedReset{dropThrough: stamp}, deleteWrite, now, expiration)
 		if err != nil || plan.reader == nil {
-			return nil, errors.Join(err, view.Close())
+			return nil, nil, errors.Join(err, view.Close())
+		}
+		owner := plan.reader.reset
+		remaining[key] = owner.after.present
+		if local {
+			outcomes[i] = DeleteOutcome{Accepted: true, Existed: owner.before.present}
+			if !owner.before.state().hasEdgeCausalIdentity() {
+				newCausal++
+			}
 		}
 		hasPendingAdds = hasPendingAdds || len(plan.reader.sources) != 0
 		plans = append(plans, plan)
 	}
 	if err := errors.Join(ctx.Err(), view.Close()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !hasPendingAdds {
-		return nil, nil
+		return nil, nil, nil
+	}
+	if err := c.checkEdgeCausalGrowthLocked(newCausal); err != nil {
+		return nil, nil, err
 	}
 	tx := c.newPendingEdgeResetTransaction(plans, nil)
 	transferred = true
-	return tx, nil
+	return tx, outcomes, nil
 }
 
 func (c *GraphCache[S, T]) newPendingEdgeResetTransaction(plans []plannedStoredEdgeReset[S, T], outcomes []PutOutcome) *EdgeResetTransaction[S, T] {

@@ -26,6 +26,7 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 			GraphRetiredReadViews:          2, GraphRetiredPinnedGenerations: 1, GraphOldestRetiredPinAge: 1250 * time.Millisecond,
 			GraphSnapshotGenerationReservations: 1,
 			GraphRowRunOpenFiles:                2, GraphRowRunEncodedBytes: 120, GraphRowRunPeakOpenFiles: 4, GraphRowRunPeakEncodedBytes: 321,
+			GraphScratchVolumeAccountedBytes: 420, GraphScratchVolumeRefusals: 3,
 		}, tarpstorage.Observation{}
 	})
 	families, err := reg.Gather()
@@ -71,6 +72,8 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		"lantern_tarp_graph_row_run_encoded_bytes/graph":                120,
 		"lantern_tarp_graph_row_run_peak_open_files/graph":              4,
 		"lantern_tarp_graph_row_run_peak_encoded_bytes/graph":           321,
+		"lantern_tarp_graph_scratch_volume_accounted_bytes/graph":       420,
+		"lantern_tarp_graph_scratch_volume_refusals_total/graph":        3,
 	} {
 		if got, ok := seen[key]; !ok || got != want {
 			t.Errorf("%s = %g (present=%t), want %g", key, got, ok, want)

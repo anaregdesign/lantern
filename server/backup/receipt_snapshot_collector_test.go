@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -1462,4 +1463,74 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 			assertReceiptSnapshotTempDirEmpty(t, dir)
 		})
 	}
+}
+
+func TestReceiptSnapshotCollectorHoldsCanonicalSpoolVolumeUntilCandidateCloses(t *testing.T) {
+	frames, policy := receiptSnapshotCollectorFixture(t)
+	directory := t.TempDir()
+	collector := newReceiptSnapshotTestCollector(t, directory, policy, receiptSnapshotCollectorLimits())
+	owner := scratch.NewVolumeBudget(8 << 20)
+	collector.config.CanonicalSpoolVolumeBudget = owner
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+
+	reserveOther := func() (*scratch.VolumeLease, error) {
+		return owner.Reserve(t.Context(), other, 5<<20, 1)
+	}
+	active, err := reserveOther()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Release()
+	stream := &receiptSnapshotTestStream{frames: frames, current: -1, before: func(int) {
+		t.Fatal("Snapshot consumed payload before volume admission")
+	}}
+	if candidate, err := collector.collect(t.Context(), stream, true); candidate != nil || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("concurrent scratch admission = %v, %v", candidate, err)
+	}
+	assertReceiptSnapshotTempDirEmpty(t, directory)
+	active.Release()
+
+	stream = &receiptSnapshotTestStream{frames: frames, current: -1}
+	candidate, err := collector.collect(t.Context(), stream, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = candidate.Close() }()
+	if candidate.path != "" || candidate.Metadata().SpoolBytes == 0 {
+		t.Fatal("the candidate did not retain an anonymous canonical spool")
+	}
+	if lease, err := reserveOther(); !errors.Is(err, scratch.ErrVolumeBudget) {
+		lease.Release()
+		t.Fatalf("sealed candidate released its scratch reservation early: %v", err)
+	}
+	if err := candidate.Close(); err != nil {
+		t.Fatal(err)
+	}
+	released, err := reserveOther()
+	if err != nil {
+		t.Fatalf("closed candidate did not return scratch space: %v", err)
+	}
+	released.Release()
+	assertReceiptSnapshotTempDirEmpty(t, directory)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream = &receiptSnapshotTestStream{frames: frames, current: -1, before: func(index int) {
+		if index == 1 {
+			cancel()
+		}
+	}}
+	if candidate, err := collector.collect(ctx, stream, true); candidate != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled collection = %v, %v", candidate, err)
+	}
+	released, err = reserveOther()
+	if err != nil {
+		t.Fatalf("canceled collection retained its scratch reservation: %v", err)
+	}
+	released.Release()
+	assertReceiptSnapshotTempDirEmpty(t, directory)
 }

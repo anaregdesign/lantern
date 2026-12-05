@@ -43,7 +43,7 @@ type ordinaryContributionFold struct {
 }
 
 func (c *GraphCache[S, T]) planOrdinaryContributionFoldsLocked(
-	ctx context.Context, view *graphstore.ReadView, owner *AppliedContributionDeletes[S, T], now time.Time,
+	ctx context.Context, view *graphstore.ReadView, owner *AppliedContributionDeletes[S, T], now time.Time, allowRetainedTerminal bool,
 ) (map[EdgeKey[S]]ordinaryContributionFold, error) {
 	if len(c.storage.pendingExistingEdgeAppends) == 0 {
 		return nil, nil
@@ -55,7 +55,7 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldsLocked(
 		if bucket == nil {
 			continue
 		}
-		fold, err := c.planOrdinaryContributionFoldLocked(ctx, view, key, owner.edgeBefore[key], bucket, targets, now)
+		fold, err := c.planOrdinaryContributionFoldLocked(ctx, view, key, owner.edgeBefore[key], bucket, targets, now, allowRetainedTerminal)
 		if err != nil {
 			return nil, err
 		}
@@ -71,7 +71,7 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldsLocked(
 
 func (c *GraphCache[S, T]) planOrdinaryContributionFoldLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before edgeCausalPreimage, bucket *weight,
-	targets map[graphstore.SourceID]appliedContributionSource, now time.Time,
+	targets map[graphstore.SourceID]appliedContributionSource, now time.Time, allowRetainedTerminal bool,
 ) (ordinaryContributionFold, error) {
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
@@ -109,18 +109,30 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldLocked(
 		if c.storage.pendingContributionDeletes[key] != 0 || pending.original.before.header != pending.original.after.header {
 			return ordinaryContributionFold{}, nil
 		}
-		cut := edgeCausalOverlay{before: before, after: before}
+		terminal := terminalAppendDelete{cut: edgeCausalOverlay{before: before, after: before}}
+		rows, physical := c.storage.rows, graphstore.EdgeKey[S](key)
 		if before.present {
-			cut = before.retireBucket()
-			// Expired non-target rows still own the physical header.
-			allTargeted, err := exactTerminalContributionTargets(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), targets)
-			if err != nil || !allTargeted {
+			allTargeted, err := exactTerminalContributionTargets(ctx, rows, view, physical, targets)
+			if err != nil {
 				return ordinaryContributionFold{}, err
 			}
-		} else if err := checkTerminalAppendAbsence(ctx, c.storage.rows, view, graphstore.EdgeKey[S](key), before); err != nil {
+			if allTargeted {
+				terminal.cut = before.retireBucket()
+			} else {
+				if !allowRetainedTerminal {
+					return ordinaryContributionFold{}, nil
+				}
+				entry := graphstore.EdgeEntry[S]{Key: physical, Edge: before.header}
+				digest, retained, err := rows.RetainedExpiredEdgeSourceDigest(ctx, view, entry, now, excludeTerminalContributionTargets(targets))
+				if err != nil || !retained {
+					return ordinaryContributionFold{}, err
+				}
+				terminal.retainedAt, terminal.retainedSources = now, digest
+			}
+		} else if err := checkTerminalAppendAbsence(ctx, rows, view, physical, before); err != nil {
 			return ordinaryContributionFold{}, err
 		}
-		result.terminal = &terminalAppendDelete{cut: cut}
+		result.terminal = &terminal
 	}
 	return result, nil
 }
@@ -146,25 +158,44 @@ func exactTerminalContributionTargets[S comparable, T any](
 	return removed, ctx.Err()
 }
 
-func (c *GraphCache[S, T]) applyTerminalContributionFoldLocked(
-	key EdgeKey[S], fold ordinaryContributionFold, owner *AppliedContributionDeletes[S, T], now time.Time,
-) {
+func excludeTerminalContributionTargets(targets map[graphstore.SourceID]appliedContributionSource) func(graphstore.SourceEntry) (bool, error) {
+	if targets == nil {
+		return nil
+	}
+	return func(row graphstore.SourceEntry) (bool, error) {
+		target, removing := targets[row.ID]
+		if removing && (!target.found || !target.source.Equal(row.Source)) {
+			return false, graphstore.ErrInvalidRow
+		}
+		return removing, nil
+	}
+}
+
+func (c *GraphCache[S, T]) retainTerminalContributionFoldLocked(
+	key EdgeKey[S], terminal *terminalAppendDelete, owner *AppliedContributionDeletes[S, T], now time.Time,
+) edgeCausalOverlay {
 	pending := c.storage.pendingExistingEdgeAppends[key]
-	pending.terminal = fold.terminal
+	pending.terminal = terminal
 	c.storage.pendingExistingEdgeAppends[key] = pending
 	if owner.terminalAppends == nil {
 		owner.terminalAppends = make(map[EdgeKey[S]]*terminalAppendDelete)
 	}
-	owner.terminalAppends[key] = fold.terminal
+	owner.terminalAppends[key] = terminal
 	if pending.retired != nil {
 		// The projected header had been the original Add's only remaining
 		// incidence, even though its prior C2 already selected absence.
 		c.storage.pendingEdgeTopology.release(key)
 	}
-	before := fold.terminal.cut.before
-	before.present, before.header = true, pending.original.after.header
+	before := terminal.cut.before.withHeader(pending.original.after.header, true)
 	retirement := before.retireBucket()
-	c.storage.installContributionEdgeRetirementLocked(key, fold.terminal.cut.before, retirement.after, now)
+	c.storage.installContributionEdgeRetirementLocked(key, terminal.cut.before, retirement.after, now)
+	return retirement
+}
+
+func (c *GraphCache[S, T]) applyTerminalContributionFoldLocked(
+	key EdgeKey[S], fold ordinaryContributionFold, owner *AppliedContributionDeletes[S, T], now time.Time,
+) {
+	retirement := c.retainTerminalContributionFoldLocked(key, fold.terminal, owner, now)
 	tailID, headID, _ := c.edges.lookupIDs(key.Tail, key.Head)
 	c.edges.mu.Lock()
 	fold.bucket.mu.Lock()
@@ -176,6 +207,48 @@ func (c *GraphCache[S, T]) applyTerminalContributionFoldLocked(
 	c.edges.mu.Unlock()
 	c.applyEdgeCausalOverlayLocked(key, retirement)
 	c.onEdgeDeletedLocked(tailID, headID, key.Head)
+}
+
+// Undo retains the scalar cutoff and only the pending entries this fold
+// changes. The committed Source bucket is never part of the undo.
+func (p ordinaryContributionFold) undo() func() {
+	p.bucket.mu.Lock()
+	defer p.bucket.mu.Unlock()
+	changes := make(sourceChanges, len(p.removed))
+	for id := range p.removed {
+		if original, present := p.edit.changes[id]; present {
+			changes[id] = original
+		}
+	}
+	cutoff := p.edit.cutoff
+	var expired []graphstore.SourceID
+	if cutoff.Before(p.cutoff) {
+		for id, change := range p.edit.changes {
+			_, removing := p.removed[id]
+			if !removing && !change.deleted && !cache.IsLiveAt(change.source.Expiration, p.cutoff) {
+				expired = append(expired, id)
+			}
+		}
+	}
+	before, invalid := p.bucket.fold, p.bucket.storedSummaryInvalid
+	return func() {
+		p.bucket.mu.Lock()
+		defer p.bucket.mu.Unlock()
+		p.edit.cutoff = cutoff
+		for _, id := range expired {
+			change := p.edit.changes[id]
+			change.deleted = false
+			p.edit.changes[id] = change
+		}
+		for id := range p.removed {
+			if original, present := changes[id]; present {
+				p.edit.changes[id] = original
+			} else {
+				delete(p.edit.changes, id)
+			}
+		}
+		p.bucket.fold, p.bucket.storedSummaryInvalid = before, invalid
+	}
 }
 
 func (p ordinaryContributionFold) apply() {

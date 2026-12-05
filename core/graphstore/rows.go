@@ -150,7 +150,8 @@ func (r *Rows[K, V]) GetVertexBytes(snap *tarp.Snapshot, gen uint64, k K) (Verte
 }
 
 func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[[]byte], bool, error) {
-	header, retained, err := r.readVertexHeader(snap, gen, k, nil)
+	ctx := context.Background()
+	header, retained, err := r.readVertexHeader(ctx, snap, gen, k, nil)
 	if err != nil {
 		return Vertex[[]byte]{}, false, err
 	}
@@ -158,6 +159,7 @@ func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charg
 	if err != nil {
 		return Vertex[[]byte]{}, false, err
 	}
+	var chargeErr error
 	if charge != nil {
 		cost := len(key)
 		if retained {
@@ -167,30 +169,33 @@ func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charg
 			}
 			cost += int(header.PayloadBytes)
 		}
-		chargeErr := charge(cost)
-		if chargeErr != nil || !retained {
-			// The remaining allowance can refuse the payload, but a missing
-			// half of the pair still fails closed. Probe the index only.
-			attached, err := rowExists(context.Background(), snap, string(key))
-			if err != nil {
-				return Vertex[[]byte]{}, false, err
-			}
-			if attached != retained {
-				return Vertex[[]byte]{}, false, fmt.Errorf("%w: unpaired Vertex header and attachment", ErrInvalidRow)
-			}
-			return Vertex[[]byte]{}, false, chargeErr
-		}
+		chargeErr = charge(cost)
 	}
-	vertex, attached, err := rowcodec.Read(snap, key, func(data []byte) (Vertex[[]byte], error) {
-		if !retained {
-			return Vertex[[]byte]{}, fmt.Errorf("%w: Vertex attachment has no header", ErrInvalidRow)
+	if chargeErr != nil || !retained {
+		// A refusal still checks pair presence without loading the attachment.
+		attached, err := rowExists(ctx, snap, string(key))
+		if err != nil {
+			return Vertex[[]byte]{}, false, err
 		}
-		return matchVertexAttachment(header, data)
+		if attached != retained {
+			return Vertex[[]byte]{}, false, fmt.Errorf("%w: unpaired Vertex header and attachment", ErrInvalidRow)
+		}
+		return Vertex[[]byte]{}, false, chargeErr
+	}
+	data, err := snap.GetContextWithAdmission(ctx, key, func(size int64) error {
+		if size < rowcodec.MetadataSize || uint64(size-rowcodec.MetadataSize) != header.PayloadBytes {
+			return fmt.Errorf("%w: Vertex attachment size differs from its header", ErrInvalidRow)
+		}
+		return nil
 	})
-	if err == nil && retained && !attached {
+	if errors.Is(err, tarp.ErrNotFound) {
 		err = fmt.Errorf("%w: Vertex header has no attachment", ErrInvalidRow)
 	}
-	return vertex, attached, err
+	if err != nil {
+		return Vertex[[]byte]{}, false, err
+	}
+	vertex, err := matchVertexAttachment(header, data)
+	return vertex, err == nil, err
 }
 
 func (r *Rows[K, V]) PutVertex(b Writer, gen uint64, k K, v Vertex[V]) error {

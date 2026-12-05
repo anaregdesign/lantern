@@ -280,7 +280,11 @@ func (image *originRecoveryImage) visit(ctx context.Context, witness tarpOriginW
 	if err := image.check(witness); err != nil {
 		return err
 	}
-	for index := range witness.count {
+	return image.visitRecords(ctx, witness.count, accept)
+}
+
+func (image *originRecoveryImage) visitRecords(ctx context.Context, count uint64, accept func(OriginState) error) error {
+	for index := range count {
 		row, err := image.read(ctx, index)
 		if err != nil {
 			return err
@@ -317,7 +321,17 @@ func (image *originRecoveryImage) point(ctx context.Context, witness tarpOriginW
 }
 
 func (image *originRecoveryImage) visitMerged(ctx context.Context, ordered []OriginState, emit func(OriginState) error) error {
-	if err := image.visit(ctx, image.witness, func(base OriginState) error {
+	if len(ordered) == 0 {
+		return image.visit(ctx, image.witness, emit)
+	}
+	if err := image.check(image.witness); err != nil {
+		return err
+	}
+	return image.mergeRecords(ctx, image.witness.count, ordered, emit)
+}
+
+func (image *originRecoveryImage) mergeRecords(ctx context.Context, count uint64, ordered []OriginState, emit func(OriginState) error) error {
+	if err := image.visitRecords(ctx, count, func(base OriginState) error {
 		for len(ordered) != 0 && bytes.Compare(ordered[0].Origin[:], base.Origin[:]) <= 0 {
 			next := ordered[0]
 			ordered = ordered[1:]
@@ -362,6 +376,68 @@ type tarpOriginRecovery struct {
 	delta        []OriginState
 	acknowledged tarpOriginWitness
 	closed       bool
+}
+
+// tarpOriginRecoveryReuse identifies a checked independent image and its
+// acknowledged delta at the prior relay tip. The selected owner retains the
+// file and its scratch lease until a later rotation or replacement.
+type tarpOriginRecoveryReuse struct {
+	base  *originRecoveryImage
+	prior tarpOriginWitness
+}
+
+func (state *tarpOriginRecovery) prepareReuse(ctx context.Context, prior *tarpAcknowledgedOrigins) tarpOriginRecoveryReuse {
+	var delta [tarpOriginChunkRows]OriginState
+	state.mu.RLock()
+	if !state.matches(prior) {
+		state.mu.RUnlock()
+		return tarpOriginRecoveryReuse{}
+	}
+	base := state.base
+	witness := base.witness
+	err := base.check(witness)
+	ordered := delta[:copy(delta[:], state.delta)]
+	state.mu.RUnlock()
+	if err != nil {
+		return tarpOriginRecoveryReuse{}
+	}
+	// Stage verification reads immutable records without holding the Origin
+	// writer gate. A concurrent retirement can close the file and disqualify
+	// reuse. The selector rechecks the exact image and witness under its gate.
+	var proof tarpOriginProofBuilder
+	var count uint64
+	err = base.mergeRecords(ctx, witness.count, ordered, func(row OriginState) error {
+		count++
+		return proof.add(row.Origin, encodeTarpOrigin(row.LastSeq, row.LastHLC))
+	})
+	if err != nil {
+		return tarpOriginRecoveryReuse{}
+	}
+	root, err := proof.finish()
+	if err != nil || count != prior.count || root != prior.root {
+		return tarpOriginRecoveryReuse{}
+	}
+	return tarpOriginRecoveryReuse{base: base, prior: prior.tarpOriginWitness}
+}
+
+func (state *tarpOriginRecovery) checkReuse(reuse tarpOriginRecoveryReuse, prior *tarpAcknowledgedOrigins) error {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if reuse.base == nil || reuse.base != state.base || !state.matches(prior) || reuse.prior != prior.tarpOriginWitness {
+		return errOriginRecoveryUnavailable
+	}
+	return state.base.check(state.base.witness)
+}
+
+// Rebind only after the selected marker is released. The caller checked the
+// exact prior image under the same writer gate used for this release.
+func (state *tarpOriginRecovery) rebind(reuse tarpOriginRecoveryReuse, next tarpAcknowledgedOrigins) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.closed && reuse.base != nil && state.base == reuse.base && state.acknowledged == reuse.prior &&
+		next.tip == reuse.prior.tip+1 && next.tip != 0 && next.count == reuse.prior.count && next.root == reuse.prior.root {
+		state.acknowledged = next.tarpOriginWitness
+	}
 }
 
 func (state *tarpOriginRecovery) adoptInitial(base *originRecoveryImage) {

@@ -1,14 +1,69 @@
 package graphstore
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"math/bits"
+	"syscall"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
+	"github.com/anaregdesign/tarp"
 )
 
-// ErrRowRunScratchBudget is a definite refusal before opening any sort run.
+// ErrRowRunScratchBudget is a definite refusal while preparing a staged row update.
 var ErrRowRunScratchBudget = rowrun.ErrByteLease
+
+// SetVolumeBudget binds the optional shared volume owner before the
+// serving runtime starts. Its finite sort plans and native file producers
+// share the owner with Snapshot admission in the Server. A recovered database
+// also discharges unsettled candidate DATA for its verified directory and node.
+func (db *DB) SetVolumeBudget(budget *scratch.VolumeBudget) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.available(); err != nil {
+		return err
+	}
+	if current := db.volumeBudget.Load(); current != nil && current != budget {
+		return errors.New("graphstore: shared volume budget is already bound")
+	}
+	if budget != nil {
+		if err := budget.ResolveDirectory(db.planDir, db.node, db.recovered); err != nil {
+			return err
+		}
+	}
+	db.volumeBudget.Store(budget)
+	return nil
+}
+
+// VolumeBudget returns the same owner to other cooperating scratch
+// producers composed with this database.
+func (db *DB) VolumeBudget() *scratch.VolumeBudget {
+	if db == nil {
+		return nil
+	}
+	return db.volumeBudget.Load()
+}
+
+// stagedDataLease wires Tarp's publication outcome to the shared owner. Fence
+// admission even after a definite rollback when candidate cleanup is pending.
+func (db *DB) stagedDataLease(ctx context.Context, file syscall.RawConn, bytes, files uint64) (func(bool), error) {
+	finish, err := db.volumeBudget.Load().ReserveRecoverableDirectory(ctx, file, db.planDir, db.node, bytes, files)
+	if err != nil {
+		if errors.Is(err, scratch.ErrVolumeBudget) {
+			err = errors.Join(ErrRowRunScratchBudget, err)
+		}
+		return nil, err
+	}
+	return func(resolved bool) {
+		finish(resolved)
+		if !resolved {
+			db.fault.CompareAndSwap(nil, &admissionFailure{fmt.Errorf("%w: staged DATA reservation requires reopen", tarp.ErrUnhealthy)})
+		}
+	}, nil
+}
 
 const rowRunKeyHeaderBytes = 1 + 8 + 1 // domain, generation and family
 

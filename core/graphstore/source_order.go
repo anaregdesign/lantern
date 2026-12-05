@@ -379,12 +379,17 @@ func (r *Rows[K, V]) SummarizeEdgeSources(ctx context.Context, snap *tarp.Snapsh
 // EdgeSourcesReclaimable checks the exact live fold at now. A caller that
 // retains dangling history may stop at the first verified live explicit
 // Source, which proves the bucket must stay regardless of its full weight.
+// Retirement also requires that the fold covered every primary Source.
 func (r *Rows[K, V]) EdgeSourcesReclaimable(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, stopOnLiveExplicit bool) (bool, error) {
-	fold := edgeSourceFold{now: now, stopOnLiveExplicit: stopOnLiveExplicit}
-	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
+	scan := edgeSourceRetirementScan{}
+	fold := edgeSourceFold{now: now, stopOnLiveExplicit: stopOnLiveExplicit, retirement: &scan}
+	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil || !fold.live.Reclaimable() {
 		return false, err
 	}
-	return fold.live.Reclaimable(), nil
+	if err := r.checkEdgeSourceRetirementCoverage(ctx, snap, gen, entry.Key, scan.seen); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // HasLocalEdgeSources checks the physical local ordinal prefix without decoding
@@ -405,7 +410,7 @@ func (r *Rows[K, V]) HasLocalEdgeSources(ctx context.Context, snap *tarp.Snapsho
 // after the limit leaves the decision to the caller. When writer is non-nil,
 // stage verified Source deletions only after a complete, reclaimable fold.
 func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap *tarp.Snapshot, gen uint64, entry EdgeEntry[K], now time.Time, writer Writer) (reclaimable, deferred bool, err error) {
-	retirement := edgeSourceRetirementScan{remaining: expiryChunkRows, capture: writer != nil}
+	retirement := edgeSourceRetirementScan{limit: expiryChunkRows, capture: writer != nil}
 	fold := edgeSourceFold{now: now, stopOnLiveExplicit: true, retirement: &retirement}
 	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil {
 		return false, false, err
@@ -414,14 +419,8 @@ func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap 
 		return false, retirement.deferred, nil
 	}
 	if writer != nil {
-		// Each captured row already matched its unique canonical primary.
-		// Rule out an uncovered primary before removing the Edge header.
-		count, err := r.countEdgeSourcesUpTo(ctx, snap, gen, entry.Key, len(retirement.retained)+1)
-		if err != nil {
+		if err := r.checkEdgeSourceRetirementCoverage(ctx, snap, gen, entry.Key, retirement.seen); err != nil {
 			return false, false, err
-		}
-		if count != len(retirement.retained) {
-			return false, false, fmt.Errorf("%w: Source missing from retirement order", ErrInvalidRow)
 		}
 	}
 	for _, row := range retirement.retained {
@@ -433,10 +432,24 @@ func (r *Rows[K, V]) CheckBoundedEdgeSourceRetirement(ctx context.Context, snap 
 }
 
 type edgeSourceRetirementScan struct {
-	remaining int
-	deferred  bool
-	capture   bool
-	retained  []SourceEntry
+	limit    int
+	seen     int
+	deferred bool
+	capture  bool
+	retained []SourceEntry
+}
+
+// Every visited order row already matched its unique primary. An additional
+// canonical key would be missing from the completed retirement fold.
+func (r *Rows[K, V]) checkEdgeSourceRetirementCoverage(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], ordered int) error {
+	if ordered == math.MaxInt {
+		return fmt.Errorf("%w: Source count exceeds the retirement limit", ErrInvalidRow)
+	}
+	count, err := r.countEdgeSourcesUpTo(ctx, snap, gen, key, ordered+1)
+	if err == nil && count != ordered {
+		err = fmt.Errorf("%w: Source missing from retirement order", ErrInvalidRow)
+	}
+	return err
 }
 
 func (r *Rows[K, V]) scanVerifiedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, fold *edgeSourceFold) error {
@@ -542,18 +555,28 @@ func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snap
 
 func (f *edgeSourceFold) scanRange(ctx context.Context, snap *tarp.Snapshot, prefix []byte, bounds scanBounds, lastOrdinal uint64, charge func(int) error) error {
 	primary := sourceKeyBuffer(prefix)
-	for physical, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
+	orderKeyBytes := len(prefix) + rowcodec.HLCSize + rowcodec.SourceIdentitySize
+	keys := snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(keyBytes int) error {
+		if keyBytes != orderKeyBytes {
+			return fmt.Errorf("%w: invalid Source order key size", ErrInvalidRow)
+		}
+		return nil
+	})
+	for physical, err := range keys {
 		if err != nil {
 			return err
 		}
 		if scan := f.retirement; scan != nil {
-			if scan.remaining == 0 {
+			if scan.limit > 0 && scan.seen == scan.limit {
 				scan.deferred = true
 				break
 			}
-			scan.remaining--
+			if scan.seen == math.MaxInt {
+				return fmt.Errorf("%w: Source count exceeds the retirement limit", ErrInvalidRow)
+			}
+			scan.seen++
 		}
-		if err := f.add(snap, primary, physical[len(prefix):], lastOrdinal, charge); err != nil {
+		if err := f.add(ctx, snap, primary, physical[len(prefix):], lastOrdinal, charge); err != nil {
 			return err
 		}
 		if f.stopOnLiveExplicit && f.live.Explicit {
@@ -582,7 +605,7 @@ func sourceKeyBuffer(orderPrefix []byte) []byte {
 	return primary
 }
 
-func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOrdinal uint64, charge func(int) error) error {
+func (f *edgeSourceFold) add(ctx context.Context, snap *tarp.Snapshot, primary, suffix []byte, lastOrdinal uint64, charge func(int) error) error {
 	if len(suffix) != rowcodec.HLCSize+rowcodec.SourceIdentitySize {
 		return fmt.Errorf("%w: invalid Source order key size", ErrInvalidRow)
 	}
@@ -597,7 +620,7 @@ func (f *edgeSourceFold) add(snap *tarp.Snapshot, primary, suffix []byte, lastOr
 		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
 	}
 	primary = append(primary, identity...)
-	source, found, err := rowcodec.ReadCharged(snap, primary, id.decode, charge)
+	source, found, err := rowcodec.ReadCharged(ctx, snap, primary, id.decode, charge)
 	if err != nil {
 		return err
 	}

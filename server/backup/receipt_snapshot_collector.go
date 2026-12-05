@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
@@ -77,6 +78,10 @@ type ReceiptSnapshotCollectorConfig struct {
 	ExpectedRetiredConfig mutationreceipt.RetiredCatalogConfig
 	DefaultTTL            time.Duration
 	ConfigureGraph        func(*graphcache.GraphCache[string, *pb.Vertex]) error
+	// CanonicalSpoolVolumeBudget optionally shares native canonical spool
+	// capacity with other scratch producers. Other collector files have
+	// their existing individual limits.
+	CanonicalSpoolVolumeBudget *scratch.VolumeBudget
 }
 
 // ReceiptSnapshotCollector consumes RECEIPT streams into detached state.
@@ -107,6 +112,7 @@ type ReceiptSnapshotCandidate struct {
 	capture  dataruntime.ReceiptWholeStateCapture // Graph contains only its checked header and footer.
 	sealed   *sealedReceiptGraph
 	origins  *snapshotorigin.Spool
+	volume   *scratch.VolumeLease
 	closed   bool
 }
 
@@ -221,6 +227,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 	spoolPath := spool.Name()
 	keepSpool := false
+	var volume *scratch.VolumeLease
 	var vertexIndex *receiptVertexIndex
 	var state receiptSnapshotCollectState
 	defer func() {
@@ -230,9 +237,25 @@ func (c *ReceiptSnapshotCollector) collect(
 			}
 			_ = vertexIndex.close()
 			_ = spool.Close()
-			_ = os.Remove(spoolPath)
+			if spoolPath != "" {
+				_ = os.Remove(spoolPath)
+			}
+			volume.Release()
 		}
 	}()
+	if budget := c.config.CanonicalSpoolVolumeBudget; nativeInstall && budget != nil {
+		// The canonical stream is consumed through its open descriptor.
+		// Unlink it before admission so the charge can always follow
+		// the descriptor's lifetime, without a named file leaking it.
+		if err := os.Remove(spoolPath); err != nil {
+			return nil, fmt.Errorf("backup: unlink private receipt Snapshot spool: %w", err)
+		}
+		spoolPath = ""
+		volume, err = budget.Reserve(ctx, spool, c.config.Limits.MaxCanonicalSpoolBytes, 1)
+		if err != nil {
+			return nil, fmt.Errorf("backup: reserve receipt Snapshot spool: %w", err)
+		}
+	}
 
 	received := sha256.New()
 	var receiptWriter receiptSpoolSectionWriter
@@ -443,6 +466,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		capture: capture,
 		sealed:  sealed,
 		origins: state.originSpool,
+		volume:  volume,
 	}
 	keepSpool = true
 	return candidate, nil
@@ -935,6 +959,8 @@ func (c *ReceiptSnapshotCandidate) Close() error {
 		}
 		c.path = ""
 	}
+	c.volume.Release()
+	c.volume = nil
 	c.capture = dataruntime.ReceiptWholeStateCapture{}
 	return err
 }

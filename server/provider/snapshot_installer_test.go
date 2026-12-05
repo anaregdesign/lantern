@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -111,6 +114,69 @@ func TestSnapshotInstallerSelectionMatchesRuntime(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T) {
+	ctx := t.Context()
+	const capacity = receiptSnapshotInstallerMaxCanonicalSpoolBytes + 32<<20
+	config, err := NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=true",
+		"LANTERN_DATA_DIR=" + t.TempDir(),
+		"LANTERN_NODE_ID=61000000000000000000000000000000",
+		"LANTERN_RECEIPT_MODE=fresh",
+		"LANTERN_RECEIPT_EPOCH=42000000000000000000000000000000",
+		"LANTERN_RECEIPT_RETENTION=1h",
+		"LANTERN_RECEIPT_MAX_ENTRIES=32",
+		"LANTERN_RECEIPT_MAX_BYTES=1048576",
+		"LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES=16777216",
+		fmt.Sprintf("LANTERN_STORAGE_VOLUME_BUDGET_BYTES=%d", capacity),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCacheConfig(config)
+	if cache.StorageVolumeBudgetBytes != capacity {
+		t.Fatalf("loaded cap = %d, want %d", cache.StorageVolumeBudgetBytes, capacity)
+	}
+	runtime, closeRuntime, err := NewServingRuntime(
+		config.Receipts, cache, config.Search, config.MutationLog, config.Replication, config.Backup, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRuntime)
+	owner := runtime.GraphStore().VolumeBudget()
+	if owner == nil {
+		t.Fatal("runtime did not bind a storage volume owner")
+	}
+	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
+	certified, err := NewRuntimeCertified(runtime, primary, runtime.Replication(), NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
+		cache, config.Search, runtime, primary, nil, certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	lease, err := owner.Reserve(ctx, other, 64<<20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	stream := &providerReceiptSnapshotStream{}
+	if _, err := selection.selected().Install(ctx, stream); !errors.Is(err, scratch.ErrVolumeBudget) || stream.index != 0 {
+		t.Fatalf("runtime selected Snapshot did not defer before receive: %v, read %d frames", err, stream.index)
+	}
+	lease.Release()
+	if _, err := selection.selected().Install(ctx, stream); err == nil || errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("selected Snapshot could not acquire the released reservation: %v", err)
 	}
 }
 

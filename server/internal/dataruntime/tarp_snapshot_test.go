@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -184,6 +185,135 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	}
 }
 
+func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
+	for _, name := range []string{"refusal and retry", "indeterminate", "corrupt image", "lost image after staging", "different proof"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			peer := hlc.NodeID{0x42}
+			rt := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)
+			apply := func(seq uint64) {
+				t.Helper()
+				if err := rt.Executor().ApplyMutation(ctx, &pb.Mutation{
+					NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: seq, Hlc: newHLC(int64(seq)*100, peer),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "peer"}}}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply(1)
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt = openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)
+			apply(2)
+			executor := rt.Executor()
+			owner := &rt.tarp.recoveryOrigins
+			base := owner.base
+			prior := rt.tarp.acknowledgedOrigins.Load()
+			if len(owner.delta) != 1 || prior.count != 1 || rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+				t.Fatal("test requires a selected base and an acknowledged update")
+			}
+			before, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = before.Close() }()
+			pinned := executor.publishedOriginsOn(before)
+			if name == "corrupt image" {
+				// Change a byte without changing the file length. The base
+				// record is beneath the current acknowledged update.
+				data := make([]byte, 1)
+				if _, err := base.file.ReadAt(data, 0); err != nil {
+					t.Fatal(err)
+				}
+				data[0] ^= 1
+				if _, err := base.file.WriteAt(data, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			finish, err := executor.BeginSnapshotInstallChecked(ctx, func() error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = finish(false) }()
+			wantSeq := uint64(2)
+			if name == "different proof" {
+				wantSeq = 3
+			}
+			// A different donor's cutoff stamp is not an advance of an
+			// already acknowledged Origin at the same sequence.
+			if err := executor.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): wantSeq}, hlc.Timestamp{NodeID: hlc.NodeID{0x43}, WallNs: 500}); err != nil {
+				t.Fatal(err)
+			}
+			prepared, err := executor.prepareTarpGraphSnapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer prepared.projection.target.Abort()
+			defer prepared.origins.seal.closeRecovery()
+			canReuse := name != "corrupt image" && name != "different proof"
+			wantBytes := originRecoveryRecordBytes
+			if !canReuse {
+				wantBytes *= 2
+			}
+			seal := &prepared.origins.seal
+			if (seal.reuse.base == base) != canReuse || (seal.recovery != nil) == canReuse || rt.OriginRecoveryScratchBytes() != wantBytes {
+				t.Fatalf("staged independent recovery image: reuse=%v fresh=%v bytes=%d", seal.reuse.base == base, seal.recovery != nil, rt.OriginRecoveryScratchBytes())
+			}
+			publish := func(check func() error) error {
+				executor.replicationCutMu.Lock()
+				defer executor.replicationCutMu.Unlock()
+				_, err := executor.publishTarpGraphSnapshot(ctx, prepared, check)
+				return err
+			}
+			if name == "refusal and retry" || name == "indeterminate" {
+				cause := errors.New("selector refused")
+				if name == "indeterminate" {
+					cause = mutationlog.ErrWALIndeterminate
+				}
+				if err := publish(func() error { return cause }); !errors.Is(err, cause) {
+					t.Fatalf("selector result = %v, want %v", err, cause)
+				}
+				if rt.tarp.acknowledgedOrigins.Load() != prior || owner.base != base || rt.OriginRecoveryScratchBytes() != wantBytes {
+					t.Fatal("unacknowledged selector transferred recovery ownership")
+				}
+				if owned, seq, err := owner.point(ctx, prior, peer); !owned || seq != 2 || err != nil {
+					t.Fatalf("unacknowledged selector lost the original: %t/%d/%v", owned, seq, err)
+				}
+				if name == "indeterminate" {
+					if err := publish(func() error { return nil }); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
+						t.Fatalf("indeterminate selector did not fence the relay: %v", err)
+					}
+					return
+				}
+			}
+			if name == "lost image after staging" {
+				if err := base.file.Truncate(0); err != nil {
+					t.Fatal(err)
+				}
+				canReuse = false
+			}
+			if err := publish(func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			selected := rt.tarp.acknowledgedOrigins.Load()
+			if selected.tip != prior.tip+1 || (owner.base == base) != canReuse || rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+				t.Fatal("confirmed selector did not publish the expected image with the new tip")
+			}
+			if owned, seq, err := owner.point(ctx, selected, peer); !owned || seq != wantSeq || err != nil {
+				t.Fatalf("selected independent recovery image: %t/%d/%v", owned, seq, err)
+			}
+			if owned, _, _ := owner.point(ctx, prior, peer); owned {
+				t.Fatal("selected image answered for its prior relay tip")
+			}
+			if row, err := pinned.origin(ctx, peer); err != nil || row.seq != 2 || row.hlc.NodeID != peer {
+				t.Fatalf("original pinned Origin changed: %+v/%v", row, err)
+			}
+		})
+	}
+}
+
 func TestTarpGenerationDigestWithGraphComparison(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -272,6 +402,55 @@ func TestTarpReceiptBaselineRejectsIncompleteHiddenGraphBeforeMarker(t *testing.
 	target.Abort()
 	if err := executor.InstallReceiptBaseline(ctx, image.capture); err != nil {
 		t.Fatalf("valid receipt baseline after rejection = %v", err)
+	}
+}
+
+func TestNamespacedTarpReceiptBaselineReusesVerifiedOriginRecovery(t *testing.T) {
+	ctx := t.Context()
+	config := baselineRuntimeTestConfig("")
+	config.NamespaceFormat = keyspace.Version
+	image := newReceiptBaselineTestImage(t, config)
+	build := image.codec.build
+	image.codec.build = func() (*ReceiptBaselineCandidate, error) {
+		candidate, err := build()
+		if err != nil {
+			return nil, err
+		}
+		candidate.Graph = graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](config.DefaultTTL)
+		if err := durableRuntimeGraphPolicy(config)(candidate.Graph); err != nil {
+			return nil, err
+		}
+		return candidate, nil
+	}
+	config.BaselineCodec = image.codec
+	runtime, executor := openTarpReceiptTestRuntime(t, t.TempDir(), config, true)
+	if err := executor.InstallReceiptBaseline(ctx, image.capture); err != nil {
+		t.Fatal(err)
+	}
+	owner := &runtime.tarp.recoveryOrigins
+	base := owner.base
+	prior := runtime.tarp.acknowledgedOrigins.Load()
+	endpoint := runtime.receipt.generation
+	if base == nil || runtime.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+		t.Fatal("first install did not establish an independent Origin image")
+	}
+	runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+		if point == receiptBaselineAfterStageBeforeFinalCut || point == receiptBaselineAfterMarkerBeforePublish {
+			if runtime.OriginRecoveryScratchBytes() != originRecoveryRecordBytes || runtime.tarp.acknowledgedOrigins.Load() != prior {
+				t.Error("repeated install duplicated Origin scratch or transferred its witness before publication")
+			}
+		}
+		return nil
+	}
+	if err := executor.InstallReceiptBaseline(ctx, image.capture); err != nil {
+		t.Fatal(err)
+	}
+	selected := runtime.tarp.acknowledgedOrigins.Load()
+	if runtime.receipt.generation == endpoint || selected.tip != prior.tip+1 || owner.base != base {
+		t.Fatal("repeated install did not bind the same image to the confirmed marker and rotate the receipt endpoint")
+	}
+	if owned, seq, err := owner.point(ctx, selected, image.origin); !owned || seq != 1 || err != nil {
+		t.Fatalf("selected Receipt independent recovery image: %t/%d/%v", owned, seq, err)
 	}
 }
 

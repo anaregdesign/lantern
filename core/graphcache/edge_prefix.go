@@ -502,23 +502,6 @@ func (c *GraphCache[S, T]) PrepareStoredEdgePrefixDelete(
 	return tx, err
 }
 
-// DeleteCausalEdgePrefixCandidates applies a causally filtered prefix Delete
-// to the ordered, bounded set proved by the GraphOnly publication owner.
-func (c *GraphCache[S, T]) DeleteCausalEdgePrefixCandidates(ctx context.Context, candidates []EdgeKey[S], ts hlc.Timestamp, expiration time.Time, preflight func([]EdgeKey[S]) error) ([]EdgeKey[S], AppliedEdgeRemovals[S], error) {
-	if preflight == nil || expiration.IsZero() {
-		return nil, AppliedEdgeRemovals[S]{}, errors.New("owned causal edge prefix Delete requires preflight and a deadline")
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.hasUnprojectedEdgePrefixCandidateLocked(candidates) {
-		return nil, AppliedEdgeRemovals[S]{}, ErrStoredEdgePrefixPreimage
-	}
-	removals := EdgeWritesWithoutRemovals[S]()
-	removals.floorOwner = &edgeFloorPublication{}
-	keys, err := c.applyCausalEdgePrefixDeleteLocked(ctx, slices.Clone(candidates), ts, expiration, true, preflight, &removals)
-	return keys, removals, err
-}
-
 func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

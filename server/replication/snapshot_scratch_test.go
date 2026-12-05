@@ -14,7 +14,63 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
+
+func TestSnapshotScratchSharesItsVolumeBeforeCreatingOwner(t *testing.T) {
+	ctx := t.Context()
+	config := snapshotScratchTestConfig(t, 64<<10)
+	volume := scratch.NewVolumeBudget(config.MaxDiskBytes)
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	reserveOther := func() (*scratch.VolumeLease, error) {
+		return volume.Reserve(ctx, other, 4<<10, 1)
+	}
+	occupied, err := reserveOther()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Release()
+	installer := NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(nil, nil, nil, config, volume).(*graphOnlySnapshotInstaller)
+	if spool, err := installer.newScratch(ctx, config); spool != nil || !errors.Is(err, scratch.ErrVolumeBudget) || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("spool exceeded the shared limit: %p/%v", spool, err)
+	}
+	if entries, err := os.ReadDir(config.Directory); err != nil || len(entries) != 0 {
+		t.Fatalf("refusal touched its spool directory: %v/%v", entries, err)
+	}
+	occupied.Release()
+	spool, err := installer.newScratch(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = spool.Close() }()
+	file, err := spool.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("canonical Snapshot row")); err != nil {
+		t.Fatal(err)
+	}
+	spool.afterOwnerClose = func() error {
+		release, err := reserveOther()
+		defer release.Release()
+		if release != nil || !errors.Is(err, scratch.ErrVolumeBudget) {
+			t.Errorf("spool freed the shared volume before owner teardown: %v", err)
+		}
+		return nil
+	}
+	if err := spool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	available, err := reserveOther()
+	if err != nil {
+		t.Fatalf("spool close kept its volume charge: %v", err)
+	}
+	available.Release()
+}
 
 func TestGraphSnapshotSpoolConfigValidate(t *testing.T) {
 	config := snapshotScratchTestConfig(t, 64<<10)

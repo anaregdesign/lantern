@@ -22,6 +22,7 @@ type PeerTransport struct {
 	approvedOrigin           func(string) bool
 	maxMutationResponseBytes int
 	activeMutationFrames     *peerMutationReceiveBudget
+	mutationWire             *peerMutationWireBudget
 	resume                   *nativeResumeTransport
 }
 
@@ -39,7 +40,7 @@ func NewVerifiedPeerTransportWithResume(client, resume *http.Client, approvedOri
 	// half-closes. Live responses do not retain a sender-side spool.
 	transport.resume = &nativeResumeTransport{
 		client: resume, maxBytes: maxResumeBytes, responseBytes: maxResponseBytes,
-		activeMutationFrames: transport.activeMutationFrames, captures: make(chan struct{}, 2),
+		activeMutationFrames: transport.activeMutationFrames, mutationWire: transport.mutationWire, captures: make(chan struct{}, 2),
 	}
 	return transport, nil
 }
@@ -63,20 +64,23 @@ func NewVerifiedPeerTransportWithMutationLimit(client *http.Client, approvedOrig
 	return &PeerTransport{
 		client: client, approvedOrigin: approvedOrigin, maxMutationResponseBytes: maxResponseBytes,
 		activeMutationFrames: newPeerMutationReceiveBudget(maxResponseBytes),
+		mutationWire:         newPeerMutationWireBudget(maxResponseBytes),
 	}, nil
 }
 
 func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.LanternReplicationServiceClient, baseURL string, request *connect.Request[pb.SubscribeRequest]) (ordinaryMutationStream, error) {
 	var codec *peerMutationCodec
+	var wire *peerMutationWireReceive
 	if t != nil && t.maxMutationResponseBytes > 0 {
 		// Only mutation reads use the certified relay frame limit. PeerStatus
 		// and Snapshot use the client selected by their own workflows.
 		codec = &peerMutationCodec{budget: t.activeMutationFrames}
-		client = graphv1connect.NewLanternReplicationServiceClient(t.client, baseURL,
+		wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.maxMutationResponseBytes)}
+		client = graphv1connect.NewLanternReplicationServiceClient(wire, baseURL,
 			connect.WithReadMaxBytes(t.maxMutationResponseBytes), connect.WithCodec(codec))
 	}
 	stream, err := client.Subscribe(ctx, request)
-	return ordinaryMutationStream{ServerStreamForClient: stream, ctx: ctx, codec: codec}, err
+	return ordinaryMutationStream{ServerStreamForClient: stream, ctx: ctx, codec: codec, wire: wire}, err
 }
 
 func validatePeerDNSName(name string) error {

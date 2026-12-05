@@ -27,7 +27,7 @@ func RestoreGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[s
 // RestoreNamespacedGraphOnlyStorage uses the certified sparse projection for
 // a node-owned GraphOnly store with namespaced durable Graph reads and writes.
 func RestoreNamespacedGraphOnlyStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
-	return restoreGraphStorage(ctx, graph, db, graph.RestoreGraphOnlyStorageWithConnectedOmission)
+	return restoreGraphStorageCut(ctx, graph, db, graph.RestoreGraphOnlyStorageWithConnectedOmission, true)
 }
 
 // RestoreReceiptStorage serves isolated Vertices from checked durable headers
@@ -39,12 +39,19 @@ func RestoreReceiptStorage(ctx context.Context, graph *graphcache.GraphCache[str
 // RestoreNamespacedReceiptStorage verifies the durable topology and canonical
 // Vertex headers before the native Receipt runtime can publish its cut.
 func RestoreNamespacedReceiptStorage(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB) (TarpGraphStager, error) {
-	return restoreGraphStorage(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission)
+	return restoreGraphStorageCut(ctx, graph, db, graph.RestoreReceiptStorageWithConnectedOmission, true)
 }
 
 func restoreGraphStorage(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB,
 	restore func(context.Context, *graphstore.Rows[string, *pb.Vertex], *graphstore.ReadView) error,
+) (TarpGraphStager, error) {
+	return restoreGraphStorageCut(ctx, graph, db, restore, false)
+}
+
+func restoreGraphStorageCut(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB,
+	restore func(context.Context, *graphstore.Rows[string, *pb.Vertex], *graphstore.ReadView) error, prepareTopology bool,
 ) (TarpGraphStager, error) {
 	rows, err := diskRows()
 	if err != nil {
@@ -58,6 +65,16 @@ func restoreGraphStorage(
 	if db.CommittedRevision() != 0 {
 		if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 			return nil, err
+		}
+		if prepareTopology {
+			// Namespaced recovery verifies these derived rows on its
+			// first pin to omit the settled Edge and Vertex descriptors.
+			if err := rows.EnsureIncomingEdgeIndex(ctx, db); err != nil {
+				return nil, err
+			}
+			if err := db.EnsureTopologyStats(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	view, err := db.Read()

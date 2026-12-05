@@ -77,3 +77,82 @@ func TestSourceRemovalRejectsIncompleteOrCanceledEdit(t *testing.T) {
 		t.Fatalf("missing source during planning = %v", err)
 	}
 }
+
+func TestRetainedExpiredEdgeSourceDigest(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	entry := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: 2}}
+	at := time.Unix(100, 0)
+	expired, live := Source{Weight: 1, Expiration: at}, Source{Weight: 2}
+	target := SourceID{Ordinal: 1}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		if err := putResetForTest(rows, b, gen, key, entry.Edge, expired); err != nil {
+			return err
+		}
+		if err := rows.ReplaceSource(b, gen, key, target, nil, &live); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(b, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	exclude := func(row SourceEntry) (bool, error) { return row.ID == target, nil }
+	initial, ok, err := rows.RetainedExpiredEdgeSourceDigest(ctx, old, entry, at, exclude)
+	if err != nil || !ok {
+		t.Fatalf("retained-expired proof = %t/%v", ok, err)
+	}
+	if _, ok, err := rows.RetainedExpiredEdgeSourceDigest(ctx, old, entry, at, nil); err != nil || ok {
+		t.Fatalf("live survivor qualified: %t/%v", ok, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if _, _, err := rows.RetainedExpiredEdgeSourceDigest(canceled, old, entry, at, func(row SourceEntry) (bool, error) {
+		cancel()
+		return exclude(row)
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled retained-expired scan = %v", err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		return rows.ReplaceSource(b, gen, key, target, &live, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want ExpiredSourceDigest, equal bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *ReadView) error {
+			got, ok, err := rows.RetainedExpiredEdgeSourceDigest(ctx, view, entry, at, nil)
+			if err != nil || !ok || (got == want) != equal {
+				t.Fatalf("selected retained-expired proof = %t/%v, equal %t", ok, err, got == want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(initial, true)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		replacement := expired
+		replacement.Weight = 3
+		return rows.ReplaceSource(b, gen, key, SourceID{}, &expired, &replacement)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(initial, false)
+	if got, ok, err := rows.RetainedExpiredEdgeSourceDigest(ctx, old, entry, at, exclude); err != nil || !ok || got != initial {
+		t.Fatalf("old retained-expired pin = %t/%v, equal %t", ok, err, got == initial)
+	}
+}

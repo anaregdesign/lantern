@@ -47,6 +47,13 @@ func (p *projectedPageMaterialization) retain(keyBytes int) error {
 	return nil
 }
 
+func (p *projectedPageMaterialization) reserveVertexKeyWork(encodedBytes int) error {
+	// The borrowed Tarp key, decoded tuple, logical key and fixed header
+	// can overlap until this row has been handled. Reuse the allowance for
+	// the next row while the response portion remains charged.
+	return p.reserve(p.retained + vertexPositionBytes + 4*uint64(encodedBytes))
+}
+
 func (p *projectedPageMaterialization) reserveCursor(keyBytes int) error {
 	if p == nil || keyBytes == 0 {
 		return nil

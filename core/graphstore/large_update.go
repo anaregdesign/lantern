@@ -11,10 +11,12 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -63,7 +65,8 @@ func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
 
 // UpdateRowsWithScratchBudget bounds the encoded sort-run bytes for a reversible
 // writer. The ordinary batch and in-memory coalescer consume no scratch.
-// Zero disables the limit. A certified expected cut also returns its postimage.
+// Zero disables the limit. A bound volume budget also covers the Tarp staged
+// input file. A certified expected cut returns its postimage.
 func (db *DB) UpdateRowsWithScratchBudget(ctx context.Context,
 	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses, scratchBytes uint64,
 ) (TombstoneWitnesses, error) {
@@ -185,7 +188,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		if charge.overflow || allowance > scratchBytes {
 			allowance = 0
 		}
-		plan.useByteLease(&rowrun.ByteLease{Limit: allowance})
+		plan.useByteLease(&rowrun.ByteLease{Limit: allowance, Volume: db.volumeBudget.Load()})
 	}
 	defer func() {
 		if err := plan.sorter.Close(); err != nil {
@@ -195,6 +198,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 				result = errors.Join(result, err)
 			}
 		}
+		plan.byteLease.CloseVolume()
 		if errors.Is(result, ErrRowRunScratchBudget) || errors.Is(result, rowrun.ErrByteLeaseExceeded) {
 			result = &tarp.OpError{Operation: "update graph rows", Phase: "scratch", Outcome: tarp.NotApplied, Err: result}
 		}
@@ -321,7 +325,9 @@ func (db *DB) commitRows(next manifest, batch *tarp.WriteBatch, graphBytes uint6
 func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next manifest, plan *rowUpdate) error {
 	db.interruptKeyOrder()
 	var graphBytes uint64
-	err := db.observeWrite(db.raw.ApplyStaged(ctx, func(yield func(tarp.StagedMutation, error) bool) {
+	encodeManifest := tarp.StagedMutation{Key: []byte(manifestKey), Value: next.encode()}
+	mutations := func(yield func(tarp.StagedMutation, error) bool) {
+		graphBytes = 0
 		manifestPending := true
 		for row, err := range plan.effectiveRows(ctx, snap) {
 			if err != nil {
@@ -329,7 +335,7 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 				return
 			}
 			if manifestPending && manifestKey < row.Key {
-				if !yield(tarp.StagedMutation{Key: []byte(manifestKey), Value: next.encode()}, nil) {
+				if !yield(encodeManifest, nil) {
 					return
 				}
 				manifestPending = false
@@ -342,9 +348,36 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 			}
 		}
 		if manifestPending {
-			yield(tarp.StagedMutation{Key: []byte(manifestKey), Value: next.encode()}, nil)
+			yield(encodeManifest, nil)
 		}
-	}))
+	}
+	var err error
+	if plan.byteLease != nil && plan.byteLease.Volume != nil {
+		// The sealed plan and pinned writer preimage are replayable.
+		// Size this exact stream without preparing the mutation again.
+		maxInputBytes, sizeErr := stagedInputBytes(mutations)
+		if sizeErr != nil {
+			return sizeErr
+		}
+		acquireInput := func(ctx context.Context, file syscall.RawConn, bytes uint64) (func(), error) {
+			lease, err := plan.byteLease.Volume.ReserveConnection(ctx, file, bytes, 1)
+			if err != nil {
+				if errors.Is(err, scratch.ErrVolumeBudget) {
+					err = errors.Join(ErrRowRunScratchBudget, err)
+				}
+				return nil, err
+			}
+			return lease.Release, nil
+		}
+		err = db.raw.ApplyStagedWithLeases(ctx, mutations, tarp.StagedApplyLeases{
+			MaxInputBytes: maxInputBytes,
+			AcquireInput:  acquireInput,
+			AcquireData:   db.stagedDataLease,
+		})
+	} else {
+		err = db.raw.ApplyStaged(ctx, mutations)
+	}
+	err = db.observeWrite(err)
 	if err != nil {
 		return err
 	}
@@ -353,11 +386,39 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 	return nil
 }
 
+func stagedInputBytes(mutations iter.Seq2[tarp.StagedMutation, error]) (uint64, error) {
+	const recordHeaderBytes = 48 // Tarp's encoded DATA record header.
+	var total uint64
+	var position int
+	for mutation, err := range mutations {
+		if err != nil {
+			return 0, err
+		}
+		if position == tarp.MaxStagedApplyEntries {
+			return 0, &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{
+				Kind: tarp.BatchInputCountLimit, Index: -1, Actual: uint64(position + 1), Limit: tarp.MaxStagedApplyEntries,
+			}}
+		}
+		total += recordHeaderBytes + uint64(len(mutation.Key))
+		if !mutation.Delete {
+			total += uint64(len(mutation.Value))
+		}
+		if total > tarp.MaxStagedApplyBytes {
+			return 0, &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{
+				Kind: tarp.BatchRecordBytesLimit, Index: position, Actual: total, Limit: tarp.MaxStagedApplyBytes,
+			}}
+		}
+		position++
+	}
+	return total, nil
+}
+
 func canReplaceStagedLimit(err error) bool {
 	// A second publication is permitted only for a definite staged limit
 	// with successful cleanup.
 	op, ok := err.(*tarp.OpError)
-	if !ok || op.Outcome != tarp.NotApplied || errors.Is(err, tarp.ErrUnhealthy) || errors.Is(err, tarp.ErrCommitUncertain) {
+	if !ok || op.Outcome != tarp.NotApplied || errors.Is(err, tarp.ErrUnhealthy) || errors.Is(err, tarp.ErrCommitUncertain) ||
+		errors.Is(err, scratch.ErrVolumeBudget) || errors.Is(err, ErrRowRunScratchBudget) {
 		return false
 	}
 	return op.Phase == "input" && canCoalesce(op.Err) ||

@@ -28,22 +28,31 @@ func projectedBounds(prefix []byte, lower, upper string) scanBounds {
 // LiveVertexRange walks headers in order. Keys-only consumers never read
 // attachments. Value consumers verify both families on the same cut.
 func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse, keysOnly bool, now time.Time) iter.Seq2[VertexEntry[K, V], error] {
-	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, keysOnly, now, nil)
+	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, keysOnly, now, nil, nil)
 }
 
 // LiveVertexRangeWithReadCharge produces full values in the same order as
-// LiveVertexRange. Before fetching each indexed attachment, including elapsed
-// rows, it gives the caller the matching header from that same cut. A refusal
-// ends the scan without fetching the attachment. Successful reads still verify
-// the pair before evaluating liveness or decoding the value.
+// LiveVertexRange. admitKey runs before reconstructing each physical key,
+// including both keys of elapsed rows. Before fetching an attachment, charge
+// receives its matched header and encoded key width from the same cut.
+// Successful reads verify the pair before evaluating liveness or decoding.
 func (r *Rows[K, V]) LiveVertexRangeWithReadCharge(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse bool, now time.Time,
-	charge func(K, VertexHeader) error,
+	admitKey func(int) error, charge func(K, VertexHeader, int) error,
 ) iter.Seq2[VertexEntry[K, V], error] {
-	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, false, now, charge)
+	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, false, now, charge, admitKey)
+}
+
+// LiveVertexKeyRangeWithReadAdmission visits live keys on one cut and admits
+// the encoded key before reconstruction. It charges every visited key, even
+// when the fixed-size header later proves the Vertex has expired.
+func (r *Rows[K, V]) LiveVertexKeyRangeWithReadAdmission(ctx context.Context, cut GenerationRows,
+	lower, upper string, after *K, reverse bool, now time.Time, admit func(int) error,
+) iter.Seq2[VertexEntry[K, V], error] {
+	return r.liveVertexRange(ctx, cut, lower, upper, after, reverse, true, now, nil, admit)
 }
 
 func (r *Rows[K, V]) liveVertexRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse, keysOnly bool, now time.Time,
-	charge func(K, VertexHeader) error,
+	charge func(K, VertexHeader, int) error, admitKey func(int) error,
 ) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
 		var zero VertexEntry[K, V]
@@ -59,7 +68,7 @@ func (r *Rows[K, V]) liveVertexRange(ctx context.Context, cut GenerationRows, lo
 			return bounds, nil
 		}
 		if !keysOnly {
-			for row, err := range r.vertexRecordsInBounds(ctx, cut.snapshot, cut.generation, reverse, nil, rangeBounds, charge) {
+			for row, err := range r.vertexRecordsInBounds(ctx, cut.snapshot, cut.generation, reverse, nil, rangeBounds, charge, admitKey) {
 				if err != nil {
 					yield(zero, err)
 					return
@@ -88,7 +97,7 @@ func (r *Rows[K, V]) liveVertexRange(ctx context.Context, cut GenerationRows, lo
 			yield(zero, err)
 			return
 		}
-		for row, err := range projectedEntries(ctx, cut.snapshot, bounds, reverse) {
+		for row, err := range projectedEntries(ctx, cut.snapshot, bounds, reverse, admitKey, false) {
 			if err != nil {
 				yield(zero, err)
 				return

@@ -1672,10 +1672,17 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 			return nil, err
 		}
 		mutationOp := &pb.MutationOp{Op: &pb.MutationOp_DeleteEdges{DeleteEdges: in}}
+		graph := s.storedExactEdgeDeleteGraphLocked(keys)
+		if graph == nil {
+			response, err := s.tryCommitLocalStoredEdgeDeleteOverPendingLocked(ctx, keys, mutationOp, ts, tombExp)
+			if response != nil || err != nil {
+				return response, err
+			}
+		}
 		if err := s.preflightLocalGraphDeleteLocked(mutationOp, ts, tombExp); err != nil {
 			return nil, err
 		}
-		if graph := s.storedExactEdgeDeleteGraphLocked(keys); graph != nil {
+		if graph != nil {
 			existed, deleted, err := s.commitLocalStoredDelete(ctx, graph, mutationOp, ts, tombExp)
 			if err != nil {
 				return nil, err
@@ -1818,6 +1825,9 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 			return nil, err
 		}
 		return &pb.DeleteEdgeContributionsResponse{Deleted: deleted, Existed: existed}, nil
+	}
+	if result, err := s.tryLocalContributionDeleteOverPending(ctx, keys, mutationOp, ts, tombExp); result != nil || err != nil {
+		return result, err
 	}
 	if s.receiptUsesDurableEdgeTopology() {
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)

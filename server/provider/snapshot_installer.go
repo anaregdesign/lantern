@@ -50,7 +50,8 @@ func NewSnapshotInstallerSelection(
 		if runtime.ReceiptsEnabled() {
 			return nil, errors.New("graph-only Snapshot installer selection received a durable runtime")
 		}
-		installer := replication.NewStoredGraphOnlySnapshotInstaller(primary, runtime.GraphCache(), primary, graphSpool)
+		installer := replication.NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(primary, runtime.GraphCache(), primary,
+			graphSpool, runtime.GraphStore().VolumeBudget())
 		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
 	case ReceiptModeFresh, ReceiptModeRestart:
 		if !runtime.ReceiptsEnabled() {
@@ -67,7 +68,8 @@ func NewSnapshotInstallerSelection(
 	}
 	maxFrames := 2 + maxReceipts + maxReceipts + receiptSnapshotInstallerMaxGraphFrames
 	collector, err := backup.NewReceiptSnapshotCollector(backup.ReceiptSnapshotCollectorConfig{
-		TempDir: cacheConfig.DataDir,
+		TempDir:                    cacheConfig.DataDir,
+		CanonicalSpoolVolumeBudget: runtime.GraphStore().VolumeBudget(),
 		Limits: backup.ReceiptSnapshotCollectorLimits{
 			MaxFrameBytes:          receiptSnapshotInstallerMaxFrameBytes,
 			MaxFrames:              maxFrames,

@@ -41,6 +41,10 @@ type Observation struct {
 	// Per-open high waters from the same row-run owner.
 	GraphRowRunPeakOpenFiles    uint64
 	GraphRowRunPeakEncodedBytes uint64
+	// The optional shared volume owner reports aggregate accounted bytes and
+	// lifetime quota refusals without exposing filesystem identities.
+	GraphScratchVolumeAccountedBytes uint64
+	GraphScratchVolumeRefusals       uint64
 }
 
 // Observe reads engine accounting and the last cleaner observation without

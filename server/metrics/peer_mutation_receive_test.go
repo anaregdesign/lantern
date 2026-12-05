@@ -57,3 +57,31 @@ lantern_peer_mutation_receive_refused_total %d
 		t.Fatalf("got %d samples for two scrapes", samples)
 	}
 }
+
+func TestPeerMutationWireCollectorUsesOneSampleAndFixedKinds(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	m := New(reg, Options{})
+	calls := 0
+	m.BindPeerMutationWireSampler(func() (uint64, uint64, uint64) {
+		calls++
+		return 120, 512, 4
+	})
+	want := `
+# HELP lantern_peer_mutation_receive_wire_refused_total Private mutation stream envelopes refused before payload buffering by the shared wire capacity.
+# TYPE lantern_peer_mutation_receive_wire_refused_total counter
+lantern_peer_mutation_receive_wire_refused_total 4
+# HELP lantern_peer_mutation_receive_wire_reserved_bytes Reserved Connect payload bytes including decompression allowance for private mutation streams.
+# TYPE lantern_peer_mutation_receive_wire_reserved_bytes gauge
+lantern_peer_mutation_receive_wire_reserved_bytes{kind="data"} 120
+lantern_peer_mutation_receive_wire_reserved_bytes{kind="terminal"} 512
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want),
+		"lantern_peer_mutation_receive_wire_refused_total",
+		"lantern_peer_mutation_receive_wire_reserved_bytes",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("sampled wire metrics %d times", calls)
+	}
+}

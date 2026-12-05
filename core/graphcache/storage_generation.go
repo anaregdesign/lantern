@@ -64,17 +64,26 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	if graphOnlyReplay && (c.storage == nil || !c.storage.graphSnapshotReplay) {
 		return graphstore.ErrGenerationChanged
 	}
+	durableFloorReplay := c.hasEdgeFloorReplayLocked() && c.storage.edgeFloorReplayStats.durableBase
+	if durableFloorReplay && !graphOnlyReplay {
+		return graphstore.ErrGenerationChanged
+	}
+	if graphOnlyReplay && c.hasEdgeFloorReplayLocked() {
+		if err := c.storage.edgeFloorReplay.ValidateExportBase(ctx, source); err != nil {
+			if errors.Is(err, graphstore.ErrGenerationChanged) {
+				return err
+			}
+			return c.onlineStorageError(ctx, err)
+		}
+	}
 	if exportAt != nil {
 		*exportAt = now
 	}
 	if err := c.checkPendingVertexAbsencesLocked(ctx, source); err != nil {
 		return err
 	}
-	if finite {
+	if finite || durableFloorReplay {
 		if err := c.writeStorageGenerationVertexBarriers(ctx, rows, chunk, source); err != nil {
-			return err
-		}
-		if err := c.writeStorageGenerationFiniteVertices(ctx, rows, chunk, source, now, exactSparseBase); err != nil {
 			return err
 		}
 	} else {
@@ -82,6 +91,17 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 		if err := c.StorageError(); err != nil {
 			return err
 		}
+	}
+	switch {
+	case durableFloorReplay:
+		if err := c.writeStorageGenerationReplayVertexBase(ctx, rows, chunk, source, now); err != nil {
+			return err
+		}
+	case finite:
+		if err := c.writeStorageGenerationFiniteVertices(ctx, rows, chunk, source, now, exactSparseBase); err != nil {
+			return err
+		}
+	default:
 		if err := c.writeStorageGenerationVertices(ctx, rows, chunk, source, now, exactSparseBase); err != nil {
 			return err
 		}
@@ -89,7 +109,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	if err := c.writeStorageGenerationEdges(ctx, rows, chunk, source, now, graphOnlyReplay); err != nil {
 		return err
 	}
-	if !finite {
+	if !finite && !durableFloorReplay {
 		if err := c.writeStorageGenerationVertexBarriers(ctx, rows, chunk, source); err != nil {
 			return err
 		}
@@ -342,6 +362,42 @@ func (c *GraphCache[S, T]) writeStorageGenerationFiniteVertices(ctx context.Cont
 	if seenCold != expectedCold || seenOmitted != omitted {
 		return c.storage.fence(fmt.Errorf("%w: committed cold Vertex rows disagree with the applied census", graphstore.ErrInvalidRow))
 	}
+	return c.writeStorageGenerationVertexExpiryWatermark(ctx, chunk, source, reclaimed)
+}
+
+// Edge-floor-only replay preserves the checked Vertex base. Normalize elapsed
+// Vertices directly into the hidden generation without allocating descriptors.
+func (c *GraphCache[S, T]) writeStorageGenerationReplayVertexBase(ctx context.Context, rows *graphstore.Rows[S, T],
+	chunk *graphstore.GenerationBatch, source *graphstore.ReadView, now time.Time,
+) error {
+	var count int
+	var reclaimed time.Time
+	for row, err := range c.storage.rows.Recovery(source.Rows()).Vertices(ctx) {
+		if err != nil {
+			return c.onlineStorageError(ctx, err)
+		}
+		count++
+		if cache.IsLiveAt(row.Vertex.Expiration, now) {
+			chunk.Check(rows.PutVertex(chunk, chunk.ID(), row.Key, row.Vertex))
+		} else {
+			if row.Vertex.Expiration.After(reclaimed) {
+				reclaimed = row.Vertex.Expiration
+			}
+			chunk.Check(c.stageStorageGenerationExpiryBarrier(rows, chunk, source, row.Key, row.Vertex.HLC))
+		}
+		if err := chunk.Err(); err != nil {
+			return err
+		}
+	}
+	if count != c.vertexCountLocked() {
+		return c.storage.fence(fmt.Errorf("%w: replay Vertex base differs from its applied census", graphstore.ErrInvalidRow))
+	}
+	return c.writeStorageGenerationVertexExpiryWatermark(ctx, chunk, source, reclaimed)
+}
+
+func (c *GraphCache[S, T]) writeStorageGenerationVertexExpiryWatermark(ctx context.Context,
+	chunk *graphstore.GenerationBatch, source *graphstore.ReadView, reclaimed time.Time,
+) error {
 	inherited, err := graphstore.VertexExpiryWatermark(ctx, source.Snapshot, source.Generation)
 	if err != nil {
 		return c.onlineStorageError(ctx, err)

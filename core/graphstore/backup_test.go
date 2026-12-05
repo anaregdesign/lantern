@@ -10,9 +10,77 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestBackupDestinationVolumeLeaseCoversCopyAndReleasesBeforeRetention(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	const capacity = 1 << 20
+	owner := scratch.NewVolumeBudget(capacity)
+	if err := db.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+		w.Put(append(ServicePrefix(gen), 9), make([]byte, 64<<10))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "image")
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	raw, err := other.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserveAll := func() (*scratch.VolumeLease, error) {
+		return owner.ReserveConnection(ctx, raw, capacity, 0)
+	}
+	competitor, err := reserveAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer competitor.Release()
+	inspected := false
+	bind := func(uint64, uint64, *tarp.Snapshot) error {
+		inspected = true
+		if lease, err := reserveAll(); !errors.Is(err, scratch.ErrVolumeBudget) {
+			lease.Release()
+			t.Fatalf("destination reservation released before inspection: %v", err)
+		}
+		return nil
+	}
+	_, err = db.Backup(ctx, destination, bind)
+	var outcome *tarp.OpError
+	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied || inspected {
+		t.Fatalf("destination admission = %v, inspected = %t", err, inspected)
+	}
+	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused backup left a destination: %v", err)
+	}
+	if siblings, err := os.ReadDir(filepath.Dir(destination)); err != nil || len(siblings) != 0 {
+		t.Fatalf("refused backup left temporary files: %v, %v", siblings, err)
+	}
+	competitor.Release()
+	if _, err := db.Backup(ctx, destination, bind); err != nil || !inspected {
+		t.Fatalf("backup retry = %v, inspected = %t", err, inspected)
+	}
+	returned, err := reserveAll()
+	if err != nil {
+		t.Fatalf("published image retained its transient reservation: %v", err)
+	}
+	returned.Release()
+}
 
 func TestBackupBindsImageCutWhileGenerationChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

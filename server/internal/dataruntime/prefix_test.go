@@ -131,6 +131,15 @@ func TestDeleteVerticesByPrefix_PreservesAppliedPendingRemoteDelete(t *testing.T
 	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
 		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 	) error {
+		if slices.Equal(keys.Vertices, []string{"p:b"}) && reject {
+			local, ok := writer.(*localVertexWALWriter)
+			if !ok || !local.dirtyCut {
+				t.Fatalf("dirty prefix Delete used writer %T", writer)
+			}
+			if _, ok := local.StorageRowWriter.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex]); !ok {
+				t.Fatalf("dirty prefix Delete was unstaged: %T", local.StorageRowWriter)
+			}
+		}
 		if err := stage(ctx, gen, snap, w, keys, writer); err != nil {
 			return err
 		}
@@ -753,14 +762,17 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		name string
-		scan func(*testing.T, context.Context, uint32, []byte) ([]string, []byte, error)
+		name            string
+		firstPageCalls  int
+		lastPageCalls   int
+		firstRetainCall int
+		scan            func(*testing.T, context.Context, uint32, []byte) ([]string, []byte, error)
 	}{
-		{"vertex keys", func(_ *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+		{"vertex keys", 4, 2, 1, func(_ *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
 			page, err := public.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "scan:", Limit: limit, Cursor: cursor})
 			return page.GetKeys(), page.GetNextCursor(), err
 		}},
-		{"edge keys", func(t *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
+		{"edge keys", 2, 1, 0, func(t *testing.T, ctx context.Context, limit uint32, cursor []byte) ([]string, []byte, error) {
 			t.Helper()
 			page, err := public.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: "tail", HeadPrefix: "scan:", Limit: limit, Cursor: cursor})
 			var heads []string
@@ -800,13 +812,13 @@ func TestStoredProjectedPagesReserveResultsAndCursor(t *testing.T) {
 			})
 			keys, cursor, err := tc.scan(t, admitted, 1, nil)
 			if err != nil || !slices.Equal(keys, []string{"scan:a"}) || len(cursor) == 0 ||
-				len(charges) != 2 || charges[0] >= charges[1] || charges[1] >= 32<<10 {
+				len(charges) != tc.firstPageCalls || charges[tc.firstRetainCall] >= charges[len(charges)-1] || slices.Max(charges) >= 32<<10 {
 				t.Fatalf("first page must only retain one key and its cursor, got %v/%d/%v: %v", keys, len(cursor), charges, err)
 			}
 			charges = nil
 			keys, cursor, err = tc.scan(t, admitted, 1, cursor)
 			if err != nil || !slices.Equal(keys, []string{second}) || len(cursor) != 0 ||
-				len(charges) != 1 || charges[0] <= uint64(len(second)) {
+				len(charges) != tc.lastPageCalls || charges[len(charges)-1] <= uint64(len(second)) {
 				t.Fatalf("final page returned %d keys, %d cursor bytes, charges %v: %v", len(keys), len(cursor), charges, err)
 			}
 		})
@@ -1166,11 +1178,13 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Edge prefix Delete")}
 	stagedDelete := ttl == 0 || rt.graph.UsesSettledUnprojectedEdgeHeaders()
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		if _, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); staged != stagedDelete {
-			t.Fatalf("dirty prefix writer = %T", writer)
-		}
-		if !stagedDelete && (!keys.EdgeRemovals.HasWriteScope() || !slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](victim)})) {
-			t.Fatalf("causal prefix lost its exact physical owner: %+v", keys)
+		if stagedDelete {
+			if _, ok := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); !ok {
+				t.Fatalf("dirty prefix writer = %T", writer)
+			}
+		} else if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok ||
+			!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](victim)}) {
+			t.Fatalf("causal prefix lost its staged exact physical owner: %T %+v", writer, keys)
 		}
 		if err := write(ctx, gen, snap, w, keys, writer); err != nil {
 			return err
@@ -1199,7 +1213,7 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 			t.Fatal("missing original applied causal prefix owner")
 		}
 		effect, ok := local.walOp.(*graphDeleteEffectEnvelope)
-		if !ok || !effect.edgeRemovals.HasWriteScope() || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+		if !ok || len(effect.ownedReset) != 1 || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
 			t.Fatalf("wrong retained causal prefix acceptance: %T", local.walOp)
 		}
 		gate := svc.lockPublicationGate("test_prefix_repair", false)
@@ -1331,7 +1345,7 @@ func checkStoredAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T, t
 	}
 	write := rt.tarp.stage
 	rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		if _, staged := writer.(*graphcache.EdgeDeleteTransaction[string, *pb.Vertex]); staged || !keys.EdgeRemovals.HasWriteScope() ||
+		if _, staged := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !staged ||
 			!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](key)}) {
 			t.Fatalf("applied prefix Delete lost its bounded writer scope: %T, %+v", writer, keys)
 		}
@@ -1350,7 +1364,7 @@ func checkStoredAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T, t
 		t.Fatal("missing original applied local prefix owner")
 	}
 	effect, ok := local.walOp.(*graphDeleteEffectEnvelope)
-	if !ok || !effect.edgeRemovals.HasWriteScope() || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+	if !ok || len(effect.ownedReset) != 1 || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
 		t.Fatalf("wrong retained accepted effect: %T", local.walOp)
 	}
 	rt.tarp.stage = write
@@ -1442,9 +1456,10 @@ func TestGraphOnlyEdgePrefixDeleteChecksPendingCandidateOrder(t *testing.T) {
 					var attempts int
 					rt.tarp.stage = func(ctx context.Context, gen uint64, view *tarp.Snapshot, b graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 						attempts++
-						if tc.bounded && (writer != nil || !keys.EdgeRemovals.HasWriteScope() ||
+						_, staged := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
+						if tc.bounded && (!staged ||
 							!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{{Tail: tail, Head: committedHead}})) {
-							t.Fatalf("proved window lost its exact applied writer: %T %+v", writer, keys)
+							t.Fatalf("proved window lost its exact staged writer: %T %+v", writer, keys)
 						}
 						return write(ctx, gen, view, b, keys, writer)
 					}

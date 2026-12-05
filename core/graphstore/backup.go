@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"iter"
+	"syscall"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
@@ -15,6 +16,8 @@ import (
 // Backup copies this node's native Tarp image into a new destination. Bind
 // borrows the exact validated image cut during the callback. Writes and
 // generation switches can proceed during the copy and callback.
+// If a volume budget is bound, it accounts for the encoded destination image
+// during Tarp's copy. Verification workspace and later retention are separate.
 func (db *DB) Backup(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error) (tarp.BackupInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return tarp.BackupInfo{}, err
@@ -25,10 +28,11 @@ func (db *DB) Backup(ctx context.Context, destination string, bind func(generati
 		return tarp.BackupInfo{}, err
 	}
 	db.interruptKeyOrder()
+	volume := db.volumeBudget.Load()
 	db.mu.Unlock()
 
 	var sequence uint64
-	err := db.raw.BackupWithSnapshot(ctx, destination, func(s *tarp.Snapshot) error {
+	inspect := func(s *tarp.Snapshot) error {
 		head, err := readManifest(s.Get)
 		if err != nil {
 			return err
@@ -39,7 +43,19 @@ func (db *DB) Backup(ctx context.Context, destination string, bind func(generati
 		}
 		sequence = s.Sequence()
 		return bind(head.active, head.revision, s)
-	})
+	}
+	var err error
+	if volume == nil {
+		err = db.raw.BackupWithSnapshot(ctx, destination, inspect)
+	} else {
+		err = db.raw.BackupWithDestinationLease(ctx, destination, inspect, func(ctx context.Context, directory syscall.RawConn, bytes uint64) (func(), error) {
+			lease, err := volume.ReserveConnection(ctx, directory, bytes, 0)
+			if err != nil {
+				return nil, err
+			}
+			return lease.Release, nil
+		})
+	}
 	if err != nil {
 		return tarp.BackupInfo{}, err
 	}

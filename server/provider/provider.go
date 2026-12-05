@@ -3,6 +3,7 @@ package provider
 import (
 	"os"
 
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/config"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
@@ -27,7 +28,10 @@ type CacheSettings = config.CacheConfig
 // Namespace ownership remains a composition concern, not an operational knob.
 type CacheConfig struct {
 	CacheSettings
-	namespaceFormat string
+	// StorageVolumeBudget shares capacity across serving resources and
+	// authenticated reopens made with the same configuration.
+	StorageVolumeBudget *scratch.VolumeBudget
+	namespaceFormat     string
 }
 
 // TLSConfig groups the all-or-nothing TLS / mTLS material.
@@ -164,6 +168,9 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	}
 	if err := validateGraphSnapshotSpoolConfig(cfg.GraphSnapshotSpool, cfg.Receipts.Mode, cfg.PeerPlane); err != nil {
 		return nil, err
+	}
+	if limit := cfg.Cache.StorageVolumeBudgetBytes; limit != 0 {
+		cfg.Cache.StorageVolumeBudget = scratch.NewVolumeBudget(limit)
 	}
 	cfg.operationalBootstrap = captureOperationalBootstrap(reader, cfg.RateLimit, cfg.Backup)
 	return cfg, nil

@@ -47,6 +47,7 @@ import (
 	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
@@ -370,7 +371,19 @@ func NewStoredGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApp
 	return newGraphOnlySnapshotInstaller(apply, snap, target, config)
 }
 
-func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, target InitialGraphSnapshotTarget, configs ...GraphSnapshotSpoolConfig) SnapshotInstaller {
+// NewStoredGraphOnlySnapshotInstallerWithVolumeBudget shares the spool's
+// configured maximum with the other participating writers on its volume.
+func NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(apply MutationApplier, snap SnapshotApplier, target InitialGraphSnapshotTarget,
+	config GraphSnapshotSpoolConfig, budget *scratch.VolumeBudget,
+) SnapshotInstaller {
+	installer := newGraphOnlySnapshotInstaller(apply, snap, target, config)
+	installer.newScratch = func(ctx context.Context, config GraphSnapshotSpoolConfig) (*snapshotScratch, error) {
+		return openSnapshotScratch(ctx, config, budget)
+	}
+	return installer
+}
+
+func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, target InitialGraphSnapshotTarget, configs ...GraphSnapshotSpoolConfig) *graphOnlySnapshotInstaller {
 	installer := &graphOnlySnapshotInstaller{apply: apply, snap: snap, initialTarget: target, newScratch: newSnapshotScratch}
 	if len(configs) == 1 {
 		installer.spool = configs[0]

@@ -616,7 +616,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 ) (rebuild *selectedGraphSnapshotRebuild, _ error) {
 	r := s.runtime.tarp
 	if r.requiresOriginRecovery() {
-		if err := prepared.origins.seal.checkRecovery(); err != nil {
+		if err := prepared.origins.seal.checkRecovery(ctx, r, prepared.projection.target); err != nil {
 			return nil, &mutationlog.DefiniteWALAbort{Cause: originRecoveryReadError(err)}
 		}
 	}
@@ -1259,7 +1259,10 @@ func (s *Executor) publishTarpReceiptBaseline(
 ) error {
 	r := s.runtime.tarp
 	if r.requiresOriginRecovery() {
-		if err := stage.origins.checkRecovery(); err != nil {
+		if err := stage.origins.checkRecovery(ctx, r, stage.projection.target); err != nil {
+			if errors.Is(err, graphstore.ErrGenerationChanged) {
+				err = errReceiptBaselineInstallDrift
+			}
 			return &mutationlog.DefiniteWALAbort{Cause: err}
 		}
 	}

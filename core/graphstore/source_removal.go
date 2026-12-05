@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -108,13 +109,9 @@ func (r *Rows[K, V]) WalkExpiredEdgeSources(ctx context.Context, snap *tarp.Snap
 		if cache.IsLiveAt(row.Source.Expiration, cutoff) {
 			continue
 		}
-		kind, identity, err := row.ID.diskIdentity()
-		if err != nil {
+		if err := writeSourceDigest(digest, row); err != nil {
 			return ExpiredSourceDigest{}, err
 		}
-		digest.Write([]byte{kind})
-		digest.Write(identity[:])
-		digest.Write(encodeSource(row.Source))
 		if visit != nil {
 			if err := visit(row); err != nil {
 				return ExpiredSourceDigest{}, err
@@ -122,4 +119,53 @@ func (r *Rows[K, V]) WalkExpiredEdgeSources(ctx context.Context, snap *tarp.Snap
 		}
 	}
 	return ExpiredSourceDigest(digest.Sum(nil)), ctx.Err()
+}
+
+// RetainedExpiredEdgeSourceDigest proves a nonempty, wholly elapsed Source
+// postimage of a retained header. Exclude must identify only the exact prior
+// rows the caller will remove in the same commit. A live or empty survivor
+// set is ineligible. The digest binds every surviving identity and value.
+func (r *Rows[K, V]) RetainedExpiredEdgeSourceDigest(
+	ctx context.Context, view *ReadView, entry EdgeEntry[K], cutoff time.Time,
+	exclude func(SourceEntry) (bool, error),
+) (ExpiredSourceDigest, bool, error) {
+	if err := r.CheckIncomingEdge(view.Snapshot, view.Generation, entry.Key); err != nil {
+		return ExpiredSourceDigest{}, false, err
+	}
+	digest := sha256.New()
+	var scan edgeSourceRetirementScan
+	var retained, live bool
+	fold := edgeSourceFold{retirement: &scan, visit: func(id SourceID, source Source) error {
+		row := SourceEntry{ID: id, Source: source}
+		if exclude != nil {
+			skip, err := exclude(row)
+			if err != nil || skip {
+				return err
+			}
+		}
+		if cache.IsLiveAt(source.Expiration, cutoff) {
+			live = true
+			return nil
+		}
+		retained = true
+		return writeSourceDigest(digest, row)
+	}}
+	if err := r.scanVerifiedEdgeSources(ctx, view.Snapshot, view.Generation, entry.Key, entry.Edge, &fold); err != nil {
+		return ExpiredSourceDigest{}, false, err
+	}
+	if err := r.checkEdgeSourceRetirementCoverage(ctx, view.Snapshot, view.Generation, entry.Key, scan.seen); err != nil {
+		return ExpiredSourceDigest{}, false, err
+	}
+	return ExpiredSourceDigest(digest.Sum(nil)), retained && !live, ctx.Err()
+}
+
+func writeSourceDigest(digest hash.Hash, row SourceEntry) error {
+	kind, identity, err := row.ID.diskIdentity()
+	if err != nil {
+		return err
+	}
+	digest.Write([]byte{kind})
+	digest.Write(identity[:])
+	digest.Write(encodeSource(row.Source))
+	return nil
 }

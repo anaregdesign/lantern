@@ -1,0 +1,174 @@
+package graphstore
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/cache"
+	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/tarp"
+)
+
+const sourceRetirementOrderSuffix = rowcodec.HLCSize + rowcodec.SourceIdentitySize
+
+// EdgeSourceRetirementCursor resumes a bounded discovery fold on the same
+// application cut and at the same observation time. It owns no read pin.
+type EdgeSourceRetirementCursor[K comparable] struct {
+	db                   *DB
+	rows                 any
+	generation, revision uint64
+	entry                EdgeEntry[K]
+	at, latestElapsed    time.Time
+	after                [sourceRetirementOrderSuffix]byte
+	hasAfter             bool
+	coverage             bool
+	complete             bool
+	ordered, primary     int
+	live                 graph.EdgeSummary
+}
+
+// ScanEdgeSourceRetirementPage discovers a reclaimable Edge without holding
+// a ReadView across pages. First fold ordered Sources and then verify that
+// every primary was covered. A candidate still needs writer-cut validation.
+func (r *Rows[K, V]) ScanEdgeSourceRetirementPage(
+	ctx context.Context, view *ReadView, entry EdgeEntry[K], at time.Time, cursor *EdgeSourceRetirementCursor[K],
+) (reclaimable, more bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if cursor.db == nil {
+		ready, err := hasSourceOrder(view.Snapshot, view.Generation)
+		if err != nil {
+			return false, false, err
+		}
+		if !ready {
+			return false, false, fmt.Errorf("%w: Source order missing at Edge retirement cut", ErrInvalidRow)
+		}
+		*cursor = EdgeSourceRetirementCursor[K]{
+			db: view.Database(), rows: r, generation: view.Generation, revision: view.Revision,
+			entry: entry, at: at,
+		}
+	} else if cursor.db != view.Database() || cursor.rows != r || cursor.generation != view.Generation ||
+		cursor.revision != view.Revision || cursor.entry != entry || !cursor.at.Equal(at) {
+		return false, false, ErrGenerationChanged
+	}
+
+	family, suffixBytes := byte(rowcodec.SourceOrderFamily), sourceRetirementOrderSuffix
+	if cursor.coverage {
+		family, suffixBytes = rowcodec.SourceFamily, rowcodec.SourceIdentitySize
+	}
+	prefix, err := r.edgeKey(view.Generation, family, entry.Key)
+	if err != nil {
+		return false, false, err
+	}
+	bounds := prefixBounds(prefix)
+	if cursor.hasAfter {
+		bounds = bounds.after(append(prefix[:len(prefix):len(prefix)], cursor.after[:suffixBytes]...), false)
+	}
+	var primary []byte
+	if !cursor.coverage {
+		primary = sourceKeyBuffer(prefix)
+	}
+	fold := edgeSourceFold{now: cursor.at, live: cursor.live}
+	fold.visit = func(id SourceID, source Source) error {
+		if !cache.IsLiveAt(source.Expiration, cursor.at) &&
+			(cursor.latestElapsed.IsZero() || source.Expiration.After(cursor.latestElapsed)) {
+			cursor.latestElapsed = source.Expiration
+		}
+		fold.addSource(source, id.ContribID != [24]byte{})
+		return nil
+	}
+	keys := view.Snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(keyBytes int) error {
+		if keyBytes != len(prefix)+suffixBytes {
+			return fmt.Errorf("%w: invalid retirement Source key size", ErrInvalidRow)
+		}
+		return nil
+	})
+	scanned := 0
+	for key, err := range keys {
+		if err != nil {
+			return false, false, err
+		}
+		if scanned == expiryChunkRows {
+			return false, true, nil
+		}
+		suffix := key[len(prefix):]
+		if cursor.coverage {
+			if cursor.primary == cursor.ordered {
+				return false, false, fmt.Errorf("%w: Source missing from retirement order", ErrInvalidRow)
+			}
+			cursor.primary++
+		} else {
+			if cursor.ordered == math.MaxInt {
+				return false, false, fmt.Errorf("%w: Source count exceeds the retirement limit", ErrInvalidRow)
+			}
+			if err := fold.add(ctx, view.Snapshot, primary, suffix, entry.Edge.LastOrdinal, nil); err != nil {
+				return false, false, err
+			}
+			if fold.live.Explicit {
+				return false, false, nil
+			}
+			cursor.ordered++
+			cursor.live = fold.live
+		}
+		copy(cursor.after[:], suffix)
+		cursor.hasAfter = true
+		scanned++
+	}
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if !cursor.coverage {
+		if !cursor.live.Reclaimable() {
+			return false, false, nil
+		}
+		cursor.coverage, cursor.hasAfter = true, false
+		return false, true, nil
+	}
+	if cursor.primary != cursor.ordered {
+		return false, false, fmt.Errorf("%w: Source missing from retirement order", ErrInvalidRow)
+	}
+	cursor.complete = true
+	return true, false, nil
+}
+
+// StageProvenEdgeSourceRetirement stages all Source removals if a completed
+// proof covers this exact writer cut and application time. The caller holds
+// the GraphStore writer gate and still owns the header and floor effects.
+// A false result without error leaves the writer untouched and requires its
+// ordinary check.
+func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
+	ctx context.Context, db *DB, snap *tarp.Snapshot, b Writer, gen uint64,
+	entry EdgeEntry[K], at time.Time, proof *EdgeSourceRetirementCursor[K],
+) (bool, error) {
+	// A Source expires at its deadline. The same live set is therefore valid
+	// from the last elapsed deadline through, but excluding, the next one.
+	if proof == nil || !proof.complete || proof.db != db || proof.rows != r || proof.generation != gen || proof.entry != entry ||
+		proof.revision != db.CommittedRevision() ||
+		!proof.latestElapsed.IsZero() && at.Before(proof.latestElapsed) ||
+		!proof.live.Earliest.IsZero() && !at.Before(proof.live.Earliest) {
+		return false, nil
+	}
+	cut, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	if err != nil || cut.active != gen || cut.revision != proof.revision {
+		return false, err
+	}
+	if err := r.DeleteSources(ctx, snap, b, gen, entry.Key); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// EdgeKeyFollows compares two buckets in the same order as Edges scans them.
+func (r *Rows[K, V]) EdgeKeyFollows(gen uint64, key, previous EdgeKey[K]) (bool, error) {
+	current, err := r.edgeKey(gen, rowcodec.EdgeFamily, key)
+	if err != nil {
+		return false, err
+	}
+	prior, err := r.edgeKey(gen, rowcodec.EdgeFamily, previous)
+	return err == nil && bytes.Compare(current, prior) > 0, err
+}

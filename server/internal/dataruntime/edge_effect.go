@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var (
@@ -110,7 +111,20 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
 	if overPending {
-		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		if s.receiptUsesDurableEdgeTopology() {
+			graph = s.dirtyStoredEdgeGraphLocked()
+			if graph != nil {
+				endpoints := make(map[string]struct{}, 2*len(items))
+				for _, item := range items {
+					endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+				}
+				if !s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+					return nil, nil, nil
+				}
+			}
+		} else {
+			graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		}
 		if graph == nil {
 			return nil, nil, nil
 		}
@@ -125,22 +139,41 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx = context.WithoutCancel(ctx)
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var err error
-	if overPending {
+	var ordinaryRecovery bool
+	if overPending && receiptTopology {
+		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
+	} else if overPending {
 		if s.pendingEffectsPreserveAppendEndpointsLocked(items) {
 			stage, err = graph.TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx, items, ts)
 		} else {
 			stage, err = graph.TryStoredEdgeBatchAppendOverPending(ctx, items, ts)
 		}
-		if err == nil && stage == nil && graph.UsesSettledUnprojectedEdgeHeaders() && m.GetOp().GetNoEndpointCreation() {
-			// A protected Append on a disjoint dormant bucket can use the
-			// checked selected cut and retain a typed Source owner. The
-			// scoped path above keeps custody of overlapping owners.
+		if err == nil && stage == nil && graph.UsesSettledUnprojectedEdgeHeaders() {
+			// The scoped path above keeps custody of overlapping owners.
+			// An independent implicit Append proves its buckets and selected
+			// endpoints before taking a staged row owner.
 			endpoints := make(map[string]struct{}, 2*len(items))
 			for _, item := range items {
 				endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
 			}
-			if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
-				stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+			disjoint := s.canStageDisjointEdgeEndpointsLocked(endpoints)
+			if m.GetOp().GetNoEndpointCreation() {
+				if disjoint {
+					stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+				}
+			} else {
+				stableEndpoints := disjoint
+				if !stableEndpoints {
+					owners, complete := s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
+					stableEndpoints = complete && len(owners) == 0
+				}
+				if stableEndpoints {
+					stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
+				}
+				if disjoint && err == nil && stage == nil {
+					stage, err = graph.TryStoredExistingEdgeAppend(ctx, items, ts)
+					ordinaryRecovery = stage != nil
+				}
 			}
 		}
 	} else {
@@ -176,6 +209,12 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	var retained bool
 	var retainErr error
 	switch {
+	case ordinaryRecovery:
+		if errors.Is(err, graphstore.ErrInvalidRow) {
+			return nil, nil, rpcErr
+		}
+		effect.addStorage, retainErr = stage.RetainOrdinaryExistingAppend()
+		retained = retainErr == nil
 	case receiptTopology:
 		retained, retainErr = stage.TryRetainScopedStoredEdgeAppend()
 	case graphOnly:
@@ -191,7 +230,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	if !retained {
 		return nil, nil, rpcErr
 	}
-	if receiptTopology || graphOnly {
+	if (receiptTopology || graphOnly) && !ordinaryRecovery {
 		effect.ownedRows = stage.StoredEdgeAddOwner()
 	}
 	stage.Commit()
@@ -518,6 +557,54 @@ func (s *Executor) applyGraphFirstEdgeDeletes(ctx context.Context, keys []graphc
 		return outcomes, graphcache.AppliedEdgeRemovals[string]{}, err
 	}
 	return s.mutations.DeleteEdgesHLCDecisions(keys, ts, expiration), graphcache.AppliedEdgeRemovals[string]{}, nil
+}
+
+func (s *Executor) tryCommitLocalStoredEdgeDeleteOverPendingLocked(
+	ctx context.Context, keys []graphcache.EdgeKey[string], op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time,
+) (*pb.DeleteEdgesResponse, error) {
+	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	if graph == nil || len(keys) == 0 || expiration.IsZero() {
+		return nil, nil
+	}
+	mutation := s.newLocalMutationLocked(op, ts)
+	mutation.TombstoneExpiration = timestamppb.New(expiration)
+	if err := s.checkPendingGraphFirstEdgeOverlap(mutation); err != nil {
+		return nil, err
+	}
+	if err := s.validateGraphPublicationShape(mutation); err != nil {
+		return nil, publicationShapeError("Delete", err)
+	}
+	s.receiptOriginCutMu.Lock()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	stage, results, err := graph.PrepareStoredLocalEdgeDeletesOverPending(ctx, keys, ts, expiration)
+	if err != nil {
+		return nil, writeError(err)
+	}
+	if stage == nil {
+		return nil, nil
+	}
+	publication.graph = stage
+	existed := results.Existed()
+	deleted, err := checkedDeleteOutcomes(existed, len(keys))
+	if err != nil {
+		return nil, err
+	}
+	effect, err := newGraphDeleteEffectEnvelope(mutation, results.AcceptedIndexes())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Delete evidence: %w", err))
+	}
+	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts); err != nil {
+		if retained != nil {
+			effect.ownedReset = retained
+			return nil, s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
+		}
+		return nil, err
+	}
+	if s.onAppend != nil {
+		s.onAppend()
+	}
+	return &pb.DeleteEdgesResponse{Existed: existed, Deleted: deleted}, nil
 }
 
 func (s *Executor) applyReplicatedEdgePuts(ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, name string) (graphApplyResult, error) {
