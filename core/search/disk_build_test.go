@@ -76,8 +76,8 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 	if id, err := NextDiskBase(ctx, db, 0); err != nil || id != 1 {
 		t.Fatalf("interrupted retirement is not discoverable: %d/%v", id, err)
 	}
-	if err := RetireDiskBase(ctx, db, 1); err != nil {
-		t.Fatal(err)
+	if last, err := SweepDiskBase(ctx, db, 1); err != nil || last != 1 {
+		t.Fatalf("interrupted retirement did not finish: %d/%v", last, err)
 	}
 	if err := RetireDiskBase(ctx, db, 1); err != nil {
 		t.Fatal(err)
@@ -145,5 +145,54 @@ func TestDiskBuildRetirementKeepsOneReservationAcrossReplacements(t *testing.T) 
 	}
 	if err := BuildDiskBase(ctx, reopened, replacements+2, source, docs, analyzer); err != nil {
 		t.Fatalf("new base after restart: %v", err)
+	}
+}
+
+func TestDiskBuildSweepStopsAtProtectedMarker(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var batch tarp.WriteBatch
+	for base := uint64(1); base <= 3; base++ {
+		batch.Put(diskKey(base, diskMarker), nil)
+	}
+	if err := db.Apply(&batch); err != nil {
+		t.Fatal(err)
+	}
+	if last, err := SweepDiskBase(ctx, db, 1, 2); err != nil || last != 1 {
+		t.Fatalf("sweep reached past the protected reservation: %d/%v", last, err)
+	}
+	for _, step := range []struct{ after, want uint64 }{{0, 2}, {2, 3}} {
+		if got, err := NextDiskBase(ctx, db, step.after); err != nil || got != step.want {
+			t.Fatalf("expected remaining base %d: %d/%v", step.want, got, err)
+		}
+	}
+}
+
+func TestDiskBuildSweepFitsTarpBatch(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const last = 12
+	for base := uint64(1); base <= last; base++ {
+		if err := db.Put(diskKey(base, diskMarker), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for base := uint64(1); base <= last; {
+		after, err := SweepDiskBase(ctx, db, base)
+		if err != nil || after < base || after > last || (base == 1 && after == last) {
+			t.Fatalf("sweep from %d did not make bounded progress: %d/%v", base, after, err)
+		}
+		base = after + 1
+	}
+	if got, err := NextDiskBase(ctx, db, 0); err != nil || got != 0 {
+		t.Fatalf("sweep left base %d: %v", got, err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -495,17 +496,76 @@ func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
 	if err := batch.flush(); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return finishDiskRetirement(ctx, db, retired, base)
+}
+
+func finishDiskRetirement(ctx context.Context, db *tarp.DB, retired uint64, bases ...uint64) error {
 	// Until this atomic handoff, the marker lets a new attempt find and
 	// finish the retirement. After it, the floor owns the ID reservation.
 	var finish tarp.WriteBatch
-	if base > retired {
-		finish.Put(diskRetiredBaseFloorKey, binary.BigEndian.AppendUint64(nil, base))
+	floor := retired
+	for _, base := range bases {
+		floor = max(floor, base)
+		finish.Delete(diskKey(base, diskMarker))
 	}
-	finish.Delete(marker)
+	if floor > retired {
+		finish.Put(diskRetiredBaseFloorKey, binary.BigEndian.AppendUint64(nil, floor))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return db.Apply(&finish)
+}
+
+// SweepDiskBase retires one base with remaining rows or a run of up to 64
+// marker-only bases and returns the last retired ID. The caller serializes
+// derived writers and supplies all selected and otherwise protected IDs.
+func SweepDiskBase(ctx context.Context, db *tarp.DB, base uint64, protected ...uint64) (uint64, error) {
+	if db == nil || base == 0 {
+		return 0, diskInvalid("missing database or base")
+	}
+	if slices.Contains(protected, base) {
+		return 0, diskInvalid("cannot retire a protected base")
+	}
+	sizer := db.WriteBatchSizer()
+	// Reserve room for the floor in the same commit.
+	if err := sizer.Add(uint64(len(diskRetiredBaseFloorKey)), 8); err != nil {
+		return 0, err
+	}
+	var markers [64]uint64
+	n := 0
+	err := visitDiskBaseKeys(ctx, db, base, func(id uint64, key []byte) bool {
+		// A second row for this ID requires ordinary retirement.
+		if n > 0 && markers[n-1] == id {
+			n--
+			return false
+		}
+		if n == len(markers) || (n == 0 && id != base) ||
+			slices.Contains(protected, id) || !bytes.Equal(key, diskKey(id, diskMarker)) ||
+			sizer.Add(uint64(len(key)), 0) != nil {
+			return false
+		}
+		markers[n] = id
+		n++
+		return true
+	})
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		if err := RetireDiskBase(ctx, db, base); err != nil {
+			return 0, err
+		}
+		return base, nil
+	}
+	retired, err := readDiskRetiredBaseFloor(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	if err := finishDiskRetirement(ctx, db, retired, markers[:n]...); err != nil {
+		return 0, err
+	}
+	return markers[n-1], nil
 }
 
 // NextDiskBase seeks to the first non-retired base after the supplied ID.
@@ -515,22 +575,33 @@ func NextDiskBase(ctx context.Context, db *tarp.DB, after uint64) (uint64, error
 	if after == math.MaxUint64 {
 		return 0, nil
 	}
+	var id uint64
+	err := visitDiskBaseKeys(ctx, db, after+1, func(base uint64, _ []byte) bool {
+		id = base
+		return false
+	})
+	return id, err
+}
+
+func visitDiskBaseKeys(ctx context.Context, db *tarp.DB, first uint64, visit func(uint64, []byte) bool) error {
 	snap, err := db.Snapshot()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer func() { _ = snap.Close() }()
-	lower := diskBasePrefix(after + 1)
+	lower := diskBasePrefix(first)
 	domain := lower[:len(lower)-8]
 	_, upper := tarp.PrefixRange(domain)
 	for key, err := range snap.KeysRange(ctx, lower, upper) {
 		if err != nil {
-			return 0, err
+			return err
 		}
 		if len(key) <= len(lower) || !bytes.HasPrefix(key, domain) {
-			return 0, diskInvalid("malformed base key")
+			return diskInvalid("malformed base key")
 		}
-		return binary.BigEndian.Uint64(key[len(domain):len(lower)]), nil
+		if !visit(binary.BigEndian.Uint64(key[len(domain):len(lower)]), key) {
+			break
+		}
 	}
-	return 0, nil
+	return nil
 }

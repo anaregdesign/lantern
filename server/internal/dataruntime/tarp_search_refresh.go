@@ -381,7 +381,8 @@ func (w *tarpSearchRefresh) resumeAdvance(ctx context.Context, retry *tarpSearch
 	})
 }
 
-// Retire abandoned startup bases one at a time before allocating another.
+// Retire one abandoned startup base with rows per turn, or a bounded batch of
+// marker-only bases, before allocating another.
 // Only this worker can select a base. Graph replacement can discard a
 // selector while retirement runs but cannot select an abandoned base.
 func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
@@ -418,10 +419,11 @@ func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 			w.cleanupAfter = id
 			continue
 		}
-		if err := search.RetireDiskBase(ctx, derived, id); err != nil {
+		after, err := search.SweepDiskBase(ctx, derived, id, w.active, w.pending, ref.ID)
+		if err != nil {
 			return err
 		}
-		w.cleanupAfter = id
+		w.cleanupAfter = after
 		return nil
 	}
 }

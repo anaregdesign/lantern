@@ -868,6 +868,7 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 	ctx := t.Context()
 	dir := t.TempDir()
 	graphDir, indexDir := filepath.Join(dir, "graph"), filepath.Join(dir, "search")
+	storage := searchStorageOptions(t)
 	config := tarpSearchStartup{
 		corpus: "test", fingerprint: "restart-debt/v1",
 		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
@@ -877,7 +878,7 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 	open := func() (*ServingRuntime, *tarp.DB) {
 		t.Helper()
 		runtime, _ := openTarpTestRuntime(t, graphDir, 16)
-		derived, err := tarp.Open(indexDir, tarp.Options{})
+		derived, err := tarp.Open(indexDir, storage)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -907,6 +908,22 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 		t.Fatal(err)
 	}
 	original := tarpSearchBaseRef{ID: selectedID, Source: runtime.tarp.diskSearch.base.Load().Source()}
+	const batchSize = 64
+	const completed = 2*batchSize + 2
+	lastRetired := selectedID + completed
+	var history tarp.WriteBatch
+	for id := selectedID + 1; id <= lastRetired; id++ {
+		// The old v3 base marker remained as the only row after retirement.
+		key, err := tarp.EncodeOrderedTuplePrefix(uint8(0xc4), uint8(3), id, uint8(3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		history.Put(key, []byte{1})
+	}
+	history.Put([]byte(diskSearchBaseCounter), binary.BigEndian.AppendUint64(nil, lastRetired))
+	if err := derived.Apply(&history); err != nil {
+		t.Fatal(err)
+	}
 	var abandoned [2]uint64
 	for slot := range abandoned {
 		id, err := reserveTarpSearchBase(ctx, derived, selectedID)
@@ -954,10 +971,15 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 	if err := worker.refreshWithin(ctx, ctx); err != nil {
 		t.Fatal(err)
 	}
-	checkDebt(derived, abandoned[1])
+	checkDebt(derived, selectedID+batchSize+1)
 	close(runtime, derived)
 
 	runtime, derived, worker = reopen()
+	checkDebt(derived, selectedID+batchSize+1)
+	empty := func(func(search.DiskDocument, error) bool) {}
+	if err := search.BuildDiskBase(ctx, derived, selectedID+1, original.Source, empty, config.analyzer); !errors.Is(err, search.ErrDiskIndex) {
+		t.Fatalf("reopened sidecar reused a compacted ID: %v", err)
+	}
 	oldGraph, err := runtime.GraphStore().Read()
 	if err != nil {
 		t.Fatal(err)
@@ -972,10 +994,12 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 		t.Fatal(err)
 	}
 	defer oldDerived.Close()
-	if err := worker.refreshWithin(ctx, ctx); err != nil {
-		t.Fatal(err)
+	for _, next := range []uint64{selectedID + 2*batchSize + 1, abandoned[0], abandoned[1], 0} {
+		if err := worker.refreshWithin(ctx, ctx); err != nil {
+			t.Fatal(err)
+		}
+		checkDebt(derived, next)
 	}
-	checkDebt(derived, 0)
 	if err := worker.refreshWithin(ctx, ctx); err != nil {
 		t.Fatal(err)
 	}
