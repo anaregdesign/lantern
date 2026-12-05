@@ -1733,6 +1733,7 @@ func TestNativeTarpPhysicalENOSPC(t *testing.T) {
 		run  func(*testing.T, physicalENOSPCVolume, string)
 	}{
 		{"StartupExpiry", testPhysicalENOSPCStartupExpiry},
+		{"ReceiptClockHighWater", testPhysicalENOSPCReceiptClockHighWater},
 		{"RetainedPeerOriginal", testPhysicalENOSPCRetainedPeerOriginal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1937,6 +1938,147 @@ func testPhysicalENOSPCStartupExpiry(t *testing.T, volume physicalENOSPCVolume, 
 	t.Cleanup(func() { _ = ready.Close() })
 	if !selected(db, false) || ready.Executor().LocalSeq(node) != 1 {
 		t.Fatal("startup did not settle the complete expiry page and preserve the previous Origin")
+	}
+}
+
+func testPhysicalENOSPCReceiptClockHighWater(t *testing.T, volume physicalENOSPCVolume, workspace string) {
+	ctx, dir := t.Context(), filepath.Join(workspace, "receipt")
+	cfg := durableRuntimeTestConfig(dir)
+	cfg.NamespaceFormat = keyspace.Version
+	cfg.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	open := func(fresh bool) (*graphstore.DB, *graphcache.GraphCache[string, *pb.Vertex], TarpGraphStager) {
+		t.Helper()
+		openDB := graphstore.OpenExisting
+		if fresh {
+			openDB = graphstore.Open
+		}
+		db, err := openDB(ctx, dir, cfg.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+		if err := cfg.ConfigureGraph(graph); err != nil {
+			t.Fatal(err)
+		}
+		stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, graph, stage
+	}
+	receiptCut := func(db *graphstore.DB) (tarpReceiptCut, []byte) {
+		t.Helper()
+		var cut tarpReceiptCut
+		var original []byte
+		err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			cut, err = readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			for row, err := range view.Snapshot.ScanPrefix(ctx, tarpServiceKey(view.Generation, tarpReceiptRow)) {
+				if err != nil {
+					return err
+				}
+				if original != nil {
+					return errors.New("unexpected second receipt row")
+				}
+				original = bytes.Clone(row.Value)
+			}
+			if original == nil {
+				return errors.New("missing selected receipt row")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cut, original
+	}
+
+	db, graph, stage := open(true)
+	seed, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = seed.Close() })
+	executor, replica := seed.Executor().WithTombstoneTTL(time.Hour), seed.Replication()
+	if err := seed.CertifyInstallation(executor, replica); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.CertifyReceiptBackup(executor, replica); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.ActivatePublicReceipts(executor, replica); err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.PutVerticesRequest{
+		Vertices:       []*pb.Vertex{{Key: "receipt-clock", Value: &pb.Vertex_String_{String_: "original"}}},
+		IfAbsent:       true,
+		ReceiptContext: publicReceiptContext(t, seed, 0x62, 1),
+	}
+	response, err := executor.Public().PutVertices(ctx, request)
+	if err != nil || len(response.GetOutcomes()) != 1 || response.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("seed receipt: %v/%v", response, err)
+	}
+	originalCut, original := receiptCut(db)
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Now = time.UnixMilli(originalCut.highWater + 30_000)
+	db, graph, stage = open(false)
+	policy := clearReceiptClockHighWater(cfg.Receipt)
+	validator, err := mutationreceipt.New(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Establish the real process-owned Origin recovery image before filling
+	// the volume, so this case reaches the later mandatory clock write.
+	preflight, err := newTarpServingRuntime(ctx, graph, db, cfg.Log, stage, cfg.NamespaceFormat, &policy, validator.PolicyFingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = preflight.Close() })
+	startup := cfg.Receipt
+	startup.ClockHighWater = cfg.Now
+	revision := db.CommittedRevision()
+	release := volume.exhaust(t, workspace)
+	store, err := mutationreceipt.NewExternalAdmissionStore(startup, preflight.tarp.advanceReceiptClock)
+	if store != nil {
+		t.Fatal("the startup Receipt store was returned before publishing its clock")
+	}
+	failure := requirePhysicalCapacityFailure(t, err)
+	if failure.Outcome == tarp.NotApplied && db.CommittedRevision() != revision {
+		t.Fatal("definite Receipt clock refusal changed the selected revision")
+	}
+	release()
+	if err := preflight.Close(); err != nil && !errors.Is(err, tarp.ErrNoSpace) {
+		t.Fatal(err)
+	}
+
+	db, graph, stage = open(false)
+	reopened, reopenedOriginal := receiptCut(db)
+	if !bytes.Equal(reopenedOriginal, original) ||
+		failure.Outcome == tarp.NotApplied && reopened.highWater != originalCut.highWater ||
+		failure.Outcome == tarp.Committed && reopened.highWater != cfg.Now.UnixMilli() {
+		t.Fatalf("reopen contradicted Receipt clock outcome %s", failure.Outcome)
+	}
+	ready, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ready.Close() })
+	expected := originalCut
+	expected.highWater = cfg.Now.UnixMilli()
+	selected, settledOriginal := receiptCut(db)
+	if selected != expected || !bytes.Equal(settledOriginal, original) || ready.Executor().LocalSeq(cfg.NodeID) != 1 {
+		t.Fatal("Receipt clock recovery changed the Original ledger or Origin")
 	}
 }
 

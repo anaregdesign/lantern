@@ -394,7 +394,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	}
 	store, err := mutationreceipt.NewExternalAdmissionStore(startup, rt.tarp.advanceReceiptClock)
 	if err != nil {
-		return nil, errors.Join(err, rt.log.Close())
+		return nil, errors.Join(fmt.Errorf("publish startup receipt clock: %w", err), rt.log.Close())
 	}
 	ms := store.Stats().HighWaterMillis
 	if err = rt.clock.RestoreFloor(hlc.Timestamp{WallNs: ms * int64(time.Millisecond), NodeID: db.NodeID()}); err != nil {
