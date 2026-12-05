@@ -419,9 +419,13 @@ workspace with the verified change checkpoint and overlay. The term cache
 (including misses), clause plan, dictionary rows and expansion scratch join
 the same live accounting before posting cursors, authorized positions and
 ranked output. Ended scratch is not counted in later quotes; the request
-settles the one high-water reservation after ranking and projection. This
-does not cover changed-document analysis, refresh, or overlapping index
-generations.
+settles the one high-water reservation after ranking and projection.
+Foreground changed-document projection, analysis and preparation reserve
+their allocations against that same workspace before allocating. The
+prepared position backing transfers to the overlay without a second copy;
+temporary backing is released from the live quote when it is no longer
+needed. Background refresh and rebuild, including overlapping old and new
+index generations, are not covered by this admission.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
