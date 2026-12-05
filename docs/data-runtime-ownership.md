@@ -606,9 +606,14 @@ and each D4 deadline completion marker and revision before reading their
 DATA. It also checks the empty incoming-Edge and Source-order markers and
 exact incoming pair rows, and the 16-byte topology totals and degrees.
 Topology verification matches ordered degree keys before reading their
-values directly from DATA. Width-valid rows still need the same content
-proof on the pinned cut. These bounds do not cover reconstructed Graph keys,
-other Source and generation probes, or Tarp's verification during open.
+values directly from DATA. Causal point and deadline preimage reads check
+the fixed D3/D4 payload width, empty deadline companions and the 24-byte
+Edge floor census. Ordered deadline verification and minimum scans read
+admitted DATA on the pinned cut. Only replay scratch floor rows can use an
+empty deletion mask; a projected deadline always needs its full primary.
+Width-valid rows still need the same content proof. These bounds do not
+cover reconstructed Graph keys, other Source and generation probes, or
+Tarp's verification during open.
 
 Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Variable row keys and encoded values

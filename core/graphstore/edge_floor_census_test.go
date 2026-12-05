@@ -116,7 +116,7 @@ func TestEdgeFloorCensusTracksIndependentD3AndD4Writers(t *testing.T) {
 }
 
 func TestCertifiedEdgeFloorCensusRefusesMissingOrCorruptRow(t *testing.T) {
-	for _, name := range []string{"missing", "invalid revision", "invalid count", "changed barrier count"} {
+	for _, name := range []string{"missing", "invalid width", "invalid revision", "invalid count", "changed barrier count"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -140,6 +140,8 @@ func TestCertifiedEdgeFloorCensusRefusesMissingOrCorruptRow(t *testing.T) {
 			switch name {
 			case "missing":
 				err = db.raw.Delete(key)
+			case "invalid width":
+				err = db.raw.Put(key, make([]byte, 64<<10))
 			case "invalid revision":
 				err = db.raw.Put(key, make([]byte, 24))
 			case "invalid count":
@@ -155,6 +157,14 @@ func TestCertifiedEdgeFloorCensusRefusesMissingOrCorruptRow(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := db.WithReadView(func(view *ReadView) error {
+				if name == "invalid width" {
+					before := db.raw.Stats().ValueCache
+					_, err := readEdgeFloorCensus(ctx, view.Snapshot, view.Generation, edge.revision)
+					after := db.raw.Stats().ValueCache
+					if !errors.Is(err, ErrInvalidRow) || after.Hits != before.Hits || after.Misses != before.Misses {
+						t.Errorf("wrong-width census reached DATA: before=%+v after=%+v err=%v", before, after, err)
+					}
+				}
 				if name == "changed barrier count" {
 					if found, err := view.EdgeTombstoneWitness(ctx); err != nil || found == edge {
 						t.Fatalf("changed census still matches the admitted witness: %+v/%v", found, err)

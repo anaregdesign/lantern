@@ -8,6 +8,13 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func checkReplayFloorWidth(width int64) error {
+	if width == 0 { // Scratch can encode a deletion mask.
+		return nil
+	}
+	return checkFloorWidth(width)
+}
+
 // Merge one immutable floor family with explicit scratch replacements and
 // deletion masks, holding just one entry from each ordered stream.
 func (r *Rows[K, V]) visitReplayFloors(ctx context.Context, original *ReadView, edited *tarp.Snapshot,
@@ -15,7 +22,7 @@ func (r *Rows[K, V]) visitReplayFloors(ctx context.Context, original *ReadView, 
 ) error {
 	base := deadlineRowPrefix(original.Generation, byte(kind))
 	scratch := deadlineRowPrefix(scratchID, byte(kind))
-	next, stop := iter.Pull2(edited.ScanPrefix(ctx, scratch))
+	next, stop := iter.Pull2(scanCausalRows(ctx, edited, edited.KeysPrefix(ctx, scratch), checkReplayFloorWidth))
 	defer stop()
 	edit, editErr, more := next()
 	visit := func(row tarp.Entry) error {
@@ -32,7 +39,7 @@ func (r *Rows[K, V]) visitReplayFloors(ctx context.Context, original *ReadView, 
 		}
 		return emit(FloorEntry[K]{Key: key, Floor: floor})
 	}
-	for row, err := range original.Snapshot.ScanPrefix(ctx, base) {
+	for row, err := range scanFloorRows(ctx, original.Snapshot, base) {
 		if err != nil {
 			return err
 		}
@@ -60,9 +67,6 @@ func (r *Rows[K, V]) visitReplayFloors(ctx context.Context, original *ReadView, 
 			}
 		}
 		if !masked {
-			if len(row.Value) == 0 {
-				return ErrInvalidRow
-			}
 			if err := visit(row); err != nil {
 				return err
 			}

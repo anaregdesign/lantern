@@ -62,6 +62,22 @@ func TestVertexTombstoneReplayOwnsScratchAcrossCandidateRefusal(t *testing.T) {
 	if got, err := replay.OldestTombstone(ctx); err != nil || !got.Equal(b.Expiration) {
 		t.Fatalf("scratch oldest = %v/%v, want %v", got, err, b.Expiration)
 	}
+	mask, err := rows.floorKey(replay.id, key("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.raw.Put(mask, make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := replay.OldestTombstone(ctx); !errors.Is(err, ErrInvalidRow) || !got.IsZero() {
+		t.Fatalf("wrong-width mask authorized a replay minimum: %v/%v", got, err)
+	}
+	if err := db.raw.Put(mask, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := replay.OldestTombstone(ctx); err != nil || !got.Equal(b.Expiration) {
+		t.Fatalf("restored empty mask changed the replay minimum: %v/%v", got, err)
+	}
 	check := func() {
 		t.Helper()
 		var keys []string

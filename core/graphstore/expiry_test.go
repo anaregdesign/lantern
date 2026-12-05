@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -135,45 +134,14 @@ func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
 	}
 
 	// A DATA read of the over-budget successor would fail its record checksum.
-	files, err := filepath.Glob(filepath.Join(directory, "DATA-*"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var data *os.File
-	var offset int64
-	for _, path := range files {
-		buf, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pos := bytes.Index(buf, secondValue); pos >= 0 {
-			if data != nil || bytes.Contains(buf[pos+len(secondValue):], secondValue) {
-				t.Fatal("successor value is not unique in DATA")
-			}
-			data, err = os.OpenFile(path, os.O_WRONLY, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = data.Close() })
-			offset = int64(pos + len(secondValue) - 1)
-		}
-	}
-	if data == nil {
-		t.Fatal("successor value not found in DATA")
-	}
-	last := secondValue[len(secondValue)-1]
-	if _, err := data.WriteAt([]byte{last ^ 1}, offset); err != nil {
-		t.Fatal(err)
-	}
+	restore := corruptDATAValue(t, directory, secondValue)
 	before := db.CommittedRevision()
 	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, ExpiryCursor{})
 	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.next.after, firstKey) ||
 		plan.Next().after != nil || db.CommittedRevision() != before {
 		t.Fatalf("discovery read past its admitted page: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
 	}
-	if _, err := data.WriteAt([]byte{last}, offset); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	cursor, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan)
 	if err != nil || len(effects.Vertices) != 1 || effects.Vertices[0].Key != first {
 		t.Fatalf("commit first page: %d effects, %v", len(effects.Vertices), err)

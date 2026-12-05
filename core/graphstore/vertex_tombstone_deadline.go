@@ -2,7 +2,6 @@ package graphstore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -79,15 +78,8 @@ func (r *Rows[K, V]) CertifiedVertexTombstone(ctx context.Context, cut Generatio
 	if err != nil {
 		return Floor{}, true, err
 	}
-	value, err := cut.snapshot.GetContext(ctx, primary)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return Floor{}, true, nil
-	}
-	if err != nil {
-		return Floor{}, true, err
-	}
-	floor, err := decodeFloor(VertexTombstone, value)
-	if err != nil {
+	floor, found, err := readFloor(ctx, cut.snapshot, primary, VertexTombstone)
+	if err != nil || !found {
 		return Floor{}, true, err
 	}
 	if err := tombstoneDeadlineIndexes[vertexDeadlineIndex].checkCompanion(ctx, cut.snapshot, cut.generation, primary, floor.Expiration); err != nil {

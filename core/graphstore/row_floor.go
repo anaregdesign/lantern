@@ -40,9 +40,16 @@ func validateFloor(kind FloorKind, f Floor) error {
 	return nil
 }
 
+func checkFloorWidth(width int64) error {
+	if width != rowcodec.MetadataSize {
+		return fmt.Errorf("%w: invalid causal row size", ErrInvalidRow)
+	}
+	return nil
+}
+
 func decodeFloor(kind FloorKind, data []byte) (Floor, error) {
-	if len(data) != rowcodec.MetadataSize {
-		return Floor{}, fmt.Errorf("%w: invalid causal row size", ErrInvalidRow)
+	if err := checkFloorWidth(int64(len(data))); err != nil {
+		return Floor{}, err
 	}
 	expiry, ts, err := rowcodec.ParseMetadata(data)
 	if err != nil {
@@ -53,11 +60,41 @@ func decodeFloor(kind FloorKind, data []byte) (Floor, error) {
 }
 
 func (r *Rows[K, V]) GetFloor(snap *tarp.Snapshot, gen uint64, k FloorKey[K]) (Floor, bool, error) {
+	return r.getFloor(context.Background(), snap, gen, k)
+}
+
+func (r *Rows[K, V]) getFloor(ctx context.Context, snap *tarp.Snapshot, gen uint64, k FloorKey[K]) (Floor, bool, error) {
 	key, err := r.floorKey(gen, k)
 	if err != nil {
 		return Floor{}, false, err
 	}
-	return rowcodec.Read(snap, key, func(data []byte) (Floor, error) { return decodeFloor(k.Kind, data) })
+	return readFloor(ctx, snap, key, k.Kind)
+}
+
+func readFloor(ctx context.Context, snap *tarp.Snapshot, key []byte, kind FloorKind) (Floor, bool, error) {
+	return rowcodec.ReadSized(ctx, snap, key, func(data []byte) (Floor, error) {
+		return decodeFloor(kind, data)
+	}, nil, checkFloorWidth)
+}
+
+func scanFloorRows(ctx context.Context, snap *tarp.Snapshot, prefix []byte) iter.Seq2[tarp.Entry, error] {
+	return scanCausalRows(ctx, snap, snap.KeysPrefix(ctx, prefix), checkFloorWidth)
+}
+
+// Keep the full scan's DATA verification without loading wrong-width values.
+func scanCausalRows(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], checkWidth func(int64) error) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		for key, err := range keys {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			value, err := snap.GetDataWithAdmission(ctx, key, checkWidth)
+			if !yield(tarp.Entry{Key: key, Value: value}, err) || err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (r *Rows[K, V]) PutFloor(b Writer, gen uint64, k FloorKey[K], f Floor) error {
@@ -141,8 +178,7 @@ func (r *Rows[K, V]) FloorsOfKind(ctx context.Context, snap *tarp.Snapshot, gen 
 			yield(FloorEntry[K]{}, err)
 			return
 		}
-		lo, hi := tarp.PrefixRange(p)
-		for row, err := range snap.ScanRange(ctx, lo, hi) {
+		for row, err := range scanFloorRows(ctx, snap, p) {
 			if err != nil {
 				yield(FloorEntry[K]{}, err)
 				return

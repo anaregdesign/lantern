@@ -2,7 +2,6 @@ package graphstore
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -46,15 +45,8 @@ func (r *Rows[K, V]) CertifiedContributionTombstone(ctx context.Context, cut Gen
 	if err != nil {
 		return Floor{}, err
 	}
-	value, err := cut.snapshot.GetContext(ctx, primary)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return Floor{}, nil
-	}
-	if err != nil {
-		return Floor{}, err
-	}
-	floor, err := decodeFloor(ContributionTombstone, value)
-	if err != nil {
+	floor, found, err := readFloor(ctx, cut.snapshot, primary, ContributionTombstone)
+	if err != nil || !found {
 		return Floor{}, err
 	}
 	err = index.checkCompanion(ctx, cut.snapshot, cut.generation, primary, floor.Expiration)
