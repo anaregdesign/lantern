@@ -31,6 +31,14 @@ Expiry and compaction use the physical store, with [expiry discovery and writer-
 
 A Snapshot with the same authenticated Origin count and root can reuse the certified independent image if the selected prior cut still matches at publication. The owner retains the image and its existing bounded delta through the selector and old-reader pins. A different frontier follows the independent image build path.
 
+The fixed 155-byte Relay manifest is admitted against the indexed width on
+startup, writer, Snapshot selection and pinned Origin cuts before reading
+DATA. Origin point proofs likewise admit 98-byte forks and 36-byte leaves;
+an unexpected primary invalidates nonmembership without reading its DATA.
+Namespace, the acknowledged root and the authenticated row contents are still
+verified on the same cut. These bounds do not cover ordered Origin input
+scans, recovery images or Tarp internals.
+
 Certified serving cuts keep settled Contribution D4 HLCs and deadlines in Tarp. GraphCache keeps the exact applied count, logical bytes and minimum deadline as scalars. An indexed overlay covers only unpublished edits, and each acknowledged publication releases exact matches from that overlay. The writer verifies the primary row on its current cut and co-publishes the matching ordered deadline row. Startup and normalized native Snapshot recovery stream the floor census. Edge-floor-only Snapshot replay on a certified GraphOnly cut also streams inherited Contribution D4 from the selected cut and keeps its sparse accounting through refusal. An already-pinned view keeps its own floor records. Standalone GraphStore cuts without a certified index use the primary-row expiry scan.
 
 An Edge D4 floor has a certified ordered deadline row. Stored admission reads D3 and D4 on the same cut as the bucket HLC. Expiry revalidates the exact header and floors before committing. Certified namespaced GraphOnly serving and selected replay derive their Edge causal census from ordered durable rows. Detached restoration without the ordered proof can retain the compatibility floor projection.

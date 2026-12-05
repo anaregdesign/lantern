@@ -212,6 +212,84 @@ func TestTarpOriginProofRejectsSubstitutedPrimaryAndInvalidFork(t *testing.T) {
 	}
 }
 
+func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
+	for _, mode := range []string{"wide fork", "wide primary", "unproved primary"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+			local, other, absent := rt.NodeID(), hlc.NodeID{0x80}, hlc.NodeID{0x40}
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "local"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ApplyMutation(ctx, observationMutation(other, 1)); err != nil {
+				t.Fatal(err)
+			}
+			pinned, err := s.pinPublishedOrigins(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pinned.close)
+			cut, err := pinned.manifest(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var key, original, malformed []byte
+			requested, admittedReads := local, uint64(1)
+			switch mode {
+			case "wide fork":
+				key, malformed = tarpOriginForkKey(pinned.view.Generation, cut.originProof), make([]byte, 1<<20)
+				admittedReads = 0
+			case "wide primary":
+				key, malformed = tarpOriginKey(pinned.view.Generation, local), make([]byte, 1<<20)
+			case "unproved primary":
+				requested = absent
+				key, malformed = tarpOriginKey(pinned.view.Generation, absent), encodeTarpOrigin(1, hlc.Timestamp{WallNs: 5, NodeID: absent})
+			}
+			if err := rt.GraphStore().UpdateRows(ctx, func(_ uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				var err error
+				if mode != "unproved primary" {
+					original, err = snap.Get(key)
+				}
+				w.Put(key, malformed)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				before := rt.GraphStore().StorageObservation().Engine.ValueCache
+				_, err := readTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.originProof, requested, nil)
+				after := rt.GraphStore().StorageObservation().Engine.ValueCache
+				if got := after.Hits + after.Misses - before.Hits - before.Misses; got != admittedReads ||
+					!errors.Is(err, errInvalidTarpOriginProof) {
+					t.Fatalf("malformed %s performed %d value reads, want %d: %v", mode, got, admittedReads, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				if original == nil {
+					w.Delete(key)
+				} else {
+					w.Put(key, original)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.CommittedOriginSequence(ctx, local); err != nil || got != 1 {
+				t.Fatalf("corrected Origin = %d/%v", got, err)
+			}
+			if got, err := pinned.origin(ctx, local); err != nil || got.seq != 1 {
+				t.Fatalf("prior pinned Origin = %+v/%v", got, err)
+			}
+			if got, err := s.CommittedOriginSequence(ctx, absent); err != nil || got != 0 {
+				t.Fatalf("corrected nonmembership = %d/%v", got, err)
+			}
+		})
+	}
+}
+
 func TestTarpOriginProofRequiresTheAcknowledgedRoot(t *testing.T) {
 	ctx := t.Context()
 	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)

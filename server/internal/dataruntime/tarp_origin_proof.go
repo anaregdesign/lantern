@@ -18,6 +18,7 @@ const (
 	tarpOriginProofFork   byte  = 27
 	tarpOriginBits        uint8 = 8 * uint8(len(hlc.NodeID{}))
 	tarpOriginProofRefLen       = 1 + len(hlc.NodeID{}) + sha256.Size
+	tarpOriginForkBytes         = 2 * tarpOriginProofRefLen
 )
 
 var errInvalidTarpOriginProof = errors.New("invalid Tarp Origin proof")
@@ -76,7 +77,7 @@ func tarpOriginSharedBits(a, b hlc.NodeID) uint8 {
 func tarpOriginBit(id hlc.NodeID, index uint8) uint8 { return (id[index/8] >> (7 - index%8)) & 1 }
 
 func tarpOriginLeaf(id hlc.NodeID, raw []byte) tarpOriginProofRef {
-	var body [1 + len(id) + 36]byte
+	var body [1 + len(id) + tarpOriginValueBytes]byte
 	body[0] = 0
 	copy(body[1:], id[:])
 	copy(body[1+len(id):], raw)
@@ -89,7 +90,7 @@ type tarpOriginFork struct {
 }
 
 func (n tarpOriginFork) bytes() []byte {
-	raw := make([]byte, 0, len(n.children)*tarpOriginProofRefLen)
+	raw := make([]byte, 0, tarpOriginForkBytes)
 	for _, child := range n.children {
 		raw = child.appendTo(raw)
 	}
@@ -97,7 +98,7 @@ func (n tarpOriginFork) bytes() []byte {
 }
 
 func tarpOriginForkDigest(ref tarpOriginProofRef, raw []byte) [sha256.Size]byte {
-	var body [2 + len(hlc.NodeID{}) + 2*tarpOriginProofRefLen]byte
+	var body [2 + len(hlc.NodeID{}) + tarpOriginForkBytes]byte
 	body[0], body[1] = 1, ref.bits
 	copy(body[2:], ref.prefix[:])
 	copy(body[2+len(ref.prefix):], raw)
@@ -119,8 +120,13 @@ func tarpOriginForkKey(gen uint64, ref tarpOriginProofRef) []byte {
 }
 
 func readTarpOriginFork(ctx context.Context, snap *tarp.Snapshot, gen uint64, ref tarpOriginProofRef) (tarpOriginFork, error) {
-	raw, err := snap.GetContext(ctx, tarpOriginForkKey(gen, ref))
-	if errors.Is(err, tarp.ErrNotFound) || err == nil && (len(raw) != 2*tarpOriginProofRefLen || tarpOriginForkDigest(ref, raw) != ref.digest) {
+	raw, err := snap.GetContextWithAdmission(ctx, tarpOriginForkKey(gen, ref), func(width int64) error {
+		if width != int64(tarpOriginForkBytes) {
+			return errInvalidTarpOriginProof
+		}
+		return nil
+	})
+	if errors.Is(err, tarp.ErrNotFound) || err == nil && tarpOriginForkDigest(ref, raw) != ref.digest {
 		return tarpOriginFork{}, errInvalidTarpOriginProof
 	}
 	if err != nil {
@@ -171,11 +177,16 @@ func readTarpOriginProof(
 		path.terminal = terminal
 	}
 	found := terminal.bits == tarpOriginBits && terminal.prefix == id
-	raw, err := snap.GetContext(ctx, tarpOriginKey(gen, id))
+	raw, err := snap.GetContextWithAdmission(ctx, tarpOriginKey(gen, id), func(width int64) error {
+		if !found || width != int64(tarpOriginValueBytes) {
+			return errInvalidTarpOriginProof
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) && !found {
 		return OriginState{}, nil
 	}
-	if errors.Is(err, tarp.ErrNotFound) || err == nil && (!found || len(raw) != 36 || tarpOriginLeaf(id, raw) != terminal) {
+	if errors.Is(err, tarp.ErrNotFound) || err == nil && tarpOriginLeaf(id, raw) != terminal {
 		return OriginState{}, errInvalidTarpOriginProof
 	}
 	if err != nil {

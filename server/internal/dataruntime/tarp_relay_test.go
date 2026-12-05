@@ -15,6 +15,102 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestTarpRelayManifestAdmitsIndexedWidth(t *testing.T) {
+	ctx := t.Context()
+	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
+	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "selected"}}); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := rt.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prior.Close() })
+	pinned := s.publishedOriginsOn(prior)
+	want, err := pinned.manifest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := want.encode(rt.tarp.namespace)
+	write := func(raw []byte) {
+		t.Helper()
+		if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b graphstore.Writer) error {
+			b.Put(tarpServiceKey(gen, tarpRelayManifest), raw)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cacheReads := func() uint64 {
+		cache := rt.GraphStore().StorageObservation().Engine.ValueCache
+		return cache.Hits + cache.Misses
+	}
+	for _, malformed := range [][]byte{good[:len(good)-1], make([]byte, 1<<20)} {
+		write(malformed)
+		target, err := rt.GraphStore().BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		view, err := rt.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = view.Close() })
+		start := cacheReads()
+		if _, err := rt.tarp.readCut(view.Snapshot, view.Generation); !errors.Is(err, errInvalidTarpRelayManifestWidth) {
+			t.Errorf("malformed %d-byte relay manifest: %v", len(malformed), err)
+		}
+		if _, err := s.publishedOriginsOn(view).manifest(ctx); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("malformed %d-byte Origin cut: %v", len(malformed), err)
+		}
+		if got := cacheReads() - start; got != 0 {
+			t.Errorf("relay and Origin borrowers performed %d value reads for a %d-byte manifest", got, len(malformed))
+		}
+		start = cacheReads()
+		if _, err := rt.tarp.inspectSnapshotGraph(ctx, target, false, nil, nil); !errors.Is(err, errInvalidTarpRelayManifestWidth) {
+			t.Errorf("Snapshot inspection of malformed %d-byte manifest: %v", len(malformed), err)
+		}
+		if got := cacheReads() - start; got != 1 { // ReadView reads the GraphStore manifest, not the relay manifest.
+			t.Errorf("Snapshot inspection performed %d value reads for a %d-byte relay manifest", got, len(malformed))
+		}
+		target.Abort()
+		if err := view.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	badBinding := append([]byte(nil), good...)
+	badBinding[5] ^= 1
+	write(badBinding)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		start := cacheReads()
+		if _, err := s.publishedOriginsOn(view).manifest(ctx); connect.CodeOf(err) != connect.CodeDataLoss ||
+			cacheReads()-start != 1 {
+			t.Fatalf("width-correct manifest skipped binding verification: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	write(good)
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		if got, err := s.publishedOriginsOn(view).manifest(ctx); err != nil || got != want {
+			t.Fatalf("corrected relay cut = %+v/%v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := pinned.manifest(ctx); err != nil || got != want {
+		t.Fatalf("prior relay pin changed: %+v/%v", got, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := pinned.manifest(canceled); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("canceled pinned manifest read: %v", err)
+	}
+}
+
 func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 	ctx := t.Context()
 	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)

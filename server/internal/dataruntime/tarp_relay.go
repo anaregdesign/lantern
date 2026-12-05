@@ -29,7 +29,13 @@ const (
 	tarpRelayManifest byte = 1
 	tarpRelayEntry    byte = 2
 	tarpRelayOrigin   byte = 3
+
+	tarpRelayReceiptOffset = 105 + tarpOriginProofRefLen
+	tarpRelayManifestBytes = tarpRelayReceiptOffset + 1
+	tarpOriginValueBytes   = 8 + 12 + len(hlc.NodeID{})
 )
+
+var errInvalidTarpRelayManifestWidth = errors.New("invalid Tarp relay manifest width")
 
 // The log mutex serializes Write and publication. Keep no additional copy of
 // the graph, receipt outcomes, or relay payloads in this owner.
@@ -148,19 +154,32 @@ func readTarpRelayCut(snap *tarp.Snapshot, gen uint64, namespace string, node hl
 }
 
 func readTarpRelayCutContext(ctx context.Context, snap *tarp.Snapshot, gen uint64, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
-	raw, err := snap.GetContext(ctx, tarpServiceKey(gen, tarpRelayManifest))
+	raw, err := readTarpRelayManifest(ctx, snap, gen)
 	if err != nil {
 		return tarpRelayCut{}, err
 	}
 	return decodeTarpRelayCut(raw, namespace, node)
 }
 
+func readTarpRelayManifest(ctx context.Context, snap *tarp.Snapshot, gen uint64) ([]byte, error) {
+	return snap.GetContextWithAdmission(ctx, tarpServiceKey(gen, tarpRelayManifest), admitTarpRelayManifest)
+}
+
+func admitTarpRelayManifest(width int64) error {
+	if width != int64(tarpRelayManifestBytes) {
+		return errInvalidTarpRelayManifestWidth
+	}
+	return nil
+}
+
 func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRelayCut, error) {
 	var cut tarpRelayCut
 	var err error
-	const receiptOffset = 105 + tarpOriginProofRefLen
+	if err := admitTarpRelayManifest(int64(len(raw))); err != nil {
+		return cut, err
+	}
 	binding := sha256.Sum256([]byte(namespace))
-	if len(raw) != receiptOffset+1 || raw[receiptOffset] > 1 || string(raw[:5]) != "LNRR2" || !bytes.Equal(raw[5:37], binding[:]) {
+	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR2" || !bytes.Equal(raw[5:37], binding[:]) {
 		return cut, errors.New("invalid Tarp relay manifest or namespace binding")
 	}
 	cut.first = binary.BigEndian.Uint64(raw[37:])
@@ -168,11 +187,11 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 	cut.origins = binary.BigEndian.Uint64(raw[53:])
 	cut.floor, err = decodeTarpClock(raw[61:73], node)
 	copy(cut.digest[:], raw[73:105])
-	cut.receipts = raw[receiptOffset] != 0
+	cut.receipts = raw[tarpRelayReceiptOffset] != 0
 	if err != nil || cut.first == 0 || cut.first-1 > cut.last || (cut.last == 0 && (cut.origins != 0 || cut.floor.WallNs != 0 || cut.digest != ([32]byte{}))) {
 		return cut, errors.New("invalid Tarp relay cut")
 	}
-	cut.originProof, err = decodeTarpOriginProofRef(raw[105:receiptOffset])
+	cut.originProof, err = decodeTarpOriginProofRef(raw[105:tarpRelayReceiptOffset])
 	if err != nil || (cut.origins == 0) != cut.originProof.empty() {
 		return tarpRelayCut{}, errInvalidTarpOriginProof
 	}
@@ -180,7 +199,7 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 }
 
 func readTarpOrigin(raw []byte, id hlc.NodeID) (OriginState, error) {
-	if len(raw) != 36 || binary.BigEndian.Uint64(raw) == 0 || id == (hlc.NodeID{}) {
+	if len(raw) != tarpOriginValueBytes || binary.BigEndian.Uint64(raw) == 0 || id == (hlc.NodeID{}) {
 		return OriginState{}, errors.New("invalid persisted origin position")
 	}
 	ts, err := decodeTarpClock(raw[8:20], hlc.NodeID(raw[20:]))

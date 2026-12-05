@@ -143,6 +143,11 @@ func (v GenerationRows) ServiceRecord(family byte) ([]byte, error) {
 	return v.snapshot.Get(append(ServicePrefix(v.generation), family))
 }
 
+// ServiceRecordWithAdmission checks the indexed width before reading DATA from this cut.
+func (v GenerationRows) ServiceRecordWithAdmission(ctx context.Context, family byte, admit func(int64) error) ([]byte, error) {
+	return v.snapshot.GetContextWithAdmission(ctx, append(ServicePrefix(v.generation), family), admit)
+}
+
 // EmptyGraph proves this cut has no graph state to merge. Only the normal
 // empty-index markers and zero topology totals may be present. Physical
 // expiry watermarks and causal floors prevent replacement, even if no

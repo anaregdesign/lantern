@@ -359,9 +359,12 @@ func (cut tarpPublishedOriginCut) close() {
 
 func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, error) {
 	view := cut.view
-	raw, err := view.Snapshot.GetContext(ctx, tarpServiceKey(view.Generation, tarpRelayManifest))
+	raw, err := readTarpRelayManifest(ctx, view.Snapshot, view.Generation)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("missing Tarp relay manifest"))
+	}
+	if errors.Is(err, errInvalidTarpRelayManifestWidth) {
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, err)
 	}
 	if err != nil {
 		return tarpRelayCut{}, graphReadError(err)
