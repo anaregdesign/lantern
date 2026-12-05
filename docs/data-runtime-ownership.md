@@ -180,6 +180,13 @@ revision can still select Origin and Relay without reading or writing
 endpoint rows. A refused relay write leaves the peer delivery unapplied
 and does not acquire a second repair owner.
 
+On a certified namespaced GraphOnly cut, an implicit Add can also stage
+an existing committed duplicate, alone or in a mixed batch, while an
+unrelated Original awaits repair. The complete pending-owner census must
+exclude both endpoints of every requested Edge. The selected planner
+keeps the exact rejected and accepted positions together; definite
+refusal rolls back the fresh stage rather than retaining another Original.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first

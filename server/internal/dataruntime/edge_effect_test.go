@@ -7310,6 +7310,180 @@ func TestGraphOnlyStalePeerAppendDoesNotTakeRepairOwnership(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyDisjointAppendStagesCommittedDuplicate(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		local, mixed, originalFirst bool
+	}{
+		{name: "local mixed cold buckets", local: true, mixed: true},
+		{name: "peer mixed cold buckets, Original first", mixed: true, originalFirst: true},
+		{name: "peer duplicate only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, s := openNamespacedStoredPrefixRuntime(t, dir)
+			id, added := graphcache.ContribID{9}, graphcache.ContribID{10}
+			if _, err := s.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+				{Tail: "older", Head: "older", Weight: 2},
+				{Tail: "target", Head: "target", Weight: 2},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: "duplicate", Head: "duplicate", Weight: 5}, ContribId: id[:],
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = openNamespacedStoredPrefixRuntime(t, dir)
+			pair := func(key string) graphstore.EdgeKey[string] {
+				return graphstore.EdgeKey[string]{Tail: "data:" + key, Head: "data:" + key}
+			}
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse disjoint Add")}
+			original := holdPeerProtectedAddForTest(t, rt, s, pair("older"), true, refusal)
+			owner, peer := hlc.NodeID(original.GetOrigin()), hlc.NodeID{3}
+			held := s.provedPeerGraphOwner(owner)
+			originalRecord := pendingEdgeRelayRecord(t, s, owner)
+			resident := rt.graph.ResidentEdgeCount()
+			physical := &pb.AddEdgesRequest{
+				Edges: []*pb.Edge{{Tail: "data:duplicate", Head: "data:duplicate", Weight: 99}}, ContribIds: [][]byte{id[:]},
+			}
+			var accepted []uint32
+			if tc.mixed {
+				physical.Edges = append(physical.Edges, &pb.Edge{Tail: "data:target", Head: "data:target", Weight: 7})
+				physical.ContribIds = append(physical.ContribIds, added[:])
+				accepted = []uint32{1}
+			}
+			request := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, peer),
+				Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: proto.CloneOf(physical)}}}
+			logical := proto.CloneOf(physical)
+			for _, edge := range logical.GetEdges() {
+				edge.Tail, edge.Head = strings.TrimPrefix(edge.Tail, "data:"), strings.TrimPrefix(edge.Head, "data:")
+			}
+			origin := peer
+			if tc.local {
+				origin = rt.NodeID()
+			}
+			apply := func() error {
+				if !tc.local {
+					return s.ApplyMutation(ctx, proto.CloneOf(request))
+				}
+				reply, err := s.Public().AddEdges(ctx, logical)
+				if err == nil && (reply.GetWritten() != 2 || !slices.Equal(reply.GetEffectiveWeights(), []float32{5, 9})) {
+					t.Fatalf("local Add lost its duplicate or accepted outcome: %v", reply)
+				}
+				return err
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			tip, _ := rt.log.LastSeq()
+			before := requireCommittedOriginSequence(t, s, origin)
+			readViews := rt.GraphStore().StorageObservation().GraphReadViews
+			for range 2 {
+				restore := rejectGraphStageAfterRowsForTest(rt, refusal)
+				err := apply()
+				restore()
+				if last, _ := rt.log.LastSeq(); !errors.Is(err, refusal) || last != tip ||
+					rt.GraphStore().CommittedRevision() != old.Revision || s.provedPeerGraphOwner(owner) != held ||
+					s.publicationFaultCount != 1 || s.pendingLocalMutation != nil || rt.graph.ResidentEdgeCount() != resident ||
+					rt.GraphStore().StorageObservation().GraphReadViews != readViews ||
+					requireCommittedOriginSequence(t, s, origin) != before {
+					t.Fatalf("refused disjoint Add changed the cut or acquired applied custody: %v (faults=%d)", err, s.publicationFaultCount)
+				}
+				if !tc.local {
+					pending := s.pendingMutations[peer][1]
+					if pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
+						pending.originProof != nil || !proto.Equal(pending.mutation, request) {
+						t.Fatalf("refusal lost or applied the immutable sender delivery: %+v", pending)
+					}
+				}
+			}
+			originalSeq, requestSeq := tip+2, tip+1
+			if tc.originalFirst {
+				originalSeq, requestSeq = requestSeq, originalSeq
+				if err := s.ApplyMutation(ctx, original); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := apply(); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.local {
+				if err := apply(); err != nil {
+					t.Fatalf("redelivery of selected Add: %v", err)
+				}
+			}
+			if !tc.originalFirst {
+				if s.provedPeerGraphOwner(owner) != held || requireCommittedOriginSequence(t, s, owner) != 0 {
+					t.Fatal("disjoint Add selected another Original")
+				}
+				if err := s.ApplyMutation(ctx, original); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if last, _ := rt.log.LastSeq(); last != tip+2 || s.publicationFaultCount != 0 || s.pendingCount != 0 || s.pendingBytes != 0 {
+				t.Fatal("each Original must select exactly once")
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			duplicate, present, err := rows.GetSource(old.Snapshot, old.Generation, pair("duplicate"), graphstore.SourceID{ContribID: id})
+			if err != nil || !present || duplicate.Weight != 5 {
+				t.Fatalf("old pin lost its committed duplicate Source: %+v/%t/%v", duplicate, present, err)
+			}
+			duplicateHeader, present, err := rows.GetEdge(old.Snapshot, old.Generation, pair("duplicate"))
+			if err != nil || !present {
+				t.Fatalf("old pin lost its duplicate Edge header: %t/%v", present, err)
+			}
+			if _, present, err := rows.GetSource(old.Snapshot, old.Generation, pair("target"), graphstore.SourceID{ContribID: added}); err != nil || present {
+				t.Fatalf("old pin acquired the accepted Source: %t/%v", present, err)
+			}
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = openNamespacedStoredPrefixRuntime(t, dir)
+			entries := mustRetainedPayloads(t, rt.log)
+			if len(entries) < 2 {
+				t.Fatalf("reopened relay has only %d entries", len(entries))
+			}
+			published := entries[len(entries)-2]
+			if tc.originalFirst {
+				published = entries[len(entries)-1]
+			}
+			effect, ok := published.Op.(*graphAddEffectEnvelope)
+			if !ok || published.Seq != requestSeq || !slices.Equal(effect.AcceptedIndexes, accepted) ||
+				!proto.Equal(effect.GraphMutation().GetOp().GetAddEdges(), physical) || !tc.local && !proto.Equal(effect.GraphMutation(), request) ||
+				requireCommittedOriginSequence(t, s, origin) != before+1 || requireCommittedOriginSequence(t, s, owner) != 1 {
+				t.Fatalf("reopened cut lost the exact Add outcomes or Origin: %+v", published)
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, originalSeq, originalRecord)
+				header, present, err := rows.GetEdge(view.Snapshot, view.Generation, pair("duplicate"))
+				if err != nil || !present || header != duplicateHeader {
+					t.Fatalf("duplicate changed its Edge header: %+v/%t/%v", header, present, err)
+				}
+				row, present, err := rows.GetSource(view.Snapshot, view.Generation, pair("duplicate"), graphstore.SourceID{ContribID: id})
+				if err != nil || !present || !row.Equal(duplicate) {
+					t.Fatalf("duplicate changed its committed Source: %+v/%t/%v", row, present, err)
+				}
+				row, present, err = rows.GetSource(view.Snapshot, view.Generation, pair("target"), graphstore.SourceID{ContribID: added})
+				if err != nil || present != tc.mixed || present && (row.Weight != 7 || row.HLC != hlcFromProto(effect.GraphMutation().GetHlc())) {
+					t.Fatalf("accepted Source differs after reopen: %+v/%t/%v", row, present, err)
+				}
+				return view.Rows().VerifyGraphMetadata(ctx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                                 string

@@ -149,6 +149,11 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	switch {
 	case overPending && graphOnly:
 		stage, ordinaryRecovery, err = s.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, ts, admission, endpoints, disjoint)
+		if err == nil && stage == nil && disjoint && rollbackRefusal && !items[0].NoEndpointCreation {
+			// Repair planners can decline batches with settled duplicates.
+			// A disjoint batch can use its selected outcomes directly.
+			stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+		}
 	case overPending && !rollbackRefusal:
 		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
 	default:
