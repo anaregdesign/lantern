@@ -188,11 +188,13 @@ keeps the exact rejected and accepted positions together; definite
 refusal rolls back the fresh stage rather than retaining another Original.
 
 A detached GraphOnly Reset does not block staging an Add to new buckets
-with absent endpoints outside all pending owners' scope. The new-bucket
-planner excludes the detached Reset's endpoints and checks the selected
-Vertex header, attachment absence and floors before the write. A definite
-refusal drops the Add projection and leaves only its sender delivery.
-The Reset retains its Original and both operations can select independently.
+with absent or live selected endpoints outside the detached owner's scope.
+The planner proves Vertex presence, payload identity or paired absence,
+and floors on the selected cut; an omitted live endpoint also requires
+settled incidence. The writer checks those Vertex preimages without
+replacing live values or extending their lifetimes. A definite refusal
+drops the Add projection and leaves only its sender delivery. The Reset
+retains its Original and both operations can select independently.
 
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed

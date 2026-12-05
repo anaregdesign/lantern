@@ -437,12 +437,23 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		checked[key] = struct{}{}
 	}
 	detached := store.hasDetachedReset.Load()
-	var absentEndpoints map[S]storedVertexPhysicalRow
+	var detachedEndpoints map[S]storedVertexPhysicalRow
+	var vertexPreimages map[S]storedVertexBefore
 	if detached {
 		if store.receiptVertexHeaders {
 			return nil
 		}
-		absentEndpoints = make(map[S]storedVertexPhysicalRow, len(endpoints))
+		detachedEndpoints = make(map[S]storedVertexPhysicalRow, len(endpoints))
+		for _, endpoint := range endpoints {
+			detachedEndpoints[endpoint] = storedVertexPhysicalRow{}
+		}
+		if store.detachedResetTouches(func(key S) bool {
+			_, found := detachedEndpoints[key]
+			return found
+		}) {
+			return nil
+		}
+		vertexPreimages = make(map[S]storedVertexBefore, len(endpoints))
 	}
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -452,37 +463,83 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		if err != nil {
 			return store.fence(err)
 		}
-		if present && (detached || !cache.IsLiveAt(meta.Expiration, at)) ||
+		if present && !cache.IsLiveAt(meta.Expiration, at) ||
 			!present && s.cache.appliedVertexSlotLocked(endpoint).kind != appliedVertexMissing {
 			return nil
 		}
 		if detached {
-			before, err := store.checkedAbsentEdgeEndpoint(ctx, view, endpoint)
-			if err != nil {
-				return store.fence(err)
+			prior, before, err := s.cache.readDisjointNewBucketEndpointLocked(ctx, view, endpoint, meta, present)
+			if errors.Is(err, ErrStoredVertexPutPreimage) {
+				return nil
 			}
-			absentEndpoints[endpoint] = before
+			if err != nil {
+				return s.cache.onlineStorageError(ctx, err)
+			}
+			detachedEndpoints[endpoint], vertexPreimages[endpoint] = before, prior
 		}
 	}
-	if detached {
-		// A detached owner can still own a missing endpoint's incidence.
-		// Only new buckets with physically absent, disjoint endpoints qualify.
-		if store.detachedResetTouches(func(key S) bool {
-			_, found := absentEndpoints[key]
-			return found
-		}) {
-			return nil
-		}
-		s.disjointDetachedNewBuckets = true
-	}
-	err = s.planStoredEdgeAppend(ctx, items, ts, at, nil, view, nil, false)
+	s.disjointDetachedNewBuckets = detached
+	err = s.planStoredEdgeAppend(ctx, items, ts, at, nil, view, vertexPreimages, false)
 	if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return nil
 	}
 	if err == nil && detached && s.storedAppend != nil {
-		s.storedAppend.ordinaryRepairEndpoints = absentEndpoints
+		s.storedAppend.ordinaryRepairEndpoints = detachedEndpoints
 	}
 	return err
+}
+
+// The selected Vertex can lend liveness without transferring its postimage.
+// An omitted live endpoint also needs proof that its current degree is settled.
+func (c *GraphCache[S, T]) readDisjointNewBucketEndpointLocked(ctx context.Context, view *graphstore.ReadView,
+	key S, meta graphstore.VertexMetadata, present bool,
+) (storedVertexBefore, storedVertexPhysicalRow, error) {
+	store := c.storage
+	slot := c.appliedVertexSlotLocked(key)
+	if c.pendingVertexAbsenceLocked(key) != nil || slot.kind == appliedVertexWarm ||
+		slot.kind == appliedVertexCold && (!present || !slot.expiration.Equal(meta.Expiration)) {
+		return storedVertexBefore{}, storedVertexPhysicalRow{}, ErrStoredVertexPutPreimage
+	}
+	if !present {
+		before, err := store.checkedAbsentEdgeEndpoint(ctx, view, key)
+		return before.preimage, before, err
+	}
+	prior := storedVertexBefore{meta: meta, present: true, omitted: slot.kind == appliedVertexMissing}
+	var degree graphstore.TopologyDegree
+	if prior.omitted {
+		if !store.readsOmittedVertexSlots() || !meta.Expiration.IsZero() && !store.omitsFiniteIsolatedVertices {
+			return storedVertexBefore{}, storedVertexPhysicalRow{}, ErrStoredVertexPutPreimage
+		}
+		incidence := &store.pendingProtectedIncidence
+		var err error
+		incidence.mu.RLock()
+		degree, err = c.settledFiniteVertexWriterDegreeLocked(ctx, view, key, true)
+		incidence.mu.RUnlock()
+		if err != nil {
+			return storedVertexBefore{}, storedVertexPhysicalRow{}, err
+		}
+		if degree != (graphstore.TopologyDegree{}) {
+			if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); err != nil {
+				return storedVertexBefore{}, storedVertexPhysicalRow{}, err
+			}
+		}
+	}
+	prior, err := store.readVertexFloors(view.Snapshot, view.Generation, key, prior)
+	if err != nil {
+		return storedVertexBefore{}, storedVertexPhysicalRow{}, err
+	}
+	physical, err := store.checkedVertexRowFromMetadata(ctx, view, key, prior)
+	if err != nil {
+		return storedVertexBefore{}, storedVertexPhysicalRow{}, err
+	}
+	if prior.omitted {
+		if degree != (graphstore.TopologyDegree{}) {
+			prior.connected = &storedConnectedVertexPreimage{degree: degree, payload: physical.payload}
+		} else if meta.Expiration.IsZero() {
+			prior.physicalDegree = &degree
+		}
+	}
+	return prior, physical, nil
 }
 
 // Result returns a detached outcome for every input, in request order.

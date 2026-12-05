@@ -8834,12 +8834,18 @@ func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 }
 
 func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
-	for _, resetFirst := range []bool{false, true} {
-		name := "Add acknowledges first"
-		if resetFirst {
-			name = "Reset acknowledges first"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                string
+		resetFirst, heldAdd, liveTail, connected, permanent bool
+	}{
+		{name: "Add acknowledges first"},
+		{name: "Reset acknowledges first", resetFirst: true, heldAdd: true},
+		{name: "live endpoint Add acknowledges first", liveTail: true},
+		{name: "live endpoint Reset acknowledges first", liveTail: true, resetFirst: true},
+		{name: "live connected endpoint Add acknowledges first", liveTail: true, connected: true},
+		{name: "permanent endpoint Reset acknowledges first", liveTail: true, permanent: true, resetFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
 				rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
@@ -8852,6 +8858,30 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 				oldEdge := graphstore.EdgeKey[string]{Tail: "data:reset-tail", Head: "data:reset-head"}
 				if _, err := service.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: seed.Key, Head: "reset-head", Weight: 1}}); err != nil {
 					t.Fatal(err)
+				}
+				newEdge := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
+				initialTail := ""
+				initialExpiry := deadline
+				settledEdges := 0
+				if tc.liveTail {
+					initialTail = "live selected endpoint"
+					vertex := &pb.Vertex{Key: "new-tail", Value: &pb.Vertex_String_{String_: initialTail}}
+					if tc.permanent {
+						initialExpiry = time.Time{}
+					} else {
+						vertex.Expiration = timestamppb.New(initialExpiry)
+					}
+					if _, err := service.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.connected {
+					if _, err := service.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
+						Tail: "new-tail", Head: "settled-head", Weight: 2, Expiration: timestamppb.New(deadline),
+					}}); err != nil {
+						t.Fatal(err)
+					}
+					settledEdges++
 				}
 				rows, err := diskRows()
 				if err != nil {
@@ -8885,6 +8915,9 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 					}
 				}
 				checkOmitted(oldEdge.Tail)
+				if tc.liveTail {
+					checkOmitted(newEdge.Tail)
+				}
 				resetOrigin, addOrigin, putOrigin := hlc.NodeID{3}, hlc.NodeID{4}, hlc.NodeID{5}
 				at := rt.clock.Now().WallNs + 1
 				reset := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: resetOrigin[:], Seq: 1, Hlc: newHLC(at, resetOrigin),
@@ -8912,7 +8945,7 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 				}
 				holdOriginal(reset)
 				pending := service.pendingMutations[resetOrigin][1]
-				if len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || rt.graph.EdgeCount() != 0 {
+				if len(pending.walOp.(*graphPutEffectEnvelope).ownedReset) != 1 || rt.graph.EdgeCount() != settledEdges {
 					t.Fatal("terminal Put did not retain a detached Reset owner")
 				}
 				if err := rt.graph.VisitVertices(ctx, []string{oldEdge.Tail}, func(string, *pb.Vertex, bool) {
@@ -8926,19 +8959,26 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 						t.Fatalf("acknowledge %x = %v", m.GetOrigin(), err)
 					}
 				}
-				newEdge := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
 				id := graphcache.ContribID{9}
 				add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(at+1, addOrigin),
 					Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
 						Edge: &pb.Edge{Tail: newEdge.Tail, Head: newEdge.Head, Weight: 3, Expiration: timestamppb.New(deadline)}, ContribId: id[:],
 					}}},
 				}
-				if resetFirst {
-					holdOriginal(add)
-					acknowledge(reset)
-					if requireCommittedOriginSequence(t, service, addOrigin) != 0 {
-						t.Fatal("Reset acknowledgement crossed the pending Add")
+				if tc.liveTail && !tc.resetFirst && !tc.connected {
+					overlap := proto.CloneOf(add)
+					overlapOrigin := hlc.NodeID{6}
+					overlap.Origin, overlap.Hlc = overlapOrigin[:], newHLC(at+1, overlapOrigin)
+					overlap.GetOp().GetAddEdge().GetEdge().Tail = oldEdge.Tail
+					revision := rt.GraphStore().CommittedRevision()
+					if err := service.ApplyMutation(ctx, overlap); err == nil ||
+						rt.GraphStore().CommittedRevision() != revision || service.publicationFaultCount != 1 ||
+						requireCommittedOriginSequence(t, service, overlapOrigin) != 0 {
+						t.Fatalf("new Add crossed the detached Reset's endpoint scope: %v", err)
 					}
+				}
+				if tc.heldAdd {
+					holdOriginal(add)
 				} else {
 					revision := rt.GraphStore().CommittedRevision()
 					readViews := rt.GraphStore().StorageObservation().GraphReadViews
@@ -8949,7 +8989,7 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 					queued := service.pendingMutations[addOrigin][1]
 					if seq, _ := rt.log.LastSeq(); !errors.Is(err, refusal) || seq != tip ||
 						rt.GraphStore().CommittedRevision() != revision || service.publicationFaultCount != 1 ||
-						service.provedPeerGraphOwner(resetOrigin) != pending || rt.graph.EdgeCount() != 0 ||
+						service.provedPeerGraphOwner(resetOrigin) != pending || rt.graph.EdgeCount() != settledEdges ||
 						rt.GraphStore().StorageObservation().GraphReadViews != readViews ||
 						requireCommittedOriginSequence(t, service, addOrigin) != 0 {
 						t.Fatalf("definite disjoint Add refusal took custody beside detached Reset: %v (faults=%d)", err, service.publicationFaultCount)
@@ -8958,20 +8998,32 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 						queued.originProof != nil || !proto.Equal(queued.mutation, add) {
 						t.Fatalf("Add did not leave its sender delivery unapplied: %+v", queued)
 					}
+					if tc.liveTail {
+						checkOmitted(newEdge.Tail)
+						if !tc.permanent {
+							checkPoint(newEdge.Tail, initialTail)
+						}
+					}
+				}
+				if tc.resetFirst {
+					acknowledge(reset)
+					if requireCommittedOriginSequence(t, service, addOrigin) != 0 {
+						t.Fatal("Reset acknowledgement crossed the pending Add")
+					}
 				}
 				acknowledge(add)
 				checkOmitted(newEdge.Tail, newEdge.Head)
-				checkPoint(newEdge.Tail, "")
+				checkPoint(newEdge.Tail, initialTail)
 				checkPoint(newEdge.Head, "")
 				beforePut, err := rt.GraphStore().Read()
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer func() { _ = beforePut.Close() }()
-				if _, found, err := rows.GetEdge(beforePut.Snapshot, beforePut.Generation, oldEdge); err != nil || found == resetFirst {
+				if _, found, err := rows.GetEdge(beforePut.Snapshot, beforePut.Generation, oldEdge); err != nil || found == tc.resetFirst {
 					t.Fatalf("intermediate reset header = %t/%v", found, err)
 				}
-				if !resetFirst {
+				if !tc.resetFirst {
 					if requireCommittedOriginSequence(t, service, resetOrigin) != 0 {
 						t.Fatal("disjoint Add acknowledged the detached Reset")
 					}
@@ -8988,7 +9040,7 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 				acknowledge(put)
 				checkOmitted(newEdge.Tail, newEdge.Head)
 				checkPoint(newEdge.Tail, "replacement")
-				if !resetFirst {
+				if !tc.resetFirst {
 					if requireCommittedOriginSequence(t, service, resetOrigin) != 0 {
 						t.Fatal("point Put acknowledged the detached Reset")
 					}
@@ -9006,11 +9058,12 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 				if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, oldEdge); err != nil || !found {
 					t.Fatalf("old pin lost pre-Reset Edge: %t/%v", found, err)
 				}
-				if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, newEdge.Tail); err != nil || found {
-					t.Fatalf("old pin acquired disjoint Vertex: %t/%v", found, err)
+				if prior, found, err := rows.GetVertex(old.Snapshot, old.Generation, newEdge.Tail); err != nil ||
+					found != tc.liveTail || prior.Value.GetString_() != initialTail {
+					t.Fatalf("old pin changed its disjoint Vertex: %t/%v", found, err)
 				}
 				prior, found, err := rows.GetVertex(beforePut.Snapshot, beforePut.Generation, newEdge.Tail)
-				if err != nil || !found || prior.Value != nil || !prior.Expiration.Equal(deadline) {
+				if err != nil || !found || (prior.Value != nil) != tc.liveTail || prior.Value.GetString_() != initialTail || !prior.Expiration.Equal(initialExpiry) {
 					t.Fatalf("pre-Put pin = %+v/%t/%v", prior, found, err)
 				}
 				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
