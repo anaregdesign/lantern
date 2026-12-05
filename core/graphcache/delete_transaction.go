@@ -219,6 +219,9 @@ func (tx *EdgeDeleteTransaction[S, T]) Abort() {
 
 // Only the immutable request outcomes remain observable after close.
 func (s *stagedEdgeDelete[S, T]) releaseEdit() {
+	if s.stored != nil {
+		_ = s.stored.retirementBudget.Close()
+	}
 	s.stored = nil
 	s.topology = nil
 	s.fallback = AppliedEdgeRemovals[S]{}

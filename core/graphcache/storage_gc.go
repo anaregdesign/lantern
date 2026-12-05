@@ -908,8 +908,9 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 	}
 	// A definitely rejected maintenance write leaves the selected rows
 	// intact. Retry on the next tick after compaction or space pressure.
-	if errors.Is(err, graphstore.ErrSourceRetirementPending) ||
-		op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, scratch.ErrVolumeBudget)) {
+	if errors.Is(err, graphstore.ErrSourceRetirementPending) || errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) ||
+		op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(err, tarp.ErrNoSpace) ||
+			errors.Is(err, scratch.ErrVolumeBudget) || errors.Is(err, graphstore.ErrRowRunScratchBudget)) {
 		return err
 	}
 	return c.storage.fence(err)

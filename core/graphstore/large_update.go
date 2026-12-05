@@ -449,8 +449,9 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 	return nil
 }
 
+const stagedInputRecordHeaderBytes = 48 // Tarp's encoded DATA record header.
+
 func stagedInputBytes(mutations iter.Seq2[tarp.StagedMutation, error]) (uint64, error) {
-	const recordHeaderBytes = 48 // Tarp's encoded DATA record header.
 	var total uint64
 	var position int
 	for mutation, err := range mutations {
@@ -462,7 +463,7 @@ func stagedInputBytes(mutations iter.Seq2[tarp.StagedMutation, error]) (uint64, 
 				Kind: tarp.BatchInputCountLimit, Index: -1, Actual: uint64(position + 1), Limit: tarp.MaxStagedApplyEntries,
 			}}
 		}
-		total += recordHeaderBytes + uint64(len(mutation.Key))
+		total += stagedInputRecordHeaderBytes + uint64(len(mutation.Key))
 		if !mutation.Delete {
 			total += uint64(len(mutation.Value))
 		}

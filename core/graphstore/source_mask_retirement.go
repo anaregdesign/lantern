@@ -2,25 +2,55 @@ package graphstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
-// EdgeSourceRetirementBudget bounds the Source pairs examined and the encoded
-// primary/order bytes covered by an operation's masked-retirement plans. One
-// caller-owned budget covers all scopes, including any unsuccessful probe.
+// EdgeSourceRetirementBudget owns the bounded resident prefix and any sealed
+// disk sections for one operation. Its plans borrow it until Abort or selected
+// publication. If retaining an Original, transfer the same owner through repair.
 type EdgeSourceRetirementBudget struct {
-	pairs uint64
-	bytes uint64
+	pairs, bytes               uint64
+	stagedEntries, stagedBytes uint64
+	spool                      sourceSurvivorSpool
+	closed                     bool
 }
 
-// NewEdgeSourceRetirementBudget admits the same pair and encoded-byte envelope
-// as one physical retirement page. Larger masks can use the streaming writer.
-func NewEdgeSourceRetirementBudget() EdgeSourceRetirementBudget {
-	return EdgeSourceRetirementBudget{pairs: sourceRetirementPagePairs, bytes: sourceRetirementPageBytes}
+// NewEdgeSourceRetirementBudget starts with one retirement page in memory.
+// Larger eligible suffixes share one lazily opened, charged anonymous file.
+func NewEdgeSourceRetirementBudget() *EdgeSourceRetirementBudget {
+	return &EdgeSourceRetirementBudget{pairs: sourceRetirementPagePairs, bytes: sourceRetirementPageBytes}
+}
+
+// HasSpilled reports whether the operation owns a scratch file through its plans.
+func (b *EdgeSourceRetirementBudget) HasSpilled() bool { return b != nil && b.spool.file != nil }
+
+// Close releases every section and its shared volume charge after the final
+// writer replay, or after aborting the operation. A nil owner can be closed.
+func (b *EdgeSourceRetirementBudget) Close() error {
+	if b == nil || b.closed {
+		return nil
+	}
+	b.closed = true
+	return b.spool.Close()
+}
+
+const sourceSurvivorStagedPairFrames = 2 * stagedInputRecordHeaderBytes
+
+func (b *EdgeSourceRetirementBudget) stagedPairRoom(pairBytes uint64) uint64 {
+	return min((tarp.MaxStagedApplyEntries-b.stagedEntries)/2,
+		(tarp.MaxStagedApplyBytes-b.stagedBytes)/(pairBytes+sourceSurvivorStagedPairFrames))
+}
+
+func (b *EdgeSourceRetirementBudget) noteStagedPairs(pairBytes, count uint64) {
+	b.stagedEntries += 2 * count
+	b.stagedBytes += (pairBytes + sourceSurvivorStagedPairFrames) * count
 }
 
 // MaskedEdgeSourceRetirement binds an admitted Source suffix to one selected
@@ -29,30 +59,63 @@ type MaskedEdgeSourceRetirement[K comparable] struct {
 	proof     *EdgeSourceRetirementCursor[K]
 	through   hlc.Timestamp
 	survivors []SourceEntry
+	section   *sourceSurvivorSection
+}
+
+// HasSurvivors reports whether the selected mask retains an explicit Source.
+func (p *MaskedEdgeSourceRetirement[K]) HasSurvivors() bool {
+	return p != nil && (len(p.survivors) != 0 || p.section != nil && p.section.count != 0)
 }
 
 // Summary folds the optional Reset followed by its exact ordered survivors.
-func (p *MaskedEdgeSourceRetirement[K]) Summary(replacement *Source) graph.EdgeSummary {
+func (p *MaskedEdgeSourceRetirement[K]) Summary(ctx context.Context, replacement *Source) (graph.EdgeSummary, error) {
 	var summary graph.EdgeSummary
 	if replacement != nil {
 		summary.AddSource(replacement.Weight, replacement.Expiration, false)
 	}
-	for _, row := range p.survivors {
-		summary.AddSource(row.Source.Weight, row.Source.Expiration, true)
+	if err := p.visit(ctx, func(_ SourceID, source Source) error {
+		summary.AddSource(source.Weight, source.Expiration, true)
+		return nil
+	}); err != nil {
+		return graph.EdgeSummary{}, err
 	}
-	return summary
+	return summary, nil
 }
 
+func (p *MaskedEdgeSourceRetirement[K]) visit(ctx context.Context, visit func(SourceID, Source) error) error {
+	if p.section != nil {
+		return p.section.visit(ctx, visit)
+	}
+	for _, row := range p.survivors {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(row.ID, row.Source); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// ErrSourceRetirementStagedLimit means the survivor copy alone exceeds the
+// hard staged envelope. A caller may replan the whole operation without a
+// retirement edit before applying any effects.
+var ErrSourceRetirementStagedLimit = errors.New("Source survivor copy exceeds the staged operation limit")
+
 // PrepareMaskedEdgeSourceRetirement seeks strictly past the complete HLC and
-// copies live explicit survivors at the supplied sample. It charges all
-// examined pairs before decoding them, including elapsed rows, and reads at
-// most one additional order key to decide whether the suffix fits. A nil plan
-// leaves the operation eligible for the ordinary streaming writer.
+// captures live explicit survivors at the supplied sample. When the resident
+// allowance ends, it counts the exact survivor output before reserving the
+// compact ordered disk section. A hard staged limit returns
+// ErrSourceRetirementStagedLimit. An uncertified scope declines this
+// optimization. Scratch pressure returns a reversible refusal.
 func (r *Rows[K, V]) PrepareMaskedEdgeSourceRetirement(ctx context.Context, view *ReadView, entry EdgeEntry[K],
 	at time.Time, through hlc.Timestamp, budget *EdgeSourceRetirementBudget,
 ) (*MaskedEdgeSourceRetirement[K], error) {
 	if budget == nil {
 		return nil, ctx.Err()
+	}
+	if budget.closed {
+		return nil, ErrInvalidRow
 	}
 	proof, selected, pairBytes, err := r.captureSourceRetirement(ctx, view, entry, at)
 	if err != nil || proof == nil {
@@ -61,21 +124,63 @@ func (r *Rows[K, V]) PrepareMaskedEdgeSourceRetirement(ctx context.Context, view
 	limit := int(min(budget.pairs, budget.bytes/pairBytes))
 	plan := &MaskedEdgeSourceRetirement[K]{proof: proof, through: through}
 	scan := edgeSourceRetirementScan{limit: &limit}
-	fold := edgeSourceFold{retirement: &scan, visit: func(id SourceID, source Source) error {
-		if id.ContribID != ([24]byte{}) && cache.IsLiveAt(source.Expiration, at) {
-			plan.survivors = append(plan.survivors, SourceEntry{ID: id, Source: source})
-		}
+	visitSuffix := func(bound *edgeSourceRetirementScan, visit func(SourceID, Source) error) error {
+		fold := edgeSourceFold{retirement: bound, visit: func(id SourceID, source Source) error {
+			if id.ContribID != ([24]byte{}) && cache.IsLiveAt(source.Expiration, at) {
+				return visit(id, source)
+			}
+			return nil
+		}}
+		return scanSelectedEdgeSourcesAfter(ctx, view.Snapshot, selected, entry.Edge.LastOrdinal, through, &fold)
+	}
+	err = visitSuffix(&scan, func(id SourceID, source Source) error {
+		plan.survivors = append(plan.survivors, SourceEntry{ID: id, Source: source})
 		return nil
-	}}
-	err = scanSelectedEdgeSourcesAfter(ctx, view.Snapshot, selected, entry.Edge.LastOrdinal, through, &fold)
+	})
 	budget.pairs -= uint64(scan.seen)
 	budget.bytes -= uint64(scan.seen) * pairBytes
-	if err != nil || scan.deferred {
+	if err != nil {
 		return nil, err
+	}
+	room := budget.stagedPairRoom(pairBytes)
+	count := uint64(len(plan.survivors))
+	var section sourceSurvivorSection
+	if scan.deferred {
+		plan.survivors = nil
+		fingerprint := sha256.New()
+		var record sourceSurvivorRecord
+		err = visitSuffix(nil, func(id SourceID, source Source) error {
+			if section.count == room {
+				return ErrSourceRetirementStagedLimit
+			}
+			if err := record.set(id, source); err != nil {
+				return err
+			}
+			fingerprint.Write(record[:])
+			section.count++
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		fingerprint.Sum(section.digest[:0])
+		count = section.count
+	}
+	if count > room {
+		return nil, ErrSourceRetirementStagedLimit
 	}
 	if err := sealSourceRetirement(ctx, view, proof); err != nil {
 		return nil, err
 	}
+	if section.count != 0 {
+		plan.section, err = budget.spool.append(ctx, view.db, section, func(visit func(SourceID, Source) error) error {
+			return visitSuffix(nil, visit)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	budget.noteStagedPairs(pairBytes, count)
 	return plan, nil
 }
 
@@ -99,7 +204,7 @@ func (r *Rows[K, V]) prepareWholeEdgeSourceRetirement(ctx context.Context, view 
 func (r *Rows[K, V]) StageMaskedEdgeSourceRetirement(ctx context.Context, b Writer, entry EdgeEntry[K],
 	plan *MaskedEdgeSourceRetirement[K], after *Edge, replacement *Source,
 ) error {
-	if plan == nil || plan.proof == nil || (after == nil) != (replacement == nil && len(plan.survivors) == 0) {
+	if plan == nil || plan.proof == nil || (after == nil) != (replacement == nil && !plan.HasSurvivors()) {
 		return ErrInvalidRow
 	}
 	if replacement != nil && (replacement.HLC != plan.through || !cache.IsLiveAt(replacement.Expiration, plan.proof.at)) {
@@ -111,11 +216,8 @@ func (r *Rows[K, V]) StageMaskedEdgeSourceRetirement(ctx context.Context, b Writ
 				return err
 			}
 		}
-		for _, row := range plan.survivors {
-			if err := stage.Replace(row.ID, nil, &row.Source); err != nil {
-				return err
-			}
-		}
-		return nil
+		return plan.visit(ctx, func(id SourceID, source Source) error {
+			return stage.Replace(id, nil, &source)
+		})
 	})
 }

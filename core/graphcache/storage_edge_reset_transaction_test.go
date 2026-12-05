@@ -3,12 +3,14 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -509,11 +511,13 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 		newer   bool
 		second  bool
 		ordered bool
+		spill   bool
 	}{
 		{name: "complete mask"},
 		{name: "two complete masks in request order", second: true},
 		{name: "newer Source survives", newer: true},
 		{name: "partial mask retains exact HLC order and TTL", ordered: true},
+		{name: "ordered suffix spills and retries with the same stamp", ordered: true, spill: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -537,12 +541,19 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			base := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 1}
 			older := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 2}
 			newer := graphstore.Source{HLC: hlc.Timestamp{WallNs: 20}, Weight: 7}
-			const explicitRows = 130
+			explicitRows := 130
+			if tc.spill {
+				explicitRows = 144
+			}
 			oldID := graphstore.SourceID{ContribID: ContribID{1}}
-			newerID := graphstore.SourceID{ContribID: ContribID{explicitRows}}
+			newerID := graphstore.SourceID{ContribID: ContribID{byte(explicitRows)}}
 			var ordered []graphstore.Source
 			if tc.ordered {
-				for index, weight := range []float32{1 << 24, 1, -(1 << 24), 7, 0, 50} {
+				weights := []float32{1 << 24, 1, -(1 << 24), 7, 0}
+				if tc.spill {
+					weights = append(weights, make([]float32, 128)...)
+				}
+				for index, weight := range append(weights, 50) {
 					ordered = append(ordered, graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(20 + index)}, Weight: weight})
 				}
 				ordered[len(ordered)-1].Expiration = now.Add(time.Second)
@@ -585,6 +596,11 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				t.Fatal(err)
 			}
 			graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+			const scratchBytes = 1 << 20
+			volume := scratch.NewVolumeBudget(scratchBytes)
+			if err := db.SetVolumeBudget(volume); err != nil {
+				t.Fatal(err)
+			}
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
@@ -620,6 +636,10 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 					t.Fatalf("staged Reset = %+v", tx)
 				}
 				defer tx.Abort()
+				if spilled := tx.retirementBudget.HasSpilled(); spilled != tc.spill ||
+					(volume.Observe().AccountedBytes != 0) != tc.spill {
+					t.Fatalf("Source retirement spool = %t, volume = %+v", spilled, volume.Observe())
+				}
 				proved := len(tx.owners) == len(keys)
 				for _, owner := range tx.owners {
 					proved = proved && owner.retirement != nil
@@ -632,6 +652,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 					return refuse
 				}, nil, expected)
 				if err != nil {
+					if tc.spill && len(tx.RetainForRepair()) != 0 {
+						t.Fatal("a refused spool escaped into the accepted Original owner")
+					}
 					return proved, err
 				}
 				if err := tx.StorageEdgeResetsPublished(expected.Edge, selected.Edge); err != nil {
@@ -642,11 +665,36 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			}
 			refused := errors.New("refuse the prepared replacement")
 			revision := db.CommittedRevision()
+			if tc.spill {
+				directory, err := os.Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = directory.Close() })
+				connection, err := directory.SyscallConn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				held, err := volume.ReserveConnection(ctx, connection, scratchBytes, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(held.Release)
+				tx, err := graph.BeginStoredLocalEdgePuts(ctx, items, replacement.HLC, &WriteAdmission{RequireLiveEndpoints: true})
+				var op *tarp.OpError
+				if tx != nil || !errors.Is(err, graphstore.ErrRowRunScratchBudget) ||
+					!errors.As(err, &op) || op.Outcome != tarp.NotApplied || graph.StorageError() != nil ||
+					db.CommittedRevision() != revision || volume.Observe().AccountedBytes != scratchBytes {
+					t.Fatalf("volume refusal = %v/%v, storage=%v, volume=%+v", tx, err, graph.StorageError(), volume.Observe())
+				}
+				held.Release()
+			}
 			if proved, err := publish(refused); !proved || !errors.Is(err, refused) ||
-				db.CommittedRevision() != revision || db.StorageObservation().GraphSourceRetirementPendingPairs != 0 {
+				db.CommittedRevision() != revision || db.StorageObservation().GraphSourceRetirementPendingPairs != 0 ||
+				volume.Observe().AccountedBytes != 0 {
 				t.Fatalf("refused Reset = proof %t, %v", proved, err)
 			}
-			if proved, err := publish(nil); !proved || err != nil {
+			if proved, err := publish(nil); !proved || err != nil || volume.Observe().AccountedBytes != 0 {
 				t.Fatalf("published Reset = proof %t, %v", proved, err)
 			}
 

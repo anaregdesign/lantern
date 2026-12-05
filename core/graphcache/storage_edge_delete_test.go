@@ -6,12 +6,14 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -1200,14 +1202,17 @@ func TestStoredEdgeDeleteChecksTouchedDegreeBeforePublishing(t *testing.T) {
 
 func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
 	t.Run("whole scopes", func(t *testing.T) {
-		checkStoredEdgeDeleteRetirement(t, false)
+		checkStoredEdgeDeleteRetirement(t, 0)
 	})
 	t.Run("one scope retains a live Source", func(t *testing.T) {
-		checkStoredEdgeDeleteRetirement(t, true)
+		checkStoredEdgeDeleteRetirement(t, 1)
+	})
+	t.Run("spilled survivors share an already occupied retirement ledger", func(t *testing.T) {
+		checkStoredEdgeDeleteRetirement(t, 130)
 	})
 }
 
-func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
+func checkStoredEdgeDeleteRetirement(t *testing.T, survivors int) {
 	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -1244,8 +1249,12 @@ func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
 						return err
 					}
 				}
-				if partial && key == partialKey {
-					return edit.Replace(survivorID, nil, &survivor)
+				if key == partialKey {
+					for i := 1; i <= survivors; i++ {
+						if err := edit.Replace(graphstore.SourceID{ContribID: ContribID{byte(i)}}, nil, &survivor); err != nil {
+							return err
+						}
+					}
 				}
 				return nil
 			}); err != nil {
@@ -1260,6 +1269,10 @@ func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
 		t.Fatal(err)
 	}
 	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	volume := scratch.NewVolumeBudget(1 << 20)
+	if err := db.SetVolumeBudget(volume); err != nil {
+		t.Fatal(err)
+	}
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -1267,7 +1280,7 @@ func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
 	t.Cleanup(func() { _ = old.Close() })
 	deadline := now.Add(time.Hour)
 	first, next := hlc.Timestamp{WallNs: 3}, hlc.Timestamp{WallNs: 4}
-	remove := func(batch []EdgeKey[string], stamp hlc.Timestamp) {
+	remove := func(batch []EdgeKey[string], stamp hlc.Timestamp, abort bool) {
 		t.Helper()
 		tx, err := graph.PrepareStoredEdgeDelete(ctx, batch, stamp, deadline, false)
 		if err != nil {
@@ -1282,7 +1295,15 @@ func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
 				t.Fatalf("staged Delete slot %d = %+v", index, outcome)
 			}
 		}
+		spilled := survivors > 128 && slices.Contains(batch, partialKey)
+		if tx.stage.stored.retirementBudget.HasSpilled() != spilled ||
+			(volume.Observe().AccountedBytes != 0) != spilled {
+			t.Fatalf("staged Delete spill = %t, volume = %+v", spilled, volume.Observe())
+		}
 		tx.Apply()
+		if abort {
+			return
+		}
 		expected := graph.AppliedTombstoneWitnesses()
 		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: batch, SkipImplicitVertices: true})
@@ -1297,17 +1318,28 @@ func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
 		tx.Commit()
 	}
 
-	remove(keys[:1], first)
+	remove(keys[:1], first, false)
 	if obs := db.StorageObservation(); obs.GraphSourceRetirementPendingPairs != lastID.Ordinal {
 		t.Fatalf("first Delete did not occupy the retirement ledger: %+v", obs)
 	}
-	remove(keys[1:], next)
+	if survivors > 128 {
+		revision := db.CommittedRevision()
+		remove(keys[1:], next, true)
+		if db.CommittedRevision() != revision || volume.Observe().AccountedBytes != 0 ||
+			db.StorageObservation().GraphSourceRetirementPendingPairs != lastID.Ordinal {
+			t.Fatalf("aborted Delete changed the cut or leaked scratch: %+v", db.StorageObservation())
+		}
+	}
+	remove(keys[1:], next, false)
+	if volume.Observe().AccountedBytes != 0 {
+		t.Fatalf("settled Delete retained scratch: %+v", volume.Observe())
+	}
 	checkAbsent := func() {
 		t.Helper()
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
 			for index, key := range keys {
 				physical := graphstore.EdgeKey[string](key)
-				if partial && key == partialKey {
+				if survivors > 0 && key == partialKey {
 					got, found, err := rows.GetSelectedSource(ctx, view, physical, survivorID)
 					if err != nil || !found || !got.Equal(survivor) {
 						t.Fatalf("selected partial scope = %v/%t/%v", got, found, err)
@@ -1334,10 +1366,7 @@ func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
 		}
 	}
 	checkAbsent()
-	wantPairs := uint64(len(keys)) * lastID.Ordinal
-	if partial {
-		wantPairs++
-	}
+	wantPairs := uint64(len(keys))*lastID.Ordinal + uint64(survivors)
 	if obs := db.StorageObservation(); obs.GraphSourceRetirementPendingPairs != wantPairs ||
 		obs.GraphSourceRetirementPendingEncodedBytes == 0 {
 		t.Fatalf("the occupied ledger did not receive both newly retired scopes: %+v", obs)

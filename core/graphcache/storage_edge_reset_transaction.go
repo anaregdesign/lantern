@@ -16,11 +16,12 @@ var ErrStoredEdgeResetPreimage = errors.New("graphcache: stored Edge reset preim
 // a point Delete over retained Add owners. StoreRows streams committed Sources.
 // The caller owns the serving publication cut until Commit or Abort.
 type EdgeResetTransaction[S comparable, T any] struct {
-	cache    *GraphCache[S, T]
-	plans    []plannedStoredEdgeReset[S, T]
-	owners   StoredEdgeResetBatch[S, T]
-	outcomes []PutOutcome
-	applied  bool
+	cache            *GraphCache[S, T]
+	plans            []plannedStoredEdgeReset[S, T]
+	owners           StoredEdgeResetBatch[S, T]
+	outcomes         []PutOutcome
+	retirementBudget *graphstore.EdgeSourceRetirementBudget
+	applied          bool
 	stagedMutationLifecycle
 }
 
@@ -61,8 +62,12 @@ func (tx *EdgeResetTransaction[S, T]) StorageEdgeResetsPublished(previous, publi
 }
 
 // RetainForRepair installs the admitted effects after a definite WAL refusal.
-// The caller retains the returned owners with the original envelope.
+// The caller retains the returned owners with the original envelope. A plan
+// borrowing a disk section requires durable selection before it is accepted.
 func (tx *EdgeResetTransaction[S, T]) RetainForRepair() StoredEdgeResetBatch[S, T] {
+	if tx.retirementBudget.HasSpilled() {
+		return nil
+	}
 	tx.apply(false)
 	return tx.owners
 }
@@ -85,7 +90,7 @@ func (tx *EdgeResetTransaction[S, T]) Commit() {
 	if tx.closed || !tx.applied {
 		panic("graphcache: prepared Edge reset committed in invalid state")
 	}
-	tx.commit(tx.cache.releaseStagedEdges)
+	tx.commit(tx.release)
 }
 
 // Abort releases an unused plan. Once Tarp has selected the rows, a caller
@@ -93,6 +98,12 @@ func (tx *EdgeResetTransaction[S, T]) Commit() {
 func (tx *EdgeResetTransaction[S, T]) Abort() {
 	if tx != nil && !tx.closed {
 		tx.closed = true
-		tx.cache.releaseStagedEdges()
+		tx.release()
 	}
+}
+
+func (tx *EdgeResetTransaction[S, T]) release() {
+	_ = tx.retirementBudget.Close()
+	tx.retirementBudget = nil
+	tx.cache.releaseStagedEdges()
 }

@@ -54,6 +54,9 @@ func (r *Rows[K, V]) PlanSourceRemovalWithRetirement(ctx context.Context, view *
 	if keep == nil {
 		return SourceRemoval[K]{}, fmt.Errorf("%w: missing source retention rule", ErrInvalidRow)
 	}
+	if budget == nil {
+		return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
+	}
 	entry := EdgeEntry[K]{Key: key, Edge: before}
 	var retirement *MaskedEdgeSourceRetirement[K]
 	var err error
@@ -66,8 +69,12 @@ func (r *Rows[K, V]) PlanSourceRemovalWithRetirement(ctx context.Context, view *
 		return SourceRemoval[K]{}, err
 	}
 	if retirement != nil {
+		remaining, err := retirement.Summary(ctx, nil)
+		if err != nil {
+			return SourceRemoval[K]{}, err
+		}
 		return SourceRemoval[K]{key: key, generation: view.Generation, before: before, after: after,
-			keep: keep, remaining: retirement.Summary(nil), retirement: retirement}, nil
+			keep: keep, remaining: remaining, retirement: retirement}, nil
 	}
 	return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
 }

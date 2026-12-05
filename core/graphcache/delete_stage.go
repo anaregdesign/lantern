@@ -257,7 +257,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	ts hlc.Timestamp,
 	expiration, now time.Time,
 	strict bool, mode edgeDeleteMode,
-) (*stagedEdgeDelete[S, T], error) {
+) (_ *stagedEdgeDelete[S, T], err error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
 	}
@@ -272,7 +272,11 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		cache: c, outcomes: make(DeleteOutcomes, len(keys)),
 		accepted: make([]IndexedEdgeDelete[S], 0, len(keys)), ts: ts, expireAt: expiration,
 	}
-	var err error
+	defer func() {
+		if err != nil {
+			stage.releaseEdit()
+		}
+	}()
 	stored := mode != appliedEdgeDelete
 	if stored {
 		err = stage.planStoredDeletes(ctx, keys, now, mode == storedCausalPrefixDelete)

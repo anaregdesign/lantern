@@ -17,6 +17,7 @@ type storedEdgeDeletes[S comparable] struct {
 	edits               map[EdgeKey[S]]storedEdgeDeleteEdit[S]
 	terminalUnprojected []graphstore.EdgeKey[S]
 	endpointRelease     []S
+	retirementBudget    *graphstore.EdgeSourceRetirementBudget
 }
 
 type storedEdgeDeleteDegree struct {
@@ -99,24 +100,42 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		if closeErr := view.Close(); closeErr != nil {
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
-		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) &&
-			!errors.Is(err, graphstore.ErrSourceRetirementPending) {
-			err = c.storage.fence(err)
+		if err != nil && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+			err = c.onlineStorageError(ctx, err)
 		}
 	}()
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 		return err
 	}
+	budget := graphstore.NewEdgeSourceRetirementBudget()
+	err = s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
+	if !errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) {
+		return err
+	}
+	if err := budget.Close(); err != nil {
+		return err
+	}
+	// Generation replacement requires a plan without new retirement debt.
+	clear(s.outcomes)
+	s.accepted = s.accepted[:0]
+	s.plans = s.plans[:0]
+	return s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, nil)
+}
+
+func (s *stagedEdgeDelete[S, T]) planStoredDeletesAt(ctx context.Context, view *graphstore.ReadView,
+	keys []EdgeKey[S], now time.Time, wholeBucket bool, budget *graphstore.EdgeSourceRetirementBudget,
+) error {
+	c := s.cache
 	s.stored = &storedEdgeDeletes[S]{
-		generation: view.Generation,
-		edits:      make(map[EdgeKey[S]]storedEdgeDeleteEdit[S]),
+		generation:       view.Generation,
+		edits:            make(map[EdgeKey[S]]storedEdgeDeleteEdit[S]),
+		retirementBudget: budget,
 	}
 	// Later accepted occurrences see the physical postimage. A bucket with
 	// surviving Source identities may have zero weight and no projection.
 	accepted := make(map[EdgeKey[S]]bool)
 	floorFree := s.expireAt.IsZero()
 	retiringScopes := 0
-	retirementBudget := graphstore.NewEdgeSourceRetirementBudget()
 	for i, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -160,8 +179,8 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 				}
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
 				var removal graphstore.SourceRemoval[S]
-				if edit.unprojected {
-					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, &retirementBudget, keep)
+				if edit.unprojected && budget != nil {
+					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, budget, keep)
 				} else {
 					removal, err = c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
 				}

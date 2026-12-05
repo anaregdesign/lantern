@@ -60,8 +60,13 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	}
 	c.publicationGate.Lock()
 	transferred := false
+	var retirementBudget *graphstore.EdgeSourceRetirementBudget
+	if !disjoint {
+		retirementBudget = graphstore.NewEdgeSourceRetirementBudget()
+	}
 	defer func() {
 		if !transferred {
+			_ = retirementBudget.Close()
 			c.releaseStagedEdges()
 		}
 	}()
@@ -70,7 +75,15 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 		return nil, err
 	}
 	now := c.applicationTime()
-	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint)
+	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, retirementBudget)
+	if errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) {
+		// Generation replacement requires a plan without new retirement debt.
+		err = retirementBudget.Close()
+		retirementBudget = nil
+		if err == nil {
+			plans, outcomes, err = c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, nil)
+		}
+	}
 	var endpoints *storedEdgePutEndpoints[S, T]
 	if err == nil && outcomes != nil {
 		var projectedNew []EdgeKey[S]
@@ -109,7 +122,9 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 		owners[0].putEndpoints = endpoints
 	}
 	transferred = true
-	return &EdgeResetTransaction[S, T]{cache: c, plans: plans, outcomes: outcomes, owners: owners}, nil
+	return &EdgeResetTransaction[S, T]{
+		cache: c, plans: plans, outcomes: outcomes, owners: owners, retirementBudget: retirementBudget,
+	}, nil
 }
 
 // A batch has one HLC and application time. Successive slots can change
@@ -126,7 +141,8 @@ type storedEdgePutSlots[S comparable, T any] struct {
 }
 
 func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
-	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time, local bool, admission *WriteAdmission, disjoint bool,
+	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time,
+	local bool, admission *WriteAdmission, disjoint bool, retirementBudget *graphstore.EdgeSourceRetirementBudget,
 ) ([]plannedStoredEdgeReset[S, T], []PutOutcome, error) {
 	if slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.DerivedAggregate }) {
 		return nil, nil, nil
@@ -159,11 +175,6 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	order := make([]EdgeKey[S], 0, len(items))
 	outcomes := make([]PutOutcome, len(items))
 	var includesSelected bool
-	var retirementBudget *graphstore.EdgeSourceRetirementBudget
-	if !disjoint {
-		budget := graphstore.NewEdgeSourceRetirementBudget()
-		retirementBudget = &budget
-	}
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		slots := byKey[key]
@@ -310,7 +321,7 @@ func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.R
 				return err
 			}
 			if owner.retirement != nil {
-				s.hasSuffix = owner.retirement.Summary(nil).Count != 0
+				s.hasSuffix = owner.retirement.HasSurvivors()
 			} else {
 				var err error
 				s.hasSuffix, err = owner.hasSurvivingSource(ctx, view)
@@ -363,7 +374,11 @@ func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.
 		if owner.after.reset.present {
 			replacement = &owner.after.reset.row
 		}
-		summary = owner.retirement.Summary(replacement)
+		var err error
+		summary, err = owner.retirement.Summary(ctx, replacement)
+		if err != nil {
+			return plannedStoredEdgeReset[S, T]{}, err
+		}
 	} else if owner.after.present {
 		err := reader.walkReset(ctx, view, owner.before.header, owner.before.present, func(id graphstore.SourceID, source graphstore.Source) error {
 			summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))
