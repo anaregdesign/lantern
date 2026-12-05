@@ -553,6 +553,7 @@ func TestStagedPublicationWALSentinelAcrossAdapters(t *testing.T) {
 type interruptedRing struct {
 	cause           error
 	verifiedThrough uint64
+	beforeInterrupt func()
 }
 
 func (r interruptedRing) WriteReference(wal mutationlog.WAL, entry mutationlog.Entry, _ mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
@@ -561,6 +562,9 @@ func (r interruptedRing) WriteReference(wal mutationlog.WAL, entry mutationlog.E
 
 func (r interruptedRing) CheckReference(entry mutationlog.Entry, _ mutationlog.MutationOp) {
 	if entry.Seq > r.verifiedThrough {
+		if r.beforeInterrupt != nil {
+			r.beforeInterrupt()
+		}
 		panic(r.cause)
 	}
 }
@@ -1155,6 +1159,210 @@ func assertReceiptCommitFaultDiagnostics(t *testing.T, diagnostics *bytes.Buffer
 			t.Errorf("receipt fault diagnostic %s = %v, want %v", key, row[key], value)
 		}
 	}
+}
+
+func TestCommittedReceiptRestartsWithFullScratchVolume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, dir := t.Context(), t.TempDir()
+		cfg := certifiedReceiptOrdinaryAddConfig(dir)
+		const capacity = 32 << 20
+		budget := scratch.NewVolumeBudget(capacity)
+		open := func(fresh bool) *ServingRuntime {
+			t.Helper()
+			openDB := graphstore.OpenExisting
+			if fresh {
+				openDB = graphstore.Open
+			}
+			db, err := openDB(ctx, dir, cfg.NodeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if err := db.SetVolumeBudget(budget); err != nil {
+				t.Fatal(err)
+			}
+			graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+			if err := cfg.ConfigureGraph(graph); err != nil {
+				t.Fatal(err)
+			}
+			stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rt.Close() })
+			executor, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+			if err := rt.CertifyInstallation(executor, replication); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.CertifyReceiptBackup(executor, replication); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.ActivatePublicReceipts(executor, replication); err != nil {
+				t.Fatal(err)
+			}
+			return rt
+		}
+
+		rt := open(true)
+		executor := rt.Executor()
+		volume, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = volume.Close() }()
+		connection, err := volume.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := &pb.PutVerticesRequest{
+			Vertices:       []*pb.Vertex{{Key: "committed", Value: &pb.Vertex_String_{String_: "original"}}},
+			IfAbsent:       true,
+			ReceiptContext: publicReceiptContext(t, rt, 0x61, 1),
+		}
+		operationID := request.GetReceiptContext().GetOperationIds()[0]
+		before := rt.GraphStore().CommittedRevision()
+		fault := errors.New("stop after atomic WAL before publication")
+		var full *scratch.VolumeLease
+		var fillErr error
+		log := mutationlog.New(mutationlog.Options{
+			Capacity: cfg.Log.Capacity,
+			WAL:      rt.tarp,
+			Retained: interruptedRing{cause: fault, beforeInterrupt: func() {
+				// The exact original has committed and released its preparation
+				// scratch. Another cooperating owner now takes the whole budget
+				// before the log can publish that original in memory.
+				full, fillErr = budget.ReserveConnection(ctx, connection, capacity, 0)
+			}},
+		})
+		executor.log = log
+		var interrupted any
+		var commitErr error
+		func() {
+			defer func() { interrupted = recover() }()
+			defer forceGraphRowRunForTest(rt)()
+			_, commitErr = executor.Public().PutVertices(ctx, request)
+		}()
+		defer full.Release()
+		if interrupted != fault || fillErr != nil || !executor.receiptCommitFaulted || log.Len() != 0 {
+			t.Fatalf("post-WAL interruption = %v, Put = %v, fill = %v, faulted=%t, published entries=%d",
+				interrupted, commitErr, fillErr, executor.receiptCommitFaulted, log.Len())
+		}
+		if err := log.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if usage := rt.GraphStore().StorageObservation(); usage.GraphRowRunPeakOpenFiles == 0 || usage.GraphRowRunOpenFiles != 0 {
+			t.Fatalf("committed Original did not finish its staged scratch lifetime: %+v", usage)
+		}
+		fullVolume := scratch.VolumeObservation{AccountedBytes: capacity}
+		if got := budget.Observe(); got != fullVolume {
+			t.Fatalf("volume at interruption = %+v, want %+v", got, fullVolume)
+		}
+
+		var publishedDigest [32]byte
+		var originalRelay []byte
+		committed := before + 1
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			if view.Revision != committed {
+				t.Fatalf("interrupted operation's durable revision = %d, want %d", view.Revision, committed)
+			}
+			cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+			if err != nil || cut.last != 1 {
+				t.Fatalf("interrupted relay tip = %d/%v", cut.last, err)
+			}
+			record, err := view.Snapshot.Get(tarpEntryKey(view.Generation, 1))
+			if err != nil {
+				return err
+			}
+			if len(record) <= len(cut.digest) {
+				t.Fatalf("interrupted relay entry has no original: %d bytes", len(record))
+			}
+			originalRelay = bytes.Clone(record[len(cut.digest):])
+			publishedDigest, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		rt = open(false)
+		executor = rt.Executor()
+		public, db := executor.Public(), rt.GraphStore()
+		checkCommitted := func() {
+			t.Helper()
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				digest, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+				if err != nil || digest != publishedDigest || view.Revision != committed {
+					t.Fatalf("recovered cut = %d/%x/%v, want %d/%x", view.Revision, digest, err, committed, publishedDigest)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := requireCommittedOriginSequence(t, executor, rt.NodeID()); got != 1 {
+				t.Fatalf("recovered Origin = %d, want 1", got)
+			}
+			entries := mustRetainedPayloads(t, rt.log)
+			if len(entries) != 1 || entries[0].Seq != 1 {
+				t.Fatalf("recovered relay = %+v", entries)
+			}
+			encoded, err := encodeRelayRecord(entries[0].Op, 0)
+			if err != nil || !bytes.Equal(encoded, originalRelay) {
+				t.Fatalf("recovered relay changed the exact original: %v", err)
+			}
+			vertex, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "committed"})
+			if err != nil || !proto.Equal(vertex.GetVertex(), request.GetVertices()[0]) {
+				t.Fatalf("recovered Vertex = %v/%v", vertex, err)
+			}
+		}
+		checkCommitted()
+		response, err := public.PutVertices(ctx, request)
+		want := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
+		if err != nil || !reflect.DeepEqual(response.GetOutcomes(), []pb.PutOutcome{want}) {
+			t.Fatalf("original if-absent replay = %v/%v", response, err)
+		}
+		status, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: operationID})
+		if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != want {
+			t.Fatalf("original Receipt status = %v/%v", status, err)
+		}
+		if got := budget.Observe(); got != fullVolume || db.VolumeBudget() != budget {
+			t.Fatalf("recovery and exact replay changed external volume ownership: %+v", got)
+		}
+
+		refused := &pb.PutVerticesRequest{
+			Vertices:       []*pb.Vertex{{Key: "refused"}},
+			ReceiptContext: publicReceiptContext(t, rt, 0x62, 1),
+		}
+		// Force the normal writer onto its bounded row-run path. Without
+		// pressure this helper emits only missing-key deletes besides the Put.
+		restoreStage := forceGraphRowRunForTest(rt)
+		_, err = public.PutVertices(ctx, refused)
+		restoreStage()
+		if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+			t.Fatalf("fresh operation under full volume = %v, want definite volume refusal", err)
+		}
+		if executor.pendingLocalMutation != nil || executor.pendingCount != 0 ||
+			executor.publicationFaultCount != 0 || executor.receiptCommitFaulted {
+			t.Fatal("capacity refusal took ownership of an Original or fenced the runtime")
+		}
+		refusedStatus, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: refused.GetReceiptContext().GetOperationIds()[0]})
+		if err != nil || refusedStatus.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED {
+			t.Fatalf("fresh refusal left a Receipt: %v/%v", refusedStatus, err)
+		}
+		if vertex, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "refused"}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("fresh refusal left a Vertex: %v/%v", vertex, err)
+		}
+		checkCommitted()
+		if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) {
+			t.Fatalf("new operation consumed or released another owner's volume charge: %+v", got)
+		}
+	})
 }
 
 func TestStagedOrdinaryPublicationRefusesVolumeBeforeAcceptance(t *testing.T) {
