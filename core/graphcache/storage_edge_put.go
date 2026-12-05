@@ -19,7 +19,7 @@ import (
 func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, admission *WriteAdmission,
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission, false)
 }
 
 // BeginStoredPeerEdgePuts prepares ordered Edge resets under peer replay
@@ -27,11 +27,21 @@ func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, false)
+}
+
+// BeginStoredDisjointEdgePuts prepares a batch that includes a selected,
+// unprojected Edge. Every other target must also be unprojected or have a
+// proved absence on the same cut. The caller excludes pending Originals
+// from the requested endpoints while holding publication.
+func (c *GraphCache[S, T]) BeginStoredDisjointEdgePuts(
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
+) (*EdgeResetTransaction[S, T], error) {
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, local, admission, true)
 }
 
 func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
-	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission, disjoint bool,
 ) (*EdgeResetTransaction[S, T], error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil
@@ -44,7 +54,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	}
 	durableHeaders := c.usesSettledUnprojectedEdgeHeadersLocked()
 	receipt := store.receiptVertexHeaders && store.topologyRequired && store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
-	if !durableHeaders && !receipt {
+	if !durableHeaders && !receipt || disjoint && (!durableHeaders || store.receiptVertexHeaders) {
 		c.mu.Unlock()
 		return nil, nil
 	}
@@ -60,7 +70,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 		return nil, err
 	}
 	now := c.applicationTime()
-	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission)
+	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint)
 	var endpoints *storedEdgePutEndpoints[S, T]
 	if err == nil && outcomes != nil {
 		var projectedNew []EdgeKey[S]
@@ -115,7 +125,7 @@ type storedEdgePutSlots[S comparable, T any] struct {
 }
 
 func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
-	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time, local bool, admission *WriteAdmission,
+	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time, local bool, admission *WriteAdmission, disjoint bool,
 ) ([]plannedStoredEdgeReset[S, T], []PutOutcome, error) {
 	if slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.DerivedAggregate }) {
 		return nil, nil, nil
@@ -147,6 +157,7 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	byKey := make(map[EdgeKey[S]]*storedEdgePutSlots[S, T], len(items))
 	order := make([]EdgeKey[S], 0, len(items))
 	outcomes := make([]PutOutcome, len(items))
+	var includesSelected bool
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		slots := byKey[key]
@@ -158,6 +169,12 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 			}
 			if err != nil {
 				return nil, nil, c.onlineStorageError(ctx, err)
+			}
+			if disjoint {
+				if slots.bucket != nil {
+					return nil, nil, nil
+				}
+				includesSelected = includesSelected || slots.owner.unprojected
 			}
 			order = append(order, key)
 			byKey[key] = slots
@@ -192,6 +209,9 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 		if err := slots.apply(ctx, view, item, stamp, effect); err != nil {
 			return nil, nil, c.onlineStorageError(ctx, err)
 		}
+	}
+	if disjoint && !includesSelected {
+		return nil, nil, nil
 	}
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(order))
 	growth := 0

@@ -339,15 +339,28 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	ctx context.Context, in []*pb.Edge, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission,
 ) (*pb.PutEdgesResponse, error) {
 	graph := s.storedEdgeGraphLocked()
+	disjoint := graph == nil
 	if graph == nil {
-		return nil, nil
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		if !s.canStageDisjointEdgePutsLocked(graph, items) {
+			return nil, nil
+		}
 	}
 	publication := stagedPublication{service: s}
 	defer publication.leave()
-	if err := publication.enterOrigin(ctx); err != nil {
+	if disjoint {
+		s.receiptOriginCutMu.Lock()
+		publication.originHeld = true
+	} else if err := publication.enterOrigin(ctx); err != nil {
 		return nil, err
 	}
-	stage, err := graph.BeginStoredLocalEdgePuts(ctx, items, ts, admission)
+	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
+	var err error
+	if disjoint {
+		stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, ts, true, admission)
+	} else {
+		stage, err = graph.BeginStoredLocalEdgePuts(ctx, items, ts, admission)
+	}
 	if err != nil {
 		return nil, writeError(err)
 	}
@@ -382,6 +395,17 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	return response, nil
 }
 
+func (s *Executor) canStageDisjointEdgePutsLocked(graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.EdgeItem[string]) bool {
+	if graph == nil || len(items) == 0 || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
+		return false
+	}
+	endpoints := make(map[string]struct{}, 2*len(items))
+	for _, item := range items {
+		endpoints[item.Tail], endpoints[item.Head] = struct{}{}, struct{}{}
+	}
+	return s.canStageDisjointEdgeEndpointsLocked(endpoints)
+}
+
 func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *pendingMutation) (string, error) {
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
@@ -410,7 +434,12 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	stamp := hlcFromProto(m.GetHlc())
 	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
 	if overPending {
-		stage, err = graph.BeginStoredPeerEdgePutsOverPending(ctx, items, stamp, s.pendingEffectsPreserveResetEndpointsLocked(items))
+		if s.canStageDisjointEdgePutsLocked(graph, items) {
+			stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, stamp, false, nil)
+		}
+		if err == nil && stage == nil {
+			stage, err = graph.BeginStoredPeerEdgePutsOverPending(ctx, items, stamp, s.pendingEffectsPreserveResetEndpointsLocked(items))
+		}
 	} else {
 		stage, err = graph.BeginStoredPeerEdgePuts(ctx, items, stamp)
 	}
