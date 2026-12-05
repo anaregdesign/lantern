@@ -558,9 +558,10 @@ postimage live while the overlay is checked. The proposal backing stays
 charged even after a stream ends. The local ceiling adds source allowances
 and retained proposal bytes to the derived maintenance ceiling; an external
 reservation quotes live work, not that full ceiling. The Graph journal
-has its own retained limit and integrity proof. Fixed probes, storage
-protobuf decode transients, Graph staging outside the captured proposal,
-and Tarp engine or physical capacity are not covered by this accounting.
+has its own retained limit and integrity proof. Graph-owned certification
+probes, storage Protobuf decode transients, Graph staging outside the
+captured proposal, and Tarp engine or physical capacity are not covered by
+this accounting.
 
 The Graph input admits encoded key work, verified postimage DATA and
 overlapping retained decoded Vertex fields before projection. Foreground
@@ -570,6 +571,16 @@ workspace; a later integrity error takes precedence over that refusal.
 Advance and rebuild can share an explicit quote with derived work. Their
 default limits bound native input separately from the existing derived
 ceiling, so legal Graph values need not fit the searchable document limit.
+
+Search control reads use fixed scratch outside the live query or proposal
+quote. Before reading DATA, they bound footers to 16 KiB, selectors to 8 KiB,
+the LNS2 source cut to its exact encoded width, allocator counters and
+retired floors to eight bytes, and base markers to the supported empty or
+one-byte widths. The existing format and seal comparisons still apply
+within those widths. Lazy startup borrows the existing Graph row allowance
+to check at most the first verified document. A retained expired row is
+not an empty cut, and a legal wide Binary row can defer startup without
+reserving a sidecar base.
 
 Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Variable row keys and encoded values
@@ -594,10 +605,10 @@ same budget covers derived document and term reads, the first-deadline scan,
 and existing-row probes as the ordered write batch grows. Advance drops the
 overlay and plan before reserving footer encoding alongside the staged
 writes. A refusal keeps the current footer and selector and leaves the
-accepted Graph suffix available for retry. This scope excludes the rebuild's
-initial retired-floor and marker probes, transient allocations inside storage
-Protobuf decoding, Graph writer preparation, Tarp internals, and overlapping
-physical generations.
+accepted Graph suffix available for retry. This scope excludes Graph-owned
+certification probes and writer preparation, transient allocations inside
+storage Protobuf decoding, Tarp internals, and overlapping physical
+generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
