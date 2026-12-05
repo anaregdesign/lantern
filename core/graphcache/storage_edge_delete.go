@@ -99,7 +99,8 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		if closeErr := view.Close(); closeErr != nil {
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
-		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) &&
+			!errors.Is(err, graphstore.ErrSourceRetirementPending) {
 			err = c.storage.fence(err)
 		}
 	}()

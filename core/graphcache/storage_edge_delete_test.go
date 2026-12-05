@@ -1326,3 +1326,109 @@ func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredEdgeDeleteRetriesAfterPriorGenerationSourceRetirement(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(6100, 0).UTC()
+	key := EdgeKey[string]{Tail: "tail", Head: "head"}
+	physical := graphstore.EdgeKey[string](key)
+	source := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 1}
+	const sources = 130
+	seed := func(gen uint64, w graphstore.Writer) error {
+		for _, end := range []string{key.Tail, key.Head} {
+			if err := rows.PutVertex(w, gen, end, graphstore.Vertex[string]{Value: end}); err != nil {
+				return err
+			}
+		}
+		if err := rows.PutEdge(w, gen, physical, graphstore.Edge{HLC: source.HLC, LastOrdinal: sources}); err != nil {
+			return err
+		}
+		for ordinal := uint64(1); ordinal <= sources; ordinal++ {
+			if err := rows.ReplaceSource(w, gen, physical, graphstore.SourceID{Ordinal: ordinal}, nil, &source); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return seed(gen, w)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	keys := []EdgeKey[string]{key}
+	stamp, deadline := hlc.Timestamp{WallNs: 3}, now.Add(time.Hour)
+	deleteEdge := func() {
+		t.Helper()
+		tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp, deadline, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tx == nil || !reflect.DeepEqual(tx.Result(), DeleteOutcomes{{Accepted: true, Existed: true}}) {
+			t.Fatalf("staged Delete = %+v", tx)
+		}
+		defer tx.Abort()
+		tx.Apply()
+		expected := graph.AppliedTombstoneWitnesses()
+		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: keys, SkipImplicitVertices: true})
+		}, nil, expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.StorageEdgesPublished()
+		if err := graph.StorageEdgeTombstonesPublished(expected.Edge, selected.Edge); err != nil {
+			t.Fatal(err)
+		}
+		tx.Commit()
+	}
+	deleteEdge()
+	target, err := db.BeginGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.ApplyContext(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph = recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	before := db.CommittedRevision()
+	if tx, err := graph.PrepareStoredEdgeDelete(ctx, keys, stamp, deadline, false); tx != nil ||
+		!errors.Is(err, graphstore.ErrSourceRetirementPending) {
+		if tx != nil {
+			tx.Abort()
+		}
+		t.Fatalf("Delete while older generation owns the ledger = %v, %v", tx, err)
+	}
+	if graph.StorageError() != nil || db.CommittedRevision() != before {
+		t.Fatal("definite admission wait changed the selected cut or fenced storage")
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deleteEdge()
+	if obs := db.StorageObservation(); obs.GraphSourceRetirementPendingPairs != sources {
+		t.Fatalf("same Delete after old generation reclaimed failed to own its Sources: %+v", obs)
+	}
+}
