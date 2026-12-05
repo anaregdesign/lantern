@@ -577,7 +577,10 @@ does not wait for the large primary scans to finish before reclaiming due
 D4. Empty-Edge discovery still follows both Vertex and Source scans. A
 refused writer retains the original round and candidate position; generation
 change or clock rollback restarts discovery. Startup keeps its sequential
-scan order.
+scan order. The same monotonic turn target gates ordinary and indexed
+discovery inside each page, before admitting the next key or DATA read.
+An entered page permits one progress item even after the target; the
+target does not interrupt a read in progress or a checked writer.
 These charges do not cover cursor and key-decoding workspace, topology probes,
 writer preparation, or Tarp's internal read workspace.
 

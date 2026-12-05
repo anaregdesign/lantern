@@ -160,6 +160,16 @@ func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 }
 
 func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
+	t.Run("encoded bytes", func(t *testing.T) {
+		testTombstoneDeadlineDiscoveryBudget(t, time.Time{})
+	})
+	t.Run("elapsed turn", func(t *testing.T) {
+		testTombstoneDeadlineDiscoveryBudget(t, time.Unix(1, 0))
+	})
+}
+
+func testTombstoneDeadlineDiscoveryBudget(t *testing.T, deadline time.Time) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -172,7 +182,10 @@ func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
 	}
 	at := time.Unix(1000, 0).UTC()
 	first := FloorKey[string]{Kind: VertexTombstone, Key: "a"}
-	second := FloorKey[string]{Kind: VertexTombstone, Key: strings.Repeat("z", 768<<10)}
+	second := FloorKey[string]{Kind: VertexTombstone, Key: "z"}
+	if deadline.IsZero() {
+		second.Key = strings.Repeat("z", 768<<10)
+	}
 	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: at}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 		return errors.Join(rows.PutFloor(w, gen, first, floor), rows.PutFloor(w, gen, second, floor))
@@ -195,15 +208,16 @@ func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
 	}
 	firstDeadline, secondDeadline := index.key(gen, firstPrimary, at), index.key(gen, secondPrimary, at)
 	firstCost := len(firstDeadline) + len(firstPrimary) + rowcodec.MetadataSize
-	if firstCost+len(secondDeadline)+rowcodec.MetadataSize > expiryChunkBytes || len(secondPrimary)+len(secondDeadline) <= expiryChunkBytes {
-		t.Fatal("fixture must fit the projected key alone but not both encoded keys")
+	if firstCost+len(secondDeadline)+rowcodec.MetadataSize > expiryChunkBytes ||
+		(firstCost+len(secondDeadline)+len(secondPrimary)+rowcodec.MetadataSize > expiryChunkBytes) != deadline.IsZero() {
+		t.Fatal("fixture must hit only the selected budget")
 	}
 	// An unread companion may be invalid; it must not affect the current page.
 	if err := db.raw.Put(secondDeadline, []byte{1}); err != nil {
 		t.Fatal(err)
 	}
 	before := db.CommittedRevision()
-	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+	plan, err := rows.DiscoverExpiryChunkUntil(ctx, db, at, cursor, deadline)
 	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.rows[0].Key, firstPrimary) ||
 		!bytes.Equal(plan.next.after, firstDeadline) || plan.Next().after != nil || db.CommittedRevision() != before {
 		t.Fatalf("discovery read past its admitted projection: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
@@ -221,8 +235,9 @@ func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan, err = rows.DiscoverExpiryChunk(ctx, db, at, next)
-	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.next.after, secondDeadline) {
-		t.Fatalf("legal oversized deadline did not make progress: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
+	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.rows[0].Key, secondPrimary) ||
+		deadline.IsZero() && !bytes.Equal(plan.next.after, secondDeadline) {
+		t.Fatalf("retry did not admit the remaining deadline: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
 	}
 	_, effects, err = rows.ReclaimExpiredChunk(ctx, db, at, plan)
 	if err != nil || len(effects.Floors) != 1 || effects.Floors[0].Key != second || effects.Floors[0].Floor != floor {

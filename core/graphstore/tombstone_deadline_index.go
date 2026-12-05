@@ -240,15 +240,14 @@ func (i tombstoneDeadlineIndex) readPrimary(ctx context.Context, read func(conte
 
 // The plan retains primary rows so the publication path still checks the
 // exact HLC and deadline against its writer cut before applying reclamation.
-func (i tombstoneDeadlineIndex) discover(ctx context.Context, snap *tarp.Snapshot, now time.Time, plan *ExpiryPlan) error {
-	cursor := &plan.next
+func (i tombstoneDeadlineIndex) discover(ctx context.Context, snap *tarp.Snapshot, now time.Time, page *expiryDiscoveryPage) error {
+	cursor := &page.plan.next
 	prefix := deadlineRowPrefix(cursor.generation, i.family)
 	lower := append(bytes.Clone(prefix), 0)
 	if bytes.HasPrefix(cursor.after, prefix) {
 		lower = append(bytes.Clone(cursor.after), 0)
 	}
 	_, upper := tarp.PrefixRange(appendDeadlineTime(prefix, now))
-	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes}
 	readPrimary := func(ctx context.Context, key []byte) ([]byte, error) {
 		return page.readValue(ctx, snap, key, byte(i.kind))
 	}

@@ -87,6 +87,16 @@ func TestReclaimExpiredWithEffectsObservesOnlyCommittedChunks(t *testing.T) {
 }
 
 func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
+	t.Run("encoded bytes", func(t *testing.T) {
+		testDiscoverExpiryChunkVertexBudget(t, time.Time{})
+	})
+	t.Run("elapsed turn", func(t *testing.T) {
+		testDiscoverExpiryChunkVertexBudget(t, time.Unix(1, 0))
+	})
+}
+
+func testDiscoverExpiryChunkVertexBudget(t *testing.T, deadline time.Time) {
+	t.Helper()
 	ctx, directory := t.Context(), t.TempDir()
 	db, err := Open(ctx, directory, hlc.NodeID{1})
 	if err != nil {
@@ -98,7 +108,10 @@ func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Unix(7000, 0).UTC()
-	first := strings.Repeat("a", expiryChunkBytes-vertexHeaderSize-120)
+	first := "a"
+	if deadline.IsZero() {
+		first = strings.Repeat("a", expiryChunkBytes-vertexHeaderSize-120)
+	}
 	second := strings.Repeat("z", 64)
 	secondVertex := Vertex[string]{Value: "second", HLC: hlc.Timestamp{WallNs: 2}, Expiration: at}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
@@ -125,8 +138,8 @@ func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
 			return err
 		}
 		keyCost := len(firstKey) + vertexHeaderSize + len(secondKey)
-		if keyCost > expiryChunkBytes || keyCost+len(secondValue) <= expiryChunkBytes {
-			t.Fatal("fixture must admit the second key but not its value")
+		if keyCost > expiryChunkBytes || (keyCost+len(secondValue) > expiryChunkBytes) != deadline.IsZero() {
+			t.Fatal("fixture must hit only the selected budget")
 		}
 		return nil
 	}); err != nil {
@@ -136,7 +149,7 @@ func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
 	// A DATA read of the over-budget successor would fail its record checksum.
 	restore := corruptDATAValue(t, directory, secondValue)
 	before := db.CommittedRevision()
-	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, ExpiryCursor{})
+	plan, err := rows.DiscoverExpiryChunkUntil(ctx, db, at, ExpiryCursor{}, deadline)
 	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.next.after, firstKey) ||
 		plan.Next().after != nil || db.CommittedRevision() != before {
 		t.Fatalf("discovery read past its admitted page: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)

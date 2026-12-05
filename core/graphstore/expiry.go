@@ -133,11 +133,12 @@ type expiryDiscoveryPage struct {
 	plan      *ExpiryPlan
 	remaining int64
 	visited   int
+	deadline  time.Time
 }
 
 func (p *expiryDiscoveryPage) admit(width int64) error {
 	// The first row or scope must make progress even with a wide encoded key.
-	if p.visited != 0 && width > p.remaining {
+	if p.visited != 0 && (width > p.remaining || !p.deadline.IsZero() && !time.Now().Before(p.deadline)) {
 		return errExpiryPageFull
 	}
 	p.remaining -= width
@@ -272,6 +273,12 @@ func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now 
 // DiscoverExpiryChunk reads one bounded chunk on the active snapshot without
 // taking the writer gate.
 func (r *Rows[K, V]) DiscoverExpiryChunk(ctx context.Context, db *DB, now time.Time, cursor ExpiryCursor) (ExpiryPlan, error) {
+	return r.DiscoverExpiryChunkUntil(ctx, db, now, cursor, time.Time{})
+}
+
+// DiscoverExpiryChunkUntil cooperatively yields at deadline, after one
+// progress item. It does not cancel a DATA read or the subsequent writer.
+func (r *Rows[K, V]) DiscoverExpiryChunkUntil(ctx context.Context, db *DB, now time.Time, cursor ExpiryCursor, deadline time.Time) (ExpiryPlan, error) {
 	plan := ExpiryPlan{db: db, start: cursor, next: cursor}
 	if err := ctx.Err(); err != nil {
 		return plan, err
@@ -284,7 +291,7 @@ func (r *Rows[K, V]) DiscoverExpiryChunk(ctx context.Context, db *DB, now time.T
 			return nil
 		}
 		family := plan.next.family
-		if err := r.discoverExpiryRows(ctx, snap, now, &plan); err != nil {
+		if err := r.discoverExpiryRows(ctx, snap, now, deadline, &plan); err != nil {
 			return err
 		}
 		if plan.next.online != nil {
@@ -298,10 +305,11 @@ func (r *Rows[K, V]) DiscoverExpiryChunk(ctx context.Context, db *DB, now time.T
 	return plan, nil
 }
 
-func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot, now time.Time, plan *ExpiryPlan) error {
+func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot, now, deadline time.Time, plan *ExpiryPlan) error {
 	cursor := &plan.next
 	family := expiryFamilies[cursor.family]
 	plan.family = family
+	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes, deadline: deadline}
 	if id, indexed := deadlineIndexForPrimary(family); indexed {
 		index := tombstoneDeadlineIndexes[id]
 		ready, err := index.ready(ctx, snap, cursor.generation)
@@ -309,7 +317,7 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 			return err
 		}
 		if ready {
-			return index.discover(ctx, snap, now, plan)
+			return index.discover(ctx, snap, now, &page)
 		}
 	}
 	prefix, err := rowcodec.FamilyPrefix(cursor.generation, family)
@@ -324,7 +332,6 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 			bounds = bounds.after(cursor.after, false)
 		}
 	}
-	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes}
 	ranges := oneSourceRange(bounds)
 	if family == rowcodec.SourceFamily {
 		ranges, err = sourceRangesWithProgress(ctx, snap, cursor.generation, family, bounds,

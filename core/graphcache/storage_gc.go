@@ -363,12 +363,13 @@ func (c *GraphCache[S, T]) reclaimOnlineStorageTurn(ctx context.Context, mainten
 		c.mu.Unlock()
 	}
 	start := time.Now()
+	deadline := start.Add(onlineExpiryTurnTime)
 	defer func() {
 		sweep.duration += time.Since(start)
 		result.duration = sweep.duration
 	}()
-	for page := 0; page < pages && (page == 0 || time.Since(start) < onlineExpiryTurnTime); page++ {
-		plan, err := storage.rows.DiscoverExpiryChunk(ctx, storage.db, sweep.at, sweep.cursor)
+	for page := 0; page < pages && (page == 0 || time.Now().Before(deadline)); page++ {
+		plan, err := storage.rows.DiscoverExpiryChunkUntil(ctx, storage.db, sweep.at, sweep.cursor, deadline)
 		if err != nil {
 			return result, c.onlineStorageError(ctx, err)
 		}
