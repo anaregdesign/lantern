@@ -96,8 +96,9 @@ visited during selection have their own scan cost.
 
 On certified GraphOnly cuts, a fresh ordinary Add stages its Source and
 implicit endpoint edits against checked selected rows. The same publisher
-handles disjoint Adds while other Originals await repair. A definite refusal
-discards the stage without advancing Origin or relay. A peer retains only its
+handles qualified overlapping and disjoint Adds while other Originals await
+repair. A definite refusal discards the stage without advancing Origin or
+relay or changing the earlier applied effect. A peer retains only its
 unapplied sender delivery. The same rule applies to a staged ordinary Add on a
 certified namespaced Receipt cut, including a disjoint Add while an Original
 remains applied. Receipt peer admission still maintains its separate clock
@@ -128,9 +129,10 @@ unchanged in either order.
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
 every touching owner and borrows its incidence on the admitted cut. It keeps
-the selected endpoint payload identity and deadline through WAL refusal and
-independent repair. Each Original can publish its own Source and relay rows
-in either repair order.
+the selected endpoint payload identity and deadline while staging. Refusal
+rolls back the new plan; it does not transfer ownership of a second effect.
+The earlier Original and a successful retry can select their own Source
+and relay rows in either order.
 
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed

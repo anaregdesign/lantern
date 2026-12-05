@@ -7418,16 +7418,16 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 	}{
 		{name: "public ordered outcomes"},
 		{name: "refused disjoint local Add retries first", refuse: true},
-		{name: "original peer Add repairs second", refuse: true, peer: true, repairFirst: true},
+		{name: "refused disjoint peer Add retries second", refuse: true, peer: true, repairFirst: true},
 		{name: "new Edge with two live endpoints", refuse: true, peer: true, existingHead: true},
-		{name: "selected shared endpoint local original repairs first", refuse: true, sharedSettled: true},
-		{name: "selected shared endpoint peer original repairs second", refuse: true, sharedSettled: true, peer: true, repairFirst: true},
+		{name: "selected shared endpoint local retries first", refuse: true, sharedSettled: true},
+		{name: "selected shared endpoint peer retries second", refuse: true, sharedSettled: true, peer: true, repairFirst: true},
 		{name: "shared header public ordered outcomes", sharedHeader: true},
-		{name: "shared header local original repairs first", refuse: true, sharedHeader: true},
-		{name: "shared header local original repairs second", refuse: true, sharedHeader: true, repairFirst: true},
-		{name: "shared header local original revives elapsed endpoint", refuse: true, sharedHeader: true, repairFirst: true, expired: true},
-		{name: "zero physical degree peer original repairs first", refuse: true, peer: true, sharedHeader: true, zeroDegree: true},
-		{name: "zero physical degree peer original repairs second", refuse: true, peer: true, sharedHeader: true, zeroDegree: true, repairFirst: true},
+		{name: "shared header local retries first", refuse: true, sharedHeader: true},
+		{name: "shared header local retries second", refuse: true, sharedHeader: true, repairFirst: true},
+		{name: "shared header local retry revives elapsed endpoint", refuse: true, sharedHeader: true, repairFirst: true, expired: true},
+		{name: "zero physical degree peer retries first", refuse: true, peer: true, sharedHeader: true, zeroDegree: true},
+		{name: "zero physical degree peer retries second", refuse: true, peer: true, sharedHeader: true, zeroDegree: true, repairFirst: true},
 	} {
 		run := func(t *testing.T) {
 			ctx := t.Context()
@@ -7483,8 +7483,13 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 					t.Fatalf("reject protected Add publication = %v", err)
 				}
 			}
-			if executor.provedPeerGraphOwner(origin) == nil || requireCommittedOriginSequence(t, executor, origin) != 0 {
+			held := executor.provedPeerGraphOwner(origin)
+			if held == nil || requireCommittedOriginSequence(t, executor, origin) != 0 {
 				t.Fatal("protected Add did not retain its original WAL owner")
+			}
+			original, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil {
+				t.Fatal(err)
 			}
 			old, err := runtime.GraphStore().Read()
 			if err != nil {
@@ -7551,10 +7556,12 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 				}
 			}
 			local := executor.LocalSeq(runtime.NodeID())
+			last, _ := runtime.log.LastSeq()
+			edgeCount, vertexCount := runtime.graph.EdgeCount(), runtime.graph.VertexCount()
+			resident := runtime.graph.ResidentEdgeCount()
 			var reply *pb.AddEdgesResponse
-			retryLocal := tc.refuse && !tc.peer && !tc.sharedSettled && !tc.sharedHeader
 			if tc.peer {
-				err = retainPeerGraphOriginalForTest(t, executor, mutation)
+				err = executor.ApplyMutation(ctx, mutation)
 			} else {
 				reply, err = public.AddEdges(ctx, request)
 			}
@@ -7565,51 +7572,29 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 					t.Fatalf("repair unrelated Add = %v", err)
 				}
 			}
-			var original []byte
-			if retryLocal {
-				if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != old.Revision || executor.publicationFaultCount != 1 ||
-					executor.pendingLocalMutation != nil || executor.LocalSeq(runtime.NodeID()) != local {
-					t.Fatalf("refused local Add changed the selected cut or retained another owner: %v", err)
+			if tc.refuse {
+				if tip, _ := runtime.log.LastSeq(); !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != old.Revision ||
+					executor.publicationFaultCount != 1 || executor.pendingLocalMutation != nil || executor.provedPeerGraphOwner(origin) != held ||
+					executor.LocalSeq(runtime.NodeID()) != local || tip != last || runtime.graph.ResidentEdgeCount() != resident ||
+					runtime.graph.EdgeCount() != edgeCount || runtime.graph.VertexCount() != vertexCount || runtime.graph.StorageError() != nil {
+					t.Fatalf("refused Add changed the selected cut, applied topology or owners: %v, faults = %d", err, executor.publicationFaultCount)
 				}
-			} else if tc.refuse {
-				if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != old.Revision || executor.publicationFaultCount != 2 {
-					t.Fatalf("ordinary Add refusal did not retain two independent owners: %v", err)
-				}
-				pending := executor.pendingLocalMutation
 				if tc.peer {
-					pending = executor.provedPeerGraphOwner(addOrigin)
-				}
-				if pending == nil || !pending.applied || requireCommittedOriginSequence(t, executor, origin) != 0 {
-					t.Fatal("definite refusal lost one of the pending owners")
-				}
-				effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-				if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) {
-					t.Fatalf("original accepted Add scope = %v", pending.walOp)
-				}
-				if tc.sharedHeader && !effect.addStorage.Floors.HasWriteScope() {
-					t.Fatal("shared endpoint lost its ordinary repair evidence")
-				}
-				if !tc.sharedHeader && !effect.ownedRows.RequiresIsolatedStorage() {
-					t.Fatal("staged new Edge lost its exact independent repair owner")
-				}
-				original, err = encodeReceiptWALUnion(effect)
-				if err != nil {
-					t.Fatal(err)
+					pending := executor.pendingMutations[addOrigin][1]
+					if pending == nil || pending.applied || pending.faulted || pending.walOp != nil || pending.originProof != nil ||
+						!proto.Equal(pending.mutation, mutation) {
+						t.Fatalf("refusal must retain only the queued sender delivery: %+v", pending)
+					}
 				}
 			}
-			repairOrdinary := func() {
+			retryOrdinary := func() {
 				t.Helper()
 				if tc.peer {
 					if err := executor.ApplyMutation(ctx, mutation); err != nil || requireCommittedOriginSequence(t, executor, addOrigin) != 1 {
-						t.Fatalf("original peer Add repair = %v", err)
-					}
-				} else if tc.refuse && !retryLocal {
-					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); err != nil ||
-						executor.LocalSeq(runtime.NodeID()) != local+2 {
-						t.Fatalf("original local Add repair = %v", err)
+						t.Fatalf("fresh peer Add retry = %v", err)
 					}
 				} else {
-					if retryLocal {
+					if tc.refuse {
 						reply, err = public.AddEdges(ctx, request)
 					}
 					if err != nil || reply.GetWritten() != 3 || !slices.Equal(reply.GetEffectiveWeights(), []float32{1 << 30, 0, 0}) {
@@ -7620,13 +7605,13 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 			if tc.repairFirst {
 				repairUnrelated()
 				if tc.peer && requireCommittedOriginSequence(t, executor, addOrigin) != 0 ||
-					!tc.peer && (executor.LocalSeq(runtime.NodeID()) != local || executor.pendingLocalMutation == nil) {
+					!tc.peer && executor.LocalSeq(runtime.NodeID()) != local {
 					t.Fatal("repairing the protected Add selected the blocked ordinary Add")
 				}
-				repairOrdinary()
+				retryOrdinary()
 			} else {
-				repairOrdinary()
-				if requireCommittedOriginSequence(t, executor, origin) != 0 {
+				retryOrdinary()
+				if requireCommittedOriginSequence(t, executor, origin) != 0 || executor.provedPeerGraphOwner(origin) != held {
 					t.Fatal("ordinary Add selected other protected Sources")
 				}
 				repairUnrelated()
@@ -7636,20 +7621,29 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 				wantOrigin, wantSeq = addOrigin, 1
 			}
 			var selectedStamp hlc.Timestamp
+			var originalSelected bool
 			if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
 				m, ok := graphMutationFromLog(entry.Op)
-				if !ok || !slices.Equal(m.GetOrigin(), wantOrigin[:]) || m.GetSeq() != wantSeq {
+				if !ok {
 					return nil
 				}
-				selectedStamp = hlcFromProto(m.GetHlc())
-				if original != nil {
+				switch {
+				case hlc.NodeID(m.GetOrigin()) == origin && m.GetSeq() == 1:
 					raw, err := encodeReceiptWALUnion(entry.Op)
-					if err != nil || !bytes.Equal(raw, original) {
-						t.Fatalf("ordinary Add repair changed the original WAL: %v", err)
+					if err != nil || !bytes.Equal(raw, original) || originalSelected {
+						t.Fatalf("protected Add repair changed the Original relay bytes or published twice: %v", err)
 					}
+					originalSelected = true
+				case hlc.NodeID(m.GetOrigin()) == wantOrigin && m.GetSeq() == wantSeq:
+					effect, ok := entry.Op.(*graphAddEffectEnvelope)
+					if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) ||
+						!proto.Equal(m.GetOp().GetAddEdges(), peer) || selectedStamp != (hlc.Timestamp{}) {
+						t.Fatalf("fresh Add changed its slots, inputs or publication count: %+v", entry)
+					}
+					selectedStamp = hlcFromProto(m.GetHlc())
 				}
 				return nil
-			}); err != nil || selectedStamp == (hlc.Timestamp{}) || executor.publicationFaultCount != 0 {
+			}); err != nil || !originalSelected || selectedStamp == (hlc.Timestamp{}) || executor.publicationFaultCount != 0 {
 				t.Fatalf("selected Add/owner = %+v/%v, pending %d", selectedStamp, err, executor.publicationFaultCount)
 			}
 			if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, key); err != nil {
@@ -7918,11 +7912,14 @@ func TestGraphOnlyFiniteEndpointsSettleAfterAcknowledgement(t *testing.T) {
 
 func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 	for _, order := range []struct {
-		name   string
-		owners [2]int
+		name        string
+		owners      [2]int
+		bothApplied bool
 	}{
-		{name: "promoting owner acknowledges first", owners: [2]int{0, 1}},
-		{name: "promoting owner acknowledges last", owners: [2]int{1, 0}},
+		{name: "promoting owner acknowledges first", owners: [2]int{0, 1}, bothApplied: true},
+		{name: "promoting owner acknowledges last", owners: [2]int{1, 0}, bothApplied: true},
+		{name: "fresh retry before promoting owner", owners: [2]int{1, 0}},
+		{name: "fresh retry after promoting owner", owners: [2]int{0, 1}},
 	} {
 		t.Run(order.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -7972,13 +7969,28 @@ func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 							}}},
 					}
 					restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: []float32{3, 7}[i]}}, refusal)
-					err := retainPeerGraphOriginalForTest(t, service, mutations[i])
+					fresh := i == 1 && !order.bothApplied
+					first := service.provedPeerGraphOwner(origins[0])
+					var err error
+					if fresh {
+						err = service.ApplyMutation(ctx, mutations[i])
+					} else {
+						err = retainPeerGraphOriginalForTest(t, service, mutations[i])
+					}
 					restore()
 					if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, origin) != 0 {
 						t.Fatalf("original %d rejection = %v", i, err)
 					}
 					pending := service.pendingMutations[origin][1]
-					if pending == nil || !pending.applied || !pending.walOp.(*graphAddEffectEnvelope).ownedRows.RequiresIsolatedStorage() {
+					if fresh {
+						if pending == nil || pending.applied || pending.faulted || pending.walOp != nil || !proto.Equal(pending.mutation, mutations[i]) ||
+							service.publicationFaultCount != 1 || service.provedPeerGraphOwner(origins[0]) != first {
+							t.Fatalf("refused overlapping Add changed prior custody: %+v", pending)
+						}
+						if weight, found := rt.graph.GetWeight(edge.Tail, edge.Head); !found || weight != 3 {
+							t.Fatalf("refused overlapping Add remained in the fold: %g/%t", weight, found)
+						}
+					} else if pending == nil || !pending.applied || !pending.walOp.(*graphAddEffectEnvelope).ownedRows.RequiresIsolatedStorage() {
 						t.Fatalf("original %d did not retain its independent row owner", i)
 					}
 					checkResident(true)
@@ -7994,7 +8006,7 @@ func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 					if step == 0 && requireCommittedOriginSequence(t, service, origins[1-i]) != 0 {
 						t.Fatal("first repair crossed the other origin")
 					}
-					checkResident(step == 0)
+					checkResident(step == 0 && (order.bothApplied || i == 1))
 				}
 				if service.publicationFaultCount != 0 || len(service.pendingMutations) != 0 {
 					t.Fatal("both exact repairs must finish")

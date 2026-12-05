@@ -93,7 +93,7 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 }
 
 // Callers already own the serving cut. A fresh certified Add is accepted at
-// durable selection even if disjoint Originals still await repair.
+// durable selection, even when its plan borrows from an applied Original.
 func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, local bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
@@ -130,7 +130,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	namespaced := s.runtime.namespaceFormat == keyspace.Version
 	rollbackRefusal := !overPending && settledHeaders && (local || namespaced)
-	if disjoint && namespaced {
+	if overPending && settledHeaders && namespaced {
 		rollbackRefusal = graph.StorageBoundTo(s.runtime.GraphStore())
 		if !graphOnly && !rollbackRefusal {
 			return nil, nil, connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)

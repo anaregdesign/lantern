@@ -85,14 +85,13 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 	}
 	name, items := replicatedEdgeAddItems(pending.mutation)
 	graph := executor.storedEdgeGraphLocked()
-	var disjointEndpoints map[string]struct{}
+	var pendingEndpoints map[string]struct{}
 	if graph == nil && len(items) != 0 {
 		graph = executor.dirtyGraphOnlyStoredEdgeGraphLocked()
-		disjointEndpoints = edgeWriteEndpointSet(items)
-		if graph == nil || !graph.StorageBoundTo(executor.runtime.GraphStore()) ||
-			!executor.canStageDisjointEdgeEndpointsLocked(disjointEndpoints) {
-			t.Fatal("peer Add fixture does not own a disjoint, selected preimage")
+		if graph == nil || !graph.StorageBoundTo(executor.runtime.GraphStore()) {
+			t.Fatal("peer Add fixture does not own a selected preimage")
 		}
+		pendingEndpoints = edgeWriteEndpointSet(items)
 	}
 	if graph == nil || !graph.UsesSettledUnprojectedEdgeHeaders() || pending.applied || pending.faulted {
 		t.Fatal("peer graph fixture does not own a staged publication cut")
@@ -161,8 +160,9 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var ordinary bool
 	var err error
-	if disjointEndpoints != nil {
-		stage, ordinary, err = executor.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, stamp, nil, disjointEndpoints, true)
+	if pendingEndpoints != nil {
+		disjoint := executor.canStageDisjointEdgeEndpointsLocked(pendingEndpoints)
+		stage, ordinary, err = executor.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, stamp, nil, pendingEndpoints, disjoint)
 	} else {
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
 	}
