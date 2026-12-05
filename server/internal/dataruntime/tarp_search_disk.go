@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -239,8 +240,24 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	scope := graphcache.AdmittedQueryView(ctx)
 	budget := spec.Budget
 	budget.MaxQueryBytes = int64(spec.MaxQueryBytes)
-	ranked, stats, err := index.SearchPrefixAtWithChanges(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
-		spec.Options, spec.Phrase, budget, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
+	var reservePositions func(uint64) error
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	var usedWorkspace bool
+	if workspace.Reserve != nil && workspace.Finish != nil {
+		reservePositions = func(bytes uint64) error {
+			usedWorkspace = true
+			return workspace.Reserve(bytes)
+		}
+	}
+	ranked, stats, err := index.SearchPrefixAtWithPositionWorkspace(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
+		spec.Options, spec.Phrase, budget, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys), reservePositions)
+	if usedWorkspace {
+		// Position lists are local to ranking. The ranked keys and hydrated
+		// response/session have their existing, independent ownership.
+		if finishErr := workspace.Finish(0); err == nil {
+			err = finishErr
+		}
+	}
 	var analysisLimit *search.AnalysisLimitError
 	if reader.noteDerivedFault(index, err) || errors.As(err, &analysisLimit) {
 		err = errors.Join(search.ErrIndexIncomplete, err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -681,6 +683,112 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 			})
 			if hits := latest.GetHits(); err != nil || len(hits) != 1 || hits[0].GetVertex().GetString_() != "needle after" {
 				t.Fatalf("next Search did not capture the selected postimage: %v, %v", latest, err)
+			}
+		})
+	}
+}
+
+func TestTarpDiskSearchPositionWorkspaceRefundsBeforeProjectionAndCursor(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	executor.WithSearchLimits(SearchLimits{Enabled: true, PositionsEnabled: true})
+	text := strings.Repeat("alpha beta ", 2050)
+	if _, err := executor.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "doc:a", Value: &pb.Vertex_String_{String_: text}},
+		{Key: "doc:b", Value: &pb.Vertex_String_{String_: text}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "position-work/v1",
+		project:  func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer: search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil), options: []search.IndexOption{search.WithPositions()},
+		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	projection := pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX
+	request := &pb.SearchVerticesRequest{Query: "alpha beta", Options: &pb.SearchOptions{Phrase: true}, Limit: 1, Projection: projection}
+	for _, test := range []struct {
+		name string
+		code connect.Code
+	}{
+		{"Refused", connect.CodeResourceExhausted},
+		{"Canceled", connect.CodeCanceled},
+		{"ExactRetryAndOldCursor", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var inUse bool
+			var reserves, finishes, output int
+			requestCtx := requestbudget.WithResponseWorkspace(ctx, func(uint64) error {
+				if inUse {
+					t.Fatal("position workspace overlapped full output hydration")
+				}
+				output++
+				return nil
+			}, requestbudget.ResponseWorkspace{
+				Reserve: func(bytes uint64) error {
+					inUse = true
+					reserves++
+					// Refuse after the first list has already been read.
+					if bytes > 150<<10 {
+						switch test.code {
+						case connect.CodeResourceExhausted:
+							return connect.NewError(test.code, errors.New("shared search capacity"))
+						case connect.CodeCanceled:
+							cancel()
+							return ctx.Err()
+						}
+					}
+					return nil
+				},
+				Finish: func(retained uint64) error {
+					if retained != 0 || !inUse {
+						t.Fatal("ranking positions escaped their request workspace")
+					}
+					inUse = false
+					finishes++
+					return nil
+				},
+			})
+			response, err := executor.SearchVertices(requestCtx, request)
+			if reserves < 3 || finishes != 1 || inUse {
+				t.Fatalf("position workspace reserves=%d finishes=%d", reserves, finishes)
+			}
+			if !runtime.tarp.diskSearch.mu.TryLock() {
+				t.Fatal("ranking leaked its selected disk reader")
+			}
+			runtime.tarp.diskSearch.mu.Unlock()
+			if test.code != 0 {
+				if response != nil || connect.CodeOf(err) != test.code || output != 0 {
+					t.Fatalf("ranking refusal projected results: %v, %v, %d", response, err, output)
+				}
+				return
+			}
+			if err != nil || output == 0 || len(response.GetHits()) != 1 || response.GetHits()[0].GetKey() != "doc:a" ||
+				response.GetHits()[0].GetVertex().GetString_() != text || len(response.GetNextCursor()) == 0 {
+				t.Fatalf("admitted phrase rank lost its first page: %v", err)
+			}
+
+			if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: "doc:b", Value: &pb.Vertex_String_{String_: "replacement"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reservesBefore, finishesBefore := reserves, finishes
+			request.Cursor = response.GetNextCursor()
+			response, err = executor.SearchVertices(requestCtx, request)
+			if err != nil || len(response.GetHits()) != 1 || response.GetHits()[0].GetKey() != "doc:b" ||
+				response.GetHits()[0].GetVertex().GetString_() != text || len(response.GetNextCursor()) != 0 ||
+				reserves != reservesBefore || finishes != finishesBefore {
+				t.Fatalf("old cursor reranked or changed its retained result: %v", err)
 			}
 		})
 	}

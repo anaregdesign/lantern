@@ -46,6 +46,14 @@ func (idx *DiskIndex) SearchAtWithChanges(ctx context.Context, query string, k i
 // the optional accept predicate. It uses the complete live corpus statistics
 // and validates every referenced live document before applying either filter.
 func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error]) ([]Result[string], Stats, error) {
+	return idx.SearchPrefixAtWithPositionWorkspace(ctx, query, keyPrefix, k, accept, opts, phrase, budget, now, changes, nil)
+}
+
+// SearchPrefixAtWithPositionWorkspace lends a temporary workspace to each
+// authorized candidate's disk position decoding. The caller releases the
+// workspace after ranking returns. Reservations are per-field high-water
+// requests; previously decoded terms on that field are still live.
+func (idx *DiskIndex) SearchPrefixAtWithPositionWorkspace(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error], reservePositions func(uint64) error) ([]Result[string], Stats, error) {
 	if now.Before(idx.footer.Source.Watermark) {
 		return nil, Stats{}, ErrIndexIncomplete
 	}
@@ -94,7 +102,7 @@ func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyP
 	}
 	defer snap.Close()
 	q := &diskQuery{
-		index: idx, snap: snap, work: work, terms: make(map[Token]*diskQueryTerm),
+		index: idx, snap: snap, work: work, terms: make(map[Token]*diskQueryTerm), reservePositions: reservePositions,
 		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, keyPrefix: keyPrefix,
 	}
 	value, err := q.required(diskKey(idx.base, diskFooterRow))
@@ -166,19 +174,20 @@ func diskPhraseTokens(tokens []Token) []Token {
 }
 
 type diskQuery struct {
-	index        *DiskIndex
-	snap         *tarp.Snapshot
-	work         *workTracker
-	terms        map[Token]*diskQueryTerm
-	cursorBytes  int
-	now          time.Time
-	stats        [numTokenClasses][numDocumentFields]diskFieldStats
-	capacity     diskCapacity
-	overlay      diskQueryOverlay
-	keepVersions bool
-	keyPrefix    string
-	docLookupKey []byte
-	capacityOnly bool // Admission and inspection charge every posting but need only its document frequencies.
+	index            *DiskIndex
+	snap             *tarp.Snapshot
+	work             *workTracker
+	terms            map[Token]*diskQueryTerm
+	cursorBytes      int
+	now              time.Time
+	stats            [numTokenClasses][numDocumentFields]diskFieldStats
+	capacity         diskCapacity
+	overlay          diskQueryOverlay
+	keepVersions     bool
+	keyPrefix        string
+	docLookupKey     []byte
+	reservePositions func(uint64) error
+	capacityOnly     bool // Admission and inspection charge every posting but need only its document frequencies.
 }
 
 func (q *diskQuery) read(key []byte) ([]byte, error) {
@@ -556,8 +565,9 @@ func (q *diskQuery) proximity(terms []*diskQueryTerm, id uint64) (float64, error
 }
 
 func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int) ([][]uint64, error) {
-	out := make([][]uint64, 0, len(terms))
-	cache := make(map[*diskQueryTerm][]uint64, len(terms))
+	var out [][]uint64
+	var cache map[*diskQueryTerm][]uint64
+	var retained uint64
 	for _, term := range terms {
 		if term.posting.id != id || term.posting.positions[field] == 0 {
 			continue
@@ -569,11 +579,40 @@ func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int) (
 		if err := q.work.visit(WorkPositionVisits, int64(count)); err != nil {
 			return nil, err
 		}
+		if out == nil {
+			if q.reservePositions != nil {
+				// The result slice and term map coexist for the field.
+				retained = 128 * uint64(len(terms))
+				if err := q.reservePositions(retained); err != nil {
+					return nil, err
+				}
+			}
+			out = make([][]uint64, 0, len(terms))
+			cache = make(map[*diskQueryTerm][]uint64, len(terms))
+		}
 		positions := cache[term]
 		if term.posting.overlay != nil {
 			positions = term.posting.overlay[field]
 		}
 		if positions == nil {
+			if q.reservePositions != nil {
+				// Backing growth and its previous array can coexist. Each
+				// checked chunk has at most ten bytes per position, with an
+				// escaped term key and one independently owned Tarp value.
+				var scratch uint64
+				if len(term.posting.inline[field]) == 0 {
+					scratch = 512 + 16*uint64(len(term.token.Term)) + 40*min(count, diskPositionChunk)
+				}
+				// Four uint64 widths cover capacity rounding and
+				// simultaneous old/new Go backing arrays during growth.
+				if scratch > math.MaxUint64-retained || count > (math.MaxUint64-retained-scratch)/32 {
+					return nil, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
+				}
+				retained += 32 * count
+				if err := q.reservePositions(retained + scratch); err != nil {
+					return nil, err
+				}
+			}
 			var err error
 			positions, err = q.readPositions(term.token, id, field, count, term.posting.inline[field])
 			if err != nil {
@@ -593,11 +632,11 @@ func (q *diskQuery) readPositions(token Token, id uint64, field int, count uint6
 	}
 	for chunk := uint64(0); count != 0; chunk++ {
 		key := diskKey(q.index.base, diskPositionRow, uint8(token.Class), token.Term, id, uint8(field), chunk)
-		value, err := q.required(key)
+		n := min(count, diskPositionChunk)
+		value, err := q.readPositionChunk(key, n)
 		if err != nil {
 			return nil, err
 		}
-		n := min(count, diskPositionChunk)
 		positions, err = decodeDiskPositions(positions, value, n)
 		if err != nil {
 			return nil, err
@@ -605,6 +644,28 @@ func (q *diskQuery) readPositions(token Token, id uint64, field int, count uint6
 		count -= n
 	}
 	return positions, nil
+}
+
+func (q *diskQuery) readPositionChunk(key []byte, count uint64) ([]byte, error) {
+	if q.reservePositions == nil {
+		return q.required(key)
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
+		return nil, err
+	}
+	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+		if err := q.work.visit(WorkDiskReadBytes, width); err != nil {
+			return err
+		}
+		if width < int64(count) || width > 10*int64(count) {
+			return diskInvalid("invalid position chunk length")
+		}
+		return nil
+	})
+	if errors.Is(err, tarp.ErrNotFound) {
+		return nil, diskInvalid("missing published index row")
+	}
+	return value, err
 }
 
 func decodeDiskPositions(positions []uint64, value []byte, count uint64) ([]uint64, error) {
