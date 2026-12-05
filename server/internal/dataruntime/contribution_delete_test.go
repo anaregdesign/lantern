@@ -16,6 +16,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -659,6 +660,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 		refuses         bool
 		peerC2          bool
 		rollsBack       bool
+		appendFirst     bool
 		rebased         bool
 		retained        bool
 		mixed           bool
@@ -668,18 +670,19 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 		{name: "independent Add publishes without retaining an owner", appendSucceeds: true},
 		{name: "physical header retired"},
 		{name: "physical header kept", kept: true},
-		{name: "refused local C2 repairs before original Append", kept: true, refuses: true},
-		{name: "refused peer C2 repairs before original Append", kept: true, refuses: true, peerC2: true},
+		{name: "refused local C2 retries before original Append", kept: true, refuses: true},
+		{name: "refused peer C2 retries before original Append", kept: true, refuses: true, peerC2: true},
 		{name: "terminal C2 retains the original accepted WAL", terminal: true},
-		{name: "terminal local C2 repairs before original Append", terminal: true, refuses: true},
-		{name: "terminal peer C2 repairs before original Append", terminal: true, refuses: true, peerC2: true},
+		{name: "terminal local C2 retries before original Append", terminal: true, refuses: true},
+		{name: "terminal peer C2 retries before original Append", terminal: true, refuses: true, peerC2: true},
+		{name: "ordinary refusal leaves the original Append free to repair", terminal: true, refuses: true, appendFirst: true},
 		{name: "terminal C2 capacity refusal restores original Append", terminal: true, rollsBack: true},
 		{name: "terminal C2 selects over the acknowledged rebase", terminal: true, rebased: true},
 		{name: "terminal C2 abort restores the acknowledged rebase", terminal: true, rebased: true, rollsBack: true},
-		{name: "terminal local C2 repairs with an elapsed physical Source", terminal: true, refuses: true, retained: true},
-		{name: "terminal peer C2 repairs with an elapsed physical Source", terminal: true, refuses: true, peerC2: true, retained: true},
+		{name: "terminal local C2 retries with an elapsed physical Source", terminal: true, refuses: true, retained: true},
+		{name: "terminal peer C2 retries with an elapsed physical Source", terminal: true, refuses: true, peerC2: true, retained: true},
 		{name: "one C2 stages mixed pending and settled Sources", kept: true, mixed: true, settledSurvives: true},
-		{name: "original mixed C2 repairs a settled retirement and pending Sources", kept: true, mixed: true, refuses: true},
+		{name: "refused mixed C2 retries a settled retirement and pending Sources", kept: true, mixed: true, refuses: true},
 	} {
 		run := func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
@@ -819,14 +822,27 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if !ok || owner.ownedRows != nil || !owner.addStorage.Floors.HasWriteScope() || owner.addStorage.Floors.ChangesEdgeMembership(graphcache.EdgeKey[string](key)) {
 				t.Fatal("test requires the ordinary Add owner of an existing Edge")
 			}
-			var wantWAL []byte
-			otherOwner := executor.pendingMutations[otherPeer][1]
-			if test.terminal {
-				wantWAL, err = encodeReceiptWALUnion(owner)
-				if err != nil {
-					t.Fatal(err)
+			wantWAL, err := encodeReceiptWALUnion(owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkAppendWAL := func() {
+				t.Helper()
+				var matched bool
+				if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
+					mutation, ok := graphMutationFromLog(entry.Op)
+					if !ok || !slices.Equal(mutation.GetOrigin(), peer[:]) || mutation.GetSeq() != 1 {
+						return nil
+					}
+					raw, err := encodeReceiptWALUnion(entry.Op)
+					matched = err == nil && slices.Equal(raw, wantWAL)
+					return err
+				}); err != nil || !matched {
+					t.Fatalf("Append repair did not publish the original accepted WAL: %t/%v", matched, err)
 				}
-			} else {
+			}
+			otherOwner := executor.pendingMutations[otherPeer][1]
+			if !test.terminal {
 				if err := executor.ApplyMutation(ctx, otherMutation); err != nil || requireCommittedOriginSequence(t, executor, otherPeer) != 1 {
 					t.Fatalf("unrelated original WAL repair: %v", err)
 				}
@@ -892,6 +908,12 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 			}
 			beforeEdgeCount := runtime.graph.EdgeCount()
+			beforeResident := runtime.graph.ResidentEdgeCount()
+			beforeCausal := runtime.graph.CausalMetadataStats()
+			beforeFaults := executor.publicationFaultCount
+			beforeRevision := runtime.GraphStore().CommittedRevision()
+			beforeReadViews := runtime.GraphStore().StorageObservation().GraphReadViews
+			beforeRelay, _ := runtime.log.LastSeq()
 			var scoped bool
 			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 				if tx, ok := writer.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {
@@ -915,7 +937,9 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				pointOrigin = hlc.NodeID{16}
 				var physical []*pb.EdgeContributionKey
 				for _, contribution := range contributions {
-					physical = append(physical, &pb.EdgeContributionKey{Tail: "data:" + tail, Head: "data:" + head, ContribId: contribution.GetContribId()})
+					physical = append(physical, &pb.EdgeContributionKey{
+						Tail: "data:" + contribution.GetTail(), Head: "data:" + contribution.GetHead(), ContribId: contribution.GetContribId(),
+					})
 				}
 				pointAt := runtime.clock.Now().WallNs
 				point = &pb.Mutation{
@@ -934,14 +958,36 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if !scoped {
 				t.Fatalf("ordinary Append overlap did not stage a point writer (terminal %t): %v", test.terminal, err)
 			}
-			if test.rollsBack {
-				if !errors.Is(err, tarp.ErrTooLarge) || executor.pendingLocalMutation != nil ||
-					requireCommittedOriginSequence(t, executor, pointOrigin) != pointBefore {
-					t.Fatalf("rejected terminal C2 retained an effect: %v", err)
+			if test.refuses || test.rollsBack {
+				wantRefusal := error(refused)
+				if test.rollsBack {
+					wantRefusal = tarp.ErrTooLarge
 				}
+				afterCausal := runtime.graph.CausalMetadataStats()
+				relay, _ := runtime.log.LastSeq()
+				if resp != nil || !errors.Is(err, wantRefusal) || executor.pendingLocalMutation != nil ||
+					executor.provedPeerGraphOwner(peer) != pending || executor.publicationFaultCount != beforeFaults ||
+					requireCommittedOriginSequence(t, executor, pointOrigin) != pointBefore || relay != beforeRelay ||
+					runtime.GraphStore().CommittedRevision() != beforeRevision ||
+					runtime.GraphStore().StorageObservation().GraphReadViews != beforeReadViews ||
+					runtime.graph.EdgeCount() != beforeEdgeCount || runtime.graph.ResidentEdgeCount() != beforeResident ||
+					afterCausal.EdgeEntries != beforeCausal.EdgeEntries ||
+					!afterCausal.OldestEdgeRetentionDeadline.Equal(beforeCausal.OldestEdgeRetentionDeadline) {
+					t.Fatalf("refused C2 altered the selected cut or applied Append: %v/%v; faults=%d", resp, err, executor.publicationFaultCount)
+				}
+				if test.peerC2 {
+					queued := executor.pendingMutations[pointOrigin][1]
+					if queued == nil || queued.applied || queued.faulted || queued.walOp != nil ||
+						queued.originProof != nil || !proto.Equal(queued.mutation, point) {
+						t.Fatalf("refused C2 did not keep only the unapplied peer Original: %+v", queued)
+					}
+				}
+			}
+			if test.rollsBack || test.appendFirst {
 				if err := executor.ApplyMutation(ctx, add); err != nil || requireCommittedOriginSequence(t, executor, peer) != 1 {
 					t.Fatalf("terminal C2 abort did not restore the original Append: %v", err)
 				}
+				checkAppendWAL()
 				rows, err := diskRows()
 				if err != nil {
 					t.Fatal(err)
@@ -958,57 +1004,38 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				if test.appendFirst {
+					resp, err := executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{Contributions: contributions})
+					if err != nil || !slices.Equal(resp.GetExisted(), wanted) || resp.GetDeleted() != int32(countExisted(wanted)) ||
+						requireCommittedOriginSequence(t, executor, pointOrigin) != pointBefore+1 ||
+						executor.provedPeerGraphOwner(otherPeer) != otherOwner {
+						t.Fatalf("fresh C2 did not select after original Append repair: %v/%v", resp, err)
+					}
+				}
 				return
 			}
 			if test.refuses {
-				if !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, pointOrigin) != pointBefore {
-					t.Fatalf("definite C2 refusal advanced its Origin: %v", err)
-				}
-				pointOwner := executor.pendingLocalMutation
-				if test.peerC2 {
-					pointOwner = executor.pendingMutations[pointOrigin][1]
-				}
-				if pointOwner == nil {
-					t.Fatal("refused C2 lost its exact accepted effect")
-				}
-				effect, ok := pointOwner.walOp.(*graphDeleteEffectEnvelope)
-				if !ok || effect.contributionRows == nil {
-					t.Fatal("refused C2 lost its selected Source preimages")
-				}
-				if test.mixed && len(effect.AcceptedIndexes) != len(contributions) {
-					t.Fatalf("original mixed C2 lost accepted positions: %v", effect.AcceptedIndexes)
-				}
-				originalBytes, err := encodeReceiptWALUnion(effect)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := executor.ApplyMutation(ctx, add); connect.CodeOf(err) != connect.CodeUnavailable ||
-					requireCommittedOriginSequence(t, executor, peer) != 0 || executor.pendingMutations[peer][1] != pending {
-					t.Fatalf("overlapping Append repaired before the C2 selection: %v", err)
-				}
 				if test.peerC2 {
 					err = executor.ApplyMutation(ctx, point)
 				} else {
-					executor.replicationCutMu.Lock()
-					err = executor.repairLocalOriginWrite(ctx, pointOwner)
-					executor.replicationCutMu.Unlock()
+					resp, err = executor.Public().DeleteEdgeContributions(ctx, &pb.DeleteEdgeContributionsRequest{Contributions: contributions})
 				}
-				if err != nil || requireCommittedOriginSequence(t, executor, pointOrigin) != pointBefore+1 {
-					t.Fatalf("original C2 repair = %v", err)
+				relay, _ := runtime.log.LastSeq()
+				if err != nil || requireCommittedOriginSequence(t, executor, pointOrigin) != pointBefore+1 || relay != beforeRelay+1 {
+					t.Fatalf("fresh C2 did not select exactly once on retry: %v", err)
 				}
-				var exact bool
-				if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
-					mutation, ok := graphMutationFromLog(entry.Op)
-					if !ok || !slices.Equal(mutation.GetOrigin(), pointOrigin[:]) || mutation.GetSeq() != pointBefore+1 {
-						return nil
+				entries := mustRetainedPayloads(t, runtime.log)
+				effect, ok := entries[len(entries)-1].Op.(*graphDeleteEffectEnvelope)
+				if !ok || len(effect.AcceptedIndexes) != len(contributions) || test.peerC2 && !proto.Equal(effect.GraphMutation(), point) {
+					t.Fatalf("fresh C2 lost its selected request slots or sender Original: %+v", effect)
+				}
+				for slot, accepted := range effect.AcceptedIndexes {
+					if accepted != uint32(slot) {
+						t.Fatalf("C2 retry changed accepted position %d to %d", slot, accepted)
 					}
-					raw, err := encodeReceiptWALUnion(entry.Op)
-					exact = err == nil && slices.Equal(raw, originalBytes)
-					return err
-				}); err != nil || !exact {
-					t.Fatalf("C2 repair rewrote its accepted original: %t/%v", exact, err)
 				}
-			} else if err != nil || !slices.Equal(resp.GetExisted(), wanted) || resp.GetDeleted() != int32(countExisted(wanted)) {
+			}
+			if !test.peerC2 && (err != nil || !slices.Equal(resp.GetExisted(), wanted) || resp.GetDeleted() != int32(countExisted(wanted))) {
 				t.Fatalf("independently selected contribution Delete = %v/%v, want %v", resp, err, wanted)
 			}
 			if requireCommittedOriginSequence(t, executor, peer) != 0 {
@@ -1088,21 +1115,10 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			if err := executor.ApplyMutation(ctx, add); err != nil || requireCommittedOriginSequence(t, executor, peer) != 1 {
 				t.Fatalf("original ordinary Add repair = %v, frontier %d", err, requireCommittedOriginSequence(t, executor, peer))
 			}
+			checkAppendWAL()
 			if test.terminal {
 				if err := runtime.GraphStore().WithReadView(checkTerminalPhysical); err != nil {
 					t.Fatal(err)
-				}
-				var matched bool
-				if err := runtime.log.VisitRetained(func(entry mutationlog.Entry) error {
-					mutation, ok := graphMutationFromLog(entry.Op)
-					if !ok || !slices.Equal(mutation.GetOrigin(), peer[:]) || mutation.GetSeq() != 1 {
-						return nil
-					}
-					raw, err := encodeReceiptWALUnion(entry.Op)
-					matched = err == nil && slices.Equal(raw, wantWAL)
-					return err
-				}); err != nil || !matched {
-					t.Fatalf("neutral graph repair did not publish the original accepted WAL: %t/%v", matched, err)
 				}
 				if requireCommittedOriginSequence(t, executor, otherPeer) != 0 || executor.pendingMutations[otherPeer][1] != otherOwner {
 					t.Fatal("terminal original repair released another WAL owner")

@@ -114,6 +114,14 @@ operation retains only the checked identity across publication or repair.
 The revived Vertex remains part of that Original if an independent
 Contribution Delete retires its accepted Sources first.
 
+A certified Contribution Delete may borrow the exact Source scope of an
+applied ordinary Append and include disjoint settled victims in the same
+transaction. A definite refusal rolls back its temporary Source fold and
+causal edits, including a terminal fold over a previously acknowledged
+retirement. It does not acquire a second repair owner. The Append can repair
+before or after the Delete's next successful attempt, with its Original
+unchanged in either order.
+
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
 every touching owner and borrows its incidence on the admitted cut. It keeps

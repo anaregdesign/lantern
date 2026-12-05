@@ -626,17 +626,6 @@ func (tx *EdgeContributionDeleteTransaction[S, T]) Apply() {
 	tx.stage.applyLocked()
 }
 
-// RetainPendingContributionDelete hands an applied, definitively refused
-// point writer to the enclosing original operation. The caller must publish
-// the same immutable effect on repair, and commit this transaction to release
-// the applied projection and visibility gates.
-func (tx *EdgeContributionDeleteTransaction[S, T]) RetainPendingContributionDelete() *AppliedContributionDeletes[S, T] {
-	if tx == nil || tx.closed || !tx.stage.base.applied {
-		return nil
-	}
-	return tx.stage.point
-}
-
 func (tx *EdgeContributionDeleteTransaction[S, T]) Commit() {
 	if tx == nil || tx.closed || !tx.stage.base.applied {
 		panic("graphcache: staged contribution Delete committed after close")

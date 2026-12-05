@@ -9,7 +9,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
-	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -133,42 +132,10 @@ func (s *Executor) tryLocalContributionDeleteOverPending(
 	if err != nil {
 		return nil, err
 	}
-	effect, err := s.newLocalGraphDeleteEffectLocked(op, ts, expiration, result.AcceptedIndexes())
-	if err != nil {
+	if err := publication.commitLocalStoredDelete(ctx, stage, op, ts, expiration, result.AcceptedIndexes()); err != nil {
 		return nil, err
-	}
-	if err := publication.commitContributionDeleteOverPending(ctx, stage, effect, ts, nil, ""); err != nil {
-		return nil, err
-	}
-	if s.onAppend != nil {
-		s.onAppend()
 	}
 	return &pb.DeleteEdgeContributionsResponse{Existed: existed, Deleted: deleted}, nil
-}
-
-func (p *stagedPublication) commitContributionDeleteOverPending(
-	ctx context.Context, stage *graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex],
-	effect *graphDeleteEffectEnvelope, ts hlc.Timestamp, pending *pendingMutation, name string,
-) error {
-	disposition, err := p.commitGraph(ctx, effect, effect.GraphMutation(), ts, stage, stage.Apply, stage.Commit)
-	if !p.attempted || disposition == publicationPublished {
-		return err
-	}
-	rpcErr := publicationRPCError(err, disposition)
-	if !canRetainStagedGraphWAL(disposition, err) || errors.Is(err, graphstore.ErrInvalidRow) {
-		return rpcErr
-	}
-	effect.contributionRows = stage.RetainPendingContributionDelete()
-	if effect.contributionRows == nil {
-		return rpcErr
-	}
-	stage.Commit()
-	if pending == nil {
-		return p.service.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
-	}
-	pending.applied, pending.opName, pending.walOp = true, name, effect
-	p.service.markGraphWALPublicationFault(pending, err)
-	return rpcErr
 }
 
 func (s *Executor) storedExactEdgeDeleteGraphLocked(keys []graphcache.EdgeKey[string]) *graphcache.GraphCache[string, *pb.Vertex] {
@@ -430,7 +397,7 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, pending *pe
 		if err != nil {
 			return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 		}
-		if err := publication.commitContributionDeleteOverPending(ctx, stage, effect, ts, pending, name); err != nil {
+		if err := publication.publishStagedGraph(ctx, effect, ts, stage, stage.Apply, stage.Commit); err != nil {
 			return "", err
 		}
 		return name, nil
