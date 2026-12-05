@@ -297,14 +297,11 @@ func (r *Rows[K, V]) SourceAbsentAtOrder(ctx context.Context, snap *tarp.Snapsho
 	if err != nil {
 		return false, err
 	}
-	for _, physical := range [][]byte{primary, order} {
-		if _, err := snap.GetContext(ctx, physical); err == nil {
-			return false, nil
-		} else if !errors.Is(err, tarp.ErrNotFound) {
-			return false, err
-		}
+	if _, err := snap.GetContextWithAdmission(ctx, primary, checkSourceValueWidth); !errors.Is(err, tarp.ErrNotFound) {
+		return false, err
 	}
-	return true, nil
+	present, err := rowcodec.ReadEmpty(ctx, snap, order, "Source order row")
+	return err == nil && !present, err
 }
 
 // SourceFollowsBucket checks whether a proposed Source sorts after every row

@@ -524,16 +524,12 @@ func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix 
 	if err != nil {
 		return 0, err
 	}
-	value, err := snap.GetContext(ctx, key)
-	if errors.Is(err, tarp.ErrNotFound) {
+	header, found, err := readEdgeSourceHeader(ctx, snap, key, nil)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
 		return 0, errUnmatchedSnapshotSource
-	}
-	if err != nil {
-		return 0, err
-	}
-	header, err := decodeSourceSelectionHeader(value)
-	if err != nil {
-		return 0, err
 	}
 	if header.incarnation != incarnation {
 		return 0, fmt.Errorf("%w: %w", ErrInvalidRow, errInactiveSnapshotSource)

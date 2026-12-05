@@ -78,7 +78,7 @@ func (i tombstoneDeadlineIndex) checkProjectedWidth(width int64) error {
 
 func (i tombstoneDeadlineIndex) scanDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[tarp.Entry, error] {
 	lower, upper := tarp.PrefixRange(deadlineRowPrefix(gen, i.family))
-	return scanCausalRows(ctx, snap, snap.KeysRange(ctx, append(lower, 0), upper), i.checkProjectedWidth)
+	return rowcodec.ScanSized(ctx, snap, snap.KeysRange(ctx, append(lower, 0), upper), i.checkProjectedWidth)
 }
 
 // oldestWithScratch merges the leading deadlines of a selected family and

@@ -67,7 +67,7 @@ func (r *Rows[K, V]) walkEdgeBarriers(ctx context.Context, cut GenerationRows, e
 	}
 	_, identityKeys := any(r.keys).(tarp.StringCodec)
 	var count uint64
-	for raw, err := range cut.snapshot.ScanPrefix(ctx, deadlineRowPrefix(cut.generation, byte(EdgeBarrier))) {
+	for raw, err := range scanFloorRows(ctx, cut.snapshot, deadlineRowPrefix(cut.generation, byte(EdgeBarrier))) {
 		if err != nil {
 			return err
 		}

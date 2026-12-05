@@ -78,23 +78,7 @@ func readFloor(ctx context.Context, snap *tarp.Snapshot, key []byte, kind FloorK
 }
 
 func scanFloorRows(ctx context.Context, snap *tarp.Snapshot, prefix []byte) iter.Seq2[tarp.Entry, error] {
-	return scanCausalRows(ctx, snap, snap.KeysPrefix(ctx, prefix), checkFloorWidth)
-}
-
-// Keep the full scan's DATA verification without loading wrong-width values.
-func scanCausalRows(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], checkWidth func(int64) error) iter.Seq2[tarp.Entry, error] {
-	return func(yield func(tarp.Entry, error) bool) {
-		for key, err := range keys {
-			if err != nil {
-				yield(tarp.Entry{}, err)
-				return
-			}
-			value, err := snap.GetDataWithAdmission(ctx, key, checkWidth)
-			if !yield(tarp.Entry{Key: key, Value: value}, err) || err != nil {
-				return
-			}
-		}
-	}
+	return rowcodec.ScanSized(ctx, snap, snap.KeysPrefix(ctx, prefix), checkFloorWidth)
 }
 
 func (r *Rows[K, V]) PutFloor(b Writer, gen uint64, k FloorKey[K], f Floor) error {

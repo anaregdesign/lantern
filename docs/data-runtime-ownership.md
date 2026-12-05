@@ -610,17 +610,25 @@ reserving a sidecar base.
 
 GraphStore bounds the fixed-width LGS6 manifest, Vertex expiry watermark
 and each D4 deadline completion marker and revision before reading their
-DATA. It also checks the empty incoming-Edge and Source-order markers and
-exact incoming pair rows, and the 16-byte topology totals and degrees.
+DATA. The selected generation marker must be empty, and the managed
+Snapshot scan admits only empty or one-byte marker values before checking
+their contents and identity. GraphStore also checks the empty incoming-Edge
+and Source-order markers and exact incoming pair rows, and the 16-byte
+topology totals and degrees.
 Topology verification matches ordered degree keys before reading their
 values directly from DATA. Causal point and deadline preimage reads check
 the fixed D3/D4 payload width, empty deadline companions and the 24-byte
 Edge floor census. Ordered deadline verification and minimum scans read
 admitted DATA on the pinned cut. Only replay scratch floor rows can use an
 empty deletion mask; a projected deadline always needs its full primary.
-Width-valid rows still need the same content proof. These bounds do not
-cover reconstructed Graph keys, other Source and generation probes, or
-Tarp's verification during open.
+Ordered Edge causal and barrier walks and the hidden Source census use the
+same width-first DATA verification. Source scope and writer census probes
+admit the supported logical or scoped Edge header; certified scoped
+selection still requires the scoped header. Exact Source absence probes
+admit the primary width and empty order row without fetching oversized
+values. Width-valid rows still need the same content proof. These bounds
+do not cover aggregate Graph key reconstruction or maintenance work,
+generic Snapshot and Backup scans, or Tarp's verification during open.
 
 Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Variable row keys and encoded values

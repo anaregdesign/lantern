@@ -126,6 +126,98 @@ func TestSourceAbsentAtOrderChecksBothPhysicalRows(t *testing.T) {
 	}
 }
 
+func TestSourceAbsentAtOrderAdmitsFixedValues(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := EdgeKey[string]{Tail: "t\x00", Head: "h"}
+	id := SourceID{ContribID: [24]byte{1}}
+	stamp := hlc.Timestamp{WallNs: 7}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.PutEdge(w, gen, edge, Edge{HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	selected, err := rows.edgeSourceScopeOnCut(ctx, old.Snapshot, old.Generation, edge)
+	if err != nil || !selected.found {
+		t.Fatalf("missing original Edge: %v", err)
+	}
+	header, err := rowcodec.EncodeEdgeKey(selected.pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid, err := old.Snapshot.Get(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuple, err := selected.sourceTuple(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := tuple.PrimaryKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := tuple.OrderKey(stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAbsent := func(view *ReadView) error {
+		if absent, err := rows.SourceAbsentAtOrder(ctx, view.Snapshot, view.Generation, edge, id, stamp); err != nil || !absent {
+			return fmt.Errorf("expected exact Source absence: %t/%v", absent, err)
+		}
+		return nil
+	}
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		want uint64
+		fix  func() error
+	}{
+		{"Edge owner", header, 0, func() error { return db.raw.Put(header, valid) }},
+		{"Source primary", primary, 1, func() error { return db.raw.Delete(primary) }},
+		{"Source order", order, 1, func() error { return db.raw.Delete(order) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.raw.Put(tc.key, make([]byte, 64<<10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				before := db.raw.Stats().ValueCache
+				absent, err := rows.SourceAbsentAtOrder(ctx, view.Snapshot, view.Generation, edge, id, stamp)
+				after := db.raw.Stats().ValueCache
+				if reads := after.Hits - before.Hits + after.Misses - before.Misses; absent || !errors.Is(err, ErrInvalidRow) || reads != tc.want {
+					t.Errorf("wrong-width absence = %t/%v after %d DATA lookups, want invalid row after %d", absent, err, reads, tc.want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkAbsent(old); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.fix(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(checkAbsent); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestEdgeSourcesReclaimableStopsAtVerifiedLiveExplicitSource(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

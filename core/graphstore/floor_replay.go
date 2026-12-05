@@ -5,6 +5,7 @@ import (
 	"context"
 	"iter"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -22,7 +23,7 @@ func (r *Rows[K, V]) visitReplayFloors(ctx context.Context, original *ReadView, 
 ) error {
 	base := deadlineRowPrefix(original.Generation, byte(kind))
 	scratch := deadlineRowPrefix(scratchID, byte(kind))
-	next, stop := iter.Pull2(scanCausalRows(ctx, edited, edited.KeysPrefix(ctx, scratch), checkReplayFloorWidth))
+	next, stop := iter.Pull2(rowcodec.ScanSized(ctx, edited, edited.KeysPrefix(ctx, scratch), checkReplayFloorWidth))
 	defer stop()
 	edit, editErr, more := next()
 	visit := func(row tarp.Entry) error {

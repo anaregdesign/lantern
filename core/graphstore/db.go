@@ -224,8 +224,13 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	} else if err != nil {
 		return nil, err
 	} else {
-		marker, err := snap.Get(generationMarker(head.active))
-		if errors.Is(err, tarp.ErrNotFound) || (err == nil && len(marker) != 0) {
+		_, err := snap.GetContextWithAdmission(ctx, generationMarker(head.active), func(width int64) error {
+			if width != 0 {
+				return ErrInvalidManifest
+			}
+			return nil
+		})
+		if errors.Is(err, tarp.ErrNotFound) {
 			return nil, ErrInvalidManifest
 		}
 		if err != nil {

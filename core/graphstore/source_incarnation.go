@@ -100,16 +100,12 @@ func (r *Rows[K, V]) edgeSourceScopeOnCut(ctx context.Context, snap *tarp.Snapsh
 		return EdgeSourceSelection{}, err
 	}
 	selected := EdgeSourceSelection{pair: pair}
-	value, err := snap.GetContext(ctx, physical)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return selected, nil
-	}
-	if err != nil {
-		return EdgeSourceSelection{}, err
-	}
-	selected.header, err = decodeSourceSelectionHeader(value)
-	selected.found = err == nil
+	selected.header, selected.found, err = readEdgeSourceHeader(ctx, snap, physical, nil)
 	return selected, err
+}
+
+func readEdgeSourceHeader(ctx context.Context, snap *tarp.Snapshot, key []byte, charge func(int) error) (selectedSourceHeader, bool, error) {
+	return rowcodec.ReadSized(ctx, snap, key, decodeSourceSelectionHeader, charge, checkEdgeValueWidth)
 }
 
 func decodeSourceSelectionHeader(value []byte) (selectedSourceHeader, error) {

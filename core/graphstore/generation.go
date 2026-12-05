@@ -66,7 +66,13 @@ const snapshotGenerationMarker = "S"
 
 func readSnapshotGeneration(ctx context.Context, snap *tarp.Snapshot, head manifest) (uint64, error) {
 	var managed uint64
-	for row, err := range snap.ScanPrefix(ctx, []byte{'M'}) {
+	keys := snap.KeysPrefix(ctx, []byte{'M'})
+	for row, err := range rowcodec.ScanSized(ctx, snap, keys, func(width int64) error {
+		if width != 0 && width != int64(len(snapshotGenerationMarker)) {
+			return ErrInvalidManifest
+		}
+		return nil
+	}) {
 		if err != nil {
 			return 0, err
 		}
