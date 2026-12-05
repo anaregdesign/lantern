@@ -455,7 +455,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	return restored, nil
 }
 
-const relayOriginScratchWidth = len(hlc.NodeID{}) + 8 + 36
+const relayOriginScratchWidth = len(hlc.NodeID{}) + 8 + tarpOriginValueBytes
 
 // Sort only fixed Origin evidence from the retained relay. Ordering by
 // relay position inside each Origin proves contiguity without one map entry
@@ -466,7 +466,7 @@ func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView
 		if terminal.LastSeq == 0 {
 			return nil
 		}
-		raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, terminal.Origin))
+		raw, err := view.Snapshot.GetContextWithAdmission(ctx, tarpOriginKey(view.Generation, terminal.Origin), admitTarpOriginPrimaryWidth)
 		if errors.Is(err, tarp.ErrNotFound) {
 			return errors.New("relay terminal origin is missing from frontier")
 		}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"iter"
 	"math/bits"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -21,7 +22,10 @@ const (
 	tarpOriginForkBytes         = 2 * tarpOriginProofRefLen
 )
 
-var errInvalidTarpOriginProof = errors.New("invalid Tarp Origin proof")
+var (
+	errInvalidTarpOriginProof   = errors.New("invalid Tarp Origin proof")
+	errInvalidTarpOriginPrimary = errors.New("invalid Tarp Origin primary")
+)
 
 // A compressed binary prefix tree commits to the canonical Origin bytes.
 // Leaves are the existing primary rows. Persist only forks, by normalized
@@ -282,25 +286,69 @@ func verifyTarpOriginProofBuilder(ctx context.Context, snap *tarp.Snapshot, gen 
 	}}
 }
 
+type tarpOriginPrimary struct {
+	state OriginState
+	raw   []byte
+}
+
+func scanTarpOriginPrimaries(ctx context.Context, snap *tarp.Snapshot, gen uint64, after hlc.NodeID) iter.Seq2[tarpOriginPrimary, error] {
+	lower, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpRelayOrigin))
+	prefixLen := len(lower)
+	if after != (hlc.NodeID{}) {
+		lower = append(tarpOriginKey(gen, after), 0)
+	}
+	keys := snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+		if width != prefixLen+len(hlc.NodeID{}) {
+			return fmt.Errorf("%w: invalid Tarp origin key", errInvalidTarpOriginPrimary)
+		}
+		return nil
+	})
+	return func(yield func(tarpOriginPrimary, error) bool) {
+		for key, err := range keys {
+			if err != nil {
+				yield(tarpOriginPrimary{}, err)
+				return
+			}
+			id := hlc.NodeID(key[prefixLen:])
+			data, err := snap.GetDataWithAdmission(ctx, key, admitTarpOriginPrimaryWidth)
+			if err != nil {
+				yield(tarpOriginPrimary{}, err)
+				return
+			}
+			row, err := readTarpOrigin(data, id)
+			if err != nil {
+				yield(tarpOriginPrimary{}, fmt.Errorf("%w: %v", errInvalidTarpOriginPrimary, err))
+				return
+			}
+			if !yield(tarpOriginPrimary{state: row, raw: data}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func admitTarpOriginPrimaryWidth(width int64) error {
+	if width != int64(tarpOriginValueBytes) {
+		return fmt.Errorf("%w: invalid persisted origin position (value width)", errInvalidTarpOriginPrimary)
+	}
+	return nil
+}
+
 // Recompute the canonical proof from the exact persisted primary rows and
 // check the corresponding forks. Ordering and depth bound the verifier's
 // workspace, including when this cut has no retained relay suffix.
 func verifyTarpOriginCut(ctx context.Context, snap *tarp.Snapshot, gen uint64, cut tarpRelayCut, visit func(OriginState)) error {
 	proof := verifyTarpOriginProofBuilder(ctx, snap, gen)
-	lower, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpRelayOrigin))
 	var count uint64
-	for item, err := range snap.ScanRange(ctx, lower, upper) {
+	for primary, err := range scanTarpOriginPrimaries(ctx, snap, gen, hlc.NodeID{}) {
 		if err != nil {
 			return err
 		}
-		state, err := decodeTarpOriginEntry(item, len(lower))
-		if err != nil {
-			return err
-		}
+		state := primary.state
 		if cut.receipts && state.LastHLC.NodeID != state.Origin {
 			return errors.New("stored receipt origin HLC identity mismatch")
 		}
-		if err := proof.add(state.Origin, item.Value); err != nil {
+		if err := proof.add(state.Origin, primary.raw); err != nil {
 			return err
 		}
 		count++

@@ -36,8 +36,14 @@ startup, writer, Snapshot selection and pinned Origin cuts before reading
 DATA. Origin point proofs likewise admit 98-byte forks and 36-byte leaves;
 an unexpected primary invalidates nonmembership without reading its DATA.
 Namespace, the acknowledged root and the authenticated row contents are still
-verified on the same cut. These bounds do not cover ordered Origin input
-scans, recovery images or Tarp internals.
+verified on the same cut. The ordered Origin scans for startup, the exported
+frontier and native Snapshot selection admit the exact primary key width
+before reconstructing the key, then require 36 bytes before verifying physical
+DATA. Before writing a hidden chunk, the Snapshot union releases the
+iterator and keeps at most 256 decoded Origin rows. Retained relay terminal
+checks and Snapshot causal point reads also admit the 36-byte primary width.
+These are row bounds, not coverage of recovery images, variable relay payloads
+or Tarp internals.
 
 Certified serving cuts keep settled Contribution D4 HLCs and deadlines in Tarp. GraphCache keeps the exact applied count, logical bytes and minimum deadline as scalars. An indexed overlay covers only unpublished edits, and each acknowledged publication releases exact matches from that overlay. The writer verifies the primary row on its current cut and co-publishes the matching ordered deadline row. Startup and normalized native Snapshot recovery stream the floor census. Edge-floor-only Snapshot replay on a certified GraphOnly cut also streams inherited Contribution D4 from the selected cut and keeps its sparse accounting through refusal. An already-pinned view keeps its own floor records. Standalone GraphStore cuts without a certified index use the primary-row expiry scan.
 

@@ -1,9 +1,13 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,6 +292,154 @@ func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTarpOriginScansAdmitPrimaryBeforeDATA(t *testing.T) {
+	for _, tc := range []struct {
+		name, shapeError string
+		bytes            int
+		extraKey         bool
+	}{
+		{name: "malformed key", shapeError: "invalid Tarp origin key", bytes: 36, extraKey: true},
+		{name: "wide value", shapeError: "invalid persisted origin position", bytes: 1 << 20},
+		{name: "admitted CRC failure", bytes: 36},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, s := openTarpTestRuntime(t, dir, 16)
+			if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
+				t.Fatal(err)
+			}
+			pin, err := s.pinPublishedOrigins(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pin.close()
+			cut, err := pin.manifest(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := rt.NodeID()
+			prior, err := pin.origin(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := tarpOriginKey(pin.view.Generation, id)
+			if tc.extraKey {
+				key = append(key, 0)
+			}
+			malformed := bytes.Repeat([]byte{0xda}, tc.bytes)
+			if err := rt.GraphStore().UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				w.Put(key, malformed)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			target, err := rt.GraphStore().BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			revision := rt.GraphStore().CommittedRevision()
+			restore := damageOriginTestDATA(t, dir, malformed)
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				verify := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, nil)
+				if tc.shapeError == "" {
+					if !errors.Is(verify, tarp.ErrCorrupt) {
+						t.Fatalf("admitted value skipped DATA verification: %v", verify)
+					}
+					return nil
+				}
+				if verify == nil || !strings.Contains(verify.Error(), tc.shapeError) || errors.Is(verify, tarp.ErrCorrupt) {
+					t.Errorf("verifying Origin cut reached malformed DATA: %v", verify)
+				}
+				visit := s.publishedOriginsOn(view).visitRows(ctx, cut, func(OriginState) error { return nil })
+				if connect.CodeOf(visit) != connect.CodeDataLoss || errors.Is(visit, tarp.ErrCorrupt) ||
+					!strings.Contains(visit.Error(), "invalid stored origin frontier") {
+					t.Errorf("visiting published Origin cut reached malformed DATA: %v", visit)
+				}
+				_, prep := rt.tarp.stageGraphOriginUnion(ctx, target, nil, nil, false)
+				if prep == nil || !strings.Contains(prep.Error(), tc.shapeError) || errors.Is(prep, tarp.ErrCorrupt) {
+					t.Errorf("staging Origin union reached malformed DATA: %v", prep)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restore()
+			target.Abort()
+			if rt.GraphStore().CommittedRevision() != revision || rt.tarp.acknowledgedOrigins.Load() != pin.acknowledged {
+				t.Fatal("Origin refusal changed the selected cut or acknowledged witness")
+			}
+			if tc.shapeError == "" {
+				return
+			}
+			if err := rt.GraphStore().UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+				if tc.extraKey {
+					w.Delete(key)
+				} else {
+					w.Put(key, encodeTarpOrigin(prior.seq, prior.hlc))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			retry, err := rt.GraphStore().BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer retry.Abort()
+			union, err := rt.tarp.stageGraphOriginUnion(ctx, retry, nil, nil, false)
+			defer union.seal.closeRecovery()
+			if err != nil || union.count != cut.origins || union.proof != cut.originProof {
+				t.Fatalf("corrected Origin union = %d/%+v/%v", union.count, union.proof, err)
+			}
+			if got, err := pin.origin(ctx, id); err != nil || got != prior {
+				t.Fatalf("prior Origin pin = %+v/%v", got, err)
+			}
+		})
+	}
+}
+
+func damageOriginTestDATA(t *testing.T, dir string, value []byte) func() {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "DATA-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos := bytes.Index(raw, value)
+		if pos < 0 {
+			continue
+		}
+		file, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		offset := int64(pos + len(value) - 1)
+		last := value[len(value)-1]
+		if _, err := file.WriteAt([]byte{last ^ 1}, offset); err != nil {
+			t.Fatal(err)
+		}
+		restored := false
+		restore := func() {
+			if !restored {
+				restored = true
+				if _, err := file.WriteAt([]byte{last}, offset); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		t.Cleanup(restore)
+		return restore
+	}
+	t.Fatal("fixture value was not written to DATA")
+	return nil
 }
 
 func TestTarpOriginProofRequiresTheAcknowledgedRoot(t *testing.T) {
