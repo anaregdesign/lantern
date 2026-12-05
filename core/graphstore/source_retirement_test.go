@@ -399,10 +399,20 @@ func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing
 		t.Fatalf("refused Source retirement: %v", err)
 	}
 	assertSourceRetirementObservation(t, db, 0, 0)
+	select {
+	case <-db.reclaimSignal:
+		t.Fatal("refused Source retirement woke physical reclamation")
+	default:
+	}
 	if err := db.UpdateRows(ctx, stage); err != nil {
 		t.Fatal(err)
 	}
 	assertSourceRetirementObservation(t, db, 3, proof.encodedBytes)
+	select {
+	case <-db.reclaimSignal:
+	default:
+		t.Fatal("acknowledged first-generation Source debt did not wake reclamation")
+	}
 	if _, found, err := rows.GetSource(before.Snapshot, before.Generation, key, firstID); err != nil || !found {
 		t.Fatalf("old read Cut lost the retired Source: %t/%v", found, err)
 	}

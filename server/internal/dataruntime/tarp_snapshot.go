@@ -435,7 +435,10 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 		}
 	}
 	s.replicationCutMu.RUnlock()
-	origins, err := s.runtime.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending)
+	// A verified covered Add repair needs to settle its already accepted
+	// Originals even while the optional cooperating scratch budget is full.
+	repairingAccepted := initial != nil && initial.coveredAddRepairs != 0
+	origins, err := s.runtime.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending, repairingAccepted)
 	if err != nil {
 		return nil, err
 	}
@@ -1052,7 +1055,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	}
 	origins, err := s.runtime.tarp.sealStagedOrigins(ctx, target, tarpRelayCut{
 		receipts: true, origins: item.capture.OriginCount(), originProof: originProof,
-	})
+	}, false)
 	if err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}

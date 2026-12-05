@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -331,7 +332,8 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 
 func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	ctx := t.Context()
-	rt := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 1, keyspace.Version)
+	dir := t.TempDir()
+	rt := openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)
 	executor := rt.Executor()
 	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
 		t.Fatal(err)
@@ -351,6 +353,40 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	if err := executor.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): 2}, rt.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
+	const capacity = 32 << 20
+	budget := scratch.NewVolumeBudget(capacity)
+	db := rt.GraphStore()
+	owner := &rt.tarp.recoveryOrigins
+	prior, base := rt.tarp.acknowledgedOrigins.Load(), owner.base
+	priorBytes := rt.OriginRecoveryScratchBytes()
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	volume, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = volume.Close() }()
+	connection, err := volume.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := budget.ReserveConnection(ctx, connection, capacity, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Release()
+	if prepared, err := executor.prepareTarpGraphSnapshot(ctx); prepared != nil ||
+		connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("fresh Origin image under occupied volume: %v/%v", prepared, err)
+	}
+	if db.CommittedRevision() != before.Revision || owner.base != base || rt.tarp.acknowledgedOrigins.Load() != prior ||
+		owner.snapshotCleanup.image != nil || owner.snapshotActive || rt.OriginRecoveryScratchBytes() != priorBytes ||
+		budget.Observe() != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) {
+		t.Fatal("refused image changed the selected proof or leaked custody")
+	}
+	full.Release()
+
 	prepared, err := executor.prepareTarpGraphSnapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -364,15 +400,46 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 		return err
 	}
 	image := prepared.origins.seal.recovery
+	charge := budget.Observe()
+	if charge.AccountedBytes == 0 || charge.Refusals != 1 || !owner.snapshotActive || owner.snapshotCleanup.image != image {
+		t.Fatalf("staged candidate lost its overlap charge: %+v", charge)
+	}
 	prepared.origins.seal.recovery = nil
 	refused := publish()
 	prepared.origins.seal.recovery = image
 	if connect.CodeOf(refused) != connect.CodeUnavailable || rt.GraphStore().CommittedRevision() != before.Revision ||
-		requireCommittedOriginSequence(t, executor, peer) != 0 {
+		requireCommittedOriginSequence(t, executor, peer) != 0 || budget.Observe() != charge {
 		t.Fatalf("selector advanced without the prepared recovery image: %v", refused)
 	}
+	blocked := t.TempDir()
+	child := filepath.Join(blocked, "child")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	base.path = blocked
 	if err := publish(); err != nil {
 		t.Fatal(err)
+	}
+	if owner.base != image || owner.snapshotCleanup.image != base || budget.Observe() != charge {
+		t.Fatal("known selection released the charge before old-image cleanup")
+	}
+	prepared.origins.seal.closeRecovery()
+	if owner.snapshotActive || owner.snapshotCleanup.image != base || budget.Observe() != charge {
+		t.Fatal("failed removal of a retired image released the overlap charge")
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	next, err := owner.beginSnapshotImage(ctx, dir, image.witness, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner.snapshotCleanup.image != next.image || base.scratch != nil {
+		t.Fatal("retry retained the previous cleanup owner")
+	}
+	owner.finishSnapshotImage()
+	if budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) || owner.snapshotActive {
+		t.Fatal("finished retry retained the overlap charge")
 	}
 	if executor.origins.m != nil || requireCommittedOriginSequence(t, executor, peer) != 2 {
 		t.Fatal("selected Origin was not served from the certified cut")
@@ -383,7 +450,7 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 }
 
 func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
-	for _, name := range []string{"refusal and retry", "indeterminate", "corrupt image", "lost image after staging", "different proof"} {
+	for _, name := range []string{"refusal and retry", "indeterminate", "indeterminate with charged image", "corrupt image", "lost image after staging", "different proof"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
@@ -408,6 +475,19 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			owner := &rt.tarp.recoveryOrigins
 			base := owner.base
 			prior := rt.tarp.acknowledgedOrigins.Load()
+			var budget *scratch.VolumeBudget
+			switch name {
+			case "refusal and retry":
+				// No new file fits. Equivalent recovery still reuses its proof.
+				budget = scratch.NewVolumeBudget(1)
+			case "indeterminate with charged image":
+				budget = scratch.NewVolumeBudget(32 << 20)
+			}
+			if budget != nil {
+				if err := rt.GraphStore().SetVolumeBudget(budget); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if len(owner.delta) != 1 || prior.count != 1 || rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
 				t.Fatal("test requires a selected base and an acknowledged update")
 			}
@@ -435,7 +515,8 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			}
 			defer func() { _ = finish(false) }()
 			wantSeq := uint64(2)
-			if name == "different proof" {
+			differentProof := name == "different proof" || name == "indeterminate with charged image"
+			if differentProof {
 				wantSeq = 3
 			}
 			// A different donor's cutoff stamp is not an advance of an
@@ -449,7 +530,7 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			}
 			defer prepared.projection.target.Abort()
 			defer prepared.origins.seal.closeRecovery()
-			canReuse := name != "corrupt image" && name != "different proof"
+			canReuse := name != "corrupt image" && !differentProof
 			wantBytes := originRecoveryRecordBytes
 			if !canReuse {
 				wantBytes *= 2
@@ -464,9 +545,11 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 				_, err := executor.publishTarpGraphSnapshot(ctx, prepared, check)
 				return err
 			}
-			if name == "refusal and retry" || name == "indeterminate" {
+			indeterminate := name == "indeterminate" || name == "indeterminate with charged image"
+			if name == "refusal and retry" || indeterminate {
 				cause := errors.New("selector refused")
-				if name == "indeterminate" {
+				beforeCharge := budget.Observe()
+				if indeterminate {
 					cause = mutationlog.ErrWALIndeterminate
 				}
 				if err := publish(func() error { return cause }); !errors.Is(err, cause) {
@@ -478,9 +561,19 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 				if owned, seq, err := owner.point(ctx, prior, peer); !owned || seq != 2 || err != nil {
 					t.Fatalf("unacknowledged selector lost the original: %t/%d/%v", owned, seq, err)
 				}
-				if name == "indeterminate" {
+				if indeterminate {
 					if err := publish(func() error { return nil }); !errors.Is(err, mutationlog.ErrWALIndeterminate) {
 						t.Fatalf("indeterminate selector did not fence the relay: %v", err)
+					}
+					if budget != nil {
+						if beforeCharge.AccountedBytes == 0 || budget.Observe() != beforeCharge {
+							t.Fatal("indeterminate selector released the candidate's live charge")
+						}
+						seal.closeRecovery()
+						if budget.Observe() != (scratch.VolumeObservation{}) || owner.base != base ||
+							rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+							t.Fatal("candidate cleanup changed the independent acknowledged image")
+						}
 					}
 					return
 				}
@@ -493,6 +586,9 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			}
 			if err := publish(func() error { return nil }); err != nil {
 				t.Fatal(err)
+			}
+			if canReuse && budget.Observe() != (scratch.VolumeObservation{}) {
+				t.Fatal("equivalent proof consumed a volume reservation")
 			}
 			selected := rt.tarp.acknowledgedOrigins.Load()
 			if selected.tip != prior.tip+1 || (owner.base == base) != canReuse || rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {

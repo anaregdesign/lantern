@@ -215,12 +215,19 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	defer c.mu.Unlock()
 	c.storage.trackVertexBarrierEdits = mode.startup()
 	recovery := rows.Recovery(view.Rows())
+	now := c.applicationTime()
 	if mode.startup() {
+		cutoff, err := view.StartupExpiryCutoff(ctx)
+		if err != nil {
+			return err
+		}
+		if now.Before(cutoff) {
+			now = cutoff
+		}
 		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery, omitEdgeDeadlines, omitEdgeBarriers); err != nil {
 			return err
 		}
 	}
-	now := c.applicationTime()
 	if mode&restoreStorageOmitStartupEdgeHeaders != 0 {
 		receiptTopology := mode&restoreStorageReceiptVertexHeaders != 0
 		if receiptTopology && (!c.dict.edgeOnly || !c.restoreDurableContributionTombstones) {

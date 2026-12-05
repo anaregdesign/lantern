@@ -23,6 +23,7 @@ type SourceRemoval[K comparable] struct {
 	keep       func(SourceID, Source) bool
 	total      int
 	remaining  graph.EdgeSummary
+	retirement *EdgeSourceRetirementCursor[K]
 }
 
 func (p SourceRemoval[K]) Header() Edge { return p.after }
@@ -36,6 +37,29 @@ func (r *Rows[K, V]) PlanSourceRemoval(ctx context.Context, view *ReadView, key 
 	if keep == nil {
 		return SourceRemoval[K]{}, fmt.Errorf("%w: missing source retention rule", ErrInvalidRow)
 	}
+	return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
+}
+
+// PlanSourceRemovalWithRetirement allows a certified singleton terminal Delete
+// to turn its selected Source scope into bounded physical retirement work.
+// A small, busy or mixed-survivor scope uses the ordinary plan.
+func (r *Rows[K, V]) PlanSourceRemovalWithRetirement(ctx context.Context, view *ReadView, key EdgeKey[K], before, after Edge, now time.Time,
+	keep func(SourceID, Source) bool,
+) (SourceRemoval[K], error) {
+	proof, err := r.PrepareFullEdgeSourceRetirement(ctx, view, EdgeEntry[K]{Key: key, Edge: before}, now, keep)
+	if err != nil {
+		return SourceRemoval[K]{}, err
+	}
+	if proof == nil {
+		return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
+	}
+	return SourceRemoval[K]{key: key, generation: view.Generation, before: before, after: after, keep: keep,
+		total: proof.ordered, retirement: proof}, nil
+}
+
+func (r *Rows[K, V]) planSourceRemoval(ctx context.Context, view *ReadView, key EdgeKey[K], before, after Edge, now time.Time,
+	keep func(SourceID, Source) bool,
+) (SourceRemoval[K], error) {
 	total := 0
 	summary, err := r.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, key, before, now, func(id SourceID, source Source) bool {
 		total++
@@ -60,6 +84,13 @@ func (r *Rows[K, V]) StageSourceRemoval(ctx context.Context, snap *tarp.Snapshot
 	}
 	if !found || header != plan.before {
 		return fmt.Errorf("%w: source edit header changed before publication", ErrInvalidRow)
+	}
+	if plan.retirement != nil {
+		entry := EdgeEntry[K]{Key: plan.key, Edge: header}
+		selected, err := r.StageFullEdgeSourceRetirement(ctx, b, entry, plan.retirement, nil, nil)
+		if err != nil || selected {
+			return err
+		}
 	}
 	var total, kept int
 	for entry, err := range r.Sources(ctx, snap, gen, plan.key) {

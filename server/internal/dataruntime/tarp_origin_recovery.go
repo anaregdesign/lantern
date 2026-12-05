@@ -376,27 +376,59 @@ type tarpOriginRecovery struct {
 	base            *originRecoveryImage
 	delta           []OriginState
 	acknowledged    tarpOriginWitness
-	rotationCleanup originRotationCleanup
+	rotationCleanup originOverlapCleanup
+	snapshotCleanup originOverlapCleanup
+	snapshotActive  bool
 	closed          bool
 }
 
-// originRotationCleanup owns the one unsettled shared-volume charge from a
-// fresh rotation. The charge covers the overlap until a file actually closes.
-type originRotationCleanup struct {
+// originOverlapCleanup holds the extra volume charge until the candidate or
+// the replaced file has closed and any private name has been removed.
+type originOverlapCleanup struct {
 	image *originRecoveryImage
 	lease *scratch.VolumeLease
 }
 
-func (cleanup *originRotationCleanup) close() error {
-	if cleanup.image == nil {
-		return nil
-	}
-	if err := cleanup.image.close(); err != nil {
-		return err
+func (cleanup *originOverlapCleanup) close() error {
+	if cleanup.image != nil {
+		if err := cleanup.image.close(); err != nil {
+			return err
+		}
 	}
 	cleanup.lease.Release()
-	*cleanup = originRotationCleanup{}
+	*cleanup = originOverlapCleanup{}
 	return nil
+}
+
+// Begin while the candidate is still empty. A failed cleanup remains in the
+// single Snapshot slot until a later attempt can remove it.
+func (state *tarpOriginRecovery) beginSnapshotImage(ctx context.Context, dir string, witness tarpOriginWitness, volume *scratch.VolumeBudget) (*originRecoveryImageBuilder, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.snapshotActive {
+		return nil, errOriginRecoveryUnavailable
+	}
+	if err := state.snapshotCleanup.close(); err != nil {
+		return nil, err
+	}
+	builder, err := state.scratch.newBuilder(ctx, dir, witness)
+	if err != nil {
+		return nil, err
+	}
+	state.snapshotCleanup.image = builder.image
+	state.snapshotCleanup.lease, err = volume.Reserve(ctx, builder.image.file, builder.image.scratchBytes, 1)
+	if err != nil {
+		return nil, errors.Join(err, state.snapshotCleanup.close())
+	}
+	state.snapshotActive = true
+	return builder, nil
+}
+
+func (state *tarpOriginRecovery) finishSnapshotImage() {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.snapshotActive = false
+	_ = state.snapshotCleanup.close()
 }
 
 // tarpOriginRecoveryReuse identifies a checked independent image and its
@@ -483,6 +515,10 @@ func (state *tarpOriginRecovery) replace(base *originRecoveryImage, next tarpAck
 	state.base = base
 	state.acknowledged = next.tarpOriginWitness
 	state.delta = state.delta[:0]
+	if state.snapshotActive && state.snapshotCleanup.image == base {
+		state.snapshotCleanup.image = old
+		old = nil
+	}
 	return old, true
 }
 
@@ -537,7 +573,7 @@ func (state *tarpOriginRecovery) rotateFresh(ctx context.Context, dir string, vo
 	if err != nil {
 		return err
 	}
-	cleanup := originRotationCleanup{image: builder.image}
+	cleanup := originOverlapCleanup{image: builder.image}
 	defer func() {
 		if err := cleanup.close(); err != nil {
 			state.rotationCleanup = cleanup
@@ -615,6 +651,9 @@ func (state *tarpOriginRecovery) close() error {
 	state.closed = true
 	state.delta = nil
 	cleanupErr := state.rotationCleanup.close()
+	if !state.snapshotActive {
+		cleanupErr = errors.Join(cleanupErr, state.snapshotCleanup.close())
+	}
 	if state.base == nil {
 		return cleanupErr
 	}

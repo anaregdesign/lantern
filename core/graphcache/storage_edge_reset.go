@@ -257,6 +257,6 @@ func (r *pendingStoredResetReader[S, T]) storeRows(ctx context.Context, rows *gr
 		return stageStoredEdgeResetRows(ctx, rows, view, batch, key, header,
 			storedResetSource{row: old, present: hadReset},
 			storedEdgeResetEffect{header: r.after, replacement: storedResetSource{row: r.reset, present: r.hasReset},
-				dropThrough: r.dropThrough, pruneThrough: r.pruneThrough})
+				dropThrough: r.dropThrough, pruneThrough: r.pruneThrough}, nil)
 	})
 }

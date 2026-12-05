@@ -24,6 +24,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
+	storagescratch "github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -3207,6 +3208,31 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	probe := &initialSnapshotTargetProbe{Executor: receiver}
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
 	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+	var volumeBudget *storagescratch.VolumeBudget
+	const competingScratchBytes = 8 << 20
+	if mixedDurable {
+		// The received spool and a cooperating holder consume the full
+		// volume limit. The covering selector must still settle its Originals.
+		volumeBudget = storagescratch.NewVolumeBudget(spool.MaxDiskBytes + competingScratchBytes)
+		if err := target.GraphStore().SetVolumeBudget(volumeBudget); err != nil {
+			t.Fatal(err)
+		}
+		directory, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = directory.Close() }()
+		connection, err := directory.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		holder, err := volumeBudget.ReserveConnection(ctx, connection, competingScratchBytes, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+		installer = replication.NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(receiver, target.graph, probe, spool, volumeBudget)
+	}
 	if batch == "born-expired" || batch == "duplicate" {
 		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
 			t.Fatalf("Snapshot took an operation with an elided row = %t/%v", probe.installed, err)
@@ -3429,6 +3455,9 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
 		t.Fatalf("exact same-runtime Snapshot retry = %t/%v", probe.installed, err)
+	}
+	if mixedDurable && volumeBudget.Observe() != (storagescratch.VolumeObservation{AccountedBytes: competingScratchBytes}) {
+		t.Fatal("covering accepted-owner Snapshot left a reservation or refused under pressure")
 	}
 	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
 		t.Fatalf("descriptor reuse = %t wanted, events: %s", wantReuse, &events)

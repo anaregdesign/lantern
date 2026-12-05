@@ -10,9 +10,9 @@ import (
 	"math"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 const (
@@ -33,6 +33,12 @@ type countedResumeStart struct {
 // CopyReferences while filling a fixed-size page. No sort or point lookup is
 // made while that lock or the executor publication gate is held.
 func proveCountedResume(ctx context.Context, upload *StagedResumeUpload, cut tarpPublishedOriginCut, follower *mutationlog.RetainedFollower, first, tip uint64) (countedResumeStart, error) {
+	// FollowRetained certifies the complete current ring and returns tip+1
+	// as first when it is empty. Its tip always has a valid successor.
+	retained := tip + 1 - first
+	if retained > cut.relay.capacity {
+		return countedResumeStart{}, invalidCountedResumeCut()
+	}
 	nextRequest, stopRequest := iter.Pull2(upload.Rows(ctx))
 	defer stopRequest()
 	donor := func(yield func(OriginState, error) bool) {
@@ -58,7 +64,7 @@ func proveCountedResume(ctx context.Context, upload *StagedResumeUpload, cut tar
 	if err := proof.advanceDonor(); err != nil {
 		return countedResumeStart{}, err
 	}
-	err := graphstore.VerifyOrderedScratchKeys(ctx, cut.relay.db.Directory(), countedResumeReferenceKey, cut.relay.capacity, func(add func([]byte) error) error {
+	err := cut.relay.db.VerifyOrderedScratchKeys(ctx, countedResumeReferenceKey, retained, func(add func([]byte) error) error {
 		return copyCountedResumeReferences(ctx, follower, first, tip, add)
 	}, proof.reference)
 	if err != nil {
@@ -214,7 +220,7 @@ func countedResumeProofError(err error) error {
 	if errors.As(err, &status) {
 		return err
 	}
-	if errors.Is(err, mutationlog.ErrSeqExhausted) {
+	if errors.Is(err, mutationlog.ErrSeqExhausted) || errors.Is(err, scratch.ErrVolumeBudget) {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	return replicationDeliveryReadError(err)

@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"testing"
@@ -372,6 +373,176 @@ func TestStartupExpiryTransfersDurableTopologyAcrossChunks(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStartupExpiryResumesSelectedCutAfterClockRollback(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rolledBack := time.Now().UTC()
+	cutoff := rolledBack.Add(time.Hour)
+	vertexExpiry, sourceExpiry := cutoff.Add(-time.Minute), cutoff.Add(-time.Second)
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
+	edge := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	const count = 130
+	vertexKey := func(i int) string { return fmt.Sprintf("expired-%03d", i) }
+	sourceID := func(i int) graphstore.SourceID {
+		var id graphstore.SourceID
+		binary.BigEndian.PutUint64(id.ContribID[:], uint64(i+1))
+		return id
+	}
+	floorKey := func(i int) graphstore.FloorKey[string] {
+		id := sourceID(i).ContribID
+		id[0] = 0xff
+		return graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: edge.Tail, Head: edge.Head, ContribID: id}
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := errors.Join(rows.PutVertex(w, gen, edge.Tail, graphstore.Vertex[string]{Value: edge.Tail}),
+			rows.PutVertex(w, gen, edge.Head, graphstore.Vertex[string]{Value: edge.Head}),
+			rows.PutEdge(w, gen, edge, graphstore.Edge{HLC: stamp})); err != nil {
+			return err
+		}
+		for i := range count {
+			if err := errors.Join(
+				rows.PutVertex(w, gen, vertexKey(i), graphstore.Vertex[string]{Value: "elapsed", Expiration: vertexExpiry, HLC: stamp}),
+				rows.ReplaceSource(w, gen, edge, sourceID(i), nil, &graphstore.Source{Weight: 1, Expiration: sourceExpiry, HLC: stamp}),
+				rows.PutFloor(w, gen, floorKey(i), graphstore.Floor{Expiration: cutoff, HLC: stamp}),
+			); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := rows.DiscoverExpiryChunk(ctx, db, cutoff, graphstore.ExpiryCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRevision := db.CommittedRevision()
+	cursor, changed, _, err := rows.ReclaimStartupExpiryChunkChecked(ctx, db, cutoff, first, graphstore.TombstoneWitnesses{}, nil)
+	if err != nil || len(changed.Vertices) == 0 || len(changed.Vertices) >= count || db.CommittedRevision() != startRevision+1 {
+		t.Fatalf("first startup page did not select a partial expiry: changed %d revision %d error %v", len(changed.Vertices), db.CommittedRevision(), err)
+	}
+	for len(changed.Sources) == 0 {
+		if cursor.Done() {
+			t.Fatal("startup did not reach its Source pages")
+		}
+		plan, err := rows.DiscoverExpiryChunk(ctx, db, cutoff, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor, changed, _, err = rows.ReclaimStartupExpiryChunkChecked(ctx, db, cutoff, plan, graphstore.TombstoneWitnesses{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(changed.Sources) >= count || len(changed.Vertices) != 0 {
+		t.Fatal("startup did not select a partial Source-only page")
+	}
+	partialRevision := db.CommittedRevision()
+	second, err := rows.DiscoverExpiryChunk(ctx, db, cutoff, cursor)
+	if err != nil || !second.Pending() {
+		t.Fatalf("no second startup page to refuse: %v", err)
+	}
+	refused := &tarp.OpError{Operation: "startup expiry", Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+	if _, effects, _, err := rows.ReclaimStartupExpiryChunkChecked(ctx, db, cutoff, second, graphstore.TombstoneWitnesses{},
+		func(uint64, *tarp.Snapshot, graphstore.ExpiryEffects[string]) error { return refused }); !errors.Is(err, refused) ||
+		len(effects.Sources) != 0 || db.CommittedRevision() != partialRevision {
+		t.Fatalf("refused startup page acquired authority: effects %+v error %v", effects, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restore := func(database *graphstore.DB) *GraphCache[string, string] {
+		t.Helper()
+		g := NewGraphCacheWithStaging[string, string](0)
+		g.RetainDanglingEdgeHistory()
+		g.applicationClock = func() time.Time { return rolledBack }
+		if err := g.EnableDurableContributionTombstoneRecovery(); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.WithReadView(func(view *graphstore.ReadView) error {
+			return g.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	complete := func(g *GraphCache[string, string]) {
+		t.Helper()
+		if err := g.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(g.CertifyStorageVertexTombstones(ctx), g.CertifyStorageContributionTombstones(ctx), g.CertifyStorageEdgeTombstones(ctx)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopen := func() *graphstore.DB {
+		t.Helper()
+		store, err := graphstore.OpenExisting(ctx, dir, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		return store
+	}
+	recovered := reopen()
+	g := restore(recovered)
+	if !g.storage.recoveryAt.Equal(cutoff) || !g.storage.recoveryExpired {
+		t.Fatalf("private restore took a different cutoff: %v", g.storage.recoveryAt)
+	}
+	complete(g)
+	if !g.UsesSettledUnprojectedEdgeHeaders() || g.EdgeCount() != 0 || g.VertexCount() != 2 {
+		t.Fatalf("rolled-back startup left expired data visible: edges %d vertices %d", g.EdgeCount(), g.VertexCount())
+	}
+	if err := recovered.WithReadView(func(view *graphstore.ReadView) error {
+		at, err := view.StartupExpiryCutoff(ctx)
+		if err != nil || !at.Equal(cutoff) {
+			t.Fatalf("completed sweep cutoff = %v/%v", at, err)
+		}
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, edge); err != nil {
+			return err
+		}
+		for i := range count {
+			if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, floorKey(i)); err != nil || found {
+				t.Fatalf("reopened sweep retained elapsed D4 %d: %t/%v", i, found, err)
+			}
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const newKey = "new-after-recovery"
+	if err := recovered.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		return rows.PutVertex(writer, gen, newKey, graphstore.Vertex[string]{Value: "live", Expiration: vertexExpiry})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
+	}
+	selected := reopen()
+	g = restore(selected)
+	if !g.storage.recoveryAt.Equal(rolledBack) || g.storage.recoveryExpired {
+		t.Fatalf("a new mutation did not invalidate the completed cutoff: %v", g.storage.recoveryAt)
+	}
+	complete(g)
+	if v, found, err := g.ReadVertex(newKey); err != nil || !found || v != "live" {
+		t.Fatalf("new TTL was affected by an earlier private sweep: %q/%t/%v", v, found, err)
 	}
 }
 

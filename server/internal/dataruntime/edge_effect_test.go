@@ -7271,12 +7271,8 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 				runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 					keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 				) error {
-					if tc.sharedHeader {
-						if writer != nil || !keys.EdgeRemovals.HasWriteScope() {
-							t.Fatalf("shared endpoint lost its ordinary repair evidence: %T", writer)
-						}
-					} else if _, ok := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); !ok {
-						t.Fatalf("independent Add bypassed its staged row owner: %T", writer)
+					if _, ok := writer.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); !ok {
+						t.Fatalf("ordinary Add bypassed its staged row owner: %T", writer)
 					}
 					if len(keys.Edges) != len(ids) ||
 						slices.ContainsFunc(keys.Edges, func(edge graphcache.EdgeKey[string]) bool { return edge != graphcache.EdgeKey[string](key) }) {
@@ -7317,6 +7313,9 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 				effect, ok := pending.walOp.(*graphAddEffectEnvelope)
 				if !ok || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) {
 					t.Fatalf("original accepted Add scope = %v", pending.walOp)
+				}
+				if tc.sharedHeader && !effect.addStorage.Floors.HasWriteScope() {
+					t.Fatal("shared endpoint lost its ordinary repair evidence")
 				}
 				if !tc.sharedHeader && !effect.ownedRows.RequiresIsolatedStorage() {
 					t.Fatal("staged new Edge lost its exact independent repair owner")

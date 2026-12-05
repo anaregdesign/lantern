@@ -67,8 +67,8 @@ func (s *Sorter) UseByteLease(lease *ByteLease) {
 }
 
 // NewInDirectory keeps every run in the explicitly supplied scratch directory.
-func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64) *Sorter {
-	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, exactDirectory: true}
+func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
+	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace, exactDirectory: true}
 }
 
 // Set adds the next edit for a byte key. The sorter retains its own value.

@@ -89,7 +89,7 @@ func TestTarpGraphOriginUnionPreservesPinnedBaseAndReopens(t *testing.T) {
 			dominatedID: {},
 			rt.NodeID(): {},
 		}
-		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending)
+		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, watermarks, pending, false)
 		defer union.seal.closeRecovery()
 		if err != nil || union.count != baseCount+1 {
 			t.Fatalf("bounded origin union = %+v, err=%v", union, err)

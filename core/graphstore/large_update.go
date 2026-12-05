@@ -194,6 +194,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			// accounts for a committed write whose scratch cleanup then fails.
 			if db.head.revision == next.revision && db.head.sourceRetirement == next.sourceRetirement {
 				db.setSourceRetirementSample(sample)
+				db.requestReclamation()
 			}
 		}()
 	}
@@ -469,6 +470,10 @@ type sourceRetirementPreparation struct {
 	retirementSample sourceRetirementSample
 	hasDescriptor    bool
 	descriptor       [sha256.Size]byte
+}
+
+func (p *sourceRetirementPreparation) sourceRetirementAvailable() bool {
+	return p.sourceRetirement == 0
 }
 
 func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64, sample sourceRetirementSample) error {

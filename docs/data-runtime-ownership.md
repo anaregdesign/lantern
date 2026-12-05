@@ -106,6 +106,13 @@ operation retains only the checked identity across publication or repair.
 The revived Vertex remains part of that Original if an independent
 Contribution Delete retires its accepted Sources first.
 
+A GraphOnly ordinary Add that creates a different Edge can use the staged
+writer when a pending protected Add shares its endpoint. The plan verifies
+every touching owner and borrows its incidence on the admitted cut. It keeps
+the selected endpoint payload identity and deadline through WAL refusal and
+independent repair. Each Original can publish its own Source and relay rows
+in either repair order.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first
@@ -116,6 +123,15 @@ after Tarp selects the cut. A definite WAL refusal can transfer the checked
 Edge and endpoint plans to original-owner repair. A changed preimage discards
 the plan, and a failure after selection fences serving until recovery. An
 older peer Put can advance Origin and Relay with no Edge writes.
+
+An eligible singleton Reset or terminal Delete of a large settled Edge
+proves complete masking and exact Source coverage on its admitted pin. The
+writer selects a retirement descriptor for the old incarnation and selects
+any replacement Source on a new incarnation in the same transaction. The
+foreground writer does bounded work. The admission proof still streams the
+old bucket. Mixed survivors, multi-Edge plans and a busy retirement slot use
+the existing streaming writer. The reclamation worker wakes on committed
+debt and when the database reopens with pending debt.
 
 Eligible peer Put and local or peer exact Delete can use that same writer
 while an earlier Edge Add awaits WAL repair. The reset borrows its committed
@@ -299,6 +315,10 @@ scratch, live stream slots, the retained-history proof and delivered response
 bytes. Each certified member can hold two streams within the cohort limit.
 The responder proves continuity against a committed cut before emitting
 mutations in relay order.
+When the donor proof spills, it reserves the sort-run payload from the exact
+retained window and file allowance on the Graph filesystem. It releases that
+charge when the proof closes. Volume refusal returns `ResourceExhausted` so
+the peer can retry the same committed cursor.
 At the end of the captured relay suffix, a stream with at most one ahead
 Origin releases the upload file and member scratch reservation. It keeps a
 single admitted position when needed to suppress earlier live sequences and

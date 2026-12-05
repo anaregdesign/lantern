@@ -103,7 +103,7 @@ func (c *GraphCache[S, T]) prepareOrdinaryAppendBucket(plan *storedEdgeAppend[S]
 	return bucket
 }
 
-func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, items []EdgeItem[S], endpoints []S, stamp hlc.Timestamp, now time.Time) (err error) {
+func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, items []EdgeItem[S], endpoints []S, stamp hlc.Timestamp, now time.Time, owners []*StoredEdgeAddOwner[S, T]) (err error) {
 	c := s.cache
 	if !c.usesSettledUnprojectedEdgeHeadersLocked() || c.storage.receiptVertexHeaders || !c.appliedEdgeTombstoneWitness().Certified() {
 		return nil
@@ -123,10 +123,31 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
 	}()
+	var sharedEndpoints map[S]storedVertexPhysicalRow
+	if len(owners) != 0 {
+		if _, err := c.prepareOmittedEdgeEndpointsOnCutLocked(ctx, view, items, true, &sharedEndpoints, owners); err != nil {
+			return err
+		}
+		if len(sharedEndpoints) == 0 {
+			return nil
+		}
+	}
 	before := make(map[S]storedVertexBefore, len(endpoints))
 	for _, key := range endpoints {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if shared, found := sharedEndpoints[key]; found {
+			// Borrowed incidence proved the omission on this pin. Preserve
+			// the selected degree separately from the pending header credit.
+			degree, err := c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
+			if err != nil {
+				return c.storage.fence(err)
+			}
+			prior := shared.preimage
+			prior.connected = &storedConnectedVertexPreimage{payload: shared.payload, degree: degree}
+			before[key] = prior
+			continue
 		}
 		meta, present, err := c.storage.rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 		if err != nil {
@@ -141,13 +162,27 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 		return err
 	}
 	plan := s.storedAppend
+	if len(owners) != 0 {
+		if plan == nil || len(plan.unprojected) != 0 || len(plan.buckets) == 0 {
+			s.storedAppend = nil
+			return nil
+		}
+		plan.ordinaryRepairEndpoints = sharedEndpoints
+		valid, err := s.qualifyOrdinaryAppendWithNewBuckets(ctx, view, items, now, true)
+		if !valid {
+			s.storedAppend = nil
+			return err
+		}
+		plan.writeDormantEndpoints = true
+		return nil
+	}
 	if plan == nil || len(plan.buckets) == 0 || len(plan.unprojected) == 0 {
 		s.storedAppend = nil
 		return nil
 	}
 	for _, bucket := range plan.buckets {
 		if bucket.create {
-			ok, err := s.qualifyOrdinaryMixedAppend(ctx, view, items, now)
+			ok, err := s.qualifyOrdinaryAppendWithNewBuckets(ctx, view, items, now, false)
 			if !ok {
 				s.storedAppend = nil
 			}
@@ -204,7 +239,7 @@ func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryAppendRevival(ctx context.Context, 
 	return true, nil
 }
 
-func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], at time.Time) (bool, error) {
+func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryAppendWithNewBuckets(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], at time.Time, newOnly bool) (bool, error) {
 	c, plan := s.cache, s.storedAppend
 	buckets := make(map[EdgeKey[S]]struct{}, len(plan.buckets))
 	hasExisting := false
@@ -212,11 +247,11 @@ func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, vi
 		key := bucket.plan.key
 		buckets[key] = struct{}{}
 		hasExisting = hasExisting || bucket.present
-		if len(bucket.sources) == 0 {
+		if len(bucket.sources) == 0 || newOnly && !bucket.create {
 			return false, nil
 		}
 		for _, endpoint := range [...]S{key.Tail, key.Head} {
-			if plan.endpoints[endpoint] {
+			if plan.endpoints[endpoint] || plan.ordinaryRepairEndpoints[endpoint].preimage.present {
 				continue
 			}
 			if bucket.present {
@@ -256,7 +291,7 @@ func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, vi
 			return false, nil
 		}
 	}
-	return hasExisting, nil
+	return newOnly || hasExisting, nil
 }
 
 // RetainOrdinaryStoredAppend transfers a definitely rejected stage into the

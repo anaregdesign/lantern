@@ -150,7 +150,7 @@ func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *D
 			return err
 		}
 		var effects ExpiryEffects[K]
-		cursor, effects, _, err = r.reclaimExpiredChunk(ctx, db, now, plan, nil, checkWriter)
+		cursor, effects, _, err = r.reclaimExpiredChunk(ctx, db, now, plan, nil, checkWriter, false)
 		if err != nil {
 			return err
 		}
@@ -272,7 +272,7 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 // cursor without writing. Effects and cursor progress are returned only on
 // success. Empty plans do not acquire the writer gate.
 func (r *Rows[K, V]) ReclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan) (ExpiryCursor, ExpiryEffects[K], error) {
-	next, effects, _, err := r.reclaimExpiredChunk(ctx, db, now, plan, nil, nil)
+	next, effects, _, err := r.reclaimExpiredChunk(ctx, db, now, plan, nil, nil, false)
 	return next, effects, err
 }
 
@@ -287,7 +287,7 @@ func (r *Rows[K, V]) ReclaimExpiredChunkWithVertexTombstoneWitness(ctx context.C
 // ReclaimExpiredChunkWithTombstoneWitnesses advances the caller-owned floor
 // cuts only after the complete durable expiry chunk commits.
 func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan, expected TombstoneWitnesses) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
-	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, nil)
+	return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, nil, false)
 }
 
 // ReclaimExpiredChunkChecked lets the serving owner check Edge effects on
@@ -296,14 +296,30 @@ func (r *Rows[K, V]) ReclaimExpiredChunkWithTombstoneWitnesses(ctx context.Conte
 func (r *Rows[K, V]) ReclaimExpiredChunkChecked(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
 	expected TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
+	return r.reclaimCheckedExpiryChunk(ctx, db, now, plan, expected, check, false)
+}
+
+// ReclaimStartupExpiryChunkChecked commits a private startup page together
+// with the sweep cutoff. The caller excludes serving writes until recovery
+// finishes. A restarted sweep begins at the first key on the selected cut.
+func (r *Rows[K, V]) ReclaimStartupExpiryChunkChecked(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
+	expected TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error,
+) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
+	return r.reclaimCheckedExpiryChunk(ctx, db, now, plan, expected, check, true)
+}
+
+func (r *Rows[K, V]) reclaimCheckedExpiryChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
+	expected TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error, startup bool,
+) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
+	var witness *TombstoneWitnesses
 	if expected.Certified() {
-		return r.reclaimExpiredChunk(ctx, db, now, plan, &expected, check)
+		witness = &expected
 	}
-	return r.reclaimExpiredChunk(ctx, db, now, plan, nil, check)
+	return r.reclaimExpiredChunk(ctx, db, now, plan, witness, check, startup)
 }
 
 func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.Time, plan ExpiryPlan,
-	expected *TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error,
+	expected *TombstoneWitnesses, check func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error, startup bool,
 ) (ExpiryCursor, ExpiryEffects[K], TombstoneWitnesses, error) {
 	if !plan.Pending() {
 		var unchanged TombstoneWitnesses
@@ -345,6 +361,18 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 				return err
 			}
 		}
+		if startup && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
+			// The writer gate protects this predecessor through either batch
+			// preparation. updateRows publishes both the page and next revision.
+			next := db.head
+			if err := next.advance(); err != nil {
+				return err
+			}
+			value := binary.BigEndian.AppendUint64(nil, next.revision)
+			value = binary.BigEndian.AppendUint64(value, uint64(now.Unix()))
+			value = binary.BigEndian.AppendUint32(value, uint32(now.Nanosecond()))
+			b.Put(startupExpiryCutoffKey(gen), value)
+		}
 		if !reclaimedDeadline.IsZero() {
 			return StageVertexExpiryWatermark(ctx, snap, b, gen, reclaimedDeadline)
 		}
@@ -359,6 +387,36 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 		return plan.start, ExpiryEffects[K]{}, TombstoneWitnesses{}, err
 	}
 	return next, effects, witness, nil
+}
+
+const startupExpiryCutoffFamily byte = 251
+
+func startupExpiryCutoffKey(gen uint64) []byte {
+	return append(ServicePrefix(gen), startupExpiryCutoffFamily)
+}
+
+// StartupExpiryCutoff returns the cutoff owned by the last selected startup
+// expiry page. A completed sweep on an unchanged cut can reuse this cutoff.
+// Once a different application write commits, its revision invalidates it.
+func (v *ReadView) StartupExpiryCutoff(ctx context.Context) (time.Time, error) {
+	value, err := v.Snapshot.GetContext(ctx, startupExpiryCutoffKey(v.Generation))
+	if errors.Is(err, tarp.ErrNotFound) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if len(value) != 20 || binary.BigEndian.Uint32(value[16:]) >= 1e9 {
+		return time.Time{}, ErrInvalidRow
+	}
+	revision := binary.BigEndian.Uint64(value[:8])
+	if revision == 0 || revision > v.Revision {
+		return time.Time{}, ErrInvalidRow
+	}
+	if revision != v.Revision {
+		return time.Time{}, nil
+	}
+	return time.Unix(int64(binary.BigEndian.Uint64(value[8:16])), int64(binary.BigEndian.Uint32(value[16:]))).UTC(), nil
 }
 
 func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, b Writer, now time.Time, gen uint64, family byte, row tarp.Entry, reclaimedDeadline *time.Time, effects *ExpiryEffects[K]) error {
