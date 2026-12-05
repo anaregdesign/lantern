@@ -3,8 +3,10 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -12,35 +14,81 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-func TestSourceRetirementManifestRejectsOldWidthBeforeGraphWrites(t *testing.T) {
-	ctx, directory := t.Context(), t.TempDir()
-	node := hlc.NodeID{1}
-	raw, err := tarp.Open(directory, tarp.Options{})
+func putSourceRetirementFixture(t *testing.T, batch *tarp.WriteBatch, generation uint64, debts ...sourceRetirementDebt) []byte {
+	t.Helper()
+	prefix, err := sourceRetirementPrefix(generation)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head := manifest{node: node, active: 1, allocated: 1}
-	legacy := append([]byte("LGS4"), head.encode()[4:44]...)
-	var batch tarp.WriteBatch
-	batch.Put([]byte(manifestKey), legacy)
-	batch.Put(generationMarker(1), nil)
-	if err := errors.Join(raw.Apply(&batch), raw.Close()); err != nil {
-		t.Fatal(err)
+	ledger := sourceRetirementLedger{generation: generation, scopes: uint64(len(debts))}
+	for _, debt := range debts {
+		row, err := debt.descriptor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.BigEndian.PutUint64(row.Key[1:9], generation)
+		batch.Put(row.Key, row.Value)
+		ledger.pairs += debt.pairs
+		ledger.encodedBytes += debt.encodedBytes
 	}
-	opened, err := OpenExisting(ctx, directory, node)
-	if opened != nil {
-		_ = opened.Close()
+	batch.Put(prefix, ledger.encode())
+	return prefix
+}
+
+func readSingleSourceRetirementTest(ctx context.Context, snap *tarp.Snapshot, head manifest) (sourceRetirementDebt, error) {
+	ledger, err := readSourceRetirementLedger(ctx, snap, head)
+	if err != nil || ledger.scopes == 0 {
+		return sourceRetirementDebt{}, err
 	}
-	if !errors.Is(err, ErrInvalidManifest) {
-		t.Fatalf("old GraphStore application format opened: %v", err)
+	if ledger.scopes != 1 {
+		return sourceRetirementDebt{}, ErrInvalidManifest
 	}
-	raw, err = tarp.OpenExisting(ctx, directory, tarp.Options{})
-	if err != nil {
-		t.Fatal(err)
+	var debt sourceRetirementDebt
+	for record, err := range ledger.records(ctx, snap) {
+		if err != nil {
+			return sourceRetirementDebt{}, err
+		}
+		debt = record.debt
 	}
-	t.Cleanup(func() { _ = raw.Close() })
-	if got, err := raw.Get([]byte(manifestKey)); err != nil || !bytes.Equal(got, legacy) {
-		t.Fatalf("refused open rewrote the GraphStore manifest: %v", err)
+	return debt, nil
+}
+
+func TestSourceRetirementManifestRejectsOldFormatsBeforeGraphWrites(t *testing.T) {
+	for _, legacyFormat := range []struct {
+		name string
+		size int
+	}{{"LGS4", 44}, {"LGS5", manifestSize}} {
+		t.Run(legacyFormat.name, func(t *testing.T) {
+			ctx, directory := t.Context(), t.TempDir()
+			node := hlc.NodeID{1}
+			raw, err := tarp.Open(directory, tarp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := manifest{node: node, active: 1, allocated: 1}
+			legacy := append([]byte(legacyFormat.name), head.encode()[4:legacyFormat.size]...)
+			var batch tarp.WriteBatch
+			batch.Put([]byte(manifestKey), legacy)
+			batch.Put(generationMarker(1), nil)
+			if err := errors.Join(raw.Apply(&batch), raw.Close()); err != nil {
+				t.Fatal(err)
+			}
+			opened, err := OpenExisting(ctx, directory, node)
+			if opened != nil {
+				_ = opened.Close()
+			}
+			if !errors.Is(err, ErrInvalidManifest) {
+				t.Fatalf("old GraphStore application format opened: %v", err)
+			}
+			raw, err = tarp.OpenExisting(ctx, directory, tarp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = raw.Close() })
+			if got, err := raw.Get([]byte(manifestKey)); err != nil || !bytes.Equal(got, legacy) {
+				t.Fatalf("refused open rewrote the GraphStore manifest: %v", err)
+			}
+		})
 	}
 }
 
@@ -89,10 +137,6 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 				incarnation: 1, lastOrdinal: 10, pairs: 2,
 			}
 			if trial.rowGeneration != 0 {
-				physical, err := sourceRetirementKey(trial.rowGeneration)
-				if err != nil {
-					t.Fatal(err)
-				}
 				for ordinal := uint64(1); ordinal <= want.pairs; ordinal++ {
 					tuple, err := scopedSourceTuple(want.edge, want.incarnation, SourceID{Ordinal: ordinal})
 					if err != nil {
@@ -122,11 +166,7 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 						batch.Put(orphan, nil)
 					}
 				}
-				value, err := want.encode()
-				if err != nil {
-					t.Fatal(err)
-				}
-				batch.Put(physical, value)
+				putSourceRetirementFixture(t, &batch, trial.rowGeneration, want)
 			}
 			if err := errors.Join(raw.Apply(&batch), raw.Close()); err != nil {
 				t.Fatal(err)
@@ -164,7 +204,7 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 				for row, err := range rows.VerifiedVertexBytes(ctx, view.Snapshot, view.Generation) {
 					t.Fatalf("retired Source data appeared in the Vertex scan: %+v, %v", row, err)
 				}
-				got, err := readSourceRetirementDebt(ctx, view.Snapshot, db.head)
+				got, err := readSingleSourceRetirementTest(ctx, view.Snapshot, db.head)
 				if err != nil || got != want {
 					t.Fatalf("reopened retirement debt = %+v, %v", got, err)
 				}
@@ -179,7 +219,7 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 	}
 }
 
-func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, want sourceRetirementDebt) {
+func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, want ...sourceRetirementDebt) {
 	t.Helper()
 	image := filepath.Join(t.TempDir(), "image")
 	var checksum [32]byte
@@ -199,9 +239,19 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 	}
 	t.Cleanup(func() { _ = restored.Close() })
 	if err := restored.WithReadView(func(view *ReadView) error {
-		got, err := readSourceRetirementDebt(ctx, view.Snapshot, restored.head)
-		if err != nil || got != want {
-			t.Fatalf("restored inactive retirement debt = %+v, %v", got, err)
+		ledger, err := readSourceRetirementLedger(ctx, view.Snapshot, restored.head)
+		if err != nil {
+			return err
+		}
+		var got []sourceRetirementDebt
+		for record, err := range ledger.records(ctx, view.Snapshot) {
+			if err != nil {
+				return err
+			}
+			got = append(got, record.debt)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("restored retirement debt = %+v, want %+v", got, want)
 		}
 		digest, err := StateDigest(ctx, view.Generation, view.Snapshot)
 		if err != nil || digest != checksum {
@@ -213,7 +263,7 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 	}
 	// Change only an inactive value without changing its width, order key
 	// or selected application state. The native digest still detects it.
-	tuple, err := scopedSourceTuple(want.edge, want.incarnation, SourceID{Ordinal: 1})
+	tuple, err := scopedSourceTuple(want[0].edge, want[0].incarnation, SourceID{Ordinal: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

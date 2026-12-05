@@ -273,7 +273,10 @@ func (r *Rows[K, V]) VerifyNoEdgeRows(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		for _, bounds := range ranges {
+		for bounds, err := range ranges {
+			if err != nil {
+				return err
+			}
 			for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
 				if err != nil {
 					return err

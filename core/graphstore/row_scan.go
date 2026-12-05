@@ -202,9 +202,10 @@ func selectedSources(ctx context.Context, snap *tarp.Snapshot, selected EdgeSour
 			yield(SourceEntry{}, err)
 			return
 		}
-		ranges := []scanBounds{prefixBounds(prefix)}
+		bounds := prefixBounds(prefix)
+		ranges := oneSourceRange(bounds)
 		if !selected.found {
-			ranges, err = sourceRanges(ctx, snap, selected.pair.Header.Generation, rowcodec.SourceFamily, ranges[0])
+			ranges, err = sourceRanges(ctx, snap, selected.pair.Header.Generation, rowcodec.SourceFamily, bounds)
 			if err != nil {
 				yield(SourceEntry{}, err)
 				return

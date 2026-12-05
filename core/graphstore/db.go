@@ -28,7 +28,7 @@ var (
 )
 
 const manifestKey = "H"
-const manifestFormat = "LGS5"
+const manifestFormat = "LGS6"
 const manifestSize = 4 + len(hlc.NodeID{}) + 4*8
 
 const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
@@ -38,7 +38,7 @@ type manifest struct {
 	active           uint64
 	allocated        uint64
 	revision         uint64 // active application commits; staging/cleanup do not advance it
-	sourceRetirement uint64 // generation that owns the one outstanding Source retirement, or zero
+	sourceRetirement uint64 // generation that owns the outstanding Source retirement batch, or zero
 }
 
 func (m manifest) encode() []byte {
@@ -228,9 +228,9 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
-	var debt sourceRetirementDebt
+	var debt sourceRetirementLedger
 	if recovered {
-		debt, err = readSourceRetirementDebt(ctx, snap, head)
+		debt, err = readSourceRetirementLedger(ctx, snap, head)
 		if err != nil {
 			return nil, err
 		}
@@ -261,7 +261,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
 	}
-	db.setSourceRetirementSample(debt.sample())
+	db.setSourceRetirementSample(debt.sourceRetirementSample)
 	return db, nil
 }
 

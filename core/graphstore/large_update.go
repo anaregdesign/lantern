@@ -173,7 +173,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if batch.err != nil {
 		return batch.err
 	}
-	if batch.sourceRetirement != 0 && !batch.hasDescriptor {
+	if !batch.sourceRetirementPreparation.complete() {
 		return fmt.Errorf("%w: Source retirement has no staged descriptor", ErrInvalidManifest)
 	}
 	if batch.batch.Len() == 0 && !batch.oversized {
@@ -183,12 +183,12 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err := next.advance(); err != nil {
 		return err
 	}
-	if batch.sourceRetirement != 0 {
-		if batch.sourceRetirement != next.active || next.sourceRetirement != 0 {
+	if batch.ledger.generation != 0 {
+		if batch.ledger.generation != next.active || next.sourceRetirement != 0 {
 			return fmt.Errorf("%w: Source retirement has no vacant selector slot", ErrInvalidManifest)
 		}
-		next.sourceRetirement = batch.sourceRetirement
-		sample := batch.retirementSample
+		next.sourceRetirement = batch.ledger.generation
+		sample := batch.ledger.sourceRetirementSample
 		defer func() {
 			// All row publication paths acknowledge the same head. This also
 			// accounts for a committed write whose scratch cleanup then fails.
@@ -269,7 +269,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	err = db.commitStagedRows(ctx, snap, next, &plan)
-	if !limits.finitePage && batch.sourceRetirement == 0 && canReplaceStagedLimit(err) {
+	if !limits.finitePage && batch.ledger.generation == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
 			// Full-generation copy has a different publication footprint.
 			return errors.Join(ErrRowRunScratchBudget, err)
@@ -463,25 +463,26 @@ func canReplaceStagedLimit(err error) bool {
 		op.Phase == "prepare" && errors.Is(op.Err, tarp.ErrTooLarge)
 }
 
-// Both passes must select the same descriptor before its locator can publish.
+// Both passes must select the same ledger before its locator can publish.
 // The digest bounds what the ordinary writer retains after its batch overflows.
 type sourceRetirementPreparation struct {
-	sourceRetirement uint64
-	retirementSample sourceRetirementSample
-	hasDescriptor    bool
-	descriptor       [sha256.Size]byte
+	ledger           sourceRetirementLedger
+	hasLedger        bool
+	scopes           uint64
+	seen             sourceRetirementSample
+	last             string
+	descriptorDigest [sha256.Size]byte
 }
 
 func (p *sourceRetirementPreparation) sourceRetirementAvailable() bool {
-	return p.sourceRetirement == 0
+	return p.ledger.generation == 0
 }
 
-func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64, sample sourceRetirementSample) error {
-	if gen == 0 || p.sourceRetirement != 0 {
+func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(ledger sourceRetirementLedger) error {
+	if !ledger.valid() || p.ledger.generation != 0 {
 		return fmt.Errorf("%w: duplicate or invalid Source retirement intent", ErrInvalidManifest)
 	}
-	p.sourceRetirement = gen
-	p.retirementSample = sample
+	p.ledger = ledger
 	return nil
 }
 
@@ -489,13 +490,39 @@ func (p *sourceRetirementPreparation) noteSourceRetirement(key, value []byte, de
 	if len(key) < 10 || key[0] != rowcodec.GraphDomain || key[9] != rowcodec.SourceRetirementFamily {
 		return nil
 	}
-	if deleted || len(key) != 10 || len(value) == 0 || p.hasDescriptor || p.sourceRetirement == 0 ||
-		binary.BigEndian.Uint64(key[1:9]) != p.sourceRetirement {
-		return fmt.Errorf("%w: Source retirement descriptor outside its intent", ErrInvalidManifest)
+	ledger := p.ledger
+	if deleted || ledger.generation == 0 || binary.BigEndian.Uint64(key[1:9]) != ledger.generation {
+		return fmt.Errorf("%w: Source retirement record outside its intent", ErrInvalidManifest)
 	}
-	p.hasDescriptor = true
-	p.descriptor = sha256.Sum256(value)
+	if len(key) == 10 {
+		decoded, err := decodeSourceRetirementLedger(value, ledger.generation)
+		if err != nil || p.hasLedger || decoded != ledger {
+			return fmt.Errorf("%w: Source retirement counters differ from intent", ErrInvalidManifest)
+		}
+		p.hasLedger = true
+		return nil
+	}
+	debt, err := decodeSourceRetirementDebt(key, value, ledger.generation)
+	if err != nil || !p.hasLedger || p.scopes == ledger.scopes || string(key) <= p.last ||
+		debt.pairs > ledger.pairs-p.seen.pairs || debt.encodedBytes > ledger.encodedBytes-p.seen.encodedBytes {
+		return fmt.Errorf("%w: invalid or out-of-order Source retirement descriptor", ErrInvalidManifest)
+	}
+	p.scopes++
+	p.seen.pairs += debt.pairs
+	p.seen.encodedBytes += debt.encodedBytes
+	p.last = string(key)
+	// The fixed-width previous digest and value frame each variable-width key.
+	digest := sha256.New()
+	digest.Write(p.descriptorDigest[:])
+	digest.Write(key)
+	digest.Write(value)
+	digest.Sum(p.descriptorDigest[:0])
 	return nil
+}
+
+func (p *sourceRetirementPreparation) complete() bool {
+	return p.ledger.generation == 0 || p.hasLedger && p.scopes == p.ledger.scopes &&
+		p.seen == p.ledger.sourceRetirementSample
 }
 
 // Ordinary requests write directly into Tarp's owned batch arena. Only
@@ -831,28 +858,26 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			uncertified[id] = index
 		}
 	}
-	var retiredKeys [3][]byte
+	var filter retiredSourceFilter
 	if db.head.sourceRetirement == p.generation {
-		debt, err := readSourceRetirementDebt(ctx, snap, db.head)
+		ledger, err := readSourceRetirementLedger(ctx, snap, db.head)
 		if err != nil {
 			return err
 		}
-		// A raw replacement borrows active rows only. The manifest locator
-		// continues to point to the old generation until its debt is reclaimed.
-		retiredKeys[0], err = sourceRetirementKey(p.generation)
-		if err != nil {
-			return err
-		}
-		for index, family := range [...]byte{rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
-			retiredKeys[index+1], err = rowcodec.SourceScopePrefix(debt.edge, family, debt.incarnation)
-			if err != nil {
-				return err
-			}
-		}
+		filter.ledger = ledger
 	}
-	retired := func(key []byte) bool {
-		return retiredKeys[0] != nil && (bytes.Equal(key, retiredKeys[0]) ||
-			bytes.HasPrefix(key, retiredKeys[1]) || bytes.HasPrefix(key, retiredKeys[2]))
+	retired := func(key []byte) (bool, error) {
+		if filter.ledger.generation == 0 || len(key) < 10 || key[0] != rowcodec.GraphDomain {
+			return false, nil
+		}
+		switch key[9] {
+		case rowcodec.SourceRetirementFamily:
+			return true, nil
+		case rowcodec.SourceFamily, rowcodec.SourceOrderFamily:
+			return filter.matchesSource(ctx, snap, key[9], key)
+		default:
+			return false, nil
+		}
 	}
 	allocation := db.head
 	if allocation.allocated == math.MaxUint64 {
@@ -901,7 +926,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			if key != "" && change.Key >= key {
 				break
 			}
-			if retired([]byte(change.Key)) {
+			masked, err := retired([]byte(change.Key))
+			if err != nil {
+				return err
+			}
+			if masked {
 				return fmt.Errorf("%w: row replacement edits retired Source debt", ErrInvalidRow)
 			}
 			if !change.Deleted {
@@ -915,7 +944,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 	}
 	for _, domain := range []byte{'G', 'S'} {
 		prefix := binary.BigEndian.AppendUint64([]byte{domain}, p.generation)
-		for entry, err := range snap.ScanPrefix(ctx, prefix) {
+		rows := snap.ScanPrefix(ctx, prefix)
+		if domain == rowcodec.GraphDomain && filter.ledger.generation != 0 {
+			rows = graphRangeOutsideSourceRetirement(ctx, snap, filter.ledger, prefixBounds(prefix))
+		}
+		for entry, err := range rows {
 			if err != nil {
 				return err
 			}
@@ -923,7 +956,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 			if err := writeEditsBefore(key); err != nil {
 				return err
 			}
-			if (!more || change.Key != key) && !retired(entry.Key) {
+			masked, err := retired(entry.Key)
+			if err != nil {
+				return err
+			}
+			if (!more || change.Key != key) && !masked {
 				if err := write(entry.Key, entry.Value); err != nil {
 					return err
 				}

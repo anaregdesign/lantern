@@ -388,25 +388,26 @@ func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		}
 		_, lower = tarp.PrefixRange(prefix)
 	}
-	retirement, err := sourceRetirementKey(gen)
+	retirement, err := sourceRetirementPrefix(gen)
 	if err != nil {
 		return err
 	}
 	if err := unknown(lower, retirement); err != nil {
 		return err
 	}
-	if found, err := rowExists(ctx, snap, string(retirement)); err != nil {
+	head, err := readManifest(snap.Get)
+	if err != nil {
 		return err
-	} else if found {
-		head, err := readManifest(snap.Get)
-		if err != nil {
+	}
+	_, retirementEnd := tarp.PrefixRange(retirement)
+	if head.sourceRetirement == gen {
+		if _, err := readSourceRetirementLedger(ctx, snap, head); err != nil {
 			return err
 		}
-		if head.sourceRetirement != gen {
-			return fmt.Errorf("%w: unowned Source retirement descriptor", ErrInvalidRow)
-		}
+	} else if err := unknown(retirement, retirementEnd); err != nil {
+		return err
 	}
-	if err := unknown(append(retirement, 0), header.upper); err != nil {
+	if err := unknown(retirementEnd, header.upper); err != nil {
 		return err
 	}
 	_, err = VertexExpiryWatermark(ctx, snap, gen)

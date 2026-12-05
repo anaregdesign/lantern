@@ -190,7 +190,7 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	if cursor.after != nil {
 		bounds = bounds.after(cursor.after, false)
 	}
-	ranges := []scanBounds{bounds}
+	ranges := oneSourceRange(bounds)
 	if family == rowcodec.SourceFamily {
 		ranges, err = sourceRanges(ctx, snap, cursor.generation, family, bounds)
 		if err != nil {
@@ -198,7 +198,10 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 		}
 	}
 	var scannedBytes int
-	for _, bounds := range ranges {
+	for bounds, err := range ranges {
+		if err != nil {
+			return err
+		}
 		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
 			if err != nil {
 				return err
@@ -446,13 +449,17 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 				if err != nil {
 					return err
 				}
-				debt, err := readSourceRetirementDebt(ctx, snap, head)
+				debt, err := readSourceRetirementLedger(ctx, snap, head)
 				if err != nil {
 					return err
 				}
 				pair := tuple.Edge
 				pair.Header.Family = rowcodec.EdgeFamily
-				if debt.edge == pair && debt.incarnation == tuple.Incarnation {
+				owned, err := debt.ownsScope(ctx, snap, pair, tuple.Incarnation)
+				if err != nil {
+					return err
+				}
+				if owned {
 					return nil
 				}
 				return fmt.Errorf("%w: expiring Source outside selected incarnation", ErrInvalidRow)

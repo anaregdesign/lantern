@@ -52,15 +52,11 @@ func TestGenerationRowsCompareLogicalSourcesAndVisitPhysicalDebt(t *testing.T) {
 		}
 		debt := sourceRetirementDebt{edge: edge, incarnation: 1, lastOrdinal: 1, pairs: 1}
 		retired, _, _ = stageRetiredSourceFixture(t, &batch, &debt, db.NodeID())
-		descriptor, err = sourceRetirementKey(db.head.active)
-		if err != nil {
-			t.Fatal(err)
-		}
-		encoded, err := debt.encode()
-		if err != nil {
-			t.Fatal(err)
-		}
-		batch.Put(descriptor, encoded)
+		other := debt
+		other.edge.Head = "head\x00other"
+		other.encodedBytes = 0
+		stageRetiredSourceFixture(t, &batch, &other, db.NodeID())
+		descriptor = putSourceRetirementFixture(t, &batch, db.head.active, debt, other)
 		next := db.head
 		next.sourceRetirement = next.active
 		if err := db.commit(next, &batch); err != nil {
@@ -78,6 +74,10 @@ func TestGenerationRowsCompareLogicalSourcesAndVisitPhysicalDebt(t *testing.T) {
 	assertComparison := func(match bool) {
 		t.Helper()
 		if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+			equal, err := active.EqualGraph(ctx, staged)
+			if err != nil || equal != match {
+				t.Fatalf("logical comparison = %t/%v, want %t", equal, err, match)
+			}
 			for _, cut := range []struct{ raw, other GenerationRows }{{active, staged}, {staged, active}} {
 				var want, got []tarp.Entry
 				for row, err := range cut.raw.Records(ctx) {

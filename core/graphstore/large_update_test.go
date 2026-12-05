@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
@@ -686,14 +687,24 @@ func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) 
 			b.Put(append(ServicePrefix(gen), 100), payload)
 		}
 		writer := b.(sourceRetirementWriter)
-		if err := writer.stageSourceRetirementGeneration(gen, sourceRetirementSample{pairs: 1, encodedBytes: 1}); err != nil {
+		debt := sourceRetirementDebt{
+			edge:        rowcodec.EdgeTuple{Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: gen, Family: rowcodec.EdgeFamily}, Tail: "tail", Head: "head"},
+			incarnation: 1, lastOrdinal: uint64(prepares), pairs: 1, encodedBytes: 1,
+		}
+		ledger := sourceRetirementLedger{generation: gen, scopes: 1, sourceRetirementSample: debt.sample()}
+		if err := writer.stageSourceRetirementGeneration(ledger); err != nil {
 			return err
 		}
-		key, err := sourceRetirementKey(gen)
+		key, err := sourceRetirementPrefix(gen)
 		if err != nil {
 			return err
 		}
-		b.Put(key, []byte{prepares})
+		record, err := debt.descriptor()
+		if err != nil {
+			return err
+		}
+		b.Put(key, ledger.encode())
+		b.Put(record.Key, record.Value)
 		return nil
 	})
 	if !errors.Is(err, ErrInvalidManifest) || prepares != 2 || db.CommittedRevision() != 0 || db.head.sourceRetirement != 0 {

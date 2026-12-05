@@ -189,6 +189,10 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 		w.err = errors.New("graphstore: staged key outside its generation")
 		return false
 	}
+	if key[0] == rowcodec.GraphDomain && key[9] == rowcodec.SourceRetirementFamily {
+		w.err = fmt.Errorf("%w: hidden generation cannot stage Source retirement debt", ErrInvalidManifest)
+		return false
+	}
 	if w.batch.Len() >= tarp.MaxWriteBatchEntries {
 		w.err = fmt.Errorf("graphstore: too many operations in generation chunk: %w", tarp.ErrTooLarge)
 		return false

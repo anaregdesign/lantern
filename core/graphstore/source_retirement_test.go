@@ -417,7 +417,7 @@ func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing
 		t.Fatalf("old read Cut lost the retired Source: %t/%v", found, err)
 	}
 	if err := db.WithReadView(func(current *ReadView) error {
-		debt, err := readSourceRetirementDebt(ctx, current.Snapshot, db.head)
+		debt, err := readSourceRetirementLedger(ctx, current.Snapshot, db.head)
 		if err != nil || debt.pairs != 3 || debt.encodedBytes != proof.encodedBytes {
 			t.Fatalf("retirement and Edge selector did not commit together: %+v/%v", debt, err)
 		}

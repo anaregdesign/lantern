@@ -42,15 +42,7 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 			var batch tarp.WriteBatch
 			batch.Put(generationMarker(2), nil)
 			first, last, bytesPerPair := stageRetiredSourceFixture(t, &batch, &want, node)
-			key, err := sourceRetirementKey(1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			value, err := want.encode()
-			if err != nil {
-				t.Fatal(err)
-			}
-			batch.Put(key, value)
+			key := putSourceRetirementFixture(t, &batch, 1, want)
 			db.mu.Lock()
 			err = db.commit(next, &batch)
 			db.mu.Unlock()
@@ -110,7 +102,7 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 			t.Cleanup(func() { _ = reopened.Close() })
 			assertSourceRetirementObservation(t, reopened, want.pairs, want.encodedBytes)
 			if err := reopened.WithReadView(func(view *ReadView) error {
-				debt, err := readSourceRetirementDebt(ctx, view.Snapshot, reopened.head)
+				debt, err := readSingleSourceRetirementTest(ctx, view.Snapshot, reopened.head)
 				if err != nil || debt != want {
 					t.Fatalf("partial retirement across reopen = %+v, %v; want %+v", debt, err, want)
 				}
@@ -192,15 +184,11 @@ func TestStageSourceRetirementPageSharesPublicationVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	descriptor, err := sourceRetirementKey(1)
+	ledger := putSourceRetirementFixture(t, &batch, 1, debt)
+	descriptor, err := debt.descriptor()
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := debt.encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	batch.Put(descriptor, encoded)
 	seed := db.head
 	seed.sourceRetirement = 1
 	if err := seed.advance(); err != nil {
@@ -237,7 +225,7 @@ func TestStageSourceRetirementPageSharesPublicationVolume(t *testing.T) {
 		db.mu.Lock()
 		defer db.mu.Unlock()
 		return db.stageSourceRetirementPage(ctx, next, []tarp.StagedMutation{
-			{Key: primary, Delete: true}, {Key: order, Delete: true}, {Key: descriptor, Delete: true},
+			{Key: primary, Delete: true}, {Key: order, Delete: true}, {Key: descriptor.Key, Delete: true}, {Key: ledger, Delete: true},
 		})
 	}
 	if err := apply(); !errors.Is(err, scratch.ErrVolumeBudget) || db.head != seed {
@@ -250,9 +238,107 @@ func TestStageSourceRetirementPageSharesPublicationVolume(t *testing.T) {
 	if err := apply(); err != nil || db.head != next || budget.Observe().AccountedBytes != 0 {
 		t.Fatalf("staged source retirement retry = %v, head %+v, volume %+v", err, db.head, budget.Observe())
 	}
-	for _, key := range [][]byte{primary, order, descriptor} {
+	for _, key := range [][]byte{primary, order, descriptor.Key, ledger} {
 		if _, err := db.raw.Get(key); !errors.Is(err, tarp.ErrNotFound) {
 			t.Fatalf("completed retirement retained %x: %v", key, err)
 		}
 	}
+}
+
+func TestSourceRetirementMultipleScopesAcrossNativeBackupAndReclaim(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	first := sourceRetirementDebt{
+		edge: rowcodec.EdgeTuple{
+			Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: 1, Family: rowcodec.EdgeFamily},
+			Tail:   "a", Head: "b",
+		},
+		incarnation: 1, lastOrdinal: sourceRetirementPagePairs + 2, pairs: sourceRetirementPagePairs + 2,
+	}
+	second := sourceRetirementDebt{
+		edge: rowcodec.EdgeTuple{
+			Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: 1, Family: rowcodec.EdgeFamily},
+			Tail:   "a", Head: "b\x00",
+		},
+		incarnation: 1, lastOrdinal: 2, pairs: 2,
+	}
+	var batch tarp.WriteBatch
+	firstPrimary, _, firstPairBytes := stageRetiredSourceFixture(t, &batch, &first, node)
+	secondPrimary, _, _ := stageRetiredSourceFixture(t, &batch, &second, node)
+	putSourceRetirementFixture(t, &batch, 1, first, second)
+	next := db.head
+	next.sourceRetirement = 1
+	if err := next.advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.commit(next, &batch); err != nil {
+		t.Fatal(err)
+	}
+	assertNativeBackupRetainsDebt(t, ctx, db, first, second)
+	if err := db.WithReadView(func(view *ReadView) error {
+		family, err := rowcodec.FamilyPrefix(view.Generation, rowcodec.SourceFamily)
+		if err != nil {
+			return err
+		}
+		// Starting inside one detached scope must also skip the next scope.
+		ranges, err := sourceRanges(ctx, view.Snapshot, view.Generation, rowcodec.SourceFamily, prefixBounds(family).after(firstPrimary, false))
+		if err != nil {
+			return err
+		}
+		for bounds, err := range ranges {
+			if err != nil {
+				return err
+			}
+			for key, err := range view.Snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
+				t.Fatalf("retired Source in logical resumed scan: %x/%v", key, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nextGeneration, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nextGeneration.Abort()
+	if err := nextGeneration.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertNativeBackupRetainsDebt(t, ctx, db, first, second)
+	if applied, more, err := db.reclaimSourceRetirementPage(ctx); err != nil || !applied || !more {
+		t.Fatalf("partial first scope = %t/%t/%v", applied, more, err)
+	}
+	assertSourceRetirementObservation(t, db, first.pairs+second.pairs-sourceRetirementPagePairs,
+		first.encodedBytes+second.encodedBytes-firstPairBytes*sourceRetirementPagePairs)
+	if applied, more, err := db.reclaimSourceRetirementPage(ctx); err != nil || !applied || !more {
+		t.Fatalf("first scope cleared its sibling = %t/%t/%v", applied, more, err)
+	}
+	assertSourceRetirementObservation(t, db, second.pairs, second.encodedBytes)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if reopened.head.sourceRetirement != 1 {
+		t.Fatal("prior generation lost ownership of the surviving scope")
+	}
+	assertSourceRetirementObservation(t, reopened, second.pairs, second.encodedBytes)
+	if _, err := reopened.raw.Get(secondPrimary); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.head.sourceRetirement != 0 {
+		t.Fatal("last scope did not release old generation ownership")
+	}
+	assertSourceRetirementObservation(t, reopened, 0, 0)
 }

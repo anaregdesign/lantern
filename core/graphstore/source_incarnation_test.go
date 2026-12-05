@@ -255,15 +255,8 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	descriptorKey, err := sourceRetirementKey(old.Generation)
-	if err != nil {
-		t.Fatal(err)
-	}
 	debt := sourceRetirementDebt{edge: previous.pair, incarnation: previous.header.incarnation, pairs: 1, encodedBytes: uint64(len(primary) + sourceSize + len(order))}
-	descriptor, err := debt.encode()
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	// Install the selector and exact retired pair together, mirroring the
 	// bounded retirement transition without requiring the discovery worker.
 	func() {
@@ -278,7 +271,7 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 		if err := rows.DeleteEdge(&batch, old.Generation, key); err != nil {
 			t.Fatal(err)
 		}
-		batch.Put(descriptorKey, descriptor)
+		putSourceRetirementFixture(t, &batch, old.Generation, debt)
 		if err := db.commit(next, &batch); err != nil {
 			t.Fatal(err)
 		}
@@ -387,7 +380,7 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		stillOwned, err := readSourceRetirementDebt(ctx, view.Snapshot, head)
+		stillOwned, err := readSingleSourceRetirementTest(ctx, view.Snapshot, head)
 		if err != nil {
 			return err
 		}

@@ -62,9 +62,13 @@ func orderedEdgeSummary[K comparable](edge EdgeEntry[K], live graph.EdgeSummary,
 	}
 }
 
-func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, ranges []scanBounds, verify bool) iter.Seq2[[]byte, error] {
+func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, ranges iter.Seq2[scanBounds, error], verify bool) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
-		for _, bounds := range ranges {
+		for bounds, err := range ranges {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			if !verify {
 				for key, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
 					if !yield(key, err) || err != nil {
@@ -96,7 +100,10 @@ func verifyRecoverySourceCount(ctx context.Context, snap *tarp.Snapshot, gen, co
 	}
 	// Every distinct projected key already resolved to its canonical identity
 	// and HLC. The counts must agree to rule out uncovered Source rows.
-	for _, bounds := range ranges {
+	for bounds, err := range ranges {
+		if err != nil {
+			return err
+		}
 		for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
 			if err != nil {
 				return err

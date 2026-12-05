@@ -248,7 +248,7 @@ func (c *EdgeSourceRetirementCursor[K]) matchesRevision(revision, rawRevision ui
 type sourceRetirementWriter interface {
 	activeSourceWriter
 	sourceRetirementAvailable() bool
-	stageSourceRetirementGeneration(uint64, sourceRetirementSample) error
+	stageSourceRetirementGeneration(sourceRetirementLedger) error
 }
 
 // EdgeEndpointsLiveAt checks each endpoint's header and attachment
@@ -365,18 +365,20 @@ func (r *Rows[K, V]) stageProvenEdgeSourceRetirement(
 		edge: selected.pair, incarnation: selected.header.incarnation, lastOrdinal: entry.Edge.LastOrdinal,
 		pairs: uint64(proof.ordered), encodedBytes: proof.encodedBytes,
 	}
-	key, err := sourceRetirementKey(gen)
+	key, err := sourceRetirementPrefix(gen)
 	if err != nil {
 		return false, err
 	}
-	value, err := debt.encode()
+	row, err := debt.descriptor()
 	if err != nil {
 		return false, err
 	}
-	if err := writer.stageSourceRetirementGeneration(gen, debt.sample()); err != nil {
+	ledger := sourceRetirementLedger{generation: gen, scopes: 1, sourceRetirementSample: debt.sample()}
+	if err := writer.stageSourceRetirementGeneration(ledger); err != nil {
 		return false, err
 	}
-	b.Put(key, value)
+	b.Put(key, ledger.encode())
+	b.Put(row.Key, row.Value)
 	return true, nil
 }
 
