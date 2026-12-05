@@ -158,12 +158,14 @@ debt and when the database reopens with pending debt.
 
 Eligible peer Put and local or peer exact Delete can use that same writer
 while an earlier Edge Add awaits WAL repair. The reset borrows its committed
-predecessor and keeps the Add's original Source owner. An aborted stage leaves
-the Add untouched. The overlapping repair path can retain its accepted reset
-for repair after a definite refusal. Each operation publishes its own Origin
-and Relay record in either repair order. Qualified dirty Edge Prefix Delete
-uses the same writer when the ordered victim window and the entire victim
-bucket are proved.
+predecessor and keeps the Add's original Source owner. On a certified
+namespaced cut, a definite refusal discards the new point plan, leaving the
+earlier Add untouched and any peer input queued but unapplied. The earlier
+Original and a successful retry select their own Origin and Relay records in
+either order. Already applied resets and embedded recovery still keep the
+exact original evidence. Qualified dirty Edge Prefix Delete uses the same
+row writer when the ordered victim window and the entire victim bucket are
+proved.
 
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut

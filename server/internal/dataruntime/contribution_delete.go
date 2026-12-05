@@ -403,6 +403,7 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, pending *pe
 		return name, nil
 	}
 	if overPending {
+		retainAfterRefusal := s.retainOverlappingEdgeResetAfterRefusal(graph)
 		stage, err := graph.BeginStoredPeerEdgeDeletesOverPending(ctx, edgeKeys, ts, expiration)
 		if err != nil {
 			return "", writeError(err)
@@ -415,7 +416,7 @@ func (s *Executor) commitReplicatedStoredDelete(ctx context.Context, pending *pe
 		if err != nil {
 			return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 		}
-		if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true); err != nil {
+		if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, retainAfterRefusal); err != nil {
 			if retained != nil {
 				effect.ownedReset = retained
 				s.retainReplicatedEdgeReset(pending, name, effect, err)

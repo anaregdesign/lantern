@@ -466,8 +466,8 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 			stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, stamp, false, nil)
 		}
 		if err == nil && stage == nil {
+			retainAfterRefusal = s.retainOverlappingEdgeResetAfterRefusal(graph)
 			stage, err = graph.BeginStoredPeerEdgePutsOverPending(ctx, items, stamp, s.pendingEffectsPreserveResetEndpointsLocked(items))
-			retainAfterRefusal = true
 		}
 	} else {
 		stage, err = graph.BeginStoredPeerEdgePuts(ctx, items, stamp)
@@ -494,6 +494,12 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	}
 	s.observeReplicatedEdgePut(outcomes)
 	return name, nil
+}
+
+// Check the selected cut before taking the Core stage lock.
+func (s *Executor) retainOverlappingEdgeResetAfterRefusal(graph *graphcache.GraphCache[string, *pb.Vertex]) bool {
+	return s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders() ||
+		!graph.StorageBoundTo(s.runtime.GraphStore())
 }
 
 func (p *stagedPublication) commitEdgeReset(ctx context.Context, stage *graphcache.EdgeResetTransaction[string, *pb.Vertex],
@@ -636,6 +642,7 @@ func (s *Executor) tryCommitLocalStoredEdgeDeleteOverPendingLocked(
 	s.receiptOriginCutMu.Lock()
 	publication := stagedPublication{service: s, originHeld: true}
 	defer publication.leave()
+	retainAfterRefusal := s.retainOverlappingEdgeResetAfterRefusal(graph)
 	stage, results, err := graph.PrepareStoredLocalEdgeDeletesOverPending(ctx, keys, ts, expiration)
 	if err != nil {
 		return nil, writeError(err)
@@ -653,7 +660,7 @@ func (s *Executor) tryCommitLocalStoredEdgeDeleteOverPendingLocked(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Delete evidence: %w", err))
 	}
-	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true); err != nil {
+	if retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, retainAfterRefusal); err != nil {
 		if retained != nil {
 			effect.ownedReset = retained
 			return nil, s.retainLocalGraphPublicationLocked(effect.GraphMutation(), effect, nil, err)
