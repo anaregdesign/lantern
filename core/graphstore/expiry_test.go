@@ -266,7 +266,7 @@ func TestDiscoverSourceExpiryBoundsRetiredScopes(t *testing.T) {
 		firstPage  int
 	}{
 		{"rows", expiryChunkRows + 1, 0, expiryChunkRows},
-		{"bytes", 2, expiryChunkBytes / 2, 1},
+		{"bytes", 2, expiryChunkBytes / 8, 1},
 		{"wide first scope", 2, expiryChunkBytes, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -302,7 +302,7 @@ func TestDiscoverSourceExpiryBoundsRetiredScopes(t *testing.T) {
 			}
 			putSourceRetirementFixture(t, &batch, gen, debts...)
 			var deferred tarp.Entry
-			if tc.keyPadding == expiryChunkBytes/2 {
+			if tc.name == "bytes" {
 				// Refuse the second descriptor before touching its invalid DATA.
 				deferred, err = debts[1].descriptor()
 				if err != nil {
@@ -415,6 +415,103 @@ func TestDiscoverSourceExpiryBoundsRetiredScopes(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestDiscoverSourceExpiryDefersRetirementEdgeCheck(t *testing.T) {
+	ctx, node := t.Context(), hlc.NodeID{1}
+	db, err := Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := db.head.active
+	var batch tarp.WriteBatch
+	debts := make([]sourceRetirementDebt, 0, 2)
+	for _, key := range []EdgeKey[string]{
+		{Tail: "a", Head: strings.Repeat("x", 150<<10)},
+		{Tail: "c\x00", Head: strings.Repeat("x", 60<<10)},
+	} {
+		edge, err := rows.edgeTuple(gen, rowcodec.EdgeFamily, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		debt := sourceRetirementDebt{edge: edge, incarnation: 1, lastOrdinal: 1, pairs: 1}
+		stageRetiredSourceFixture(t, &batch, &debt, node)
+		debts = append(debts, debt)
+	}
+	putSourceRetirementFixture(t, &batch, gen, debts...)
+	contradiction, err := rowcodec.EncodeEdgeKey(debts[1].edge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := selectedSourceHeader{edge: Edge{LastOrdinal: 1}, incarnation: 1, revision: 1, sourcePairs: 1}
+	batch.Put(contradiction, encodeScopedEdge(header))
+	next := db.head
+	next.sourceRetirement = gen
+	if err := next.advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.commit(next, &batch); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(7000, 0).UTC()
+	due := EdgeKey[string]{Tail: "b", Head: "due"}
+	source := Source{Weight: 2, HLC: hlc.Timestamp{WallNs: 3, NodeID: node}, Expiration: at}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return putResetForTest(rows, w, gen, due, Edge{HLC: source.HLC}, source)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	revision := db.CommittedRevision()
+	start := ExpiryCursor{generation: gen, family: 1}
+	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, start)
+	cursor := plan.Next()
+	firstScope, prefixErr := rowcodec.SourceScopePrefix(debts[0].edge, rowcodec.SourceFamily, debts[0].incarnation)
+	if prefixErr != nil {
+		t.Fatal(prefixErr)
+	}
+	_, afterFirst := tarp.PrefixRange(firstScope)
+	if err != nil || plan.Pending() || cursor.family != start.family || !cursor.afterSourceScope ||
+		!bytes.Equal(cursor.after, afterFirst) || db.CommittedRevision() != revision {
+		t.Fatalf("discovery crossed its admitted retirement scope: pending=%t, family=%d, err=%v", plan.Pending(), cursor.family, err)
+	}
+	rejected, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+	if !errors.Is(err, ErrInvalidManifest) || rejected.Pending() || !bytes.Equal(rejected.Next().after, cursor.after) ||
+		db.CommittedRevision() != revision {
+		t.Fatalf("the admitted Edge still selecting retired Sources did not refuse the page: %v", err)
+	}
+
+	// A different incarnation no longer selects the retired Source. The
+	// primary in the gap between the two scopes must still be discovered.
+	var repair tarp.WriteBatch
+	header = selectedSourceHeader{edge: header.edge, incarnation: 2, revision: db.head.revision + 1}
+	repair.Put(contradiction, encodeScopedEdge(header))
+	next = db.head
+	if err := next.advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.commit(next, &repair); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+	if err != nil || !plan.Pending() || plan.ScannedSources() != 1 {
+		t.Fatalf("same cursor did not discover the primary between retired scopes: scanned=%d, err=%v", plan.ScannedSources(), err)
+	}
+	_, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if err != nil || len(effects.Sources) != 1 ||
+		effects.Sources[0] != (SourceExpiry[string]{Key: due, Source: SourceEntry{Source: source}}) ||
+		db.CommittedRevision() != next.revision+1 {
+		t.Fatalf("resumed page did not commit exactly the due Source: %+v, %v", effects.Sources, err)
 	}
 }
 
