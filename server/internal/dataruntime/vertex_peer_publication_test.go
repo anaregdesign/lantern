@@ -288,7 +288,7 @@ func TestGraphOnlyPeerVertexPutSupersededRollbackKeepsCommittedCut(t *testing.T)
 	}
 }
 
-func TestGraphOnlyPeerVertexDeleteStagesAndRepairsOriginal(t *testing.T) {
+func TestGraphOnlyPeerVertexDeleteRetriesUnappliedOriginal(t *testing.T) {
 	for _, mode := range []string{"floor-free", "D4"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -320,23 +320,24 @@ func TestGraphOnlyPeerVertexDeleteStagesAndRepairsOriginal(t *testing.T) {
 			}
 			write := rt.tarp.stage
 			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse peer Delete")}
-			fresh, repairs := 0, 0
-			wrongGeneration := true
+			prepares := 0
+			wrongGeneration, refuse := true, true
 			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 			) error {
+				stage, ok := writer.(*graphcache.PeerVertexDeleteTransaction[string, *pb.Vertex])
+				if !ok || !slices.Equal(stage.Result().AcceptedIndexes(), []int{0, 1, 2}) {
+					t.Fatalf("expected a staged Delete for the exact slots, got %T", writer)
+				}
 				if wrongGeneration {
 					return write(ctx, gen+1, snap, batch, keys, writer)
 				}
 				if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
 					return err
 				}
-				switch writer.(type) {
-				case interface{ ApplyPreparedPeerDelete() }:
-					fresh++
+				prepares++
+				if refuse {
 					return refused
-				case *storedVertexWALWrite, *graphcache.StoredVertexAbsence[string, *pb.Vertex]:
-					repairs++
 				}
 				return nil
 			}
@@ -352,25 +353,25 @@ func TestGraphOnlyPeerVertexDeleteStagesAndRepairsOriginal(t *testing.T) {
 			if err := s.ApplyMutation(ctx, m); !errors.Is(err, refused) || connect.CodeOf(err) != connect.CodeUnavailable {
 				t.Fatalf("prepared Delete did not surface the definite WAL refusal: %v", err)
 			}
-			if fresh != 1 || repairs != 0 || requireCommittedOriginSequence(t, s, peer) != 0 || rt.log.Len() != 1 {
-				t.Fatalf("refused Delete changed the committed cut: fresh=%d repairs=%d log=%d", fresh, repairs, rt.log.Len())
-			}
 			pending := s.pendingMutations[peer][1]
-			if pending == nil || !pending.applied || !pending.faulted || rt.graph.VertexCount() != 0 {
-				t.Fatalf("refused Delete lost the applied scope: %+v", pending)
+			if prepares != 1 || pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
+				!proto.Equal(pending.mutation, m) || s.publicationFaultCount != 0 || rt.graph.VertexCount() != 1 ||
+				rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, s, peer) != 0 || rt.log.Len() != 1 {
+				t.Fatalf("refusal changed the committed cut or lost the sender Original: %+v", pending)
 			}
-			effect := pending.walOp.(*graphDeleteEffectEnvelope)
-			if effect.Mutation != pending.mutation || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1, 2}) ||
-				mode == "floor-free" && effect.vertexAbsence == nil ||
-				mode == "D4" && (effect.ownedVertices == nil || effect.ownedVertices.absence == nil) {
-				t.Fatalf("refused Delete lost its Original slots or physical owner: %+v", effect)
+			if _, err := s.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "prior"}); err != nil {
+				t.Fatalf("refused Delete changed the public view: %v", err)
 			}
-			if err := s.ApplyMutation(ctx, m); err != nil {
-				t.Fatal(err)
+			refuse = false
+			for range 2 {
+				if err := s.ApplyMutation(ctx, m); err != nil {
+					t.Fatal(err)
+				}
 			}
 			rt.tarp.stage = write
-			if fresh != 1 || repairs != 1 || requireCommittedOriginSequence(t, s, peer) != 1 || rt.log.Len() != 2 {
-				t.Fatalf("retry must use the original owner exactly once: fresh=%d repairs=%d log=%d", fresh, repairs, rt.log.Len())
+			if prepares != 2 || requireCommittedOriginSequence(t, s, peer) != 1 || rt.log.Len() != 2 ||
+				rt.GraphStore().CommittedRevision() != old.Revision+1 || s.pendingMutations[peer] != nil || rt.graph.VertexCount() != 0 {
+				t.Fatalf("retry must select the Original exactly once: prepares=%d log=%d", prepares, rt.log.Len())
 			}
 			rows, err := diskRows()
 			if err != nil {
