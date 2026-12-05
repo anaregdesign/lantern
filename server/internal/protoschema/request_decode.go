@@ -95,6 +95,22 @@ func CheckedBinaryWireDecodeCharge(raw []byte, m proto.Message) (int64, error) {
 	return charge, nil
 }
 
+// RetainedMessageStructureBytes prices the generated message graph through its
+// clone and retained lifetime. The owner separately charges encoded payload
+// bytes. Fixed decoder workspace belongs to the caller that received the frame.
+func RetainedMessageStructureBytes(m proto.Message, limit int) (int, error) {
+	reflected := m.ProtoReflect()
+	if !reflected.IsValid() || decodeSchemas()[reflected.Descriptor()] != reflect.TypeOf(m) {
+		return 0, ErrUncertifiedRequestSchema
+	}
+	nodes := max(0, limit/decodeNodeBytes)
+	budget := decodeBudget{remaining: nodes}
+	if err := budget.retainedMessage(reflected, 0); err != nil {
+		return 0, err
+	}
+	return (nodes - budget.remaining) * decodeNodeBytes, nil
+}
+
 // Built from linked generated descriptors, never from request data. Only the
 // certified generated representation may reach the allocating decoder. Schema
 // drift outside the envelope refuses; the all-public-method test requires an
@@ -240,6 +256,40 @@ func (b *decodeBudget) take() error {
 	b.remaining--
 	return nil
 }
+func (b *decodeBudget) retainedMessage(message protoreflect.Message, depth int) error {
+	if depth >= decodeDepth {
+		return ErrRequestStructureLimit
+	}
+	if err := b.take(); err != nil || !message.IsValid() {
+		return err
+	}
+	var err error
+	message.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if err = b.take(); err != nil {
+			return false
+		}
+		if field.IsList() {
+			list := value.List()
+			if list.Len() > b.remaining {
+				err = ErrRequestStructureLimit
+				return false
+			}
+			b.remaining -= list.Len()
+			if field.Message() != nil {
+				for index := range list.Len() {
+					if err = b.retainedMessage(list.Get(index).Message(), depth+1); err != nil {
+						return false
+					}
+				}
+			}
+		} else if field.Message() != nil {
+			err = b.retainedMessage(value.Message(), depth+1)
+		}
+		return err == nil
+	})
+	return err
+}
+
 func (b *decodeBudget) wire(raw []byte, md protoreflect.MessageDescriptor, depth int, group protowire.Number) (int, error) {
 	if depth >= decodeDepth {
 		return 0, ErrInvalidRequestFraming

@@ -24,6 +24,8 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -1329,6 +1331,10 @@ func TestPublishRemoteMutation_SnapshotFaultRetainsPendingEffect(t *testing.T) {
 			}
 			retainedWAL := pendingFirst.walOp
 			pendingBytes := svc.pendingBytes
+			futureStructure := svc.pendingFutureStructure
+			if futureStructure == 0 || futureStructure != pendingFuture.futureStructure {
+				t.Fatal("queued future has no retained structure charge")
+			}
 			checkRejected := func(phase string) {
 				t.Helper()
 				for _, m := range []*pb.Mutation{first, future, later} {
@@ -1339,7 +1345,7 @@ func TestPublishRemoteMutation_SnapshotFaultRetainsPendingEffect(t *testing.T) {
 					if svc.pendingMutations[origin][1] != pendingFirst ||
 						svc.pendingMutations[origin][2] != pendingFuture ||
 						svc.pendingMutations[origin][3] != nil ||
-						svc.pendingCount != 2 || svc.pendingBytes != pendingBytes ||
+						svc.pendingCount != 2 || svc.pendingBytes != pendingBytes || svc.pendingFutureStructure != futureStructure ||
 						pendingFirst.walOp != retainedWAL {
 						t.Fatalf("%s changed accepted pending remote effects", phase)
 					}
@@ -1375,7 +1381,7 @@ func TestPublishRemoteMutation_SnapshotFaultRetainsPendingEffect(t *testing.T) {
 				if got := cache.edges["a"]["b"]; got != 5 ||
 					svc.LocalSeq(origin) != 1 || log.Len() != 0 ||
 					svc.pendingMutations[origin][2] != pendingFuture ||
-					!pendingFuture.applied {
+					!pendingFuture.applied || svc.pendingFutureStructure != futureStructure {
 					t.Fatalf("failed installer drain lost pending effect: weight=%v seq/log=%d/%d pending=%+v",
 						got, svc.LocalSeq(origin), log.Len(), pendingFuture)
 				}
@@ -1400,7 +1406,7 @@ func TestPublishRemoteMutation_SnapshotFaultRetainsPendingEffect(t *testing.T) {
 			retry(true)
 			if got := cache.edges["a"]["b"]; got != 5 ||
 				svc.LocalSeq(origin) != 2 || log.Len() != tc.wantLog ||
-				svc.pendingCount != 0 || svc.pendingBytes != 0 || svc.publicationFaultCount != 0 {
+				svc.pendingCount != 0 || svc.pendingBytes != 0 || svc.pendingFutureStructure != 0 || svc.publicationFaultCount != 0 {
 				t.Fatalf("verified retry state: weight=%v seq/log=%d/%d pending=%d/%d faults=%d",
 					got, svc.LocalSeq(origin), log.Len(), svc.pendingCount, svc.pendingBytes, svc.publicationFaultCount)
 			}
@@ -2105,6 +2111,53 @@ func TestPendingPredecessorBytes(t *testing.T) {
 				t.Fatal("future admission did not observe the remaining pending bytes")
 			}
 		})
+	}
+}
+
+func TestPublishRemoteMutation_BoundsFutureStructureWithoutBlockingPredecessor(t *testing.T) {
+	ctx := t.Context()
+	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+	svc := NewExecutor(cache)
+	svc.namespaceFormat = keyspace.Version
+	svc.frames = &certifiedReplicationFrames{maxBytes: 16 << 20}
+	origin := bytes16("structural owner")
+	entries := make([]*pb.ReplicatedPutVertex, 10_000)
+	for index := range entries {
+		entries[index] = &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{
+			Live: &pb.Vertex{Key: fmt.Sprintf("%s%04x", keyspace.DataPrefix, index)},
+		}}
+	}
+	mutation := func(seq uint64) *pb.Mutation {
+		return &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: seq, Hlc: newHLC(int64(seq), origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: entries}}},
+		}
+	}
+	future, later := mutation(2), mutation(3)
+	if err := svc.ApplyMutation(ctx, future); err != nil {
+		t.Fatalf("admit a legal future batch: %v", err)
+	}
+	charged := svc.pendingFutureStructure
+	if charged <= maxPendingFutureStructure/2 || svc.LocalSeq(origin) != 0 || svc.pendingBytes != proto.Size(future) ||
+		svc.pendingBytes+proto.Size(later) > maxPendingBytes-svc.pendingPredecessorBytes() {
+		t.Fatalf("fixture did not isolate structural capacity: charge=%d wire=%d seq=%d",
+			charged, svc.pendingBytes, svc.LocalSeq(origin))
+	}
+	if err := svc.ApplyMutation(ctx, future); err != nil {
+		t.Fatalf("same queued Original did not use its admitted charge: %v", err)
+	}
+	if err := svc.ApplyMutation(ctx, later); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, protoschema.ErrRequestStructureLimit) {
+		t.Fatalf("unadmitted future batch = %v", err)
+	}
+	if svc.pendingCount != 1 || svc.pendingFutureStructure != charged || svc.pendingMutations[origin][3] != nil {
+		t.Fatal("refusal changed the already admitted pending queue")
+	}
+	if err := svc.ApplyMutation(ctx, mutation(1)); err != nil {
+		t.Fatalf("legal dense predecessor did not drain the future queue: %v", err)
+	}
+	if svc.LocalSeq(origin) != 2 || svc.pendingCount != 0 || svc.pendingBytes != 0 || svc.pendingFutureStructure != 0 {
+		t.Fatalf("drain = seq %d, entries %d, wire %d, structure %d",
+			svc.LocalSeq(origin), svc.pendingCount, svc.pendingBytes, svc.pendingFutureStructure)
 	}
 }
 

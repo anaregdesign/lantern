@@ -108,10 +108,11 @@ type Executor struct {
 	// and the selected Graph transition take the exclusive side.
 	snapshotReadCutMu sync.RWMutex
 	// pendingMutations and its accounting are guarded by replicationCutMu.
-	pendingMutations   map[hlc.NodeID]map[uint64]*pendingMutation
-	pendingGraphOwners map[hlc.NodeID]*pendingMutation // proved peer graph-first faults only
-	pendingCount       int
-	pendingBytes       int
+	pendingMutations       map[hlc.NodeID]map[uint64]*pendingMutation
+	pendingGraphOwners     map[hlc.NodeID]*pendingMutation // proved peer graph-first faults only
+	pendingCount           int
+	pendingBytes           int
+	pendingFutureStructure int
 	// One failed local graph-first mutation is kept for append-only repair
 	// before any later local write can claim its origin seq.
 	pendingLocalMutation *pendingMutation
