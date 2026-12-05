@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
@@ -82,6 +84,108 @@ func TestReclaimExpiredWithEffectsObservesOnlyCommittedChunks(t *testing.T) {
 	}
 	if err := rows.ReclaimExpiredWithEffects(ctx, db, at, observe); err != nil || seen != expiryChunkRows+1 {
 		t.Fatalf("retry reclamation = %v/%d", err, seen)
+	}
+}
+
+func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
+	ctx, directory := t.Context(), t.TempDir()
+	db, err := Open(ctx, directory, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(7000, 0).UTC()
+	first := strings.Repeat("a", expiryChunkBytes-vertexHeaderSize-120)
+	second := strings.Repeat("z", 64)
+	secondVertex := Vertex[string]{Value: "second", HLC: hlc.Timestamp{WallNs: 2}, Expiration: at}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, first, Vertex[string]{HLC: hlc.Timestamp{WallNs: 1}, Expiration: at}),
+			rows.PutVertex(w, gen, second, secondVertex),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var firstKey, secondValue []byte
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		var err error
+		firstKey, err = rows.vertexKey(gen, rowcodec.VertexMetadataFamily, first)
+		if err != nil {
+			return err
+		}
+		secondKey, err := rows.vertexKey(gen, rowcodec.VertexMetadataFamily, second)
+		if err != nil {
+			return err
+		}
+		secondValue, err = snap.GetDataWithAdmission(ctx, secondKey, checkVertexHeaderSize)
+		if err != nil {
+			return err
+		}
+		keyCost := len(firstKey) + vertexHeaderSize + len(secondKey)
+		if keyCost > expiryChunkBytes || keyCost+len(secondValue) <= expiryChunkBytes {
+			t.Fatal("fixture must admit the second key but not its value")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A DATA read of the over-budget successor would fail its record checksum.
+	files, err := filepath.Glob(filepath.Join(directory, "DATA-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data *os.File
+	var offset int64
+	for _, path := range files {
+		buf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos := bytes.Index(buf, secondValue); pos >= 0 {
+			if data != nil || bytes.Contains(buf[pos+len(secondValue):], secondValue) {
+				t.Fatal("successor value is not unique in DATA")
+			}
+			data, err = os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = data.Close() })
+			offset = int64(pos + len(secondValue) - 1)
+		}
+	}
+	if data == nil {
+		t.Fatal("successor value not found in DATA")
+	}
+	last := secondValue[len(secondValue)-1]
+	if _, err := data.WriteAt([]byte{last ^ 1}, offset); err != nil {
+		t.Fatal(err)
+	}
+	before := db.CommittedRevision()
+	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, ExpiryCursor{})
+	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.next.after, firstKey) ||
+		plan.Next().after != nil || db.CommittedRevision() != before {
+		t.Fatalf("discovery read past its admitted page: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
+	}
+	if _, err := data.WriteAt([]byte{last}, offset); err != nil {
+		t.Fatal(err)
+	}
+	cursor, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if err != nil || len(effects.Vertices) != 1 || effects.Vertices[0].Key != first {
+		t.Fatalf("commit first page: %d effects, %v", len(effects.Vertices), err)
+	}
+	plan, err = rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 {
+		t.Fatalf("resume successor: scanned=%d, candidates=%d, err=%v", plan.scanned, len(plan.rows), err)
+	}
+	_, effects, err = rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if err != nil || len(effects.Vertices) != 1 || effects.Vertices[0].Key != second ||
+		effects.Vertices[0].Metadata.HLC != secondVertex.HLC {
+		t.Fatalf("commit resumed page: %d effects, %v", len(effects.Vertices), err)
 	}
 }
 

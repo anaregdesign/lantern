@@ -456,6 +456,14 @@ original cutoff, keeping the effects and counts of already committed
 chunks. The writer rechecks the candidate's topology and Sources before
 selection; a clock rollback or generation change invalidates the scan cut.
 
+Ordinary expiry discovery admits encoded row keys and values before obtaining
+owned bytes from Tarp. The indexed tombstone scan also admits the projected
+and reconstructed primary keys together; the primary still proves the exact
+deadline. The 128-row, 1 MiB discovery page may take one valid wider record to
+ensure progress. A deferred row does not move the cursor. This bounds the
+scanned row bytes, not cursor and key-decoding workspace, nested Source or
+topology probes, writer preparation, or Tarp's internal read workspace.
+
 For queued peer Receipt delivery, the typed envelope owns the original intent
 and the queue keeps its admitted HLC. A definite WAL rejection can retain the
 receiver's original publication evidence through retry. Ordinary Graph

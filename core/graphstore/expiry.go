@@ -19,6 +19,8 @@ const (
 	expiryChunkBytes = 1 << 20
 )
 
+var errExpiryPageFull = errors.New("graphstore: expiry discovery page full")
+
 // Visit Sources before Edge headers so finding any remaining Add in a bucket
 // needs just one keys-only seek. Permanent causal barriers have no deadline.
 var expiryFamilies = [...]byte{
@@ -71,6 +73,61 @@ func (p ExpiryPlan) ScannedSources() int {
 		return p.scanned
 	}
 	return 0
+}
+
+type expiryDiscoveryPage struct {
+	plan      *ExpiryPlan
+	remaining int64
+}
+
+func (p *expiryDiscoveryPage) admit(width int64) error {
+	// One valid record must make progress even when its encoded key is wide.
+	if p.plan.scanned != 0 && width > p.remaining {
+		return errExpiryPageFull
+	}
+	p.remaining -= width
+	return nil
+}
+
+func (p *expiryDiscoveryPage) readValue(ctx context.Context, snap *tarp.Snapshot, key []byte, family byte) ([]byte, error) {
+	return snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+		if err := p.admit(width); err != nil {
+			return err
+		}
+		switch family {
+		case rowcodec.VertexMetadataFamily:
+			return checkVertexHeaderSize(width)
+		case rowcodec.SourceFamily:
+			if width == sourceSize {
+				return nil
+			}
+		case rowcodec.EdgeFamily:
+			if width == logicalEdgeValueBytes || width == scopedEdgeValueBytes {
+				return nil
+			}
+		default:
+			if width == rowcodec.MetadataSize {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: invalid expiry row value size in family %d", ErrInvalidRow, family)
+	})
+}
+
+func (p *expiryDiscoveryPage) visit(key []byte, row tarp.Entry, due bool) bool {
+	if due {
+		p.plan.rows = append(p.plan.rows, row)
+	}
+	p.plan.next.after = key
+	p.plan.scanned++
+	return p.plan.scanned >= expiryChunkRows || p.remaining <= 0
+}
+
+func expiryDiscoveryError(ctx context.Context, err error) error {
+	if errors.Is(err, errExpiryPageFull) {
+		return ctx.Err()
+	}
+	return err
 }
 
 // ExpiryEffects describes exact preimages of rows changed by a durable chunk.
@@ -197,38 +254,34 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 			return err
 		}
 	}
-	var scannedBytes int
+	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes}
 	for bounds, err := range ranges {
 		if err != nil {
 			return err
 		}
-		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+		for key, err := range snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+			return page.admit(int64(width))
+		}) {
 			if err != nil {
-				return err
+				return expiryDiscoveryError(ctx, err)
 			}
-			size := len(row.Key) + len(row.Value)
-			// Always admit one record so large but valid keys make progress.
-			if plan.scanned > 0 && scannedBytes+size > expiryChunkBytes {
-				return nil
+			value, err := page.readValue(ctx, snap, key, family)
+			if err != nil {
+				return expiryDiscoveryError(ctx, err)
 			}
+			row := tarp.Entry{Key: key, Value: value}
 			due, err := r.expiryRowDue(ctx, snap, now, cursor.generation, family, row)
 			if err != nil {
 				return err
 			}
-			if due {
-				plan.rows = append(plan.rows, row)
-			}
-			cursor.after = row.Key
-			scannedBytes += size
-			plan.scanned++
-			if plan.scanned >= expiryChunkRows || scannedBytes >= expiryChunkBytes {
-				return nil
+			if page.visit(key, row, due) {
+				return ctx.Err()
 			}
 		}
 	}
 	cursor.family++
 	cursor.after = nil
-	return nil
+	return ctx.Err()
 }
 
 func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now time.Time, gen uint64, family byte, row tarp.Entry) (bool, error) {

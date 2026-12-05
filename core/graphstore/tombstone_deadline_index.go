@@ -77,7 +77,7 @@ func (i tombstoneDeadlineIndex) oldestWithScratch(ctx context.Context, snap *tar
 		if err != nil {
 			return time.Time{}, err
 		}
-		_, oldest, err = i.readPrimary(ctx, snap, scratch, row)
+		_, oldest, err = i.readPrimary(ctx, snap.GetContext, scratch, row)
 		if err != nil {
 			return time.Time{}, err
 		}
@@ -88,7 +88,7 @@ func (i tombstoneDeadlineIndex) oldestWithScratch(ctx context.Context, snap *tar
 		if err != nil {
 			return time.Time{}, err
 		}
-		primary, deadline, err := i.readPrimary(ctx, snap, selected, row)
+		primary, deadline, err := i.readPrimary(ctx, snap.GetContext, selected, row)
 		if err != nil {
 			return time.Time{}, err
 		}
@@ -176,7 +176,7 @@ func (i tombstoneDeadlineIndex) checkIdentity(key []byte) error {
 
 // readPrimary returns the exact primary row for a projected deadline.
 // The primary still owns the HLC and all causality and retention semantics.
-func (i tombstoneDeadlineIndex) readPrimary(ctx context.Context, snap *tarp.Snapshot, gen uint64, projected tarp.Entry) (tarp.Entry, time.Time, error) {
+func (i tombstoneDeadlineIndex) readPrimary(ctx context.Context, read func(context.Context, []byte) ([]byte, error), gen uint64, projected tarp.Entry) (tarp.Entry, time.Time, error) {
 	var row tarp.Entry
 	prefix := deadlineRowPrefix(gen, i.family)
 	if len(projected.Value) != 0 || len(projected.Key) <= len(prefix)+vertexDeadlineTimeBytes || !bytes.HasPrefix(projected.Key, prefix) {
@@ -193,7 +193,7 @@ func (i tombstoneDeadlineIndex) readPrimary(ctx context.Context, snap *tarp.Snap
 	if err := i.checkIdentity(row.Key); err != nil {
 		return row, deadline, fmt.Errorf("%w: invalid %s tombstone deadline identity: %w", ErrInvalidRow, i.name(), err)
 	}
-	value, err := snap.GetContext(ctx, row.Key)
+	value, err := read(ctx, row.Key)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return row, deadline, fmt.Errorf("%w: %s tombstone deadline has no primary row", ErrInvalidRow, i.name())
 	}
@@ -221,26 +221,33 @@ func (i tombstoneDeadlineIndex) discover(ctx context.Context, snap *tarp.Snapsho
 		lower = append(bytes.Clone(cursor.after), 0)
 	}
 	_, upper := tarp.PrefixRange(appendDeadlineTime(prefix, now))
-	var scannedBytes int
-	for projected, err := range snap.ScanRange(ctx, lower, upper) {
+	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes}
+	readPrimary := func(ctx context.Context, key []byte) ([]byte, error) {
+		return page.readValue(ctx, snap, key, byte(i.kind))
+	}
+	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+		// The primary key coexists with the projected key and has only the
+		// deadline field removed.
+		return page.admit(int64(width) + int64(max(0, width-vertexDeadlineTimeBytes)))
+	}) {
+		if err != nil {
+			return expiryDiscoveryError(ctx, err)
+		}
+		value, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+			if width != 0 {
+				return fmt.Errorf("%w: malformed %s tombstone deadline", ErrInvalidRow, i.name())
+			}
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		row, _, err := i.readPrimary(ctx, snap, cursor.generation, projected)
+		row, _, err := i.readPrimary(ctx, readPrimary, cursor.generation, tarp.Entry{Key: key, Value: value})
 		if err != nil {
-			return err
+			return expiryDiscoveryError(ctx, err)
 		}
-		cost := len(projected.Key) + len(row.Key) + len(row.Value)
-		// Keep progress for a single valid record that exceeds the page budget.
-		if plan.scanned > 0 && scannedBytes+cost > expiryChunkBytes {
-			return nil
-		}
-		plan.rows = append(plan.rows, row)
-		cursor.after = projected.Key
-		scannedBytes += cost
-		plan.scanned++
-		if plan.scanned >= expiryChunkRows || scannedBytes >= expiryChunkBytes {
-			return nil
+		if page.visit(key, row, true) {
+			return ctx.Err()
 		}
 	}
 	cursor.family++
@@ -306,7 +313,7 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 		if err != nil {
 			return err
 		}
-		if _, _, err := i.readPrimary(ctx, snap, gen, row); err != nil {
+		if _, _, err := i.readPrimary(ctx, snap.GetContext, gen, row); err != nil {
 			return err
 		}
 	}
@@ -515,7 +522,7 @@ func (i tombstoneDeadlineIndex) oldest(ctx context.Context, v GenerationRows, sk
 		if err != nil {
 			return time.Time{}, true, err
 		}
-		primary, deadline, err := i.readPrimary(ctx, v.snapshot, v.generation, row)
+		primary, deadline, err := i.readPrimary(ctx, v.snapshot.GetContext, v.generation, row)
 		if err != nil {
 			return time.Time{}, true, err
 		}
