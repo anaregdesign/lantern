@@ -771,3 +771,10 @@ func (r *tarpRelay) observeReceiptStatuses(ctx context.Context, runtime *receipt
 	}
 	return observations, nil
 }
+
+func sourceRetirementInputLimitForTest() error {
+	return &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: errors.Join(
+		graphstore.ErrSourceRetirementStagedLimit,
+		&tarp.BatchLimitError{Kind: tarp.BatchInputCountLimit, Limit: tarp.MaxStagedApplyEntries, Actual: tarp.MaxStagedApplyEntries + 1},
+	)}
+}

@@ -195,10 +195,7 @@ func TestTarpRelayPromotesPreparedSourcesAfterDefiniteInputLimit(t *testing.T) {
 			Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 4},
 		}}},
 	}
-	limit := &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: errors.Join(
-		graphstore.ErrSourceRetirementStagedLimit,
-		&tarp.BatchLimitError{Kind: tarp.BatchInputCountLimit, Limit: tarp.MaxStagedApplyEntries, Actual: tarp.MaxStagedApplyEntries + 1},
-	)}
+	limit := sourceRetirementInputLimitForTest()
 	stage := runtime.tarp.stage
 	defer func() { runtime.tarp.stage = stage }()
 	var stages int
