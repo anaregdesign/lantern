@@ -1,0 +1,259 @@
+diff --git a/server/provider/graph_storage_test.go b/server/provider/graph_storage_test.go
+index fbd736fd..065f163e 100644
+--- a/server/provider/graph_storage_test.go
++++ b/server/provider/graph_storage_test.go
+@@ -2,8 +2,10 @@ package provider
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"reflect"
+ 	"strings"
+ 	"testing"
+ 	"testing/synctest"
+@@ -15,6 +17,7 @@ import (
+ 	"github.com/anaregdesign/lantern/core/graphstore"
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
++	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/backup"
+ 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+@@ -590,3 +593,235 @@ func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t
+ 		check(runtime, 1)
+ 	})
+ }
++
++func TestGraphStoreSelectedVertexD3AtFixedBudget(t *testing.T) {
++	ctx := t.Context()
++	const small, large, chunk = 128, 2048, 128
++	cache := CacheConfig{
++		CacheSettings: CacheSettings{
++			DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour,
++			MaxVertices: 2, MaxEdges: 1, MaxVertexCausalEntries: large,
++			TarpBudgets: tarpstorage.Budgets{BTreeMemoryBytes: 8 << 20, ValueCacheBytes: 40 << 20},
++		},
++		namespaceFormat: keyspace.Version,
++	}
++	node := hlc.NodeID{0x56}
++	open := func() (*dataruntime.ServingRuntime, func()) {
++		t.Helper()
++		runtime, closeRuntime, err := NewServingRuntime(
++			ReceiptConfig{Mode: ReceiptModeGraphOnly}, cache, SearchConfig{},
++			MutationLogConfig{Capacity: 8, SubscriberBuffer: 2},
++			ReplicationConfig{NodeID: node, nodeIDExplicit: true}, backup.Config{}, nil,
++		)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(closeRuntime)
++		return runtime, closeRuntime
++	}
++	_, closeInitial := open()
++	closeInitial()
++	rows, err := graphstorage.Rows()
++	if err != nil {
++		t.Fatal(err)
++	}
++	hot := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "tail", Head: keyspace.DataPrefix + "head"}
++	target := func(i int) graphstore.FloorKey[string] {
++		return graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: fmt.Sprintf("%sretired/%04d", keyspace.DataPrefix, i)}
++	}
++	stamp := func(i int) hlc.Timestamp { return hlc.Timestamp{WallNs: int64(i + 10), NodeID: node} }
++	writeFixedGraph := func(gen uint64, w graphstore.Writer) error {
++		for _, key := range []string{hot.Tail, hot.Head} {
++			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}); err != nil {
++				return err
++			}
++		}
++		id := graphstore.SourceID{ContribID: [24]byte{1}}
++		return errors.Join(
++			rows.PutEdge(w, gen, hot, graphstore.Edge{}),
++			rows.ReplaceSource(w, gen, hot, id, nil, &graphstore.Source{Weight: 3}),
++			rows.MarkIncomingEdgeIndex(w, gen),
++			rows.MarkSourceOrder(w, gen),
++		)
++	}
++	seedD3 := func(count int, apply func(func(uint64, graphstore.Writer) error) error) {
++		t.Helper()
++		for start := 0; start < count; start += chunk {
++			if err := apply(func(gen uint64, w graphstore.Writer) error {
++				for i := start; i < min(count, start+chunk); i++ {
++					if err := rows.PutFloor(w, gen, target(i), graphstore.Floor{HLC: stamp(i)}); err != nil {
++						return err
++					}
++				}
++				return nil
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	checkCut := func(view *graphstore.ReadView, count int) {
++		t.Helper()
++		recovery := rows.Recovery(view.Rows())
++		seen := 0
++		for row, err := range recovery.FloorsOfKind(ctx, graphstore.VertexBarrier) {
++			if err != nil || row.Key != target(seen) || row.Floor.HLC != stamp(seen) || !row.Floor.Expiration.IsZero() {
++				t.Fatalf("unexpected selected D3 row %d: %+v / %v", seen, row, err)
++			}
++			seen++
++		}
++		if seen != count {
++			t.Fatalf("selected D3 count %d, want %d", seen, count)
++		}
++		for tombstone, err := range recovery.FloorsOfKind(ctx, graphstore.VertexTombstone) {
++			t.Fatalf("D3 control had a D4 row: %+v / %v", tombstone, err)
++		}
++		for _, i := range []int{0, count / 2, count - 1} {
++			got, found, err := rows.GetFloor(view.Snapshot, view.Generation, target(i))
++			if err != nil || !found || got.HLC != stamp(i) || !got.Expiration.IsZero() {
++				t.Fatalf("selected D3 point %d: %+v / %t / %v", i, got, found, err)
++			}
++		}
++		if sources, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), hot, 2); err != nil || sources != 1 {
++			t.Fatalf("fixed hot Edge Source count %d / %v", sources, err)
++		}
++	}
++	checkServing := func(count int) {
++		t.Helper()
++		runtime, closeRuntime := open()
++		defer closeRuntime()
++		graph := runtime.GraphCache()
++		if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() ||
++			graph.VertexCount() != 2 || graph.EdgeCount() != 1 || len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
++			t.Fatal("Full GraphOnly reopen changed certification, fixed Graph or payload residency")
++		}
++		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++			checkCut(view, count)
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++		reply, err := runtime.Executor().Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
++		if want := (&pb.Edge{Tail: "tail", Head: "head", Weight: 3}); err != nil || !proto.Equal(reply.GetEdge(), want) {
++			t.Fatalf("fixed hot Edge: %v / %v", reply, err)
++		}
++		historical := target(count - 1).Key
++		if graph.PutVertexWithExpirationHLC(historical, &pb.Vertex{Key: historical}, time.Time{}, stamp(0)) || graph.StorageError() != nil {
++			t.Fatal("an older Put bypassed the selected Vertex D3 floor")
++		}
++		stats := graph.CausalMetadataStats()
++		vertexD3, edgeD3 := graph.CausalBarrierCounts()
++		if stats.VertexEntries != count || stats.MaxVertexEntries != large || stats.VertexOverLimit ||
++			stats.EdgeEntries != 0 || !stats.OldestVertexRetentionDeadline.IsZero() || vertexD3 != count || edgeD3 != 0 {
++			t.Fatalf("incorrect applied causal families: D3 %d/%d, %+v", vertexD3, edgeD3, stats)
++		}
++
++		model := reflect.ValueOf(graph).Elem()
++		barriers, edits, clocks := model.FieldByName("vertexCausalBarriers"), model.FieldByName("vertexBarrierEdits"), model.FieldByName("vertexHLC")
++		d4 := model.FieldByName("vertexTombstoneDeadlines")
++		residentD4 := d4.FieldByName("entries")
++		replay := model.FieldByName("storage").Elem().FieldByName("vertexFloorReplay")
++		pins := runtime.GraphStore().StorageObservation().GraphReadViews
++		t.Logf("Full GraphOnly reopen: Graph=2V/1E/1S Vertex D3=%d resident barriers=%d pending=%d vertex HLC=%d D4 heap len/cap=%d/%d pins=%d logical causal bytes=%d",
++			count, barriers.Len(), edits.Len(), clocks.Len(), residentD4.Len(), residentD4.Cap(), pins, stats.VertexEstimatedBytes)
++		if !barriers.IsNil() || !edits.IsNil() || clocks.Len() != 0 || !replay.IsNil() ||
++			residentD4.Len() != 0 || residentD4.Cap() != 0 || !d4.FieldByName("positions").IsNil() || pins != 0 {
++			t.Fatal("settled Vertex D3 retained an application mirror, replay overlay, pending edit or read pin")
++		}
++	}
++	openStore := func() *graphstore.DB {
++		t.Helper()
++		db, err := graphstore.OpenExistingWithBudgets(ctx, cache.DataDir, node, cache.TarpBudgets)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = db.Close() })
++		return db
++	}
++	selectImage := func(db *graphstore.DB, old *graphstore.ReadView, count int) uint64 {
++		t.Helper()
++		next, err := db.BeginGenerationContext(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer next.Abort()
++		apply := func(edit func(uint64, graphstore.Writer) error) error {
++			return next.ApplyContext(ctx, edit)
++		}
++		if err := apply(writeFixedGraph); err != nil {
++			t.Fatal(err)
++		}
++		seedD3(count, apply)
++		// The fixture has no Origin or relay entries. Retain the
++		// initialized GraphOnly relay manifest in the new generation.
++		if err := apply(func(gen uint64, w graphstore.Writer) error {
++			prefix := graphstore.ServicePrefix(old.Generation)
++			copied := 0
++			for entry, err := range old.Snapshot.ScanPrefix(ctx, prefix) {
++				if err != nil {
++					return err
++				}
++				suffix := entry.Key[len(prefix):]
++				if suffix[0] < 251 {
++					w.Put(append(graphstore.ServicePrefix(gen), suffix...), entry.Value)
++					copied++
++				}
++			}
++			if copied != 1 {
++				return fmt.Errorf("expected only the empty relay manifest, copied %d service records", copied)
++			}
++			return nil
++		}); err != nil {
++			t.Fatal(err)
++		}
++		if err := next.BuildTopologyStats(ctx); err != nil {
++			t.Fatal(err)
++		}
++		if err := next.BuildTombstoneDeadlines(ctx); err != nil {
++			t.Fatal(err)
++		}
++		if err := next.Publish(ctx, nil); err != nil {
++			t.Fatal(err)
++		}
++		return next.ID()
++	}
++	db := openStore()
++	initial, err := db.Read()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = initial.Close() })
++	selectImage(db, initial, small)
++	if err := errors.Join(initial.Close(), db.Close()); err != nil {
++		t.Fatal(err)
++	}
++	checkServing(small)
++
++	db = openStore()
++	old, err := db.Read()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = old.Close() })
++	selected := selectImage(db, old, large)
++	if err := db.WithReadView(func(fresh *graphstore.ReadView) error {
++		if fresh.Generation != selected || fresh.Generation == old.Generation {
++			t.Fatal("replacement did not select a distinct physical generation")
++		}
++		checkCut(old, small)
++		checkCut(fresh, large)
++		if _, found, err := rows.GetFloor(old.Snapshot, old.Generation, target(large-1)); err != nil || found {
++			t.Fatalf("old generation pin selected the new D3 floor: %t / %v", found, err)
++		}
++		if observed := db.StorageObservation(); observed.GraphRetiredPinnedGenerations != 1 || observed.GraphRetiredReadViews != 1 {
++			t.Fatalf("old generation pin not accounted: %+v", observed)
++		}
++		t.Logf("selected generation %d has %d D3, old pinned generation %d has %d D3", fresh.Generation, large, old.Generation, small)
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if err := errors.Join(old.Close(), db.Close()); err != nil {
++		t.Fatal(err)
++	}
++	checkServing(large)
++}

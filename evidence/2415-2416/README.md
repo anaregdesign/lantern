@@ -85,3 +85,13 @@ Apply `receipt-width-axis-lgs6.patch` first and then `retired-receipt-width-axis
 The native selected retired baseline uses Originals from the active fixture and holds zero active receipts, 64 retired receipts in one epoch, and an empty selected Graph and Origin set. It preserves 64 and 256 result bytes and the fixed-cap logical charges across Full reopen, status, and the Snapshot producer. The persisted deadline makes the status NO_LONGER_PROVABLE, omits expired evidence from Snapshot, and a subsequent baseline removes the physical rows and epoch from the newly selected generation. An old pin keeps its exact copy. The input baseline uses the paired test codec.
 
 The negative status-budget fixture finds that a handler call at the 10,000-item ceiling produces 1,740,000 or 1,770,000 protobuf bytes without invoking the existing work-byte reservation hook. Preserve this exact checkpoint when reproducing the gap. The transport has independent output admission, and the functional worklist still requires admission before status materialization.
+
+## LGS6 and selected Vertex D3
+
+Apply `vertex-d3-axis-lgs6.patch` in its own clean checkout at exact [#2463](https://github.com/anaregdesign/lantern/pull/2463) merge `f9c750e3c18ee94b0ae5c88a9cea085b40d244a5` (tree `7edece140c92656cbfd61b11e243adb8a37179f7`).
+
+```sh
+go test -p=1 -race -count=1 -shuffle=on ./server/provider -run '^TestGraphStoreSelectedVertexD3AtFixedBudget$' -v
+```
+
+The namespaced GraphOnly Full reopens select 128 and 2,048 permanent Vertex D3 floors with two fixed Vertices, one live Edge, one live Source, empty other causal families and the same causal/storage caps. Ordered and point reads stay exact, a stale Put cannot bypass the selected floor, and the fixed hot Edge is unchanged. An old pin sees 128 rows after native generation selection, while a current pin sees 2,048. Reopen leaves the resident D3 map and pending overlay empty, with no retained replay overlay or leaked read pin. The case uses the supported hidden generation builder and tests selection, ordinary causal admission and Full reopen.
