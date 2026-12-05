@@ -227,25 +227,53 @@ func (p *diskAdvancePlan) diskPosting(token Token, input diskPosting) (diskPosti
 			return diskPosting{}, diskInvalid("missing changed positional data")
 		}
 		positions := input.overlay[field]
-		if len(positions) <= diskInlinePositions {
-			packed := packPositions(positions)
-			if len(packed) <= diskInlinePositions {
-				if err := p.reserve(cap(packed)); err != nil {
-					return diskPosting{}, err
-				}
-				posting.inline[field] = packed
-				continue
-			}
-		}
 		for offset := 0; offset < len(positions); offset += diskPositionChunk {
 			chunk := positions[offset:min(offset+diskPositionChunk, len(positions))]
+			size := packedPositionSize(chunk)
+			if len(positions) <= diskInlinePositions && size <= diskInlinePositions {
+				if err := p.reserve(size); err != nil {
+					return diskPosting{}, err
+				}
+				posting.inline[field] = appendPackedPositions(make([]byte, 0, size), chunk)
+				break
+			}
 			key := diskKey(p.footer.Base, diskPositionRow, uint8(token.Class), token.Term, input.id, uint8(field), uint64(offset/diskPositionChunk))
-			if err := p.row(key, packPositions(chunk), false); err != nil {
+			if err := p.encodedRow(key, size, func(buf []byte) []byte { return appendPackedPositions(buf, chunk) }); err != nil {
 				return diskPosting{}, err
 			}
 		}
 	}
 	return posting, p.query.work.check()
+}
+
+func packedPositionSize(positions []uint64) int {
+	var size int
+	var previous uint64
+	for _, position := range positions {
+		size += diskNumberSize(position - previous)
+		previous = position
+	}
+	return size
+}
+
+func (p *diskAdvancePlan) growRewriteTail(term *diskTermRewrite, tail *diskRewriteBlock) error {
+	if p.query.reserveWorkspace == nil || len(tail.postings) < cap(tail.postings) {
+		return nil
+	}
+	capacity := min(diskPostingBlockDocs, 2*cap(tail.postings))
+	size := diskRewritePostingBytes * capacity
+	// Both posting arrays are live during the copy. The inline bytes still
+	// borrow the same admitted input block or planned position backing.
+	if err := p.reserve(size); err != nil {
+		return err
+	}
+	grown := make([]diskPosting, len(tail.postings), capacity)
+	copy(grown, tail.postings)
+	replaced := diskRewritePostingBytes * cap(tail.postings)
+	tail.postings = grown
+	p.bytes -= replaced
+	term.scratchBytes += size - replaced
+	return nil
 }
 
 func (p *diskAdvancePlan) appendPostings(token Token, term *diskTermRewrite, added *diskOverlayTerm, meta *diskTermValue) error {
@@ -260,10 +288,11 @@ func (p *diskAdvancePlan) appendPostings(token Token, term *diskTermRewrite, add
 		if len(block.postings) != 0 {
 			tail = block
 			previous = block.postings[len(block.postings)-1].id
-			encodedBytes = len(encodeRewritePostings(block.postings))
+			encodedBytes = rewritePostingsSize(block.postings)
 		}
 	}
-	var pending []diskPosting
+	// New blocks can borrow the contiguous normalized postings from the overlay.
+	var pendingStart int
 	for i := range added.postings {
 		posting, err := p.diskPosting(token, added.postings[i])
 		if err != nil {
@@ -276,32 +305,36 @@ func (p *diskAdvancePlan) appendPostings(token Token, term *diskTermRewrite, add
 		if posting.id <= previous {
 			return diskInvalid("unordered appended document ID")
 		}
-		size := len(encodeDiskPosting(appendDiskNumber(nil, posting.id-previous), posting))
+		width := diskPostingSize(posting)
+		size := diskNumberSize(posting.id-previous) + width
 		if tail != nil {
 			if len(tail.postings) < diskPostingBlockDocs && encodedBytes+size+2 <= diskPostingBlockSize {
+				if err := p.growRewriteTail(term, tail); err != nil {
+					return err
+				}
 				tail.postings = append(tail.postings, posting)
 				previous, encodedBytes = posting.id, encodedBytes+size
 				continue
 			}
 			tail = nil
+			pendingStart = i
 			previous, encodedBytes = 0, 0
 		}
-		if len(pending) == diskPostingBlockDocs || encodedBytes+size+2 > diskPostingBlockSize {
-			if err := p.writeBlock(token, pending); err != nil {
+		if i > pendingStart && (i-pendingStart == diskPostingBlockDocs || encodedBytes+size+2 > diskPostingBlockSize) {
+			if err := p.writeBlock(token, added.postings[pendingStart:i]); err != nil {
 				return err
 			}
 			meta.blocks++
-			pending = pending[:0]
+			pendingStart = i
 			previous, encodedBytes = 0, 0
 		}
 		if previous == 0 {
-			size = len(encodeDiskPosting(appendDiskNumber(nil, posting.id), posting))
+			size = diskNumberSize(posting.id) + width
 		}
-		pending = append(pending, posting)
 		previous, encodedBytes = posting.id, encodedBytes+size
 	}
-	if len(pending) != 0 {
-		if err := p.writeBlock(token, pending); err != nil {
+	if tail == nil && pendingStart < len(added.postings) {
+		if err := p.writeBlock(token, added.postings[pendingStart:]); err != nil {
 			return err
 		}
 		meta.blocks++
@@ -313,20 +346,29 @@ func (p *diskAdvancePlan) writeBlock(token Token, postings []diskPosting) error 
 	if len(postings) == 0 || len(postings) > diskPostingBlockDocs {
 		return diskInvalid("invalid rewritten posting block count")
 	}
-	value := encodeDiskBlock(len(postings), encodeRewritePostings(postings))
-	if len(value) > diskPostingBlockSize {
+	count := uint64(len(postings))
+	size := diskNumberSize(count) + rewritePostingsSize(postings)
+	if size > diskPostingBlockSize {
 		return diskInvalid("rewritten posting block exceeds size limit")
 	}
 	key := diskKey(p.footer.Base, diskPostingRow, uint8(token.Class), token.Term, postings[0].id)
-	return p.row(key, value, false)
+	return p.encodedRow(key, size, func(buf []byte) []byte {
+		buf = appendDiskNumber(buf, count)
+		var previous uint64
+		for _, posting := range postings {
+			buf = encodeDiskPosting(appendDiskNumber(buf, posting.id-previous), posting)
+			previous = posting.id
+		}
+		return buf
+	})
 }
 
-func encodeRewritePostings(postings []diskPosting) []byte {
-	var payload []byte
-	var prior uint64
+func rewritePostingsSize(postings []diskPosting) int {
+	var size int
+	var previous uint64
 	for _, posting := range postings {
-		payload = encodeDiskPosting(appendDiskNumber(payload, posting.id-prior), posting)
-		prior = posting.id
+		size += diskNumberSize(posting.id-previous) + diskPostingSize(posting)
+		previous = posting.id
 	}
-	return payload
+	return size
 }

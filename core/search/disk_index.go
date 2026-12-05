@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"math/bits"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -220,6 +221,8 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 
 func appendDiskNumber(buf []byte, value uint64) []byte { return binary.AppendUvarint(buf, value) }
 
+func diskNumberSize(value uint64) int { return max(1, (bits.Len64(value)+6)/7) }
+
 func appendDiskBytes(buf, data []byte) []byte {
 	return append(appendDiskNumber(buf, uint64(len(data))), data...)
 }
@@ -341,6 +344,15 @@ func encodeDiskPosting(buf []byte, p diskPosting) []byte {
 	return buf
 }
 
+func diskPostingSize(p diskPosting) int {
+	var size int
+	for field, frequency := range p.frequency {
+		inline := len(p.inline[field])
+		size += diskNumberSize(uint64(frequency)) + diskNumberSize(p.positions[field]) + diskNumberSize(uint64(inline)) + inline
+	}
+	return size
+}
+
 func decodeDiskPosting(d *diskDecoder) diskPosting {
 	var p diskPosting
 	var present bool
@@ -359,10 +371,6 @@ func decodeDiskPosting(d *diskDecoder) diskPosting {
 	}
 	d.bad = d.bad || !present
 	return p
-}
-
-func encodeDiskBlock(count int, payload []byte) []byte {
-	return append(appendDiskNumber(nil, uint64(count)), payload...)
 }
 
 func diskNumberKey(key, prefix []byte) (uint64, error) {

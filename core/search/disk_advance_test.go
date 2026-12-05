@@ -228,6 +228,141 @@ func TestAdvanceDiskBaseWorkspaceChargesPlanAndBatchTogether(t *testing.T) {
 	}
 }
 
+func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	thick := strings.Repeat("b ", 62)
+	// "a" has room for one more document; "b" is already at its size split.
+	// Single-rune words keep auxiliary grams from dominating the quote.
+	const thickDocs = 227
+	docs := make([]DiskDocument, diskPostingBlockDocs-1)
+	for i := range docs {
+		text := "a"
+		if i < thickDocs {
+			text = thick + text
+		}
+		docs[i] = DiskDocument{Key: fmt.Sprintf("doc%03d", i), Document: Text(text)}
+	}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	old, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prior.Close()
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	const anchors = diskPositionChunk + 3
+	const wideFirstPosition = 128
+	docs = []DiskDocument{
+		{Key: "added:a", Document: Text(strings.Repeat("a ", anchors) + "m " + thick)},
+		{Key: "added:b", Document: Text("a d m " + strings.Repeat("d ", wideFirstPosition-3) + strings.Repeat("b ", diskInlinePositions))},
+	}
+	want, _, err := old.SearchAtWithChanges(ctx, "a m", 2, nil, MatchOptions{}, true, Budget{}, next.Watermark, diskTestDocuments(docs))
+	if err != nil || len(want) != 1 || want[0].ID != docs[0].Key {
+		t.Fatalf("source overlay phrase = %v/%v", want, err)
+	}
+
+	advance := func(limit uint64) (*DiskIndex, uint64, error) {
+		t.Helper()
+		planning := false
+		changes := func(yield func(DiskDocument, error) bool) {
+			diskTestDocuments(docs)(yield)
+			planning = true
+		}
+		var peak uint64
+		idx, err := old.advanceDiskBase(ctx, next, changes, Budget{}, func(required uint64) error {
+			if planning {
+				peak = max(peak, required)
+				if required > limit {
+					return ErrPreparationScratch
+				}
+			}
+			return nil
+		})
+		return idx, peak, err
+	}
+	const low = 192 << 10
+	commits := db.Stats().WriteCommits
+	if idx, peak, err := advance(low); idx != nil || !errors.Is(err, ErrPreparationScratch) || db.Stats().WriteCommits != commits {
+		t.Fatalf("posting rewrite escaped the workspace: peak=%d err=%v commits=%d want=%d", peak, err, db.Stats().WriteCommits, commits)
+	}
+	footerKey := diskKey(1, diskFooterRow)
+	if seal, err := db.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
+		t.Fatalf("refusal changed the selected footer: %v", err)
+	}
+	idx, _, err := advance(2 * low)
+	if err != nil || idx == nil || db.Stats().WriteCommits != commits+1 || !sameDiskSource(idx.Source(), next) {
+		t.Fatalf("same suffix did not commit on retry: %v", err)
+	}
+	if seal, err := prior.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
+		t.Fatalf("retry changed the pinned footer: %v", err)
+	}
+	hits, _, err := idx.Search(ctx, "a m", 2, nil, MatchOptions{}, true, Budget{})
+	if err != nil || len(hits) != 1 || hits[0].ID != want[0].ID || math.Float64bits(hits[0].Score) != math.Float64bits(want[0].Score) {
+		t.Fatalf("retried phrase ranking = %v/%v; want %v", hits, err, want)
+	}
+
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	const addedID = uint64(diskPostingBlockDocs)
+	for offset := 0; offset < anchors; offset += diskPositionChunk {
+		key := diskKey(1, diskPositionRow, uint8(ClassWord), "a", addedID, uint8(FieldDefault), uint64(offset/diskPositionChunk))
+		value, err := snap.Get(key)
+		want := appendDiskNumber(nil, uint64(offset))
+		want = append(want, bytes.Repeat([]byte{1}, min(anchors-offset, diskPositionChunk)-1)...)
+		if err != nil || !bytes.Equal(value, want) {
+			t.Fatalf("position chunk at %d changed: %v", offset, err)
+		}
+	}
+	// This count fits inline, but the first position needs two bytes.
+	wide, err := snap.Get(diskKey(1, diskPositionRow, uint8(ClassWord), "b", addedID+1, uint8(FieldDefault), uint64(0)))
+	packed := appendDiskNumber(nil, wideFirstPosition)
+	packed = append(packed, bytes.Repeat([]byte{1}, diskInlinePositions-1)...)
+	if err != nil || !bytes.Equal(wide, packed) {
+		t.Fatalf("wide-gap position row changed: %v", err)
+	}
+	for _, tc := range []struct {
+		term         string
+		first, count uint64
+	}{
+		{"a", 1, diskPostingBlockDocs}, {"a", addedID + 1, 1},
+		{"b", 1, thickDocs}, {"b", addedID, 2},
+	} {
+		row, err := snap.Get(diskKey(1, diskPostingRow, uint8(ClassWord), tc.term, tc.first))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := appendDiskNumber(nil, tc.count)
+		var previous uint64
+		for id := tc.first; id < tc.first+tc.count; id++ {
+			value, err := snap.Get(diskKey(1, diskForwardRow, id, uint8(ClassWord), tc.term))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(appendDiskNumber(want, id-previous), value...)
+			previous = id
+		}
+		if !bytes.Equal(row, want) {
+			t.Fatalf("rewritten %q block at %d changed bytes or split point", tc.term, tc.first)
+		}
+	}
+}
+
 func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 	ctx := t.Context()
 	db, err := tarp.Open(t.TempDir(), tarp.Options{})

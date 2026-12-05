@@ -28,9 +28,9 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 }
 
 // AdvanceDiskBaseWithWorkspace uses the rebuild workspace ceiling for the
-// live preparation, overlay, rewrite plan and staged writes. A workspace
+// live preparation, overlay, posting rewrite, plan and staged writes. A workspace
 // refusal is ErrBudgetExceeded and leaves the existing footer intact so the
-// caller may rebuild. Source reads, transient encoding and Tarp Apply retain
+// caller may rebuild. Source reads, other row encoding and Tarp Apply retain
 // their own limits. Analyzers without a workspace contract use AdvanceDiskBase.
 func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget) (*DiskIndex, error) {
 	if _, ok := idx.config.analyzer.(analysis.WorkspaceDocumentAnalyzer); !ok {
@@ -149,14 +149,26 @@ func (p *diskAdvancePlan) reserve(size int) error {
 	return nil
 }
 
-func (p *diskAdvancePlan) row(key, value []byte, remove bool) error {
+func (p *diskAdvancePlan) reserveRow(key []byte, size int) error {
 	if err := p.query.work.check(); err != nil {
 		return err
 	}
-	if err := p.reserve(len(key) + len(value) + 64); err != nil {
+	return p.reserve(len(key) + size + 64)
+}
+
+func (p *diskAdvancePlan) row(key, value []byte, remove bool) error {
+	if err := p.reserveRow(key, len(value)); err != nil {
 		return err
 	}
 	p.rows[string(key)] = diskAdvanceRow{value: value, remove: remove}
+	return nil
+}
+
+func (p *diskAdvancePlan) encodedRow(key []byte, size int, encode func([]byte) []byte) error {
+	if err := p.reserveRow(key, size); err != nil {
+		return err
+	}
+	p.rows[string(key)] = diskAdvanceRow{value: encode(make([]byte, 0, size))}
 	return nil
 }
 
@@ -394,12 +406,13 @@ func (p *diskAdvancePlan) newForwardRows() iter.Seq2[diskAdvanceChange, error] {
 		})
 		for _, r := range refs {
 			key := diskKey(p.footer.Base, diskForwardRow, r.posting.id, uint8(r.token.Class), r.token.Term)
-			row := diskAdvanceRow{value: encodeDiskPosting(nil, *r.posting)}
-			size := 64 + len(key) + len(row.value)
+			width := diskPostingSize(*r.posting)
+			size := 64 + len(key) + width
 			if err := p.reserve(size); err != nil {
 				yield(diskAdvanceChange{}, err)
 				return
 			}
+			row := diskAdvanceRow{value: encodeDiskPosting(make([]byte, 0, width), *r.posting)}
 			more := yield(diskAdvanceChange{key: key, diskAdvanceRow: row}, nil)
 			p.bytes -= size
 			if !more {
