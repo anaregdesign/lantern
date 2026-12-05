@@ -15,10 +15,138 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestFreshPeerOriginRotationRespectsSharedVolume(t *testing.T) {
+	t.Run("GraphOnly", func(t *testing.T) { testFreshPeerOriginRotation(t, false) })
+	t.Run("Receipt", func(t *testing.T) { testFreshPeerOriginRotation(t, true) })
+}
+
+func testFreshPeerOriginRotation(t *testing.T, withReceipt bool) {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	var runtime *ServingRuntime
+	var executor *Executor
+	if withReceipt {
+		config := baselineRuntimeTestConfig(filepath.Join(dir, "receiver"))
+		config.NamespaceFormat = keyspace.Version
+		config.NodeID = hlc.NodeID{1}
+		runtime, executor, _ = newActivatedReceiptServiceWithConfig(t, config)
+	} else {
+		runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	}
+	recovery := &runtime.tarp.recoveryOrigins
+	recovery.delta = make([]OriginState, 0, 1)
+	mutation := func(id hlc.NodeID, key string) *pb.Mutation {
+		return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: id[:], Seq: 1,
+			Hlc: newHLC(runtime.clock.Now().WallNs, id), Op: &pb.MutationOp{
+				Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: keyspace.DataPrefix + key, Value: &pb.Vertex_String_{String_: key},
+				}}},
+			}}
+	}
+	first, next := hlc.NodeID{2}, hlc.NodeID{3}
+	if err := executor.ApplyMutation(ctx, mutation(first, "first")); err != nil {
+		t.Fatal(err)
+	}
+	db := runtime.GraphStore()
+	const capacity = 32 << 20
+	budget := scratch.NewVolumeBudget(capacity)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	volume, err := os.Open(db.Directory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = volume.Close() }()
+	raw, err := volume.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := budget.ReserveConnection(ctx, raw, capacity, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Release()
+
+	original := mutation(next, "next")
+	var receiptID []byte
+	if withReceipt {
+		config := baselineRuntimeTestConfig(filepath.Join(dir, "sender"))
+		config.NamespaceFormat = keyspace.Version
+		config.NodeID = next
+		sender, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+		receipt := publicReceiptContext(t, sender, 0x7a, 1)
+		receiptID = receipt.GetOperationIds()[0]
+		if _, err := primary.Public().PutVertices(ctx, &pb.PutVerticesRequest{
+			Vertices: []*pb.Vertex{{Key: "next", Value: &pb.Vertex_String_{String_: "next"}}},
+			IfAbsent: true, ReceiptContext: receipt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.log.VisitRetained(func(entry mutationlog.Entry) error {
+			original, _ = graphMutationFromLog(entry.Op)
+			return nil
+		}); err != nil || original.GetOp().GetReplicatedReceiptVertexPut() == nil {
+			t.Fatalf("sender failed to publish a Receipt original: %v", err)
+		}
+	}
+	prior, base := runtime.tarp.acknowledgedOrigins.Load(), recovery.base
+	revision, entries := db.CommittedRevision(), runtime.log.Len()
+	if err := executor.ApplyMutation(ctx, original); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("fresh peer under full volume = %v", err)
+	}
+	pending := executor.pendingMutations[next][1]
+	if pending == nil || pending.applied || pending.faulted ||
+		executor.publicationFaultCount != 0 || db.CommittedRevision() != revision || runtime.log.Len() != entries ||
+		runtime.tarp.acknowledgedOrigins.Load() != prior || recovery.base != base {
+		t.Fatal("volume refusal changed the acknowledged cut or applied the queued original")
+	}
+	if withReceipt {
+		if pending.receipt == nil || pending.localReceipt != nil {
+			t.Fatal("volume refusal replaced the pending Receipt original with a local decision")
+		}
+	} else if !proto.Equal(pending.mutation, original) {
+		t.Fatal("volume refusal changed the pending Graph original")
+	}
+	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) {
+		t.Fatalf("volume accounting after refusal = %+v", got)
+	}
+	request := &pb.GetVertexRequest{Key: "next"}
+	if _, err := executor.Public().GetVertex(ctx, request); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("refused peer value became visible: %v", err)
+	}
+
+	full.Release()
+	for range 2 {
+		if err := executor.ApplyMutation(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := executor.Public().GetVertex(ctx, request); err != nil || got.GetVertex().GetString_() != "next" {
+		t.Fatalf("peer retry value = %v, %v", got, err)
+	}
+	if db.CommittedRevision() <= revision || runtime.log.Len() != entries+1 || executor.pendingCount != 0 ||
+		requireCommittedOriginSequence(t, executor, first) != 1 || requireCommittedOriginSequence(t, executor, next) != 1 {
+		t.Fatal("peer retry did not publish the original exactly once")
+	}
+	if withReceipt {
+		status, err := executor.Public().GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: receiptID})
+		if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("peer retry Receipt = %v, %v", status, err)
+		}
+	}
+	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatalf("peer retry retained overlap: %+v", got)
+	}
+}
 
 func TestTarpPublishedOriginsKeepTheirPinnedFrontier(t *testing.T) {
 	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)

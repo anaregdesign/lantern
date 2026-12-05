@@ -194,7 +194,7 @@ func (s *Executor) commitReplicatedReceipt(
 	ts hlc.Timestamp,
 	pending *pendingMutation,
 ) (string, error) {
-	if err := s.admitOriginWrite(ctx, origin, seq-1, false); err != nil {
+	if err := s.admitOriginWrite(ctx, origin, seq-1, !pending.applied); err != nil {
 		return "", err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
@@ -1540,7 +1540,7 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 // The ordinary peer drain owns one admitted cut per operation. Later queued
 // entries begin only after the previous entry's ring and Origin release.
 func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
-	if err := s.admitOriginWrite(ctx, origin, seq-1, false); err != nil {
+	if err := s.admitOriginWrite(ctx, origin, seq-1, !pending.applied); err != nil {
 		return err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()

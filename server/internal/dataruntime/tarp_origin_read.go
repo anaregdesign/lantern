@@ -58,7 +58,7 @@ func (r *tarpRelay) beginOriginWALAttempt(ctx context.Context) (*tarpOriginWALAt
 	return &tarpOriginWALAttempt{prior: prior}, nil
 }
 
-func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, previousSeq uint64, freshLocal bool) error {
+func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, previousSeq uint64, newOperation bool) error {
 	if s.runtime == nil || s.runtime.tarp == nil {
 		return nil
 	}
@@ -86,7 +86,9 @@ func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, prev
 	attempt := &tarpOriginWALAttempt{prior: cut, origin: origin, next: previousSeq + 1, previous: previous}
 	if relay.requiresOriginRecovery() {
 		var volume *scratch.VolumeBudget
-		if freshLocal && s.publicationFaultCount == 0 {
+		// Apply the cooperating quota before new work can change the local
+		// graph. Repairs keep custody of an already accepted Original.
+		if newOperation && s.publicationFaultCount == 0 {
 			volume = relay.db.VolumeBudget()
 		}
 		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin, volume); err != nil {
