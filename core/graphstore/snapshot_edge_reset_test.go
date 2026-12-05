@@ -163,6 +163,7 @@ func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 		append         bool
 		unchanged      bool
 		appendDeadline time.Time
+		wantError      error
 	}{
 		{name: "equal", shape: "equal", prior: true},
 		{name: "append only", shape: "append", prior: true, append: true},
@@ -172,7 +173,7 @@ func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 		{name: "finite second Reset", shape: "reset"},
 		{name: "second Reset with extra Source", append: true},
 		{name: "missing second order"},
-		{name: "noncanonical second order"},
+		{name: "noncanonical second order", wantError: ErrInvalidRow},
 		{name: "obsolete second order"},
 		{name: "unrelated retained Vertex D4"},
 	} {
@@ -240,7 +241,7 @@ func TestCompareGraphSourceAppendsAndResets(t *testing.T) {
 			if err := target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
 				counts, resets, matched, err := rows.CompareGraphSourceAppendsAndResets(ctx, staged, active.Rows(), at)
 				wantResets, wantAppends := tc.shape == "reset" || tc.shape == "mixed", tc.shape == "append" || tc.shape == "mixed"
-				if err != nil || matched != (tc.shape != "") || (resets != nil) != wantResets || (len(counts) != 0) != wantAppends {
+				if !errors.Is(err, tc.wantError) || matched != (tc.shape != "") || (resets != nil) != wantResets || (len(counts) != 0) != wantAppends {
 					t.Fatalf("Graph comparison = %v/%v/%t/%v, want %q", counts, resets, matched, err, tc.shape)
 				}
 				if wantAppends && (len(counts) != 1 || counts[second] != 1) {
