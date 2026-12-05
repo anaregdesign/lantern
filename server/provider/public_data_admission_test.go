@@ -28,6 +28,7 @@ import (
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/service"
@@ -865,6 +866,7 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	seed, closeSeed := open(false)
 	owned := bytes.Repeat([]byte{0xfe}, 64<<10) // payload is binary, so keys own rank evidence
 	wideCandidate := "discard:" + strings.Repeat("-", 900<<10)
+	widePageKey := "paged:z" + strings.Repeat("-", 96<<10)
 	if _, err := seed.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "huge:alpha", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xff}, 400<<10)}},
 		{Key: "held:alpha", Value: &pb.Vertex_Bytes{Bytes: owned}},
@@ -872,6 +874,8 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 		{Key: "held:charlie", Value: &pb.Vertex_Bytes{Bytes: owned}},
 		{Key: wideCandidate, Value: &pb.Vertex_String_{String_: "witness"}},
 		{Key: "retained:a", Value: &pb.Vertex_String_{String_: "witness"}},
+		{Key: "paged:a", Value: &pb.Vertex_String_{String_: "pageneedle"}},
+		{Key: widePageKey, Value: &pb.Vertex_String_{String_: "pageneedle"}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -974,6 +978,44 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	retried, err := call(request)
 	if err != nil || len(retried.Msg.GetHits()) != 1 || retried.Msg.GetHits()[0].GetKey() != "retained:a" || len(retried.Msg.GetNextCursor()) != 0 {
 		t.Fatalf("retry changed the prefix-scoped rank: %t/%v", retried != nil, err)
+	}
+
+	request = &pb.SearchVerticesRequest{Query: "pageneedle", Prefix: "paged:", Limit: 2}
+	ranked, err := call(request)
+	if err != nil || len(ranked.Msg.GetHits()) != 2 || ranked.Msg.GetHits()[0].GetKey() != "paged:a" || ranked.Msg.GetHits()[1].GetKey() != widePageKey {
+		t.Fatalf("wide key was not the second ranked hit: %t/%v", ranked != nil, err)
+	}
+	want := ranked.Msg.GetHits()[1]
+	terminal := &pb.SearchVerticesResponse{Hits: []*pb.SearchHit{want}, EffectiveLimit: 1}
+	encoded, ok := protoschema.ProtoJSONSizeBound(terminal.ProtoReflect(), 1<<20)
+	if !ok {
+		t.Fatal("terminal Search response exceeds the fixture's JSON bound")
+	}
+	for _, projection := range []pb.SearchProjection{
+		pb.SearchProjection_SEARCH_PROJECTION_UNSPECIFIED, pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE,
+	} {
+		headroom(3 << 20)
+		request = &pb.SearchVerticesRequest{Query: "pageneedle", Prefix: "paged:", Limit: 1, Projection: projection}
+		first, err := call(request)
+		if err != nil || len(first.Msg.GetHits()) != 1 || first.Msg.GetHits()[0].GetKey() != "paged:a" || len(first.Msg.GetNextCursor()) == 0 {
+			t.Fatalf("%v did not retain the wide key in its continuation: %t/%v", projection, first != nil, err)
+		}
+		request.Cursor = first.Msg.GetNextCursor()
+		headroom(32 << 10)
+		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+			t.Errorf("%v reached encoding without clone credit: %t/%v", projection, response != nil, err)
+		}
+		// Encoding fits alone, but not while the outgoing key is still owned.
+		headroom(publicDataEncodingScratch + publicDataEncodingMultiplier*uint64(encoded))
+		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response encoding") {
+			t.Errorf("%v did not retain clone credit through encoding: %t/%v", projection, response != nil, err)
+		}
+		headroom(3 << 20)
+		page, err := call(request)
+		if err != nil || len(page.Msg.GetHits()) != 1 || page.Msg.GetHits()[0].GetKey() != want.GetKey() ||
+			page.Msg.GetHits()[0].GetScore() != want.GetScore() || page.Msg.GetHits()[0].GetVertex() != nil || len(page.Msg.GetNextCursor()) != 0 {
+			t.Fatalf("%v did not return the same ranked hit after refusal: %t/%v", projection, page != nil, err)
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,6 +293,61 @@ func TestSearchVerticesCursorGuardPrecedence(t *testing.T) {
 			}
 			if len(observations) != 1 || observations[0].Reason != "publication_gap" {
 				t.Fatalf("observations = %+v", observations)
+			}
+		})
+	}
+}
+
+func TestSearchVerticesKeyScoreContinuationAdmitsBeforeClone(t *testing.T) {
+	for _, projection := range []Projection{ProjectionDefault, ProjectionKeyScore} {
+		t.Run(fmt.Sprint(projection), func(t *testing.T) {
+			wide := &pb.SearchHit{Key: strings.Repeat("x", 96<<10), Score: 2}
+			ownership := testSearchHits
+			clones := 0
+			ownership.Clone = func(hit *pb.SearchHit) *pb.SearchHit {
+				clones++
+				return testSearchHits.Clone(hit)
+			}
+			engine := New(Limits{Enabled: true, DefaultLimit: 1, MaxLimit: 1}, ownership)
+			reader := &searchReaderStub{capture: func(_ context.Context, spec Spec) (CaptureResult[*pb.SearchHit], error) {
+				if spec.ReserveOutput != nil {
+					t.Fatal("fresh key/score received the continuation reservation")
+				}
+				return CaptureResult[*pb.SearchHit]{Hits: []*pb.SearchHit{{Key: "a", Score: 3}, wide, {Key: "z", Score: 1}}}, nil
+			}}
+			status := errors.New("shared response credit is saturated")
+			reserves := 0
+			limit := uint64(32 << 10)
+			reserve := func(bytes uint64) error {
+				reserves++
+				if bytes < uint64(len(wide.Key)) || clones != 0 {
+					t.Fatalf("quoted %d bytes after %d clones for a %d-byte key", bytes, clones, len(wide.Key))
+				}
+				if bytes > limit {
+					return &OutputRefusal{Outcome: OutputExhausted, Cause: status, Status: status}
+				}
+				return nil
+			}
+			ctx := t.Context()
+			req := bindSearchTestRequest(Request{Query: "alpha", Projection: projection})
+			first, err := engine.SearchVertices(ctx, req, reader, reserve, nil)
+			if err != nil || len(first.NextCursor) == 0 || reserves != 0 || clones != 0 {
+				t.Fatalf("first page changed: cursor=%d reservations=%d clones=%d err=%v", len(first.NextCursor), reserves, clones, err)
+			}
+			req.Cursor = first.NextCursor
+			var observation Observation
+			refused, err := engine.SearchVertices(ctx, req, reader, reserve, func(o Observation) { observation = o })
+			if err != status || refused.Hits != nil || refused.NextCursor != nil || reserves != 1 || clones != 0 ||
+				observation.Outcome != "resource_exhausted" || observation.Reason != "admission" {
+				t.Errorf("refusal changed the result or cloned the page: reservations=%d clones=%d outcome=%s/%s err=%v",
+					reserves, clones, observation.Outcome, observation.Reason, err)
+			}
+			limit = 1 << 20
+			next, err := engine.SearchVertices(ctx, req, reader, reserve, nil)
+			if err != nil || len(next.Hits) != 1 || next.Hits[0] == wide || next.Hits[0].Key != wide.Key ||
+				next.Hits[0].Score != wide.Score || len(next.NextCursor) == 0 || clones != 1 || reader.captureCalls != 1 || reader.pageCalls != 2 {
+				t.Fatalf("same cursor did not clone the expected rank once: hits=%d clones=%d fresh=%d pages=%d err=%v",
+					len(next.Hits), clones, reader.captureCalls, reader.pageCalls, err)
 			}
 		})
 	}

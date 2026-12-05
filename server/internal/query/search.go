@@ -82,12 +82,8 @@ func (s *Engine[Hit]) SearchVertices(ctx context.Context, in Request, reader Rea
 		var next []byte
 		var truncated, limited bool
 		var pageErr error
-		var reserve func(uint64) error
-		if projection == ProjectionFullVertex {
-			reserve = reserveOutput
-		}
 		if viewErr := reader.ReadPage(func() error {
-			hits, next, truncated, limited, pageErr = s.sessions.page(in.Cursor, requestHash, configFingerprint, int(limit), reserve)
+			hits, next, truncated, limited, pageErr = s.sessions.page(in.Cursor, requestHash, configFingerprint, int(limit), reserveOutput)
 			return nil
 		}); viewErr != nil {
 			observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"

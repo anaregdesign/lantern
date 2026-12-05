@@ -20,8 +20,8 @@ type SearchObservation = query.Observation
 // retains graph publication cuts, namespace handling and authorization scopes.
 func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
 	var reserveOutput func(uint64) error
-	if rt := s.runtime; in.GetProjection() == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX &&
-		rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil {
+	if rt := s.runtime; rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil &&
+		(len(in.GetCursor()) != 0 || in.GetProjection() == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX) {
 		if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil {
 			reserveOutput = func(bytes uint64) error { return searchOutputRefusal(reserve(bytes)) }
 		}
