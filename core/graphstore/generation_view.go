@@ -351,6 +351,16 @@ func (v GenerationRows) snapshotGraphRecords(ctx context.Context, records iter.S
 					break
 				}
 				row.Key, err = sourceScope.logicalKey(ctx, v.snapshot, family, row.Key)
+				if errors.Is(err, errUnmatchedSnapshotSource) {
+					if !v.hidden {
+						yield(tarp.Entry{}, fmt.Errorf("%w: %v", ErrInvalidRow, err))
+						return
+					}
+					if !yield(tarp.Entry{}, err) {
+						return
+					}
+					continue
+				}
 				if err != nil {
 					yield(tarp.Entry{}, err)
 					return
@@ -413,6 +423,10 @@ func (s *snapshotSourceScope) logicalKey(ctx context.Context, snap *tarp.Snapsho
 	return append(logical, raw[len(prefix):]...), nil
 }
 
+// A staged Source without an Edge cannot prove reuse. A hashing caller
+// still needs the complete staged image.
+var errUnmatchedSnapshotSource = errors.New("Snapshot Source has no selected Edge")
+
 func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix []byte) (uint64, error) {
 	pair, err := rowcodec.EdgeTupleCodec.Decode(prefix)
 	var incarnation uint64
@@ -433,7 +447,7 @@ func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix 
 	}
 	value, err := snap.GetContext(ctx, key)
 	if errors.Is(err, tarp.ErrNotFound) {
-		return 0, fmt.Errorf("%w: Snapshot Source has no selected Edge", ErrInvalidRow)
+		return 0, errUnmatchedSnapshotSource
 	}
 	if err != nil {
 		return 0, err
@@ -466,12 +480,28 @@ func compareGraphRecordsWithChange(
 	var inserted int
 	equal := true
 	for left, err := range staged {
+		if errors.Is(err, errUnmatchedSnapshotSource) {
+			equal = false
+			stop()
+			if !consumeAll {
+				return false, ctx.Err()
+			}
+			continue
+		}
 		if err != nil {
 			return false, err
 		}
 		if equal {
 			if !loaded {
 				right, err, more = next()
+				if errors.Is(err, errUnmatchedSnapshotSource) {
+					equal = false
+					stop()
+					if !consumeAll {
+						return false, ctx.Err()
+					}
+					continue
+				}
 				if err != nil {
 					return false, err
 				}
@@ -506,6 +536,9 @@ func compareGraphRecordsWithChange(
 	if !loaded {
 		var err error
 		_, err, more = next()
+		if errors.Is(err, errUnmatchedSnapshotSource) {
+			return false, ctx.Err()
+		}
 		if err != nil {
 			return false, err
 		}
