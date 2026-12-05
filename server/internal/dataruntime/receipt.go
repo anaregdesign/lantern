@@ -298,6 +298,8 @@ func receiptLookupError(err error) error {
 	case errors.Is(err, mutationreceipt.ErrInvalidClock),
 		errors.Is(err, mutationreceipt.ErrRetiredCatalogClockRollback):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, mutationreceipt.ErrHighWaterRetryable):
+		return connect.NewError(connect.CodeResourceExhausted, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}

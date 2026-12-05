@@ -930,6 +930,100 @@ func TestStoreClockHighWaterSinkFailureFaultsDecisions(t *testing.T) {
 	}
 }
 
+func TestStoreClockHighWaterRetryKeepsFailedSamplesAndBlocksCaptures(t *testing.T) {
+	config := Config{Epoch: Epoch{1}, Retention: time.Hour, MaxEntries: 2, MaxBytes: 1000, ClockHighWater: testStart}
+	capacity := errors.Join(ErrHighWaterRetryable, errors.New("metadata write capacity"))
+	if store, err := NewWithClockHighWaterSink(config, func(int64) error { return capacity }); store != nil ||
+		!errors.Is(err, ErrHighWaterPersistence) || !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatalf("constructor returned a Store without persisting its initial clock: %p/%v", store, err)
+	}
+	var failure error
+	var writes []int64
+	store, err := NewWithClockHighWaterSink(config, func(water int64) error {
+		writes = append(writes, water)
+		return failure
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := testIntent(t, 1, testStart, GroupID{1}, 0, 1)
+	commitTestBatch(t, store, testStart, []Intent{intent}, [][]byte{[]byte("original")})
+	old, err := store.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, latest := testStart.Add(time.Hour), testStart.Add(time.Hour+time.Minute)
+	failure = capacity
+	if tx, err := store.Begin(first); tx != nil || !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatalf("failed Begin = %p, %v", tx, err)
+	}
+	if status, receipt, err := store.Lookup(intent.ID, latest); status != 0 || receipt.ID != (ID{}) || !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatalf("failed observation leaked evidence: %v/%+v/%v", status, receipt, err)
+	}
+	readClock := func(int64) error { t.Fatal("borrowed the old clock"); return nil }
+	readStats := func(Stats) error { t.Fatal("borrowed old receipt usage"); return nil }
+	if err := store.WithClock(readClock); !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatal(err)
+	}
+	if err := store.WithStats(readStats); !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatal(err)
+	}
+	if _, err := store.Snapshot(); !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatal(err)
+	}
+	if matches, water, err := store.MatchesSnapshot(old); matches || water != 0 || !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatalf("matching snapshot borrowed a lower cut: %t/%d/%v", matches, water, err)
+	}
+	if stats := store.Stats(); stats.HighWaterMillis != testStart.UnixMilli() || stats.Entries != 1 {
+		t.Fatalf("pending clock changed the committed ledger: %+v", stats)
+	}
+	failure = nil
+	if status, receipt, err := store.Lookup(intent.ID, testStart); status != NoLongerProvable || receipt.ID != (ID{}) || err != nil {
+		t.Fatalf("rollback retry restored expired evidence: %v/%+v/%v", status, receipt, err)
+	}
+	want := []int64{testStart.UnixMilli(), first.UnixMilli(), latest.UnixMilli(), latest.UnixMilli()}
+	if !reflect.DeepEqual(writes, want) {
+		t.Fatalf("write samples = %v, want %v", writes, want)
+	}
+	if state, err := store.Snapshot(); err != nil || state.ClockHighWaterMillis != latest.UnixMilli() || len(state.Receipts) != 0 {
+		t.Fatalf("recovered Snapshot = %+v/%v", state, err)
+	}
+}
+
+func TestStoreClockHighWaterRetryStopsAfterUncertainWrite(t *testing.T) {
+	config := Config{Epoch: Epoch{1}, Retention: time.Hour, MaxEntries: 2, MaxBytes: 1000, ClockHighWater: testStart}
+	uncertain := errors.New("indeterminate clock metadata")
+	writes := 0
+	store, err := NewExternalAdmissionStore(config, func(int64) error {
+		writes++
+		switch writes {
+		case 2:
+			return ErrHighWaterRetryable
+		case 3:
+			return uncertain
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx, err := store.Begin(testStart.Add(time.Minute)); tx != nil || !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatalf("first refusal = %p/%v", tx, err)
+	}
+	if install, err := store.BeginExternalClockInstall(testStart.UnixMilli()); install != nil || !errors.Is(err, ErrHighWaterRetryable) {
+		t.Fatalf("pending clock install = %p/%v", install, err)
+	}
+	for range 2 {
+		if tx, err := store.Begin(testStart); tx != nil || !errors.Is(err, uncertain) {
+			t.Fatalf("uncertain retry = %p/%v", tx, err)
+		}
+	}
+	if writes != 3 {
+		t.Fatalf("retried an uncertain clock write: %d attempts", writes)
+	}
+}
+
 func TestStoreRetainedOldEpochReceiptsUseOriginalDeadline(t *testing.T) {
 	s, err := New(Config{Epoch: Epoch{1}, Retention: 2 * time.Hour, MaxEntries: 3, MaxBytes: 1000})
 	if err != nil {

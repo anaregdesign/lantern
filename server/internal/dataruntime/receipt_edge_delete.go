@@ -164,7 +164,7 @@ func receiptStoreError(err error) error {
 	case errors.Is(err, mutationreceipt.ErrNoLongerProvable), errors.Is(err, mutationreceipt.ErrNotFresh),
 		errors.Is(err, mutationreceipt.ErrPartialEnvelope), errors.Is(err, mutationreceipt.ErrInvalidClock):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
-	case errors.Is(err, mutationreceipt.ErrCapacity):
+	case errors.Is(err, mutationreceipt.ErrCapacity), errors.Is(err, mutationreceipt.ErrHighWaterRetryable):
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
