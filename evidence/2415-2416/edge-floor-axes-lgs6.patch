@@ -1,0 +1,235 @@
+diff --git a/server/provider/graph_storage_test.go b/server/provider/graph_storage_test.go
+index fbd736fd..3bbba77e 100644
+--- a/server/provider/graph_storage_test.go
++++ b/server/provider/graph_storage_test.go
+@@ -2,8 +2,10 @@ package provider
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"reflect"
+ 	"strings"
+ 	"testing"
+ 	"testing/synctest"
+@@ -15,6 +17,7 @@ import (
+ 	"github.com/anaregdesign/lantern/core/graphstore"
+ 	"github.com/anaregdesign/lantern/core/hlc"
+ 	"github.com/anaregdesign/lantern/core/storage/scratch"
++	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/backup"
+ 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+@@ -590,3 +593,211 @@ func TestGraphStoreGraphOnlyKeepsFiniteDescriptorOmittedThroughTerminalWrites(t
+ 		check(runtime, 1)
+ 	})
+ }
++
++func TestGraphStoreStructuralEdgeFloorAxes(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		kind graphstore.FloorKind
++	}{
++		{name: "D3", kind: graphstore.EdgeBarrier},
++		{name: "D4", kind: graphstore.EdgeTombstone},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := t.Context()
++			const small, large, chunk = 128, 2048, 128
++			cache := CacheConfig{
++				CacheSettings: CacheSettings{
++					DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour,
++					MaxVertices: 2, MaxEdges: 1, MaxEdgeCausalEntries: large,
++					TarpBudgets: tarpstorage.Budgets{BTreeMemoryBytes: 8 << 20, ValueCacheBytes: 40 << 20},
++				},
++				namespaceFormat: keyspace.Version,
++			}
++			node := hlc.NodeID{0x56}
++			replication := ReplicationConfig{NodeID: node, nodeIDExplicit: true}
++			log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
++			open := func() (*dataruntime.ServingRuntime, func()) {
++				t.Helper()
++				runtime, closeRuntime, err := NewServingRuntime(ReceiptConfig{Mode: ReceiptModeGraphOnly}, cache, SearchConfig{}, log, replication, backup.Config{}, nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				t.Cleanup(closeRuntime)
++				return runtime, closeRuntime
++			}
++			_, closeInitial := open()
++			closeInitial()
++			rows, err := graphstorage.Rows()
++			if err != nil {
++				t.Fatal(err)
++			}
++			hot := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "tail", Head: keyspace.DataPrefix + "head"}
++			historical := func(i int) graphstore.EdgeKey[string] {
++				return graphstore.EdgeKey[string]{
++					Tail: fmt.Sprintf("%sretired/%04d", keyspace.DataPrefix, i),
++					Head: keyspace.DataPrefix + "historical",
++				}
++			}
++			oldest := time.Time{}
++			if tc.kind == graphstore.EdgeTombstone {
++				oldest = time.Now().UTC().Add(time.Hour).Truncate(time.Second)
++			}
++			floor := func(i int) graphstore.Floor {
++				out := graphstore.Floor{HLC: hlc.Timestamp{WallNs: int64(i + 1), NodeID: node}}
++				if !oldest.IsZero() {
++					out.Expiration = oldest.Add(time.Duration(i) * time.Second)
++				}
++				return out
++			}
++			checkCut := func(view *graphstore.ReadView, count int) {
++				t.Helper()
++				census, err := view.EdgeFloorCensus(ctx)
++				if err != nil {
++					t.Fatal(err)
++				}
++				var barriers, tombstones uint64
++				if tc.kind == graphstore.EdgeBarrier {
++					barriers = uint64(count)
++				} else {
++					tombstones = uint64(count)
++				}
++				if census.Barriers != barriers || census.Tombstones != tombstones || !census.OldestDeadline.Equal(oldest) {
++					t.Fatalf("selected floor census = %+v, want %d D3/%d D4 and oldest %v", census, barriers, tombstones, oldest)
++				}
++				for _, i := range []int{0, count / 2, count - 1} {
++					got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), historical(i))
++					want := floor(i)
++					if err != nil {
++						t.Fatal(err)
++					}
++					if tc.kind == graphstore.EdgeBarrier {
++						if got.Barrier != want.HLC || got.Tombstone != (graphstore.Floor{}) {
++							t.Fatalf("D3 point %d = %+v, want %+v", i, got, want)
++						}
++					} else if got.Barrier != (hlc.Timestamp{}) || got.Tombstone.HLC != want.HLC || !got.Tombstone.Expiration.Equal(want.Expiration) {
++						t.Fatalf("D4 point %d = %+v, want %+v", i, got, want)
++					}
++				}
++			}
++			seed := func(first, last int) {
++				t.Helper()
++				db, err := graphstore.OpenExistingWithBudgets(ctx, cache.DataDir, node, cache.TarpBudgets)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer func() { _ = db.Close() }()
++				var old *graphstore.ReadView
++				if first == 0 {
++					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++						for _, key := range [...]string{hot.Tail, hot.Head} {
++							if err := rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: key}}); err != nil {
++								return err
++							}
++						}
++						return rows.StageEdgeSources(ctx, w, hot, nil, &graphstore.Edge{}, func(edits *graphstore.EdgeSourceEdits) error {
++							id := graphstore.SourceID{ContribID: [24]byte{1}}
++							return edits.Replace(id, nil, &graphstore.Source{Weight: 3})
++						})
++					}); err != nil {
++						t.Fatal(err)
++					}
++				} else {
++					old, err = db.Read()
++					if err != nil {
++						t.Fatal(err)
++					}
++					defer func() {
++						if err := old.Close(); err != nil {
++							t.Error(err)
++						}
++					}()
++				}
++				for start := first; start < last; start += chunk {
++					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
++						for i := start; i < min(last, start+chunk); i++ {
++							pair := historical(i)
++							key := graphstore.FloorKey[string]{Kind: tc.kind, Tail: pair.Tail, Head: pair.Head}
++							if err := rows.PutFloor(w, gen, key, floor(i)); err != nil {
++								return err
++							}
++						}
++						return nil
++					}); err != nil {
++						t.Fatal(err)
++					}
++				}
++				if old != nil {
++					checkCut(old, first)
++					got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), historical(last-1))
++					if err != nil || got != (graphstore.EdgeCausalFloors{}) {
++						t.Fatalf("old pin observed a newly seeded Edge floor: %+v/%v", got, err)
++					}
++					if err := db.WithReadView(func(fresh *graphstore.ReadView) error {
++						checkCut(fresh, last)
++						return nil
++					}); err != nil {
++						t.Fatal(err)
++					}
++				}
++			}
++			checkServing := func(count int) {
++				t.Helper()
++				runtime, closeRuntime := open()
++				defer closeRuntime()
++				graph := runtime.GraphCache()
++				if !graph.UsesSettledUnprojectedEdgeHeaders() || !graph.AppliedTombstoneWitnesses().Certified() ||
++					graph.VertexCount() != 2 || graph.EdgeCount() != 1 || len(graph.SnapshotVertices()) != 0 || graph.ResidentEdgeCount() != 0 {
++					t.Fatal("GraphOnly reopen changed the fixed live Graph, certification or descriptor residency")
++				}
++				if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++					checkCut(view, count)
++					witness, err := view.EdgeTombstoneWitness(ctx)
++					if err != nil || graph.AppliedTombstoneWitnesses().Edge != witness {
++						t.Fatalf("graph owns a different Edge floor cut: %v/%v", witness, err)
++					}
++					sources, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), hot, 2)
++					if err != nil || sources != 1 {
++						t.Fatalf("Edge floor growth changed live Sources: %d/%v", sources, err)
++					}
++					return nil
++				}); err != nil {
++					t.Fatal(err)
++				}
++				reply, err := runtime.Executor().Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
++				wantEdge := &pb.Edge{Tail: "tail", Head: "head", Weight: 3}
++				if err != nil || !proto.Equal(reply.GetEdge(), wantEdge) {
++					t.Fatalf("fixed hot Edge = %v/%v, want %v", reply, err, wantEdge)
++				}
++				stats := graph.CausalMetadataStats()
++				if stats.EdgeEntries != count || stats.MaxEdgeEntries != large || stats.EdgeOverLimit ||
++					!stats.OldestEdgeRetentionDeadline.Equal(oldest) {
++					t.Fatalf("applied floor census = %+v", stats)
++				}
++
++				// Exact-source fixture observing production-owned structures.
++				value := reflect.ValueOf(graph).Elem()
++				barriers, deadlines := value.FieldByName("edgeCausalBarriers"), value.FieldByName("edgeTombstoneDeadlines")
++				if barriers.Kind() != reflect.Map || deadlines.Kind() != reflect.Struct {
++					t.Fatal("missing paired Edge floor owners")
++				}
++				entries, positions := deadlines.FieldByName("entries"), deadlines.FieldByName("positions")
++				storage := value.FieldByName("storage")
++				if storage.Kind() != reflect.Pointer || storage.IsNil() {
++					t.Fatal("missing paired GraphStore owner")
++				}
++				pending := storage.Elem().FieldByName("pendingEdgeFloors")
++				if !barriers.IsNil() || entries.Kind() != reflect.Slice || entries.Len() != 0 || entries.Cap() != 0 ||
++					positions.Kind() != reflect.Map || !positions.IsNil() || pending.Kind() != reflect.Map || pending.Len() != 0 ||
++					runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
++					t.Fatal("settled Edge floor cut retained a resident mirror, pending edit or Graph pin")
++				}
++				t.Logf("Full GraphOnly reopen: vertices=2 edges=1 live sources=1 %s=%d resident D3=%d D4 heap len/cap=%d/%d positions=%d pending=%d logical causal bytes=%d",
++					tc.name, count, barriers.Len(), entries.Len(), entries.Cap(), positions.Len(), pending.Len(), stats.EdgeEstimatedBytes)
++			}
++			seed(0, small)
++			checkServing(small)
++			seed(small, large)
++			checkServing(large)
++		})
++	}
++}
