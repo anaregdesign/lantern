@@ -53,7 +53,7 @@ func NewPeerPlaneServer(config PeerPlaneConfig, peer *PeerIdentityRuntime, repli
 			options = append(options, connect.WithInterceptors(resume.advertise()))
 		}
 	}
-	mux.Handle(peerReplicationHandler(replication, options...))
+	mux.Handle(peerReplicationHandler(replication, limits.MaxRecvMsgBytes, peer.store.FixedMemberCount(), options...))
 	var listener net.Listener
 	var err error
 	if launch != nil {

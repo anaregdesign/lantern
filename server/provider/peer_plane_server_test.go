@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -322,7 +323,7 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
 	replication := runtime.Replication()
-	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
+	limits := NetConfig{MaxSendMsgBytes: 1 << 20}
 	certified, err := NewRuntimeCertified(runtime, runtime.Executor(), replication, limits)
 	if err != nil {
 		t.Fatal(err)
@@ -457,4 +458,50 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	cancelRetry()
 	_ = retry.Close()
 	waitPins(0)
+
+	oversized := connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: strings.Repeat("x", peerSubscribeMaxRequestBytes+1)})
+	oversized.Header().Set(peerauth.DomainHeader, domain)
+	rejected, err := client.Subscribe(ctx, oversized)
+	if err == nil {
+		defer func() { _ = rejected.Close() }()
+		if rejected.Receive() {
+			t.Fatal("oversized Subscribe received a frame")
+		}
+		err = rejected.Err()
+	}
+	if connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("ordinary Subscribe without a global request limit: %v", err)
+	}
+
+	stopLive := make([]context.CancelFunc, peerSubscribeStreamsPerMember)
+	for i := range stopLive {
+		stream, stop := open(relayCapacity + 1)
+		stopLive[i] = stop
+		if header := stream.ResponseHeader(); header.Get("Content-Type") == "" {
+			t.Fatal("live stream did not complete its handshake")
+		}
+	}
+	assertRefused(relayCapacity+1, full, true, connect.CodeResourceExhausted)
+	stopLive[0]()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		stream, stop := open(1)
+		if stream.Receive() {
+			stop()
+			break
+		}
+		stop()
+		if connect.CodeOf(stream.Err()) != connect.CodeResourceExhausted {
+			t.Fatalf("ordinary Subscribe did not recover after stream cancellation: %v", stream.Err())
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("ordinary Subscribe cancellation did not refund the stream slot")
+		case <-ticker.C:
+		}
+	}
+	for _, stop := range stopLive[1:] {
+		stop()
+	}
 }

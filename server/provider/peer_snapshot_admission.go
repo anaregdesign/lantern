@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/service"
 )
 
@@ -31,11 +32,59 @@ func (r *peerSnapshotRequest) refuseBody() {
 	_ = r.transport.SetReadDeadline(time.Now())
 }
 
-func peerReplicationHandler(replication *dataruntime.Replication, options ...connect.HandlerOption) (string, http.Handler) {
-	options = append(slices.Clone(options), connect.WithInterceptors(peerSnapshotAdmission{replication: replication}))
+const (
+	// Ordinary Subscribe carries a small inline Origin vector or a local
+	// tail position. Counted Resume owns large portable frontiers.
+	peerSubscribeMaxRequestBytes = 16 << 10
+	// Keep room for the worker and exact Snapshot tail while historical
+	// replay owns its independently admitted pair of queues.
+	peerSubscribeStreamsPerMember = 4
+)
+
+func peerReplicationHandler(replication *dataruntime.Replication, maxReadBytes, fixedMembers int, options ...connect.HandlerOption) (string, http.Handler) {
+	if maxReadBytes <= 0 || maxReadBytes > peerSubscribeMaxRequestBytes {
+		maxReadBytes = peerSubscribeMaxRequestBytes
+	}
+	if fixedMembers <= 0 {
+		fixedMembers = peerauth.MaxMembers
+	}
+	subscribeSlots := &peerStreamCapacity{
+		streamsPerMember: make(map[[16]byte]int), maxStreams: peerSubscribeStreamsPerMember * fixedMembers,
+		maxPerMember: peerSubscribeStreamsPerMember,
+	}
+	options = append(slices.Clone(options),
+		connect.WithInterceptors(peerSnapshotAdmission{replication: replication}),
+		connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
+			if spec.Procedure == graphv1connect.LanternReplicationServiceSubscribeProcedure {
+				return []connect.HandlerOption{connect.WithReadMaxBytes(maxReadBytes)}
+			}
+			return nil
+		}),
+	)
 	path, handler := graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(replication), options...)
+	errorWriter := connect.NewErrorWriter(options...)
 	return path, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodPost || request.URL.Path != graphv1connect.LanternReplicationServiceSnapshotProcedure {
+		if request.Method != http.MethodPost {
+			handler.ServeHTTP(w, request)
+			return
+		}
+		switch request.URL.Path {
+		case graphv1connect.LanternReplicationServiceSubscribeProcedure:
+			admission, ok := peerauth.AdmissionFromContext(request.Context())
+			if !ok {
+				refusePeerSubscribe(w, request, errorWriter, connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership))
+				return
+			}
+			release := subscribeSlots.reserveStream(admission.Member().ID)
+			if release == nil {
+				refusePeerSubscribe(w, request, errorWriter, connect.NewError(connect.CodeResourceExhausted, errors.New("private Subscribe stream capacity exhausted")))
+				return
+			}
+			defer release()
+			handler.ServeHTTP(w, request)
+			return
+		case graphv1connect.LanternReplicationServiceSnapshotProcedure:
+		default:
 			handler.ServeHTTP(w, request)
 			return
 		}
@@ -54,6 +103,14 @@ func peerReplicationHandler(replication *dataruntime.Replication, options ...con
 		ctx := context.WithValue(request.Context(), peerSnapshotRequestKey{}, owner)
 		handler.ServeHTTP(w, request.WithContext(ctx))
 	})
+}
+
+func refusePeerSubscribe(w http.ResponseWriter, request *http.Request, writer *connect.ErrorWriter, err error) {
+	if request.ProtoMajor == 1 {
+		w.Header().Set("Connection", "close")
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	_ = writer.Write(w, request, err)
 }
 
 type peerSnapshotAdmission struct {

@@ -275,14 +275,19 @@ position without loading the value. Eviction between queuing and delivery
 ends the stream with a retryable error. The next cursor admission decides
 whether the peer needs a Snapshot.
 
+The ordinary signed Subscribe handler admits four streams per certified
+member within the cohort limit. These slots cover request decoding, an idle
+live follower and a same-responder Snapshot tail through handler exit.
+The request frame is limited to 16 KiB or the configured smaller read limit.
+
 The namespaced GraphOnly and Receipt peer planes advertise counted Resume on
 authenticated `PeerStatus` when finite message limits permit it. Pump and
 anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
 stream. The responder separately accounts for upload decoding, member-owned
 scratch, live stream slots, the retained-history proof and delivered response
 bytes. Each certified member can hold two streams within the cohort limit.
-It proves
-continuity against a committed cut before emitting mutations in relay order.
+The responder proves continuity against a committed cut before emitting
+mutations in relay order.
 At the end of the captured relay suffix, a stream with at most one ahead
 Origin releases the upload file and member scratch reservation. It keeps a
 single admitted position when needed to suppress earlier live sequences and

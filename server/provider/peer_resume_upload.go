@@ -41,7 +41,7 @@ type peerResumeUploadHandler struct {
 	errorWriter *connect.ErrorWriter
 	uploads     chan struct{}
 	limits      dataruntime.ResumeUploadLimits
-	capacity    peerResumeCapacity
+	capacity    peerStreamCapacity
 	consume     peerResumeConsumer
 }
 
@@ -51,7 +51,7 @@ type peerResumeRequestKey struct{}
 // A live stream does not hold a decoder slot after the upload half-close.
 type peerResumeRequest struct {
 	transport      *http.ResponseController
-	capacity       *peerResumeCapacity
+	capacity       *peerStreamCapacity
 	releaseDecoder func()
 	hasScratch     bool
 }
@@ -80,18 +80,19 @@ func (s *peerResumeRequest) finishDecode() {
 
 // Stream credit covers the HTTP handler and its follower through return.
 // Scratch credit can be returned as soon as the exact frontier is no longer needed.
-type peerResumeCapacity struct {
+type peerStreamCapacity struct {
 	mu               sync.Mutex
 	streamsPerMember map[[16]byte]int
 	streams          int
 	maxStreams       int
+	maxPerMember     int
 	scratchRemaining uint64
 }
 
-func (c *peerResumeCapacity) reserveStream(member [16]byte) func() {
+func (c *peerStreamCapacity) reserveStream(member [16]byte) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.streams == c.maxStreams || c.streamsPerMember[member] == peerResumeStreamsPerMember {
+	if c.streams == c.maxStreams || c.streamsPerMember[member] == c.maxPerMember {
 		return nil
 	}
 	c.streams++
@@ -106,7 +107,7 @@ func (c *peerResumeCapacity) reserveStream(member [16]byte) func() {
 	}
 }
 
-func (c *peerResumeCapacity) reserveScratch(size uint64) func() {
+func (c *peerStreamCapacity) reserveScratch(size uint64) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if size > c.scratchRemaining {
@@ -138,8 +139,9 @@ func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipt
 	if scratchBytes <= maxScratch/uint64(maxStreams) {
 		maxScratch = scratchBytes * uint64(maxStreams)
 	}
-	h.capacity = peerResumeCapacity{
-		streamsPerMember: make(map[[16]byte]int), maxStreams: maxStreams, scratchRemaining: maxScratch,
+	h.capacity = peerStreamCapacity{
+		streamsPerMember: make(map[[16]byte]int), maxStreams: maxStreams, maxPerMember: peerResumeStreamsPerMember,
+		scratchRemaining: maxScratch,
 	}
 	h.limits = dataruntime.ResumeUploadLimits{
 		NamespaceFormat: namespace, ScratchDirectory: dir,

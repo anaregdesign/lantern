@@ -597,7 +597,9 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 }
 
 func TestPeerResumeStreamAndScratchCreditsReleaseIndependently(t *testing.T) {
-	pool := peerResumeCapacity{streamsPerMember: make(map[[16]byte]int), maxStreams: 4, scratchRemaining: 100}
+	pool := peerStreamCapacity{
+		streamsPerMember: make(map[[16]byte]int), maxStreams: 4, maxPerMember: 2, scratchRemaining: 100,
+	}
 	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
 	first, second := pool.reserveStream(a), pool.reserveStream(a)
 	third, fourth := pool.reserveStream(b), pool.reserveStream(c)
