@@ -221,6 +221,18 @@ func (r *Rows[K, V]) EdgeTailsRange(ctx context.Context, cut GenerationRows, low
 // EdgeHeadsRange walks a half-open interval of heads on one exact tail.
 // Passing after resumes strictly past that head.
 func (r *Rows[K, V]) EdgeHeadsRange(ctx context.Context, cut GenerationRows, tail K, lower, upper string, after *K) iter.Seq2[K, error] {
+	return r.edgeHeadsRange(ctx, cut, tail, lower, upper, after, nil)
+}
+
+// EdgeHeadsRangeWithReadAdmission visits the same range as EdgeHeadsRange
+// and reserves the full encoded Edge key before Tarp reconstructs it.
+func (r *Rows[K, V]) EdgeHeadsRangeWithReadAdmission(
+	ctx context.Context, cut GenerationRows, tail K, lower, upper string, after *K, admit func(int) error,
+) iter.Seq2[K, error] {
+	return r.edgeHeadsRange(ctx, cut, tail, lower, upper, after, admit)
+}
+
+func (r *Rows[K, V]) edgeHeadsRange(ctx context.Context, cut GenerationRows, tail K, lower, upper string, after *K, admit func(int) error) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
 		p, err := r.vertexKey(cut.generation, rowcodec.EdgeFamily, tail)
@@ -237,7 +249,11 @@ func (r *Rows[K, V]) EdgeHeadsRange(ctx context.Context, cut GenerationRows, tai
 			}
 			bounds = bounds.after(k, false)
 		}
-		for key, err := range cut.snapshot.KeysRange(ctx, bounds.lower, bounds.upper) {
+		keys := cut.snapshot.KeysRange(ctx, bounds.lower, bounds.upper)
+		if admit != nil {
+			keys = cut.snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit)
+		}
+		for key, err := range keys {
 			if err != nil {
 				yield(zero, err)
 				return

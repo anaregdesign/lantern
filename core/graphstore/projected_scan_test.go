@@ -377,6 +377,20 @@ func TestProjectedScanResumesEscapedKeysAndDistinctTailsOnPinnedCut(t *testing.T
 	expect("inclusive tail resume", rows.EdgeTailsRange(ctx, old.Rows(), encodedBoundary, "b"),
 		[]string{encodedBoundary, encodedBoundary + "x", "aa"})
 	expect("same-tail head resume", rows.EdgeHeadsRange(ctx, old.Rows(), encodedBoundary, "a", "b", &after), []string{"aa"})
+	expectAdmittedHeads := func() {
+		t.Helper()
+		var widths []int
+		expect("admitted same-tail head resume", rows.EdgeHeadsRangeWithReadAdmission(ctx, old.Rows(), encodedBoundary, "a", "b", &after, func(width int) error {
+			widths = append(widths, width)
+			return nil
+		}), []string{"aa"})
+		// Family header, escaped Tail and Head, and two string terminators.
+		width := 10 + len(tarp.EncodeOrderedStringPrefix(encodedBoundary)) + len("aa") + 4
+		if !slices.Equal(widths, []int{width}) {
+			t.Fatalf("admitted key widths = %v, want [%d]", widths, width)
+		}
+	}
+	expectAdmittedHeads()
 	for key, err := range rows.EdgeTailsRange(ctx, old.Rows(), "a", "b") {
 		if key != "a" || err != nil {
 			t.Fatalf("first distinct tail = %q, %v", key, err)
@@ -396,6 +410,7 @@ func TestProjectedScanResumesEscapedKeysAndDistinctTailsOnPinnedCut(t *testing.T
 	}
 	expect("old cut survives invalid postimage", rows.EdgeTailsRange(ctx, old.Rows(), "a", "b"),
 		[]string{"a", encodedBoundary, encodedBoundary + "x", "aa"})
+	expectAdmittedHeads()
 	if err := db.WithReadView(func(current *ReadView) error {
 		for key, err := range rows.EdgeTailsRange(ctx, current.Rows(), "a", "b") {
 			if key != "" || !errors.Is(err, ErrInvalidRow) {
@@ -422,5 +437,62 @@ func TestProjectedScanResumesEscapedKeysAndDistinctTailsOnPinnedCut(t *testing.T
 		if !errors.Is(err, tarp.ErrClosed) {
 			t.Fatalf("closed projection returned %v", err)
 		}
+	}
+}
+
+func TestProjectedEdgeHeadAdmissionPrecedesTupleDecode(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail = "tail\x00"
+	var malformedWidth int
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, out Writer) error {
+		prefix, err := rows.vertexKey(gen, rowcodec.EdgeFamily, tail)
+		if err != nil {
+			return err
+		}
+		// Inside the requested head interval, but missing its terminator.
+		malformed := append(prefix, 'b')
+		malformedWidth = len(malformed)
+		out.Put(malformed, nil)
+		return rows.PutEdge(out, gen, EdgeKey[string]{Tail: tail, Head: "a"}, Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		refused := errors.New("edge head workspace unavailable")
+		admissions, attempts := 0, 0
+		for head, err := range rows.EdgeHeadsRangeWithReadAdmission(ctx, view.Rows(), tail, "b", "c", nil, func(width int) error {
+			admissions++
+			if width != malformedWidth {
+				t.Fatalf("admitted width = %d, want %d", width, malformedWidth)
+			}
+			return refused
+		}) {
+			attempts++
+			if head != "" || err != refused {
+				t.Fatalf("head admission = %q, %v", head, err)
+			}
+		}
+		if admissions != 1 || attempts != 1 {
+			t.Fatalf("head range after refusal = %d admissions, %d results", admissions, attempts)
+		}
+		for head, err := range rows.EdgeHeadsRange(ctx, view.Rows(), tail, "b", "c", nil) {
+			if head != "" || !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("uncharged malformed head = %q, %v", head, err)
+			}
+			return nil
+		}
+		t.Fatal("uncharged scan missed the malformed head")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
