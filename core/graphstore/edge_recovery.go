@@ -62,17 +62,24 @@ func orderedEdgeSummary[K comparable](edge EdgeEntry[K], live graph.EdgeSummary,
 	}
 }
 
-func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, verify bool) iter.Seq2[[]byte, error] {
-	if !verify {
-		return snap.KeysRange(ctx, bounds.lower, bounds.upper)
-	}
+func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, ranges []scanBounds, verify bool) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
-		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
-			if err == nil && len(row.Value) != 0 {
-				err = fmt.Errorf("%w: nonempty Source order key", ErrInvalidRow)
+		for _, bounds := range ranges {
+			if !verify {
+				for key, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
+					if !yield(key, err) || err != nil {
+						return
+					}
+				}
+				continue
 			}
-			if !yield(row.Key, err) || err != nil {
-				return
+			for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+				if err == nil && len(row.Value) != 0 {
+					err = fmt.Errorf("%w: nonempty Source order key", ErrInvalidRow)
+				}
+				if !yield(row.Key, err) || err != nil {
+					return
+				}
 			}
 		}
 	}
@@ -83,17 +90,22 @@ func verifyRecoverySourceCount(ctx context.Context, snap *tarp.Snapshot, gen, co
 	if err != nil {
 		return err
 	}
-	bounds := prefixBounds(prefix)
+	ranges, err := sourceRanges(ctx, snap, gen, rowcodec.SourceFamily, prefixBounds(prefix))
+	if err != nil {
+		return err
+	}
 	// Every distinct projected key already resolved to its canonical identity
 	// and HLC. The counts must agree to rule out uncovered Source rows.
-	for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
-		if err != nil {
-			return err
+	for _, bounds := range ranges {
+		for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				return fmt.Errorf("%w: Source missing from order projection", ErrInvalidRow)
+			}
+			count--
 		}
-		if count == 0 {
-			return fmt.Errorf("%w: Source missing from order projection", ErrInvalidRow)
-		}
-		count--
 	}
 	if count != 0 {
 		return fmt.Errorf("%w: inconsistent Source order count", ErrInvalidRow)

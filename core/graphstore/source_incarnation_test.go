@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -203,5 +204,134 @@ func TestEdgeSourceIncarnationRejectsForeignDatabaseSelection(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := EdgeKey[string]{Tail: "a\x00", Head: "b"}
+	original := Source{Weight: 2, Expiration: time.Unix(100, 0).UTC()}
+	current := Source{Weight: 13}
+	write := func(source Source) error {
+		return db.UpdateRows(ctx, func(generation uint64, _ *tarp.Snapshot, writer Writer) error {
+			if err := rows.StageEdgeSources(ctx, writer, key, nil, &Edge{}, func(edits *EdgeSourceEdits) error {
+				return edits.Replace(SourceID{}, nil, &source)
+			}); err != nil {
+				return err
+			}
+			return rows.MarkSourceOrder(writer, generation)
+		})
+	}
+	if err := write(original); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	previous, err := rows.SelectedEdgeSources(ctx, old, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuple, err := previous.sourceTuple(SourceID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := tuple.PrimaryKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := tuple.OrderKey(original.HLC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptorKey, err := sourceRetirementKey(old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	debt := sourceRetirementDebt{edge: previous.pair, incarnation: previous.header.incarnation, pairs: 1, encodedBytes: uint64(len(primary) + sourceSize + len(order))}
+	descriptor, err := debt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Install the selector and exact retired pair together, mirroring the
+	// bounded retirement transition without requiring the discovery worker.
+	func() {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		next := db.head
+		if err := next.advance(); err != nil {
+			t.Fatal(err)
+		}
+		next.sourceRetirement = old.Generation
+		var batch tarp.WriteBatch
+		if err := rows.DeleteEdge(&batch, old.Generation, key); err != nil {
+			t.Fatal(err)
+		}
+		batch.Put(descriptorKey, descriptor)
+		if err := db.commit(next, &batch); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := db.WithReadView(func(view *ReadView) error {
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key)
+	}); err != nil {
+		t.Fatalf("retired namespace blocked a logically absent Edge: %v", err)
+	}
+	if err := write(current); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(200, 0).UTC()
+	if err := db.WithReadView(func(view *ReadView) error {
+		actual, found, err := rows.GetSource(view.Snapshot, view.Generation, key, SourceID{})
+		if err != nil || !found || !actual.Equal(current) {
+			t.Fatalf("ordinary exact Source read = %+v/%t/%v", actual, found, err)
+		}
+		count, err := rows.CountEdgeSourcesUpTo(ctx, view.Rows(), key, 4)
+		if err != nil || count != 1 {
+			t.Fatalf("selected primary count = %d, %v", count, err)
+		}
+		count = 0
+		for edge, err := range rows.EdgeRecoverySummaries(ctx, view.Snapshot, view.Generation, at) {
+			if err != nil || edge.Key != key || edge.Weight != current.Weight || edge.Retained.Count != 1 {
+				t.Fatalf("recovery mixed retired and live inc: %+v, %v", edge, err)
+			}
+			count++
+		}
+		if count != 1 {
+			t.Fatalf("recovery yielded %d selected Edges", count)
+		}
+		count = 0
+		for edge, err := range rows.OrderedFoldedEdges(ctx, view.Rows(), "a", at) {
+			if err != nil || edge.Key != key || edge.Detail.Weight != current.Weight {
+				t.Fatalf("ordered serving read = %+v, %v", edge, err)
+			}
+			count++
+		}
+		if count != 1 {
+			t.Fatalf("ordered serving read yielded %d Edges", count)
+		}
+		return debt.visitRows(ctx, view.Snapshot, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.ReclaimExpired(ctx, db, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error { return debt.visitRows(ctx, view.Snapshot, nil) }); err != nil {
+		t.Fatalf("ordinary expiry changed retired Sources: %v", err)
+	}
+	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, key, SourceID{}); err != nil || !found || !got.Equal(original) {
+		t.Fatalf("old pin selected the wrong original Source: %+v/%t/%v", got, found, err)
 	}
 }

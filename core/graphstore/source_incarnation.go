@@ -1,12 +1,14 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -78,6 +80,109 @@ func readEdgeSourceSelection(ctx context.Context, db *DB, snap *tarp.Snapshot, p
 	selection.header, err = decodeScopedEdge(value)
 	selection.found = err == nil
 	return selection, err
+}
+
+// edgeSourceScopeOnCut accepts both shapes while the isolated format cutover
+// is assembled. The legacy shape is removed when all writers are scoped.
+func (r *Rows[K, V]) edgeSourceScopeOnCut(ctx context.Context, snap *tarp.Snapshot, generation uint64, key EdgeKey[K]) (EdgeSourceSelection, error) {
+	pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
+	if err != nil {
+		return EdgeSourceSelection{}, err
+	}
+	physical, err := rowcodec.EncodeEdgeKey(pair)
+	if err != nil {
+		return EdgeSourceSelection{}, err
+	}
+	selected := EdgeSourceSelection{pair: pair}
+	value, err := snap.GetContext(ctx, physical)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return selected, nil
+	}
+	if err != nil {
+		return EdgeSourceSelection{}, err
+	}
+	selected.header, err = decodeSourceSelectionHeader(value)
+	selected.found = err == nil
+	return selected, err
+}
+
+func decodeSourceSelectionHeader(value []byte) (selectedSourceHeader, error) {
+	if len(value) == scopedEdgeValueBytes {
+		return decodeScopedEdge(value)
+	}
+	edge, err := decodeEdge(value)
+	return selectedSourceHeader{edge: edge}, err
+}
+
+func sourcePrefix(pair rowcodec.EdgeTuple, family byte, incarnation uint64) ([]byte, error) {
+	if incarnation != 0 {
+		return rowcodec.SourceScopePrefix(pair, family, incarnation)
+	}
+	pair.Header.Family = family
+	return rowcodec.EncodeEdgeKey(pair)
+}
+
+func (s EdgeSourceSelection) prefix(family byte) ([]byte, error) {
+	return sourcePrefix(s.pair, family, s.header.incarnation)
+}
+
+// physicalSourceTuple is also used to decode the primary family in order
+// builds and Snapshot comparison. Contribution tombstone keys stay unchanged.
+type physicalSourceTuple struct{ rowcodec.ScopedSourceTuple }
+
+func (t physicalSourceTuple) PrimaryKey() ([]byte, error) {
+	if t.Incarnation == 0 {
+		legacy := rowcodec.SourceTuple{Edge: t.Edge, Kind: t.Kind, Identity: t.Identity}
+		legacy.Edge.Header.Family = rowcodec.SourceFamily
+		return rowcodec.SourceTupleCodec.Encode(legacy)
+	}
+	return t.ScopedSourceTuple.PrimaryKey()
+}
+
+func (t physicalSourceTuple) OrderKey(stamp hlc.Timestamp) ([]byte, error) {
+	if t.Incarnation == 0 {
+		legacy := rowcodec.SourceTuple{Edge: t.Edge, Kind: t.Kind, Identity: t.Identity}
+		return legacy.OrderKey(stamp)
+	}
+	return t.ScopedSourceTuple.OrderKey(stamp)
+}
+
+func (s EdgeSourceSelection) sourceTuple(id SourceID) (physicalSourceTuple, error) {
+	tuple, err := scopedSourceTuple(s.pair, s.header.incarnation, id)
+	return physicalSourceTuple{tuple}, err
+}
+
+// sourceRanges excludes the exact detached incarnation from a logical scan.
+// Because the active manifest owns at most one debt, at most two ranges are
+// needed. Global certification can still scan the retired namespace itself.
+func sourceRanges(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte, bounds scanBounds) ([]scanBounds, error) {
+	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	if err != nil {
+		return nil, err
+	}
+	if head.sourceRetirement != gen {
+		return []scanBounds{bounds}, nil
+	}
+	debt, err := readSourceRetirementDebt(ctx, snap, head)
+	if err != nil {
+		return nil, err
+	}
+	prefix, err := rowcodec.SourceScopePrefix(debt.edge, family, debt.incarnation)
+	if err != nil {
+		return nil, err
+	}
+	retired := prefixBounds(prefix)
+	if bytes.Compare(retired.upper, bounds.lower) <= 0 || bytes.Compare(retired.lower, bounds.upper) >= 0 {
+		return []scanBounds{bounds}, nil
+	}
+	var ranges []scanBounds
+	if bytes.Compare(bounds.lower, retired.lower) < 0 {
+		ranges = append(ranges, scanBounds{bounds.lower, retired.lower})
+	}
+	if bytes.Compare(retired.upper, bounds.upper) < 0 {
+		ranges = append(ranges, scanBounds{retired.upper, bounds.upper})
+	}
+	return ranges, nil
 }
 
 type activeSourceWriter interface {

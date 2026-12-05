@@ -26,6 +26,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	next := EdgeKey[string]{Tail: "a\x00", Head: "東"}
 	missing := EdgeKey[string]{Tail: "a\x00z", Head: "dangling"}
 	var b tarp.WriteBatch
+	b.Put([]byte(manifestKey), (manifest{node: hlc.NodeID{1}, active: 1, allocated: 1}).encode())
 	var pairCancel = EdgeKey[string]{Tail: "a\x00c", Head: "d"}
 	if err := errors.Join(
 		rows.PutVertex(&b, 1, k.Tail, Vertex[string]{}),

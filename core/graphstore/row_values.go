@@ -86,6 +86,10 @@ func encodeEdge(e Edge) []byte {
 }
 
 func decodeEdge(data []byte) (Edge, error) {
+	if len(data) == scopedEdgeValueBytes {
+		header, err := decodeScopedEdge(data)
+		return header.edge, err
+	}
 	if len(data) != rowcodec.HLCSize+8 {
 		return Edge{}, fmt.Errorf("%w: invalid edge header", ErrInvalidRow)
 	}

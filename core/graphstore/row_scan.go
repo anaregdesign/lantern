@@ -195,12 +195,25 @@ func (r *Rows[K, V]) Sources(ctx context.Context, snap *tarp.Snapshot, gen uint6
 
 func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint64, k EdgeKey[K], charge func(int) error) iter.Seq2[SourceEntry, error] {
 	return func(yield func(SourceEntry, error) bool) {
-		bounds, err := r.sourceBounds(gen, k)
+		selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, k)
 		if err != nil {
 			yield(SourceEntry{}, err)
 			return
 		}
-		for row, err := range scanOrderedSources(ctx, snap, bounds, charge) {
+		prefix, err := selected.prefix(rowcodec.SourceFamily)
+		if err != nil {
+			yield(SourceEntry{}, err)
+			return
+		}
+		ranges := []scanBounds{prefixBounds(prefix)}
+		if !selected.found {
+			ranges, err = sourceRanges(ctx, snap, gen, rowcodec.SourceFamily, ranges[0])
+			if err != nil {
+				yield(SourceEntry{}, err)
+				return
+			}
+		}
+		for row, err := range scanOrderedSources(ctx, snap, ranges, charge) {
 			if err != nil {
 				yield(SourceEntry{}, err)
 				return

@@ -269,12 +269,17 @@ func (r *Rows[K, V]) VerifyNoEdgeRows(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		bounds := prefixBounds(prefix)
-		for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
-			if err != nil {
-				return err
+		ranges, err := sourceRanges(ctx, snap, gen, family, prefixBounds(prefix))
+		if err != nil {
+			return err
+		}
+		for _, bounds := range ranges {
+			for _, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%w: orphan Source rows without an Edge", ErrInvalidRow)
 			}
-			return fmt.Errorf("%w: orphan Source rows without an Edge", ErrInvalidRow)
 		}
 	}
 	return ctx.Err()
@@ -322,11 +327,19 @@ func (id SourceID) decode(data []byte) (Source, error) {
 	return s, err
 }
 
-func decodeSourceRow(row tarp.Entry) (rowcodec.SourceTuple, SourceEntry, error) {
-	tuple, err := rowcodec.SourceTupleCodec.Decode(row.Key)
-	if err != nil {
-		return tuple, SourceEntry{}, fmt.Errorf("%w: decode source key: %w", ErrInvalidRow, err)
+func decodeSourceRow(row tarp.Entry) (physicalSourceTuple, SourceEntry, error) {
+	scoped, err := rowcodec.ScopedSourceTupleCodec.Decode(row.Key)
+	if err == nil && scoped.Incarnation == 0 {
+		return physicalSourceTuple{}, SourceEntry{}, fmt.Errorf("%w: zero scoped Source incarnation", ErrInvalidRow)
 	}
+	if err != nil {
+		legacy, err := rowcodec.SourceTupleCodec.Decode(row.Key)
+		if err != nil {
+			return physicalSourceTuple{}, SourceEntry{}, fmt.Errorf("%w: decode source key: %w", ErrInvalidRow, err)
+		}
+		scoped = rowcodec.ScopedSourceTuple{Edge: legacy.Edge, Kind: legacy.Kind, Identity: legacy.Identity}
+	}
+	tuple := physicalSourceTuple{scoped}
 	id, err := sourceIdentity(tuple.Kind, tuple.Identity)
 	if err != nil {
 		return tuple, SourceEntry{}, err
@@ -337,7 +350,15 @@ func decodeSourceRow(row tarp.Entry) (rowcodec.SourceTuple, SourceEntry, error) 
 
 // GetSource reads one reset, local or replicated source by its exact identity.
 func (r *Rows[K, V]) GetSource(snap *tarp.Snapshot, gen uint64, k EdgeKey[K], id SourceID) (Source, bool, error) {
-	key, err := r.sourceKey(gen, rowcodec.SourceFamily, k, id)
+	selected, err := r.edgeSourceScopeOnCut(context.Background(), snap, gen, k)
+	if err != nil {
+		return Source{}, false, err
+	}
+	tuple, err := selected.sourceTuple(id)
+	if err != nil {
+		return Source{}, false, err
+	}
+	key, err := tuple.PrimaryKey()
 	if err != nil {
 		return Source{}, false, err
 	}

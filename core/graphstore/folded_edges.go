@@ -20,30 +20,33 @@ type FoldedEdge[K comparable] struct {
 }
 
 type orderedSource struct {
-	tail, head string
-	entry      SourceEntry
+	tail, head  string
+	incarnation uint64
+	entry       SourceEntry
 }
 
-func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, charge func(int) error) iter.Seq2[orderedSource, error] {
+func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, ranges []scanBounds, charge func(int) error) iter.Seq2[orderedSource, error] {
 	return func(yield func(orderedSource, error) bool) {
-		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
-			if err != nil {
-				yield(orderedSource{}, err)
-				return
-			}
-			if charge != nil {
-				if err := charge(len(row.Key) + len(row.Value)); err != nil {
+		for _, bounds := range ranges {
+			for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+				if err != nil {
 					yield(orderedSource{}, err)
 					return
 				}
-			}
-			tuple, entry, err := decodeSourceRow(row)
-			if err != nil {
-				yield(orderedSource{}, err)
-				return
-			}
-			if !yield(orderedSource{tuple.Edge.Tail, tuple.Edge.Head, entry}, nil) {
-				return
+				if charge != nil {
+					if err := charge(len(row.Key) + len(row.Value)); err != nil {
+						yield(orderedSource{}, err)
+						return
+					}
+				}
+				tuple, entry, err := decodeSourceRow(row)
+				if err != nil {
+					yield(orderedSource{}, err)
+					return
+				}
+				if !yield(orderedSource{tuple.Edge.Tail, tuple.Edge.Head, tuple.Incarnation, entry}, nil) {
+					return
+				}
 			}
 		}
 	}
@@ -81,7 +84,11 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 		}
 		prefix := tarp.EncodeOrderedStringPrefix(tailPrefix)
 		edges := prefixBounds(append(edgePrefix, prefix...))
-		sources := prefixBounds(append(sourcePrefix, prefix...))
+		sources, err := sourceRanges(ctx, snap, gen, rowcodec.SourceFamily, prefixBounds(append(sourcePrefix, prefix...)))
+		if err != nil {
+			yield(zero, err)
+			return
+		}
 		next, stop := iter.Pull2(scanOrderedSources(ctx, snap, sources, nil))
 		defer stop()
 		source, scanErr, has := next()
@@ -96,11 +103,12 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 				yield(zero, fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err))
 				return
 			}
-			edge, err := decodeEdge(row.Value)
+			header, err := decodeSourceSelectionHeader(row.Value)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
+			edge := header.edge
 			scratch = scratch[:0]
 			for has && scanErr == nil {
 				cmp := strings.Compare(source.tail, pair.Tail)
@@ -112,6 +120,10 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 				}
 				if cmp < 0 {
 					yield(zero, fmt.Errorf("%w: source without edge", ErrInvalidRow))
+					return
+				}
+				if source.incarnation != header.incarnation {
+					yield(zero, fmt.Errorf("%w: Source outside selected incarnation", ErrInvalidRow))
 					return
 				}
 				if source.entry.ID.Ordinal > edge.LastOrdinal {
@@ -220,7 +232,11 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 	prefix := tarp.EncodeOrderedStringPrefix(tailPrefix)
 	o := prefixBounds(append(append([]byte(nil), order...), prefix...)).after(order, false)
 	e := prefixBounds(append(edges, prefix...))
-	next, stop := iter.Pull2(scanSourceOrder(ctx, snap, o, recovery))
+	ranges, err := sourceRanges(ctx, snap, gen, rowcodec.SourceOrderFamily, o)
+	if err != nil {
+		return err
+	}
+	next, stop := iter.Pull2(scanSourceOrder(ctx, snap, ranges, recovery))
 	defer stop()
 	physical, scanErr, has := next()
 	for row, err := range snap.ScanRange(ctx, e.lower, e.upper) {
@@ -231,12 +247,12 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err)
 		}
-		edge, err := decodeEdge(row.Value)
+		header, err := decodeSourceSelectionHeader(row.Value)
 		if err != nil {
 			return err
 		}
-		pair.Header.Family = rowcodec.SourceOrderFamily
-		bucket, err := rowcodec.EdgeTupleCodec.Encode(pair)
+		edge := header.edge
+		bucket, err := sourcePrefix(pair, rowcodec.SourceOrderFamily, header.incarnation)
 		if err != nil {
 			return err
 		}
