@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 )
@@ -185,6 +186,42 @@ func TestLanternReplicationService_SubscribeSizesItsSingleProjection(t *testing.
 				t.Fatalf("projected %d times, want one", projection.calls)
 			}
 		})
+	}
+}
+
+func TestDurablePeerStatusRequiresScopeAboveOriginLimit(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	putFrom := func(origin hlc.NodeID) {
+		t.Helper()
+		if err := executor.ApplyMutation(ctx, &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1,
+			Hlc: newHLC(runtime.clock.Now().WallNs, origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "shared"},
+			}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range maxPeerStatusOrigins {
+		putFrom(hlc.NodeID{0x81, byte(i)})
+	}
+	replication := runtime.Replication()
+	full := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
+	if status, err := replication.PeerStatus(ctx, full); err != nil || len(status.GetOrigins()) != maxPeerStatusOrigins {
+		t.Fatalf("complete status at diagnostic limit has %d rows: %v", len(status.GetOrigins()), err)
+	}
+	last := hlc.NodeID{0x82}
+	putFrom(last)
+	if status, err := replication.PeerStatus(ctx, full); status != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("oversized complete status = %v, %v", status, err)
+	}
+	point := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_Origin{Origin: last[:]}}
+	status, err := replication.PeerStatus(ctx, point)
+	rows := status.GetOrigins()
+	if err != nil || len(rows) != 1 || !bytes.Equal(rows[0].GetOrigin(), last[:]) || rows[0].GetLastSeq() != 1 {
+		t.Fatalf("point status after limit = %v, %v", status, err)
 	}
 }
 

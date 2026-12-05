@@ -288,6 +288,11 @@ Requests with several ahead Origins retain their charged upload until closing.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
 
+Pump and anti-entropy query a single Origin on the committed cut. An unscoped
+durable `PeerStatus` returns the complete vector through 128 Origins. Above
+that limit it requires a point query before visiting rows. Anti-entropy
+discards local Snapshot resume positions for peers that have left discovery.
+
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers
 use the same credit pool. Stored `BackupSnapshot` uses that runtime pool as

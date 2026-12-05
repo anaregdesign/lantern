@@ -138,6 +138,21 @@ func TestAntiEntropyCatchUpUsesCommittedOriginVector(t *testing.T) {
 	}
 }
 
+func TestAntiEntropyDiscardsDepartedPeerResumePosition(t *testing.T) {
+	const present = "invalid current peer"
+	const departed = "invalid departed peer"
+	driver := NewAntiEntropy(AntiEntropyConfig{Source: StaticSource{Peers: []string{present}}}, fixedLocalState{}, nil, nil)
+	driver.resumeLocal[present], driver.resumeLocal[departed] = 20, 30
+	driver.observedSeq[present], driver.observedSeq[departed] = 4, 5
+	driver.tickAll(t.Context())
+	if driver.snapshotResumeLocal(present) != 20 || driver.snapshotResumeLocal(departed) != 0 {
+		t.Fatalf("resume state retained outside current discovery: %v", driver.resumeLocal)
+	}
+	if got := driver.observedSeq; !maps.Equal(got, map[string]uint64{present: 4}) {
+		t.Fatalf("observed state retained outside current discovery: %v", got)
+	}
+}
+
 func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
 	peerOrigin := hlc.NodeID{0x42}
 	peer := &installerTestPeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, selfOrigin: peerOrigin}

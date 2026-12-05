@@ -57,6 +57,10 @@ type checkedReplicationSnapshotter interface {
 // grpc.health.v1.
 const ReplicationServiceName = "graph.v1.LanternReplicationService"
 
+// The unscoped diagnostic response has a fixed size even after membership
+// churn accumulates a larger historical frontier. Replication uses points.
+const maxPeerStatusOrigins = 128
+
 // SubscribeMetrics is the narrow surface the replication service uses to
 // publish per-stream metrics. *server/metrics.DomainMetrics satisfies it.
 // Defined here so the service stays independent of provider/metrics.
@@ -797,7 +801,8 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 // PeerStatus reports the private replication frontier.
 //
 // Returns the responder's published per-origin (last_seq, last_hlc)
-// positions, including frontiers established by verified Snapshots.
+// positions, including frontiers established by verified Snapshots. An
+// unscoped durable request above the diagnostic limit requires a point query.
 //
 // Returns Unavailable when the origin-state provider is unwired —
 // either because replication is disabled on this server (single-
@@ -831,7 +836,14 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 		}
 		if err := owner.withPeerOriginCut(ctx, func(cut tarpPublishedOriginCut) error {
 			if origin == (hlc.NodeID{}) {
-				return cut.visit(ctx, func(row OriginState) error { appendOrigin(row); return nil })
+				manifest, err := cut.manifest(ctx)
+				if err != nil {
+					return err
+				}
+				if manifest.origins > maxPeerStatusOrigins {
+					return connect.NewError(connect.CodeResourceExhausted, errors.New("PeerStatus Origin limit exceeded; select an Origin"))
+				}
+				return cut.visitRows(ctx, manifest, func(row OriginState) error { appendOrigin(row); return nil })
 			}
 			row, err := cut.origin(ctx, origin)
 			if err != nil || row.seq == 0 {
