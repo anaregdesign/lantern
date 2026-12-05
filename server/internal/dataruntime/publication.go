@@ -1558,6 +1558,7 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 	defer s.replicationCutMu.closeAdmittedOrigin()
 	m := pending.mutation
 	storedOperation := ""
+	ts := hlcFromProto(m.GetHlc())
 	if !pending.applied {
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
 			return err
@@ -1566,7 +1567,6 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			return err
 		}
 		if s.ledger != nil {
-			ts := hlcFromProto(m.GetHlc())
 			if _, err := s.checkDurableGraphMutationPreflight(m); err != nil {
 				return connect.NewError(connect.CodeInvalidArgument,
 					fmt.Errorf("replication durable queued preflight for origin %x seq %d: %w", origin, seq, err))
@@ -1577,14 +1577,20 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			if err := s.checkReceiptEdgeDeleteCut(m); err != nil {
 				return err
 			}
+		}
+		vertexGraph, err := s.replicatedSparseReceiptVertexGraphLocked(m)
+		if err != nil {
+			return err
+		}
+		if s.ledger != nil {
 			if err := s.persistDurableRemoteClockHighWater(ts); err != nil {
 				return err
 			}
 		}
-		var err error
-		storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, m)
-		if storedOperation == "" && err == nil {
-			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
+		if vertexGraph != nil {
+			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, vertexGraph, m)
+		} else {
+			storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, m)
 		}
 		if storedOperation == "" && err == nil {
 			switch m.GetOp().GetOp().(type) {
@@ -1614,13 +1620,13 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 				return err
 			}
 			var err error
-			prepared, err = s.appendGraphLog(pending.walOp, hlcFromProto(m.GetHlc()))
+			prepared, err = s.appendGraphLog(pending.walOp, ts)
 			if err != nil {
 				s.markGraphWALPublicationFault(pending, err)
 				return connect.NewError(connect.CodeUnavailable, fmt.Errorf("replication: relay log append for origin %x seq %d: %w", origin, seq, err))
 			}
 		}
-		if !s.releaseGraphFirstOrigin(origin, seq, hlcFromProto(m.GetHlc()), prepared) {
+		if !s.releaseGraphFirstOrigin(origin, seq, ts, prepared) {
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: noncontiguous publication for origin %x seq %d", origin, seq))
 		}
 	}

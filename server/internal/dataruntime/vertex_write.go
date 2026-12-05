@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
@@ -45,25 +46,52 @@ func (s *Executor) sparseReceiptVertexGraph() *graphcache.GraphCache[string, *pb
 	return graph
 }
 
-// Receipt-capable storage can publish exact Vertex effects atomically from a
-// clean cut even when the peer mutation itself has no receipt.
-func (s *Executor) commitReplicatedSparseReceiptVertex(ctx context.Context, m *pb.Mutation) (string, error) {
+// Resolve the selected Vertex cut before observing the peer's durable clock.
+// The serving writer gate keeps the same scope proof through publication.
+func (s *Executor) replicatedSparseReceiptVertexGraphLocked(m *pb.Mutation) (*graphcache.GraphCache[string, *pb.Vertex], error) {
 	switch m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_PutVertex, *pb.MutationOp_PutVertices, *pb.MutationOp_ReplicatedPutVertices,
 		*pb.MutationOp_DeleteVertex, *pb.MutationOp_DeleteVertices:
 	default:
-		return "", nil
+		return nil, nil
 	}
 	graph := s.sparseReceiptVertexGraph()
 	if graph == nil {
-		return "", nil
+		return nil, nil
 	}
-	if s.cleanStoredGraphLocked() != graph {
-		return "", publicationGapError()
+	if s.cleanStoredGraphLocked() == graph {
+		return graph, nil
 	}
+	if s.runtime.namespaceFormat != keyspace.Version || s.cache != graph || s.dirtyStoredEdgeGraphLocked() != graph ||
+		!graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() ||
+		!graph.RetainsDanglingEdgeHistory() {
+		return nil, publicationGapError()
+	}
+	keys, err := tarpMutationKeys(m)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	endpoints := make(map[string]struct{}, len(keys.Vertices))
+	for _, key := range keys.Vertices {
+		endpoints[key] = struct{}{}
+	}
+	if !s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+		return nil, connect.NewError(connect.CodeUnavailable, errPendingVertexPutRepair)
+	}
+	return graph, nil
+}
+
+// The planner checks selected Vertex rows and incidence, not the unrelated
+// Original's applied projection.
+func (s *Executor) commitReplicatedSparseReceiptVertex(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], m *pb.Mutation,
+) (string, error) {
 	publication := stagedPublication{service: s}
 	defer publication.leave()
-	if err := publication.enterOrigin(ctx); err != nil {
+	if s.publicationFaultCount != 0 {
+		s.receiptOriginCutMu.Lock()
+		publication.originHeld = true
+	} else if err := publication.enterOrigin(ctx); err != nil {
 		return "", err
 	}
 	ts := hlcFromProto(m.GetHlc())

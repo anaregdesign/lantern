@@ -4963,6 +4963,204 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 	}
 }
 
+func TestCertifiedReceiptDisjointPeerVertexDuringAddRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		delete, floorFree, addFirst bool
+	}{
+		{name: "Put selects first"},
+		{name: "Put selects second", addFirst: true},
+		{name: "causal Delete selects first", delete: true},
+		{name: "causal Delete selects second", delete: true, addFirst: true},
+		{name: "floor-free Delete selects first", delete: true, floorFree: true},
+		{name: "floor-free Delete selects second", delete: true, floorFree: true, addFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openCertifiedReceiptOrdinaryAddRuntime(t)
+			cfg := certifiedReceiptOrdinaryAddConfig(rt.GraphStore().Directory())
+			if tc.floorFree {
+				s.WithTombstoneTTL(0)
+			}
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse peer Vertex WAL")}
+			addPair := graphstore.EdgeKey[string]{Tail: "data:x", Head: "data:y"}
+			add := holdPeerProtectedAddForTest(t, rt, s, addPair, true, refusal)
+			addOrigin := hlc.NodeID(add.GetOrigin())
+			held := s.provedPeerGraphOwner(addOrigin)
+			original, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeTip, _ := rt.log.LastSeq()
+
+			mutation := func(origin hlc.NodeID, key string, wall time.Time) *pb.Mutation {
+				m := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(wall.UnixNano(), origin)}
+				if tc.delete {
+					if !tc.floorFree {
+						m.TombstoneExpiration = timestamppb.New(wall.Add(time.Hour))
+					}
+					m.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{key, key}}}}
+				} else {
+					v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "selected peer"}, Expiration: timestamppb.New(wall.Add(time.Hour))}
+					m.Op = &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{
+						Entries: []*pb.ReplicatedPutVertex{{Outcome: &pb.ReplicatedPutVertex_Live{Live: v}}},
+					}}}
+				}
+				return m
+			}
+			overlapOrigin := hlc.NodeID{0xe1}
+			overlap := mutation(overlapOrigin, addPair.Tail, s.remoteValidationWall().Add(hlc.DefaultMaxSkew/2))
+			highWater, revision := rt.ReceiptStats().HighWaterMillis, rt.GraphStore().CommittedRevision()
+			if overlap.GetHlc().GetWallNs()/int64(time.Millisecond) <= highWater {
+				t.Fatal("overlap fixture would not observe a new clock")
+			}
+			if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable ||
+				rt.ReceiptStats().HighWaterMillis != highWater || rt.GraphStore().CommittedRevision() != revision ||
+				requireCommittedOriginSequence(t, s, overlapOrigin) != 0 {
+				t.Errorf("overlapping Vertex persisted its clock or acquired publication: %v", err)
+			}
+			queued := s.pendingMutations[overlapOrigin][1]
+			if queued == nil || !proto.Equal(queued.mutation, overlap) || queued.applied || queued.faulted ||
+				queued.walOp != nil || queued.originProof != nil {
+				t.Errorf("overlapping Vertex did not retain only its delivery: %+v", queued)
+			}
+
+			const target = "data:a"
+			vertexOrigin := hlc.NodeID{0xe2}
+			fresh := mutation(vertexOrigin, target, time.Unix(0, add.GetHlc().GetWallNs()))
+			if fresh.GetHlc().GetWallNs()/int64(time.Millisecond) > highWater {
+				t.Fatal("independent Vertex fixture needs an already observed wall time")
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkCut := func(view *graphstore.ReadView, vertexSelected, addSelected bool) {
+				t.Helper()
+				vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, target)
+				live := fresh.GetOp().GetReplicatedPutVertices().GetEntries()
+				wantPresent := !vertexSelected || !tc.delete
+				if err != nil || found != wantPresent ||
+					vertexSelected && !tc.delete && !proto.Equal(vertex.Value, live[0].GetLive()) ||
+					!vertexSelected && vertex.Value.GetString_() != "" {
+					t.Fatalf("Vertex on selected=%t cut = %+v/%t/%v", vertexSelected, vertex, found, err)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: target})
+				if err != nil || found != (vertexSelected && tc.delete && !tc.floorFree) ||
+					found && (floor.HLC != hlcFromProto(fresh.GetHlc()) || !floor.Expiration.Equal(fresh.GetTombstoneExpiration().AsTime())) {
+					t.Fatalf("Vertex D4 on selected=%t cut = %+v/%t/%v", vertexSelected, floor, found, err)
+				}
+				degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, target)
+				if err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+					t.Fatalf("Vertex incidence on selected=%t cut = %+v/%v", vertexSelected, degree, err)
+				}
+				detail, err := rows.OrderedEdgeAt(ctx, view.Rows(), addPair, time.Unix(0, fresh.GetHlc().GetWallNs()))
+				want := float32(2)
+				if addSelected {
+					want = 5
+				}
+				if err != nil || !detail.Found || detail.Weight != want {
+					t.Fatalf("Add on selected=%t cut = %+v/%v, want %g", addSelected, detail, err, want)
+				}
+			}
+			checkSelected := func(vertexSelected, addSelected bool) {
+				t.Helper()
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					checkCut(view, vertexSelected, addSelected)
+					_, err := view.Rows().VerifyTopology(ctx)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, pin *tarp.Snapshot, w graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				_, put := writer.(*graphcache.VertexPutTransaction[string, *pb.Vertex])
+				_, del := writer.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex])
+				if put != !tc.delete || del != tc.delete {
+					t.Fatalf("dirty peer Vertex writer = %T, deleting=%t", writer, tc.delete)
+				}
+				if err := stage(ctx, gen, pin, w, keys, writer); err != nil {
+					return err
+				}
+				return refusal
+			}
+			err = s.ApplyMutation(ctx, fresh)
+			rt.tarp.stage = stage
+			pending := s.pendingMutations[vertexOrigin][1]
+			if tip, _ := rt.log.LastSeq(); !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable ||
+				tip != beforeTip || requireCommittedOriginSequence(t, s, vertexOrigin) != 0 || requireCommittedOriginSequence(t, s, addOrigin) != 0 ||
+				rt.GraphStore().CommittedRevision() != revision || rt.ReceiptStats().HighWaterMillis != highWater ||
+				pending == nil || !proto.Equal(pending.mutation, fresh) || pending.applied || pending.faulted || pending.walOp != nil ||
+				pending.originProof != nil || s.publicationFaultCount != 1 || s.receiptCommitFaulted || s.provedPeerGraphOwner(addOrigin) != held {
+				t.Fatalf("disjoint peer Vertex did not refuse as its own staged writer: %v", err)
+			}
+			retained, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil || !bytes.Equal(original, retained) {
+				t.Fatalf("Vertex stage changed earlier Add Original: %v", err)
+			}
+			checkSelected(false, false)
+			apply := func(m *pb.Mutation) {
+				t.Helper()
+				if err := s.ApplyMutation(ctx, m); err != nil || requireCommittedOriginSequence(t, s, hlc.NodeID(m.GetOrigin())) != 1 {
+					t.Fatalf("retry origin %x: %v", m.GetOrigin(), err)
+				}
+			}
+			if tc.addFirst {
+				apply(add)
+				checkSelected(false, true)
+			}
+			apply(fresh)
+			checkSelected(true, tc.addFirst)
+			if !tc.addFirst {
+				apply(add)
+			}
+			checkSelected(true, true)
+			checkCut(old, false, false)
+			checkRelay := func() {
+				t.Helper()
+				entries := mustRetainedPayloads(t, rt.log)
+				vertexEntry, addEntry := entries[len(entries)-2], entries[len(entries)-1]
+				vertexSeq, addSeq := beforeTip+1, beforeTip+2
+				if tc.addFirst {
+					vertexEntry, addEntry = addEntry, vertexEntry
+					vertexSeq, addSeq = addSeq, vertexSeq
+				}
+				m, ok := graphMutationFromLog(vertexEntry.Op)
+				if vertexEntry.Seq != vertexSeq || !ok || !proto.Equal(m, fresh) {
+					t.Fatalf("Vertex retry lost its Original or Relay order: %+v", vertexEntry)
+				}
+				got, err := encodeReceiptWALUnion(addEntry.Op)
+				if addEntry.Seq != addSeq || err != nil || !bytes.Equal(got, original) {
+					t.Fatalf("Add repair lost its Original or Relay order: %+v/%v", addEntry, err)
+				}
+			}
+			checkRelay()
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
+			if tc.floorFree {
+				s.WithTombstoneTTL(0)
+			}
+			checkSelected(true, true)
+			apply(fresh)
+			apply(add)
+			if tip, _ := rt.log.LastSeq(); tip != beforeTip+2 {
+				t.Fatalf("Full reopen or duplicate replay changed Relay: %d, want %d", tip, beforeTip+2)
+			}
+			checkRelay()
+		})
+	}
+}
+
 func TestSparseReceiptRuntimePublishesExactLocalVertexEffects(t *testing.T) {
 	for _, profile := range []struct {
 		name string
