@@ -39,6 +39,9 @@ type storedEdgeAppend[S comparable] struct {
 	// Only the first scoped implicit write checks the omitted endpoints.
 	// After acceptance its original Source-only owner needs no Vertex edit.
 	pendingEndpointPreimages map[S]storedLogicalEndpoint
+	// An ordinary mixed Append can create an implicit Vertex only from the
+	// exact absence proved by this first writer and carried into WAL repair.
+	ordinaryRepairEndpoints map[S]storedVertexPhysicalRow
 }
 
 // ErrStoredEdgeAddNeedsStagedEndpoints means a Source-only append plan
@@ -770,6 +773,15 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 	}
 	if err := s.checkStoredAppendEndpointRows(ctx, rows, view); err != nil {
 		return err
+	}
+	if len(e.ordinaryRepairEndpoints) != 0 {
+		keys := make(map[EdgeKey[S]]struct{}, len(e.buckets))
+		for _, bucket := range e.buckets {
+			keys[bucket.plan.key] = struct{}{}
+		}
+		if err := s.cache.checkStoredDisjointEdgeEndpoints(ctx, view, keys, e.ordinaryRepairEndpoints); err != nil {
+			return err
+		}
 	}
 	for key, before := range e.unprojected {
 		header, present, err := s.cache.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)

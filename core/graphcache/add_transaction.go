@@ -49,7 +49,7 @@ const (
 	edgeAddStoredAppendOverPending
 	edgeAddStoredAppendWithCommittedEndpoints
 	edgeAddStoredAppendOnNewBuckets
-	edgeAddStoredExistingAppend
+	edgeAddStoredAppendWithOrdinaryRepair
 )
 
 // BeginEdgeAdd stages a locally originated Add batch.
@@ -124,14 +124,15 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppendOnNewBuckets(ctx context.Context, 
 	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendOnNewBuckets)
 }
 
-// TryStoredExistingEdgeAppend stages an implicit Source-only Append on
-// selected unprojected buckets. The caller excludes pending publications in
-// this scope. A definite refusal can retain the original ordinary Add owner.
-func (c *GraphCache[S, T]) TryStoredExistingEdgeAppend(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
+// TryStoredEdgeAppendWithOrdinaryRepair stages an implicit Append that
+// includes settled unprojected headers. The caller excludes pending
+// publications on every affected Edge and endpoint. A definite refusal can
+// retain one ordinary Original, including any newly created bucket.
+func (c *GraphCache[S, T]) TryStoredEdgeAppendWithOrdinaryRepair(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredExistingAppend)
+	return c.beginEdgeAdd(ctx, items, ts, nil, edgeAddStoredAppendWithOrdinaryRepair)
 }
 
 // TryStoredEdgeBatchAppendOverPending stages a request on clean or owned
@@ -228,7 +229,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			}
 			continue
 		}
-		ordinaryRecovery := plan == edgeAddStoredExistingAppend
+		ordinaryRecovery := plan == edgeAddStoredAppendWithOrdinaryRepair
 		storedAppend := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOnNewBuckets || ordinaryRecovery
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
 			unlockMu()
@@ -261,7 +262,7 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			case plan == edgeAddStoredAppendOnNewBuckets:
 				err = stage.planNewStoredEdgeAppend(ctx, items, endpointKeys, ts, applicationTime)
 			case ordinaryRecovery:
-				err = stage.planOrdinaryExistingAppend(ctx, items, endpointKeys, ts, applicationTime)
+				err = stage.planOrdinaryAppendRepair(ctx, items, endpointKeys, ts, applicationTime)
 			default:
 				err = stage.planStoredEdgeAppend(ctx, items, ts, applicationTime, admission, nil, nil, logicalProtected)
 			}

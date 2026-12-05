@@ -6796,6 +6796,164 @@ func TestGraphOnlyDisjointImplicitAddStagesNewEndpointsOverPendingWAL(t *testing
 	}
 }
 
+func TestGraphOnlyDisjointMixedAppendRepairsAfterContributionDelete(t *testing.T) {
+	t.Run("local publication", func(t *testing.T) { testGraphOnlyDisjointMixedAppend(t, true) })
+	t.Run("peer repair after C2", func(t *testing.T) { testGraphOnlyDisjointMixedAppend(t, false) })
+}
+
+func testGraphOnlyDisjointMixedAppend(t *testing.T, local bool) {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	settled := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+	fresh := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
+	target, appended, created := graphcache.ContribID{1}, graphcache.ContribID{2}, graphcache.ContribID{3}
+	if _, err := executor.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+		Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 2}, ContribId: target[:],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	executor.WithTombstoneTTL(time.Hour)
+	origin, unrelated := hlc.NodeID{0xe4}, hlc.NodeID{0xe5}
+	wall := runtime.clock.Now().WallNs
+	otherMutation := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: unrelated[:], Seq: 1, Hlc: newHLC(wall, unrelated),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
+			Edge: &pb.Edge{Tail: "data:other", Head: "data:other", Weight: 1},
+		}}}}
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject mixed Add WAL")}
+	originalStage := runtime.tarp.stage
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if err := originalStage(ctx, gen, snap, w, keys, writer); err != nil {
+			return err
+		}
+		return refused
+	}
+	err := executor.ApplyMutation(ctx, otherMutation)
+	runtime.tarp.stage = originalStage
+	if !errors.Is(err, refused) || executor.provedPeerGraphOwner(unrelated) == nil {
+		t.Fatalf("unrelated mutation has no pending Original: %v", err)
+	}
+	outcomes := []graphcache.EdgeAddOutcome{
+		{Accepted: true, Effective: 9}, {Accepted: true, Effective: 11}, {Effective: 9},
+	}
+	if local {
+		before := runtime.graph.ResidentEdgeCount()
+		restore := rejectStoredAddStage(t, runtime, outcomes, nil)
+		resp, err := executor.Public().AddEdges(ctx, &pb.AddEdgesRequest{
+			Edges: []*pb.Edge{
+				{Tail: "tail", Head: "head", Weight: 7},
+				{Tail: "new-tail", Head: "new-head", Weight: 11},
+				{Tail: "tail", Head: "head", Weight: 99},
+			},
+			ContribIds: [][]byte{appended[:], created[:], appended[:]},
+		})
+		restore()
+		if err != nil || !slices.Equal(resp.GetEffectiveWeights(), []float32{9, 11, 9}) ||
+			runtime.graph.ResidentEdgeCount() != before || requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+			t.Fatalf("local mixed staged Add = %v/%v", resp, err)
+		}
+		if err := executor.ApplyMutation(ctx, otherMutation); err != nil {
+			t.Fatalf("unrelated Original repair after the local Add = %v", err)
+		}
+		selected, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "new-tail", Head: "new-head"})
+		if err != nil || selected.GetEdge().GetWeight() != 11 {
+			t.Fatalf("public cold Edge = %v/%v", selected, err)
+		}
+		return
+	}
+	mixed := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(wall+1, origin),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+			Edges: []*pb.Edge{
+				{Tail: settled.Tail, Head: settled.Head, Weight: 7},
+				{Tail: fresh.Tail, Head: fresh.Head, Weight: 11},
+				{Tail: settled.Tail, Head: settled.Head, Weight: 99},
+			},
+			ContribIds: [][]byte{appended[:], created[:], appended[:]},
+		}}}}
+	restore := rejectStoredAddStage(t, runtime, outcomes, refused)
+	err = executor.ApplyMutation(ctx, mixed)
+	restore()
+	if !errors.Is(err, refused) {
+		t.Fatalf("mixed staged Add = %v", err)
+	}
+	pending := executor.provedPeerGraphOwner(origin)
+	if pending == nil {
+		t.Fatal("mixed Add lost the exact Original")
+	}
+	effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+	if !ok || effect.ownedRows != nil || !slices.Equal(effect.AcceptedIndexes, []uint32{0, 1}) ||
+		!effect.addStorage.Floors.HasWriteScope() || effect.addStorage.Floors.ChangesEdgeMembership(graphcache.EdgeKey[string](settled)) ||
+		!effect.addStorage.Floors.ChangesEdgeMembership(graphcache.EdgeKey[string](fresh)) {
+		t.Fatalf("mixed Original has the wrong positions or row authority: %v", pending.walOp)
+	}
+	wal, err := encodeReceiptWALUnion(effect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	deleted, err := executor.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
+		Tail: "tail", Head: "head", ContribId: target[:],
+	})
+	if err != nil || !deleted.GetExisted() || requireCommittedOriginSequence(t, executor, origin) != 0 ||
+		requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+		t.Fatalf("C2 could not use the existing bucket independently: %v/%v", deleted, err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		return errors.Join(
+			rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, settled),
+			rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, fresh),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeTip, _ := runtime.log.LastSeq()
+	if err := executor.ApplyMutation(ctx, mixed); err != nil || requireCommittedOriginSequence(t, executor, origin) != 1 ||
+		requireCommittedOriginSequence(t, executor, unrelated) != 0 {
+		t.Fatalf("repair of the mixed Original = %v", err)
+	}
+	if err := rows.VerifyNoEdgeRows(ctx, old.Snapshot, old.Generation, fresh); err != nil {
+		t.Fatalf("the old pin acquired the fresh header: %v", err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, beforeTip+1, wal)
+		for _, check := range []struct {
+			key    graphstore.EdgeKey[string]
+			id     graphcache.ContribID
+			weight float32
+		}{{settled, appended, 7}, {fresh, created, 11}} {
+			row, present, err := rows.GetSource(view.Snapshot, view.Generation, check.key, graphstore.SourceID{ContribID: check.id})
+			want := graphstore.Source{HLC: hlcFromProto(mixed.GetHlc()), Weight: check.weight}
+			if err != nil || !present || !row.Equal(want) {
+				t.Fatalf("selected mixed Source %v = %v/%t/%v, want %v", check.key, row, present, err, want)
+			}
+		}
+		for _, key := range []string{fresh.Tail, fresh.Head} {
+			row, present, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || !present || row.Value != nil || !row.Expiration.IsZero() || row.HLC != (hlc.Timestamp{}) {
+				t.Fatalf("implicit Vertex %q = %v/%t/%v", key, row, present, err)
+			}
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.ApplyMutation(ctx, otherMutation); err != nil || executor.publicationFaultCount != 0 {
+		t.Fatalf("unrelated Original did not keep its own repair: %v", err)
+	}
+}
+
 func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing.T) {
 	for _, tc := range []struct {
 		name                              string

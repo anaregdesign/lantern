@@ -171,7 +171,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 					stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
 				}
 				if disjoint && err == nil && stage == nil {
-					stage, err = graph.TryStoredExistingEdgeAppend(ctx, items, ts)
+					stage, err = graph.TryStoredEdgeAppendWithOrdinaryRepair(ctx, items, ts)
 					ordinaryRecovery = stage != nil
 				}
 			}
@@ -213,7 +213,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		if errors.Is(err, graphstore.ErrInvalidRow) {
 			return nil, nil, rpcErr
 		}
-		effect.addStorage, retainErr = stage.RetainOrdinaryExistingAppend()
+		effect.addStorage, retainErr = stage.RetainOrdinaryStoredAppend()
 		retained = retainErr == nil
 	case receiptTopology:
 		retained, retainErr = stage.TryRetainScopedStoredEdgeAppend()
