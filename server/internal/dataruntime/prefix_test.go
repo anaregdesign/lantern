@@ -3231,14 +3231,14 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				}
 				return
 			}
-			pending := executor.pendingLocalMutation
-			if reply != nil || !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || writes == 0 || pending == nil || !pending.applied ||
-				!slices.Equal(pending.mutation.GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) || runtime.graph.VertexCount() != vertexCount-1 {
-				t.Fatalf("refused prefix lost its exact accepted victim: result=%v err=%v pending=%v", reply, err, pending)
+			if reply != nil || !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable || writes == 0 ||
+				executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || runtime.graph.VertexCount() != vertexCount {
+				t.Fatalf("refused prefix changed the connected cut: %v/%v", reply, err)
 			}
 			if runtime.GraphStore().CommittedRevision() != revision || runtime.log.Len() != logLen || requireCommittedOriginSequence(t, executor, origin) != seq {
 				t.Fatal("refusal partially published prefix rows, relay or Origin")
 			}
+			var selected *pb.Mutation
 			check := func(view *graphstore.ReadView, deleted bool) {
 				t.Helper()
 				v, found, err := rows.GetVertex(view.Snapshot, view.Generation, edge.Tail)
@@ -3247,7 +3247,7 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				}
 				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: edge.Tail})
 				if err != nil || found != (deleted && trial.ttl > 0) || found &&
-					(floor.HLC != hlcFromProto(pending.mutation.GetHlc()) || !floor.Expiration.Equal(pending.mutation.GetTombstoneExpiration().AsTime())) {
+					(floor.HLC != hlcFromProto(selected.GetHlc()) || !floor.Expiration.Equal(selected.GetTombstoneExpiration().AsTime())) {
 					t.Fatalf("prefix D4: %+v/%t/%v", floor, found, err)
 				}
 				source, found, err := rows.GetSource(view.Snapshot, view.Generation, edge, id)
@@ -3259,10 +3259,18 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			if reply, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "no match"}); err != nil || reply.GetDeleted() != 0 || executor.pendingLocalMutation != nil {
-				t.Fatalf("original prefix retry reselected or lost work: %v/%v", reply, err)
+				t.Fatalf("unrelated empty prefix = %v/%v", reply, err)
 			}
-			if !slices.Equal(latestPrefixMutation(t, runtime.log).GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) || requireCommittedOriginSequence(t, executor, origin) != seq+1 {
-				t.Fatal("retry did not publish the original bounded prefix once")
+			if runtime.log.Len() != logLen || requireCommittedOriginSequence(t, executor, origin) != seq {
+				t.Fatal("an unrelated prefix published the refused effect")
+			}
+			if reply, err := public.DeleteVerticesByPrefix(ctx, req); err != nil || reply.GetDeleted() != 1 {
+				t.Fatalf("fresh retry of bounded prefix = %v/%v", reply, err)
+			}
+			selected = latestPrefixMutation(t, runtime.log)
+			if !slices.Equal(selected.GetOp().GetDeleteVertices().GetKeys(), []string{edge.Tail}) ||
+				requireCommittedOriginSequence(t, executor, origin) != seq+1 || runtime.log.Len() != logLen+1 {
+				t.Fatal("retry did not publish the bounded prefix once")
 			}
 			check(old, false)
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, true); return nil }); err != nil {

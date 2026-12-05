@@ -288,7 +288,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 }
 
 func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time, overPending, exactIncidence bool) (int, error) {
-	publication := stagedPublication{service: s}
+	publication := stagedPublication{service: s, rollbackFreshVertex: !overPending && !s.runtime.ReceiptsEnabled()}
 	defer publication.leave()
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {

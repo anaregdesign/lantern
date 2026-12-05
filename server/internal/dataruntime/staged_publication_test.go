@@ -1661,7 +1661,9 @@ func TestStagedPublicationKeepsOriginalAcrossPhysicalSpaceRefusal(t *testing.T) 
 	}
 
 	failure = errors.New("retain this definitely rejected Original for repair")
-	if err := put("original"); connect.CodeOf(err) != connect.CodeUnavailable || executor.pendingLocalMutation == nil {
+	if err := retainLocalVertexOriginalForTest(t, executor, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "original", Value: &pb.Vertex_String_{String_: "original"},
+	}}); connect.CodeOf(err) != connect.CodeUnavailable || executor.pendingLocalMutation == nil {
 		t.Fatalf("expected an exact Original for repair: %v", err)
 	}
 	original := executor.pendingLocalMutation

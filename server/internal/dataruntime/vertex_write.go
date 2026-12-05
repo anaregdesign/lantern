@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
@@ -484,6 +485,10 @@ func (s *Executor) beginLocalVertexPublication(ctx context.Context, graph *graph
 	publication := &stagedPublication{service: s}
 	sparse := s.sparseReceiptVertexGraph()
 	if sparse == nil {
+		// Read the serving certificate before the GraphCache transaction owns
+		// the cache lock. The publication gate keeps this cut stable.
+		publication.rollbackFreshVertex = graph != nil && s.publicationFaultCount == 0 &&
+			!s.runtime.ReceiptsEnabled() && s.namespaceFormat == keyspace.Version && graph.UsesSettledUnprojectedEdgeHeaders()
 		return publication, nil
 	}
 	if graph != sparse || s.cleanStoredGraphLocked() != sparse {
@@ -791,6 +796,9 @@ func (s *Executor) publishStagedLocalVertexWALLocked(
 		}
 		if writer.search.required && !writer.search.approved {
 			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("local Vertex publication before Search admission: %w", err))
+		}
+		if publication.rollbackFreshVertex {
+			return publicationRPCError(err, disposition)
 		}
 		// Match graph-first semantics after admission. A definite write
 		// failure leaves the graph-applied candidate for append-only repair.

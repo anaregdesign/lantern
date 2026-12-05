@@ -40,6 +40,7 @@ type stagedPublication struct {
 	peerFloor     hlc.Timestamp
 
 	requireExactVertexRepair bool
+	rollbackFreshVertex      bool
 }
 
 // Peer apply already owns replicationCutMu across its contiguous drain.

@@ -26,6 +26,41 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// retainLocalVertexOriginalForTest uses the graph-first staged handoff still
+// supported by the embedded runtime. The caller supplies the WAL refusal.
+// This lets recovery tests start with a real applied Original on their native
+// fixture while exercising normal serving entry points for all later writes.
+func retainLocalVertexOriginalForTest(t testing.TB, executor *Executor, request *pb.PutVertexRequest) error {
+	t.Helper()
+	vertex := proto.Clone(request.GetVertex()).(*pb.Vertex)
+	if executor.namespaceFormat == keyspace.Version {
+		key, err := keyspace.LogicalKey(vertex.GetKey()).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vertex.Key = string(key)
+	}
+	expiration, err := checkedVertexExpiration(vertex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := executor.lockPublicationGate("local_put", false)
+	defer gate.Unlock()
+	executor.inheritGraphReadCutLocked()
+	if err := executor.prepareLocalMutationLocked(); err != nil {
+		return err
+	}
+	graph := executor.stagedLocalVertexGraphLocked()
+	if graph == nil {
+		t.Fatal("retained Vertex Put requires an exact native graph writer")
+	}
+	publication := &stagedPublication{service: executor}
+	defer publication.leave()
+	items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: vertex.GetKey(), Value: vertex, Expiration: expiration}}
+	_, err = executor.putStagedLocalVerticesLocked(t.Context(), graph, items, executor.clock.Now(), request.GetIfAbsent(), nil, publication)
+	return err
+}
+
 func requireTarpPeerOriginFrontier(t *testing.T, runtime *ServingRuntime) []*pb.OriginState {
 	t.Helper()
 	status, err := runtime.Replication().PeerStatus(t.Context(), &pb.PeerStatusRequest{
