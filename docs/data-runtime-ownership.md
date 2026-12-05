@@ -97,6 +97,15 @@ peer Add shares the queue-owned original Edge, Contribution IDs and Receipt
 data with its receiver decision. The receiver retains its own accepted
 positions and detaches outward wire messages.
 
+A disjoint ordinary Add can also revive an expired endpoint for a selected
+Edge. It retains a compact predecessor consisting of the selected Vertex
+header, causal floors and payload identity. Count one maximum encoded Vertex
+row in the process budget for the exclusive writer's raw verification.
+GraphStore checks the indexed attachment size before loading it, and the
+operation retains only the checked identity across publication or repair.
+The revived Vertex remains part of that Original if an independent
+Contribution Delete retires its accepted Sources first.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first
@@ -136,6 +145,11 @@ row buffers bound its row workspace, and only actual frontier advances retain
 undo state. The serving origin tracker stages those advances before selector
 publication and releases them in the Log boundary callback. A refused selector
 restores the tracker to its prior values. Old readers retain their original pin.
+When Search is enabled, native GraphOnly and Receipt Snapshot selection
+includes an empty Graph Search journal anchored to the same receiver-local
+relay digest. The derived Search index can rebuild separately. Reopening the
+selected cut can verify the existing journal without advancing the Graph
+revision.
 
 `PeerStatus` and healthy replication and CDC cursors read Tarp Origin rows
 from a pinned publication cut. The acknowledged tip, count and proof root
