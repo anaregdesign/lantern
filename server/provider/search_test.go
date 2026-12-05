@@ -293,11 +293,27 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	if out, err := run(8 << 20); err != nil || len(out) != 1 || out[0].ID != key {
 		t.Fatalf("legal maximum-width JSON did not retain its phrase hit: %v, %v", out, err)
 	}
+	if err := search.BuildDiskBaseWithWorkspace(ctx, db, 2, source, changes, analyzer, nil, opts...); err != nil {
+		t.Fatalf("rebuilding a base with a legal maximum-width JSON document: %v", err)
+	}
+	rebuilt, err := search.OpenDiskIndex(ctx, db, 2, source, analyzer, nil, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits, _, err := rebuilt.SearchPrefixAtWithChanges(ctx, "alpha beta", "", 1, nil, search.MatchOptions{}, true,
+		search.Budget{}, source.Watermark, nil)
+	if err != nil || len(hits) != 1 || hits[0].ID != key {
+		t.Fatalf("rebuilt maximum-width JSON lost its phrase hit: %v, %v", hits, err)
+	}
 	doc = vertexSearchDocument(key, &v1.Vertex{Value: &v1.Vertex_String_{String_: text + " "}})
 	out, err := run(64 << 10)
 	var analysisLimit *search.AnalysisLimitError
 	if out != nil || !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
 		t.Fatalf("oversized JSON became a workspace failure: %v, %v", out, err)
+	}
+	err = search.BuildDiskBaseWithWorkspace(ctx, db, 3, source, changes, analyzer, nil, opts...)
+	if !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
+		t.Fatalf("rebuilding oversized JSON changed the analysis limit: %v", err)
 	}
 }
 

@@ -13,10 +13,15 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/search/internal/analysis"
 	"github.com/anaregdesign/tarp"
 )
 
-const diskBuildBatchBytes = 4 << 20
+const (
+	diskBuildBatchBytes   = 4 << 20
+	diskBuildBatchCopies  = 3
+	diskBuildBatchOpBytes = 128
+)
 
 // Base zero is outside the build and enumeration domain.
 var diskRetiredBaseFloorKey = diskKey(0, diskMarker)
@@ -38,11 +43,39 @@ func mustDiskOrderedCodec[T any]() tarp.Codec[T] {
 }
 
 type diskBuildBatch struct {
-	db      *tarp.DB
-	batch   tarp.WriteBatch
-	sizer   tarp.WriteBatchSizer
-	bytes   int
-	records uint64
+	db               *tarp.DB
+	batch            tarp.WriteBatch
+	sizer            tarp.WriteBatchSizer
+	bytes            int
+	records          uint64
+	preparedBytes    uint64
+	reserveWorkspace func(uint64) error
+}
+
+func (b *diskBuildBatch) admitWorkspace(preparation uint64, bytes, entries int) error {
+	if b.reserveWorkspace == nil {
+		return nil
+	}
+	// Charge the queued payload and allowance for copies, entry metadata
+	// and backing growth. This does not account for Tarp's internal Apply.
+	ops := uint64(entries) * diskBuildBatchOpBytes
+	if uint64(bytes) > (math.MaxUint64-ops)/diskBuildBatchCopies {
+		return ErrPreparationScratch
+	}
+	staged := uint64(bytes)*diskBuildBatchCopies + ops
+	if preparation > math.MaxUint64-staged {
+		return ErrPreparationScratch
+	}
+	return b.reserveWorkspace(staged + preparation)
+}
+
+func (b *diskBuildBatch) admitPreparation(bytes uint64) error {
+	return b.admitWorkspace(bytes, b.bytes, b.batch.Len())
+}
+
+func (b *diskBuildBatch) retainPreparation(bytes uint64) error {
+	b.preparedBytes = bytes
+	return b.admitPreparation(bytes)
 }
 
 func (b *diskBuildBatch) put(ctx context.Context, key, value []byte, final bool) error {
@@ -84,6 +117,9 @@ func (b *diskBuildBatch) reserve(ctx context.Context, key, value []byte) error {
 	if err != nil {
 		return err
 	}
+	if err := b.admitWorkspace(b.preparedBytes, b.bytes+size, b.batch.Len()+1); err != nil {
+		return err
+	}
 	b.bytes += size
 	b.sizer = next
 	return nil
@@ -96,20 +132,72 @@ func (b *diskBuildBatch) flush() error {
 	if err := b.db.Apply(&b.batch); err != nil {
 		return err
 	}
-	b.batch.Reset()
 	b.sizer = b.db.WriteBatchSizer()
 	b.bytes = 0
-	return nil
+	if b.reserveWorkspace == nil {
+		b.batch.Reset()
+		return nil
+	}
+	// Reset alone retains the arena and operation backing.
+	b.batch = tarp.WriteBatch{}
+	return b.admitPreparation(b.preparedBytes)
 }
 
 // BuildDiskBase builds an immutable base from an admitted, ascending key
 // stream. The caller serializes builders and allocates increasing base IDs. A
 // failed build leaves an unpublished reserved base; it can never be opened.
 func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, opts ...IndexOption) error {
+	return buildDiskBase(ctx, db, base, source, documents, analyzer, nil, false, opts)
+}
+
+// BuildDiskBaseWithWorkspace is the bounded production build path. For a
+// workspace-capable analyzer, reserve admits the total logical bytes of
+// document preparation and queued writes. It is reset before sealing or on
+// failure. Source reads, transient row encoding and Tarp Apply are separate.
+// A nil reserve uses a local ceiling derived from the existing document and
+// batch limits. Custom analyzers without a workspace contract use BuildDiskBase
+// semantics.
+func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, reserve func(uint64) error, opts ...IndexOption) error {
+	return buildDiskBase(ctx, db, base, source, documents, analyzer, reserve, true, opts)
+}
+
+func diskBuildWorkspaceLimit(maxDocumentBytes int) uint64 {
+	// One production projection has at most source bytes + 1 fields. Use
+	// the existing conservative preparation bound as a ceiling, not a
+	// reservation. The batch can be live through any preparation stage.
+	const fixed = uint64(preparationFixedBytes + preparationPerField +
+		diskBuildBatchCopies*diskBuildBatchBytes + diskBuildBatchOpBytes*tarp.MaxWriteBatchEntries)
+	const perByte = preparationPerInputByte + preparationPerField
+	return fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
+}
+
+func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {
 	if db == nil || base == 0 || !validDiskSource(source) || documents == nil || analyzer == nil {
 		return diskInvalid("missing database, source, document stream or Analyzer")
 	}
 	config := diskSearchConfig(analyzer, nil, opts)
+	workspaceAnalyzer, _ := config.analyzer.(analysis.WorkspaceDocumentAnalyzer)
+	if !bounded || workspaceAnalyzer == nil {
+		reserve = nil
+	} else if reserve == nil {
+		limit := diskBuildWorkspaceLimit(config.limits.MaxDocumentBytes)
+		reserve = func(bytes uint64) error {
+			if bytes > limit {
+				return ErrPreparationScratch
+			}
+			return nil
+		}
+	}
+	if reserve != nil {
+		defer func() {
+			if reserve == nil {
+				return
+			}
+			if releaseErr := reserve(0); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}()
+	}
 	retired, err := readDiskRetiredBaseFloor(ctx, db)
 	if err != nil {
 		return err
@@ -132,8 +220,12 @@ func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return err
 	}
 	footer := diskFooter{Layout: diskLayout, Base: base, Source: source, Positions: config.positions}
-	batch := &diskBuildBatch{db: db, sizer: db.WriteBatchSizer()}
-	if err := writeDiskDocuments(ctx, batch, &footer, config, documents); err != nil {
+	batch := &diskBuildBatch{db: db, sizer: db.WriteBatchSizer(), reserveWorkspace: reserve}
+	var workspace *preparationWorkspace
+	if reserve != nil {
+		workspace = &preparationWorkspace{reserve: batch.admitPreparation, analyzer: workspaceAnalyzer}
+	}
+	if err := writeDiskDocuments(ctx, batch, &footer, config, documents, workspace); err != nil {
 		return err
 	}
 	if err := batch.flush(); err != nil {
@@ -153,6 +245,7 @@ func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	if err := batch.flush(); err != nil {
 		return err
 	}
+	reserve = nil // The final flush released the queued writes.
 	footer.Records = batch.records
 	if err := footer.validateCapacity(); err != nil {
 		return err
@@ -174,7 +267,7 @@ func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	return db.Put(diskKey(base, diskFooterRow), value)
 }
 
-func writeDiskDocuments(ctx context.Context, batch *diskBuildBatch, footer *diskFooter, config *analysisConfig, documents iter.Seq2[DiskDocument, error]) error {
+func writeDiskDocuments(ctx context.Context, batch *diskBuildBatch, footer *diskFooter, config *analysisConfig, documents iter.Seq2[DiskDocument, error], workspace *preparationWorkspace) error {
 	var previous string
 	for input, streamErr := range documents {
 		if streamErr != nil {
@@ -190,40 +283,53 @@ func writeDiskDocuments(ctx context.Context, batch *diskBuildBatch, footer *disk
 		if !expirationLiveAt(input.Expiration, footer.Source.Watermark) {
 			continue
 		}
-		prepared, _, err := prepareDocument(config, input.Document)
+		if workspace != nil {
+			*workspace = preparationWorkspace{reserve: workspace.reserve, analyzer: workspace.analyzer}
+		}
+		prepared, _, err := prepareDocumentInWorkspace(config, input.Document, workspace)
 		if err != nil {
 			return err
 		}
-		if prepared.postings == 0 {
-			continue
+		if workspace != nil {
+			if err := batch.retainPreparation(workspace.prepared); err != nil {
+				return err
+			}
 		}
-		if footer.Documents == math.MaxUint64 {
-			return diskInvalid("document ID exhausted")
-		}
-		if int64(prepared.postings) > math.MaxInt64-footer.Capacity.Postings || int64(prepared.positionEntries) > math.MaxInt64-footer.Capacity.Positions {
-			return diskInvalid("posting or position count exhausted")
-		}
-		footer.Documents++
-		footer.LiveDocuments++
-		if !input.Expiration.IsZero() {
-			footer.Deadlines++
-		}
-		footer.Capacity.Postings += int64(prepared.postings)
-		footer.Capacity.Positions += int64(prepared.positionEntries)
-		if err := limitError(LimitLivePostings, footer.Capacity.Postings, config.limits.MaxLivePostings); err != nil {
+		if err := writeDiskDocument(ctx, batch, footer, input, prepared, config.limits); err != nil {
 			return err
 		}
-		if err := limitError(LimitPositionEntries, footer.Capacity.Positions, config.limits.MaxPositionEntries); err != nil {
-			return err
-		}
-		if err := writeDiskDocument(ctx, batch, footer, input, prepared); err != nil {
-			return err
+		if workspace != nil {
+			if err := batch.retainPreparation(0); err != nil {
+				return err
+			}
 		}
 	}
 	return ctx.Err()
 }
 
-func writeDiskDocument(ctx context.Context, batch *diskBuildBatch, footer *diskFooter, input DiskDocument, prepared PreparedDocument) error {
+func writeDiskDocument(ctx context.Context, batch *diskBuildBatch, footer *diskFooter, input DiskDocument, prepared PreparedDocument, limits SearchAnalysisLimits) error {
+	if prepared.postings == 0 {
+		return nil
+	}
+	if footer.Documents == math.MaxUint64 {
+		return diskInvalid("document ID exhausted")
+	}
+	if int64(prepared.postings) > math.MaxInt64-footer.Capacity.Postings || int64(prepared.positionEntries) > math.MaxInt64-footer.Capacity.Positions {
+		return diskInvalid("posting or position count exhausted")
+	}
+	footer.Documents++
+	footer.LiveDocuments++
+	if !input.Expiration.IsZero() {
+		footer.Deadlines++
+	}
+	footer.Capacity.Postings += int64(prepared.postings)
+	footer.Capacity.Positions += int64(prepared.positionEntries)
+	if err := limitError(LimitLivePostings, footer.Capacity.Postings, limits.MaxLivePostings); err != nil {
+		return err
+	}
+	if err := limitError(LimitPositionEntries, footer.Capacity.Positions, limits.MaxPositionEntries); err != nil {
+		return err
+	}
 	base, id := footer.Base, footer.Documents
 	doc := diskDocValue{key: input.Key, version: input.Version, expiration: input.Expiration}
 	for class, data := range prepared.classes {

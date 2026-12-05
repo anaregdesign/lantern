@@ -2,11 +2,100 @@ package search
 
 import (
 	"errors"
+	"fmt"
 	"iter"
 	"testing"
 
 	"github.com/anaregdesign/tarp"
 )
+
+const buildProjectionBytes = 64 << 10
+
+type diskBuildProjectionProbe struct {
+	Text
+	projected *bool
+}
+
+func (d diskBuildProjectionProbe) PreparationSizeHint() (int, int) { return len(d.Text), 1 }
+
+func (d diskBuildProjectionProbe) SearchFields() []DocumentField {
+	*d.projected = true
+	return []DocumentField{{Text: string(d.Text)}}
+}
+
+func (d diskBuildProjectionProbe) SearchFieldsWithWorkspace(reserve func(uint64) error) ([]DocumentField, uint64, error) {
+	if err := reserve(buildProjectionBytes); err != nil {
+		return nil, 0, err
+	}
+	fields := d.SearchFields()
+	return fields, diskSliceBytes(fields), nil
+}
+
+func TestDiskBuildWorkspaceCountsStagedRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{MaxRecordBytes: 4 << 10, TargetSegmentBytes: 8 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	projected := false
+	docs := []DiskDocument{
+		{Key: "rank:a", Document: Text("alpha distant distant beta")},
+		{Key: "rank:b", Document: diskBuildProjectionProbe{Text: "alpha beta", projected: &projected}},
+	}
+	for i := range 128 {
+		docs = append(docs, DiskDocument{Key: fmt.Sprintf("stream:%04d", i), Document: Text("willow beacon lantern")})
+	}
+	refused := errors.New("build workspace exhausted")
+	build := func(id, limit uint64, documents []DiskDocument) error {
+		t.Helper()
+		var held uint64
+		err := BuildDiskBaseWithWorkspace(ctx, db, id, source, diskTestDocuments(documents), analyzer, func(bytes uint64) error {
+			if bytes > limit {
+				return refused
+			}
+			held = bytes
+			return nil
+		}, WithPositions())
+		if held != 0 {
+			t.Fatalf("base %d kept %d bytes after returning: %v", id, held, err)
+		}
+		return err
+	}
+	if err := build(1, buildProjectionBytes, docs[1:2]); err != nil || !projected {
+		t.Fatalf("projection alone should fit: %t/%v", projected, err)
+	}
+	projected = false
+	if err := build(2, buildProjectionBytes, docs); !errors.Is(err, refused) || projected {
+		t.Fatalf("pending rows did not prevent projection before allocation: %t/%v", projected, err)
+	}
+	if _, err := OpenDiskIndex(ctx, db, 2, source, analyzer, nil, WithPositions()); !errors.Is(err, ErrDiskIndex) {
+		t.Fatalf("refused build was sealed: %v", err)
+	}
+	if err := RetireDiskBase(ctx, db, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := build(3, 2*buildProjectionBytes, docs); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 3, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index.footer.LiveDocuments != uint64(len(docs)) {
+		t.Fatalf("streaming rebuild retained %d of %d documents", index.footer.LiveDocuments, len(docs))
+	}
+	for _, step := range []struct {
+		phrase bool
+		count  int
+	}{{false, 2}, {true, 1}} {
+		hits, _, err := index.SearchPrefixAtWithChanges(ctx, "alpha beta", "rank:", 4, nil, MatchOptions{}, step.phrase, Budget{}, source.Watermark, nil)
+		if err != nil || len(hits) != step.count || hits[0].ID != "rank:b" {
+			t.Fatalf("phrase=%t: ranked hits %v, %v", step.phrase, hits, err)
+		}
+	}
+}
 
 func TestDiskBuildSealsOnlyCompleteFreshBases(t *testing.T) {
 	ctx := t.Context()

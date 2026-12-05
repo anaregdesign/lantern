@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,21 @@ import (
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+type refusedSearchBuildDocument struct{ search.Text }
+
+func (d refusedSearchBuildDocument) PreparationSizeHint() (int, int) { return len(d.Text), 1 }
+
+func (d refusedSearchBuildDocument) SearchFields() []search.DocumentField {
+	return []search.DocumentField{{Text: string(d.Text)}}
+}
+
+func (d refusedSearchBuildDocument) SearchFieldsWithWorkspace(reserve func(uint64) error) ([]search.DocumentField, uint64, error) {
+	if err := reserve(math.MaxUint64); err != nil {
+		return nil, 0, err
+	}
+	return d.SearchFields(), 0, nil
+}
 
 func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 	ctx := t.Context()
@@ -52,16 +68,15 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 	if err := runtime.tarp.ensureTarpSearchSource(ctx); err != nil {
 		t.Fatal(err)
 	}
-	readBuildInput := func(t *testing.T) tarpDiskSearchInput {
+	textProjection := func(_ string, vertex *pb.Vertex) search.Document { return search.Text(vertex.GetString_()) }
+	readBuildInput := func(t *testing.T, project func(string, *pb.Vertex) search.Document) tarpDiskSearchInput {
 		t.Helper()
 		view, err := graph.Read()
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = view.Close() })
-		input, err := captureTarpDiskSearchInput(ctx, view, "vertices", "build-release/v1", time.Now(), func(_ string, vertex *pb.Vertex) search.Document {
-			return search.Text(vertex.GetString_())
-		})
+		input, err := captureTarpDiskSearchInput(ctx, view, "vertices", "build-release/v1", time.Now(), project)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,10 +94,10 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 	}
 	analyzer := search.NewScriptAwareAnalyzer()
 	t.Run("before derived verification", func(t *testing.T) {
-		input := readBuildInput(t)
+		input := readBuildInput(t, textProjection)
 		documents := input.buildDocuments(ctx)
 		visited := false
-		err := search.BuildDiskBase(ctx, derived, 1, input.source, func(yield func(search.DiskDocument, error) bool) {
+		err := search.BuildDiskBaseWithWorkspace(ctx, derived, 1, input.source, func(yield func(search.DiskDocument, error) bool) {
 			documents(func(document search.DiskDocument, err error) bool {
 				visited = true
 				if pins := graph.StorageObservation().GraphReadViews; pins != 2 {
@@ -90,10 +105,10 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 				}
 				return yield(document, err)
 			})
-			// BuildDiskBase still has to flush, construct terms, and verify the
+			// The builder still has to flush, construct terms, and verify the
 			// derived base once its document iterator returns to it.
 			requireOnlyOldView(t, input)
-		}, analyzer)
+		}, analyzer, nil)
 		if err != nil || !visited {
 			t.Fatalf("build completed with document visited=%t, err=%v", visited, err)
 		}
@@ -102,7 +117,7 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 		}
 	})
 	t.Run("stopped document iteration", func(t *testing.T) {
-		input := readBuildInput(t)
+		input := readBuildInput(t, textProjection)
 		for _, err := range input.buildDocuments(ctx) {
 			if err != nil {
 				t.Fatal(err)
@@ -112,11 +127,26 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 		requireOnlyOldView(t, input)
 	})
 	t.Run("failure before documents", func(t *testing.T) {
-		input := readBuildInput(t)
+		input := readBuildInput(t, textProjection)
 		if err := input.build(ctx, derived, 1, analyzer); !errors.Is(err, search.ErrDiskIndex) {
 			t.Fatalf("reusing the existing base ID = %v", err)
 		}
 		requireOnlyOldView(t, input)
+	})
+	t.Run("refused document workspace", func(t *testing.T) {
+		input := readBuildInput(t, func(_ string, vertex *pb.Vertex) search.Document {
+			return refusedSearchBuildDocument{Text: search.Text(vertex.GetString_())}
+		})
+		if err := input.build(ctx, derived, 2, analyzer); !errors.Is(err, search.ErrPreparationScratch) {
+			t.Fatalf("oversized preparation = %v, want workspace refusal", err)
+		}
+		requireOnlyOldView(t, input)
+		if id, err := search.NextDiskBase(ctx, derived, 1); err != nil || id != 2 {
+			t.Fatalf("refused candidate lost its reservation: %d/%v", id, err)
+		}
+		if _, err := search.OpenDiskIndex(ctx, derived, 2, input.source, analyzer, nil); !errors.Is(err, search.ErrDiskIndex) {
+			t.Fatalf("refused candidate was sealed: %v", err)
+		}
 	})
 }
 

@@ -92,7 +92,7 @@ func (in tarpDiskSearchInput) build(ctx context.Context, db *tarp.DB, base uint6
 	}
 	// A build can fail before it starts reading documents.
 	defer func() { _ = in.view.Close() }()
-	return search.BuildDiskBase(ctx, db, base, in.source, in.buildDocuments(ctx), analyzer, opts...)
+	return search.BuildDiskBaseWithWorkspace(ctx, db, base, in.source, in.buildDocuments(ctx), analyzer, nil, opts...)
 }
 
 func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.Vertex]) search.DiskDocument {

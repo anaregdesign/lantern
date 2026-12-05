@@ -28,6 +28,12 @@ type WorkspaceFieldedDocument interface {
 
 var ErrPreparationScratch = errors.New("search: preparation scratch budget exhausted or unbounded projection")
 
+const (
+	preparationFixedBytes   = 1024
+	preparationPerInputByte = 2048
+	preparationPerField     = 128
+)
+
 // PrepareWithScratchLimit is the opt-in bounded counterpart of Prepare. It
 // reserves a conservative representation bound before projection or analysis,
 // then uses the same analyzer and prepared-document implementation. Ordinary
@@ -55,15 +61,14 @@ func preparationScratchCharge(doc Document, remaining uint64) (uint64, error) {
 	// expansions. Reserve normalization/projection buffers, token and occurrence
 	// arrays, terms, positions and growth slack together. Counting all sources
 	// at their worst representation deliberately overcounts repeated terms.
-	const fixed, perByte, perField = uint64(1024), uint64(2048), uint64(128)
-	if remaining < fixed || uint64(bytes) > (remaining-fixed)/perByte {
+	if remaining < preparationFixedBytes || uint64(bytes) > (remaining-preparationFixedBytes)/preparationPerInputByte {
 		return 0, ErrPreparationScratch
 	}
-	charge := fixed + uint64(bytes)*perByte
-	if uint64(fields) > (remaining-charge)/perField {
+	charge := preparationFixedBytes + uint64(bytes)*preparationPerInputByte
+	if uint64(fields) > (remaining-charge)/preparationPerField {
 		return 0, ErrPreparationScratch
 	}
-	return charge + uint64(fields)*perField, nil
+	return charge + uint64(fields)*preparationPerField, nil
 }
 
 func preparationSizeHint(doc Document) (bytes, fields int, ok bool) {
