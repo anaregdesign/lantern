@@ -2325,42 +2325,50 @@ func TestSelectedGraphOnlyAddRetainsExpiredSourceReplacement(t *testing.T) {
 					rt.GraphStore().CommittedRevision() != old.Revision {
 					t.Fatalf("original replacement refusal advanced the selected cut: %v", err)
 				}
-				pending := service.pendingLocalMutation
-				if peerMutation != nil {
-					pending = service.pendingMutations[origin][priorSeq+1]
+				var effect *graphAddEffectEnvelope
+				if peerMutation == nil {
+					if service.pendingLocalMutation != nil || service.publicationFaultCount != 0 || rt.graph.ResidentEdgeCount() != 0 {
+						t.Fatal("refused local replacement left an applied owner")
+					}
+					if got, err := api.GetEdge(ctx, ends); err != nil || got.GetEdge().GetWeight() != 4 {
+						t.Fatalf("refused replacement changed the live fold: %v/%v", got, err)
+					}
+					if retry, err := api.AddEdge(ctx, request); err != nil || retry.GetEffectiveWeight() != 11 {
+						t.Fatalf("fresh replacement retry = %v/%v", retry, err)
+					}
+					entries := mustRetainedPayloads(t, rt.log)
+					effect, _ = entries[len(entries)-1].Op.(*graphAddEffectEnvelope)
+				} else {
+					pending := service.pendingMutations[origin][priorSeq+1]
+					if pending == nil || !pending.applied || !pending.faulted {
+						t.Fatalf("peer replacement lost its retained effect: %+v", pending)
+					}
+					effect, _ = pending.walOp.(*graphAddEffectEnvelope)
+					if effect == nil || effect.ownedRows == nil || !effect.ownedRows.RequiresIsolatedStorage() {
+						t.Fatalf("peer replacement lost its scoped Source owner: %+v", effect)
+					}
+					write := rt.tarp.stage
+					rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+						if writer != effect.ownedRows {
+							t.Fatal("repair used a different Source writer")
+						}
+						return write(ctx, gen, snap, batch, keys, writer)
+					}
+					for range 2 {
+						if err := service.ApplyMutation(ctx, peerMutation); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rt.tarp.stage = write
 				}
-				if pending == nil || !pending.applied || !pending.faulted {
-					t.Fatalf("original replacement lost its retained effect: %+v", pending)
-				}
-				effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-				if !ok || effect.ownedRows == nil || !effect.ownedRows.RequiresIsolatedStorage() || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
-					t.Fatalf("original replacement lost its scoped Source owner: %+v", effect)
+				if effect == nil || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+					t.Fatalf("replacement lost its aligned relay effect: %+v", effect)
 				}
 				rawEffect, err := encodeRelayRecord(effect, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
-				replacement := graphstore.Source{Weight: 7, Expiration: request.Edge.Expiration.AsTime(), HLC: hlcFromProto(pending.mutation.GetHlc())}
-				write := rt.tarp.stage
-				rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-					if writer != effect.ownedRows {
-						t.Fatal("repair used a different Source writer")
-					}
-					return write(ctx, gen, snap, batch, keys, writer)
-				}
-				for range 2 {
-					if peerMutation == nil {
-						gate := service.lockPublicationGate("test_local_add_repair", false)
-						err = service.prepareLocalMutationLocked()
-						gate.Unlock()
-					} else {
-						err = service.ApplyMutation(ctx, peerMutation)
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-				rt.tarp.stage = write
+				replacement := graphstore.Source{Weight: 7, Expiration: request.Edge.Expiration.AsTime(), HLC: hlcFromProto(effect.GraphMutation().GetHlc())}
 				checkSelected := func() {
 					t.Helper()
 					if seq := requireCommittedOriginSequence(t, service, origin); seq != priorSeq+1 || service.publicationFaultCount != 0 {
@@ -3465,7 +3473,7 @@ func TestCertifiedReceiptOrdinaryAddUsesExactWALCustody(t *testing.T) {
 	for _, local := range []bool{false, true} {
 		name := "peer with disjoint staged Add"
 		if local {
-			name = "local repair before next request"
+			name = "local definite refusal and a single retry commit"
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
@@ -3497,19 +3505,8 @@ func TestCertifiedReceiptOrdinaryAddUsesExactWALCustody(t *testing.T) {
 				err = svc.ApplyMutation(ctx, operation)
 			}
 			restore()
-			if !errors.Is(err, refusal) || graph.ResidentEdgeCount() != 1 || svc.LocalSeq(rt.NodeID()) != beforeLocal {
+			if !errors.Is(err, refusal) || svc.LocalSeq(rt.NodeID()) != beforeLocal {
 				t.Fatalf("rejected ordinary Add = %v, resident Edges = %d", err, graph.ResidentEdgeCount())
-			}
-			pending := svc.pendingLocalMutation
-			if !local {
-				pending = svc.pendingMutations[peer][1]
-			}
-			if pending == nil || !pending.applied || !pending.faulted {
-				t.Fatalf("rejected ordinary Add lost custody: %+v", pending)
-			}
-			effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-			if !ok || !effect.ownedRows.RequiresIsolatedStorage() || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
-				t.Fatalf("rejected Add did not carry its exact accepted row owner: %+v", pending.walOp)
 			}
 			rows, err := graphstorage.Rows()
 			if err != nil {
@@ -3529,6 +3526,33 @@ func TestCertifiedReceiptOrdinaryAddUsesExactWALCustody(t *testing.T) {
 				}
 			}
 			checkSelected(key, id, 3, false)
+			if local {
+				if svc.pendingLocalMutation != nil || svc.publicationFaultCount != 0 ||
+					graph.ResidentEdgeCount() != 0 || graph.StorageError() != nil {
+					t.Fatal("definite refusal left a local Add to repair")
+				}
+				if current, err := svc.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "a", Head: "b"}); err != nil || current.GetEdge().GetWeight() != 5 {
+					t.Fatalf("refused Add changed the visible fold: %v/%v", current, err)
+				}
+				response, err := svc.Public().AddEdge(ctx, localRequest)
+				if err != nil || response.GetEffectiveWeight() != 8 || svc.LocalSeq(rt.NodeID()) != beforeLocal+1 ||
+					graph.ResidentEdgeCount() != 0 || graph.StorageError() != nil {
+					t.Fatalf("fresh local retry did not publish once: %v/%v", response, err)
+				}
+				checkSelected(key, id, 3, true)
+				if _, found, err := rows.GetSource(old.Snapshot, old.Generation, graphstore.EdgeKey[string](key), graphstore.SourceID{ContribID: id}); err != nil || found {
+					t.Fatalf("old pin observed the retried Source: %t/%v", found, err)
+				}
+				return
+			}
+			pending := svc.pendingMutations[peer][1]
+			if pending == nil || !pending.applied || !pending.faulted || graph.ResidentEdgeCount() != 1 {
+				t.Fatalf("rejected ordinary Add lost custody: %+v", pending)
+			}
+			effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+			if !ok || !effect.ownedRows.RequiresIsolatedStorage() || !slices.Equal(effect.AcceptedIndexes, []uint32{0}) {
+				t.Fatalf("rejected Add did not carry its exact accepted row owner: %+v", pending.walOp)
+			}
 			write := rt.tarp.stage
 			if !local {
 				overlap := hlc.NodeID{0xa2}
@@ -3587,18 +3611,11 @@ func TestCertifiedReceiptOrdinaryAddUsesExactWALCustody(t *testing.T) {
 				}
 				return write(ctx, gen, snap, batch, keys, writer)
 			}
-			if local {
-				repeated, err := svc.Public().AddEdge(ctx, localRequest)
-				if err != nil || repeated.GetEffectiveWeight() != 8 || svc.LocalSeq(rt.NodeID()) != beforeLocal+2 {
-					t.Fatalf("local exact repair and subsequent dedup = %v/%v", repeated, err)
-				}
-			} else {
-				if err := svc.ApplyMutation(ctx, operation); err != nil {
-					t.Fatal(err)
-				}
-				if seq, err := svc.CommittedOriginSequence(ctx, peer); err != nil || seq != 1 {
-					t.Fatalf("repaired Origin = %d/%v", seq, err)
-				}
+			if err := svc.ApplyMutation(ctx, operation); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := svc.CommittedOriginSequence(ctx, peer); err != nil || seq != 1 {
+				t.Fatalf("repaired Origin = %d/%v", seq, err)
 			}
 			rt.tarp.stage = write
 			if !repairObserved || graph.ResidentEdgeCount() != 0 || len(graph.SnapshotVertices()) != 0 || graph.StorageError() != nil {
@@ -3863,20 +3880,11 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				advance := uint64(1)
-				pending := svc.pendingLocalMutation
-				if elapsed {
-					if pending != nil || rt.graph.ResidentEdgeCount() != 0 {
-						t.Fatal("an elapsed existing primary kept an unproved repair owner")
-					}
-				} else {
-					if pending == nil || !pending.walOp.(*graphAddEffectEnvelope).ownedRows.RequiresIsolatedStorage() {
-						t.Fatal("new endpoint lost its original scoped writer")
-					}
-					advance++
+				if svc.pendingLocalMutation != nil || rt.graph.ResidentEdgeCount() != 0 {
+					t.Fatal("definite refusal retained a dormant endpoint revival")
 				}
 				replay, err := svc.Public().AddEdge(ctx, req)
-				if err != nil || replay.GetEffectiveWeight() != weight || svc.LocalSeq(rt.NodeID()) != seq+advance ||
+				if err != nil || replay.GetEffectiveWeight() != weight || svc.LocalSeq(rt.NodeID()) != seq+1 ||
 					rt.graph.ResidentEdgeCount() != 0 || len(rt.graph.SnapshotVertices()) != 0 {
 					t.Fatalf("dormant Add repair/retry = %v/%v, resident Edge count %d", replay, err, rt.graph.ResidentEdgeCount())
 				}
@@ -3895,12 +3903,12 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 					t.Fatalf("reopened permanent endpoint = %v/%v", reply, err)
 				}
 				if reply, err := next.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: "b"}); err != nil ||
-					reply.GetEdge().GetWeight() != weight || next.LocalSeq(reopened.NodeID()) != seq+advance || reopened.graph.ResidentEdgeCount() != 0 {
+					reply.GetEdge().GetWeight() != weight || next.LocalSeq(reopened.NodeID()) != seq+1 || reopened.graph.ResidentEdgeCount() != 0 {
 					t.Fatalf("reopened dormant Edge = %v/%v", reply, err)
 				}
 				if tc.receipt {
 					original, err := next.Public().AddEdge(ctx, req)
-					if err != nil || !proto.Equal(original, replay) || next.LocalSeq(reopened.NodeID()) != seq+advance {
+					if err != nil || !proto.Equal(original, replay) || next.LocalSeq(reopened.NodeID()) != seq+1 {
 						t.Fatalf("reopened Add original = %v/%v, want %v", original, err, replay)
 					}
 				}

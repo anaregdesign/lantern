@@ -91,9 +91,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	return results, s.publishLocalGraphAddLocked(m, results, effects)
 }
 
-// Callers already own the serving cut. A definite WAL rejection leaves the
-// original accepted effect applied for append-only repair. An uncertain
-// publication fences the runtime and must be reconciled from storage.
+// Callers already own the serving cut. A fresh local Add on a clean
+// certified cut is accepted at durable selection. Supported applied
+// recovery paths keep their Original, and uncertain publication fences.
 func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, local bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
@@ -129,7 +129,8 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 			return nil, nil, nil
 		}
 	}
-	receiptTopology := s.runtime.ReceiptsEnabled() && graph.UsesSettledUnprojectedEdgeHeaders()
+	settledHeaders := graph.UsesSettledUnprojectedEdgeHeaders()
+	receiptTopology := s.runtime.ReceiptsEnabled() && settledHeaders
 	s.receiptOriginCutMu.Lock()
 	publication := stagedPublication{service: s, originHeld: true}
 	defer publication.leave()
@@ -203,6 +204,9 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
+	if local && !overPending && settledHeaders {
+		return nil, nil, rpcErr
+	}
 	// Only a definite WAL refusal can transfer an admitted Add to repair.
 	var refused *mutationlog.DefiniteWALAbort
 	if disposition != publicationNotApplied || !errors.As(err, &refused) ||
