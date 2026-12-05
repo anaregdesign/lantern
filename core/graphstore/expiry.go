@@ -41,7 +41,7 @@ func (c ExpiryCursor) Done() bool { return c.family == len(expiryFamilies) }
 func (c ExpiryCursor) Generation() uint64 { return c.generation }
 
 // ExpiryPlan holds at most one chunk of candidate rows found on a read cut.
-// Only ReclaimExpiredChunk may advance the cursor for a plan with candidates.
+// A writer rechecks plans with candidates before advancing the cursor.
 type ExpiryPlan struct {
 	db      *DB
 	start   ExpiryCursor
@@ -118,31 +118,16 @@ type FloorExpiry[K comparable] struct {
 	RetainedEdgeBarrier   hlc.Timestamp
 }
 
-// ReclaimExpired removes expired payloads and tombstones at a fixed recovery
-// instant. The caller owns startup admission after validating the database.
-// Interruption can restart from the beginning because chunks are idempotent.
+// ReclaimExpired removes expired payloads and tombstones at a fixed instant.
+// The caller owns the standalone sweep. An interrupted sweep can restart from
+// the beginning because chunks are idempotent.
 func (r *Rows[K, V]) ReclaimExpired(ctx context.Context, db *DB, now time.Time) error {
 	return r.ReclaimExpiredWithEffects(ctx, db, now, nil)
 }
 
-// ReclaimExpiredWithEffects calls observe with each bounded chunk's effects
-// only after that chunk commits. The caller may apply the effects immediately
-// to an exclusively owned startup projection.
+// ReclaimExpiredWithEffects runs the standalone sweep and reports nonempty
+// effects only after their chunk commits.
 func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now time.Time, observe func(ExpiryEffects[K])) error {
-	return r.ReclaimExpiredWithCheckedEffects(ctx, db, now, nil, observe)
-}
-
-// ReclaimExpiredWithCheckedEffects validates the startup owner's expected Edge
-// effects before each chunk commits and delivers only committed effects.
-func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *DB, now time.Time,
-	check func(ExpiryEffects[K]) error, observe func(ExpiryEffects[K]),
-) error {
-	var checkWriter func(uint64, *tarp.Snapshot, ExpiryEffects[K]) error
-	if check != nil {
-		checkWriter = func(_ uint64, _ *tarp.Snapshot, effects ExpiryEffects[K]) error {
-			return check(effects)
-		}
-	}
 	var cursor ExpiryCursor
 	for !cursor.Done() {
 		plan, err := r.DiscoverExpiryChunk(ctx, db, now, cursor)
@@ -150,7 +135,7 @@ func (r *Rows[K, V]) ReclaimExpiredWithCheckedEffects(ctx context.Context, db *D
 			return err
 		}
 		var effects ExpiryEffects[K]
-		cursor, effects, _, err = r.reclaimExpiredChunk(ctx, db, now, plan, nil, checkWriter, false)
+		cursor, effects, err = r.ReclaimExpiredChunk(ctx, db, now, plan)
 		if err != nil {
 			return err
 		}
