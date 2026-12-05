@@ -174,7 +174,7 @@ func (w *graphSnapshotWatermarks) rows(ctx context.Context) iter.Seq2[snapshotOr
 // attempt's ordered input and keeps a fixed-size read page and proof workspace.
 // The counted input records only cutoffs for already admitted pending Origins.
 func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstore.Generation,
-	watermarks *graphSnapshotWatermarks, pending map[hlc.NodeID]snapshotPendingOrigin,
+	watermarks *graphSnapshotWatermarks, pending map[hlc.NodeID]snapshotPendingOrigin, repairingAccepted bool,
 ) (tarpGraphOriginUnion, error) {
 	union := tarpGraphOriginUnion{pending: pending}
 	view, err := target.PinBase(ctx)
@@ -303,7 +303,7 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	if err != nil {
 		return union, err
 	}
-	union.seal, err = r.sealStagedOrigins(ctx, target, tarpRelayCut{origins: union.count, originProof: union.proof})
+	union.seal, err = r.sealStagedOrigins(ctx, target, tarpRelayCut{origins: union.count, originProof: union.proof}, repairingAccepted)
 	return union, err
 }
 

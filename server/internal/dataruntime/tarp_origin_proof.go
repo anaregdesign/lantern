@@ -10,6 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -313,6 +314,8 @@ type tarpSealedOrigins struct {
 	receipts        bool
 	recovery        *originRecoveryImage
 	reuse           tarpOriginRecoveryReuse
+	volume          *scratch.VolumeBudget
+	overlap         *tarpOriginRecovery
 }
 
 func (s tarpSealedOrigins) matches(target *graphstore.Generation, generation uint64, cut tarpRelayCut) bool {
@@ -321,7 +324,11 @@ func (s tarpSealedOrigins) matches(target *graphstore.Generation, generation uin
 }
 
 func (s *tarpSealedOrigins) closeRecovery() {
-	if s.recovery != nil {
+	if s.overlap != nil {
+		s.overlap.finishSnapshotImage()
+		s.overlap = nil
+		s.recovery = nil
+	} else if s.recovery != nil {
 		_ = s.recovery.close()
 		s.recovery = nil
 	}
@@ -368,8 +375,11 @@ func (s *tarpSealedOrigins) publishRecovery(owner *tarpOriginRecovery, next tarp
 	return old
 }
 
-func (r *tarpRelay) sealStagedOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut) (tarpSealedOrigins, error) {
+func (r *tarpRelay) sealStagedOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut, repairingAccepted bool) (tarpSealedOrigins, error) {
 	verified := tarpSealedOrigins{count: cut.origins, root: cut.originProof, receipts: cut.receipts}
+	if r.requiresOriginRecovery() && !repairingAccepted {
+		verified.volume = r.db.VolumeBudget()
+	}
 	seal, err := target.SealServiceRows(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		if r.requiresOriginRecovery() {
 			prior := r.acknowledgedOrigins.Load()
@@ -395,9 +405,18 @@ func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphsto
 	var builder *originRecoveryImageBuilder
 	var scratchErr error
 	if build {
-		builder, scratchErr = relay.recoveryOrigins.scratch.newBuilder(ctx, active.Database().Directory(), cut.originWitness())
-		if builder != nil {
-			defer builder.close()
+		owner := &relay.recoveryOrigins
+		if s.volume != nil {
+			builder, scratchErr = owner.beginSnapshotImage(ctx, active.Database().Directory(), cut.originWitness(), s.volume)
+			if scratchErr != nil {
+				return fmt.Errorf("admit selected Origin recovery image: %w", originRecoveryReadError(scratchErr))
+			}
+			s.overlap = owner
+		} else {
+			builder, scratchErr = owner.scratch.newBuilder(ctx, active.Database().Directory(), cut.originWitness())
+			if builder != nil {
+				defer builder.close()
+			}
 		}
 	}
 	err := verifyTarpOriginCut(ctx, active.Snapshot, staged.ID(), cut, func(state OriginState) {
