@@ -1364,6 +1364,157 @@ func TestOnlineStorageExpiryResumesAfterDefiniteNoSpace(t *testing.T) {
 	checkVertex(old, true)
 }
 
+func TestOnlineStorageStructuralExpiryResumesAfterDefiniteNoSpace(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	codec := new(expiryRetryKeyCodec)
+	rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(7000, 0).UTC()
+	deadline, nextDeadline := now.Add(time.Minute), now.Add(2*time.Minute)
+	keys := []graphstore.EdgeKey[string]{
+		{Tail: "a", Head: "h"}, {Tail: "a", Head: "z"},
+		{Tail: "b", Head: "h"}, {Tail: "c", Head: "h"},
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{"a", "h", "z"} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		for i, key := range keys {
+			source := graphstore.Source{Weight: 1}
+			if i == 1 {
+				source.Weight = 0
+			}
+			if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, source); err != nil {
+				return err
+			}
+		}
+		return errors.Join(
+			rows.PutVertex(w, gen, "finite", graphstore.Vertex[string]{Expiration: deadline}),
+			rows.PutVertex(w, gen, "later", graphstore.Vertex[string]{Expiration: nextDeadline}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureSourceOrder(ctx, db),
+		rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.applicationClock = func() time.Time { return now }
+	EnableStorageKeyPrefixIndex(graph)
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx),
+		graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("startup did not elect durable Edge topology")
+	}
+	graph.SetGCEdgeBudget(3)
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	assertCut := func(view *graphstore.ReadView, present []bool, finite, later bool) {
+		t.Helper()
+		for i, key := range keys {
+			if !present[i] {
+				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
+					t.Fatalf("Edge %v is still selected: %v", key, err)
+				}
+				continue
+			}
+			want := float32(1)
+			if i == 1 {
+				want = 0
+			}
+			source, found, err := rows.GetSelectedSource(ctx, view, key, graphstore.SourceID{})
+			if err != nil || !found || source.Weight != want {
+				t.Fatalf("Edge %v lost its Source: %+v/%t/%v", key, source, found, err)
+			}
+		}
+		for key, want := range map[string]bool{"finite": finite, "later": later} {
+			if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || found != want {
+				t.Fatalf("Vertex %q = %t/%v, want %t", key, found, err, want)
+			}
+		}
+	}
+	checkSelected := func(present []bool, finite, later bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			assertCut(view, present, finite, later)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = deadline
+	rejected := old.Revision + 2 // The primary Vertex and first structural Edge have committed.
+	maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
+		if db.CommittedRevision() == rejected {
+			codec.encodeErr = &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+			defer func() { codec.encodeErr = nil }()
+		}
+		return commit()
+	}}
+	for attempt := range 2 {
+		if attempt == 1 {
+			now = nextDeadline
+		}
+		if _, _, _, err := graph.reclaimOnlineStorageWithOwner(ctx, maintenance, now); !errors.Is(err, tarp.ErrNoSpace) ||
+			graph.StorageError() != nil || db.CommittedRevision() != rejected {
+			t.Fatalf("structural refusal = %v, fault=%v, revision=%d/%d", err, graph.StorageError(), db.CommittedRevision(), rejected)
+		}
+		checkSelected([]bool{true, false, true, true}, false, true)
+		if !graph.hasPendingOnlineExpiry() || graph.LastGCSweepStats() != (GCSweepStats{}) || graph.GCSweepBacklog() != 2 {
+			t.Fatalf("refusal settled an unfinished sweep: %+v, backlog=%d", graph.LastGCSweepStats(), graph.GCSweepBacklog())
+		}
+	}
+	maintenance.run = func(commit func() error) error { return commit() }
+	if vertices, zero, dangling, err := graph.reclaimOnlineStorageWithOwner(ctx, maintenance, now); err != nil ||
+		vertices != 1 || zero != 1 || dangling != 2 {
+		t.Fatalf("resumed sweep = %d Vertex/%d zero/%d dangling: %v", vertices, zero, dangling, err)
+	}
+	if stats := graph.LastGCSweepStats(); stats.ScannedTails != 3 || stats.ScannedEdges != 4 || stats.BacklogTails != 0 {
+		t.Fatalf("resumed sweep rescanned settled work or skipped a candidate: %+v", stats)
+	}
+	checkSelected([]bool{true, false, false, false}, false, true)
+	if vertices, zero, dangling, err := graph.reclaimOnlineStorageWithOwner(ctx, maintenance, now); err != nil ||
+		vertices != 1 || zero != 0 || dangling != 0 {
+		t.Fatalf("next sweep = %d Vertex/%d zero/%d dangling: %v", vertices, zero, dangling, err)
+	}
+	checkSelected([]bool{true, false, false, false}, false, false)
+	assertCut(old, []bool{true, true, true, true}, true, true)
+}
+
 func TestStoredVertexTombstoneExpiryPreservesColdClockMembership(t *testing.T) {
 	for _, mode := range []string{"serving-online", "serving-standalone", "standalone"} {
 		t.Run(mode, func(t *testing.T) {
@@ -2617,11 +2768,13 @@ func TestOnlineStructuralRetirementPagesLargeDanglingEdges(t *testing.T) {
 		writerEarlier bool
 		retain        bool
 		zero          bool
+		refuse        bool
 	}{
 		{name: "live explicit Sources retire while an endpoint is expired"},
 		{name: "writer time makes the same endpoint live", writerEarlier: true},
 		{name: "retained history keeps live explicit Sources", retain: true},
 		{name: "canceling local Sources retain zero retirement classification", zero: true},
+		{name: "definite refusal preserves the bounded Source proof", refuse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -2704,8 +2857,12 @@ func TestOnlineStructuralRetirementPagesLargeDanglingEdges(t *testing.T) {
 			t.Cleanup(func() { _ = old.Close() })
 			writerTime = deadline
 			writes := 0
+			refused := &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrBusy}
 			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
 				writes++
+				if tc.refuse && writes == 1 {
+					return refused
+				}
 				if tc.writerEarlier {
 					// Keep the revision and all Source lifetimes unchanged.
 					// Only the writer's endpoint sample makes this Edge live.
@@ -2720,8 +2877,17 @@ func TestOnlineStructuralRetirementPagesLargeDanglingEdges(t *testing.T) {
 					t.Fatal("bounded retirement did not finish")
 				}
 				prunedZero, prunedDangling, more, err := graph.reclaimStoredStructuralEdges(ctx, maintenance, deadline, &stats)
+				if tc.refuse && errors.Is(err, refused) {
+					if !more || prunedZero+prunedDangling != 0 || db.CommittedRevision() != old.Revision {
+						t.Fatalf("refused retirement = %d/%d/%t/%v, revision=%d", prunedZero, prunedDangling, more, err, db.CommittedRevision())
+					}
+					continue
+				}
 				if err != nil {
 					t.Fatal(err)
+				}
+				if tc.refuse && writes == 1 {
+					t.Fatal("retry rescanned a previously proved Source scope")
 				}
 				zero, dangling = zero+prunedZero, dangling+prunedDangling
 				if graph.storage.structuralCursor.probe.ready {
@@ -2745,7 +2911,11 @@ func TestOnlineStructuralRetirementPagesLargeDanglingEdges(t *testing.T) {
 					t.Fatalf("endpoint revalidation changed the selected cut: writers=%d pages=%d stats=%+v", writes, paged, stats)
 				}
 			default:
-				if writes != 1 || paged < 3 || db.CommittedRevision() != old.Revision+1 {
+				wantWrites := 1
+				if tc.refuse {
+					wantWrites++
+				}
+				if writes != wantWrites || paged < 3 || db.CommittedRevision() != old.Revision+1 {
 					t.Fatalf("structural retirement = writers=%d pages=%d revision=%d", writes, paged, db.CommittedRevision())
 				}
 				if tc.zero {

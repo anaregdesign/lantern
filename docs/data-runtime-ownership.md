@@ -415,6 +415,11 @@ Settled GraphOnly expiry checks Edge headers, Source identities and incoming
 membership on the writer cut. It applies the verified terminal Edge and
 endpoint changes after the physical commit. The bounded proof also covers
 elapsed Sources awaiting reclamation in an acknowledged C2-retired bucket.
+A definitely refused structural write leaves its candidate due. The next
+maintenance tick resumes from the last safe discovery position at the
+original cutoff, keeping the effects and counts of already committed
+chunks. The writer rechecks the candidate's topology and Sources before
+selection; a clock rollback or generation change invalidates the scan cut.
 
 For queued peer Receipt delivery, the typed envelope owns the original intent
 and the queue keeps its admitted HLC. A definite WAL rejection can retain the

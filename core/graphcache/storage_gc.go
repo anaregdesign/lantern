@@ -459,8 +459,8 @@ func (c *GraphCache[S, T]) finishOnlineStorageSweep(ctx context.Context, mainten
 	zero, dangling, more, err := c.reclaimStoredStructuralEdges(ctx, maintenance, sweep.at, &sweep.stats)
 	sweep.stats.ZeroRemoved += zero
 	sweep.stats.DanglingRemoved += dangling
-	if more {
-		return onlineStorageGCResult{more: true}, err
+	if err != nil || more {
+		return onlineStorageGCResult{more: more}, err
 	}
 	c.mu.Lock()
 	c.shrinkVertexHLCLocked(sweep.vertexHLCBefore)
@@ -503,6 +503,30 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 	budget, retainDangling := c.gcEdgeBudget, c.retainDanglingEdgeHistory
 	c.mu.RUnlock()
 	tail, haveTail := cursor.after.Tail, cursor.hasAfter && stats.ScannedTails > 0
+	advance := func(key graphstore.EdgeKey[S]) {
+		if !haveTail || key.Tail != tail {
+			tail, haveTail = key.Tail, true
+			stats.ScannedTails++
+			cursor.remaining = max(0, cursor.remaining-1)
+		}
+		stats.ScannedEdges++
+		cursor.after, cursor.hasAfter = key, true
+	}
+	saveCursor := func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.gcEdgeBudget == budget {
+			c.storage.structuralCursor = cursor
+			stats.BacklogTails = cursor.remaining
+		}
+	}
+	interrupted := func(err error) (int, int, bool, error) {
+		if c.StorageError() != nil {
+			return zero, dangling, false, err
+		}
+		saveCursor()
+		return zero, dangling, true, err
+	}
 	started := time.Now()
 	visited := 0
 	pageScanned := false
@@ -510,6 +534,7 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 		var pending, paused, budgetReached bool
 		var candidate graphstore.EdgeKey[S]
 		var sourceProof *graphstore.EdgeSourceRetirementCursor[S]
+		before, beforeStats := cursor, *stats
 		err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 			gen, snap := view.Generation, view.Snapshot
 			if gen != cursor.generation {
@@ -559,7 +584,6 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 						proof := probe.cursor
 						sourceProof = &proof
 						candidate, pending = key, true
-						*probe = structuralSourceRetirementProbe[S]{}
 						return nil
 					}
 					if !more {
@@ -579,23 +603,23 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 					paused = true
 					return nil
 				}
-				if !haveTail || entry.Key.Tail != tail {
-					if budget > 0 && stats.ScannedTails >= budget {
-						budgetReached = true
-						return nil
-					}
-					tail, haveTail = entry.Key.Tail, true
-					stats.ScannedTails++
-					cursor.remaining = max(0, cursor.remaining-1)
+				if (!haveTail || entry.Key.Tail != tail) && budget > 0 && stats.ScannedTails >= budget {
+					budgetReached = true
+					return nil
 				}
 				visited++
-				stats.ScannedEdges++
-				cursor.after, cursor.hasAfter = entry.Key, true
 				reason, err := c.storedStructuralReason(ctx, snap, gen, entry, now, retainDangling, maintenance.ownsSettledGraph, nil)
 				if err != nil {
 					return err
 				}
-				if reason == structuralEdgeNeedsProbe || reason == structuralEdgeNeedsDanglingProbe {
+				if reason == structuralEdgeZero || reason == structuralEdgeDangling {
+					// Save progress only up to the unselected writer candidate.
+					candidate, pending = entry.Key, true
+					return nil
+				}
+				advance(entry.Key)
+				switch reason {
+				case structuralEdgeNeedsProbe, structuralEdgeNeedsDanglingProbe:
 					if cursor.probe.active || pageScanned {
 						stats.DeferredStructuralEdges++
 						continue
@@ -617,21 +641,15 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 					}
 					cursor.rotation = structuralSourceRetirementRotation[S]{generation: gen, after: entry.Key, nominated: true}
 					pageScanned = true
-					continue
-				}
-				if reason == structuralEdgeDeferred {
+				case structuralEdgeDeferred:
 					stats.DeferredStructuralEdges++
-					continue
-				}
-				if reason != structuralEdgeLive {
-					candidate, pending = entry.Key, true
-					break
 				}
 			}
 			return nil
 		})
 		if err != nil {
-			return zero, dangling, false, c.onlineStorageError(ctx, err)
+			cursor, *stats = before, beforeStats
+			return interrupted(c.onlineStorageError(ctx, err))
 		}
 		if !pending {
 			// Later small candidates get their normal turn before the
@@ -651,14 +669,10 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 				rotation.nominated = false
 				cursor = storageStructuralCursor[S]{rotation: rotation}
 			}
-			c.mu.Lock()
-			if c.gcEdgeBudget == budget {
-				c.storage.structuralCursor = cursor
-				stats.BacklogTails = cursor.remaining
-			}
-			c.mu.Unlock()
+			saveCursor()
 			return zero, dangling, more, nil
 		}
+		var reason structuralEdgeExpiry
 		err = maintenance.run(func() error {
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -669,19 +683,25 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			if fault := c.StorageError(); fault != nil {
 				return fault
 			}
-			reason, err := c.pruneStoredStructuralEdge(ctx, cursor.generation, candidate, now, maintenance.ownsSettledGraph, sourceProof)
-			switch reason {
-			case structuralEdgeZero:
-				zero++
-			case structuralEdgeDangling:
-				dangling++
-			case structuralEdgeDeferred:
-				stats.DeferredStructuralEdges++
-			}
+			var err error
+			reason, err = c.pruneStoredStructuralEdge(ctx, cursor.generation, candidate, now, maintenance.ownsSettledGraph, sourceProof)
 			return err
 		})
 		if err != nil {
-			return zero, dangling, false, err
+			return interrupted(err)
+		}
+		if sourceProof != nil {
+			cursor.probe = structuralSourceRetirementProbe[S]{}
+		} else {
+			advance(candidate)
+		}
+		switch reason {
+		case structuralEdgeZero:
+			zero++
+		case structuralEdgeDangling:
+			dangling++
+		case structuralEdgeDeferred:
+			stats.DeferredStructuralEdges++
 		}
 	}
 }
