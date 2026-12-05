@@ -209,6 +209,16 @@ and batches of only proved absences. A changed preimage also discards the plan,
 and a failure after selection fences serving until recovery. An older peer Put
 can advance Origin and Relay with no Edge writes.
 
+On a certified namespaced Receipt cut, a fresh ordinary local or peer Put
+can use that writer while an unrelated Add awaits WAL repair. Every retained
+Original must be outside the batch's endpoints. An overlapping peer Put is
+refused before persisting its clock high-water. A definite write refusal
+leaves the prior Add's exact repair evidence and the selected Graph, Origin
+and Relay unchanged; only the immutable peer Put delivery remains queued.
+The repaired Add and successful Put retry can select in either order. This
+does not admit shared-endpoint borrowing or detached Reset recovery for
+Receipt Put.
+
 A certified GraphOnly implicit Put can use the selected Vertex rows and
 settled incidence outside an unrelated detached Reset. The writer rechecks
 those rows and the endpoint degree on its cut. It can create a missing

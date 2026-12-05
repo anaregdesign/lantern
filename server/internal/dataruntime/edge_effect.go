@@ -333,6 +333,15 @@ func (s *Executor) dirtyStoredEdgeGraphLocked() *graphcache.GraphCache[string, *
 	return graph
 }
 
+func (s *Executor) dirtyStoredEdgePutGraphLocked() *graphcache.GraphCache[string, *pb.Vertex] {
+	graph := s.dirtyStoredEdgeGraphLocked()
+	if graph != nil && s.runtime.ReceiptsEnabled() &&
+		(s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()) {
+		return nil
+	}
+	return graph
+}
+
 func (s *Executor) graphFirstEdgeStorage() *graphcache.GraphCache[string, *pb.Vertex] {
 	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
 		return nil
@@ -355,6 +364,15 @@ func (s *Executor) checkReceiptEdgePutCut(m *pb.Mutation) error {
 	switch m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges:
 		if s.receiptUsesDurableEdgeTopology() && s.storedEdgeGraphLocked() == nil {
+			if graph := s.dirtyStoredEdgePutGraphLocked(); graph != nil {
+				_, items, err := replicatedEdgePutItems(m.GetOp())
+				if err != nil {
+					return err
+				}
+				if _, proved := s.disjointEdgePutOwnersLocked(graph, items); proved {
+					return nil
+				}
+			}
 			return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 		}
 	}
@@ -385,12 +403,12 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	graph := s.storedEdgeGraphLocked()
 	disjoint := graph == nil
 	var owners []*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
-	if graph == nil {
-		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	if disjoint {
+		graph = s.dirtyStoredEdgePutGraphLocked()
 		var proved bool
 		owners, proved = s.disjointEdgePutOwnersLocked(graph, items)
 		if !proved {
-			return nil, nil
+			return nil, s.declineDirtyReceiptEdgePutLocked()
 		}
 	}
 	publication := stagedPublication{service: s}
@@ -414,6 +432,9 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 		return nil, writeError(err)
 	}
 	if stage == nil {
+		if disjoint {
+			return nil, s.declineDirtyReceiptEdgePutLocked()
+		}
 		return nil, nil
 	}
 	publication.graph = stage
@@ -444,6 +465,13 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	return response, nil
 }
 
+func (s *Executor) declineDirtyReceiptEdgePutLocked() error {
+	if s.receiptUsesDurableEdgeTopology() {
+		return connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
+	}
+	return nil
+}
+
 func (s *Executor) disjointEdgePutOwnersLocked(graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.EdgeItem[string]) ([]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex], bool) {
 	if graph == nil || len(items) == 0 || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
 		return nil, false
@@ -452,7 +480,7 @@ func (s *Executor) disjointEdgePutOwnersLocked(graph *graphcache.GraphCache[stri
 	if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
 		return nil, true
 	}
-	if s.runtime.namespaceFormat != keyspace.Version {
+	if s.runtime.ReceiptsEnabled() || s.runtime.namespaceFormat != keyspace.Version {
 		return nil, false
 	}
 	return s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
@@ -470,10 +498,10 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
 	if overPending {
-		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+		graph = s.dirtyStoredEdgePutGraphLocked()
 	}
 	if graph == nil {
-		return "", nil
+		return "", s.declineDirtyReceiptEdgePutLocked()
 	}
 	retainAfterRefusal := s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
 	m := pending.mutation
@@ -498,7 +526,7 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 		if owners, proved := s.disjointEdgePutOwnersLocked(graph, items); proved {
 			stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, stamp, false, nil, owners)
 		}
-		if err == nil && stage == nil {
+		if err == nil && stage == nil && !s.runtime.ReceiptsEnabled() {
 			retainAfterRefusal = s.retainOverlappingEdgeResetAfterRefusal(graph)
 			stage, err = graph.BeginStoredPeerEdgePutsOverPending(ctx, items, stamp, s.pendingEffectsPreserveResetEndpointsLocked(items))
 		}
@@ -509,6 +537,9 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 		return "", writeError(err)
 	}
 	if stage == nil {
+		if overPending {
+			return "", s.declineDirtyReceiptEdgePutLocked()
+		}
 		return "", nil
 	}
 	publication.graph = stage

@@ -33,7 +33,8 @@ func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 // BeginStoredDisjointEdgePuts requires every target to be unprojected or
 // have a proved absence on the selected cut. The caller proves pending
 // Originals leave those Edges and endpoint rows unchanged while holding
-// publication. Owners identify any protected headers needed for incidence.
+// publication. Only GraphOnly may borrow protected headers or proceed
+// beside a detached Reset.
 func (c *GraphCache[S, T]) BeginStoredDisjointEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
 	owners []*StoredEdgeAddOwner[S, T],
@@ -56,7 +57,9 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	}
 	durableHeaders := c.usesSettledUnprojectedEdgeHeadersLocked()
 	receipt := store.receiptVertexHeaders && store.topologyRequired && store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
-	if !durableHeaders && !receipt || disjoint && (!durableHeaders || store.receiptVertexHeaders) {
+	canStageDisjoint := durableHeaders && (!store.receiptVertexHeaders ||
+		len(addOwners) == 0 && !store.hasDetachedReset.Load())
+	if !durableHeaders && !receipt || disjoint && !canStageDisjoint {
 		c.mu.Unlock()
 		return nil, nil
 	}
