@@ -19,7 +19,7 @@ import (
 func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, admission *WriteAdmission,
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission, false)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission, false, nil)
 }
 
 // BeginStoredPeerEdgePuts prepares ordered Edge resets under peer replay
@@ -27,21 +27,23 @@ func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, false)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, false, nil)
 }
 
 // BeginStoredDisjointEdgePuts requires every target to be unprojected or
 // have a proved absence on the selected cut. The caller proves pending
-// Originals leave those Edges, endpoint rows and required incidence unchanged
-// while holding publication.
+// Originals leave those Edges and endpoint rows unchanged while holding
+// publication. Owners identify any protected headers needed for incidence.
 func (c *GraphCache[S, T]) BeginStoredDisjointEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
+	owners []*StoredEdgeAddOwner[S, T],
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, local, admission, true)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, local, admission, true, owners)
 }
 
 func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission, disjoint bool,
+	addOwners []*StoredEdgeAddOwner[S, T],
 ) (*EdgeResetTransaction[S, T], error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
 		return nil, nil
@@ -101,7 +103,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 				}
 			}
 		}
-		endpoints, err = c.planStoredEdgePutEndpointsLocked(ctx, view, items, outcomes, now, projectedNew)
+		endpoints, err = c.planStoredEdgePutEndpointsLocked(ctx, view, items, outcomes, now, projectedNew, addOwners)
 		if errors.Is(err, ErrStoredEdgePutEndpointUnproved) {
 			return nil, errors.Join(ctx.Err(), view.Close())
 		}

@@ -361,9 +361,12 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 ) (*pb.PutEdgesResponse, error) {
 	graph := s.storedEdgeGraphLocked()
 	disjoint := graph == nil
+	var owners []*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]
 	if graph == nil {
 		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
-		if !s.canStageDisjointEdgePutsLocked(graph, items) {
+		var proved bool
+		owners, proved = s.disjointEdgePutOwnersLocked(graph, items)
+		if !proved {
 			return nil, nil
 		}
 	}
@@ -380,7 +383,7 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
 	var err error
 	if disjoint {
-		stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, ts, true, admission)
+		stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, ts, true, admission, owners)
 	} else {
 		stage, err = graph.BeginStoredLocalEdgePuts(ctx, items, ts, admission)
 	}
@@ -418,21 +421,18 @@ func (s *Executor) commitLocalStoredEdgePutsLocked(
 	return response, nil
 }
 
-func (s *Executor) canStageDisjointEdgePutsLocked(graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.EdgeItem[string]) bool {
+func (s *Executor) disjointEdgePutOwnersLocked(graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.EdgeItem[string]) ([]*graphcache.StoredEdgeAddOwner[string, *pb.Vertex], bool) {
 	if graph == nil || len(items) == 0 || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
-		return false
+		return nil, false
 	}
 	endpoints := edgeWriteEndpointSet(items)
 	if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
-		return true
+		return nil, true
 	}
 	if s.runtime.namespaceFormat != keyspace.Version {
-		return false
+		return nil, false
 	}
-	// A protected Put only observes Vertex rows. An implicit Put also needs
-	// settled degree, so a shared uncommitted header still needs its owner.
-	owners, proved := s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
-	return proved && len(owners) == 0
+	return s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
 }
 
 func edgeWriteEndpointSet(items []graphcache.EdgeItem[string]) map[string]struct{} {
@@ -472,8 +472,8 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	stamp := hlcFromProto(m.GetHlc())
 	var stage *graphcache.EdgeResetTransaction[string, *pb.Vertex]
 	if overPending {
-		if s.canStageDisjointEdgePutsLocked(graph, items) {
-			stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, stamp, false, nil)
+		if owners, proved := s.disjointEdgePutOwnersLocked(graph, items); proved {
+			stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, stamp, false, nil, owners)
 		}
 		if err == nil && stage == nil {
 			retainAfterRefusal = s.retainOverlappingEdgeResetAfterRefusal(graph)

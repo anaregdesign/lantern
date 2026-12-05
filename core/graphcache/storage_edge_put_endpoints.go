@@ -24,6 +24,7 @@ type storedEdgePutEndpoint[S comparable] struct {
 	key        S
 	before     storedVertexPhysicalRow
 	degree     *graphstore.TopologyDegree
+	borrowed   protectedEdgeHeaderOwners[S]
 	expiration time.Time
 	omitted    bool
 	write      bool
@@ -35,8 +36,23 @@ type storedEdgePutEndpoint[S comparable] struct {
 // the last reset of any Edge sharing that endpoint.
 func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], outcomes []PutOutcome, at time.Time,
-	projectedNew []EdgeKey[S],
+	projectedNew []EdgeKey[S], owners []*StoredEdgeAddOwner[S, T],
 ) (*storedEdgePutEndpoints[S, T], error) {
+	borrowed, err := c.borrowProtectedEdgeWriteIncidenceLocked(view, items, owners)
+	if errors.Is(err, ErrStoredVertexPutPreimage) {
+		return nil, ErrStoredEdgePutEndpointUnproved
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(borrowed) != 0 {
+		if !c.readsCommittedEndpointIncidenceLocked() {
+			return nil, ErrStoredEdgePutEndpointUnproved
+		}
+		incidence := &c.storage.pendingProtectedIncidence
+		incidence.mu.RLock()
+		defer incidence.mu.RUnlock()
+	}
 	plan := &storedEdgePutEndpoints[S, T]{cache: c, store: c.storage, lineage: view.Lineage()}
 	positions := make(map[S]int)
 	observe := func(key S) (*storedEdgePutEndpoint[S], error) {
@@ -48,7 +64,7 @@ func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 				return nil, err
 			}
 		}
-		entry, err := c.readStoredEdgePutEndpointLocked(ctx, view, key, at)
+		entry, err := c.readStoredEdgePutEndpointLocked(ctx, view, key, at, borrowed[key])
 		if err != nil {
 			return nil, err
 		}
@@ -95,7 +111,7 @@ func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 }
 
 func (c *GraphCache[S, T]) readStoredEdgePutEndpointLocked(
-	ctx context.Context, view *graphstore.ReadView, key S, at time.Time,
+	ctx context.Context, view *graphstore.ReadView, key S, at time.Time, borrowed protectedEdgeHeaderOwners[S],
 ) (storedEdgePutEndpoint[S], error) {
 	entry := storedEdgePutEndpoint[S]{key: key}
 	if err := ctx.Err(); err != nil {
@@ -111,7 +127,21 @@ func (c *GraphCache[S, T]) readStoredEdgePutEndpointLocked(
 	before := proof.before
 	entry.omitted = before.present && c.appliedVertexSlotLocked(key).kind == appliedVertexMissing
 	entry.degree = proof.degree
-	if entry.omitted && entry.degree != nil && *entry.degree != (graphstore.TopologyDegree{}) {
+	connected := entry.degree != nil && *entry.degree != (graphstore.TopologyDegree{})
+	if len(borrowed) != 0 {
+		physical, applied, err := c.protectedEdgeWriteEndpointDegreesLocked(ctx, view, key, borrowed, entry.degree)
+		if errors.Is(err, ErrStoredVertexPutPreimage) {
+			return entry, ErrStoredEdgePutEndpointUnproved
+		}
+		if err != nil {
+			return entry, c.onlineStorageError(ctx, err)
+		}
+		// Borrowed headers can qualify a connected omission but do not
+		// belong in the Put's selected degree or its row writer.
+		entry.degree, entry.borrowed = &physical, borrowed
+		connected = applied != (graphstore.TopologyDegree{})
+	}
+	if entry.omitted && connected {
 		if err := c.checkConnectedVertexFloorsOnCutLocked(ctx, view, key); errors.Is(err, ErrStoredVertexPutPreimage) {
 			return entry, ErrStoredEdgePutEndpointUnproved
 		} else if err != nil {
@@ -174,6 +204,18 @@ func (p *storedEdgePutEndpoints[S, T]) storeRows(
 			}
 			if err := p.cache.checkCommittedEndpointAdjacencyLocked(ctx, view, endpoint.key, degree); err != nil {
 				return err
+			}
+			if fresh && len(endpoint.borrowed) != 0 {
+				incidence := &p.store.pendingProtectedIncidence
+				incidence.mu.RLock()
+				_, _, err := p.cache.protectedEdgeWriteEndpointDegreesLocked(ctx, view, endpoint.key, endpoint.borrowed, &degree)
+				incidence.mu.RUnlock()
+				if errors.Is(err, ErrStoredVertexPutPreimage) {
+					return mismatch(err)
+				}
+				if err != nil {
+					return err
+				}
 			}
 		}
 		if endpoint.write {

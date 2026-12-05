@@ -192,36 +192,41 @@ func (c *GraphCache[S, T]) borrowProtectedEdgeWriteIncidenceLocked(view *graphst
 
 // The protected incidence read latch and the graph lock are held. Match the
 // entire incident header index and its exact applied Sources before borrowing
-// any accepted incidence. The committed degree remains independently checked.
-func (c *GraphCache[S, T]) protectedEdgeWriteEndpointDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, expected protectedEdgeHeaderOwners[S]) (graphstore.TopologyDegree, error) {
+// any accepted incidence. A supplied physical degree is already checked on view.
+func (c *GraphCache[S, T]) protectedEdgeWriteEndpointDegreesLocked(ctx context.Context, view *graphstore.ReadView, key S,
+	expected protectedEdgeHeaderOwners[S], checked *graphstore.TopologyDegree,
+) (physical, applied graphstore.TopologyDegree, err error) {
 	store := c.storage
 	indexed := store.pendingProtectedIncidence.byEndpoint[key]
 	if len(indexed) != len(expected) {
-		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+		return physical, applied, ErrStoredVertexPutPreimage
 	}
 	proofs := make([]protectedPendingHeader[S], 0, len(indexed))
 	for edge, owners := range indexed {
 		bucket := c.edges.bucket(edge.Tail, edge.Head)
 		if !maps.Equal(owners, expected[edge]) || bucket == nil || store.hasPendingEdgeFloor(edge) || store.hasContributionEdgeDependencyLocked(edge) {
-			return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+			return physical, applied, ErrStoredVertexPutPreimage
 		}
 		proof, ok := c.captureProtectedPendingHeaderLocked(edge, bucket, owners, true)
 		if !ok {
-			return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
+			return physical, applied, ErrStoredVertexPutPreimage
 		}
 		proofs = append(proofs, proof)
 	}
 	if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, false, true); err != nil {
-		return graphstore.TopologyDegree{}, err
+		return physical, applied, err
 	}
-	physical, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+	if checked != nil {
+		physical = *checked
+	} else if physical, err = c.committedEndpointIncidenceLocked(ctx, view, key); err != nil {
+		return physical, applied, err
+	}
+	settled, err := c.settledEndpointIncidenceLocked(ctx, view, key, physical, false)
 	if err != nil {
-		return graphstore.TopologyDegree{}, err
+		return physical, applied, err
 	}
-	if physical, err = c.settledEndpointIncidenceLocked(ctx, view, key, physical, false); err != nil {
-		return graphstore.TopologyDegree{}, err
-	}
-	return c.protectedEdgeIncidenceOnCut(ctx, view, key, physical, proofs)
+	applied, err = c.protectedEdgeIncidenceOnCut(ctx, view, key, settled, proofs)
+	return physical, applied, err
 }
 
 // An applied Edge adds at most one credit per direction while the selected
