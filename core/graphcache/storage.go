@@ -59,6 +59,9 @@ type AppliedEdgeRemovals[S comparable] struct {
 	floorOwner                *edgeFloorPublication
 	protectedEndpoints        map[S]storedLogicalEndpoint
 	disjointEndpointPreimages map[S]storedVertexPhysicalRow
+	// An ordinary Append still owns these postimages if terminal C2
+	// independently consumes the accepted Sources and Edge header.
+	appendEndpointRevivals EdgeEndpointRevivals[S]
 }
 
 // EdgeWritesWithoutRemovals proves a write leaves Edge removals to other
@@ -163,6 +166,11 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 			return err
 		}
 	}
+	for key := range removals.edge.appendEndpointRevivals {
+		if !vertices[key] {
+			vertices[key] = false
+		}
+	}
 	for key, withFloors := range vertices {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -172,7 +180,13 @@ func (c *GraphCache[S, T]) storeRowsWithRemovalsLocked(ctx context.Context, rows
 		}
 		slot := c.appliedVertexSlotLocked(key)
 		var err error
-		if slot.kind == appliedVertexWarm {
+		if revival, owned := removals.edge.appendEndpointRevivals[key]; owned {
+			if keys.SkipImplicitVertices || withFloors || slot.kind != appliedVertexWarm ||
+				c.vertexHLC[key] != revival.stamp || !slot.expiration.Equal(revival.expiration) {
+				return fmt.Errorf("%w: ordinary Edge Add revival changed before repair", graphstore.ErrInvalidRow)
+			}
+			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Expiration: revival.expiration, HLC: revival.stamp})
+		} else if slot.kind == appliedVertexWarm {
 			err = rows.PutVertex(batch, generation, key, graphstore.Vertex[T]{Value: slot.value, Expiration: slot.expiration, HLC: c.vertexHLC[key]})
 		} else if withFloors && slot.kind == appliedVertexMissing {
 			if removals.ownsVertexRemoval != nil && !removals.ownsVertexRemoval(key) {

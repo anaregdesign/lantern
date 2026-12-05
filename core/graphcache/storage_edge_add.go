@@ -39,8 +39,8 @@ type storedEdgeAppend[S comparable] struct {
 	// Only the first scoped implicit write checks the omitted endpoints.
 	// After acceptance its original Source-only owner needs no Vertex edit.
 	pendingEndpointPreimages map[S]storedLogicalEndpoint
-	// An ordinary mixed Append can create an implicit Vertex only from the
-	// exact absence proved by this first writer and carried into WAL repair.
+	// An ordinary Append carries exact selected Vertex preimages for its
+	// implicit writes through both the first writer and WAL repair.
 	ordinaryRepairEndpoints map[S]storedVertexPhysicalRow
 }
 

@@ -7939,3 +7939,181 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *testing.T) {
+	for _, order := range []string{"first publication", "Original then terminal C2", "terminal C2 then Original"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+				executor := runtime.Executor().WithTombstoneTTL(time.Hour)
+				public := executor.Public()
+				beforeExpiry := time.Now().Add(time.Minute)
+				target, previous, _ := repairProtectedAddsConnectingFiniteTestVertex(t, runtime, executor, &pb.Vertex{
+					Key: "finite", Value: &pb.Vertex_String_{String_: "selected payload"}, Expiration: timestamppb.New(beforeExpiry),
+				})
+				if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "unrelated", Head: "unrelated", Weight: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse staged Add")}
+				otherOrigin, addOrigin := hlc.NodeID{0xc6}, hlc.NodeID{0xc7}
+				otherID, addedID := graphcache.ContribID{0xc6}, graphcache.ContribID{0xc7}
+				other := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: otherOrigin[:], Seq: 1,
+					Hlc: newHLC(runtime.clock.Now().WallNs+1, otherOrigin),
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: "data:unrelated", Head: "data:unrelated", Weight: 2}, ContribId: otherID[:],
+					}}}}
+				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refusal)
+				err := executor.ApplyMutation(ctx, other)
+				restore()
+				if !errors.Is(err, refusal) || executor.provedPeerGraphOwner(otherOrigin) == nil {
+					t.Fatalf("independent Original = %v", err)
+				}
+
+				time.Sleep(time.Until(beforeExpiry))
+				expiry := time.Now().Add(time.Minute)
+				add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1,
+					Hlc: newHLC(runtime.clock.Now().WallNs, addOrigin),
+					Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: target.Tail, Head: target.Head, Weight: 7, Expiration: timestamppb.New(expiry)}, ContribId: addedID[:],
+					}}}}
+				old, err := runtime.GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = old.Close() })
+				rows, err := diskRows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				base, present, err := rows.GetVertex(old.Snapshot, old.Generation, target.Tail)
+				if err != nil || !present || base.Value.GetString_() != "selected payload" || !base.Expiration.Equal(beforeExpiry) {
+					t.Fatalf("selected expired endpoint = %+v/%t/%v", base, present, err)
+				}
+				assertSelected := func(view *graphstore.ReadView, revived, appended, terminal bool) error {
+					t.Helper()
+					vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, target.Tail)
+					if err != nil || !found || vertex.HLC != base.HLC {
+						t.Fatalf("selected endpoint = %+v/%t/%v, initial HLC %v", vertex, found, err, base.HLC)
+					}
+					if revived {
+						if vertex.Value != nil || !vertex.Expiration.Equal(expiry) {
+							t.Fatalf("selected revival = %+v, want implicit endpoint through %v", vertex, expiry)
+						}
+					} else if !proto.Equal(vertex.Value, base.Value) || !vertex.Expiration.Equal(base.Expiration) {
+						t.Fatalf("unselected revival changed the prior endpoint: %+v", vertex)
+					}
+					if terminal {
+						return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, target)
+					}
+					got, found, err := rows.GetSource(view.Snapshot, view.Generation, target, graphstore.SourceID{ContribID: addedID})
+					if err != nil || found != appended || found && (got.Weight != 7 || !got.Expiration.Equal(expiry)) {
+						t.Fatalf("selected appended Source = %+v/%t/%v, want presence %t", got, found, err, appended)
+					}
+					return nil
+				}
+				check := func(revived, appended, terminal bool) {
+					t.Helper()
+					if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+						return assertSelected(view, revived, appended, terminal)
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				resident := runtime.graph.ResidentEdgeCount()
+				if order == "first publication" {
+					writer := runtime.tarp.stage
+					staged := false
+					runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], stage graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+						_, staged = stage.(*graphcache.EdgeAddTransaction[string, *pb.Vertex])
+						return writer(ctx, gen, snap, w, keys, stage)
+					}
+					local := runtime.NodeID()
+					sequence := requireCommittedOriginSequence(t, executor, local)
+					response, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: "finite", Head: "head", Weight: 7, Expiration: timestamppb.New(expiry)}, ContribId: addedID[:],
+					})
+					runtime.tarp.stage = writer
+					if !staged || err != nil || response.GetEffectiveWeight() != 10 ||
+						requireCommittedOriginSequence(t, executor, local) != sequence+1 || executor.pendingLocalMutation != nil {
+						t.Fatalf("first ordinary Add did not stage and select: %t/%v/%v", staged, response, err)
+					}
+					check(true, true, false)
+				} else {
+					restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 10}}, refusal)
+					err := executor.ApplyMutation(ctx, add)
+					restore()
+					if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
+						t.Fatalf("definite Add refusal changed selected authority: %v", err)
+					}
+					check(false, false, false)
+					pending := executor.provedPeerGraphOwner(addOrigin)
+					if pending == nil {
+						t.Fatal("refused Add lost its Original")
+					}
+					effect, ok := pending.walOp.(*graphAddEffectEnvelope)
+					if !ok || effect.ownedRows != nil || !effect.addStorage.Floors.HasWriteScope() || len(effect.addStorage.EndpointRevivals) != 1 {
+						t.Fatal("refused Add lacked independent C2 and Endpoint custody")
+					}
+					original, err := encodeReceiptWALUnion(effect)
+					if err != nil {
+						t.Fatal(err)
+					}
+					repair := func() {
+						t.Helper()
+						tip, _ := runtime.log.LastSeq()
+						if err := executor.ApplyMutation(ctx, add); err != nil || requireCommittedOriginSequence(t, executor, addOrigin) != 1 {
+							t.Fatalf("repair expired Original = %v", err)
+						}
+						if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+							assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, tip+1, original)
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					time.Sleep(time.Until(expiry))
+					c2First := order == "terminal C2 then Original"
+					if !c2First {
+						repair()
+						check(true, true, false)
+					}
+					request := &pb.DeleteEdgeContributionsRequest{Contributions: []*pb.EdgeContributionKey{
+						{Tail: "finite", Head: "head", ContribId: previous.ContribID[:]},
+						{Tail: "finite", Head: "head", ContribId: addedID[:]},
+					}}
+					writer := runtime.tarp.stage
+					var scoped bool
+					runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], stage graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+						if tx, ok := stage.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {
+							scoped = tx.UsesPendingContributionAppend()
+						}
+						return writer(ctx, gen, snap, w, keys, stage)
+					}
+					response, err := public.DeleteEdgeContributions(ctx, request)
+					runtime.tarp.stage = writer
+					if err != nil || c2First != scoped {
+						t.Fatalf("terminal C2 for expired accepted Source = %v/%v, pending overlap used %t", response, err, scoped)
+					}
+					check(!c2First, false, true)
+					if c2First {
+						if requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
+							t.Fatal("terminal C2 selected a separate Original")
+						}
+						repair()
+					}
+					check(true, false, true)
+				}
+				if err := assertSelected(old, false, false, false); err != nil {
+					t.Fatal(err)
+				}
+				if otherSeq, residentAfter := requireCommittedOriginSequence(t, executor, otherOrigin), runtime.graph.ResidentEdgeCount(); otherSeq != 0 || residentAfter != resident || executor.publicationFaultCount != 1 {
+					t.Fatalf("unrelated Origin = %d, resident Edges = %d (before %d), publication faults = %d", otherSeq, residentAfter, resident, executor.publicationFaultCount)
+				}
+				if err := executor.ApplyMutation(ctx, other); err != nil || requireCommittedOriginSequence(t, executor, otherOrigin) != 1 || executor.publicationFaultCount != 0 {
+					t.Fatalf("independent Original repair = %v", err)
+				}
+			})
+		})
+	}
+}

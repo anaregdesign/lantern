@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -131,7 +132,7 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 		if err != nil {
 			return c.storage.fence(err)
 		}
-		if present && !cache.IsLiveAt(meta.Expiration, now) || !present && c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
+		if !present && c.appliedVertexSlotLocked(key).kind != appliedVertexMissing {
 			return nil
 		}
 		before[key] = storedVertexBefore{meta: meta, present: present}
@@ -140,12 +141,16 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 		return err
 	}
 	plan := s.storedAppend
-	if plan == nil || len(plan.buckets) == 0 || len(plan.unprojected) == 0 || plan.writeDormantEndpoints {
+	if plan == nil || len(plan.buckets) == 0 || len(plan.unprojected) == 0 {
 		s.storedAppend = nil
 		return nil
 	}
 	for _, bucket := range plan.buckets {
 		if bucket.create {
+			if plan.writeDormantEndpoints {
+				s.storedAppend = nil
+				return nil
+			}
 			ok, err := s.qualifyOrdinaryMixedAppend(ctx, view, items)
 			if !ok {
 				s.storedAppend = nil
@@ -153,16 +158,50 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 			return err
 		}
 	}
-	for _, key := range endpoints {
-		if !plan.endpoints[key] {
-			s.storedAppend = nil
-			return nil
-		}
-	}
 	if len(plan.buckets) != len(plan.unprojected) {
 		s.storedAppend = nil
+		return nil
 	}
-	return nil
+	ok, err := s.qualifyOrdinaryAppendRevival(ctx, view, endpoints, now)
+	if !ok {
+		s.storedAppend = nil
+	}
+	return err
+}
+
+func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryAppendRevival(ctx context.Context, view *graphstore.ReadView, endpoints []S, at time.Time) (bool, error) {
+	c, plan := s.cache, s.storedAppend
+	for _, key := range endpoints {
+		if plan.endpoints[key] {
+			continue
+		}
+		prior := plan.unprojectedEndpoints[key]
+		if !plan.writeDormantEndpoints || !prior.present || cache.IsLiveAt(prior.meta.Expiration, at) {
+			return false, nil
+		}
+		if c.pendingVertexAbsenceLocked(key) != nil || c.appliedVertexSlotLocked(key).kind == appliedVertexWarm {
+			return false, nil
+		}
+		before, err := c.storage.checkedVertexRow(ctx, view, key)
+		if err != nil {
+			return false, c.storage.fence(err)
+		}
+		if !prior.matches(before.preimage.meta, before.preimage.present) {
+			return false, c.storage.fence(fmt.Errorf("%w: ordinary Edge Add revival lost its selected Vertex preimage", graphstore.ErrInvalidRow))
+		}
+		degree, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+		if err != nil {
+			return false, c.storage.fence(err)
+		}
+		if degree == (graphstore.TopologyDegree{}) {
+			return false, c.storage.fence(fmt.Errorf("%w: ordinary Edge Add revival lacks selected incidence", graphstore.ErrInvalidRow))
+		}
+		if plan.ordinaryRepairEndpoints == nil {
+			plan.ordinaryRepairEndpoints = make(map[S]storedVertexPhysicalRow)
+		}
+		plan.ordinaryRepairEndpoints[key] = before
+	}
+	return true, nil
 }
 
 func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S]) (bool, error) {
@@ -228,6 +267,17 @@ func (tx *EdgeAddTransaction[S, T]) RetainOrdinaryStoredAppend() (EdgeAddStorage
 	owner.lineage = plan.lineage
 	owner.causal = make(map[EdgeKey[S]]appliedEdgeCausalEdit, len(plan.buckets))
 	owner.disjointEndpointPreimages = plan.ordinaryRepairEndpoints
+	if plan.writeDormantEndpoints {
+		owner.appendEndpointRevivals = make(EdgeEndpointRevivals[S], len(stage.vertex.keys))
+		for _, key := range stage.vertex.keys {
+			before, captured := plan.ordinaryRepairEndpoints[key]
+			slot := c.appliedVertexSlotLocked(key)
+			if !captured || slot.kind != appliedVertexWarm || c.vertexHLC[key] != before.preimage.meta.HLC {
+				return EdgeAddStorageEffects[S]{}, fmt.Errorf("%w: ordinary Edge Add revival lost its accepted Vertex slot", graphstore.ErrInvalidRow)
+			}
+			owner.appendEndpointRevivals[key] = endpointRevival{stamp: before.preimage.meta.HLC, expiration: slot.expiration}
+		}
+	}
 	for _, bucket := range plan.buckets {
 		owner.causal[bucket.plan.key] = appliedEdgeCausalEdit{
 			edgeCausalOverlay: edgeCausalOverlay{before: bucket.floorCut},
@@ -242,7 +292,7 @@ func (tx *EdgeAddTransaction[S, T]) RetainOrdinaryStoredAppend() (EdgeAddStorage
 		c.recordAppliedEdgeCausalEditLocked(key, &owner, edit.before.withBucket(edit.projectedBucket))
 	}
 	tx.ordinaryRecovery = false
-	return EdgeAddStorageEffects[S]{Floors: owner}, nil
+	return EdgeAddStorageEffects[S]{Floors: owner, EndpointRevivals: owner.appendEndpointRevivals}, nil
 }
 
 // A cold ordinary journal owns the original Source predecessors. An
