@@ -43,6 +43,14 @@ Reclamation uses fixed row widths to select up to 128 Source pairs before readin
 
 Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
 
+Native Graph Backup and restore verification match each Vertex attachment to
+its ordered header before reading DATA. The header admits the attachment's
+exact indexed width. The physical digest also checks Vertex and scoped Edge
+header widths, fixed Source widths and empty order rows before DATA. Valid
+rows retain the original byte framing, order and selected Source census.
+This does not admit reconstructed keys or account for opaque service rows,
+other Graph families, concurrent pins, or the native copy and reopen work.
+
 ## Derived and transient state
 
 | State | Current owner and bound | Lifetime and remaining work |

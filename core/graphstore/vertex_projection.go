@@ -124,14 +124,6 @@ func matchVertexAttachment(header VertexHeader, data []byte) (Vertex[[]byte], er
 	return Vertex[[]byte]{Value: payload, Expiration: header.Metadata.Expiration, HLC: header.Metadata.HLC}, nil
 }
 
-func matchVertexPair(attachment, header tarp.Entry, prefixBytes int) (Vertex[[]byte], error) {
-	proof, err := matchVertexHeader(attachment.Key, header, prefixBytes)
-	if err != nil {
-		return Vertex[[]byte]{}, err
-	}
-	return matchVertexAttachment(proof, attachment.Value)
-}
-
 func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int) (VertexHeader, error) {
 	if len(attachmentKey) <= prefixBytes || len(header.Key) <= prefixBytes ||
 		!bytes.Equal(attachmentKey[prefixBytes:], header.Key[prefixBytes:]) {
