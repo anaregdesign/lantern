@@ -425,7 +425,7 @@ func (s *snapshotSourceScope) logicalKey(ctx context.Context, snap *tarp.Snapsho
 
 // A staged Source without an Edge cannot prove reuse. A hashing caller
 // still needs the complete staged image.
-var errUnmatchedSnapshotSource = errors.New("Snapshot Source has no selected Edge")
+var errUnmatchedSnapshotSource = errors.New("snapshot Source has no selected Edge")
 
 func snapshotSourceIncarnation(ctx context.Context, snap *tarp.Snapshot, prefix []byte) (uint64, error) {
 	pair, err := rowcodec.EdgeTupleCodec.Decode(prefix)

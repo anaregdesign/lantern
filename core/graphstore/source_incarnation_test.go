@@ -356,13 +356,21 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer snap.Close()
+		defer func() {
+			if err := snap.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		next := db.head
 		if err := next.advance(); err != nil {
 			t.Fatal(err)
 		}
 		plan := newRowUpdate(ctx, old.Generation, db.planDir, &db.rowRunFiles)
-		defer plan.sorter.Close()
+		defer func() {
+			if err := plan.sorter.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		plan.Put(append(ServicePrefix(old.Generation), 100), []byte("replacement"))
 		if err := plan.sorter.Seal(); err != nil {
 			t.Fatal(err)

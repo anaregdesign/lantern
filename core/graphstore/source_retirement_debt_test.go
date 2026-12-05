@@ -110,7 +110,7 @@ func TestSourceRetirementLocatorOwnsInactiveGenerationAcrossReopen(t *testing.T)
 					data := encodeSource(source)
 					batch.Put(primary, data)
 					want.encodedBytes += uint64(len(primary) + len(order) + len(data))
-					if !(trial.missingOrder && ordinal == 1) {
+					if !trial.missingOrder || ordinal != 1 {
 						batch.Put(order, nil)
 					}
 					if trial.extraOrder && ordinal == 1 {
