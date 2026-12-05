@@ -28,7 +28,8 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
-func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T) {
+func startPrivateReplicationAdmissionWire(t *testing.T) (*nativeResumeWireFixture, *dataruntime.ServingRuntime) {
+	t.Helper()
 	peerConfig, _, _ := generatedPeerIdentityFixture(t, 1)
 	peer, closePeer, err := NewPeerIdentityRuntime(peerConfig)
 	if err != nil {
@@ -72,10 +73,17 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 			t.Error(err)
 		}
 	})
-	baseURL := "https://" + peerServer.listener.Addr().String()
 	digest := peer.store.Domain().Digest()
-	domain := hex.EncodeToString(digest[:])
+	return &nativeResumeWireFixture{
+		ctx: ctx, peer: peer, now: peerConfig.Now,
+		url: "https://" + peerServer.listener.Addr().String(), domain: hex.EncodeToString(digest[:]),
+	}, runtime
+}
 
+func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T) {
+	wire, runtime := startPrivateReplicationAdmissionWire(t)
+	ctx := wire.ctx
+	replication := runtime.Replication()
 	for _, major := range []int{1, 2} {
 		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
 			protocols := new(http.Protocols)
@@ -85,21 +93,21 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 				Protocols:             protocols,
 				ExpectContinueTimeout: 5 * time.Second,
 				TLSClientConfig: &tls.Config{
-					MinVersion: tls.VersionTLS13, RootCAs: peer.roots.Clone(),
-					Certificates: []tls.Certificate{peer.certificate}, Time: peerConfig.Now,
+					MinVersion: tls.VersionTLS13, RootCAs: wire.peer.roots.Clone(),
+					Certificates: []tls.Certificate{wire.peer.certificate}, Time: wire.now,
 				},
 			}
 			client := &http.Client{Transport: transport}
 			t.Cleanup(transport.CloseIdleConnections)
 			request := func(ctx context.Context, body io.Reader, authenticated bool) *http.Request {
 				t.Helper()
-				req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+graphv1connect.LanternReplicationServiceSnapshotProcedure, body)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, wire.url+graphv1connect.LanternReplicationServiceSnapshotProcedure, body)
 				if err != nil {
 					t.Fatal(err)
 				}
 				req.Header.Set("Content-Type", "application/connect+proto")
 				if authenticated {
-					req.Header.Set(peerauth.DomainHeader, domain)
+					req.Header.Set(peerauth.DomainHeader, wire.domain)
 				}
 				return req
 			}
@@ -187,9 +195,9 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 			closeStall()
 			// The original direct credit is still held. One successful wire
 			// Snapshot must use the other credit for both decode and export.
-			rpc := graphv1connect.NewLanternReplicationServiceClient(client, baseURL)
+			rpc := graphv1connect.NewLanternReplicationServiceClient(client, wire.url)
 			valid := connect.NewRequest(req)
-			valid.Header().Set(peerauth.DomainHeader, domain)
+			valid.Header().Set(peerauth.DomainHeader, wire.domain)
 			stream, err := rpc.Snapshot(ctx, valid)
 			if err != nil {
 				t.Fatal(err)
@@ -205,6 +213,135 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 			}
 		})
 	}
+}
+
+func TestPrivatePeerStatusAdmissionBoundsDecodeAcrossConnections(t *testing.T) {
+	wire, runtime := startPrivateReplicationAdmissionWire(t)
+	ctx := wire.ctx
+	if _, err := runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "status-origin"}}); err != nil {
+		t.Fatal(err)
+	}
+	newRequest := func(ctx context.Context, body io.Reader) *http.Request {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, wire.url+graphv1connect.LanternReplicationServicePeerStatusProcedure, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/proto")
+		req.Header.Set("Connect-Protocol-Version", "1")
+		req.Header.Set(peerauth.DomainHeader, wire.domain)
+		return req
+	}
+	stall := func() func() {
+		t.Helper()
+		reading := make(chan struct{}, 1)
+		trace := &httptrace.ClientTrace{Got100Continue: func() { reading <- struct{}{} }}
+		requestCtx, cancel := context.WithCancel(ctx)
+		req := newRequest(httptrace.WithClientTrace(requestCtx, trace), nil)
+		req.Header.Set("Expect", "100-continue")
+		req.ContentLength = 1
+		transport := wire.httpClient(t, true).Transport.(*http.Transport)
+		transport.ExpectContinueTimeout = time.Second
+		finished, closeStall := stallPrivateSnapshotRequest(t, transport, req, 2, reading)
+		t.Cleanup(func() {
+			cancel()
+			closeStall()
+		})
+		select {
+		case <-reading:
+		case result := <-finished:
+			if result.result != nil {
+				_ = result.result.Body.Close()
+			}
+			t.Fatalf("signed PeerStatus finished before reading its body: %v", result.err)
+		case <-ctx.Done():
+			t.Fatal("PeerStatus did not start reading the admitted body")
+		}
+		return func() {
+			cancel()
+			closeStall()
+			select {
+			case result := <-finished:
+				if result.result != nil {
+					_ = result.result.Body.Close()
+				}
+			case <-ctx.Done():
+				t.Fatal("canceled PeerStatus request did not return")
+			}
+		}
+	}
+	client := wire.httpClient(t, true)
+	checkWireError := func(req *http.Request, code connect.Code) {
+		t.Helper()
+		response, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		var result struct{ Code string }
+		if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		if response.ProtoMajor != 2 || result.Code != code.String() {
+			t.Fatalf("invalid PeerStatus over %s = %s, want %s", response.Proto, result.Code, code)
+		}
+	}
+	func() {
+		// The decoder must return even while the oversized upload remains open.
+		oversizedCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		body, sender := io.Pipe()
+		defer sender.Close()
+		go func() {
+			_, _ = sender.Write(bytes.Repeat([]byte{'x'}, peerStatusMaxRequestBytes+peerStatusEnvelopeBytes+1))
+		}()
+		checkWireError(newRequest(oversizedCtx, body), connect.CodeResourceExhausted)
+	}()
+	first := stall()
+	second := stall()
+	malformed := func() *http.Request { return newRequest(ctx, bytes.NewReader([]byte{0xff})) }
+	unsigned := malformed()
+	unsigned.Header.Del(peerauth.DomainHeader)
+	checkWireError(unsigned, connect.CodeUnavailable)
+	checkWireError(malformed(), connect.CodeResourceExhausted)
+	first()
+	rpc := graphv1connect.NewLanternReplicationServiceClient(client, wire.url)
+	signedStatus := func(req *pb.PeerStatusRequest) *connect.Request[pb.PeerStatusRequest] {
+		request := connect.NewRequest(req)
+		request.Header().Set(peerauth.DomainHeader, wire.domain)
+		return request
+	}
+	fullRequest := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
+	var full *connect.Response[pb.PeerStatusResponse]
+	for {
+		var err error
+		full, err = rpc.PeerStatus(ctx, signedStatus(fullRequest))
+		if err == nil {
+			break
+		}
+		if connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatal(err)
+		}
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal("PeerStatus did not return the canceled request's slot")
+		}
+	}
+	second()
+	node := runtime.NodeID()
+	if origins := full.Msg.GetOrigins(); len(origins) != 1 || !bytes.Equal(origins[0].GetOrigin(), node[:]) || origins[0].GetLastSeq() != 1 {
+		t.Fatalf("full PeerStatus lost the committed Origin: %v", full.Msg)
+	}
+	grpc := graphv1connect.NewLanternReplicationServiceClient(client, wire.url, connect.WithGRPC())
+	point, err := grpc.PeerStatus(ctx, signedStatus(&pb.PeerStatusRequest{
+		NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true},
+	}))
+	if err != nil || len(point.Msg.GetOrigins()) != 1 || !bytes.Equal(point.Msg.GetOrigins()[0].GetOrigin(), node[:]) ||
+		point.Msg.GetOrigins()[0].GetLastSeq() != 1 {
+		t.Fatalf("point PeerStatus lost the committed Origin: %v, %v", point, err)
+	}
+	checkWireError(malformed(), connect.CodeInvalidArgument)
 }
 
 type stalledSnapshotResponse struct {

@@ -39,10 +39,19 @@ const (
 	// Keep room for the worker and exact Snapshot tail while historical
 	// replay owns its independently admitted pair of queues.
 	peerSubscribeStreamsPerMember = 4
+	// Status carries the namespace and at most one Origin ID.
+	peerStatusMaxRequestBytes = 1 << 10
+	// gRPC and gRPC-Web prepend one byte of flags and a four-byte length.
+	peerStatusEnvelopeBytes = 5
+	// The Pump and AntiEntropy may each observe the peer concurrently.
+	peerStatusRequestsPerMember = 2
 )
 
 func peerReplicationHandler(replication *dataruntime.Replication, maxReadBytes, fixedMembers int, options ...connect.HandlerOption) (string, http.Handler) {
-	maxReadBytes = min(maxReadBytes, peerSubscribeMaxRequestBytes)
+	statusMaxReadBytes := peerStatusMaxRequestBytes
+	if maxReadBytes > 0 {
+		statusMaxReadBytes = min(maxReadBytes, statusMaxReadBytes)
+	}
 	if fixedMembers <= 0 {
 		fixedMembers = peerauth.MaxMembers
 	}
@@ -50,11 +59,18 @@ func peerReplicationHandler(replication *dataruntime.Replication, maxReadBytes, 
 		streamsPerMember: make(map[[16]byte]int), maxStreams: peerSubscribeStreamsPerMember * fixedMembers,
 		maxPerMember: peerSubscribeStreamsPerMember,
 	}
+	statusSlots := &peerStreamCapacity{
+		streamsPerMember: make(map[[16]byte]int), maxStreams: peerStatusRequestsPerMember * fixedMembers,
+		maxPerMember: peerStatusRequestsPerMember,
+	}
 	options = append(slices.Clone(options),
 		connect.WithInterceptors(peerSnapshotAdmission{replication: replication}),
 		connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
-			if spec.Procedure == graphv1connect.LanternReplicationServiceSubscribeProcedure {
-				return []connect.HandlerOption{connect.WithReadMaxBytes(maxReadBytes)}
+			switch spec.Procedure {
+			case graphv1connect.LanternReplicationServiceSubscribeProcedure:
+				return []connect.HandlerOption{connect.WithReadMaxBytes(min(maxReadBytes, peerSubscribeMaxRequestBytes))}
+			case graphv1connect.LanternReplicationServicePeerStatusProcedure:
+				return []connect.HandlerOption{connect.WithReadMaxBytes(statusMaxReadBytes)}
 			}
 			return nil
 		}),
@@ -67,18 +83,28 @@ func peerReplicationHandler(replication *dataruntime.Replication, maxReadBytes, 
 			return
 		}
 		switch request.URL.Path {
-		case graphv1connect.LanternReplicationServiceSubscribeProcedure:
+		case graphv1connect.LanternReplicationServiceSubscribeProcedure, graphv1connect.LanternReplicationServicePeerStatusProcedure:
 			admission, ok := peerauth.AdmissionFromContext(request.Context())
 			if !ok {
-				refusePeerSubscribe(w, request, errorWriter, connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership))
+				refusePeerReplicationBody(w, request, errorWriter, connect.NewError(connect.CodeUnavailable, peerauth.ErrMembership))
 				return
 			}
-			release := subscribeSlots.reserveStream(admission.Member().ID)
+			slots, exhausted := subscribeSlots, "private Subscribe stream capacity exhausted"
+			status := request.URL.Path == graphv1connect.LanternReplicationServicePeerStatusProcedure
+			if status {
+				slots, exhausted = statusSlots, "private PeerStatus request capacity exhausted"
+			}
+			release := slots.reserveStream(admission.Member().ID)
 			if release == nil {
-				refusePeerSubscribe(w, request, errorWriter, connect.NewError(connect.CodeResourceExhausted, errors.New("private Subscribe stream capacity exhausted")))
+				refusePeerReplicationBody(w, request, errorWriter, connect.NewError(connect.CodeResourceExhausted, errors.New(exhausted)))
 				return
 			}
 			defer release()
+			if status {
+				// Connect bounds decode and decompression. Bound its
+				// oversized-message drain as well.
+				request.Body = http.MaxBytesReader(w, request.Body, int64(statusMaxReadBytes)+peerStatusEnvelopeBytes)
+			}
 			handler.ServeHTTP(w, request)
 			return
 		case graphv1connect.LanternReplicationServiceSnapshotProcedure:
@@ -103,7 +129,7 @@ func peerReplicationHandler(replication *dataruntime.Replication, maxReadBytes, 
 	})
 }
 
-func refusePeerSubscribe(w http.ResponseWriter, request *http.Request, writer *connect.ErrorWriter, err error) {
+func refusePeerReplicationBody(w http.ResponseWriter, request *http.Request, writer *connect.ErrorWriter, err error) {
 	if request.ProtoMajor == 1 {
 		w.Header().Set("Connection", "close")
 	}
