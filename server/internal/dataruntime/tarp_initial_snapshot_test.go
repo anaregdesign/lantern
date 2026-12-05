@@ -1225,6 +1225,250 @@ func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
 	checkFloor(reopened)
 }
 
+func TestTarpNamespacedGraphOnlySnapshotPreservesSourceRetirementDebt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		path := t.TempDir()
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pair := graphstore.EdgeKey[string]{Tail: "data:retiring-tail", Head: "data:retiring-head"}
+		if err := openDurableD3SnapshotTestRuntime(t, path, 2).Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := graphstore.OpenExisting(ctx, path, hlc.NodeID{2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed canonical local ordinal Sources, which the native replication
+		// writer no longer creates. They are still supported on reopen. A
+		// finite offset keeps the alternating permanent Sources live as a group
+		// until the real online expiry owner processes it.
+		const permanent = 256
+		now := time.Now()
+		stamp := hlc.Timestamp{WallNs: now.Add(-time.Minute).UnixNano(), NodeID: hlc.NodeID{2}}
+		seedErr := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			if err := errors.Join(
+				rows.PutVertex(writer, gen, pair.Tail, graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: pair.Tail}, HLC: stamp}),
+				rows.PutVertex(writer, gen, pair.Head, graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: pair.Head}, HLC: stamp}),
+				rows.PutEdge(writer, gen, pair, graphstore.Edge{LastOrdinal: permanent + 1, HLC: stamp}),
+			); err != nil {
+				return err
+			}
+			for ordinal := uint64(1); ordinal <= permanent; ordinal++ {
+				weight := float32(1)
+				if ordinal%2 == 0 {
+					weight = -1
+				}
+				if err := rows.ReplaceSource(writer, gen, pair, graphstore.SourceID{Ordinal: ordinal}, nil, &graphstore.Source{
+					Weight: weight, HLC: stamp,
+				}); err != nil {
+					return err
+				}
+			}
+			return rows.ReplaceSource(writer, gen, pair, graphstore.SourceID{Ordinal: permanent + 1}, nil, &graphstore.Source{
+				Weight: 3, HLC: stamp, Expiration: now.Add(time.Minute),
+			})
+		})
+		if err := errors.Join(seedErr, db.Close()); err != nil {
+			t.Fatal(err)
+		}
+
+		receiver := openDurableD3SnapshotTestRuntime(t, path, 2)
+		executor := receiver.Executor()
+		if !receiver.graph.UsesSettledUnprojectedEdgeHeaders() || receiver.graph.EdgeCount() != 1 {
+			t.Fatal("fixture did not start with a certified stored Edge")
+		}
+		old, err := receiver.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+
+		// Use the serving publication gate from Executor. Leave GraphStore's
+		// separate physical reclamation worker stopped until after restart.
+		watchCtx, cancel := context.WithCancel(ctx)
+		finished := make(chan struct{}, 1)
+		receiver.graph.SetGCHooks(nil, func(time.Duration) {
+			select {
+			case finished <- struct{}{}:
+			default:
+			}
+		})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			receiver.graph.Watch(watchCtx, time.Minute)
+		}()
+		stopWatch := sync.OnceFunc(func() {
+			cancel()
+			<-watchDone
+		})
+		defer stopWatch()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Minute):
+			t.Fatal("online Source retirement did not complete")
+		}
+		stopWatch()
+
+		var debtKey, debtValue []byte
+		if err := receiver.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, pair); err != nil {
+				return err
+			}
+			for row, err := range view.Rows().Records(ctx) {
+				if err != nil {
+					return err
+				}
+				// A Graph family-level row added by this retirement is the
+				// debt descriptor. The fixture writes no other new family row.
+				if len(row.Key) != 10 || row.Key[0] != 'G' {
+					continue
+				}
+				if _, err := old.Snapshot.Get(row.Key); errors.Is(err, tarp.ErrNotFound) {
+					if debtKey != nil {
+						return fmt.Errorf("multiple Graph family records were added during retirement")
+					}
+					debtKey, debtValue = bytes.Clone(row.Key), bytes.Clone(row.Value)
+				} else if err != nil {
+					return err
+				}
+			}
+			if len(debtValue) == 0 {
+				return fmt.Errorf("online retirement did not produce durable Source debt")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+		putDonorVertex := func(key string) {
+			t.Helper()
+			if _, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		putDonorVertex("selected")
+		sink := new(snapshotFrameSink)
+		if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		}, sink); err != nil {
+			t.Fatal(err)
+		}
+		scratch, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(scratch, 0700); err != nil {
+			t.Fatal(err)
+		}
+		probe := &initialSnapshotTargetProbe{Executor: executor}
+		installer := replication.NewStoredGraphOnlySnapshotInstaller(executor, receiver.graph, probe,
+			replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+		result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
+		if err != nil || !probe.installed || result.Graph.Vertices != 1 {
+			t.Fatalf("native Snapshot selection = %+v/%v, installed=%t", result, err, probe.installed)
+		}
+		if source, found, err := rows.GetSource(old.Snapshot, old.Generation, pair, graphstore.SourceID{Ordinal: 1}); err != nil || !found || source.Weight != 1 {
+			t.Fatalf("old pin lost its original Source: %+v/%t/%v", source, found, err)
+		}
+		if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:selected"); err != nil || found {
+			t.Fatalf("old pin picked up a Vertex from the new generation: %t/%v", found, err)
+		}
+		checkSelected := func(rt *ServingRuntime, retiredDebt bool) [32]byte {
+			t.Helper()
+			if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.EdgeCount() != 0 {
+				t.Fatal("selected runtime lost sparse graph certification or restored the retired Edge")
+			}
+			var digest [32]byte
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				if view.Generation == old.Generation {
+					return fmt.Errorf("Snapshot did not replace generation %d", old.Generation)
+				}
+				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, pair); err != nil {
+					return err
+				}
+				got, err := view.Snapshot.Get(debtKey)
+				if retiredDebt && (err != nil || !bytes.Equal(got, debtValue)) || !retiredDebt && !errors.Is(err, tarp.ErrNotFound) {
+					return fmt.Errorf("old generation's Source retirement debt (want present %t): %x/%v", retiredDebt, got, err)
+				}
+				digest, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := rt.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "selected"})
+			if err != nil || got.GetVertex().GetString_() != "selected" {
+				t.Fatalf("selected Vertex = %v/%v", got, err)
+			}
+			return digest
+		}
+		checkSelected(receiver, true)
+
+		// Keep one exact relay original after the snapshot fence. Reopen must
+		// distinguish its original bytes from the donor's cutoff-only entry.
+		putDonorVertex("after-snapshot")
+		donorLog := mustRetainedPayloads(t, donor.log)
+		if len(donorLog) != 2 {
+			t.Fatalf("donor relay has %d originals, want 2", len(donorLog))
+		}
+		original, ok := graphMutationFromLog(donorLog[1].Op)
+		if !ok || original.GetSeq() != 2 {
+			t.Fatalf("donor relay successor = %v/%t", original, ok)
+		}
+		if err := executor.ApplyMutation(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		selectedTip, _ := receiver.log.LastSeq()
+		beforeReopen := checkSelected(receiver, true)
+		if err := errors.Join(old.Close(), receiver.Close()); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened := openDurableD3SnapshotTestRuntime(t, path, 2)
+		if got := checkSelected(reopened, true); got != beforeReopen {
+			t.Fatalf("reopen changed the exact selected image and retirement ownership: %x, want %x", got, beforeReopen)
+		}
+		checkRelay := func() {
+			t.Helper()
+			if seq := requireCommittedOriginSequence(t, reopened.Executor(), donor.NodeID()); seq != 2 {
+				t.Fatalf("recovered donor Origin = %d, want 2", seq)
+			}
+			entries := mustRetainedPayloads(t, reopened.log)
+			if len(entries) != 1 || entries[0].Seq != selectedTip {
+				t.Fatalf("recovered relay at selected tip %d = %+v", selectedTip, entries)
+			}
+			got, ok := graphMutationFromLog(entries[0].Op)
+			if !ok || !proto.Equal(got, original) {
+				t.Fatalf("recovered relay changed the original: %v/%t", got, ok)
+			}
+			vertex, err := reopened.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "after-snapshot"})
+			if err != nil || vertex.GetVertex().GetString_() != "after-snapshot" {
+				t.Fatalf("recovered original's Vertex = %v/%v", vertex, err)
+			}
+		}
+		checkRelay()
+		if err := reopened.GraphStore().Reclaim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// StateDigest includes inactive Source rows only while the manifest
+		// owns their debt. Deleting an unowned old generation would leave it
+		// unchanged.
+		if got := checkSelected(reopened, false); got == beforeReopen {
+			t.Fatal("reclaim did not clear manifest-owned retirement debt")
+		}
+		if err := reopened.Executor().ApplyMutation(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		checkRelay()
+	})
+}
+
 func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	ctx := t.Context()
 	donor, receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1), openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
