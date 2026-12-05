@@ -35,6 +35,10 @@ const nativeImage = "image"
 // the parent directory failed. Inspect the returned point ID before retrying.
 var ErrPublicationUncertain = errors.New("backup: recovery point publication is uncertain")
 
+// ErrStagingCleanup marks a failed, unpublished attempt whose staging directory
+// could not be removed. The error also wraps the original and filesystem errors.
+var ErrStagingCleanup = errors.New("backup: cannot remove unpublished staging directory")
+
 var errGraphPointMembers = errors.New("backup: unexpected private backup members")
 
 type graphStoreCut struct {
@@ -252,7 +256,12 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	if err != nil {
 		return stats, err
 	}
-	defer os.RemoveAll(stage)
+	var renamed bool
+	defer func() {
+		if !renamed {
+			err = b.fs.cleanupGraphStage(stage, err)
+		}
+	}()
 	image := filepath.Join(stage, nativeImage)
 	bind := func(gen, rev uint64, s *tarp.Snapshot) error {
 		app, err := dataruntime.ReadTarpBackupWitness(b.graphStore.NodeID(), gen, s, cut.Namespace)
@@ -294,7 +303,7 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	if _, err = renameReceiptBackupExclusive(stage, final); err != nil {
+	if renamed, err = renameReceiptBackupExclusive(stage, final); err != nil {
 		return stats, err
 	}
 	stats.PointID = id
@@ -307,6 +316,13 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	}
 	b.logger.Info("backup: wrote private graph storage recovery point", "source", source, "point", tick, "tick_id", tick, "started_unix_ns", start.UnixNano(), "finished_unix_ns", b.now().UnixNano(), "bytes", size, "cut_sha256", fmt.Sprintf("%x", sha256.Sum256(raw)), "local_seq", cut.Application.LocalSeq, "took", b.now().Sub(start))
 	return stats, nil
+}
+
+func (f receiptBackupFS) cleanupGraphStage(stage string, cause error) error {
+	if err := f.removeStage(stage); err != nil {
+		return errors.Join(cause, fmt.Errorf("%w %q: %w", ErrStagingCleanup, stage, err))
+	}
+	return cause
 }
 
 // RetryRetention applies the current retention policy to existing recovery

@@ -197,8 +197,24 @@ func TestGraphStoreUnlimitedRetentionAdvancesPastHighestCanonicalPoint(t *testin
 }
 
 func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
-	for _, failure := range []string{"stage sync", "publication sync", "prune", "prune sync", "retention cancellation"} {
-		t.Run(failure, func(t *testing.T) {
+	for _, tc := range []struct {
+		failure      string
+		cleanupFails bool
+	}{
+		{failure: "stage sync"},
+		{failure: "stage sync", cleanupFails: true},
+		{failure: "stage cancellation"},
+		{failure: "stage cancellation", cleanupFails: true},
+		{failure: "publication sync"},
+		{failure: "prune"},
+		{failure: "prune sync"},
+		{failure: "retention cancellation"},
+	} {
+		name := tc.failure
+		if tc.cleanupFails {
+			name += " with cleanup failure"
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			cfg := testConfig(t.TempDir())
 			cfg.Retain = 1
@@ -209,21 +225,31 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 			}
 
 			injected := errors.New("injected backup boundary failure")
+			cleanupErr := errors.New("injected staging removal failure")
 			backupCtx, cancelBackup := context.WithCancel(ctx)
 			defer cancelBackup()
 			realFS := b.fs
 			newDirectorySyncs := 0
+			var stage string
 			b.fs.syncPointDir = func(path string) error {
-				if path != cfg.Dir && failure == "stage sync" {
-					return injected
+				if path != cfg.Dir {
+					stage = path
+					switch tc.failure {
+					case "stage sync":
+						return injected
+					case "stage cancellation":
+						err := realFS.syncPointDir(path)
+						cancelBackup()
+						return err
+					}
 				}
 				if path == cfg.Dir {
 					newDirectorySyncs++
-					if (failure == "publication sync" && newDirectorySyncs == 1) ||
-						(failure == "prune sync" && newDirectorySyncs == 2) {
+					if (tc.failure == "publication sync" && newDirectorySyncs == 1) ||
+						(tc.failure == "prune sync" && newDirectorySyncs == 2) {
 						return injected
 					}
-					if failure == "retention cancellation" && newDirectorySyncs == 1 {
+					if tc.failure == "retention cancellation" && newDirectorySyncs == 1 {
 						err := realFS.syncPointDir(path)
 						cancelBackup()
 						return err
@@ -231,7 +257,18 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				}
 				return realFS.syncPointDir(path)
 			}
-			if failure == "prune" {
+			stageRemovals := 0
+			b.fs.removeStage = func(path string) error {
+				stageRemovals++
+				if stage == "" || path != stage || len(b.attempt) != 1 {
+					t.Fatalf("cleanup of %q did not hold the exact stage %q under its attempt guard", path, stage)
+				}
+				if tc.cleanupFails {
+					return cleanupErr
+				}
+				return realFS.removeStage(path)
+			}
+			if tc.failure == "prune" {
 				b.fs.removePoint = func(string) error { return injected }
 			}
 
@@ -241,11 +278,23 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 			if listErr != nil {
 				t.Fatal(listErr)
 			}
-			switch failure {
-			case "stage sync":
-				if !errors.Is(err, injected) || errors.Is(err, ErrPublicationUncertain) ||
+			switch tc.failure {
+			case "stage sync", "stage cancellation":
+				want := injected
+				if tc.failure == "stage cancellation" {
+					want = context.Canceled
+				}
+				if !errors.Is(err, want) || errors.Is(err, ErrPublicationUncertain) ||
+					errors.Is(err, ErrStagingCleanup) != tc.cleanupFails || errors.Is(err, cleanupErr) != tc.cleanupFails ||
 					result != (Stats{}) || len(points) != 1 || points[0].id != old.PointID {
 					t.Fatalf("rejected backup returned %+v, %v, points %+v", result, err, points)
+				}
+				_, statErr := os.Lstat(stage)
+				if stageRemovals != 1 || tc.cleanupFails && statErr != nil || !tc.cleanupFails && !errors.Is(statErr, fs.ErrNotExist) {
+					t.Fatalf("rejected backup stage %q: removal attempts=%d, stat=%v", stage, stageRemovals, statErr)
+				}
+				if _, _, _, err := loadGraphPoint(ctx, filepath.Join(cfg.Dir, points[0].name), cfg.InstanceID, old.PointID, cfg.NamespaceFormat); err != nil {
+					t.Fatalf("rejected backup damaged the prior point: %v", err)
 				}
 				return
 			case "publication sync":
@@ -256,16 +305,19 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 			default:
 				wantPoints := 2
 				wantErr := injected
-				if failure == "prune sync" {
+				if tc.failure == "prune sync" {
 					wantPoints = 1
 				}
-				if failure == "retention cancellation" {
+				if tc.failure == "retention cancellation" {
 					wantErr = context.Canceled
 				}
 				if err != nil || !errors.Is(result.RetentionError, wantErr) || result.Bytes <= 0 ||
 					result.Members != 2 || len(points) != wantPoints {
 					t.Fatalf("published backup returned %+v, %v, points %+v", result, err, points)
 				}
+			}
+			if stageRemovals != 0 || errors.Is(err, ErrStagingCleanup) || errors.Is(result.RetentionError, ErrStagingCleanup) {
+				t.Fatalf("renamed point used staging cleanup: removals=%d, publication=%v, retention=%v", stageRemovals, err, result.RetentionError)
 			}
 			if result.PointID <= old.PointID || points[0].id != result.PointID {
 				t.Fatalf("new recovery point ID missing: %+v, points %+v", result, points)
