@@ -105,6 +105,12 @@ If a foreground commit lands between the two captures, the producer retries
 once with writes held during the native copy. Size the volume for the staged
 copy and the recovery points selected by the retention policy.
 
+Before publishing a private GraphOnly point or restore target, a failed attempt
+removes only its own staging directory. If removal also fails, the error reports
+both the original failure and the cleanup failure. A parent-directory sync
+failure after rename is different: inspect the returned backup point ID or the
+restore target before retrying. The attempt does not remove the renamed data.
+
 One physical backup or retention operation runs at a time. Manual production,
 retention cleanup retries and retention previews can share one waiting slot.
 Canceling a waiting call frees its slot. Further calls can retry after the
