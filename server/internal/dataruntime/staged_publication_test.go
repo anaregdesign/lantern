@@ -2111,7 +2111,7 @@ func testPhysicalENOSPCRetainedPeerOriginal(t *testing.T, volume physicalENOSPCV
 	}
 	// The clean peer path rolls back a definite refusal. An independent
 	// local Original keeps this receiver in its accepted repair lane.
-	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "pending-local"}}); !errors.Is(err, refusal) ||
+	if err := retainLocalVertexOriginalForTest(t, executor, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "pending-local"}}); !errors.Is(err, refusal) ||
 		executor.pendingLocalMutation == nil || executor.publicationFaultCount != 1 {
 		t.Fatalf("fixture did not establish a dirty cut: %v", err)
 	}

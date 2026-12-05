@@ -192,7 +192,7 @@ func TestGraphOnlyDirtyPeerVertexPutRepairsOriginalAcrossTTL(t *testing.T) {
 		}
 		// A prior independent applied owner takes this peer through the
 		// supported graph-first repair path rather than the clean transaction.
-		if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "pending-local"}}); !errors.Is(err, refusal) ||
+		if err := retainLocalVertexOriginalForTest(t, s, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "pending-local"}}); !errors.Is(err, refusal) ||
 			s.pendingLocalMutation == nil || s.publicationFaultCount != 1 {
 			t.Fatalf("fixture did not establish a dirty cut: %v", err)
 		}
