@@ -338,11 +338,12 @@ When the donor proof spills, it reserves the sort-run payload from the exact
 retained window and file allowance on the Graph filesystem. It releases that
 charge when the proof closes. Volume refusal returns `ResourceExhausted` so
 the peer can retry the same committed cursor.
-At the end of the captured relay suffix, a stream with at most one ahead
-Origin releases the upload file and member scratch reservation. It keeps a
-single admitted position when needed to suppress earlier live sequences and
-holds its stream slot through handler exit.
-Requests with several ahead Origins retain their charged upload until closing.
+At the end of the captured relay suffix, the full upload is released. Live
+delivery keeps only positions ahead of the same donor: one inline or several
+in a sealed sparse spool. The sparse spool is admitted against both the
+signed scratch pool and the same Graph volume while the original upload
+still exists. It stays bound to the admitted request; its charge and the
+stream slot are released on handler exit.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
 
