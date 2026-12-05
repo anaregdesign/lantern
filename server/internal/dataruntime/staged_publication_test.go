@@ -172,7 +172,7 @@ func TestNativeStagedEdgeResetReopensAfterInterruptedSelection(t *testing.T) {
 				panic(interrupt)
 			}
 		}
-		retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp)
+		retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp, true)
 		t.Fatalf("interrupted Edge Reset returned %d owners, %v", len(retained), err)
 	}()
 	if !s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.LocalSeq(rt.NodeID()) != 1 {

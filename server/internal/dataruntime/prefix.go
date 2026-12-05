@@ -666,7 +666,7 @@ func (s *Executor) commitStoredEdgePrefixReset(ctx context.Context, graph *graph
 	if err != nil {
 		return 0, err
 	}
-	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts)
+	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true)
 	if err != nil {
 		if len(retained) != 0 {
 			effect.ownedReset = retained
