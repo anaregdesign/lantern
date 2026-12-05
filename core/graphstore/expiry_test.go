@@ -189,6 +189,166 @@ func TestDiscoverExpiryChunkDefersOverBudgetVertexValue(t *testing.T) {
 	}
 }
 
+func TestDiscoverSourceExpiryBoundsRetiredScopes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		scopes     int
+		keyPadding int
+		firstPage  int
+	}{
+		{"rows", expiryChunkRows + 1, 0, expiryChunkRows},
+		{"bytes", 2, expiryChunkBytes / 2, 1},
+		{"wide first scope", 2, expiryChunkBytes, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, node := t.Context(), hlc.NodeID{1}
+			db, err := Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen := db.head.active
+			debts := make([]sourceRetirementDebt, tc.scopes)
+			var batch tarp.WriteBatch
+			var retiredBytes uint64
+			pad := strings.Repeat("x", tc.keyPadding)
+			for i := range debts {
+				debts[i] = sourceRetirementDebt{
+					edge: rowcodec.EdgeTuple{
+						Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: gen, Family: rowcodec.EdgeFamily},
+						Tail:   "a", Head: fmt.Sprintf("%03d%s", i, pad),
+					},
+					incarnation: 1, lastOrdinal: 1, pairs: 1,
+				}
+				stageRetiredSourceFixture(t, &batch, &debts[i], node)
+				retiredBytes += debts[i].encodedBytes
+			}
+			putSourceRetirementFixture(t, &batch, gen, debts...)
+			var deferred tarp.Entry
+			if tc.keyPadding == expiryChunkBytes/2 {
+				// Refuse the second descriptor before touching its invalid DATA.
+				deferred, err = debts[1].descriptor()
+				if err != nil {
+					t.Fatal(err)
+				}
+				batch.Put(deferred.Key, []byte{0})
+			}
+			next := db.head
+			next.sourceRetirement = gen
+			if err := next.advance(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.commit(next, &batch); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Unix(7000, 0).UTC()
+			key := EdgeKey[string]{Tail: "z", Head: "due"}
+			source := Source{Weight: 2, HLC: hlc.Timestamp{WallNs: 3, NodeID: node}, Expiration: at}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				return putResetForTest(rows, w, gen, key, Edge{HLC: source.HLC}, source)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before := db.CommittedRevision()
+			vertices, err := rows.DiscoverExpiryChunk(ctx, db, at, ExpiryCursor{})
+			if err != nil || vertices.Pending() {
+				t.Fatalf("unexpected Vertex expiry: pending %t, %v", vertices.Pending(), err)
+			}
+			start := vertices.Next()
+			first, err := rows.DiscoverExpiryChunk(ctx, db, at, start)
+			if err != nil || first.Pending() || first.ScannedSources() != 0 || first.Next().family != start.family {
+				t.Fatalf("retired-only page reached a selected Source: pending %t, scanned %d, family %d, %v",
+					first.Pending(), first.ScannedSources(), first.Next().family, err)
+			}
+			scope := debts[tc.firstPage-1]
+			prefix, err := rowcodec.SourceScopePrefix(scope.edge, rowcodec.SourceFamily, scope.incarnation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, want := tarp.PrefixRange(prefix)
+			if !bytes.Equal(first.Next().after, want) || db.CommittedRevision() != before {
+				t.Fatal("retired-only page neither resumed after the last admitted scope nor kept the revision")
+			}
+			cursor := first.Next()
+			if deferred.Key != nil {
+				invalid, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+				if !errors.Is(err, ErrInvalidManifest) || !bytes.Equal(invalid.Next().after, cursor.after) ||
+					db.CommittedRevision() != before {
+					t.Fatalf("admitted invalid descriptor changed the cut: %v", err)
+				}
+				var repair tarp.WriteBatch
+				repair.Put(deferred.Key, deferred.Value)
+				next := db.head
+				if err := next.advance(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.commit(next, &repair); err != nil {
+					t.Fatal(err)
+				}
+				before = db.CommittedRevision()
+			}
+			plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+			if tc.keyPadding >= expiryChunkBytes {
+				if err != nil || plan.Pending() || plan.Next().family != start.family {
+					t.Fatalf("second wide scope did not get its own page: %t, family %d, %v", plan.Pending(), plan.Next().family, err)
+				}
+				cursor = plan.Next()
+				plan, err = rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+			}
+			if err != nil || !plan.Pending() || plan.ScannedSources() != 1 ||
+				!bytes.Equal(plan.Next().after, cursor.after) || db.CommittedRevision() != before {
+				t.Fatalf("resumed Source discovery: pending %t, scanned %d, %v", plan.Pending(), plan.ScannedSources(), err)
+			}
+			if err := db.WithReadView(func(pin *ReadView) error {
+				refusal := errors.New("refuse this expiry")
+				retry, effects, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, at, plan, TombstoneWitnesses{},
+					func(uint64, *tarp.Snapshot, ExpiryEffects[string]) error { return refusal })
+				if !errors.Is(err, refusal) || len(effects.Sources) != 0 || !bytes.Equal(retry.after, cursor.after) ||
+					retry.family != start.family || !retry.afterSourceScope || db.CommittedRevision() != before {
+					t.Fatalf("refused expiry advanced: family %d, effects %+v, %v", retry.family, effects.Sources, err)
+				}
+				plan, err = rows.DiscoverExpiryChunk(ctx, db, at, retry)
+				if err != nil || !plan.Pending() {
+					t.Fatalf("refused Source did not stay due: %v", err)
+				}
+				_, effects, err = rows.ReclaimExpiredChunk(ctx, db, at, plan)
+				if err != nil || len(effects.Sources) != 1 ||
+					effects.Sources[0] != (SourceExpiry[string]{Key: key, Source: SourceEntry{Source: source}}) ||
+					db.CommittedRevision() != before+1 {
+					t.Fatalf("resumed expiry affected the wrong rows: %+v, %v", effects.Sources, err)
+				}
+				old, found, err := rows.GetSource(pin.Snapshot, gen, key, SourceID{})
+				if err != nil || !found || !old.Equal(source) {
+					t.Fatalf("old pin lost its Source preimage: %+v, %t, %v", old, found, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				if _, found, err := rows.GetSource(snap, gen, key, SourceID{}); err != nil || found {
+					t.Fatalf("resumed expiry kept the selected Source: %t, %v", found, err)
+				}
+				ledger, err := readSourceRetirementLedger(ctx, snap, db.head)
+				if err != nil || ledger.scopes != uint64(tc.scopes) || ledger.pairs != uint64(tc.scopes) || ledger.encodedBytes != retiredBytes {
+					t.Fatalf("Source expiry changed detached debt: %+v, %v", ledger, err)
+				}
+				return ledger.visitRows(ctx, snap, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestReclaimExpiredChunkSharesStagedVolumeAfterPriorProgress(t *testing.T) {
 	ctx, directory := t.Context(), t.TempDir()
 	node := hlc.NodeID{1}

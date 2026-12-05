@@ -345,7 +345,7 @@ func graphRangeOutsideSourceRetirement(ctx context.Context, snap *tarp.Snapshot,
 			if bytes.Compare(lower, scoped.lower) < 0 && !scan(scanBounds{lower, scoped.lower}) {
 				return
 			}
-			ranges, err := sourcesOutsideRetirement(ctx, snap, ledger, family, scoped)
+			ranges, err := sourcesOutsideRetirement(ctx, snap, ledger, family, scoped, nil)
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return

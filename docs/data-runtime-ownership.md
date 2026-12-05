@@ -471,10 +471,15 @@ selection; a clock rollback or generation change invalidates the scan cut.
 Ordinary expiry discovery admits encoded row keys and values before obtaining
 owned bytes from Tarp. The indexed tombstone scan also admits the projected
 and reconstructed primary keys together; the primary still proves the exact
-deadline. The 128-row, 1 MiB discovery page may take one valid wider record to
-ensure progress. A deferred row does not move the cursor. This bounds the
-scanned row bytes, not cursor and key-decoding workspace, nested Source or
-topology probes, writer preparation, or Tarp's internal read workspace.
+deadline. Source discovery shares its 128-item, 1 MiB page between primary
+rows and checked retirement scopes, charging descriptor keys and records
+before reading their DATA. A verified skip resumes at the inclusive end of
+the detached range without visiting its Sources; a resumed primary key
+still checks the preceding scope. The first progress item may exceed the
+byte limit, including the bounded descriptor lookahead needed to locate it.
+A deferred item does not move the cursor. This accounts for encoded inputs,
+not cursor and key-decoding workspace, nested Edge/Source or topology probes,
+writer preparation, or Tarp's internal read workspace.
 
 For queued peer Receipt delivery, the typed envelope owns the original intent
 and the queue keeps its admitted HLC. A definite WAL rejection can retain the

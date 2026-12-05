@@ -31,9 +31,10 @@ var expiryFamilies = [...]byte{
 // ExpiryCursor resumes an ordered scan. Its zero value starts a pass.
 // A cursor is ephemeral and restarts at the beginning after a generation switch.
 type ExpiryCursor struct {
-	generation uint64
-	family     int
-	after      []byte
+	generation       uint64
+	family           int
+	after            []byte
+	afterSourceScope bool // after is the inclusive upper bound of a checked retired scope.
 }
 
 // Done reports completion of the current pass. Use a zero cursor to start another.
@@ -78,11 +79,12 @@ func (p ExpiryPlan) ScannedSources() int {
 type expiryDiscoveryPage struct {
 	plan      *ExpiryPlan
 	remaining int64
+	visited   int
 }
 
 func (p *expiryDiscoveryPage) admit(width int64) error {
-	// One valid record must make progress even when its encoded key is wide.
-	if p.plan.scanned != 0 && width > p.remaining {
+	// The first row or scope must make progress even with a wide encoded key.
+	if p.visited != 0 && width > p.remaining {
 		return errExpiryPageFull
 	}
 	p.remaining -= width
@@ -119,8 +121,21 @@ func (p *expiryDiscoveryPage) visit(key []byte, row tarp.Entry, due bool) bool {
 		p.plan.rows = append(p.plan.rows, row)
 	}
 	p.plan.next.after = key
+	p.plan.next.afterSourceScope = false
 	p.plan.scanned++
-	return p.plan.scanned >= expiryChunkRows || p.remaining <= 0
+	p.visited++
+	return p.full()
+}
+
+func (p *expiryDiscoveryPage) skipSourceScope(upper []byte) bool {
+	p.plan.next.after = upper
+	p.plan.next.afterSourceScope = true
+	p.visited++
+	return !p.full()
+}
+
+func (p *expiryDiscoveryPage) full() bool {
+	return p.visited >= expiryChunkRows || (p.visited > 0 && p.remaining <= 0)
 }
 
 func expiryDiscoveryError(ctx context.Context, err error) error {
@@ -245,19 +260,24 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	}
 	bounds := prefixBounds(prefix)
 	if cursor.after != nil {
-		bounds = bounds.after(cursor.after, false)
+		if cursor.afterSourceScope {
+			bounds = bounds.intersect(scanBounds{lower: cursor.after})
+		} else {
+			bounds = bounds.after(cursor.after, false)
+		}
 	}
+	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes}
 	ranges := oneSourceRange(bounds)
 	if family == rowcodec.SourceFamily {
-		ranges, err = sourceRanges(ctx, snap, cursor.generation, family, bounds)
+		ranges, err = sourceRangesWithProgress(ctx, snap, cursor.generation, family, bounds,
+			&sourceRangeProgress{resumeAfterScope: cursor.afterSourceScope, admit: page.admit, skip: page.skipSourceScope})
 		if err != nil {
 			return err
 		}
 	}
-	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes}
 	for bounds, err := range ranges {
 		if err != nil {
-			return err
+			return expiryDiscoveryError(ctx, err)
 		}
 		for key, err := range snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
 			return page.admit(int64(width))
@@ -279,8 +299,12 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 			}
 		}
 	}
+	if page.full() {
+		return ctx.Err()
+	}
 	cursor.family++
 	cursor.after = nil
+	cursor.afterSourceScope = false
 	return ctx.Err()
 }
 
