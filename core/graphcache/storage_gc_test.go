@@ -2434,6 +2434,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 		writerEarlier       bool
 		rotateLarge         bool
 		missingOrderedRow   bool
+		wideSources         bool
 	}{
 		{name: "source expiry retires deferred bucket"},
 		{name: "writer rechecks grown bucket", growWriter: true},
@@ -2443,6 +2444,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 		{name: "writer samples its own clock before retiring anonymous Sources", writerEarlier: true},
 		{name: "live oversized anonymous Edge cannot starve later oversized retirement", rotateLarge: true},
 		{name: "missing Source order beyond the first page fences maintenance", missingOrderedRow: true},
+		{name: "wide anonymous Sources yield to smaller buckets", wideSources: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -2464,6 +2466,11 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 			smallLegacy := graphstore.EdgeKey[string]{Tail: "e-small-ordinal", Head: "head"}
 			laterLarge := graphstore.EdgeKey[string]{Tail: "d-ordinal", Head: "head"}
 			const largeCount = 256
+			legacyCount := uint64(largeCount + 1)
+			if tc.wideSources {
+				legacy.Tail += strings.Repeat("\x00", 10<<10)
+				legacyCount = 53
+			}
 			putIdentified := func(gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string], expires time.Time) error {
 				for i := 1; i <= largeCount; i++ {
 					id := graphstore.SourceID{ContribID: [24]byte{byte(i >> 8), byte(i)}}
@@ -2490,7 +2497,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 						key   graphstore.EdgeKey[string]
 						count uint64
 					}
-					buckets := []anonymousBucket{{key: legacy, count: largeCount + 1}, {key: smallLegacy, count: 2}}
+					buckets := []anonymousBucket{{key: legacy, count: legacyCount}, {key: smallLegacy, count: 2}}
 					if tc.rotateLarge {
 						buckets = append(buckets, anonymousBucket{key: laterLarge, count: largeCount + 1})
 					}
@@ -2500,7 +2507,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 						}
 						for i := uint64(1); i <= bucket.count; i++ {
 							source := graphstore.Source{Weight: 2*float32(i%2) - 1}
-							if i > largeCount {
+							if i == bucket.count && bucket.key != smallLegacy {
 								source = graphstore.Source{Weight: 3, Expiration: deadline}
 							}
 							if tc.rotateLarge && bucket.key == legacy && i == 1 {

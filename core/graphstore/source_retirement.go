@@ -16,6 +16,14 @@ import (
 
 const sourceRetirementOrderSuffix = rowcodec.HLCSize + rowcodec.SourceIdentitySize
 
+func sourceRetirementPairBytes(prefixBytes int) int {
+	return 2*prefixBytes + sourceRetirementOrderSuffix + rowcodec.SourceIdentitySize + sourceSize
+}
+
+func sourceRetirementProofLimit(rowBytes int) int {
+	return max(1, min(expiryChunkRows, expiryChunkBytes/rowBytes))
+}
+
 // ErrSourceRetirementPending is a definite admission wait for the retained
 // Source ledger. Retrying after reclamation uses the same operation identity.
 var ErrSourceRetirementPending = errors.New("prior Source retirement still owns the ledger")
@@ -92,7 +100,7 @@ func (r *Rows[K, V]) captureSourceRetirement(ctx context.Context, view *ReadView
 	if err != nil {
 		return nil, EdgeSourceSelection{}, 0, err
 	}
-	pairBytes := 2*uint64(len(prefix)) + 2*rowcodec.SourceIdentitySize + rowcodec.HLCSize + sourceSize
+	pairBytes := uint64(sourceRetirementPairBytes(len(prefix)))
 	if count > math.MaxInt || count > math.MaxUint64/pairBytes {
 		return nil, EdgeSourceSelection{}, 0, fmt.Errorf("%w: Source retirement totals exceed their accounting range", ErrInvalidRow)
 	}
@@ -198,8 +206,10 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 		bounds = bounds.after(append(prefix[:len(prefix):len(prefix)], cursor.after[:suffixBytes]...), false)
 	}
 	var primary []byte
+	rowBytes := len(prefix) + suffixBytes
 	if !cursor.coverage {
 		primary = sourceKeyBuffer(prefix)
+		rowBytes = sourceRetirementPairBytes(len(prefix))
 	}
 	fold := edgeSourceFold{now: cursor.at, live: cursor.live}
 	fold.visit = func(id SourceID, source Source) error {
@@ -210,19 +220,23 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 		fold.addSource(source, id.ContribID != [24]byte{})
 		return nil
 	}
+	scanned, limit := 0, sourceRetirementProofLimit(rowBytes)
 	keys := view.Snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(keyBytes int) error {
+		if scanned == limit {
+			return errExpiryPageFull
+		}
 		if keyBytes != len(prefix)+suffixBytes {
 			return fmt.Errorf("%w: invalid retirement Source key size", ErrInvalidRow)
 		}
 		return nil
 	})
-	scanned := 0
 	for key, err := range keys {
+		if errors.Is(err, errExpiryPageFull) {
+			err := ctx.Err()
+			return false, err == nil, err
+		}
 		if err != nil {
 			return false, false, err
-		}
-		if scanned == expiryChunkRows {
-			return false, true, nil
 		}
 		suffix := key[len(prefix):]
 		if cursor.coverage {
@@ -240,7 +254,7 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 			if !dangling && fold.live.Explicit {
 				return false, false, nil
 			}
-			size := uint64(len(key)) + uint64(len(primary)+rowcodec.SourceIdentitySize+sourceSize)
+			size := uint64(rowBytes)
 			if size > math.MaxUint64-cursor.encodedBytes {
 				return false, false, fmt.Errorf("%w: Source retirement bytes exceed the accounting range", ErrInvalidRow)
 			}
