@@ -178,7 +178,11 @@ func TestDiskBuildSweepFitsTarpBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	const last = 12
 	for base := uint64(1); base <= last; base++ {
 		if err := db.Put(diskKey(base, diskMarker), nil); err != nil {
