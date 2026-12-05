@@ -696,15 +696,19 @@ func TestStagedImplicitEdgePutDoesNotRetainInvalidWALPreimage(t *testing.T) {
 
 func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		peer, dirty, allAbsent bool
+		name                                         string
+		peer, dirty, newEdges, detached, repairFirst bool
 	}{
 		{name: "local"},
 		{name: "peer", peer: true},
 		{name: "local over disjoint Original", dirty: true},
 		{name: "peer over disjoint Original", peer: true, dirty: true},
-		{name: "local new Edges over disjoint Original", dirty: true, allAbsent: true},
-		{name: "peer new Edges over disjoint Original", peer: true, dirty: true, allAbsent: true},
+		{name: "local new Edges over disjoint Original", dirty: true, newEdges: true},
+		{name: "peer new Edges over disjoint Original", peer: true, dirty: true, newEdges: true},
+		{name: "local live endpoint beside detached Reset", dirty: true, newEdges: true, detached: true},
+		{name: "local live endpoint repair first", dirty: true, newEdges: true, detached: true, repairFirst: true},
+		{name: "peer live endpoint beside detached Reset", peer: true, dirty: true, newEdges: true, detached: true},
+		{name: "peer live endpoint repair first", peer: true, dirty: true, newEdges: true, detached: true, repairFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
@@ -712,7 +716,7 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 			api := service.Public()
 			const tail, live, terminal = "tail", "live", "terminal"
 			id := graphcache.ContribID{0x73}
-			if !tc.allAbsent {
+			if !tc.newEdges {
 				if _, err := api.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
 					{Tail: tail, Head: live, Weight: 2}, {Tail: tail, Head: terminal, Weight: 3},
 				}}); err != nil {
@@ -722,6 +726,26 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 					Edge: &pb.Edge{Tail: tail, Head: live, Weight: 4}, ContribId: id[:],
 				}); err != nil {
 					t.Fatal(err)
+				}
+			}
+			heldKey := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "held-tail", Head: keyspace.DataPrefix + "held-head"}
+			tailExpiry := timestamppb.New(time.Now().Add(time.Hour))
+			if tc.detached {
+				if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: tail, Value: &pb.Vertex_String_{String_: "selected tail"}, Expiration: tailExpiry,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := api.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+					{Tail: "held-tail", Head: "held-head", Weight: 4},
+					{Tail: tail, Head: "settled-head", Weight: 5},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				for _, slot := range rt.graph.SnapshotVertices() {
+					if slot.Key == keyspace.DataPrefix+tail {
+						t.Fatalf("setup did not omit the finite connected tail: %+v", slot)
+					}
 				}
 			}
 			if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.graph.ResidentEdgeCount() != 0 {
@@ -743,13 +767,22 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 			t.Cleanup(func() { _ = old.Close() })
 			assertOld := func(view *graphstore.ReadView) {
 				t.Helper()
-				if tc.allAbsent {
+				if tc.newEdges {
 					for _, key := range []graphstore.EdgeKey[string]{liveKey, terminalKey} {
 						if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, key); err != nil {
 							t.Fatal(err)
 						}
 						if _, found, err := rows.GetVertex(view.Snapshot, view.Generation, key.Head); err != nil || found {
 							t.Fatalf("prior pin acquired implicit endpoint %q: %t/%v", key.Head, found, err)
+						}
+					}
+					if tc.detached {
+						if vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, liveKey.Tail); err != nil || !found ||
+							vertex.Value.GetString_() != "selected tail" || !vertex.Expiration.Equal(tailExpiry.AsTime()) {
+							t.Fatalf("prior pin changed its live tail: %+v/%t/%v", vertex, found, err)
+						}
+						if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, heldKey); err != nil || !found {
+							t.Fatalf("prior pin lost the detached Reset's predecessor: %t/%v", found, err)
 						}
 					}
 					return
@@ -784,7 +817,7 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 					request.Edges[i].Tail, request.Edges[i].Head = key.Tail, key.Head
 				}
 				remote = &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs+1, origin), NamespaceFormat: keyspace.Version,
-					Op: &pb.MutationOp{NoEndpointCreation: !tc.allAbsent, Op: &pb.MutationOp_PutEdges{PutEdges: request}}}
+					Op: &pb.MutationOp{NoEndpointCreation: !tc.newEdges, Op: &pb.MutationOp_PutEdges{PutEdges: request}}}
 			}
 			priorSeq := requireCommittedOriginSequence(t, service, origin)
 			write := rt.tarp.stage
@@ -798,6 +831,11 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
 						Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "held", Value: &pb.Vertex_String_{String_: "original"}},
 					}}}}
+				if tc.detached {
+					original.Op = &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{
+						Entries: []*pb.ReplicatedPutEdge{{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{CausalBarrier: &pb.EdgeCausalBarrier{Tail: heldKey.Tail, Head: heldKey.Head}}}},
+					}}}
+				}
 				rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer,
 					graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
 					return refusal
@@ -808,11 +846,36 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 				if !errors.Is(err, refusal) || held == nil || requireCommittedOriginSequence(t, service, heldOrigin) != 0 {
 					t.Fatalf("setup did not retain a disjoint, unselected Original: %v", err)
 				}
+				if tc.detached {
+					effect, ok := held.walOp.(*graphPutEffectEnvelope)
+					if !ok || len(effect.ownedReset) != 1 || rt.graph.EdgeCount() != 1 {
+						t.Fatal("setup did not detach the earlier Reset")
+					}
+					_, err := api.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "held-tail", Head: "overlap", Weight: 6}})
+					if err == nil || rt.GraphStore().CommittedRevision() != old.Revision || service.provedPeerGraphOwner(heldOrigin) != held {
+						t.Fatalf("overlapping Put crossed the detached Reset's scope: %v", err)
+					}
+				}
+			}
+			repairHeld := func() {
+				t.Helper()
+				if service.provedPeerGraphOwner(heldOrigin) != held || requireCommittedOriginSequence(t, service, heldOrigin) != 0 {
+					t.Fatal("disjoint Reset selected or replaced the held Original")
+				}
+				if err := service.ApplyMutation(ctx, original); err != nil {
+					t.Fatal(err)
+				}
+				entries := mustRetainedPayloads(t, rt.log)
+				got, ok := graphMutationFromLog(entries[len(entries)-1].Op)
+				if !ok || !proto.Equal(got, original) || service.publicationFaultCount != 0 ||
+					requireCommittedOriginSequence(t, service, heldOrigin) != 1 {
+					t.Fatalf("held Original did not settle independently: %v", got)
+				}
 			}
 			faults := service.publicationFaultCount
 			views := rt.GraphStore().StorageObservation().GraphReadViews
 			calls := 0
-			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
+			stagedPut := func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer,
 				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 			) error {
 				if _, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex]); !ok {
@@ -827,12 +890,14 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 				}
 				return nil
 			}
+			rt.tarp.stage = stagedPut
 			if remote == nil {
 				_, err = api.PutEdges(ctx, request)
 			} else {
 				err = service.ApplyMutation(ctx, remote)
 			}
-			if !errors.Is(err, refusal) || calls != 1 || requireCommittedOriginSequence(t, service, origin) != priorSeq ||
+			if tip, _ := rt.log.LastSeq(); !errors.Is(err, refusal) || calls != 1 || tip != priorRelay.LocalSeq ||
+				requireCommittedOriginSequence(t, service, origin) != priorSeq ||
 				rt.GraphStore().CommittedRevision() != old.Revision || service.receiptCommitFaulted ||
 				rt.GraphStore().StorageObservation().GraphReadViews != views {
 				t.Fatalf("definite refusal changed the selected cut: %v, stages %d", err, calls)
@@ -844,8 +909,12 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 			if service.pendingLocalMutation != nil || service.publicationFaultCount != faults || rt.graph.ResidentEdgeCount() != 0 {
 				t.Fatal("definitely refused Reset left an applied owner")
 			}
-			if tc.allAbsent {
-				for _, key := range []string{liveKey.Tail, liveKey.Head, terminalKey.Head} {
+			if tc.newEdges {
+				absent := []string{liveKey.Head, terminalKey.Head}
+				if !tc.detached {
+					absent = append(absent, liveKey.Tail)
+				}
+				for _, key := range absent {
 					if _, found, err := rt.graph.ReadVertex(key); err != nil || found {
 						t.Fatalf("refused Reset left implicit endpoint %q: %t/%v", key, found, err)
 					}
@@ -864,6 +933,25 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 					t.Fatalf("refused Reset changed %q: %v/%v", check.head, got, err)
 				}
 			}
+			if remote != nil {
+				pending := service.pendingMutations[origin][priorSeq+1]
+				if pending == nil || pending.applied || pending.faulted || pending.walOp != nil || pending.originProof != nil || !proto.Equal(pending.mutation, remote) {
+					t.Fatalf("refused Reset changed the sender Original: %+v", pending)
+				}
+			}
+			resetRelaySeq := priorRelay.LocalSeq + 1
+			resetRevision := old.Revision + 1
+			if tc.repairFirst {
+				rt.tarp.stage = write
+				repairHeld()
+				rt.tarp.stage = stagedPut
+				resetRelaySeq++
+				resetRevision++
+				faults = 0
+				if requireCommittedOriginSequence(t, service, origin) != priorSeq {
+					t.Fatal("detached Reset repair acknowledged the disjoint Put")
+				}
+			}
 			if remote == nil {
 				response, retryErr := api.PutEdges(ctx, request)
 				err = retryErr
@@ -871,10 +959,6 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 					t.Fatalf("local retry returned different outcomes: %v", response)
 				}
 			} else {
-				pending := service.pendingMutations[origin][priorSeq+1]
-				if pending == nil || pending.applied || pending.faulted || pending.walOp != nil || pending.originProof != nil || !proto.Equal(pending.mutation, remote) {
-					t.Fatalf("refused Reset changed the sender Original: %+v", pending)
-				}
 				err = service.ApplyMutation(ctx, remote)
 			}
 			selectedEntries := mustRetainedPayloads(t, rt.log)
@@ -887,30 +971,22 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 				t.Fatal(encodeErr)
 			}
 			rt.tarp.stage = write
-			if err != nil || calls != 2 || service.publicationFaultCount != faults || rt.GraphStore().CommittedRevision() != old.Revision+1 {
+			if err != nil || calls != 2 || service.publicationFaultCount != faults || rt.GraphStore().CommittedRevision() != resetRevision {
 				t.Fatalf("Reset retry = %v, writer calls %d, faults %d", err, calls, service.publicationFaultCount)
 			}
 			assertOld(old)
 			if relay, err := rt.TarpBackupWitness(old.Snapshot, old.Generation); err != nil || relay != priorRelay {
 				t.Fatalf("old pin acquired repaired Relay: %+v/%v", relay, err)
 			}
-			resetRelaySeq := priorRelay.LocalSeq + 1
 			finalRelaySeq := resetRelaySeq
-			if held != nil {
-				if service.provedPeerGraphOwner(heldOrigin) != held || requireCommittedOriginSequence(t, service, heldOrigin) != 0 {
-					t.Fatal("disjoint Reset selected or replaced the held Original")
-				}
-				if err := service.ApplyMutation(ctx, original); err != nil {
-					t.Fatal(err)
-				}
-				entries := mustRetainedPayloads(t, rt.log)
-				got, ok := graphMutationFromLog(entries[len(entries)-1].Op)
-				if !ok || !proto.Equal(got, original) || service.publicationFaultCount != 0 ||
-					service.pendingCount != 0 || service.pendingBytes != 0 || requireCommittedOriginSequence(t, service, heldOrigin) != 1 {
-					t.Fatalf("held Original did not settle independently: %v", got)
-				}
+			if held != nil && !tc.repairFirst {
+				repairHeld()
 				finalRelaySeq++
 			}
+			if service.pendingCount != 0 || service.pendingBytes != 0 {
+				t.Fatal("settled Originals retained deliveries")
+			}
+			assertOld(old)
 			checkSelected := func(rt *ServingRuntime, service *Executor) {
 				t.Helper()
 				if got := requireCommittedOriginSequence(t, service, origin); got != priorSeq+1 {
@@ -922,12 +998,27 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 				if _, err := service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: terminal}); connect.CodeOf(err) != connect.CodeNotFound {
 					t.Fatalf("born-expired Reset retained a live Edge: %v", err)
 				}
-				if tc.allAbsent {
+				if tc.newEdges {
 					if _, err := service.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: terminal}); connect.CodeOf(err) != connect.CodeNotFound {
 						t.Fatalf("born-expired Reset created an implicit endpoint: %v", err)
 					}
 				}
+				if tc.detached {
+					if got, err := service.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: tail}); err != nil ||
+						got.GetVertex().GetString_() != "selected tail" || !proto.Equal(got.GetVertex().GetExpiration(), tailExpiry) {
+						t.Fatalf("disjoint Reset changed the live tail: %v/%v", got, err)
+					}
+					if got, err := service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: "settled-head"}); err != nil ||
+						got.GetEdge().GetWeight() != 5 {
+						t.Fatalf("disjoint Reset changed the live tail's existing Edge: %v/%v", got, err)
+					}
+				}
 				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					if tc.detached {
+						if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, heldKey); err != nil {
+							return err
+						}
+					}
 					if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, terminalKey); err != nil {
 						return err
 					}
@@ -980,8 +1071,12 @@ func TestSelectedGraphOnlyPutStagesLiveAndTerminalResets(t *testing.T) {
 			}
 			err = recovered.ApplyMutation(ctx, stale)
 			reopened.tarp.stage = writeStale
+			wantEdges := 1
+			if tc.detached {
+				wantEdges++ // The existing Edge of the live endpoint still owns its header.
+			}
 			if err != nil || staleCalls != 1 || requireCommittedOriginSequence(t, recovered, staleOrigin) != 1 ||
-				reopened.graph.EdgeCount() != 1 || reopened.graph.ResidentEdgeCount() != 0 {
+				reopened.graph.EdgeCount() != wantEdges || reopened.graph.ResidentEdgeCount() != 0 {
 				t.Fatalf("all-superseded Put did not publish only Origin and Relay: %v, stage calls %d", err, staleCalls)
 			}
 			entries := mustRetainedPayloads(t, reopened.log)

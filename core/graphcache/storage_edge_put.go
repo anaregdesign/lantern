@@ -103,7 +103,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 				}
 			}
 		}
-		endpoints, err = c.planStoredEdgePutEndpointsLocked(ctx, view, items, outcomes, now, projectedNew, addOwners)
+		endpoints, err = c.planStoredEdgePutEndpointsLocked(ctx, view, items, outcomes, now, projectedNew, addOwners, disjoint)
 		if errors.Is(err, ErrStoredEdgePutEndpointUnproved) {
 			return nil, errors.Join(ctx.Err(), view.Close())
 		}

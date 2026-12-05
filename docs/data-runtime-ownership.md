@@ -209,6 +209,13 @@ and batches of only proved absences. A changed preimage also discards the plan,
 and a failure after selection fences serving until recovery. An older peer Put
 can advance Origin and Relay with no Edge writes.
 
+A certified GraphOnly implicit Put can use the selected Vertex rows and
+settled incidence outside an unrelated detached Reset. The writer rechecks
+those rows and the endpoint degree on its cut. It can create a missing
+endpoint without rewriting a live Vertex's value or lifetime. A definite
+refusal leaves only the earlier Reset's repair owner, and either operation
+can select first.
+
 An Edge-disjoint GraphOnly Put can share endpoints with an applied protected
 Add when the Original preserves those Vertex rows. A protected Put verifies
 the rows without needing pending incidence. An implicit Put, including an

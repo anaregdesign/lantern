@@ -36,7 +36,7 @@ type storedEdgePutEndpoint[S comparable] struct {
 // the last reset of any Edge sharing that endpoint.
 func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], outcomes []PutOutcome, at time.Time,
-	projectedNew []EdgeKey[S], owners []*StoredEdgeAddOwner[S, T],
+	projectedNew []EdgeKey[S], owners []*StoredEdgeAddOwner[S, T], disjoint bool,
 ) (*storedEdgePutEndpoints[S, T], error) {
 	borrowed, err := c.borrowProtectedEdgeWriteIncidenceLocked(view, items, owners)
 	if errors.Is(err, ErrStoredVertexPutPreimage) {
@@ -53,6 +53,10 @@ func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 		incidence.mu.RLock()
 		defer incidence.mu.RUnlock()
 	}
+	scope := endpointIncidenceCommitted
+	if disjoint && len(owners) == 0 && c.storage.hasDetachedReset.Load() && c.releasesFiniteConnectedVerticesLocked() {
+		scope = endpointIncidenceDisjointReset
+	}
 	plan := &storedEdgePutEndpoints[S, T]{cache: c, store: c.storage, lineage: view.Lineage()}
 	positions := make(map[S]int)
 	observe := func(key S) (*storedEdgePutEndpoint[S], error) {
@@ -64,7 +68,7 @@ func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 				return nil, err
 			}
 		}
-		entry, err := c.readStoredEdgePutEndpointLocked(ctx, view, key, at, borrowed[key])
+		entry, err := c.readStoredEdgePutEndpointLocked(ctx, view, key, at, borrowed[key], scope)
 		if err != nil {
 			return nil, err
 		}
@@ -111,13 +115,13 @@ func (c *GraphCache[S, T]) planStoredEdgePutEndpointsLocked(
 }
 
 func (c *GraphCache[S, T]) readStoredEdgePutEndpointLocked(
-	ctx context.Context, view *graphstore.ReadView, key S, at time.Time, borrowed protectedEdgeHeaderOwners[S],
+	ctx context.Context, view *graphstore.ReadView, key S, at time.Time, borrowed protectedEdgeHeaderOwners[S], scope endpointIncidenceView,
 ) (storedEdgePutEndpoint[S], error) {
 	entry := storedEdgePutEndpoint[S]{key: key}
 	if err := ctx.Err(); err != nil {
 		return entry, err
 	}
-	proof, err := c.readStoredLogicalEndpointLocked(ctx, view, key, at, true, endpointIncidenceCommitted)
+	proof, err := c.readStoredLogicalEndpointLocked(ctx, view, key, at, true, scope)
 	if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ErrStoredVertexAbsencePending) || proof.ownedAbsence {
 		return entry, ErrStoredEdgePutEndpointUnproved
 	}
