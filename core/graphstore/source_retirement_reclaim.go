@@ -16,8 +16,20 @@ const (
 	sourceRetirementPageBytes = 1 << 20
 )
 
-// reclaimSourceRetirementPage owns one writer cut. It bounds ordinary work
-// by rows and encoded bytes, with progress for one valid maximum-sized pair.
+func (s retiredSourceRows) reclaimPagePairs() uint64 {
+	pairBytes := s.pairBytes()
+	pairs := min(s.debt.pairs, sourceRetirementPagePairs, max(1, sourceRetirementPageBytes/pairBytes))
+	if pairs == s.debt.pairs && pairs > 1 &&
+		(3*pairs > 2*sourceRetirementPagePairs || pairs*(pairBytes+uint64(s.orderKeyBytes())) > sourceRetirementPageBytes) {
+		// The last turn also certifies order coverage. Leave one pair
+		// for it if that pass would not fit alongside the deletions.
+		return pairs - 1
+	}
+	return pairs
+}
+
+// reclaimSourceRetirementPage owns one writer cut. It bounds the primary and
+// order row work, allowing progress for one valid maximum-sized pair.
 func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bool, err error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -51,27 +63,21 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 	}
 	debt := record.debt
 
-	var edits []tarp.StagedMutation
-	var removed, bytes uint64
-	for pair, err := range debt.pairsAt(ctx, snap) {
+	rows, err := debt.inactiveRows(ctx, snap)
+	if err != nil {
+		return false, false, err
+	}
+	removed := rows.reclaimPagePairs()
+	removedBytes := removed * rows.pairBytes()
+	edits := make([]tarp.StagedMutation, 0, 2*removed+3)
+	for pair, err := range rows.pairsAt(ctx, snap, removed) {
 		if err != nil {
 			return false, false, err
-		}
-		if removed == debt.pairs || pair.encodedBytes() > debt.encodedBytes-bytes {
-			return false, false, ErrInvalidManifest
-		}
-		if removed != 0 && (removed == sourceRetirementPagePairs || bytes+pair.encodedBytes() > sourceRetirementPageBytes) {
-			break
 		}
 		edits = append(edits,
 			tarp.StagedMutation{Key: pair.primary.Key, Delete: true},
 			tarp.StagedMutation{Key: pair.order, Delete: true},
 		)
-		removed++
-		bytes += pair.encodedBytes()
-	}
-	if removed == 0 {
-		return false, false, fmt.Errorf("%w: retired Source page made no progress", ErrInvalidManifest)
 	}
 	key, err := sourceRetirementPrefix(head.sourceRetirement)
 	if err != nil {
@@ -83,16 +89,11 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 	}
 	remaining := debt
 	remaining.pairs -= removed
-	remaining.encodedBytes -= bytes
+	remaining.encodedBytes -= removedBytes
 	ledger.pairs -= removed
-	ledger.encodedBytes -= bytes
+	ledger.encodedBytes -= removedBytes
 	if remaining.pairs == 0 {
-		if remaining.encodedBytes != 0 {
-			return false, false, ErrInvalidManifest
-		}
-		// All remaining pairs fit in this page. Verify that no extra order
-		// row would be left when clearing the descriptor.
-		if err := debt.visitOrder(ctx, snap, nil); err != nil {
+		if err := rows.visitOrder(ctx, snap, nil); err != nil {
 			return false, false, err
 		}
 		ledger.scopes--

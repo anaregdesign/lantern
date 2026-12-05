@@ -276,7 +276,11 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 		if err != nil || digest != checksum {
 			t.Fatalf("restored native cut digest = %x, %v; want %x", digest, err, checksum)
 		}
-		for pair, err := range want[0].pairsAt(ctx, view.Snapshot) {
+		rows, err := want[0].inactiveRows(ctx, view.Snapshot)
+		if err != nil {
+			return err
+		}
+		for pair, err := range rows.pairsAt(ctx, view.Snapshot, want[0].pairs) {
 			if err != nil {
 				return err
 			}

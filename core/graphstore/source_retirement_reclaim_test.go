@@ -21,6 +21,7 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 	}{
 		{name: "row bound", tail: "tail", pairs: 2*sourceRetirementPagePairs + 2},
 		{name: "byte bound", tail: strings.Repeat("x", 17<<10), pairs: 48},
+		{name: "one wide pair", tail: strings.Repeat("x", 600<<10), pairs: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, directory := t.Context(), t.TempDir()
@@ -82,7 +83,7 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 			if ok, more, err := db.reclaimSourceRetirementPage(ctx); err != nil || !ok || !more {
 				t.Fatalf("first retirement page = %t/%t/%v", ok, more, err)
 			}
-			removed := min(uint64(sourceRetirementPagePairs), uint64(sourceRetirementPageBytes)/bytesPerPair)
+			removed := min(uint64(sourceRetirementPagePairs), max(1, uint64(sourceRetirementPageBytes)/bytesPerPair))
 			want.pairs -= removed
 			want.encodedBytes -= removed * bytesPerPair
 			assertSourceRetirementObservation(t, db, want.pairs, want.encodedBytes)
@@ -125,6 +126,101 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 					t.Fatalf("completed physical retirement retained %x: %v", removedKey, err)
 				}
 			}
+		})
+	}
+}
+
+func TestReclaimSourceRetirementDefersUnselectedRows(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		tail       string
+		pairs      uint64
+		extraOrder bool
+	}{
+		{name: "pair limit", tail: "tail", pairs: sourceRetirementPagePairs + 1},
+		{name: "byte limit", tail: strings.Repeat("x", 17<<10), pairs: 48},
+		{name: "final order row limit", tail: "tail", pairs: sourceRetirementPagePairs, extraOrder: true},
+		{name: "final order byte limit", tail: strings.Repeat("x", 17<<10), pairs: 24, extraOrder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, node := t.Context(), hlc.NodeID{1}
+			db, err := Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			debt := sourceRetirementDebt{
+				edge: rowcodec.EdgeTuple{
+					Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: 1, Family: rowcodec.EdgeFamily},
+					Tail:   tc.tail,
+					Head:   "head",
+				},
+				incarnation: 1, lastOrdinal: tc.pairs, pairs: tc.pairs,
+			}
+			var batch tarp.WriteBatch
+			first, _, bytesPerPair := stageRetiredSourceFixture(t, &batch, &debt, node)
+			putSourceRetirementFixture(t, &batch, 1, debt)
+			next := db.head
+			next.sourceRetirement = 1
+			if err := next.advance(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.commit(next, &batch); err != nil {
+				t.Fatal(err)
+			}
+			removed := min(uint64(sourceRetirementPagePairs), uint64(sourceRetirementPageBytes)/bytesPerPair)
+			if tc.extraOrder {
+				removed = debt.pairs - 1
+			}
+			ordinal := removed + 1
+			tuple, err := scopedSourceTuple(debt.edge, debt.incarnation, SourceID{Ordinal: ordinal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp := hlc.Timestamp{WallNs: int64(ordinal), NodeID: node}
+			if tc.extraOrder {
+				stamp.Logical++
+			}
+			badKey, err := tuple.OrderKey(stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var corrupt, fix tarp.WriteBatch
+			if tc.extraOrder {
+				corrupt.Put(badKey, nil)
+				fix.Delete(badKey)
+			} else {
+				corrupt.Delete(badKey)
+				fix.Put(badKey, nil)
+			}
+			if err := db.raw.Apply(&corrupt); err != nil {
+				t.Fatal(err)
+			}
+			pin, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pin.Close() })
+
+			if applied, more, err := db.reclaimSourceRetirementPage(ctx); !applied || !more || err != nil {
+				t.Fatalf("healthy bounded page reached unselected rows: %t/%t/%v", applied, more, err)
+			}
+			assertSourceRetirementObservation(t, db, debt.pairs-removed, debt.encodedBytes-removed*bytesPerPair)
+			if _, err := pin.Snapshot.Get(first); err != nil {
+				t.Fatalf("bounded reclaim changed the old cut: %v", err)
+			}
+			before := db.head
+			if applied, _, err := db.reclaimSourceRetirementPage(ctx); applied || !errors.Is(err, ErrInvalidManifest) || db.head != before {
+				t.Fatalf("reclaim acknowledged invalid selected rows: %t/%v, manifest changed=%t", applied, err, db.head != before)
+			}
+			assertSourceRetirementObservation(t, db, debt.pairs-removed, debt.encodedBytes-removed*bytesPerPair)
+			if err := db.raw.Apply(&fix); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Reclaim(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertSourceRetirementObservation(t, db, 0, 0)
 		})
 	}
 }
