@@ -306,25 +306,25 @@ func (c *GraphCache[S, T]) PrepareReplicatedEdgeContributionDelete(
 }
 
 // PrepareStoredEdgeContributionDelete stages an exact Delete on the committed
-// storage binding. Serving must exclude graph writers through publication and
-// drain any graph-first effects before entering this path.
+// storage binding. Serving must exclude graph writers through publication
+// and prove that no pending effect changes its required preimages.
 func (c *GraphCache[S, T]) PrepareStoredEdgeContributionDelete(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
 	return c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, true, contributionDeleteStored, nil)
 }
 
-// PrepareStoredReplicatedEdgeContributionDelete stages accepted effects on a
-// clean committed cut, without reapplying the receiver's local quota.
+// PrepareStoredReplicatedEdgeContributionDelete stages accepted effects under
+// the same preimage contract, without reapplying the receiver's local quota.
 func (c *GraphCache[S, T]) PrepareStoredReplicatedEdgeContributionDelete(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
 	return c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, false, contributionDeleteStored, nil)
 }
 
-// TryPrepareStoredContributionDeleteOnAbsentEdges stages only C2 floors. The
-// caller excludes pending Edge writers on these pairs; pending Vertex-only
-// writes on their endpoints do not change the selected absence.
+// TryPrepareStoredContributionDeleteOnAbsentEdges stages only C2 floors.
+// The caller excludes pending Edge writers on these pairs. This stage uses
+// neither their endpoint rows nor the degree or incidence of other pairs.
 func (c *GraphCache[S, T]) TryPrepareStoredContributionDeleteOnAbsentEdges(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, local bool,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {

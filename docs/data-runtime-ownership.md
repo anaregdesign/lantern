@@ -148,13 +148,14 @@ retirement. It does not acquire a second repair owner. The Append can repair
 before or after the Delete's next successful attempt, with its Original
 unchanged in either order.
 
-A GraphOnly Contribution Delete can also stage a floor-only edit when exact
-applied Vertex Puts are the only pending effects touching its endpoints.
-Admission proves the accepted pairs absent from both the selected Edge and
-Source indexes and the applied topology. The writer rechecks physical absence
-before selecting the floors, Origin and Relay without writing endpoint rows.
-A definite refusal leaves the earlier Vertex Originals unchanged. Present
-buckets and unproved overlaps do not use this absence-only path.
+A GraphOnly Contribution Delete can stage a floor-only edit alongside exact
+applied Vertex Puts or a pending protected Add that owns an unpublished
+header on a different pair. Admission proves the accepted pairs absent from
+both the selected Edge and Source indexes and the applied topology. The
+writer rechecks physical absence before selecting the floors, Origin and
+Relay without borrowing endpoint rows or degree. A definite refusal leaves
+the earlier Originals unchanged. Present buckets and unproved overlaps do
+not use this absence-only path.
 
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
@@ -196,8 +197,9 @@ A fresh GraphOnly Contribution Delete can use the selected Source preimage
 beside a floor-only Original or a protected Source-only Original on a
 different pair, even with a shared endpoint. For a terminal Source removal,
 the selected degree still includes the protected Add's existing header. An
-unpublished header does not qualify. The earlier Original keeps its exact
-pair dependency; the new stage takes no repair ownership on definite refusal.
+unpublished header cannot qualify a Source-removing stage. The earlier
+Original keeps its exact pair dependency; the new stage takes no repair
+ownership on definite refusal.
 
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The

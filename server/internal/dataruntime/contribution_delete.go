@@ -34,7 +34,7 @@ func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeCon
 	}
 	graph := s.dirtyStoredDeleteGraphLocked()
 	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() ||
-		!s.canStageDisjointContributionDeleteLocked(keys) {
+		!s.canStageContributionDeleteLocked(keys, false) {
 		return nil
 	}
 	return graph
@@ -116,19 +116,7 @@ func (s *Executor) preparePendingContributionDelete(
 		return graph.PrepareStoredEdgeContributionDeleteOverPending(ctx, keys, ts, expiration, local, owners)
 	}
 	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
-	if !s.hasCertifiedGraphOnlyVertexOwner(graph) {
-		return nil, nil
-	}
-	endpoints := contributionDeleteEndpoints(keys)
-	if !s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
-		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
-			return true
-		}
-		// Only an exact Vertex Put can overlap these endpoints. The Core
-		// stage must prove that the C2 edits cannot touch their topology.
-		put, ok := op.(*graphPutEffectEnvelope)
-		return ok && put != nil && put.ownedVertices != nil && put.ownedVertices.putRepair != nil
-	}) {
+	if !s.hasCertifiedGraphOnlyVertexOwner(graph) || !s.canStageContributionDeleteLocked(keys, true) {
 		return nil, nil
 	}
 	return graph.TryPrepareStoredContributionDeleteOnAbsentEdges(ctx, keys, ts, expiration, local)
@@ -196,11 +184,12 @@ func (s *Executor) needsSettledEdgeDeletePreimage() bool {
 	return graph != nil && graph.UsesSettledUnprojectedEdgeHeaders()
 }
 
-func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string]) bool {
-	endpoints := contributionDeleteEndpoints(keys)
+func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string], absentOnly bool) bool {
 	pairs := make(map[graphcache.EdgeKey[string]]struct{}, len(keys))
+	endpoints := make(map[string]struct{}, 2*len(keys))
 	for _, key := range keys {
 		pairs[graphcache.EdgeKey[string]{Tail: key.Tail, Head: key.Head}] = struct{}{}
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
 	}
 	touchesPair := func(key graphcache.EdgeKey[string]) bool {
 		_, overlap := pairs[key]
@@ -211,21 +200,22 @@ func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.Ed
 		if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows.FloorOnly() {
 			return !effect.contributionRows.TouchesEdges(touchesPair)
 		}
-		if add, ok := op.(*graphAddEffectEnvelope); certifiedGraphOnly && ok && add != nil && add.ownedRows.PreservesEndpointIncidence() {
-			// Its selected header still counts toward endpoint degree. The
-			// C2 may retire another header, but cannot borrow this Source journal.
-			return !add.ownedRows.TouchesEdges(touchesPair)
+		if add, ok := op.(*graphAddEffectEnvelope); certifiedGraphOnly && ok && add != nil {
+			owner := add.ownedRows
+			// A selected header still counts toward degree during a terminal
+			// C2. A pending new header only coexists with floor-only edits.
+			if owner.PreservesEndpointIncidence() || absentOnly && owner.RequiresIsolatedStorage() && owner.PreservesEndpoints() {
+				return !owner.TouchesEdges(touchesPair)
+			}
 		}
-		return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
+		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
+			return true
+		}
+		// An exact Vertex Put is also independent of a C2 that cannot
+		// touch selected or applied topology.
+		put, ok := op.(*graphPutEffectEnvelope)
+		return absentOnly && ok && put != nil && put.ownedVertices != nil && put.ownedVertices.putRepair != nil
 	})
-}
-
-func contributionDeleteEndpoints(keys []graphcache.EdgeContributionKey[string]) map[string]struct{} {
-	endpoints := make(map[string]struct{}, 2*len(keys))
-	for _, key := range keys {
-		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
-	}
-	return endpoints
 }
 
 // A Delete stage can use the original selected Sources while every unpublished
