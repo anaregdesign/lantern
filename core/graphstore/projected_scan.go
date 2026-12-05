@@ -97,7 +97,8 @@ func (r *Rows[K, V]) liveVertexRange(ctx context.Context, cut GenerationRows, lo
 			yield(zero, err)
 			return
 		}
-		for row, err := range projectedEntries(ctx, cut.snapshot, bounds, reverse, admitKey, false) {
+		keys := keysInBounds(ctx, cut.snapshot, bounds, reverse, admitKey)
+		for row, err := range projectedEntries(ctx, cut.snapshot, keys, false) {
 			if err != nil {
 				yield(zero, err)
 				return

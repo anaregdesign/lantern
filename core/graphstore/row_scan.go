@@ -60,7 +60,7 @@ func scanGraphImageRows(ctx context.Context, snap *tarp.Snapshot, gen uint64, ke
 				yield(tarp.Entry{}, err)
 				return
 			}
-			next, stop := iter.Pull2(projectedEntries(ctx, snap, prefixBounds(prefix), false, nil, true))
+			next, stop := iter.Pull2(projectedEntries(ctx, snap, snap.KeysPrefix(ctx, prefix), true))
 			defer stop()
 			nextHeader = next
 		}

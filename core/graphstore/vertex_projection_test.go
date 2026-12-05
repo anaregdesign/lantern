@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -367,6 +368,106 @@ func TestVerifiedVertexBytesChecksExpiryWatermark(t *testing.T) {
 		if err := db.Delete(malformed); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestVerifiedVertexBytesMatchingAdmitsSelectedPairsBeforeDATA(t *testing.T) {
+	for _, tc := range []struct {
+		name, widthError string
+		family           byte
+	}{
+		{"header", "invalid Vertex header size", rowcodec.VertexMetadataFamily},
+		{"attachment", "indexed Vertex attachment size", rowcodec.VertexFamily},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			db, err := tarp.Open(dir, tarp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil && !errors.Is(err, tarp.ErrCorrupt) {
+					t.Error(err)
+				}
+			})
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const gen, key, overlay = 1, "a\x00selected", "z\x00overlay"
+			original := Vertex[string]{Value: strings.Repeat("legal\x00", 128<<10)}
+			physical, err := rows.vertexKey(gen, tc.family, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discarded, err := rows.vertexKey(gen, tc.family, overlay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discardedValue := []byte("unpaired old row owned by the applied overlay")
+			putSelected := func() {
+				t.Helper()
+				var batch tarp.WriteBatch
+				if err := rows.PutVertex(&batch, gen, key, original); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Apply(&batch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			putSelected()
+			prior, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = prior.Close() })
+			malformed := []byte(strings.Repeat("disallowed indexed width\x00", 16<<10))
+			var batch tarp.WriteBatch
+			batch.Put(physical, malformed)
+			batch.Put(discarded, discardedValue)
+			if err := db.Apply(&batch); err != nil {
+				t.Fatal(err)
+			}
+			verify := func() (count int, err error) {
+				t.Helper()
+				snap, err := db.Snapshot()
+				if err != nil {
+					return 0, err
+				}
+				defer func() { err = errors.Join(err, snap.Close()) }()
+				for row, err := range rows.VerifiedVertexBytesMatching(ctx, snap, gen, func(k string) bool { return k == key }) {
+					if err != nil {
+						return count, err
+					}
+					if row.Key != key || string(row.Vertex.Value) != original.Value {
+						t.Fatalf("unexpected selective result: %q (%d bytes)", row.Key, len(row.Vertex.Value))
+					}
+					count++
+				}
+				return count, nil
+			}
+			restore := corruptDATAValue(t, dir, malformed)
+			count, refused := verify()
+			restore()
+			if count != 0 || !errors.Is(refused, ErrInvalidRow) || !strings.Contains(refused.Error(), tc.widthError) {
+				t.Fatalf("malformed selected row reached DATA: count=%d err=%v", count, refused)
+			}
+
+			putSelected()
+			if count, err := verify(); count != 1 || err != nil {
+				t.Fatalf("corrected selected pair with unpaired overlay = %d/%v", count, err)
+			}
+			if got, found, err := rows.GetVertex(prior, gen, key); err != nil || !found || got != original {
+				t.Fatalf("selected retry changed the prior pin: found=%t err=%v", found, err)
+			}
+			restore = corruptDATAValue(t, dir, discardedValue)
+			count, err = verify()
+			restore()
+			if count != 1 || !errors.Is(err, tarp.ErrCorrupt) {
+				t.Fatalf("selective traversal skipped discarded DATA verification: %d/%v", count, err)
+			}
+		})
 	}
 }
 

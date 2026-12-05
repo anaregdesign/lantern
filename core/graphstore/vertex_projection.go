@@ -132,15 +132,14 @@ func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int)
 	return parseVertexHeader(header.Value)
 }
 
-// projectedEntries walks keys before fetching their narrow headers on the
-// same cut. A budgeted caller admits the key before either is materialized.
-func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admitKey func(int) error, verifyData bool) iter.Seq2[tarp.Entry, error] {
+// projectedEntries fetches narrow headers on the same cut as the ordered keys.
+func projectedEntries(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], verifyData bool) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
 		read := snap.GetContextWithAdmission
 		if verifyData {
 			read = snap.GetDataWithAdmission
 		}
-		for k, err := range keysInBounds(ctx, snap, bounds, reverse, admitKey) {
+		for k, err := range keys {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
@@ -195,17 +194,17 @@ func (r *Rows[K, V]) verifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 }
 
 type vertexRecordPair[K comparable] struct {
-	key        K
-	attachment tarp.Entry
-	header     VertexHeader
+	key         K
+	physicalKey []byte
+	header      VertexHeader
 }
 
 func (p vertexRecordPair[K]) encodedKey() []byte {
-	return p.attachment.Key[graphImageFamilyOffset+1:]
+	return p.physicalKey[graphImageFamilyOffset+1:]
 }
 
 func (p vertexRecordPair[K]) read(ctx context.Context, snap *tarp.Snapshot) (Vertex[[]byte], error) {
-	value, err := readAdmittedVertexAttachment(ctx, snap, p.attachment.Key, p.header.PayloadBytes)
+	value, err := readAdmittedVertexAttachment(ctx, snap, p.physicalKey, p.header.PayloadBytes)
 	if err != nil {
 		return Vertex[[]byte]{}, err
 	}
@@ -230,18 +229,13 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 		var zero VertexEntry[K, []byte]
 		for pair, err := range r.vertexPairsInBounds(ctx, snap, gen, reverse, includes, bounds, admitKey) {
 			if err == nil && charge != nil {
-				err = charge(pair.key, pair.header, len(pair.attachment.Key))
+				err = charge(pair.key, pair.header, len(pair.physicalKey))
 			}
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			var vertex Vertex[[]byte]
-			if includes == nil {
-				vertex, err = pair.read(ctx, snap)
-			} else {
-				vertex, err = matchVertexAttachment(pair.header, pair.attachment.Value)
-			}
+			vertex, err := pair.read(ctx, snap)
 			if err != nil {
 				yield(zero, err)
 				return
@@ -280,34 +274,27 @@ func (r *Rows[K, V]) vertexPairsInBounds(ctx context.Context, snap *tarp.Snapsho
 			yield(zero, err)
 			return
 		}
-		headers := projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
-		attachments := func(yield func(tarp.Entry, error) bool) {
-			for key, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
-				if !yield(tarp.Entry{Key: key}, err) || err != nil {
-					return
-				}
-			}
-		}
-		// Selective recovery does not require paired rows for excluded keys,
-		// but its scan still verifies their physical DATA.
+		projections := keysInBounds(ctx, snap, metadata, reverse, admitKey)
 		if includes != nil {
-			options := scanOptions(reverse)
-			headers = r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper, options...), includes)
-			attachments = snap.ScanRange(ctx, vertices.lower, vertices.upper, options...)
+			projections = r.selectVertexProjectionKeys(ctx, snap, projections, includes)
 		}
-		next, stop := iter.Pull2(headers)
+		next, stop := iter.Pull2(projectedEntries(ctx, snap, projections, true))
 		defer stop()
-		for row, err := range attachments {
+		for physical, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			k, err := r.decodeVertexKey(row.Key)
+			k, err := r.decodeVertexKey(physical)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
 			if includes != nil && !includes(k) {
+				if err := verifyDiscardedVertexDATA(ctx, snap, physical); err != nil {
+					yield(zero, err)
+					return
+				}
 				continue
 			}
 			meta, err, ok := next()
@@ -319,12 +306,12 @@ func (r *Rows[K, V]) vertexPairsInBounds(ctx context.Context, snap *tarp.Snapsho
 				yield(zero, fmt.Errorf("%w: missing vertex projection", ErrInvalidRow))
 				return
 			}
-			header, err := matchVertexHeader(row.Key, meta, len(first))
+			header, err := matchVertexHeader(physical, meta, len(first))
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			if !yield(vertexRecordPair[K]{key: k, attachment: row, header: header}, nil) {
+			if !yield(vertexRecordPair[K]{key: k, physicalKey: physical, header: header}, nil) {
 				return
 			}
 		}
@@ -351,23 +338,37 @@ func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key 
 	return value, err
 }
 
-func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], includes func(K) bool) iter.Seq2[tarp.Entry, error] {
-	return func(yield func(tarp.Entry, error) bool) {
-		for row, err := range entries {
+func (r *Rows[K, V]) selectVertexProjectionKeys(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], includes func(K) bool) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		for physical, err := range keys {
 			if err != nil {
-				yield(tarp.Entry{}, err)
+				yield(nil, err)
 				return
 			}
-			key, err := r.decodeVertexKey(row.Key)
+			key, err := r.decodeVertexKey(physical)
 			if err != nil {
-				yield(tarp.Entry{}, err)
+				yield(nil, err)
 				return
 			}
-			if includes(key) && !yield(row, nil) {
+			if !includes(key) {
+				if err := verifyDiscardedVertexDATA(ctx, snap, physical); err != nil {
+					yield(nil, err)
+					return
+				}
+				continue
+			}
+			if !yield(physical, nil) {
 				return
 			}
 		}
 	}
+}
+
+// The applied overlay owns this identity. Check Tarp's indexed record bounds
+// and physical DATA integrity without requiring a Graph pair or payload shape.
+func verifyDiscardedVertexDATA(ctx context.Context, snap *tarp.Snapshot, key []byte) error {
+	_, err := snap.GetDataWithAdmission(ctx, key, func(int64) error { return nil })
+	return err
 }
 
 // Each declared deadline family owns its full prefix. The watermark owns

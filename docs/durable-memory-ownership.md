@@ -46,11 +46,12 @@ Source-order rebuild and verification admit the fixed canonical Source width and
 Native Graph Backup, restore and Snapshot image reads match each Vertex
 attachment to its ordered header and admit its exact indexed width before
 reading DATA. Complete Vertex pair scans use the same width proof, including
-both cuts of Snapshot descriptor reuse, full recovery and full-value Vertex
-ranges. Selective recovery that excludes rows already owned by the applied
-overlay retains its physical DATA scan. Physical hashing and logical Graph
-comparison also check the known fixed widths of Graph headers, Source, causal
-floors, adjacency, topology, deadline and retirement rows before DATA.
+both cuts of Snapshot descriptor reuse, full recovery, selective recovery and
+full-value Vertex ranges. Rows excluded by the applied overlay still verify
+their physical DATA without needing a matching partner or Graph shape.
+Physical hashing and logical Graph comparison also check the known fixed
+widths of Graph headers, Source, causal floors, adjacency, topology, deadline
+and retirement rows before DATA.
 Physical image readers also admit only the exact GraphStore service keys and
 widths for the three D4 revisions and the Edge floor census; opaque service
 records retain their existing scan. Backup requires scoped Edge headers for
