@@ -68,6 +68,14 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap.Close()
+	// A stopped retirement has withdrawn its footer but still owns the
+	// discoverable marker and any remaining rows.
+	if err := db.Delete(diskKey(1, diskFooterRow)); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := NextDiskBase(ctx, db, 0); err != nil || id != 1 {
+		t.Fatalf("interrupted retirement is not discoverable: %d/%v", id, err)
+	}
 	if err := RetireDiskBase(ctx, db, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -88,31 +96,54 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 	}
 }
 
-func TestScanDiskBasesResumesPastRetiredMarkers(t *testing.T) {
-	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+func TestDiskBuildRetirementKeepsOneReservationAcrossReplacements(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	options := tarp.Options{IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed}
+	db, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	const available = 130
-	var batch tarp.WriteBatch
-	for id := uint64(1); id < available; id++ {
-		batch.Put(diskKey(id, diskMarker), []byte(retiredDiskBase))
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewScriptAwareAnalyzer()
+	docs := diskTestDocuments([]DiskDocument{{Key: "item", Document: Text("lantern")}})
+	const replacements = 5
+	for base := uint64(1); base <= replacements+1; base++ {
+		if err := BuildDiskBase(ctx, db, base, source, docs, analyzer); err != nil {
+			t.Fatal(err)
+		}
+		if base > 1 {
+			if err := RetireDiskBase(ctx, db, base-1); err != nil {
+				t.Fatal(err)
+			}
+			if first, err := NextDiskBase(ctx, db, 0); err != nil || first != base {
+				t.Fatalf("enumerated %d/%v after replacing %d, want %d", first, err, base-1, base)
+			}
+		}
 	}
-	batch.Put(diskKey(available, diskMarker), nil)
-	if err := db.Apply(&batch); err != nil {
+	if err := RetireDiskBase(ctx, db, replacements+1); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []struct{ after, id, resume uint64 }{
-		{after: 0, resume: 64},
-		{after: 64, resume: 128},
-		{after: 128, id: available},
-		{after: available},
-	} {
-		id, resume, err := ScanDiskBases(ctx, db, want.after)
-		if err != nil || id != want.id || resume != want.resume {
-			t.Fatalf("scan after %d = %d/%d/%v, want %d/%d", want.after, id, resume, err, want.id, want.resume)
+	if got := db.Stats().LiveKeys; got != 1 {
+		t.Fatalf("replacements left %d live reservation rows, want one", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := tarp.OpenExisting(ctx, dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if first, err := NextDiskBase(ctx, reopened, 0); err != nil || first != 0 {
+		t.Fatalf("reopened sidecar still enumerates a retired base: %d/%v", first, err)
+	}
+	for _, retired := range []uint64{1, replacements + 1} {
+		if err := BuildDiskBase(ctx, reopened, retired, source, docs, analyzer); !errors.Is(err, ErrDiskIndex) {
+			t.Fatalf("reopened sidecar reused retired base %d: %v", retired, err)
 		}
+	}
+	if err := BuildDiskBase(ctx, reopened, replacements+2, source, docs, analyzer); err != nil {
+		t.Fatalf("new base after restart: %v", err)
 	}
 }

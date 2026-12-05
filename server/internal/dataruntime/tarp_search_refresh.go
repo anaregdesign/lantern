@@ -390,13 +390,9 @@ func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 	}
 	derived := w.derived.Load()
 	for {
-		id, resume, err := search.ScanDiskBases(ctx, derived, w.cleanupAfter)
+		id, err := search.NextDiskBase(ctx, derived, w.cleanupAfter)
 		if err != nil {
 			return err
-		}
-		if resume != 0 {
-			w.cleanupAfter = resume
-			return nil
 		}
 		if id == 0 {
 			w.cleanupDone = true

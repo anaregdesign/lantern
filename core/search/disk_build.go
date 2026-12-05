@@ -16,7 +16,9 @@ import (
 )
 
 const diskBuildBatchBytes = 4 << 20
-const retiredDiskBase = "\x01"
+
+// Base zero is outside the build and enumeration domain.
+var diskRetiredBaseFloorKey = diskKey(0, diskMarker)
 
 type diskInputSuffix struct {
 	Class uint8
@@ -100,15 +102,22 @@ func (b *diskBuildBatch) flush() error {
 }
 
 // BuildDiskBase builds an immutable base from an admitted, ascending key
-// stream. The caller serializes builders and allocates a fresh base ID. A
+// stream. The caller serializes builders and allocates increasing base IDs. A
 // failed build leaves an unpublished reserved base; it can never be opened.
 func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, opts ...IndexOption) error {
 	if db == nil || base == 0 || !validDiskSource(source) || documents == nil || analyzer == nil {
 		return diskInvalid("missing database, source, document stream or Analyzer")
 	}
 	config := diskSearchConfig(analyzer, nil, opts)
+	retired, err := readDiskRetiredBaseFloor(ctx, db)
+	if err != nil {
+		return err
+	}
+	if base <= retired {
+		return diskInvalid("base ID is at or below the retired allocation floor")
+	}
 	marker := diskKey(base, diskMarker)
-	_, err := db.GetContext(ctx, marker)
+	_, err = db.GetContext(ctx, marker)
 	if err == nil {
 		return diskInvalid("base ID already allocated")
 	}
@@ -425,19 +434,38 @@ func (idx *DiskIndex) Source() DiskSource { return idx.footer.Source }
 // NextDeadline returns the first finite expiry represented in the fixed base.
 func (idx *DiskIndex) NextDeadline() time.Time { return idx.footer.FirstDeadline }
 
+func readDiskRetiredBaseFloor(ctx context.Context, db *tarp.DB) (uint64, error) {
+	raw, err := db.GetContext(ctx, diskRetiredBaseFloorKey)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if len(raw) != 8 {
+		return 0, diskInvalid("malformed retired base allocation floor")
+	}
+	return binary.BigEndian.Uint64(raw), nil
+}
+
 // RetireDiskBase removes an unpublished or superseded base in bounded Tarp
 // batches. The caller serializes base writers and has stopped selecting the
 // base for new readers. A query already holding a Snapshot keeps its old view.
-// Repeating retirement after cancellation is safe. The ID remains reserved.
+// Repeating retirement after cancellation is safe. A single durable floor
+// prevents reuse of retired IDs without keeping a marker for each base.
 func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
 	if db == nil || base == 0 {
 		return diskInvalid("missing database or base")
 	}
 	marker := diskKey(base, diskMarker)
-	value, err := db.GetContext(ctx, marker)
-	if errors.Is(err, tarp.ErrNotFound) || string(value) == retiredDiskBase {
+	_, err := db.GetContext(ctx, marker)
+	if errors.Is(err, tarp.ErrNotFound) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	retired, err := readDiskRetiredBaseFloor(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -464,37 +492,32 @@ func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
 			}
 		}
 	}
+	if err := batch.flush(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := batch.put(ctx, marker, []byte(retiredDiskBase), false); err != nil {
-		return err
+	// Until this atomic handoff, the marker lets a new attempt find and
+	// finish the retirement. After it, the floor owns the ID reservation.
+	var finish tarp.WriteBatch
+	if base > retired {
+		finish.Put(diskRetiredBaseFloorKey, binary.BigEndian.AppendUint64(nil, base))
 	}
-	return batch.flush()
+	finish.Delete(marker)
+	return db.Apply(&finish)
 }
 
 // NextDiskBase seeks to the first non-retired base after the supplied ID.
 // The caller serializes derived writers and proves an ID is unselected
 // before retiring it.
 func NextDiskBase(ctx context.Context, db *tarp.DB, after uint64) (uint64, error) {
-	id, _, err := nextDiskBase(ctx, db, after, math.MaxUint64)
-	return id, err
-}
-
-// ScanDiskBases finds the next non-retired base, or returns a cursor after a
-// bounded number of retired markers. If both results are zero the scan ended.
-func ScanDiskBases(ctx context.Context, db *tarp.DB, after uint64) (id, resume uint64, err error) {
-	const retiredMarkersPerScan = 64
-	return nextDiskBase(ctx, db, after, retiredMarkersPerScan)
-}
-
-func nextDiskBase(ctx context.Context, db *tarp.DB, after, retiredLimit uint64) (id, resume uint64, err error) {
 	if after == math.MaxUint64 {
-		return 0, 0, nil
+		return 0, nil
 	}
 	snap, err := db.Snapshot()
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	defer func() { _ = snap.Close() }()
 	lower := diskBasePrefix(after + 1)
@@ -502,26 +525,12 @@ func nextDiskBase(ctx context.Context, db *tarp.DB, after, retiredLimit uint64) 
 	_, upper := tarp.PrefixRange(domain)
 	for key, err := range snap.KeysRange(ctx, lower, upper) {
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		if len(key) <= len(lower) || !bytes.HasPrefix(key, domain) {
-			return 0, 0, diskInvalid("malformed base key")
+			return 0, diskInvalid("malformed base key")
 		}
-		id := binary.BigEndian.Uint64(key[len(domain):len(lower)])
-		if bytes.Equal(key, diskKey(id, diskMarker)) {
-			marker, err := snap.GetContext(ctx, key)
-			if err != nil {
-				return 0, 0, err
-			}
-			if string(marker) == retiredDiskBase {
-				retiredLimit--
-				if retiredLimit == 0 {
-					return 0, id, nil
-				}
-				continue
-			}
-		}
-		return id, 0, nil
+		return binary.BigEndian.Uint64(key[len(domain):len(lower)]), nil
 	}
-	return 0, 0, nil
+	return 0, nil
 }
