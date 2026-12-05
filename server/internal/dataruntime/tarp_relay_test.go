@@ -20,13 +20,13 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
 	service := rt.Executor()
 	api := service.Public()
-	const anchor, normal, repaired, stale = "anchor", "normal", "repaired", "stale"
-	targets := []string{normal, repaired, stale}
+	const anchor, normal, retried, stale = "anchor", "normal", "retried", "stale"
+	targets := []string{normal, retried, stale}
 	value := func(key, text string) *pb.Vertex {
 		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}}
 	}
 	if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
-		value(anchor, anchor), value(normal, "old normal"), value(repaired, "old repaired"), value(stale, "old stale"),
+		value(anchor, anchor), value(normal, "old normal"), value(retried, "old retried"), value(stale, "old stale"),
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,8 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 	}
 	stamp = rt.clock.Now()
 	stamp.NodeID = peer
-	original := mutation(2, stamp, value(keyspace.DataPrefix+repaired, "new repaired"))
+	original := mutation(2, stamp, value(keyspace.DataPrefix+retried, "new retried"))
+	revision, relayLength := rt.GraphStore().CommittedRevision(), rt.log.Len()
 	writer := rt.tarp.stage
 	fresh, repairing := 0, 0
 	refuse := true
@@ -101,22 +102,29 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 	}
 	err = service.ApplyMutation(ctx, original)
 	refuse = false
+	pending := service.pendingMutations[peer][2]
 	if !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable ||
-		service.publicationFaultCount != 1 || len(rt.graph.SnapshotVertices()) != 1 {
-		t.Fatalf("definite WAL refusal did not retain the exact applied owner: %v", err)
+		service.publicationFaultCount != 0 || len(rt.graph.SnapshotVertices()) != 0 ||
+		pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
+		rt.GraphStore().CommittedRevision() != revision || rt.log.Len() != relayLength ||
+		requireCommittedOriginSequence(t, service, peer) != 1 {
+		t.Fatalf("definite WAL refusal changed the connected cut: %v", err)
+	}
+	if got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: retried}); err != nil || got.GetVertex().GetString_() != "old retried" {
+		t.Fatalf("definite refusal changed the readable Vertex: %v/%v", got, err)
 	}
 	if err := service.ApplyMutation(ctx, original); err != nil {
 		t.Fatal(err)
 	}
 	rt.tarp.stage = writer
-	if fresh != 1 || repairing != 1 {
-		t.Fatalf("peer Put prepared %d fresh stages and %d repairs, want one of each", fresh, repairing)
+	if fresh != 2 || repairing != 0 || rt.GraphStore().CommittedRevision() != revision+1 || rt.log.Len() != relayLength+1 {
+		t.Fatalf("peer Put prepared %d fresh stages and %d repairs without exactly one publication", fresh, repairing)
 	}
 	if got := len(rt.graph.SnapshotVertices()); got != 0 || rt.graph.VertexCount() != 4 || rt.graph.EdgeCount() != 3 {
-		t.Fatalf("repaired peer Put left %d resident descriptors or changed Graph counts", got)
+		t.Fatalf("retried peer Put left %d resident descriptors or changed Graph counts", got)
 	}
 	if seq, err := service.CommittedOriginSequence(ctx, peer); err != nil || seq != 2 {
-		t.Fatalf("repaired Origin = %d/%v", seq, err)
+		t.Fatalf("retried Origin = %d/%v", seq, err)
 	}
 	for i, target := range targets {
 		edge := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + anchor, Head: keyspace.DataPrefix + target}
@@ -135,13 +143,13 @@ func TestGraphOnlyPeerVertexPutSettlesExactConnectedDescriptors(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for key, want := range map[string]string{normal: "new normal", repaired: "new repaired", stale: "newer local"} {
+	for key, want := range map[string]string{normal: "new normal", retried: "new retried", stale: "newer local"} {
 		got, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
 		if err != nil || got.GetVertex().GetString_() != want {
 			t.Fatalf("selected Vertex %q = %v/%v, want %q", key, got, err, want)
 		}
 	}
-	for key, want := range map[string]string{normal: "old normal", repaired: "old repaired", stale: "newer local"} {
+	for key, want := range map[string]string{normal: "old normal", retried: "old retried", stale: "newer local"} {
 		row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+key)
 		if err != nil || !found || row.Value.GetString_() != want {
 			t.Fatalf("prior pin Vertex %q = %v/%t/%v, want %q", key, row, found, err, want)
