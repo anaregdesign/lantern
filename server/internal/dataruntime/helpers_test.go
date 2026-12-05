@@ -83,9 +83,19 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 	if pending.applied && pending.faulted {
 		return refusal // A supported dirty path already retained the Original.
 	}
+	name, items := replicatedEdgeAddItems(pending.mutation)
 	graph := executor.storedEdgeGraphLocked()
+	var disjointEndpoints map[string]struct{}
+	if graph == nil && len(items) != 0 {
+		graph = executor.dirtyGraphOnlyStoredEdgeGraphLocked()
+		disjointEndpoints = edgeWriteEndpointSet(items)
+		if graph == nil || !graph.StorageBoundTo(executor.runtime.GraphStore()) ||
+			!executor.canStageDisjointEdgeEndpointsLocked(disjointEndpoints) {
+			t.Fatal("peer Add fixture does not own a disjoint, selected preimage")
+		}
+	}
 	if graph == nil || !graph.UsesSettledUnprojectedEdgeHeaders() || pending.applied || pending.faulted {
-		t.Fatal("peer graph fixture does not own a clean staged publication cut")
+		t.Fatal("peer graph fixture does not own a staged publication cut")
 	}
 	if err := executor.admitOriginWrite(ctx, origin, seq-1, true); err != nil {
 		t.Fatal(err)
@@ -148,8 +158,14 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 		executor.retainReplicatedEdgeReset(pending, name, effect, refusal)
 		return refusal
 	}
-	name, items := replicatedEdgeAddItems(pending.mutation)
-	stage, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
+	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
+	var ordinary bool
+	var err error
+	if disjointEndpoints != nil {
+		stage, ordinary, err = executor.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, stamp, nil, disjointEndpoints, true)
+	} else {
+		stage, err = graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
+	}
 	if err != nil || stage == nil {
 		t.Fatalf("stage accepted Original: %v", err)
 	}
@@ -158,14 +174,21 @@ func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *
 	if err != nil {
 		t.Fatal(err)
 	}
-	retain := stage.RetainGraphOnlyStoredEdgeAppend
-	if executor.runtime.ReceiptsEnabled() {
-		retain = stage.TryRetainScopedStoredEdgeAppend
+	if ordinary {
+		effect.addStorage, err = stage.RetainOrdinaryStoredAppend()
+		if err != nil || !effect.addStorage.Floors.HasWriteScope() {
+			t.Fatalf("peer Add fixture has no ordinary repair owner: %v", err)
+		}
+	} else {
+		retain := stage.RetainGraphOnlyStoredEdgeAppend
+		if executor.runtime.ReceiptsEnabled() {
+			retain = stage.TryRetainScopedStoredEdgeAppend
+		}
+		if retained, err := retain(); err != nil || !retained {
+			t.Fatalf("peer Add fixture has no exact repair owner: %t/%v", retained, err)
+		}
+		effect.ownedRows = stage.StoredEdgeAddOwner()
 	}
-	if retained, err := retain(); err != nil || !retained {
-		t.Fatalf("peer Add fixture has no exact repair owner: %t/%v", retained, err)
-	}
-	effect.ownedRows = stage.StoredEdgeAddOwner()
 	stage.Commit()
 	pending.applied, pending.opName, pending.walOp = true, name, effect
 	executor.markGraphWALPublicationFault(pending, refusal)

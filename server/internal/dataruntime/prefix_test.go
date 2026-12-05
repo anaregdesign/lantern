@@ -1353,7 +1353,7 @@ func checkCausalEdgePrefixDeleteDefersUnprovedOmittedScope(t *testing.T, rt *Ser
 	err := withStoredEdgePrefixPeerOnDirtyCut(t, rt, svc, func() error {
 		restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 4}}, rejected)
 		defer restore()
-		return svc.ApplyMutation(ctx, add)
+		return retainPeerGraphOriginalForTest(t, svc, add)
 	})
 	if !errors.Is(err, rejected) || svc.provedPeerGraphOwner(peer) == nil || svc.publicationFaultCount != 1 {
 		t.Fatalf("pending overlapping protected Add = %v", err)

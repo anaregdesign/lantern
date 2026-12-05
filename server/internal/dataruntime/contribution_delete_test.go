@@ -731,8 +731,8 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 			peer, otherPeer := hlc.NodeID{14}, hlc.NodeID{15}
 			added, masked := graphcache.ContribID{3}, graphcache.ContribID{4}
 			stamp := runtime.clock.Now()
-			// An unrelated ordinary pending write makes implicit endpoint
-			// custody use the ordinary Add planner on this reopened graph.
+			// Hold a disjoint write so the fixture can establish an ordinary
+			// applied Append on the reopened, unprojected Edge.
 			otherMutation := &pb.Mutation{
 				Origin: otherPeer[:], Seq: 1, Hlc: newHLC(stamp.WallNs+1, otherPeer), NamespaceFormat: keyspace.Version,
 				Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
@@ -778,7 +778,11 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				t.Fatalf("unrelated write did not retain a pending WAL: %v", err)
 			}
 			resident := runtime.graph.ResidentEdgeCount()
-			err = executor.ApplyMutation(ctx, add)
+			if test.appendSucceeds {
+				err = executor.ApplyMutation(ctx, add)
+			} else {
+				err = retainPeerGraphOriginalForTest(t, executor, add)
+			}
 			runtime.tarp.stage = original
 			if !stagedAdd {
 				t.Fatal("initial Add did not reach the prepared row writer")
@@ -805,7 +809,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				return
 			}
 			if !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, peer) != 0 {
-				t.Fatalf("ordinary peer Add was not retained after WAL rejection: %v", err)
+				t.Fatalf("fixture did not keep the applied ordinary peer Add unselected: %v", err)
 			}
 			pending := executor.pendingMutations[peer][1]
 			if pending == nil || !pending.applied {
