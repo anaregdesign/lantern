@@ -99,6 +99,67 @@ func TestVertexHeaderBindsAttachmentOnOneCut(t *testing.T) {
 	}
 }
 
+func TestChargedVertexHeaderChecksIndexedWidthBeforeReading(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const malformed, absent = "oversized", "absent"
+	var malformedKeyBytes, absentKeyBytes int
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, out Writer) error {
+		badKey, err := rows.vertexKey(gen, rowcodec.VertexMetadataFamily, malformed)
+		if err != nil {
+			return err
+		}
+		missingKey, err := rows.vertexKey(gen, rowcodec.VertexMetadataFamily, absent)
+		if err != nil {
+			return err
+		}
+		malformedKeyBytes, absentKeyBytes = len(badKey), len(missingKey)
+		out.Put(badKey, make([]byte, 1<<20))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		refusal := errors.Join(tarp.ErrNotFound, errors.New("header workspace unavailable"))
+		for _, trial := range []struct {
+			name    string
+			request int
+			refused error
+			want    error
+		}{
+			{malformed, malformedKeyBytes + 1<<20, refusal, refusal},
+			{malformed, malformedKeyBytes + 1<<20, nil, ErrInvalidRow},
+			{absent, absentKeyBytes, nil, nil},
+		} {
+			var calls int
+			header, found, err := rows.readVertexHeader(ctx, view.Snapshot, view.Generation, trial.name, func(bytes int) error {
+				calls++
+				if bytes != trial.request {
+					t.Fatalf("raw header admission = %d, want %d", bytes, trial.request)
+				}
+				return trial.refused
+			})
+			if header != (VertexHeader{}) || found || calls != 1 || !errors.Is(err, trial.want) {
+				t.Fatalf("charged header %q = %+v/%t/%v after %d calls", trial.name, header, found, err, calls)
+			}
+			if trial.refused != nil && err != refusal {
+				t.Fatalf("indexed-width probe replaced the caller's refusal: %v", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestVertexProjectionTracksExpiryAndValidatesReopen(t *testing.T) {
 	db, err := tarp.Open(t.TempDir(), tarp.Options{})
 	if err != nil {
