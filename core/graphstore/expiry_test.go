@@ -706,6 +706,62 @@ func reclaimTestChunk(ctx context.Context, rows *Rows[string, string], db *DB, n
 	return next, err
 }
 
+func TestReclaimExpiredChunkRefusesInvalidWriterPreimage(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(3000, 0).UTC()
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+		return errors.Join(
+			rows.PutVertex(b, gen, "a", Vertex[string]{Value: "first", Expiration: at}),
+			rows.PutVertex(b, gen, "b", Vertex[string]{Value: "second", Expiration: at}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	plan, err := rows.DiscoverExpiryChunk(ctx, db, at, ExpiryCursor{})
+	if err != nil || len(plan.rows) != 2 {
+		t.Fatalf("two due Vertices not discovered: %d/%v", len(plan.rows), err)
+	}
+	target := plan.rows[1]
+	invalid := bytes.Repeat([]byte("not a Vertex header"), 4096)
+	if err := db.raw.Put(target.Key, invalid); err != nil {
+		t.Fatal(err)
+	}
+	restore := corruptDATAValue(t, dir, invalid)
+	next, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if !errors.Is(err, ErrInvalidRow) || next.Generation() != plan.start.Generation() ||
+		len(effects.Vertices) != 0 || db.CommittedRevision() != old.Revision {
+		t.Fatalf("writer accepted a malformed replacement or changed the cut: next=%+v effects=%+v revision=%d err=%v",
+			next, effects, db.CommittedRevision(), err)
+	}
+	restore()
+	if err := db.raw.Put(target.Key, target.Value); err != nil {
+		t.Fatal(err)
+	}
+	next, effects, err = rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if err != nil || next.Generation() != old.Generation || len(effects.Vertices) != 2 || db.CommittedRevision() != old.Revision+1 {
+		t.Fatalf("corrected attempt = %+v/%+v/revision %d/%v", next, effects, db.CommittedRevision(), err)
+	}
+	for _, row := range []struct{ key, value string }{{"a", "first"}, {"b", "second"}} {
+		if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, row.key); err != nil || !found || got.Value != row.value {
+			t.Fatalf("old pin Vertex %q = %q/%t/%v, want %q", row.key, got.Value, found, err, row.value)
+		}
+	}
+}
+
 func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{})

@@ -52,7 +52,10 @@ const (
 	onlineExpiryTurnTime      = 5 * time.Millisecond
 	onlineExpiryYield         = time.Millisecond
 	structuralExpiryTurnEdges = 128
+	structuralExpiryTurnBytes = 1 << 20
 )
+
+var errStructuralHeaderTurnFull = errors.New("graphcache: structural expiry header turn full")
 
 type onlineStorageExpiry struct {
 	at                time.Time
@@ -529,6 +532,15 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 	}
 	started := time.Now()
 	visited := 0
+	remaining := structuralExpiryTurnBytes
+	admitHeader := func(bytes int) error {
+		if visited > 0 && (visited >= structuralExpiryTurnEdges || bytes > remaining || time.Since(started) >= onlineExpiryTurnTime) {
+			return errStructuralHeaderTurnFull
+		}
+		// The first valid header in a turn can exceed the byte target.
+		remaining -= bytes
+		return nil
+	}
 	pageScanned := false
 	for {
 		var pending, paused, budgetReached bool
@@ -595,13 +607,13 @@ func (c *GraphCache[S, T]) reclaimStoredStructuralEdges(ctx context.Context, mai
 			if cursor.hasAfter {
 				after = &cursor.after
 			}
-			for entry, err := range c.storage.rows.Edges(ctx, snap, gen, "", "", after, false) {
-				if err != nil {
-					return err
-				}
-				if visited > 0 && (visited == structuralExpiryTurnEdges || time.Since(started) >= onlineExpiryTurnTime) {
+			for entry, err := range c.storage.rows.EdgeHeadersAfterWithReadAdmission(ctx, view.Rows(), after, admitHeader) {
+				if errors.Is(err, errStructuralHeaderTurnFull) {
 					paused = true
 					return nil
+				}
+				if err != nil {
+					return err
 				}
 				if (!haveTail || entry.Key.Tail != tail) && budget > 0 && stats.ScannedTails >= budget {
 					budgetReached = true

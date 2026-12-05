@@ -86,9 +86,9 @@ func (r *Rows[K, V]) decodeEdgeKey(k rowcodec.EdgeTuple) (EdgeKey[K], error) {
 	return EdgeKey[K]{Tail: tail, Head: head}, err
 }
 
-func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, opts []tarp.ScanOption, yield func(EdgeEntry[K], error) bool) bool {
+func (r *Rows[K, V]) yieldEdges(rows iter.Seq2[tarp.Entry, error], yield func(EdgeEntry[K], error) bool) bool {
 	var zero EdgeEntry[K]
-	for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper, opts...) {
+	for row, err := range rows {
 		if err != nil {
 			yield(zero, err)
 			return false
@@ -115,29 +115,58 @@ func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds
 	return true
 }
 
+func (r *Rows[K, V]) edgeScanBounds(gen uint64, tailPrefix string, after *EdgeKey[K], reverse bool) (scanBounds, error) {
+	prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
+	if err != nil {
+		return scanBounds{}, err
+	}
+	bounds := prefixBounds(append(prefix, tarp.EncodeOrderedStringPrefix(tailPrefix)...))
+	if after != nil {
+		cursor, err := r.edgeKey(gen, rowcodec.EdgeFamily, *after)
+		if err != nil {
+			return scanBounds{}, err
+		}
+		bounds = bounds.after(cursor, reverse)
+	}
+	return bounds, nil
+}
+
+// EdgeHeadersAfterWithReadAdmission reserves the next encoded Edge key and
+// maximum header width before reconstructing the key on the pinned cut.
+func (r *Rows[K, V]) EdgeHeadersAfterWithReadAdmission(ctx context.Context, cut GenerationRows, after *EdgeKey[K],
+	admit func(int) error,
+) iter.Seq2[EdgeEntry[K], error] {
+	return func(yield func(EdgeEntry[K], error) bool) {
+		if cut.generationCut == nil || cut.snapshot == nil {
+			yield(EdgeEntry[K]{}, ErrGenerationChanged)
+			return
+		}
+		bounds, err := r.edgeScanBounds(cut.generation, "", after, false)
+		if err != nil {
+			yield(EdgeEntry[K]{}, err)
+			return
+		}
+		keys := cut.snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+			return admit(width + scopedEdgeValueBytes)
+		})
+		r.yieldEdges(rowcodec.ScanSized(ctx, cut.snapshot, keys, checkEdgeValueWidth), yield)
+	}
+}
+
 // Edges walks physical Edge headers in (tail, head) order. For a partial
 // head it seeks each matching tail once, then reads only the matching head
 // interval. KeysRange avoids loading values to discover the next tail.
 func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix, headPrefix string, after *EdgeKey[K], reverse bool) iter.Seq2[EdgeEntry[K], error] {
 	return func(yield func(EdgeEntry[K], error) bool) {
 		var zero EdgeEntry[K]
-		p, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
+		bounds, err := r.edgeScanBounds(gen, tailPrefix, after, reverse)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		bounds := prefixBounds(append(p, tarp.EncodeOrderedStringPrefix(tailPrefix)...))
-		if after != nil {
-			cursor, err := r.edgeKey(gen, rowcodec.EdgeFamily, *after)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			bounds = bounds.after(cursor, reverse)
-		}
 		opts := scanOptions(reverse)
 		if headPrefix == "" {
-			r.yieldEdges(ctx, snap, bounds, opts, yield)
+			r.yieldEdges(snap.ScanRange(ctx, bounds.lower, bounds.upper, opts...), yield)
 			return
 		}
 		head := tarp.EncodeOrderedStringPrefix(headPrefix)
@@ -166,7 +195,7 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 			}
 			tailRange := prefixBounds(tail)
 			match := bounds.intersect(prefixBounds(append(tail, head...)))
-			if !r.yieldEdges(ctx, snap, match, opts, yield) {
+			if !r.yieldEdges(snap.ScanRange(ctx, match.lower, match.upper, opts...), yield) {
 				return
 			}
 			if reverse {

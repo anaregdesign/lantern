@@ -1881,6 +1881,85 @@ func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
 	}
 }
 
+type structuralHeaderProbeCodec struct {
+	tarp.StringCodec
+	laterDecodes int
+}
+
+func (c *structuralHeaderProbeCodec) Decode(data []byte) (string, error) {
+	key, err := c.StringCodec.Decode(data)
+	if key == "later" {
+		c.laterDecodes++
+	}
+	return key, err
+}
+
+func TestOnlineStructuralExpiryAdmitsHeadersBeforeDecoding(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	codec := new(structuralHeaderProbeCodec)
+	rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The physical key escapes each NUL. This one valid key exceeds the
+	// 1 MiB header-turn allowance by itself, regardless of the time target.
+	wide := graphstore.EdgeKey[string]{Tail: "a", Head: "a" + strings.Repeat("\x00", 1<<19)}
+	later := graphstore.EdgeKey[string]{Tail: wide.Tail, Head: "later"}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			putTestResetEdge(rows, w, gen, wide, graphstore.Edge{}, graphstore.Source{}),
+			putTestResetEdge(rows, w, gen, later, graphstore.Edge{}, graphstore.Source{Weight: 1}),
+			rows.MarkSourceOrder(w, gen),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	graph := NewGraphCacheWithStaging[string, string](time.Hour)
+	graph.RetainDanglingEdgeHistory()
+	base, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.RestoreStorage(ctx, rows, base), base.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	codec.laterDecodes = 0
+	gate := storageMaintenance{run: func(apply func() error) error { return apply() }, ownsSettledGraph: true}
+	var stats GCSweepStats
+	at := time.Unix(100, 0).UTC()
+	zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, gate, at, &stats)
+	if err != nil || !more || zero != 1 || dangling != 0 || stats.ScannedEdges != 1 || codec.laterDecodes != 0 {
+		t.Fatalf("wide header turn = %d/%d/%t/%v stats=%+v, next key decoded %d times",
+			zero, dangling, more, err, stats, codec.laterDecodes)
+	}
+	if _, found, err := rows.GetEdge(pin.Snapshot, pin.Generation, wide); err != nil || !found {
+		t.Fatalf("old pin lost wide Edge: %t/%v", found, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, wide)
+	}); err != nil {
+		t.Fatalf("wide Edge did not retire on the selected cut: %v", err)
+	}
+	zero, dangling, more, err = graph.reclaimStoredStructuralEdges(ctx, gate, at, &stats)
+	if err != nil || more || zero != 0 || dangling != 0 || stats.ScannedEdges != 2 || stats.ScannedTails != 1 || codec.laterDecodes == 0 {
+		t.Fatalf("resumed header turn = %d/%d/%t/%v stats=%+v, next key decoded %d times",
+			zero, dangling, more, err, stats, codec.laterDecodes)
+	}
+}
+
 func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 	for _, route := range []string{"primary", "structural", "startup", "owned primary with durable D3 and D4"} {
 		t.Run(route, func(t *testing.T) {

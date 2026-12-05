@@ -92,28 +92,26 @@ func (p *expiryDiscoveryPage) admit(width int64) error {
 }
 
 func (p *expiryDiscoveryPage) readValue(ctx context.Context, snap *tarp.Snapshot, key []byte, family byte) ([]byte, error) {
+	checkWidth := expiryValueWidth(family)
 	return snap.GetDataWithAdmission(ctx, key, func(width int64) error {
 		if err := p.admit(width); err != nil {
 			return err
 		}
-		switch family {
-		case rowcodec.VertexMetadataFamily:
-			return checkVertexHeaderSize(width)
-		case rowcodec.SourceFamily:
-			if width == sourceSize {
-				return nil
-			}
-		case rowcodec.EdgeFamily:
-			if width == logicalEdgeValueBytes || width == scopedEdgeValueBytes {
-				return nil
-			}
-		default:
-			if width == rowcodec.MetadataSize {
-				return nil
-			}
-		}
-		return fmt.Errorf("%w: invalid expiry row value size in family %d", ErrInvalidRow, family)
+		return checkWidth(width)
 	})
+}
+
+func expiryValueWidth(family byte) func(int64) error {
+	switch family {
+	case rowcodec.VertexMetadataFamily:
+		return checkVertexHeaderSize
+	case rowcodec.SourceFamily:
+		return checkSourceValueWidth
+	case rowcodec.EdgeFamily:
+		return checkEdgeValueWidth
+	default:
+		return checkFloorWidth
+	}
 }
 
 func (p *expiryDiscoveryPage) visit(key []byte, row tarp.Entry, due bool) bool {
@@ -406,8 +404,9 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 			return nil
 		}
 		var reclaimedDeadline time.Time
+		checkWidth := expiryValueWidth(plan.family)
 		for _, row := range plan.rows {
-			value, err := snap.GetContext(ctx, row.Key)
+			value, err := snap.GetContextWithAdmission(ctx, row.Key, checkWidth)
 			if errors.Is(err, tarp.ErrNotFound) {
 				continue
 			}
@@ -454,7 +453,10 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 	return next, effects, witness, nil
 }
 
-const startupExpiryCutoffFamily byte = 251
+const (
+	startupExpiryCutoffFamily byte = 251
+	startupExpiryCutoffSize        = 8 + 8 + 4
+)
 
 func startupExpiryCutoffKey(gen uint64) []byte {
 	return append(ServicePrefix(gen), startupExpiryCutoffFamily)
@@ -464,14 +466,15 @@ func startupExpiryCutoffKey(gen uint64) []byte {
 // expiry page. A completed sweep on an unchanged cut can reuse this cutoff.
 // Once a different application write commits, its revision invalidates it.
 func (v *ReadView) StartupExpiryCutoff(ctx context.Context) (time.Time, error) {
-	value, err := v.Snapshot.GetContext(ctx, startupExpiryCutoffKey(v.Generation))
+	value, err := v.Snapshot.GetContextWithAdmission(ctx, startupExpiryCutoffKey(v.Generation),
+		rowcodec.RequireValueWidth(startupExpiryCutoffSize, "startup expiry cutoff"))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	if len(value) != 20 || binary.BigEndian.Uint32(value[16:]) >= 1e9 {
+	if binary.BigEndian.Uint32(value[16:]) >= 1e9 {
 		return time.Time{}, ErrInvalidRow
 	}
 	revision := binary.BigEndian.Uint64(value[:8])
