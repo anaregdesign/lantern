@@ -856,6 +856,185 @@ func TestGraphOnlyMissingContributionDeleteOverPendingVertexPut(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyContributionDeleteBesidePendingFloorOnlyContributionDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		peer, priorFirst, hasEdge bool
+	}{
+		{name: "local floor only before prior"},
+		{name: "peer floor only after prior", peer: true, priorFirst: true},
+		{name: "local terminal after prior", priorFirst: true, hasEdge: true},
+		{name: "peer terminal before prior", peer: true, hasEdge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+			s := rt.Executor().WithTombstoneTTL(time.Hour)
+			live := graphstore.EdgeKey[string]{Tail: "data:a", Head: "data:b"}
+			absent := graphstore.EdgeKey[string]{Tail: live.Tail, Head: "data:prior"}
+			target := graphstore.EdgeKey[string]{Tail: live.Tail, Head: "data:victim"}
+			id := graphcache.ContribID{9}
+			if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.hasEdge {
+				if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+					Edge: &pb.Edge{Tail: "a", Head: "victim", Weight: 7}, ContribId: id[:],
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse adjacent C2 publication")}
+			_, prior := holdPeerFloorOnlyContributionDeleteForTest(t, rt, s, live, absent, refused)
+			priorOrigin := hlc.NodeID(prior.GetOrigin())
+			held := s.provedPeerGraphOwner(priorOrigin)
+			priorFrame, err := encodeRelayRecord(held.walOp, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate := s.lockPublicationGate("test_c2_scope", false)
+			samePair := s.canStageDisjointContributionDeleteLocked([]graphcache.EdgeContributionKey[string]{
+				{Tail: target.Tail, Head: target.Head, ContribID: id},
+				{Tail: absent.Tail, Head: absent.Head, ContribID: id},
+			})
+			gate.Unlock()
+			if samePair {
+				t.Fatal("a Delete on the held pair cannot bypass the original C2 even with a different contribution ID")
+			}
+			origin := rt.NodeID()
+			if tc.peer {
+				origin = hlc.NodeID{4}
+			}
+			seq := requireCommittedOriginSequence(t, s, origin)
+			stamp := rt.clock.Now().WallNs
+			request := func(tail, head string) *pb.DeleteEdgeContributionsRequest {
+				key := &pb.EdgeContributionKey{Tail: tail, Head: head, ContribId: id[:]}
+				return &pb.DeleteEdgeContributionsRequest{Contributions: []*pb.EdgeContributionKey{key, key}}
+			}
+			original := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: seq + 1, Hlc: newHLC(stamp, origin),
+				TombstoneExpiration: timestamppb.New(time.Unix(0, stamp).Add(time.Hour)),
+				Op:                  &pb.MutationOp{Op: &pb.MutationOp_DeleteEdgeContributions{DeleteEdgeContributions: request(target.Tail, target.Head)}},
+			}
+			var wantDeleted int32
+			if tc.hasEdge {
+				wantDeleted = 1
+			}
+			apply := func() error {
+				if tc.peer {
+					return s.ApplyMutation(ctx, original)
+				}
+				resp, err := s.Public().DeleteEdgeContributions(ctx, request("a", "victim"))
+				if err == nil && (!slices.Equal(resp.GetExisted(), []bool{tc.hasEdge, false}) || resp.GetDeleted() != wantDeleted) {
+					t.Fatalf("local C2 outcomes = %v", resp)
+				}
+				return err
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(view *graphstore.ReadView, wantPrior, wantDelete bool) {
+				t.Helper()
+				for _, floor := range []struct {
+					key    graphstore.EdgeKey[string]
+					id     graphcache.ContribID
+					origin hlc.NodeID
+					want   bool
+				}{
+					{absent, graphcache.ContribID(prior.GetOp().GetDeleteEdgeContribution().GetContribId()), priorOrigin, wantPrior},
+					{target, id, origin, wantDelete},
+				} {
+					if got, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{
+						Kind: graphstore.ContributionTombstone, Tail: floor.key.Tail, Head: floor.key.Head, ContribID: floor.id,
+					}); err != nil || found != floor.want || found && (got.HLC.NodeID != floor.origin || got.Expiration.IsZero()) {
+						t.Fatalf("C2 floor for %v = %+v/%t/%v, want Origin %x, present %t", floor.key, got, found, err, floor.origin, floor.want)
+					}
+				}
+				if tc.hasEdge && !wantDelete {
+					source, found, err := rows.GetSource(view.Snapshot, view.Generation, target, graphstore.SourceID{ContribID: id})
+					if err != nil || !found || source.Weight != 7 {
+						t.Fatalf("unselected C2 removed the original Source: %+v/%t/%v", source, found, err)
+					}
+				} else if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, absent); err != nil {
+					t.Fatal(err)
+				}
+				if err := rows.CheckIncomingEdge(view.Snapshot, view.Generation, live); err != nil {
+					t.Fatal(err)
+				}
+			}
+			current := func(wantPrior, wantDelete bool) {
+				t.Helper()
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					check(view, wantPrior, wantDelete)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tip, _ := rt.log.LastSeq()
+			restore := rejectGraphStageAfterRowsForTest(rt, refused)
+			err = apply()
+			restore()
+			pending := s.pendingMutations[origin][seq+1]
+			if !errors.Is(err, refused) || s.pendingLocalMutation != nil || s.publicationFaultCount != 1 ||
+				s.provedPeerGraphOwner(priorOrigin) != held || rt.GraphStore().CommittedRevision() != old.Revision ||
+				requireCommittedOriginSequence(t, s, origin) != seq ||
+				pending != nil && (pending.applied || pending.walOp != nil || pending.originProof != nil) {
+				t.Fatalf("definitely refused C2 changed the cut or took a second owner: %v, faults=%d", err, s.publicationFaultCount)
+			}
+			current(false, false)
+			if tc.priorFirst {
+				if err := s.ApplyMutation(ctx, prior); err != nil {
+					t.Fatal(err)
+				}
+				current(true, false)
+			}
+			if err := apply(); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.priorFirst {
+				current(false, true)
+				if err := s.ApplyMutation(ctx, prior); err != nil {
+					t.Fatal(err)
+				}
+			}
+			current(true, true)
+			check(old, false, false)
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt = openDurableD3SnapshotTestRuntime(t, dir, 1)
+			current(true, true)
+			last, _ := rt.log.LastSeq()
+			entries := mustRetainedPayloads(t, rt.log)
+			first, second := entries[len(entries)-2], entries[len(entries)-1]
+			if !tc.priorFirst {
+				first, second = second, first
+			}
+			frame, err := encodeRelayRecord(first.Op, 0)
+			retry, ok := second.Op.(*graphDeleteEffectEnvelope)
+			if err != nil || !bytes.Equal(frame, priorFrame) || !ok || !slices.Equal(retry.AcceptedIndexes, []uint32{0, 1}) ||
+				tc.peer && !proto.Equal(retry.GraphMutation(), original) || last != tip+2 ||
+				requireCommittedOriginSequence(t, rt.Executor(), priorOrigin) != 1 ||
+				requireCommittedOriginSequence(t, rt.Executor(), origin) != seq+1 {
+				t.Fatalf("reopened exact C2 Originals/frontiers = %v/%v", err, retry)
+			}
+		})
+	}
+}
+
 func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 	for _, test := range []struct {
 		name            string

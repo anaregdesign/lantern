@@ -196,7 +196,22 @@ func (s *Executor) needsSettledEdgeDeletePreimage() bool {
 }
 
 func (s *Executor) canStageDisjointContributionDeleteLocked(keys []graphcache.EdgeContributionKey[string]) bool {
-	return s.canStageDisjointEdgeEndpointsLocked(contributionDeleteEndpoints(keys))
+	endpoints := contributionDeleteEndpoints(keys)
+	pairs := make(map[graphcache.EdgeKey[string]]struct{}, len(keys))
+	for _, key := range keys {
+		pairs[graphcache.EdgeKey[string]{Tail: key.Tail, Head: key.Head}] = struct{}{}
+	}
+	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+		if effect, ok := op.(*graphDeleteEffectEnvelope); ok && effect != nil && effect.contributionRows.FloorOnly() {
+			// A floor-only Original has no incidence to borrow, but still
+			// owns the causal preimage of its exact pairs.
+			return !effect.contributionRows.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
+				_, overlap := pairs[key]
+				return overlap
+			})
+		}
+		return !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints)
+	})
 }
 
 func contributionDeleteEndpoints(keys []graphcache.EdgeContributionKey[string]) map[string]struct{} {
