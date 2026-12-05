@@ -408,6 +408,24 @@ var (
 		{"resource_exhausted", string(search.WorkExpirationVisits)},
 		{"internal", "internal"},
 	}
+	// Per-member observations keep the current peer label. Bound the
+	// number of children for each peer independently of error text.
+	replicationDropReasons = []string{
+		"discovery_failed",
+		"peer_rejected",
+		"peerstatus_failed",
+		"namespace_format_mismatch",
+		"snapshot_format_mismatch",
+		"local_origin_unavailable",
+		"catchup_failed",
+		"clean",
+		"ctx_cancel",
+		"dial_failed",
+		"subscribe_failed",
+		"snapshot_failed",
+		"self_echo_upgrade",
+		"self_echo",
+	}
 	// replicationApplyOps covers every pb.MutationOp oneof variant. The
 	// service layer translates the proto-internal case selector into one
 	// of these strings; unknown variants fall through to "unknown" so a
@@ -544,7 +562,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		}, []string{"peer", "reason"}),
 		replicationLag: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "lantern_replication_lag_seq",
-			Help: "Per-(peer, origin) replication lag in mutation seq units (peer last_seq minus local last_applied_seq). 0 means caught up; only set when the peer reports its own origin row.",
+			Help: "Per-(peer, origin) replication lag in mutation seq units (peer last_seq minus local last_applied_seq). 0 means caught up, including when the certified native responder point is empty.",
 		}, []string{"peer", "origin"}),
 		antiEntropyCycles: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lantern_anti_entropy_cycles_total",
@@ -1070,11 +1088,31 @@ func (o pubsubObserver) RecordEnqueueDepth(depth int)    { o.m.OnPubsubQueueDept
 func (o pubsubObserver) RecordDrop(policy string)        { o.m.OnPubsubDrop(policy) }
 func (o pubsubObserver) ObserveDispatch(d time.Duration) { o.m.OnPubsubDispatchDuration(d) }
 
+// ForgetReplicationPeerOrigin releases metrics for a replaced graph Origin.
+func (m *DomainMetrics) ForgetReplicationPeerOrigin(peer, origin string) {
+	m.replicationLag.DeleteLabelValues(peer, origin)
+	m.antiEntropyGapsFound.DeleteLabelValues(peer, origin)
+}
+
+// ForgetReplicationPeer releases all series for a retired signed member. The
+// native observation owner serializes this with the last admitted update.
+func (m *DomainMetrics) ForgetReplicationPeer(peer, origin string) {
+	m.ForgetReplicationPeerOrigin(peer, origin)
+	m.replicationDropped.DeletePartialMatch(prometheus.Labels{"peer": peer})
+	m.searchConfigMatch.DeleteLabelValues(peer)
+	m.searchConfigMismatch.DeleteLabelValues(peer)
+	m.peerConnected.DeleteLabelValues(peer)
+	m.snapshotReplayedTotal.DeleteLabelValues(peer)
+	m.snapshotVertices.DeleteLabelValues(peer)
+	m.snapshotEdges.DeleteLabelValues(peer)
+	m.snapshotDuration.DeleteLabelValues(peer)
+}
+
 // OnReplicationDropped increments lantern_replication_dropped_total for a
 // dropped frame or failed peer interaction. peer is the peer's RPC
 // address; reason is a short identifier (see metric Help text).
 func (m *DomainMetrics) OnReplicationDropped(peer, reason string) {
-	m.replicationDropped.WithLabelValues(peer, reason).Inc()
+	m.replicationDropped.WithLabelValues(peer, sanitizeLabel(reason, replicationDropReasons, "unknown")).Inc()
 }
 
 // SetReplicationLag sets the per-(peer, origin) replication lag gauge in

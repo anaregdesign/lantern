@@ -197,6 +197,11 @@ exact Prometheus series.
 | `lantern_subscribe_active_streams` | gauge | Inbound subscribers (peers + external CDC). Drop = peer disconnect or CDC consumer crash. |
 | `lantern_subscribe_dropped_total{reason}` | counter | `reason=gapped` means a peer's `from_seq` fell off the ring buffer (the pump re-snapshots automatically); `reason=send_failed` is a broken outbound stream. |
 
+Peer-labelled series follow the last successfully applied signed roster.
+Removing a peer retires its series. An unchanged renewal or a rejected
+replacement preserves them. The lag and gap series follow the current graph
+Origin reported by each peer. Per-peer counters can restart after rejoining.
+
 ### 4.2 Resource / cache health
 
 | Metric | What it tells you |

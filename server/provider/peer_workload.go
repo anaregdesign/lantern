@@ -11,6 +11,13 @@ import (
 
 type workloadPeerSource struct{ peer *PeerIdentityRuntime }
 
+func (s workloadPeerSource) ObservePeer(peer string) replication.PeerObservation {
+	if observations := s.peer.observations.Load(); observations != nil {
+		return observations.capture(peer)
+	}
+	return nil
+}
+
 func (s workloadPeerSource) Resolve(ctx context.Context) ([]string, error) {
 	if err := s.peer.CheckWorkload(ctx); err != nil {
 		return nil, err

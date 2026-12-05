@@ -133,6 +133,36 @@ func (g *Gate) MaxLag() uint64 {
 	return g.maxLag
 }
 
+// ReplacePeerLag applies one signed workload's current graph Origin sample
+// at once. A previous Origin must not keep blocking readiness after the
+// same current member starts reporting a different certified graph Origin.
+func (g *Gate) ReplacePeerLag(peer, previous, origin string, gap uint64) {
+	if !g.hasPeers {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if previous != "" && previous != origin {
+		delete(g.lags, peer+"\x00"+previous)
+	}
+	key := peer + "\x00" + origin
+	if gap == 0 {
+		delete(g.lags, key)
+	} else {
+		g.lags[key] = gap
+	}
+	g.evaluateLocked()
+}
+
+// ForgetPeer discards observations only after the signed member was retired.
+func (g *Gate) ForgetPeer(peer, origin string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.lags, peer+"\x00"+origin)
+	delete(g.searchConfig, peer)
+	g.evaluateLocked()
+}
+
 // SetLag records the latest observed lag for a (peer, origin) row in
 // mutation-seq units. A value of 0 clears the row (caught up). In
 // single-instance mode this is a no-op.

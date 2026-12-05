@@ -23,6 +23,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/readiness"
 )
 
 func TestAntiEntropyUsesInjectedSnapshotInstallerAndResumes(t *testing.T) {
@@ -326,6 +327,40 @@ func TestAntiEntropyDefersToAdvancingPumpButRepairsStalledOrigin(t *testing.T) {
 	if len(subscribes) != 1 || len(snapshots) != 1 || installer.installCount() != 1 {
 		t.Fatalf("stalled origin did not Snapshot on proven gap: subscribes=%d snapshots=%d installs=%d",
 			len(subscribes), len(snapshots), installer.installCount())
+	}
+}
+
+func TestAntiEntropyClearsLagWhenPumpCatchesUp(t *testing.T) {
+	origin := hlc.NodeID{0x54}
+	peer := &installerTestPeer{
+		requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:     origin,
+		originSeq:      10,
+	}
+	server := startInstallerTestPeer(t, peer)
+	pump := NewPump(Config{}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
+	local := &advancingLocalState{}
+	local.seq.Store(1)
+	pump.tracker.recordEvent(server.URL, 1, time.Now())
+	gate := readiness.NewGate(2, true, nil)
+	gate.MarkBootstrapped()
+	driver := NewAntiEntropy(AntiEntropyConfig{
+		HTTPClient: defaultH2CClient(), SubscribeTimeout: time.Second,
+		Pump: pump, Lifecycle: gate,
+	}, local, nil, NewGraphOnlySnapshotInstaller(nil, nil))
+
+	driver.tickPeer(t.Context(), server.URL)
+	if gate.Ready() {
+		t.Fatal("readiness omitted the observed gap while the Pump was advancing")
+	}
+	local.seq.Store(10)
+	pump.tracker.recordEvent(server.URL, 10, time.Now())
+	driver.tickPeer(t.Context(), server.URL)
+	if !gate.Ready() {
+		t.Fatal("a certified current Origin did not clear the previous gap")
+	}
+	if subscribes, snapshots := peer.requests(); len(subscribes) != 0 || len(snapshots) != 0 {
+		t.Fatalf("the active Pump was duplicated by repair: Subscribes=%d Snapshots=%d", len(subscribes), len(snapshots))
 	}
 }
 

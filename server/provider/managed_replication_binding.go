@@ -122,6 +122,9 @@ func NewManagedReplicationRuntime(
 	if err := manager.Register(ctx, operationalpolicy.GroupReplication, owner); err != nil {
 		return managedReplicationCertified{}, err
 	}
+	if err := bindPeerObservations(resolver, lifecycle, pumpMetrics, antiMetrics); err != nil {
+		return managedReplicationCertified{}, err
+	}
 	result := managedReplicationCertified{manager, primary, owner, pump, anti}
 	if !result.validFor(manager, primary, search) {
 		return managedReplicationCertified{}, errManagedReplication

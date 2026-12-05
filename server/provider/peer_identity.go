@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -23,13 +24,14 @@ import (
 // independently durable membership/certificate boundary; it does not certify
 // current serving authority or enable the production listener by itself.
 type PeerIdentityRuntime struct {
-	config      PeerIdentityConfig
-	store       *peerauth.Store
-	certificate tls.Certificate
-	roots       *x509.CertPool
-	timeLease   *security.WorkloadTime
-	closeOnce   sync.Once
-	closeErr    error
+	config       PeerIdentityConfig
+	store        *peerauth.Store
+	certificate  tls.Certificate
+	roots        *x509.CertPool
+	timeLease    *security.WorkloadTime
+	observations atomic.Pointer[peerObservations]
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 func NewPeerIdentityRuntime(config PeerIdentityConfig) (_ *PeerIdentityRuntime, cleanup func(), err error) {
@@ -199,6 +201,9 @@ func (r *PeerIdentityRuntime) ReloadMembership() error {
 	raw, err := readSecurityOperatorFile(r.config.ManifestFile, false, peerauth.MaxManifestBytes)
 	if err != nil {
 		return err
+	}
+	if observations := r.observations.Load(); observations != nil {
+		return r.store.ApplyWithPeerObservation(raw, observations.reconcile)
 	}
 	return r.store.Apply(raw)
 }
