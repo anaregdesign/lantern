@@ -45,7 +45,7 @@ func stageStoredEdgeResetRows[S comparable, T any](
 	key graphstore.EdgeKey[S], header graphstore.Edge, before storedResetSource, effect storedEdgeResetEffect,
 ) error {
 	resetID := graphstore.SourceID{}
-	survivor := false
+	survivor, changed := false, false
 	for row, err := range rows.Sources(ctx, view.Snapshot, view.Generation, key) {
 		if err != nil {
 			return err
@@ -63,6 +63,7 @@ func stageStoredEdgeResetRows[S comparable, T any](
 		if err := rows.ReplaceSource(batch, view.Generation, key, row.ID, &row.Source, nil); err != nil {
 			return err
 		}
+		changed = true
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -84,14 +85,18 @@ func stageStoredEdgeResetRows[S comparable, T any](
 		if err := rows.ReplaceSource(batch, view.Generation, key, resetID, old, next); err != nil {
 			return err
 		}
+		changed = true
 	}
 	if effect.removeHeader {
 		return rows.DeleteEdge(batch, view.Generation, key)
 	}
-	if header == effect.header {
-		return nil
+	if header != effect.header {
+		return rows.UpdateEdge(batch, view.Generation, key, effect.header)
 	}
-	return rows.UpdateEdge(batch, view.Generation, key, effect.header)
+	if changed {
+		return rows.TouchEdgeSourceRevision(ctx, batch, view.Generation, key, header)
+	}
+	return nil
 }
 
 type ownedEdgeResetCut struct {

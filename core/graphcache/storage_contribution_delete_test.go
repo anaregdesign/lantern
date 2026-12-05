@@ -49,6 +49,10 @@ func TestAppliedContributionDeletesPublishThePhysicalLastSourceOutOfOrder(t *tes
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pinned.Close() })
+	initialSelection, err := rows.SelectedEdgeSources(ctx, pinned, key)
+	if err != nil {
+		t.Fatal(err)
+	}
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
 	graph.applicationClock = func() time.Time { return now }
 	if err := graph.RestoreStorage(ctx, rows, pinned); err != nil {
@@ -90,6 +94,19 @@ func TestAppliedContributionDeletesPublishThePhysicalLastSourceOutOfOrder(t *tes
 		t.Fatalf("first publication = %v", err)
 	}
 	if err := write(second, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		selected, err := rows.SelectedEdgeSources(ctx, view, key)
+		if err != nil {
+			return err
+		}
+		header, present := selected.Header()
+		if selected == initialSelection || !present || header != (graphstore.Edge{HLC: stamp(2)}) {
+			t.Fatalf("nonterminal out-of-order repair did not advance the same Edge's Source selection: %+v/%t", header, present)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, count := graph.CausalBarrierCounts(); graph.storage.pendingContributionDeletes[key] != 1 || count != 1 ||
@@ -682,7 +699,13 @@ func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unproject
 	}
 	// Restoring the injected floor's original absence restores its rows. The
 	// two physical edits advanced the witness and the fixture must acknowledge it.
+	var previousSelection graphstore.EdgeSourceSelection
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		selection, err := rows.SelectedEdgeSources(ctx, view, pair)
+		if err != nil {
+			return err
+		}
+		previousSelection = selection
 		witness, err := view.EdgeTombstoneWitness(ctx)
 		if err != nil {
 			return err
@@ -739,6 +762,9 @@ func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unproject
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		s, g := view.Snapshot, view.Generation
+		if selected, err := rows.SelectedEdgeSources(ctx, view, pair); err != nil || selected == previousSelection {
+			t.Fatalf("removing a Contribution without retiring its header did not advance the Source selection: %v", err)
+		}
 		if _, present, err := rows.GetSource(s, g, pair, graphstore.SourceID{ContribID: requested.ContribID}); err != nil || present {
 			t.Fatalf("deleted source on disk: %v, %v", present, err)
 		}

@@ -11,6 +11,62 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestStoredEdgeResetSourcePruneAdvancesUnchangedHeaderOnce(t *testing.T) {
+	ctx := t.Context()
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	header := graphstore.Edge{HLC: hlc.Timestamp{WallNs: 1}}
+	reset := storedResetSource{row: graphstore.Source{HLC: header.HLC, Weight: 1 << 24}, present: true}
+	id := graphstore.SourceID{ContribID: ContribID{1}}
+	at := time.Now().UTC().Add(time.Hour)
+	graph, db, rows := newStoredEdgeReadTestGraph(t, time.Time{}, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, _ graphstore.EdgeKey[string]) error {
+		return rows.ReplaceSource(w, gen, key, id, nil, &graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Expiration: at, Weight: 1})
+	})
+	readSelection := func() graphstore.EdgeSourceSelection {
+		t.Helper()
+		var selection graphstore.EdgeSourceSelection
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			selection, err = rows.SelectedEdgeSources(ctx, view, key)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, found := selection.Header(); !found || got != header {
+			t.Fatalf("unchanged logical header = %+v/%t, want %+v", got, found, header)
+		}
+		return selection
+	}
+	publish := func() {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return graph.storage.withBorrowedRows(snap, gen, func(view *graphstore.ReadView) error {
+				effect := storedEdgeResetEffect{header: header, replacement: reset, dropThrough: header.HLC, pruneThrough: at}
+				return stageStoredEdgeResetRows(ctx, rows, view, w, key, header, reset, effect)
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := readSelection()
+	publish()
+	after := readSelection()
+	if before == after {
+		t.Fatal("expiry retirement under the same Reset did not advance the Source revision")
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if _, found, err := rows.GetSelectedSource(ctx, view, key, id); err != nil || found {
+			t.Fatalf("the expired Source remains selected: %t/%v", found, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publish()
+	if got := readSelection(); got != after {
+		t.Fatal("reapplying an unchanged Reset advanced the Source revision without a Source edit")
+	}
+}
+
 func TestStoredPutRepairsAnUnprojectedEdge(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

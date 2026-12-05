@@ -878,6 +878,7 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		return errStoredEdgeAddNeedsOwner
 	}
 	resetCommitted, createHeader := false, false
+	expectedHeader := ownedBucket.header
 	var floorCut edgeCausalPreimage
 	if pending.reset == nil {
 		header, found, err := rows.GetEdge(snapshot, generation, ownedBucket.key)
@@ -914,6 +915,9 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		if !pending.resetPending && !resetCommitted {
 			return errStoredEdgeAddNeedsOwner
 		}
+		if resetCommitted {
+			expectedHeader = pending.reset.after.header
+		}
 	}
 	checkSharedHeader := ownedBucket.sharedHeader && pending.reset == nil
 	if checkSharedHeader {
@@ -935,8 +939,11 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 			}
 		}
 	}
+	changed := false
 	if ownedBucket.pruneDigest != nil {
-		if err := stageOwnedExpiredEdgeSources(ctx, rows, snapshot, batch, generation, ownedBucket.key, o.appliedAt, *ownedBucket.pruneDigest, ownedBucket.rows); err != nil {
+		var err error
+		changed, err = stageOwnedExpiredEdgeSources(ctx, rows, snapshot, batch, generation, ownedBucket.key, o.appliedAt, *ownedBucket.pruneDigest, ownedBucket.rows)
+		if err != nil {
 			return err
 		}
 	}
@@ -990,9 +997,13 @@ func (o *StoredEdgeAddOwner[S, T]) storeBucketRows(ctx context.Context, rows *gr
 		if err := rows.ReplaceSource(batch, generation, ownedBucket.key, row.ID, row.before, &row.Source); err != nil {
 			return err
 		}
+		changed = true
 	}
 	if createHeader {
 		return rows.PutEdge(batch, generation, ownedBucket.key, ownedBucket.header)
+	}
+	if changed {
+		return rows.TouchEdgeSourceRevision(ctx, batch, generation, ownedBucket.key, expectedHeader)
 	}
 	return nil
 }

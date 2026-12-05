@@ -113,6 +113,23 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	readSelection := func() graphstore.EdgeSourceSelection {
+		t.Helper()
+		var selection graphstore.EdgeSourceSelection
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			selection, err = rows.SelectedEdgeSources(ctx, view, physical)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		selectedHeader, found := selection.Header()
+		if !found || selectedHeader != header {
+			t.Fatalf("Source selection lost its logical Edge header: %+v/%t", selectedHeader, found)
+		}
+		return selection
+	}
+	initialSelection := readSelection()
 	want := EdgeAddOutcomes{{Accepted: true}, {Accepted: true}, {}}
 	tx := begin(batch, stamp(2), want)
 	changeEndpoint := func(row graphstore.Vertex[string]) {
@@ -142,6 +159,10 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 	}
 	verifyCurrent(0, 3)
 	verify(old, large, 1)
+	appendSelection := readSelection()
+	if appendSelection == initialSelection {
+		t.Fatal("the staged existing Add did not advance Source selection")
+	}
 
 	refusedItems := []EdgeItem[string]{item(4, 3)}
 	refusedOutcomes := EdgeAddOutcomes{{Effective: 3, Accepted: true}}
@@ -172,6 +193,9 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 	}
 	tx.Commit()
 	verifyCurrent(0, 3)
+	if got := readSelection(); got != appendSelection {
+		t.Fatal("a definite refusal advanced the Source selection")
+	}
 	peer, err := graph.TryStoredEdgeBatchAppendOverPendingFromCommittedEndpoints(ctx, []EdgeItem[string]{item(5, 4)}, stamp(4))
 	if err != nil || peer == nil || !peer.OverlapsStoredEdgeAddOwner() {
 		t.Fatalf("overlapping append = %v/%v", peer, err)
@@ -188,8 +212,22 @@ func TestStoredAddUsesCertifiedUnprojectedExistingEdge(t *testing.T) {
 		t.Fatal("overlapping publication dropped the original pending bucket")
 	}
 	verifyCurrent(4, 4)
+	peerSelection := readSelection()
+	if peerSelection == appendSelection {
+		t.Fatal("an independently selected Append retained the previous Source revision")
+	}
 	if err := write(owner, nil); err != nil {
 		t.Fatal(err)
+	}
+	repairSelection := readSelection()
+	if repairSelection == peerSelection {
+		t.Fatal("the original's repair did not advance the rebased Source selection")
+	}
+	if err := write(owner, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSelection(); got != repairSelection {
+		t.Fatal("an already-selected Source advanced the revision")
 	}
 	if err := owner.StorageRepairPublished(); err != nil {
 		t.Fatal(err)

@@ -822,21 +822,22 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 				return err
 			}
 		}
+		var changed bool
+		var err error
 		if bucket.pruneDigest != nil {
-			if err := stageOwnedExpiredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, *bucket.pruneDigest, bucket.sources); err != nil {
-				return err
-			}
+			changed, err = stageOwnedExpiredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, *bucket.pruneDigest, bucket.sources)
 		} else if bucket.pruneExpired {
 			replacements := make(map[graphstore.SourceID]struct{}, len(bucket.sources))
 			for _, source := range bucket.sources {
 				replacements[source.ID] = struct{}{}
 			}
-			if err := retireStoredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, func(id graphstore.SourceID) bool {
+			changed, err = retireStoredEdgeSources(ctx, rows, snap, b, gen, key, e.appliedAt, func(id graphstore.SourceID) bool {
 				_, replacing := replacements[id]
 				return replacing
-			}); err != nil {
-				return err
-			}
+			})
+		}
+		if err != nil {
+			return err
 		}
 		for _, source := range bucket.sources {
 			actual, found, err := rows.GetSource(snap, gen, key, source.ID)
@@ -846,12 +847,20 @@ func (s *stagedEdgeAdd[S, T]) stageSourceAppendOnCut(ctx context.Context, rows *
 			if found != (source.before != nil) || found && !actual.Equal(*source.before) {
 				return fmt.Errorf("%w: Edge Add source changed before publication", graphstore.ErrInvalidRow)
 			}
+			if found && actual.Equal(source.Source) {
+				continue
+			}
 			if err := rows.ReplaceSource(b, gen, key, source.ID, source.before, &source.Source); err != nil {
 				return err
 			}
+			changed = true
 		}
 		if bucket.create {
 			if err := rows.PutEdge(b, gen, key, bucket.header); err != nil {
+				return err
+			}
+		} else if changed {
+			if err := rows.TouchEdgeSourceRevision(ctx, b, gen, key, bucket.header); err != nil {
 				return err
 			}
 		}

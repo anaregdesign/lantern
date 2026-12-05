@@ -273,7 +273,7 @@ func (c *GraphCache[S, T]) storeEdgeLocked(ctx context.Context, rows *graphstore
 					cutoff = pending.ordinaryEdit.cutoff
 				}
 				if !cutoff.IsZero() {
-					if err := retireStoredEdgeSources(ctx, rows, snapshot, batch, generation, key, cutoff, func(id graphstore.SourceID) bool {
+					if _, err := retireStoredEdgeSources(ctx, rows, snapshot, batch, generation, key, cutoff, func(id graphstore.SourceID) bool {
 						_, replacing := bucket.changes[id]
 						return replacing
 					}); err != nil {
