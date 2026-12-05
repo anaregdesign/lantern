@@ -65,6 +65,7 @@ type peerVertexPutStage[S comparable, T any] struct {
 	stamp    hlc.Timestamp
 	accepted []int
 	before   map[S]storedVertexBefore
+	absence  *StoredVertexAbsence[S, T]
 }
 
 // ApplyPreparedPeerPut installs the admitted effects while the publication
@@ -245,24 +246,67 @@ func (c *GraphCache[S, T]) capturePeerVertexPutRepairLocked(
 	return repair, nil
 }
 
-// ApplyOwnedPeerVertexBarrierOverLivePut admits one strictly newer explicit
-// D3 over the only pending live WAL on a previously committed finite isolated
-// Vertex. The serving publisher excludes other writes to this key. Either
-// owner may select first while the D3 masks both possible durable preimages.
+// BeginStoredGraphOnlyPeerVertexBarrierOverLivePut prepares a newer explicit
+// D3 over an applied finite Put. The serving publisher excludes other writes
+// to this Vertex and its incidence until selection. Abort leaves the earlier
+// Put in charge of its original postimage.
+func (c *GraphCache[S, T]) BeginStoredGraphOnlyPeerVertexBarrierOverLivePut(
+	ctx context.Context, key S, stamp hlc.Timestamp, lineage uint64, earlier StoredVertexPutWitness[T],
+) (*VertexPutTransaction[S, T], error) {
+	c.mu.Lock()
+	if c.publicationGate == nil || !c.usesSettledUnprojectedEdgeHeadersLocked() || !c.readsCommittedEndpointIncidenceLocked() {
+		c.mu.Unlock()
+		return nil, ErrStoredVertexPutPreimage
+	}
+	c.publicationGate.Lock()
+	c.searchCommitMu.Lock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			c.unlockStagedVertexBegin()
+		}
+	}()
+	tx, err := c.preparePeerVertexBarrierOverLivePutLocked(ctx, key, stamp, lineage, earlier, true)
+	if err != nil {
+		return nil, err
+	}
+	transferred = true
+	return tx, nil
+}
+
+// ApplyOwnedPeerVertexBarrierOverLivePut retains an applied D3 for the
+// embedded profile. Either owner may select first while its exact absence
+// masks both possible durable preimages.
 func (c *GraphCache[S, T]) ApplyOwnedPeerVertexBarrierOverLivePut(
 	ctx context.Context, key S, stamp hlc.Timestamp, lineage uint64, earlier StoredVertexPutWitness[T],
 ) (*StoredVertexAbsence[S, T], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.publicationGate != nil {
+		c.publicationGate.Lock()
+		defer c.publicationGate.Unlock()
+	}
+	tx, err := c.preparePeerVertexBarrierOverLivePutLocked(ctx, key, stamp, lineage, earlier, false)
+	if err != nil {
+		return nil, err
+	}
+	owner := tx.peer.absence
+	if err := owner.registerLocked(); err != nil {
+		return nil, err
+	}
+	tx.stage.absence = owner
+	tx.ApplyPreparedPeerPut()
+	return owner, nil
+}
+
+func (c *GraphCache[S, T]) preparePeerVertexBarrierOverLivePutLocked(
+	ctx context.Context, key S, stamp hlc.Timestamp, lineage uint64, earlier StoredVertexPutWitness[T], certified bool,
+) (*VertexPutTransaction[S, T], error) {
 	if !c.supportsStagedVertexTerminalLocked() || !c.storage.readsOmittedVertexSlots() ||
 		!c.storage.omitsFiniteIsolatedVertices || c.storage.hasDetachedReset.Load() ||
 		earlier.Stamp == (hlc.Timestamp{}) || !earlier.Stamp.Less(stamp) || earlier.Expiration.IsZero() ||
 		earlier.Matches == nil || !c.isolatedVertexLocked(key) {
 		return nil, ErrStoredVertexPutPreimage
-	}
-	if c.publicationGate != nil {
-		c.publicationGate.Lock()
-		defer c.publicationGate.Unlock()
 	}
 	if c.pendingVertexAbsenceLocked(key) != nil ||
 		!c.matchesStoredLiveVertexPutLocked(key, earlier.Stamp, earlier.Expiration, earlier.Matches) {
@@ -271,6 +315,11 @@ func (c *GraphCache[S, T]) ApplyOwnedPeerVertexBarrierOverLivePut(
 
 	var physical storedVertexPhysicalRow
 	err := c.withStoredVertexPreimageCut(ctx, lineage, func(view *graphstore.ReadView) error {
+		if certified {
+			if err := c.checkStoredPeerBarrierIsolation(ctx, view, key); err != nil {
+				return err
+			}
+		}
 		var err error
 		physical, _, err = c.storage.physicalVertexRow(view, key)
 		if err != nil {
@@ -285,7 +334,6 @@ func (c *GraphCache[S, T]) ApplyOwnedPeerVertexBarrierOverLivePut(
 	if !before.present || before.hasFloors() || before.meta.Expiration.IsZero() || !before.meta.HLC.Less(earlier.Stamp) {
 		return nil, ErrStoredVertexPutPreimage
 	}
-	slot := c.appliedVertexSlotLocked(key)
 	applied := map[S]storedVertexBefore{key: {present: true, meta: graphstore.VertexMetadata{
 		HLC: earlier.Stamp, Expiration: earlier.Expiration,
 	}}}
@@ -305,13 +353,24 @@ func (c *GraphCache[S, T]) ApplyOwnedPeerVertexBarrierOverLivePut(
 	}
 	owner := &StoredVertexAbsence[S, T]{
 		cache: c, storage: c.storage, lineage: lineage, terminal: tombstoneEntry{ts: stamp},
-		before:     map[S]storedVertexPhysicalRow{key: physical},
-		earlierPut: &storedVertexEarlierPut[T]{meta: applied[key].meta, value: slot.value},
+		before: map[S]storedVertexPhysicalRow{key: physical},
 	}
-	if err := owner.registerLocked(); err != nil {
-		return nil, err
+	if !certified {
+		owner.earlierPut = &storedVertexEarlierPut[T]{meta: applied[key].meta, value: c.appliedVertexSlotLocked(key).value}
 	}
-	stage.absence = owner
-	stage.applyPutLocked(items, accepted, outcomes, stamp, applied)
-	return owner, nil
+	return &VertexPutTransaction[S, T]{
+		stage: stage, result: VertexPutStageResult{Outcomes: outcomes},
+		peer: &peerVertexPutStage[S, T]{items: items, stamp: stamp, before: applied, accepted: accepted, absence: owner},
+	}, nil
+}
+
+func (c *GraphCache[S, T]) checkStoredPeerBarrierIsolation(ctx context.Context, view *graphstore.ReadView, key S) error {
+	degree, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+	if err != nil {
+		return err
+	}
+	if degree != (graphstore.TopologyDegree{}) {
+		return ErrStoredVertexPutPreimage
+	}
+	return nil
 }

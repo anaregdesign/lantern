@@ -138,7 +138,7 @@ func (s *Executor) applyVertexPutsAtCut(ctx context.Context, items []graphcache.
 			return nil, nil, errPendingVertexPutRepair
 		}
 		if graph.OmitsPermanentIsolatedVertices() {
-			if !cut.oneLivePut || len(items) != 1 || !items[0].CausalBarrier {
+			if s.hasCertifiedGraphOnlyVertexOwner(graph) || !cut.oneLivePut || len(items) != 1 || !items[0].CausalBarrier {
 				return nil, nil, errPendingVertexPutRepair
 			}
 			key := items[0].Key

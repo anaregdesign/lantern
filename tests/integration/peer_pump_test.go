@@ -5088,6 +5088,7 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	const namespace, victim, anchor, tailKey = "namespaced-v1", "data:d4-victim", "data:d4-anchor", "data:d4-tail"
+	const finiteKey = "data:finite-tail-victim"
 	t.Setenv("LANTERN_AUTH_MODE", "off")
 	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
 	logOptions := mutationlog.Options{Capacity: 4}
@@ -5139,8 +5140,10 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 	put := func(vertices ...*pb.Vertex) *pb.MutationOp {
 		return &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: vertices}}}
 	}
-	predecessor, tailOrigin := hlc.NodeID{21}, hlc.NodeID{22}
-	seed := mutation(predecessor, 1, at.Add(-time.Second).UnixNano(), put(vertex(victim, "prior"), vertex(anchor, "anchor")))
+	predecessor, tailOrigin, lateOrigin := hlc.NodeID{21}, hlc.NodeID{22}, hlc.NodeID{23}
+	finite := vertex(finiteKey, "finite predecessor")
+	finite.Expiration = timestamppb.New(at.Add(time.Hour))
+	seed := mutation(predecessor, 1, at.Add(-time.Second).UnixNano(), put(vertex(victim, "prior"), vertex(anchor, "anchor"), finite))
 	edge := mutation(predecessor, 2, seed.GetHlc().GetWallNs()+1, &pb.MutationOp{NoEndpointCreation: true,
 		Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: anchor, Head: anchor, Weight: 1}}},
 	})
@@ -5237,8 +5240,15 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 		t.Fatal("no signed native Snapshot header", ctx.Err())
 	}
 	stale := mutation(tailOrigin, 1, floor.HLC.WallNs-1, put(vertex(victim, "stale post-cut value")))
-	valid := mutation(tailOrigin, 2, floor.HLC.WallNs+1, put(vertex(tailKey, "valid post-cut value")))
-	for _, frame := range []*pb.Mutation{stale, valid} {
+	barrier := mutation(tailOrigin, 2, floor.HLC.WallNs+1, &pb.MutationOp{
+		Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{Entries: []*pb.ReplicatedPutVertex{
+			{Outcome: &pb.ReplicatedPutVertex_CausalBarrier{CausalBarrier: &pb.VertexCausalBarrier{Key: finiteKey}}},
+		}}},
+	})
+	late := mutation(lateOrigin, 1, floor.HLC.WallNs, put(vertex(finiteKey, "late pre-barrier value")))
+	valid := mutation(tailOrigin, 3, floor.HLC.WallNs+2, put(vertex(tailKey, "valid post-cut value")))
+	tailFrames := []*pb.Mutation{stale, barrier, late, valid}
+	for _, frame := range tailFrames {
 		if err := source.ApplyMutation(ctx, frame); err != nil {
 			t.Fatal(err)
 		}
@@ -5246,8 +5256,8 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 	fill("after")
 	donorID := fixture.data[0].NodeID()
 	last := source.LocalSeq(donorID)
-	if first, _ := fixture.firstSeq(0); first <= head.header.GetCutoffLocalSeq()+2 {
-		t.Fatalf("both post-cut peer effects must leave ordinary retention: first=%d, cut=%d", first, head.header.GetCutoffLocalSeq())
+	if first, _ := fixture.firstSeq(0); first <= head.header.GetCutoffLocalSeq()+uint64(len(tailFrames)) {
+		t.Fatalf("post-cut peer effects must leave ordinary retention: first=%d, cut=%d", first, head.header.GetCutoffLocalSeq())
 	}
 	head.release <- nil
 	select {
@@ -5258,7 +5268,7 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("native staged Snapshot did not select", ctx.Err())
 	}
-	var received uint64
+	received := 0
 	for done := false; !done; {
 		select {
 		case item := <-deliveries:
@@ -5266,8 +5276,8 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 				t.Fatal(item.err)
 			}
 			m := item.mutation
-			if bytes.Equal(m.GetOrigin(), tailOrigin[:]) {
-				if m.GetSeq() != received+1 || received >= 2 || !proto.Equal(m, []*pb.Mutation{stale, valid}[received]) {
+			if bytes.Equal(m.GetOrigin(), tailOrigin[:]) || bytes.Equal(m.GetOrigin(), lateOrigin[:]) {
+				if received >= len(tailFrames) || !proto.Equal(m, tailFrames[received]) {
 					t.Fatalf("reserved tail changed original %d: %v", received+1, m)
 				}
 				received++
@@ -5278,7 +5288,7 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 		}
 	}
 	stop()
-	if received != 2 || peer.snapshots.Load() != 1 || peer.reservedClaims.Load() != 1 {
+	if received != len(tailFrames) || peer.snapshots.Load() != 1 || peer.reservedClaims.Load() != 1 {
 		t.Fatalf("native sequence not delivered by one reservation: peer effects=%d, Snapshots=%d, claims=%d",
 			received, peer.snapshots.Load(), peer.reservedClaims.Load())
 	}
@@ -5288,6 +5298,10 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 	}
 	if oldFloor, certified, err := rows.CertifiedVertexTombstone(t.Context(), prior.Rows(), victim); err != nil || !certified || oldFloor.HLC != (hlc.Timestamp{}) {
 		t.Fatalf("old pin acquired the selected D4 = %+v/%t/%v", oldFloor, certified, err)
+	}
+	if row, found, err := rows.GetVertex(prior.Snapshot, prior.Generation, finiteKey); err != nil || !found ||
+		!row.Expiration.Equal(finite.Expiration.AsTime()) {
+		t.Fatalf("old pin lost the finite predecessor: %+v/%t/%v", row, found, err)
 	}
 	checkSelected := func(runtime *service.ServingRuntime) {
 		t.Helper()
@@ -5300,17 +5314,25 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 			if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, d3); err != nil || found {
 				t.Fatalf("selected cut independently masks the stale Put with D3: found=%t, err=%v", found, err)
 			}
+			d3.Key = finiteKey
+			if row, found, err := rows.GetFloor(view.Snapshot, view.Generation, d3); err != nil || !found ||
+				row.HLC.WallNs != barrier.GetHlc().GetWallNs() || row.HLC.NodeID != tailOrigin || !row.Expiration.IsZero() {
+				t.Fatalf("signed finite Vertex barrier = %+v/%t/%v", row, found, err)
+			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 		primary := runtime.Executor()
-		if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || requireOriginSequence(t, primary, tailOrigin) != 2 ||
-			requireOriginSequence(t, primary, donorID) != last {
+		if !runtime.GraphCache().UsesSettledUnprojectedEdgeHeaders() || requireOriginSequence(t, primary, tailOrigin) != 3 ||
+			requireOriginSequence(t, primary, lateOrigin) != 1 || requireOriginSequence(t, primary, donorID) != last {
 			t.Fatal("selected topology or reserved Origin progress did not survive")
 		}
 		if _, err := primary.Public().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "d4-victim"}); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Fatalf("stale original resurrected the deleted Vertex: %v", err)
+		}
+		if _, err := primary.Public().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "finite-tail-victim"}); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("late original resurrected the finite Vertex: %v", err)
 		}
 		if got, err := primary.Public().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "d4-tail"}); err != nil || got.GetVertex().GetString_() != "valid post-cut value" {
 			t.Fatalf("valid reserved tail Vertex = %v/%v", got, err)

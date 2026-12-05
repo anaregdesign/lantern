@@ -97,6 +97,12 @@ already applied Delete uses the original keys and floor deadline. The prefix
 victim limit governs accepted work. Expired or unauthorized rows
 visited during selection have their own scan cost.
 
+A singleton peer D3 can also stage a barrier over an earlier applied finite
+Put on a certified isolated Vertex. The stage checks the selected payload
+and zero incidence without adopting the earlier Put's Origin or Relay. A
+definite refusal leaves that Put applied and the barrier delivery unapplied.
+Either the earlier Put or a successful barrier retry can select first.
+
 On certified GraphOnly cuts, a fresh ordinary Add stages its Source and
 implicit endpoint edits against checked selected rows. The same publisher
 handles qualified overlapping and disjoint Adds while other Originals await

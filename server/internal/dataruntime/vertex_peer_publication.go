@@ -13,8 +13,8 @@ import (
 )
 
 // commitReplicatedGraphOnlyVertex selects the shared staged owner on a
-// certified cut, including a dirty cut whose applied effects are disjoint.
-// The pending queue owns the immutable Original through Origin release.
+// certified cut. A dirty cut must prove disjointness or the one supported
+// finite Put overlap. The queue owns the immutable Original through release.
 func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mutation) (string, error) {
 	var deleteName string
 	var keys []string
@@ -38,6 +38,7 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 	certified := s.hasCertifiedGraphOnlyVertexOwner(graph)
 	var putName string
 	var items []graphcache.VertexItem[string, *pb.Vertex]
+	var overlappingPut *pendingVertexPutCut
 	if deleteName != "" {
 		if len(keys) == 0 || !certified {
 			return "", nil
@@ -52,14 +53,29 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 			keys = peerVertexItemKeys(items)
 		}
 	}
-	if overPending && (!certified || !s.canUseGraphOnlyConnectedVertexCutLocked(keys)) {
-		return "", nil
+	if overPending {
+		if !certified {
+			return "", nil
+		}
+		if !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
+			if len(items) != 1 || !items[0].CausalBarrier {
+				return "", nil
+			}
+			cut, err := s.pendingVertexPutCut(ctx, m, true)
+			if err != nil || cut == nil || !cut.oneLivePut {
+				return "", err
+			}
+			if _, err := s.exactVertexMutationCut(m, cut, false); err != nil {
+				return "", err
+			}
+			overlappingPut = cut
+		}
 	}
 
 	publication := stagedPublication{service: s}
 	defer publication.leave()
 	if overPending {
-		// The serving gate preserves the disjointness proof through release.
+		// The serving gate preserves the scope proof through release.
 		s.receiptOriginCutMu.Lock()
 		publication.originHeld = true
 	} else if err := publication.enterOrigin(ctx); err != nil {
@@ -68,15 +84,22 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 	if deleteName != "" {
 		return publication.commitGraphOnlyPeerVertexDelete(ctx, graph, m, deleteName, keys)
 	}
-	return publication.commitGraphOnlyPeerVertexPut(ctx, graph, m, putName, items, certified)
+	return publication.commitGraphOnlyPeerVertexPut(ctx, graph, m, putName, items, certified, overlappingPut)
 }
 
 func (p *stagedPublication) commitGraphOnlyPeerVertexPut(
 	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], m *pb.Mutation, name string,
-	items []graphcache.VertexItem[string, *pb.Vertex], certified bool,
+	items []graphcache.VertexItem[string, *pb.Vertex], certified bool, overlappingPut *pendingVertexPutCut,
 ) (string, error) {
 	stamp := hlcFromProto(m.GetHlc())
-	stage, err := graph.BeginStoredGraphOnlyPeerVertexPut(ctx, items, stamp, graphstorage.EqualVertexBytes)
+	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
+	var err error
+	if overlappingPut != nil {
+		key := items[0].Key
+		stage, err = graph.BeginStoredGraphOnlyPeerVertexBarrierOverLivePut(ctx, key, stamp, overlappingPut.lineage, overlappingPut.owners[key])
+	} else {
+		stage, err = graph.BeginStoredGraphOnlyPeerVertexPut(ctx, items, stamp, graphstorage.EqualVertexBytes)
+	}
 	if !certified && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending)) {
 		return "", nil // Only embedded profiles can fall back after this decline.
 	}

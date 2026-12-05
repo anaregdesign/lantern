@@ -58,6 +58,159 @@ func TestGraphOnlyPeerVertexWriterPreimageRefusalRollsBackStage(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyPeerBarrierRefusalOverEarlierFinitePut(t *testing.T) {
+	for _, earlierFirst := range []bool{false, true} {
+		name := "barrier first"
+		if earlierFirst {
+			name = "earlier Put first"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+			s := rt.Executor()
+			const key, physicalKey = "finite", keyspace.DataPrefix + "finite"
+			now := time.Now()
+			vertex := func(key, value string, expiration time.Time) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: timestamppb.New(expiration)}
+			}
+			if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex(key, "selected", now.Add(time.Hour))}); err != nil {
+				t.Fatal(err)
+			}
+			if !s.hasCertifiedGraphOnlyVertexOwner(rt.graph) || len(rt.graph.SnapshotVertices()) != 0 {
+				t.Fatal("fixture did not establish a certified, cold finite predecessor")
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(view *graphstore.ReadView, value string, d3 hlc.Timestamp) {
+				t.Helper()
+				row, found, err := rows.GetVertex(view.Snapshot, view.Generation, physicalKey)
+				if err != nil || found != (value != "") || found && row.Value.GetString_() != value {
+					t.Fatalf("selected Vertex = %+v/%t/%v, want %q", row, found, err, value)
+				}
+				floor, present, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{
+					Kind: graphstore.VertexBarrier, Key: physicalKey,
+				})
+				if err != nil || present != (d3 != (hlc.Timestamp{})) || floor.HLC != d3 || !floor.Expiration.IsZero() {
+					t.Fatalf("selected D3 = %+v/%t/%v, want %v", floor, present, err, d3)
+				}
+			}
+			checkCurrent := func(rt *ServingRuntime, value string, d3 hlc.Timestamp) {
+				t.Helper()
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					check(view, value, d3)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			earlier, terminal := hlc.NodeID{7}, hlc.NodeID{8}
+			stamp := rt.clock.Now()
+			stamp.NodeID = earlier
+			accepted := vertex(physicalKey, "earlier", now.Add(2*time.Hour))
+			put := &pb.Mutation{Origin: earlier[:], Seq: 1, Hlc: prototime.EncodeHLC(stamp), NamespaceFormat: keyspace.Version,
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: accepted}}},
+			}
+			barrier, _ := peerTerminalVertexMutation(terminal, stamp.WallNs+1, physicalKey, graphstore.VertexBarrier)
+			barrier.NamespaceFormat = keyspace.Version
+			floor := hlcFromProto(barrier.GetHlc())
+			write := rt.tarp.stage
+			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse finite Vertex WAL")}
+			rt.tarp.stage = func(ctx context.Context, gen uint64, pin *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				if err := write(ctx, gen, pin, batch, keys, writer); err != nil {
+					return err
+				}
+				return refused
+			}
+			if err := retainPeerGraphOriginalForTest(t, s, put); !errors.Is(err, refused) || s.publicationFaultCount != 1 {
+				t.Fatalf("earlier Put did not retain its applied Original: %v", err)
+			}
+			held := s.pendingMutations[earlier][1]
+			heldFrame, err := encodeRelayRecord(held.walOp, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, _ := rt.log.LastSeq()
+			for range 2 {
+				err := s.ApplyMutation(ctx, barrier)
+				pending := s.pendingMutations[terminal][1]
+				if !errors.Is(err, refused) || pending == nil || pending.applied || pending.faulted ||
+					pending.walOp != nil || pending.originProof != nil || !proto.Equal(pending.mutation, barrier) ||
+					s.pendingMutations[earlier][1] != held || s.publicationFaultCount != 1 ||
+					rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, s, terminal) != 0 {
+					t.Fatalf("refused fresh D3 took a second applied owner: %+v/%v", pending, err)
+				}
+				if got, found, err := rt.graph.ReadVertex(physicalKey); err != nil || !found || !proto.Equal(got, accepted) {
+					t.Fatalf("refusal removed the earlier applied Vertex: %v/%t/%v", got, found, err)
+				}
+				checkCurrent(rt, "selected", hlc.Timestamp{})
+			}
+			rt.tarp.stage = write
+			publish := func(m *pb.Mutation) {
+				t.Helper()
+				if err := s.ApplyMutation(ctx, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if earlierFirst {
+				publish(put)
+				checkCurrent(rt, "earlier", hlc.Timestamp{})
+				publish(barrier)
+			} else {
+				publish(barrier)
+				checkCurrent(rt, "", floor)
+				if requireCommittedOriginSequence(t, s, earlier) != 0 || s.publicationFaultCount != 1 {
+					t.Fatal("D3 also published the held Put")
+				}
+				publish(put)
+			}
+			publish(barrier)
+			check(old, "selected", hlc.Timestamp{})
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			reopened := openDurableD3SnapshotTestRuntime(t, dir, 1)
+			checkCurrent(reopened, "", floor)
+			receiver := reopened.Executor()
+			after, _ := reopened.log.LastSeq()
+			if after != before+2 || requireCommittedOriginSequence(t, receiver, earlier) != 1 ||
+				requireCommittedOriginSequence(t, receiver, terminal) != 1 || reopened.graph.VertexCount() != 0 {
+				t.Fatal("retry/reopen lost the committed barrier or published an extra relay entry")
+			}
+			var seen, seenBarrier bool
+			if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+				if m, ok := graphMutationFromLog(entry.Op); ok {
+					switch hlc.NodeID(m.GetOrigin()) {
+					case earlier:
+						got, err := encodeRelayRecord(entry.Op, 0)
+						if err != nil || !bytes.Equal(got, heldFrame) {
+							t.Fatalf("earlier relay changed: %v", err)
+						}
+						seen = true
+					case terminal:
+						effect, ok := entry.Op.(*graphPutEffectEnvelope)
+						if !ok || !proto.Equal(m, barrier) || !slices.Equal(effect.Accepted, []graphPutAcceptedEffect{{Index: 0, Kind: graphPutEffectBarrier}}) {
+							t.Fatalf("D3 lost its exact Original and accepted slot: %v", m)
+						}
+						seenBarrier = true
+					}
+				}
+				return nil
+			}); err != nil || !seen || !seenBarrier {
+				t.Fatalf("missing original relay records: earlier=%t barrier=%t: %v", seen, seenBarrier, err)
+			}
+		})
+	}
+}
+
 func TestGraphOnlyCleanPeerVertexPutRetriesSenderOriginal(t *testing.T) {
 	ctx := t.Context()
 	receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
