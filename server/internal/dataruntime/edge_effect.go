@@ -15,6 +15,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -77,6 +78,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, rpcwire.ContextError(err)
+	}
 	var effects graphcache.EdgeAddStorageEffects[string]
 	if graph := s.graphFirstAddStorage(); graph != nil {
 		results, effects, err = s.applyOrdinaryStoredEdgeAdd(ctx, graph, items, ts, admission)
@@ -97,6 +101,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, local bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, rpcwire.ContextError(err)
+	}
 	if len(items) == 0 {
 		return nil, nil, nil
 	}
@@ -139,10 +146,12 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	s.receiptOriginCutMu.Lock()
 	publication := stagedPublication{service: s, originHeld: true}
 	defer publication.leave()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, rpcwire.ContextError(err)
+	}
 	if local && !overPending {
 		publication.applyWindow = s.replicationCutMu.priorGraphApplyWindow(s.runtime.GraphStore())
 	}
-	ctx = context.WithoutCancel(ctx)
 	var stage *graphcache.EdgeAddTransaction[string, *pb.Vertex]
 	var err error
 	var ordinaryRecovery bool
@@ -312,6 +321,9 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 	}
 	if results != nil {
 		return name, nil
+	}
+	if err == nil {
+		err = rpcwire.ContextError(ctx.Err())
 	}
 	return "", err
 }

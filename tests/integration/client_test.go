@@ -19,6 +19,7 @@ import (
 	client "github.com/anaregdesign/lantern/sdks/go"
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/service"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -73,6 +74,81 @@ func TestLantern_PutGetDeleteVertex(t *testing.T) {
 	}
 	if _, err := l.GetVertex(ctx, "k"); err == nil {
 		t.Error("expected error after DeleteVertex, got nil")
+	}
+}
+
+type cancelWireAddBatch struct {
+	provider.ExecutorObservations
+	armed <-chan context.CancelFunc
+}
+
+func (m cancelWireAddBatch) OnBatch(op string, size int) {
+	if op == "AddEdges" {
+		select {
+		case cancel := <-m.armed:
+			cancel()
+		default:
+		}
+	}
+	m.ExecutorObservations.OnBatch(op, size)
+}
+
+func TestGraphOnlyOrdinaryAddCancellationOverRealConnect(t *testing.T) {
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	cfg, err := provider.NewConfig(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.Enabled = false
+	rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRT)
+	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture must use the certified durable Edge writer")
+	}
+
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	armed := make(chan context.CancelFunc, 1)
+	executor := rt.Executor().WithHotPathMetrics(cancelWireAddBatch{
+		ExecutorObservations: provider.ExecutorObservations{DomainMetrics: provider.NewDomainMetrics(prometheus.NewRegistry(), cfg.Observability)},
+		armed:                armed,
+	})
+	peer := rt.Replication()
+	if _, err := provider.NewRuntimeCertified(rt, executor, peer, cfg.Net); err != nil {
+		t.Fatal(err)
+	}
+	capture := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			if req.Header().Get("X-Test-Cancel-Add") != "1" {
+				return next(ctx, req)
+			}
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			armed <- cancel
+			return next(requestCtx, req)
+		}
+	})
+	server := newConnectTestServer(t, executor, nil, capture)
+	rpc := graphv1connect.NewLanternServiceClient(h2cClient(), server.url)
+	add := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 7}}
+	before := executor.LocalSeq(rt.NodeID())
+	request := connect.NewRequest(add)
+	request.Header().Set("X-Test-Cancel-Add", "1")
+	if _, err := rpc.AddEdge(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+		t.Fatalf("canceled Add = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+	}
+	key := connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+	if _, err := rpc.GetEdge(ctx, key); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("canceled Add left an Edge: %v", err)
+	}
+	got, err := rpc.AddEdge(ctx, connect.NewRequest(add))
+	if err != nil || got.Msg.GetEffectiveWeight() != 7 || executor.LocalSeq(rt.NodeID()) != before+1 {
+		t.Fatalf("Add retry = %v/%v, want one committed Source", got, err)
 	}
 }
 

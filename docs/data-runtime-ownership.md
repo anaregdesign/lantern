@@ -127,6 +127,11 @@ remains applied. Receipt peer admission still maintains its separate clock
 high-water; a refused Add does not advance Graph, Origin or relay. An already
 applied renewal keeps its original expiry cut and row digest, and repair
 verifies the selected rows and preserves Source order and deadlines.
+For a staged ordinary Add, cancellation before the WAL attempt releases the
+stage without selecting Graph, Origin or relay. It does not discard an
+already-applied Original, or undo the separate Receipt peer clock write.
+Once the WAL attempt begins, the publisher settles the durable outcome
+independently of request cancellation.
 Receipt-bearing peer Add shares the queue-owned original Edge, Contribution
 IDs and Receipt data with its receiver decision. The receiver retains its own
 accepted positions and detaches outward wire messages.

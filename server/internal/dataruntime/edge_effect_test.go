@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -9740,6 +9741,151 @@ func TestCertifiedReceiptDisjointPutsDuringOrdinaryAddRepair(t *testing.T) {
 				t.Fatal("Full reopen or replay changed the selected Origin or Relay")
 			}
 		})
+	}
+}
+
+type cancelOrdinaryAddBatch struct {
+	noopHotPathMetrics
+	cancel context.CancelFunc
+}
+
+func (m cancelOrdinaryAddBatch) OnBatch(op string, _ int) {
+	if op == "AddEdges" {
+		m.cancel()
+	}
+}
+
+func TestCertifiedOrdinaryAddCancellationBeforeWAL(t *testing.T) {
+	for _, profile := range []string{"GraphOnly", "Receipt"} {
+		t.Run(profile, func(t *testing.T) {
+			ctx := t.Context()
+			var rt *ServingRuntime
+			var service *Executor
+			if profile == "Receipt" {
+				rt, service = openCertifiedReceiptOrdinaryAddRuntime(t)
+			} else {
+				rt, service = openNamespacedStoredPrefixRuntime(t, t.TempDir())
+			}
+			if !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+				t.Fatal("fixture must own the certified durable cut")
+			}
+			api := service.Public()
+			request := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "cancel-tail", Head: "cancel-head", Weight: 7}}
+			previous := requireCommittedOriginSequence(t, service, rt.NodeID())
+			before, _ := rt.log.LastSeq()
+			revision := rt.GraphStore().CommittedRevision()
+			attempt, cancel := context.WithCancel(ctx)
+			defer cancel()
+			service.WithHotPathMetrics(cancelOrdinaryAddBatch{cancel: cancel})
+			response, err := api.AddEdge(attempt, request)
+			service.WithHotPathMetrics(noopHotPathMetrics{})
+			after, _ := rt.log.LastSeq()
+			if response != nil || connect.CodeOf(err) != connect.CodeCanceled || !errors.Is(err, context.Canceled) ||
+				after != before || requireCommittedOriginSequence(t, service, rt.NodeID()) != previous ||
+				rt.GraphStore().CommittedRevision() != revision || service.pendingLocalMutation != nil ||
+				service.publicationFaultCount != 0 || rt.graph.StorageError() != nil {
+				t.Fatalf("pre-WAL cancellation = %v/%v; relay %d -> %d; Graph revision %d -> %d",
+					response, err, before, after, revision, rt.GraphStore().CommittedRevision())
+			}
+			for _, key := range []string{"cancel-tail", "cancel-head"} {
+				if _, err := api.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); connect.CodeOf(err) != connect.CodeNotFound {
+					t.Fatalf("canceled Add left implicit endpoint %q: %v", key, err)
+				}
+			}
+			committing, cancelCommitting := context.WithCancel(ctx)
+			defer cancelCommitting()
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, pin *tarp.Snapshot, w graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				err := stage(ctx, gen, pin, w, keys, writer)
+				cancelCommitting()
+				return err
+			}
+			response, err = api.AddEdge(committing, request)
+			rt.tarp.stage = stage
+			after, _ = rt.log.LastSeq()
+			if committing.Err() != context.Canceled || err != nil || response.GetEffectiveWeight() != 7 || after != before+1 ||
+				requireCommittedOriginSequence(t, service, rt.NodeID()) != previous+1 {
+				t.Fatalf("Add canceled after WAL entry = %v/%v; relay %d -> %d", response, err, before, after)
+			}
+		})
+	}
+}
+
+func TestCertifiedReceiptPeerOrdinaryAddCancellationKeepsAppliedOriginal(t *testing.T) {
+	ctx := t.Context()
+	rt, service := openCertifiedReceiptOrdinaryAddRuntime(t)
+	oldOrigin, newOrigin := hlc.NodeID{0xe1}, hlc.NodeID{0xe2}
+	add := func(origin hlc.NodeID, wall time.Time, tail, head string, weight float32, protected bool) *pb.Mutation {
+		return &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(wall.UnixNano(), origin),
+			Op: &pb.MutationOp{NoEndpointCreation: protected, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
+				Edge: &pb.Edge{Tail: keyspace.DataPrefix + tail, Head: keyspace.DataPrefix + head, Weight: weight},
+			}}}}
+	}
+	original := add(oldOrigin, time.Now(), "a", "b", 3, true)
+	refusal := &mutationlog.DefiniteWALAbort{Cause: errors.New("hold the applied peer Add Original")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 8}}, refusal)
+	err := retainPeerGraphOriginalForTest(t, service, original)
+	restore()
+	held := service.provedPeerGraphOwner(oldOrigin)
+	if !errors.Is(err, refusal) || held == nil {
+		t.Fatalf("fixture did not retain an applied Original: %v", err)
+	}
+	evidence, err := encodeReceiptWALUnion(held.walOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorTip, _ := rt.log.LastSeq()
+	priorRevision := rt.GraphStore().CommittedRevision()
+	startup := rt.receipt.policy
+	startup.ClockHighWater = time.UnixMilli(rt.receipt.store.Stats().HighWaterMillis)
+	wall := startup.ClockHighWater.Add(time.Millisecond)
+	fresh := add(newOrigin, wall, "fresh-tail", "fresh-head", 7, false)
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	store, err := mutationreceipt.NewExternalAdmissionStore(startup, func(ms int64) error {
+		err := rt.tarp.advanceReceiptClock(ms)
+		if ms == wall.UnixMilli() {
+			cancel()
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.receipt.store = store
+
+	err = service.ApplyMutation(attempt, fresh)
+	pending := service.pendingMutations[newOrigin][1]
+	tip, _ := rt.log.LastSeq()
+	revision := rt.GraphStore().CommittedRevision()
+	highWater := store.Stats().HighWaterMillis
+	// The separate clock write advances the manifest but selects no Graph effect.
+	if connect.CodeOf(err) != connect.CodeCanceled || !errors.Is(err, context.Canceled) ||
+		highWater != wall.UnixMilli() || pending == nil || !proto.Equal(pending.mutation, fresh) ||
+		pending.applied || pending.faulted || pending.walOp != nil || pending.originProof != nil ||
+		tip != priorTip || revision != priorRevision+1 ||
+		requireCommittedOriginSequence(t, service, newOrigin) != 0 || service.receiptCommitFaulted {
+		t.Fatalf("canceled peer Add = %v; relay %d -> %d; revision %d -> %d; clock = %d, pending = %+v",
+			err, priorTip, tip, priorRevision, revision, highWater, pending)
+	}
+	retained, err := encodeReceiptWALUnion(held.walOp)
+	if err != nil || !bytes.Equal(evidence, retained) || service.provedPeerGraphOwner(oldOrigin) != held ||
+		service.publicationFaultCount != 1 || requireCommittedOriginSequence(t, service, oldOrigin) != 0 {
+		t.Fatalf("cancellation changed the earlier repair owner or evidence: %v", err)
+	}
+
+	for _, delivery := range []*pb.Mutation{fresh, fresh, original} {
+		if err := service.ApplyMutation(ctx, delivery); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tip, _ = rt.log.LastSeq()
+	got, err := service.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "fresh-tail", Head: "fresh-head"})
+	if err != nil || got.GetEdge().GetWeight() != 7 || tip != priorTip+2 || service.pendingCount != 0 ||
+		service.publicationFaultCount != 0 || requireCommittedOriginSequence(t, service, newOrigin) != 1 ||
+		requireCommittedOriginSequence(t, service, oldOrigin) != 1 {
+		t.Fatalf("retry did not publish the two Originals exactly once: %v/%v; relay %d -> %d", got, err, priorTip, tip)
 	}
 }
 
