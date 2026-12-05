@@ -508,12 +508,14 @@ overlap, and packed positions, rewritten blocks and new forward rows reserve
 their encoded buffers before allocation. Ordered predecessor and forward
 scans admit reconstructed keys and verified DATA before reading the values.
 The plan takes ownership of the encoded forward value without copying it.
-Advance drops the overlay and plan before sealing the batch. A refusal keeps
-the current footer and selector and leaves the accepted Graph suffix
-available for retry. The bound does not cover the advance plan's document
-rereads, the first-deadline candidate probe, Graph source and journal reads,
-generic lookup, verification and publication probes, individual metadata or
-footer encoding, Tarp internals, or overlapping physical generations.
+Advance admits the initial seal before it consumes the Graph suffix. The
+same budget covers derived document and term reads, the first-deadline scan,
+and existing-row probes as the ordered write batch grows. Advance drops the
+overlay and plan before reserving footer encoding alongside the staged
+writes. A refusal keeps the current footer and selector and leaves the
+accepted Graph suffix available for retry. This scope excludes Graph source
+and journal reads, cold and rebuild certification, Tarp internals, and
+overlapping physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
