@@ -215,7 +215,6 @@ func newLanternService(
 			MaxSessionBytes: src.MaxSessionBytes,
 			AnalysisLimits:  src.AnalysisLimits,
 		}).
-		WithAppliedHook(dm.OnReplicationApplied).
 		WithReplicationApplyHook(dm.OnReplicationApply).
 		WithValidationRejectHook(dm.OnValidationRejected).
 		WithCapacityLimits(dataruntime.CapacityLimits{

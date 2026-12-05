@@ -173,7 +173,7 @@ func metricsFor(container string) string {
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.HasPrefix(line, "lantern_vertices ") ||
 			strings.HasPrefix(line, "lantern_edges ") ||
-			strings.HasPrefix(line, "lantern_replication_applied_total") ||
+			strings.HasPrefix(line, "lantern_replication_apply_total") ||
 			strings.HasPrefix(line, "lantern_replication_lag_seq") ||
 			strings.HasPrefix(line, "lantern_anti_entropy_cycles_total") ||
 			strings.HasPrefix(line, "lantern_subscribe_active_streams") {

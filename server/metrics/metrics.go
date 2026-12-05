@@ -138,7 +138,6 @@ type DomainMetrics struct {
 	pubsubDropped          *prometheus.CounterVec
 	pubsubDispatchDuration prometheus.Histogram
 
-	replicationApplied   *prometheus.CounterVec
 	replicationDropped   *prometheus.CounterVec
 	replicationLag       *prometheus.GaugeVec
 	antiEntropyCycles    prometheus.Counter
@@ -539,10 +538,6 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 			Help:    "Distribution of pubsub dispatch latency measured from Publish to consumer return (#240). Aggregated across all subscriptions.",
 			Buckets: prometheus.ExponentialBuckets(0.0001, 4, 8), // 0.1ms .. ~1.6s
 		}),
-		replicationApplied: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "lantern_replication_applied_total",
-			Help: "Total remote mutations applied locally via the replication apply path, partitioned by origin (HLC NodeID, lowercase hex).",
-		}, []string{"origin"}),
 		replicationDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lantern_replication_dropped_total",
 			Help: "Total replication frames or peer interactions dropped, partitioned by peer address and reason (self_echo, subscribe_failed, snapshot_failed, dial_failed, peerstatus_failed, catchup_failed, clean, ctx_cancel).",
@@ -842,7 +837,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 	reg.MustRegister(m.tarpStorage, m.peerMutationReceive, m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
 		m.mutationLogEntries, m.mutationLogCapacity, m.subscribeActive, m.subscribeDropped, m.changesActive, m.changesDropped,
 		m.pubsubQueueDepth, m.pubsubDropped, m.pubsubDispatchDuration,
-		m.replicationApplied, m.replicationDropped, m.replicationLag,
+		m.replicationDropped, m.replicationLag,
 		m.antiEntropyCycles, m.antiEntropyGapsFound,
 		m.searchConfigMatch, m.searchConfigMismatch,
 		m.illuminateVisitedVertices, m.illuminateVisitedEdges, m.illuminateDuration, m.illuminateCalls,
@@ -1074,13 +1069,6 @@ type pubsubObserver struct{ m *DomainMetrics }
 func (o pubsubObserver) RecordEnqueueDepth(depth int)    { o.m.OnPubsubQueueDepth(depth) }
 func (o pubsubObserver) RecordDrop(policy string)        { o.m.OnPubsubDrop(policy) }
 func (o pubsubObserver) ObserveDispatch(d time.Duration) { o.m.OnPubsubDispatchDuration(d) }
-
-// OnReplicationApplied increments lantern_replication_applied_total for
-// a mutation accepted by the apply path. origin is the HLC NodeID of the
-// originating node, lowercase-hex encoded.
-func (m *DomainMetrics) OnReplicationApplied(origin string) {
-	m.replicationApplied.WithLabelValues(origin).Inc()
-}
 
 // OnReplicationDropped increments lantern_replication_dropped_total for a
 // dropped frame or failed peer interaction. peer is the peer's RPC

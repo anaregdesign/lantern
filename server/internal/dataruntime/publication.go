@@ -3,7 +3,6 @@ package dataruntime
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1509,9 +1508,6 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 			if s.onReplicationApply != nil {
 				s.onReplicationApply(opName)
 			}
-			if s.onApplied != nil {
-				s.onApplied(hex.EncodeToString(origin[:]))
-			}
 			s.dropPending(origin, seq)
 			queue = s.pendingMutations[origin]
 			continue
@@ -1534,9 +1530,6 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 		}
 		if s.onReplicationApply != nil {
 			s.onReplicationApply(pending.opName)
-		}
-		if s.onApplied != nil {
-			s.onApplied(hex.EncodeToString(origin[:]))
 		}
 		s.dropPending(origin, seq)
 		queue = s.pendingMutations[origin]
