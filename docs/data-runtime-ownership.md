@@ -106,6 +106,13 @@ operation retains only the checked identity across publication or repair.
 The revived Vertex remains part of that Original if an independent
 Contribution Delete retires its accepted Sources first.
 
+A GraphOnly ordinary Add that creates a different Edge can use the staged
+writer when a pending protected Add shares its endpoint. The plan verifies
+every touching owner and borrows its incidence on the admitted cut. It keeps
+the selected endpoint payload identity and deadline through WAL refusal and
+independent repair. Each Original can publish its own Source and relay rows
+in either repair order.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first
