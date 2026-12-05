@@ -259,11 +259,15 @@ func (s *Executor) canOwnDisjointVertexScopeLocked(keys []string, includeInciden
 		return graphWriteTouchesVertexScope(op, touched, includeIncidence)
 	}
 	if includeIncidence && s.runtime != nil && s.hasCertifiedGraphOnlyVertexOwner(s.runtime.graph) {
+		retainDangling := s.runtime.graph.RetainsDanglingEdgeHistory()
 		return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
 			switch effect := op.(type) {
 			case *graphAddEffectEnvelope:
 				if effect != nil && !effect.receiptBearing() && effect.GraphMutation().GetOp().GetNoEndpointCreation() &&
 					effect.ownedRows.RequiresIsolatedStorage() && effect.ownedRows.PreservesEndpoints() {
+					if retainDangling && effect.ownedRows.PreservesEndpointIncidence() {
+						return true
+					}
 					return !effect.ownedRows.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
 						return touchesVertex(key.Tail) || touchesVertex(key.Head)
 					})
@@ -508,14 +512,17 @@ func (s *Executor) stagedLocalVertexGraphLocked() *graphcache.GraphCache[string,
 	return graph
 }
 
+func (s *Executor) canStageLocalGraphOnlyVertexLocked(graph *graphcache.GraphCache[string, *pb.Vertex], keys []string) bool {
+	return s.hasCertifiedGraphOnlyVertexOwner(graph) && s.canUseGraphOnlyConnectedVertexCutLocked(keys)
+}
+
 func (s *Executor) beginLocalVertexPublication(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], keys []string) (*stagedPublication, error) {
 	publication := &stagedPublication{service: s}
 	sparse := s.sparseReceiptVertexGraph()
 	if sparse == nil {
 		// The serving gate keeps the certificate and incident Edge scope
 		// stable while the selected preimages are staged and published.
-		publication.rollbackFreshVertex = s.hasCertifiedGraphOnlyVertexOwner(graph) &&
-			s.canUseGraphOnlyConnectedVertexCutLocked(keys)
+		publication.rollbackFreshVertex = s.canStageLocalGraphOnlyVertexLocked(graph, keys)
 		return publication, nil
 	}
 	if graph != sparse || s.cleanStoredGraphLocked() != sparse {
@@ -591,8 +598,12 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	if effect == nil {
 		return &pb.PutVerticesResponse{Outcomes: wireOutcomes}, nil
 	}
-	if err := s.checkUnscopedOwnedEdgeOverlap(effect.Mutation); err != nil {
-		return nil, err
+	if !publication.rollbackFreshVertex {
+		// The certified stage already checked the full input's incident
+		// owners under the serving gate, before acquiring Graph locks.
+		if err := s.checkUnscopedOwnedEdgeOverlap(effect.Mutation); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := s.pendingVertexPutCut(ctx, effect.Mutation, false); err != nil {
 		return nil, err

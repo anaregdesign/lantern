@@ -19,7 +19,7 @@ type peerVertexPutPlan[S comparable, T any] struct {
 
 // BeginStoredGraphOnlyPeerVertexPut prepares a replica Put on a certified
 // committed cut. Its immutable items must remain valid until Commit or Abort.
-// The caller excludes pending Vertex writes and incident Edge effects and
+// The caller excludes pending writes that can change the preimages or incidence and
 // calls ApplyPreparedPeerPut after the complete WAL attempt is admitted.
 func (c *GraphCache[S, T]) BeginStoredGraphOnlyPeerVertexPut(
 	ctx context.Context, items []VertexItem[S, T], stamp hlc.Timestamp, equal func(T, T) bool,

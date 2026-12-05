@@ -100,7 +100,10 @@ visited during selection have their own scan cost.
 When a protected Add has an exact applied Original, a certified Vertex cut
 checks its retained Edge rows rather than all sender slots. Rejected slots
 that own no rows do not force a fresh Put or Delete onto Graph-first repair.
-A retained Source retirement still counts as touching its endpoints.
+A protected Source-only Original over selected headers leaves Vertex rows and
+incidence unchanged. A point Vertex Put or Delete can stage on that cut
+when dangling history is retained. The Add keeps its exact Source edits;
+an Add that owns a new header or writes endpoint rows does not qualify.
 A retained Contribution Delete proved to own only floors on absent pairs
 does not prevent a staged Vertex Put on either endpoint. The Vertex writer
 still checks the selected preimage and incidence; the C2 owner still holds

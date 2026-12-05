@@ -58,7 +58,8 @@ func (c *GraphCache[S, T]) BeginStoredVertexPutContext(
 }
 
 // BeginGraphOnlyVertexPut stages a local Put with checked permanent connected
-// preimages. The publisher excludes pending Vertex writes and incident Edge effects.
+// preimages. The publisher excludes pending writes that can change those
+// Vertex preimages or their incidence.
 func (c *GraphCache[S, T]) BeginGraphOnlyVertexPut(
 	ctx context.Context, items []VertexItem[S, T], ts hlc.Timestamp, ifAbsent bool, admission *WriteAdmission,
 ) (*VertexPutTransaction[S, T], error) {
