@@ -260,7 +260,7 @@ func (o *StoredEdgeResetOwner[S, T]) prepareFullRetirement(ctx context.Context, 
 		return nil
 	}
 	entry := graphstore.EdgeEntry[S]{Key: o.key, Edge: o.before.header}
-	proof, err := o.store.rows.PrepareFullEdgeSourceRetirement(ctx, view, entry, o.effect.pruneThrough, o.effect.keeps)
+	proof, err := o.store.rows.PrepareFullEdgeSourceRetirement(ctx, view, entry, o.effect.pruneThrough, o.effect.dropThrough, o.effect.keeps)
 	o.retirement = proof
 	return err
 }

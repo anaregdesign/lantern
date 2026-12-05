@@ -17,6 +17,7 @@ import (
 
 	coregraph "github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
@@ -1111,7 +1112,8 @@ func writeError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return rpcwire.ContextError(err)
 	}
-	if errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
+	if errors.Is(err, graphstore.ErrSourceRetirementPending) ||
+		errors.Is(err, graphcache.ErrReplicatedVertexPutExpired) ||
 		errors.Is(err, graphcache.ErrStoredContributionDeletePreimage) ||
 		errors.Is(err, errPendingVertexEndpointRepair) || errors.Is(err, errPendingVertexPutRepair) {
 		return connect.NewError(connect.CodeUnavailable, err)

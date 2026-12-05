@@ -214,7 +214,7 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 		return nil, nil, nil
 	}
 	plans := make([]plannedStoredEdgeReset[S, T], 0, len(order))
-	growth := 0
+	growth, retiringScopes := 0, 0
 	for _, key := range order {
 		slots := byKey[key]
 		if !slots.changed {
@@ -224,11 +224,17 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 		if local && !owner.before.state().hasEdgeCausalIdentity() {
 			growth++
 		}
-		plan, err := slots.finish(ctx, view, key, len(items) == 1 && !disjoint)
+		plan, err := slots.finish(ctx, view, key, !disjoint)
 		if err != nil {
 			return nil, nil, c.onlineStorageError(ctx, err)
 		}
 		plans = append(plans, plan)
+		if owner.retirement != nil {
+			retiringScopes++
+		}
+	}
+	if err := view.CheckSourceRetirementCapacity(ctx, retiringScopes); err != nil {
+		return nil, nil, c.onlineStorageError(ctx, err)
 	}
 	if err := c.checkEdgeCausalGrowthLocked(growth); err != nil {
 		return nil, nil, err

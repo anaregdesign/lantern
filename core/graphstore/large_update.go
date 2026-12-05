@@ -3,7 +3,6 @@ package graphstore
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -110,7 +109,10 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err != nil {
 		return err
 	}
-	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap, db: db}
+	batch := boundedUpdate{
+		generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap, db: db,
+		sourceRetirementPreparation: sourceRetirementPreparation{ctx: ctx, snapshot: snap, head: db.head},
+	}
 	var charge rowRunCharge
 	chargeScratch := limits.scratchBytes != 0 || limits.finitePage
 	if chargeScratch {
@@ -152,6 +154,13 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err := prepare(db.head.active, snap, &batch); err != nil {
 		return err
 	}
+	retirementRow, retirement, err := batch.finalizeSourceRetirement()
+	if err != nil {
+		return err
+	}
+	if retirementRow.Key != nil {
+		batch.put(retirementRow.Key, retirementRow.Value)
+	}
 	// The exact first preparation was charged through its last primary edit.
 	// The lease's derived bound already covers the following output families.
 	batch.charge = nil
@@ -179,9 +188,6 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if batch.err != nil {
 		return batch.err
 	}
-	if !batch.sourceRetirementPreparation.complete() {
-		return fmt.Errorf("%w: Source retirement has no staged descriptor", ErrInvalidManifest)
-	}
 	if batch.batch.Len() == 0 && !batch.oversized {
 		return nil
 	}
@@ -189,12 +195,9 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if err := next.advance(); err != nil {
 		return err
 	}
-	if batch.ledger.generation != 0 {
-		if batch.ledger.generation != next.active || next.sourceRetirement != 0 {
-			return fmt.Errorf("%w: Source retirement has no vacant selector slot", ErrInvalidManifest)
-		}
-		next.sourceRetirement = batch.ledger.generation
-		sample := batch.ledger.sourceRetirementSample
+	if retirement.ledger.generation != 0 {
+		next.sourceRetirement = retirement.ledger.generation
+		sample := retirement.ledger.sourceRetirementSample
 		defer func() {
 			// All row publication paths acknowledge the same head. This also
 			// accounts for a committed write whose scratch cleanup then fails.
@@ -217,6 +220,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
 	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
 	plan.db, plan.snapshot = db, snap
+	plan.sourceRetirementPreparation = sourceRetirementPreparation{ctx: ctx, snapshot: snap, head: db.head}
 	if chargeScratch {
 		// This writer gate covers every user of rowRunFiles. One lease
 		// covers the primary sorter, both derived sorters and merge overlap.
@@ -246,8 +250,17 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	if plan.err != nil {
 		return plan.err
 	}
-	if plan.sourceRetirementPreparation != batch.sourceRetirementPreparation {
+	row, repeated, err := plan.finalizeSourceRetirement()
+	if err != nil {
+		return err
+	}
+	if repeated != retirement {
 		return fmt.Errorf("%w: repeated preparation selected another Source retirement", ErrInvalidManifest)
+	}
+	if row.Key != nil {
+		if err := plan.sorter.Set(row.Key, row.Value, false); err != nil {
+			return err
+		}
 	}
 	if err := plan.sorter.Seal(); err != nil {
 		return err
@@ -281,7 +294,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	err = db.commitStagedRows(ctx, snap, next, &plan)
-	if !limits.finitePage && batch.ledger.generation == 0 && canReplaceStagedLimit(err) {
+	if !limits.finitePage && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
 			// Full-generation copy has a different publication footprint.
 			return errors.Join(ErrRowRunScratchBudget, err)
@@ -475,68 +488,6 @@ func canReplaceStagedLimit(err error) bool {
 		op.Phase == "prepare" && errors.Is(op.Err, tarp.ErrTooLarge)
 }
 
-// Both passes must select the same ledger before its locator can publish.
-// The digest bounds what the ordinary writer retains after its batch overflows.
-type sourceRetirementPreparation struct {
-	ledger           sourceRetirementLedger
-	hasLedger        bool
-	scopes           uint64
-	seen             sourceRetirementSample
-	last             string
-	descriptorDigest [sha256.Size]byte
-}
-
-func (p *sourceRetirementPreparation) sourceRetirementAvailable() bool {
-	return p.ledger.generation == 0
-}
-
-func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(ledger sourceRetirementLedger) error {
-	if !ledger.valid() || p.ledger.generation != 0 {
-		return fmt.Errorf("%w: duplicate or invalid Source retirement intent", ErrInvalidManifest)
-	}
-	p.ledger = ledger
-	return nil
-}
-
-func (p *sourceRetirementPreparation) noteSourceRetirement(key, value []byte, deleted bool) error {
-	if len(key) < 10 || key[0] != rowcodec.GraphDomain || key[9] != rowcodec.SourceRetirementFamily {
-		return nil
-	}
-	ledger := p.ledger
-	if deleted || ledger.generation == 0 || binary.BigEndian.Uint64(key[1:9]) != ledger.generation {
-		return fmt.Errorf("%w: Source retirement record outside its intent", ErrInvalidManifest)
-	}
-	if len(key) == 10 {
-		decoded, err := decodeSourceRetirementLedger(value, ledger.generation)
-		if err != nil || p.hasLedger || decoded != ledger {
-			return fmt.Errorf("%w: Source retirement counters differ from intent", ErrInvalidManifest)
-		}
-		p.hasLedger = true
-		return nil
-	}
-	debt, err := decodeSourceRetirementDebt(key, value, ledger.generation)
-	if err != nil || !p.hasLedger || p.scopes == ledger.scopes || string(key) <= p.last ||
-		debt.pairs > ledger.pairs-p.seen.pairs || debt.encodedBytes > ledger.encodedBytes-p.seen.encodedBytes {
-		return fmt.Errorf("%w: invalid or out-of-order Source retirement descriptor", ErrInvalidManifest)
-	}
-	p.scopes++
-	p.seen.pairs += debt.pairs
-	p.seen.encodedBytes += debt.encodedBytes
-	p.last = string(key)
-	// The fixed-width previous digest and value frame each variable-width key.
-	digest := sha256.New()
-	digest.Write(p.descriptorDigest[:])
-	digest.Write(key)
-	digest.Write(value)
-	digest.Sum(p.descriptorDigest[:0])
-	return nil
-}
-
-func (p *sourceRetirementPreparation) complete() bool {
-	return p.ledger.generation == 0 || p.hasLedger && p.scopes == p.ledger.scopes &&
-		p.seen == p.ledger.sourceRetirementSample
-}
-
 // Ordinary requests write directly into Tarp's owned batch arena. Only
 // oversized requests need a sorted plan for staged publication.
 type boundedUpdate struct {
@@ -565,8 +516,12 @@ type boundedDeadlineUpdate struct {
 
 func (b *boundedUpdate) Put(k, v []byte) {
 	if b.err == nil {
-		b.err = b.noteSourceRetirement(k, v, false)
+		b.err = rejectDirectSourceRetirementEdit(k)
 	}
+	b.put(k, v)
+}
+
+func (b *boundedUpdate) put(k, v []byte) {
 	if b.fits(k, v) {
 		b.batch.Put(k, v)
 		b.topology.Note(k, true)
@@ -577,7 +532,7 @@ func (b *boundedUpdate) Put(k, v []byte) {
 
 func (b *boundedUpdate) Delete(k []byte) {
 	if b.err == nil {
-		b.err = b.noteSourceRetirement(k, nil, true)
+		b.err = rejectDirectSourceRetirementEdit(k)
 	}
 	if b.fits(k, nil) {
 		b.batch.Delete(k)
@@ -824,8 +779,12 @@ func (p *rowUpdate) Delete(key []byte)     { p.set(key, nil, true) }
 
 func (p *rowUpdate) set(key, value []byte, remove bool) {
 	if p.err == nil {
-		p.err = p.noteSourceRetirement(key, value, remove)
+		p.err = rejectDirectSourceRetirementEdit(key)
 	}
+	p.setOwned(key, value, remove)
+}
+
+func (p *rowUpdate) setOwned(key, value []byte, remove bool) {
 	if p.err != nil {
 		return
 	}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -30,6 +31,9 @@ func (p SourceRemoval[K]) Header() Edge { return p.after }
 
 func (p SourceRemoval[K]) Remaining() graph.EdgeSummary { return p.remaining }
 
+// RetiresScope reports whether the selected commit requires a retirement slot.
+func (p SourceRemoval[K]) RetiresScope() bool { return p.retirement != nil }
+
 // PlanSourceRemoval folds the selected survivors in the canonical float32
 // order. The supplied headers and predicate belong to this pinned edit. Keep
 // must be deterministic and use the caller's sampled application time.
@@ -40,13 +44,16 @@ func (r *Rows[K, V]) PlanSourceRemoval(ctx context.Context, view *ReadView, key 
 	return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
 }
 
-// PlanSourceRemovalWithRetirement allows a certified singleton terminal Delete
-// to turn its selected Source scope into bounded physical retirement work.
-// A small, busy or mixed-survivor scope uses the ordinary plan.
+// PlanSourceRemovalWithRetirement stages terminal masks as durable scope
+// retirement. Small buckets and masks with survivors use the ordered plan.
 func (r *Rows[K, V]) PlanSourceRemovalWithRetirement(ctx context.Context, view *ReadView, key EdgeKey[K], before, after Edge, now time.Time,
-	keep func(SourceID, Source) bool,
+	through hlc.Timestamp, wholeScope bool, keep func(SourceID, Source) bool,
 ) (SourceRemoval[K], error) {
-	proof, err := r.PrepareFullEdgeSourceRetirement(ctx, view, EdgeEntry[K]{Key: key, Edge: before}, now, keep)
+	suffix := keep
+	if wholeScope {
+		suffix = nil
+	}
+	proof, err := r.PrepareFullEdgeSourceRetirement(ctx, view, EdgeEntry[K]{Key: key, Edge: before}, now, through, suffix)
 	if err != nil {
 		return SourceRemoval[K]{}, err
 	}

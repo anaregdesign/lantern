@@ -114,6 +114,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	// surviving Source identities may have zero weight and no projection.
 	accepted := make(map[EdgeKey[S]]bool)
 	floorFree := s.expireAt.IsZero()
+	retiringScopes := 0
 	for i, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -156,15 +157,19 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 					return !floorFree && !wholeBucket && id.ContribID != ([24]byte{}) && addWrite.admits(source.HLC, s.ts) && cache.IsLiveAt(source.Expiration, now)
 				}
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
-				planRemoval := c.storage.rows.PlanSourceRemoval
-				if len(keys) == 1 && edit.unprojected {
-					planRemoval = c.storage.rows.PlanSourceRemovalWithRetirement
+				var removal graphstore.SourceRemoval[S]
+				if edit.unprojected {
+					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, keep)
+				} else {
+					removal, err = c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
 				}
-				removal, err := planRemoval(ctx, view, physical, before.header, after, now, keep)
 				if err != nil {
 					return err
 				}
 				edit.removal = removal
+				if removal.RetiresScope() {
+					retiringScopes++
+				}
 			} else if err := c.storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
 				return err
 			}
@@ -189,6 +194,9 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		}
 		s.outcomes[i].Accepted = true
 		s.accepted = append(s.accepted, IndexedEdgeDelete[S]{Index: i, Key: key})
+	}
+	if err := view.CheckSourceRetirementCapacity(ctx, retiringScopes); err != nil {
+		return err
 	}
 	if err := c.checkUnprojectedEdgeRetirementsLocked(len(s.stored.terminalUnprojected)); err != nil {
 		return err

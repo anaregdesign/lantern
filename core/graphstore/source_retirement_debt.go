@@ -3,10 +3,13 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
+	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
@@ -41,8 +44,8 @@ func (db *DB) setSourceRetirementSample(sample sourceRetirementSample) {
 }
 
 const (
-	sourceRetirementFieldsBytes = 3 * 8
-	maxSourceRetirementScopes   = 1 << 14
+	sourceRetirementFieldsBytes   = 3 * 8
+	sourceRetirementMaximumScopes = tarp.MaxStagedApplyEntries
 )
 
 type sourceRetirementLedger struct {
@@ -52,7 +55,7 @@ type sourceRetirementLedger struct {
 }
 
 func (l sourceRetirementLedger) valid() bool {
-	return l.generation != 0 && l.scopes > 0 && l.scopes <= maxSourceRetirementScopes &&
+	return l.generation != 0 && l.scopes > 0 && l.scopes <= sourceRetirementMaximumScopes &&
 		l.pairs >= l.scopes && l.encodedBytes >= l.pairs
 }
 
@@ -180,6 +183,153 @@ func retirementRecordAdmission(width int64) error {
 		return ErrInvalidManifest
 	}
 	return nil
+}
+
+// Both passes borrow the same pin and must stage the same debt. Only the
+// descriptors added by this writer are remembered. The existing ledger needs
+// one aggregate read and, for each new scope, one exact duplicate check.
+type sourceRetirementPreparation struct {
+	ctx      context.Context
+	snapshot *tarp.Snapshot
+	head     manifest
+	ledger   sourceRetirementLedger
+	loaded   bool
+	seen     map[sourceRetirementIdentity][sha256.Size]byte
+}
+
+type sourceRetirementIdentity struct {
+	edge        rowcodec.EdgeTuple
+	incarnation uint64
+}
+
+type sourceRetirementPostimage struct {
+	ledger sourceRetirementLedger
+	digest [sha256.Size]byte
+}
+
+func (p *sourceRetirementPreparation) sourceRetirementRoom() (uint64, error) {
+	if p.snapshot == nil {
+		return 0, nil
+	}
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if p.head.sourceRetirement != 0 && p.head.sourceRetirement != p.head.active {
+		return 0, nil
+	}
+	if !p.loaded {
+		ledger, err := readSourceRetirementLedger(p.ctx, p.snapshot, p.head)
+		if err != nil {
+			return 0, err
+		}
+		p.ledger, p.loaded = ledger, true
+	}
+	return sourceRetirementMaximumScopes - p.ledger.scopes, nil
+}
+
+func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (tarp.Entry, error) {
+	room, err := p.sourceRetirementRoom()
+	if err != nil {
+		return tarp.Entry{}, err
+	}
+	if room == 0 {
+		return tarp.Entry{}, ErrSourceRetirementPending
+	}
+	if debt.edge.Header.Generation != p.head.active {
+		return tarp.Entry{}, fmt.Errorf("%w: Source retirement belongs to another generation", ErrInvalidManifest)
+	}
+	row, err := debt.descriptor()
+	if err != nil {
+		return tarp.Entry{}, err
+	}
+	if _, err := rowSize(p.head.active, row.Key, row.Value); err != nil {
+		return tarp.Entry{}, err
+	}
+	if debt.pairs > math.MaxUint64-p.ledger.pairs || debt.encodedBytes > math.MaxUint64-p.ledger.encodedBytes {
+		return tarp.Entry{}, fmt.Errorf("%w: Source retirement counters overflow", ErrInvalidManifest)
+	}
+	identity := sourceRetirementIdentity{edge: debt.edge, incarnation: debt.incarnation}
+	if _, duplicate := p.seen[identity]; duplicate {
+		return tarp.Entry{}, fmt.Errorf("%w: Source retirement scope staged twice", ErrInvalidManifest)
+	}
+	if p.head.sourceRetirement != 0 {
+		_, err := p.snapshot.GetContextWithAdmission(p.ctx, row.Key, retirementRecordAdmission)
+		if err == nil {
+			return tarp.Entry{}, fmt.Errorf("%w: Source retirement scope already owned", ErrInvalidManifest)
+		}
+		if !errors.Is(err, tarp.ErrNotFound) {
+			return tarp.Entry{}, err
+		}
+	}
+	if p.seen == nil {
+		p.seen = make(map[sourceRetirementIdentity][sha256.Size]byte)
+	}
+	// Values have a fixed width, so the descriptor hash frames the full key.
+	digest := sha256.New()
+	digest.Write(row.Key)
+	digest.Write(row.Value)
+	var fingerprint [sha256.Size]byte
+	digest.Sum(fingerprint[:0])
+	p.seen[identity] = fingerprint
+	p.ledger.generation = p.head.active
+	p.ledger.scopes++
+	p.ledger.pairs += debt.pairs
+	p.ledger.encodedBytes += debt.encodedBytes
+	return row, nil
+}
+
+func (p *sourceRetirementPreparation) finalizeSourceRetirement() (tarp.Entry, sourceRetirementPostimage, error) {
+	if len(p.seen) == 0 {
+		return tarp.Entry{}, sourceRetirementPostimage{}, nil
+	}
+	key, err := sourceRetirementPrefix(p.ledger.generation)
+	if err != nil {
+		return tarp.Entry{}, sourceRetirementPostimage{}, err
+	}
+	// Compare the same set of descriptors even if preparation changes its
+	// traversal order. Sorting only fingerprints avoids another key arena.
+	fingerprints := make([][sha256.Size]byte, 0, len(p.seen))
+	for _, fingerprint := range p.seen {
+		fingerprints = append(fingerprints, fingerprint)
+	}
+	p.seen = nil
+	slices.SortFunc(fingerprints, func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
+	digest := sha256.New()
+	for _, fingerprint := range fingerprints {
+		digest.Write(fingerprint[:])
+	}
+	postimage := sourceRetirementPostimage{ledger: p.ledger}
+	digest.Sum(postimage.digest[:0])
+	return tarp.Entry{Key: key, Value: p.ledger.encode()}, postimage, nil
+}
+
+func rejectDirectSourceRetirementEdit(key []byte) error {
+	if len(key) >= 10 && key[0] == rowcodec.GraphDomain && key[9] == rowcodec.SourceRetirementFamily {
+		return fmt.Errorf("%w: Source retirement requires its typed writer", ErrInvalidManifest)
+	}
+	return nil
+}
+
+func (b *boundedUpdate) stageSourceRetirementDebt(debt sourceRetirementDebt) error {
+	if b.err == nil {
+		row, err := b.prepareDebt(debt)
+		b.err = err
+		if err == nil {
+			b.put(row.Key, row.Value)
+		}
+	}
+	return b.err
+}
+
+func (p *rowUpdate) stageSourceRetirementDebt(debt sourceRetirementDebt) error {
+	if p.err == nil {
+		row, err := p.prepareDebt(debt)
+		p.err = err
+		if err == nil {
+			p.setOwned(row.Key, row.Value, false)
+		}
+	}
+	return p.err
 }
 
 type sourceRetirementRecord struct {
