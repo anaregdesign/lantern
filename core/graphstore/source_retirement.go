@@ -15,12 +15,13 @@ import (
 
 const sourceRetirementOrderSuffix = rowcodec.HLCSize + rowcodec.SourceIdentitySize
 
-// EdgeSourceRetirementCursor resumes a bounded discovery fold on the same
-// application cut and at the same observation time. It owns no read pin.
+// EdgeSourceRetirementCursor resumes a bounded discovery fold for the same
+// selected Source scope and observation time. It owns no read pin.
 type EdgeSourceRetirementCursor[K comparable] struct {
 	db                   *DB
 	rows                 any
 	generation, revision uint64
+	rawRevision          uint64
 	entry                EdgeEntry[K]
 	selected             selectedSourceHeader
 	at, latestElapsed    time.Time
@@ -71,7 +72,11 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 	if !selected.found || selected.header.edge != entry.Edge {
 		return false, false, ErrGenerationChanged
 	}
+	rawRevision := view.db.lastRawRevision.Load()
 	if cursor.db == nil {
+		if rawRevision > view.Revision {
+			return false, false, ErrGenerationChanged
+		}
 		ready, err := hasSourceOrder(view.Snapshot, view.Generation)
 		if err != nil {
 			return false, false, err
@@ -80,11 +85,11 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 			return false, false, fmt.Errorf("%w: Source order missing at Edge retirement cut", ErrInvalidRow)
 		}
 		*cursor = EdgeSourceRetirementCursor[K]{
-			db: view.Database(), rows: r, generation: view.Generation, revision: view.Revision,
+			db: view.Database(), rows: r, generation: view.Generation, revision: view.Revision, rawRevision: rawRevision,
 			entry: entry, selected: selected.header, at: at, dangling: dangling,
 		}
 	} else if cursor.db != view.Database() || cursor.rows != r || cursor.generation != view.Generation ||
-		cursor.revision != view.Revision || cursor.entry != entry || cursor.selected != selected.header ||
+		!cursor.matchesRevision(view.Revision, rawRevision) || cursor.entry != entry || cursor.selected != selected.header ||
 		cursor.dangling != dangling || !cursor.at.Equal(at) {
 		return false, false, ErrGenerationChanged
 	}
@@ -173,6 +178,13 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 	return true, false, nil
 }
 
+// The same immutable cut can still finish discovery on its original pin.
+// Moving to a newer cut additionally requires a scoped Edge and no raw Update.
+func (c *EdgeSourceRetirementCursor[K]) matchesRevision(revision, rawRevision uint64) bool {
+	return revision == c.revision || revision > c.revision && c.selected.incarnation != 0 &&
+		rawRevision == c.rawRevision
+}
+
 type sourceRetirementWriter interface {
 	activeSourceWriter
 	stageSourceRetirementGeneration(uint64) error
@@ -201,13 +213,14 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	// A Source expires at its deadline. The same live set is therefore valid
 	// from the last elapsed deadline through, but excluding, the next one.
 	if proof == nil || !proof.complete || proof.db != db || proof.rows != r || proof.generation != gen || proof.entry != entry ||
-		proof.revision != db.CommittedRevision() ||
+		proof.rawRevision != db.lastRawRevision.Load() ||
 		!proof.latestElapsed.IsZero() && at.Before(proof.latestElapsed) ||
 		!proof.live.Earliest.IsZero() && !at.Before(proof.live.Earliest) {
 		return false, nil
 	}
 	cut, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
-	if err != nil || cut.active != gen || cut.revision != proof.revision || cut.sourceRetirement != 0 {
+	if err != nil || cut.active != gen || cut.revision != db.CommittedRevision() ||
+		!proof.matchesRevision(cut.revision, proof.rawRevision) || cut.sourceRetirement != 0 {
 		return false, err
 	}
 	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, entry.Key)
@@ -220,9 +233,6 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 			return false, err
 		}
 	}
-	if proof.ordered == 0 {
-		return true, nil
-	}
 	writer, ok := b.(sourceRetirementWriter)
 	if !ok {
 		return false, fmt.Errorf("%w: Source retirement requires its selected writer", ErrInvalidManifest)
@@ -230,6 +240,9 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	ownerDB, ownerSnap, ownerGen := writer.sourceWriteCut()
 	if ownerDB != db || ownerSnap != snap || ownerGen != gen {
 		return false, ErrGenerationChanged
+	}
+	if proof.ordered == 0 {
+		return true, nil
 	}
 	debt := sourceRetirementDebt{
 		edge: selected.pair, incarnation: selected.header.incarnation, lastOrdinal: entry.Edge.LastOrdinal,

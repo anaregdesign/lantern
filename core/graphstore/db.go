@@ -106,6 +106,9 @@ type DB struct {
 	closed        bool
 	closeErr      error
 
+	// A retirement proof cannot span a raw Update, which has no typed Source edits.
+	lastRawRevision atomic.Uint64
+
 	// The acknowledged physical selector moves only after a successful Tarp
 	// commit. It can advance within the same logical graph lineage.
 	acknowledgedGeneration uint64 // guarded by pinMu
@@ -394,7 +397,13 @@ func (db *DB) Update(prepare func(generation uint64, snapshot *tarp.Snapshot, ba
 	if err := next.advance(); err != nil {
 		return err
 	}
-	return db.commit(next, &batch)
+	if err := db.commit(next, &batch); err != nil {
+		return err
+	}
+	// A raw batch has no observable operation stream, so it may have
+	// changed Sources without advancing an Edge's Source revision.
+	db.lastRawRevision.Store(next.revision)
+	return nil
 }
 
 // UpdateWithLineage lends the Graph image identity and service rows from the
