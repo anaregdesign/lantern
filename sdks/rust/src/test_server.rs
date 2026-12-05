@@ -16,6 +16,7 @@ use tempfile::TempDir;
 // Deterministic local fixture credentials; never installed in production.
 pub(crate) const TEST_TOKEN: &str = "lnt_m1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
 pub(crate) const SECOND_TEST_TOKEN: &str = "lnt_m1_AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI";
+const AUTHORITY_PROVISIONER_ENV: &str = "LANTERN_NATIVE_FIXTURE_AUTHORITY_PROVISIONER";
 
 #[derive(Deserialize)]
 struct NativeNode {
@@ -420,6 +421,7 @@ impl GoServer {
             .env("LANTERN_TLS_CLIENT_CA_FILE", "")
             .env_remove("LANTERN_RUST_TEST_SERVER")
             .env_remove("LANTERN_RUST_TEST_AUTH_FIXTURE")
+            .env_remove(AUTHORITY_PROVISIONER_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::from(startup_log.0.reopen()?));
@@ -496,7 +498,7 @@ impl GoServer {
             env::var_os("LANTERN_RUST_TEST_SERVER").ok_or("production Server binary required")?;
         let fixture = env::var_os("LANTERN_RUST_TEST_AUTH_FIXTURE")
             .ok_or("native authfixture binary required")?;
-        let provisioner = env::var_os("LANTERN_NATIVE_FIXTURE_AUTHORITY_PROVISIONER")
+        let provisioner = env::var_os(AUTHORITY_PROVISIONER_ENV)
             .ok_or("prebuilt same-source native authority provisioner required")?;
         let files = tempfile::tempdir()?;
         let credentials = files.path().join("credentials.json");
@@ -529,6 +531,7 @@ impl GoServer {
             .arg(server)
             .arg("-authority-provisioner")
             .arg(provisioner)
+            .env_remove(AUTHORITY_PROVISIONER_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(diagnostics));
