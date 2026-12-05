@@ -209,7 +209,10 @@ Fresh namespaced GraphOnly startup certifies an empty topology at its initial
 revision. Reopen and staged Snapshot verify the durable Edge headers,
 incoming rows, endpoint degrees and totals on the same cut. On reopen, each
 expiry chunk checks the prior cut and binds its exact successor before
-startup publishes the final topology. The
+startup publishes the final topology. A chunk that needs staged writing
+reserves its row runs, engine input and candidate DATA from the same volume
+budget. Configured refusal keeps completed chunks and leaves the current
+chunk unapplied at its original cursor. The
 GraphCache serves settled headers from that cut and tracks their occupancy
 with a scalar. An accepted writer that needs a temporary bucket transfers
 occupancy to the bucket. Acknowledgement returns a retained header to
