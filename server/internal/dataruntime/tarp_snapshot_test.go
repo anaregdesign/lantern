@@ -2,9 +2,13 @@ package dataruntime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,11 +17,204 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestNativeSnapshotSelectsTarpSearchSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		receipt bool
+		search  bool
+	}{
+		{name: "GraphOnly with unavailable sidecar", search: true},
+		{name: "Receipt with unavailable sidecar", receipt: true, search: true},
+		{name: "GraphOnly without Search"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, path := t.Context(), t.TempDir()
+			var open func() *ServingRuntime
+			var install func(*ServingRuntime) error
+			const key = "incoming"
+			if tc.receipt {
+				config := baselineRuntimeTestConfig(path)
+				config.NamespaceFormat = keyspace.Version
+				config.ConfigureGraph = func(g *graphcache.GraphCache[string, *pb.Vertex]) error {
+					g.RetainDanglingEdgeHistory()
+					graphcache.EnableStorageKeyPrefixIndex(g)
+					return nil
+				}
+				image := newReceiptBaselineTestImage(t, config)
+				build := image.codec.build
+				image.codec.build = func() (*ReceiptBaselineCandidate, error) {
+					candidate, err := build()
+					if err != nil {
+						return nil, err
+					}
+					graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](config.DefaultTTL)
+					if err := config.ConfigureGraph(graph); err != nil {
+						return nil, err
+					}
+					expiration := time.Now().Add(time.Hour)
+					stored := keyspace.DataPrefix + key
+					if !graph.PutVertexWithExpirationHLC(stored, &pb.Vertex{
+						Key: stored, Value: &pb.Vertex_String_{String_: "selected"}, Expiration: timestamppb.New(expiration),
+					}, expiration, image.cutoff) {
+						t.Fatal("rejected test baseline Vertex")
+					}
+					candidate.Graph = graph
+					return candidate, nil
+				}
+				config.BaselineCodec = image.codec
+				fresh := true
+				open = func() *ServingRuntime {
+					runtime, _ := openTarpReceiptTestRuntime(t, path, config, fresh)
+					fresh = false
+					return runtime
+				}
+				install = func(runtime *ServingRuntime) error {
+					return runtime.Executor().InstallReceiptBaseline(ctx, image.capture)
+				}
+			} else {
+				donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+				if _, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+					Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "selected"}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				sink := new(snapshotFrameSink)
+				if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+					RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+				}, sink); err != nil {
+					t.Fatal(err)
+				}
+				scratch, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(scratch, 0700); err != nil {
+					t.Fatal(err)
+				}
+				open = func() *ServingRuntime { return openDurableD3SnapshotTestRuntime(t, path, 2) }
+				install = func(runtime *ServingRuntime) error {
+					executor := runtime.Executor()
+					probe := &initialSnapshotTargetProbe{Executor: executor}
+					installer := replication.NewStoredGraphOnlySnapshotInstaller(executor, runtime.graph, probe,
+						replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+					if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+						return err
+					}
+					if !probe.installed {
+						return errors.New("Snapshot did not use the native installer")
+					}
+					return nil
+				}
+			}
+
+			sidecar := filepath.Join(t.TempDir(), "unavailable-sidecar")
+			if err := os.WriteFile(sidecar, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			startSearch := func(runtime *ServingRuntime) {
+				t.Helper()
+				project := func(_ string, vertex *pb.Vertex) search.Document { return search.Text(vertex.GetString_()) }
+				if err := runtime.StartDiskSearch(ctx, sidecar, false, search.SearchAnalysisLimits{}, project); err != nil {
+					t.Fatal(err)
+				}
+				runtime.tarp.searchRefresh.stop()
+				if graph, index := runtime.TarpStorageObservations(); !graph.Open || index.Open {
+					t.Fatalf("Graph and derived Search opening = %t/%t", graph.Open, index.Open)
+				}
+			}
+			checkCut := func(runtime *ServingRuntime, view *graphstore.ReadView) tarpSearchCut {
+				t.Helper()
+				got, err := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
+				if !tc.search {
+					if !errors.Is(err, tarp.ErrNotFound) {
+						t.Fatalf("disabled Search had a source: %+v/%v", got, err)
+					}
+					return got
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				relay, err := runtime.tarp.readCut(view.Snapshot, view.Generation)
+				if err != nil {
+					t.Fatal(err)
+				}
+				node := runtime.NodeID()
+				var empty [32]byte
+				digest := append([]byte("Lantern disk Search source 2"), node[:]...)
+				digest = binary.BigEndian.AppendUint64(digest, view.Generation)
+				digest = append(digest, relay.digest[:]...)
+				digest = append(digest, empty[:]...)
+				want := tarpSearchCut{epoch: view.Generation, first: 1, digest: sha256.Sum256(digest)}
+				if got != want {
+					t.Fatalf("Search source = %+v, want %+v", got, want)
+				}
+				if _, err := readTarpSearchBaseRef(ctx, view); !errors.Is(err, tarp.ErrNotFound) {
+					t.Fatalf("an independent derived base was selected during Graph publication: %v", err)
+				}
+				return got
+			}
+
+			runtime := open()
+			if tc.search {
+				startSearch(runtime)
+			}
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			prior := checkCut(runtime, old)
+			if err := install(runtime); err != nil {
+				t.Fatal(err)
+			}
+			var generation, revision uint64
+			var expected tarpSearchCut
+			if err := runtime.GraphStore().WithReadView(func(selected *graphstore.ReadView) error {
+				generation, revision = selected.Generation, selected.Revision
+				expected = checkCut(runtime, selected)
+				if generation == old.Generation || tc.search && expected == prior {
+					t.Fatal("Snapshot did not select a new Search epoch")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := checkCut(runtime, old); got != prior {
+				t.Fatal("Snapshot changed the caller's old Search cut")
+			}
+			if err := errors.Join(old.Close(), runtime.Close()); err != nil {
+				t.Fatal(err)
+			}
+			reopened := open()
+			if tc.search {
+				startSearch(reopened)
+			} else if err := reopened.ClearDiskSearchSelection(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				if got := checkCut(reopened, view); view.Generation != generation || view.Revision != revision || got != expected {
+					t.Fatalf("reopening wrote another Search cut: generation/revision %d/%d, source %+v", view.Generation, view.Revision, got)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := reopened.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+			if err != nil || got.GetVertex().GetString_() != "selected" {
+				t.Fatalf("Graph read after reopen = %v/%v", got, err)
+			}
+		})
+	}
+}
 
 func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	ctx := t.Context()
