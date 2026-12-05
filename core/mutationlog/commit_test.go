@@ -2,6 +2,7 @@ package mutationlog
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -593,6 +594,73 @@ func TestCommitWithPublicationIndeterminateWALFailsClosed(t *testing.T) {
 	if len(w.entries) != 1 || w.entries[0].Seq != 1 {
 		t.Fatalf("WAL entries = %+v, want only potentially committed seq 1", w.entries)
 	}
+}
+
+func TestCommitPreservesDirectCommittedWALInterruption(t *testing.T) {
+	cause := errors.New("handoff failed after WAL commit")
+	proven := &CommittedWALInterruption{Cause: cause}
+	for _, tc := range []struct {
+		name string
+		wal  error
+		want error
+	}{
+		{"direct durable proof", proven, ErrPublicationInterrupted},
+		{"wrapped assertion", fmt.Errorf("WAL error: %w", proven), ErrWALIndeterminate},
+		{"joined assertion", errors.Join(ErrClosed, proven), ErrWALIndeterminate},
+		{"abort with nested proof", &DefiniteWALAbort{Cause: proven}, ErrWALIndeterminate},
+		{"conflicting uncertainty", &CommittedWALInterruption{Cause: errors.Join(cause, ErrWALIndeterminate)}, ErrWALIndeterminate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wal := &scriptedWAL{fail: tc.wal}
+			wal.onWrite = func(entry Entry) { wal.entries = append(wal.entries, entry) }
+			log := New(Options{Capacity: 4, WAL: wal})
+			defer log.Close()
+			stream, err := log.SubscribeStream(1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			released := false
+			_, err = log.CommitPrepared("original", ts(1), func(w WAL, entry Entry, _ RetentionPlanner) (MutationOp, error) {
+				return nil, w.Write(entry)
+			}, func(Entry) { released = true })
+			if !errors.Is(err, tc.want) || !errors.Is(err, cause) ||
+				IsCommittedWALInterruption(err) != (tc.want == ErrPublicationInterrupted) {
+				t.Fatalf("commit error = %v, want %v and original cause", err, tc.want)
+			}
+			if tip, ok := log.LastSeq(); ok || tip != 0 || log.Len() != 0 || released {
+				t.Fatalf("failed handoff exposed a ring entry or released the application: %d/%t/%t", tip, ok, released)
+			}
+			if _, err := log.Append("must not reuse sequence", ts(2)); err != tc.want {
+				t.Fatalf("later write = %v, want %v", err, tc.want)
+			}
+			if _, _, err := log.Subscribe(1); err != tc.want {
+				t.Fatalf("later subscription = %v, want %v", err, tc.want)
+			}
+			if err := stream.Err(); err != tc.want {
+				t.Fatalf("existing subscription terminal cause = %v, want %v", err, tc.want)
+			}
+			if err := stream.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := <-stream.Entries(); ok {
+				t.Fatal("existing subscription saw the interrupted entry")
+			}
+			if len(wal.entries) != 1 || wal.entries[0].Seq != 1 {
+				t.Fatalf("durable originals = %+v", wal.entries)
+			}
+		})
+	}
+	t.Run("legacy append also fences an explicitly committed result", func(t *testing.T) {
+		log := New(Options{WAL: &scriptedWAL{fail: proven}})
+		defer log.Close()
+		if _, err := log.Append("original", ts(1)); err != proven {
+			t.Fatalf("first Append changed the direct proof: %v", err)
+		}
+		if _, err := log.Append("must not reuse sequence", ts(2)); err != ErrPublicationInterrupted {
+			t.Fatalf("later Append = %v, want interruption", err)
+		}
+	})
 }
 
 func TestCommitWithPublicationPanicPoisonsLog(t *testing.T) {

@@ -363,15 +363,15 @@ const (
 	publicationInterrupted
 )
 
-// An indeterminate WAL may wrap any sentinel as its cause. Only a direct
-// post-WAL interruption proves that the log had a successful write.
+// An indeterminate WAL may wrap any sentinel as its cause. A direct
+// interruption from the Log or its committing adapter proves WAL success.
 func classifyPublication(err error) publicationDisposition {
 	switch {
 	case err == nil:
 		return publicationPublished
 	case errors.Is(err, mutationlog.ErrWALIndeterminate):
 		return publicationIndeterminate
-	case err == mutationlog.ErrPublicationInterrupted:
+	case err == mutationlog.ErrPublicationInterrupted || mutationlog.IsCommittedWALInterruption(err):
 		return publicationInterrupted
 	case errors.Is(err, mutationlog.ErrPublicationInterrupted):
 		return publicationIndeterminate
