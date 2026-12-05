@@ -1,12 +1,14 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -512,65 +514,210 @@ func TestCountedResumeResponseCreditWaitsBeforeBorrowingView(t *testing.T) {
 }
 
 func TestCountedNativeResumeSharesRelayDeliveryBudget(t *testing.T) {
-	fixture := newSnapshotTailAdmissionFixture(t, 1)
-	ctx, cancel := fixture.context(t, 0, 10*time.Second)
-	defer cancel()
-	rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
-	target := hlc.NodeID{9}
-	commitResumeTarget(t, owner, target, 1)
-	replication := rt.Replication()
-	if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
-		t.Fatal(err)
-	}
-	budget := rt.tarp.relayDeliveryBudget
-	budget.decodedLimit = (1 << 20) + (64 << 10)
-	budget.decoded = semaphore.NewWeighted(budget.decodedLimit)
-	replay := func(send func(*pb.Mutation) error) error {
-		t.Helper()
-		upload := countedResumeTestUpload(t, ctx, nil, false, func() {})
-		defer func() { _ = upload.Close() }()
-		return replication.SubscribeCounted(ctx, upload, send)
-	}
-	if !budget.decoded.TryAcquire(budget.decodedLimit) {
-		t.Fatal("could not simulate the ordinary relay owner")
-	}
-	err := replay(func(m *pb.Mutation) error {
-		if m != nil {
-			t.Error("counted Resume delivered under active decoder pressure")
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newSnapshotTailAdmissionFixture(t, 2)
+		rt, owner, replication := openCountedResumeReceipt(t)
+		origin := hlc.NodeID{9}
+		commitResumeTarget(t, owner, origin, 1)
+		commitResumeTarget(t, owner, origin, 2)
+		if _, err := owner.Public().PutVertices(t.Context(), &pb.PutVerticesRequest{
+			Vertices:       []*pb.Vertex{{Key: "receipt"}},
+			ReceiptContext: publicReceiptContext(t, rt, 1, 1),
+		}); err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	})
-	budget.decoded.Release(budget.decodedLimit)
-	if connect.CodeOf(err) != connect.CodeResourceExhausted || rt.tarp.replayReadFault.Load() != nil {
-		t.Fatalf("counted Resume decode pressure became a reset, proof error or storage fault: %v", err)
-	}
-	if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 || len(replication.countedResumeResponses.active) != 0 {
-		t.Fatalf("counted Resume pressure retained %d views and %d frame slots", views, len(replication.countedResumeResponses.active))
-	}
-	stop := errors.New("completed exact retained Send")
-	err = replay(func(m *pb.Mutation) error {
-		if m == nil {
+		const fromLocal, liveLocal = 2, 4
+		cursor := snapshotorigin.AppendGraphRow(nil, origin, 1)
+		marshal := proto.MarshalOptions{Deterministic: true}
+		var retained [][]byte
+		if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+			if entry.Seq < fromLocal {
+				return nil
+			}
+			frame, err := subscribeMutationFrame(entry.Op)
+			if err != nil {
+				return err
+			}
+			wire, err := marshal.Marshal(frame.GetMutation())
+			retained = append(retained, wire)
+			return err
+		}); err != nil || len(retained) != 2 {
+			t.Fatalf("seeded relay rows = %d: %v", len(retained), err)
+		}
+
+		relay := rt.tarp
+		budget := relay.relayDeliveryBudget
+		// One raw read, one small Graph decode, one two-entry replay, two live queues.
+		budget.raw = semaphore.NewWeighted(relayRawReadBytes)
+		budget.decodedLimit = (1 << 20) + (64 << 10)
+		budget.decoded = semaphore.NewWeighted(budget.decodedLimit)
+		var err error
+		if relay.ordinaryReplay, err = newNativeReplayBudget(1); err != nil {
+			t.Fatal(err)
+		}
+		queueBytes, err := mutationlog.LiveQueueBytes(baselineRuntimeTestConfig("").Log.EffectiveSubscriberBuffer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		relay.peerLiveQueues = mutationlog.NewLiveQueueBudget(2 * queueBytes)
+
+		from := func(seq uint64) *pb.SubscribeRequest {
+			return &pb.SubscribeRequest{FromLocalSeq: seq, NamespaceFormat: keyspace.Version, AcceptReceiptEnvelopes: true}
+		}
+		start := func(run func() error) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				done <- run()
+			}()
+			return done
+		}
+		ctx, cancel := fixture.context(t, 0, 10*time.Second)
+		entered, interrupted := make(chan struct{}, 1), make(chan struct{})
+		unwind := make(chan error, 1)
+		stop := errors.New("test Send finished")
+		sender := deliveryTestSender{
+			send: func() error {
+				entered <- struct{}{}
+				return <-unwind // Transport observes Interrupt before its Send actually returns.
+			},
+			interrupt: func() { close(interrupted) },
+		}
+		ordinaryDone := start(func() error { return replication.Subscribe(ctx, from(fromLocal), sender) })
+		defer func() { cancel(); close(unwind); <-ordinaryDone }()
+
+		requireReady := func(signal <-chan struct{}, phase string) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case <-signal:
+			default:
+				t.Fatalf("did not reach %s", phase)
+			}
+		}
+		requireOwners := func(views uint64, responses int) {
+			t.Helper()
+			if got := rt.GraphStore().StorageObservation().GraphReadViews; got != views {
+				t.Fatalf("GraphStore views = %d, want %d", got, views)
+			}
+			if proof, frame := len(replication.countedResumeProofs.active), len(replication.countedResumeResponses.active); proof != 0 || frame != responses {
+				t.Fatalf("counted Resume owns %d proof and %d response slots, want 0 and %d", proof, frame, responses)
+			}
+			if fault := relay.replayReadFault.Load(); fault != nil {
+				t.Fatalf("relay admission fenced durable reads: %v", *fault)
+			}
+		}
+		requireCredit := func(name string, pool *semaphore.Weighted, size int64, wantFree bool) {
+			t.Helper()
+			free := pool.TryAcquire(size)
+			if free {
+				pool.Release(size)
+			}
+			if free != wantFree {
+				t.Fatalf("%s full credit available = %t, want %t", name, free, wantFree)
+			}
+		}
+		unexpected := errors.New("pressure admitted a mutation")
+		refuseOrdinary := func(seq uint64, cause error) {
+			t.Helper()
+			peer, stop := fixture.context(t, 1, 10*time.Second)
+			defer stop()
+			err := replication.Subscribe(peer, from(seq), subscribeTestSender(func(*pb.SubscribeResponse) error { return unexpected }))
+			if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, cause) {
+				t.Fatalf("signed Subscribe from %d = %v, want resource exhaustion from %v", seq, err, cause)
+			}
+		}
+		replay := func(peer context.Context, send func(*pb.Mutation) error) func() error {
+			t.Helper()
+			upload := countedResumeTestUpload(t, peer, cursor, true, func() {})
+			return func() error {
+				defer func() { _ = upload.Close() }()
+				return replication.SubscribeCounted(peer, upload, send)
+			}
+		}
+		rejectMutation := func(m *pb.Mutation) error {
+			if m != nil {
+				return unexpected
+			}
 			return nil
 		}
-		if hlc.NodeID(m.GetOrigin()) != target || m.GetSeq() != 1 {
-			t.Fatalf("retry delivered a different retained position: %v", m)
+
+		requireReady(entered, "ordinary Graph Send")
+		refuseOrdinary(fromLocal, mutationlog.ErrReplayBudgetExceeded)
+		idleCtx, stopIdle := fixture.context(t, 1, 10*time.Second)
+		idle := &snapshotTailClaimSender{ctx: idleCtx, ready: make(chan struct{})}
+		idleDone := start(func() error { return replication.Subscribe(idleCtx, from(liveLocal), idle) })
+		defer func() { stopIdle(); <-idleDone }()
+		requireReady(idle.ready, "live-only Subscribe after the replay refusal refunded its queue")
+		refuseOrdinary(liveLocal, mutationlog.ErrLiveQueueBudgetExceeded)
+		peer, stopPeer := fixture.context(t, 1, 10*time.Second)
+		defer stopPeer()
+		err = replay(peer, rejectMutation)()
+		if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, errRelayDeliveryBudget) {
+			t.Fatalf("counted Resume did not reach the shared decoder independently of ordinary replay and queues: %v", err)
 		}
-		if budget.decoded.TryAcquire(budget.decodedLimit) {
-			budget.decoded.Release(budget.decodedLimit)
-			t.Fatal("counted Resume did not hold ordinary decoded credit during Send")
+		requireOwners(1, 0) // Only the ordinary replay pin for the next retained row.
+		stopIdle()
+		if err := <-idleDone; connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("idle Subscribe cancellation = %v", err)
 		}
-		if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 || len(replication.countedResumeResponses.active) != 1 {
-			t.Fatalf("counted Resume Send owns %d views and %d frame slots", views, len(replication.countedResumeResponses.active))
+
+		unwind <- nil
+		requireReady(entered, "ordinary Receipt Send")
+		requireOwners(0, 0) // Last replay ticket; the raw buffer, not the view, follows Send.
+		requireCredit("raw", budget.raw, relayRawReadBytes, false)
+		requireCredit("decoded", budget.decoded, budget.decodedLimit, true)
+		waitCtx, stopWait := fixture.context(t, 1, 10*time.Second)
+		waitDone := start(replay(waitCtx, rejectMutation))
+		defer func() { stopWait(); <-waitDone }()
+		synctest.Wait()
+		requireOwners(0, 1)
+		cancel()
+		requireReady(interrupted, "transport interrupt while ordinary Send unwinds")
+		stopWait()
+		if err := <-waitDone; connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("counted Resume raw wait cancellation = %v", err)
 		}
-		return stop
+		requireOwners(0, 0)
+		requireCredit("raw during canceled Send", budget.raw, relayRawReadBytes, false)
+		requireCredit("fallback during canceled Send", budget.fallback, 1, false)
+		unwind <- stop
+		if err := <-ordinaryDone; connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("ordinary Send cancellation = %v", err)
+		}
+		requireOwners(0, 0)
+		release, err := relay.peerLiveQueues.Reserve(2 * queueBytes)
+		if err != nil {
+			t.Fatalf("closed subscriptions did not refund their queues: %v", err)
+		}
+		release()
+
+		next := 0
+		err = replay(peer, func(m *pb.Mutation) error {
+			if m == nil {
+				return nil
+			}
+			wire, err := marshal.Marshal(m)
+			if err != nil || next >= len(retained) || !bytes.Equal(wire, retained[next]) {
+				t.Fatalf("retry diverged from retained mutation %d: %v (%v)", next+1, m, err)
+			}
+			requireOwners(0, 1)
+			requireCredit("retry raw", budget.raw, relayRawReadBytes, next == 0)
+			requireCredit("retry decoded", budget.decoded, budget.decodedLimit, next != 0)
+			next++
+			if next == len(retained) {
+				return stop
+			}
+			return nil
+		})()
+		if !errors.Is(err, stop) || next != len(retained) {
+			t.Fatalf("same counted Resume did not retry the two exact rows: delivered %d, error %v", next, err)
+		}
+		requireOwners(0, 0)
+		requireCredit("raw after retry", budget.raw, relayRawReadBytes, true)
+		requireCredit("decoded after retry", budget.decoded, budget.decodedLimit, true)
+		requireCredit("fallback after retry", budget.fallback, 1, true)
 	})
-	if !errors.Is(err, stop) {
-		t.Fatalf("the same counted resume proof could not retry: %v", err)
-	}
-	if !budget.decoded.TryAcquire(budget.decodedLimit) {
-		t.Fatal("counted Resume Send error did not release shared credit")
-	}
-	budget.decoded.Release(budget.decodedLimit)
 }
 
 func TestCountedNativeResumeRejectsMismatchedRetainedPayload(t *testing.T) {
