@@ -15,7 +15,6 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
-	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
@@ -442,13 +441,17 @@ func (s *Executor) putLocalVerticesLocked(
 	admission *graphcache.WriteAdmission,
 ) (*pb.PutVerticesResponse, error) {
 	graph := s.stagedLocalVertexGraphLocked()
-	publication, err := s.beginLocalVertexPublication(ctx, graph)
+	var keys []string
+	if graph != nil && s.publicationFaultCount != 0 {
+		keys = peerVertexItemKeys(items)
+	}
+	publication, err := s.beginLocalVertexPublication(ctx, graph, keys)
 	if err != nil {
 		return nil, err
 	}
 	if graph != nil {
 		defer publication.leave()
-		return s.putStagedLocalVerticesLocked(ctx, graph, items, ts, ifAbsent, admission, publication)
+		return s.putStagedLocalVerticesLocked(ctx, graph, items, keys, ts, ifAbsent, admission, publication)
 	}
 	outcomes, err := s.putVertexBatchAtCut(items, ts, ifAbsent, admission)
 	if err != nil {
@@ -481,14 +484,14 @@ func (s *Executor) stagedLocalVertexGraphLocked() *graphcache.GraphCache[string,
 	return graph
 }
 
-func (s *Executor) beginLocalVertexPublication(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex]) (*stagedPublication, error) {
+func (s *Executor) beginLocalVertexPublication(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], keys []string) (*stagedPublication, error) {
 	publication := &stagedPublication{service: s}
 	sparse := s.sparseReceiptVertexGraph()
 	if sparse == nil {
-		// Read the serving certificate before the GraphCache transaction owns
-		// the cache lock. The publication gate keeps this cut stable.
-		publication.rollbackFreshVertex = graph != nil && s.publicationFaultCount == 0 &&
-			!s.runtime.ReceiptsEnabled() && s.namespaceFormat == keyspace.Version && graph.UsesSettledUnprojectedEdgeHeaders()
+		// The serving gate keeps the certificate and incident Edge scope
+		// stable while the selected preimages are staged and published.
+		publication.rollbackFreshVertex = s.hasCertifiedGraphOnlyVertexOwner(graph) &&
+			s.canUseGraphOnlyConnectedVertexCutLocked(keys)
 		return publication, nil
 	}
 	if graph != sparse || s.cleanStoredGraphLocked() != sparse {
@@ -518,7 +521,7 @@ func (s *Executor) localVertexStageUsesAppliedView(graph *graphcache.GraphCache[
 }
 
 func (s *Executor) putStagedLocalVerticesLocked(
-	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.VertexItem[string, *pb.Vertex],
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.VertexItem[string, *pb.Vertex], keys []string,
 	ts hlc.Timestamp, ifAbsent bool,
 	admission *graphcache.WriteAdmission, publication *stagedPublication,
 ) (*pb.PutVerticesResponse, error) {
@@ -530,9 +533,9 @@ func (s *Executor) putStagedLocalVerticesLocked(
 	}
 	publication.releaseSearch = release
 	ctx = context.WithoutCancel(ctx)
-	dirty := s.publicationFaultCount != 0
-	if dirty {
-		dirty, err = s.localVertexStageUsesAppliedView(graph, peerVertexItemKeys(items))
+	var dirty bool
+	if !publication.rollbackFreshVertex {
+		dirty, err = s.localVertexStageUsesAppliedView(graph, keys)
 		if err != nil {
 			return nil, localVertexStageWriteError(err)
 		}
@@ -543,7 +546,7 @@ func (s *Executor) putStagedLocalVerticesLocked(
 		stage, err = graph.BeginVertexPutInAppliedViewContext(ctx, items, ts, ifAbsent, admission)
 	case publication.originHeld:
 		stage, err = graph.BeginStoredVertexPutContext(ctx, items, ts, ifAbsent, admission)
-	case s.canUseGraphOnlyConnectedVertexCutLocked(peerVertexItemKeys(items)):
+	case publication.rollbackFreshVertex || s.canUseGraphOnlyConnectedVertexCutLocked(keys):
 		stage, err = graph.BeginGraphOnlyVertexPut(ctx, items, ts, ifAbsent, admission)
 	default:
 		stage, err = graph.BeginVertexPutContext(ctx, items, ts, ifAbsent, admission)
@@ -581,16 +584,19 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
 	graph := s.stagedLocalVertexGraphLocked()
-	publication, err := s.beginLocalVertexPublication(ctx, graph)
+	publication, err := s.beginLocalVertexPublication(ctx, graph, keys)
 	if err != nil {
 		return nil, err
 	}
 	defer publication.leave()
 	if graph != nil && (cut == nil || graph.OmitsPermanentIsolatedVertices()) {
 		ctx = context.WithoutCancel(ctx)
-		dirty, err := s.localVertexStageUsesAppliedView(graph, keys)
-		if err != nil {
-			return nil, localVertexStageWriteError(err)
+		var dirty bool
+		if !publication.rollbackFreshVertex {
+			dirty, err = s.localVertexStageUsesAppliedView(graph, keys)
+			if err != nil {
+				return nil, localVertexStageWriteError(err)
+			}
 		}
 		var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
 		switch {
@@ -598,7 +604,7 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 			stage, err = graph.BeginVertexDeleteInAppliedViewContext(ctx, keys, ts, expiration)
 		case publication.originHeld:
 			stage, err = graph.BeginStoredVertexDeleteContext(ctx, keys, ts, expiration)
-		case s.canUseGraphOnlyConnectedVertexCutLocked(keys):
+		case publication.rollbackFreshVertex || s.canUseGraphOnlyConnectedVertexCutLocked(keys):
 			stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, ts, expiration)
 		default:
 			stage, err = graph.BeginVertexDeleteContext(ctx, keys, ts, expiration)
@@ -607,7 +613,7 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 			return s.deleteStagedLocalVerticesLocked(ctx, stage, op, ts, expiration, dirty, publication)
 		}
 		var limit *search.AnalysisLimitError
-		if publication.originHeld || !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
+		if publication.originHeld || publication.rollbackFreshVertex || !errors.Is(err, search.ErrIndexIncomplete) && !errors.As(err, &limit) {
 			return nil, localVertexStageWriteError(err)
 		}
 		// Graph-first Delete can remove a document and recover the RAM index
@@ -663,15 +669,18 @@ func (s *Executor) deleteLocalVerticesWithoutTombstonesLocked(
 ) (*pb.DeleteVerticesResponse, error) {
 	keys := op.GetDeleteVertices().GetKeys()
 	graph := s.stagedLocalVertexGraphLocked()
-	publication, err := s.beginLocalVertexPublication(ctx, graph)
+	publication, err := s.beginLocalVertexPublication(ctx, graph, keys)
 	if err != nil {
 		return nil, err
 	}
 	defer publication.leave()
 	var stage *graphcache.VertexDeleteTransaction[string, *pb.Vertex]
-	if publication.originHeld {
+	switch {
+	case publication.originHeld:
 		stage, err = graph.BeginStoredReceiptVertexDeleteWithoutTombstones(ctx, keys)
-	} else {
+	case publication.rollbackFreshVertex:
+		stage, err = graph.BeginGraphOnlyVertexDelete(ctx, keys, stamp, time.Time{})
+	default:
 		stage, err = s.beginFloorFreeVertexDeleteLocked(ctx, keys)
 	}
 	if err != nil {

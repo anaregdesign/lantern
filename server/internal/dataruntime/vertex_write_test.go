@@ -29,12 +29,22 @@ import (
 )
 
 func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
-	for _, name := range []string{"Put", "causal Delete", "floor-free Delete"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		put, d4, overPending bool
+	}{
+		{name: "Put", put: true},
+		{name: "causal Delete", d4: true},
+		{name: "floor-free Delete"},
+		{name: "Put over peer Original", put: true, overPending: true},
+		{name: "causal Delete over peer Original", d4: true, overPending: true},
+		{name: "floor-free Delete over peer Original", overPending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
 			executor, public := runtime.Executor(), runtime.Executor().Public()
-			if name == "causal Delete" {
+			if tc.d4 {
 				executor.WithTombstoneTTL(time.Hour)
 			}
 			const key = "vertex"
@@ -44,18 +54,66 @@ func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
 			if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: value(key, "old")}); err != nil {
 				t.Fatal(err)
 			}
+			write := runtime.tarp.stage
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("decline staged local Vertex write")}
+			peer := hlc.NodeID{2}
+			var original *pb.Mutation
+			var held *pendingMutation
+			if tc.overPending {
+				if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key, Head: "head", Weight: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				original = &pb.Mutation{
+					Origin: peer[:], Seq: 1, Hlc: newHLC(runtime.clock.Now().WallNs, peer), NamespaceFormat: keyspace.Version,
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+						Vertex: value(keyspace.DataPrefix+"held", "peer"),
+					}}},
+				}
+				runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer,
+					graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+					return refusal
+				}
+				err := retainPeerGraphOriginalForTest(t, executor, original)
+				runtime.tarp.stage = write
+				held = executor.pendingMutations[peer][1]
+				if !errors.Is(err, refusal) || held == nil || !held.applied || !held.faulted || executor.publicationFaultCount != 1 {
+					t.Fatalf("fixture did not retain the applied peer Original: %+v/%v", held, err)
+				}
+			}
+			logLen, localSeq := runtime.log.Len(), requireCommittedOriginSequence(t, executor, runtime.NodeID())
+			faults, pendingCount, pendingBytes := executor.publicationFaultCount, executor.pendingCount, executor.pendingBytes
 			old, err := runtime.GraphStore().Read()
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = old.Close() })
+			views := runtime.GraphStore().StorageObservation().GraphReadViews
 			rows, err := diskRows()
 			if err != nil {
 				t.Fatal(err)
 			}
+			checkVertex := func(want string) {
+				t.Helper()
+				reply, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+				if executor.publicationFaultCount != 0 {
+					if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+						t.Fatalf("public read crossed the held peer cut: %v/%v", reply, err)
+					}
+					v, found, err := runtime.graph.ReadVertex(keyspace.DataPrefix + key)
+					if err != nil || found != (want != "") || v.GetString_() != want {
+						t.Fatalf("applied Vertex = %v/%t/%v, want %q", v, found, err, want)
+					}
+				} else if want == "" {
+					if connect.CodeOf(err) != connect.CodeNotFound {
+						t.Fatalf("public Vertex = %v/%v, want absent", reply, err)
+					}
+				} else if err != nil || reply.GetVertex().GetString_() != want {
+					t.Fatalf("public Vertex = %v/%v, want %q", reply, err, want)
+				}
+			}
 			var got proto.Message
 			attempt := func() error {
-				if name == "Put" {
+				if tc.put {
 					response, err := public.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 						value(key, "middle"), value(key, "new"),
 					}})
@@ -66,8 +124,6 @@ func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
 				got = response
 				return err
 			}
-			write := runtime.tarp.stage
-			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("decline staged local Vertex write")}
 			writes := 0
 			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
@@ -85,14 +141,14 @@ func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
 			err = attempt()
 			runtime.tarp.stage = write
 			if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, refusal) || writes == 0 ||
-				executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || executor.receiptCommitFaulted ||
-				runtime.GraphStore().CommittedRevision() != old.Revision || runtime.log.Len() != 1 ||
-				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != 1 {
-				t.Fatalf("definite refusal changed the selected cut: result %v, error %v", got, err)
+				executor.pendingLocalMutation != nil || executor.publicationFaultCount != faults || executor.receiptCommitFaulted ||
+				executor.pendingCount != pendingCount || executor.pendingBytes != pendingBytes ||
+				runtime.GraphStore().CommittedRevision() != old.Revision || runtime.log.Len() != logLen ||
+				runtime.GraphStore().StorageObservation().GraphReadViews != views ||
+				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != localSeq {
+				t.Fatalf("definite refusal changed the selected cut or left repair work: result %v, error %v", got, err)
 			}
-			if reply, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || reply.GetVertex().GetString_() != "old" {
-				t.Fatalf("refusal changed the readable Vertex: %v/%v", reply, err)
-			}
+			checkVertex("old")
 			if err := attempt(); err != nil {
 				t.Fatal(err)
 			}
@@ -106,20 +162,34 @@ func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
 					t.Fatalf("retry lost request-aligned Delete outcomes: %v", reply)
 				}
 			}
-			if runtime.GraphStore().CommittedRevision() != old.Revision+1 || runtime.log.Len() != 2 ||
-				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != 2 {
+			if runtime.GraphStore().CommittedRevision() != old.Revision+1 || runtime.log.Len() != logLen+1 ||
+				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != localSeq+1 {
 				t.Fatal("retry did not select a single Graph, relay and Origin cut")
 			}
-			if reply, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key}); name == "Put" {
-				if err != nil || reply.GetVertex().GetString_() != "new" {
-					t.Fatalf("retry did not publish the final Put value: %v/%v", reply, err)
-				}
-			} else if connect.CodeOf(err) != connect.CodeNotFound {
-				t.Fatalf("retry did not remove the Vertex: %v/%v", reply, err)
+			want := ""
+			if tc.put {
+				want = "new"
 			}
+			checkVertex(want)
 			row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+key)
 			if err != nil || !found || row.Value.GetString_() != "old" {
 				t.Fatalf("prior pin lost the preimage: %v/%t/%v", row.Value, found, err)
+			}
+			if held != nil {
+				if executor.pendingMutations[peer][1] != held || executor.publicationFaultCount != faults ||
+					requireCommittedOriginSequence(t, executor, peer) != 0 {
+					t.Fatal("the disjoint retry selected or replaced the held peer Original")
+				}
+				if err := executor.ApplyMutation(ctx, original); err != nil {
+					t.Fatal(err)
+				}
+				retained := mustRetainedPayloads(t, runtime.log)
+				got, ok := graphMutationFromLog(retained[len(retained)-1].Op)
+				if !ok || !proto.Equal(got, original) || executor.pendingCount != 0 || executor.pendingBytes != 0 ||
+					executor.publicationFaultCount != 0 || requireCommittedOriginSequence(t, executor, peer) != 1 {
+					t.Fatalf("the earlier Original did not settle independently: %v", got)
+				}
+				checkVertex(want)
 			}
 		})
 	}

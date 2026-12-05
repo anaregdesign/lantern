@@ -60,23 +60,25 @@ while Log excludes readers and the outer gates are held. Legacy graph-first
 WAL failures retain the original mutation for append-only repair; indeterminate
 receipt commits remain fail-stop. A closed CDC fault channel is never reused.
 
-On the certified serving cut, ordinary local Vertex Put, Receipt-backed
-Vertex Put, and GraphOnly peer Vertex Put and exact Delete share the staged
-publication owner. A peer write can also use this owner with other work
-awaiting repair when every outstanding Original is proved disjoint from its
-Vertex keys and their Edge incidence. Core prepares the ordered decisions and
-keeps a reversible Graph stage under the writer cut. The public response keeps
-every request slot, ordinary relay indexes cover the accepted slots, and
-Receipt evidence preserves the original request indexes. A local Receipt call
-owns one immutable Vertex per original slot and shares it with accepted live evidence.
+On the certified serving cut, ordinary local and peer Vertex Put and exact
+Delete in GraphOnly, as well as the staged Receipt-backed Vertex paths,
+share the same publication owner. Local and peer GraphOnly writes can use it
+with other work awaiting repair when every outstanding Original is proved
+disjoint from their Vertex keys and incident Edges. Core prepares the ordered
+decisions and keeps a reversible Graph stage under the writer cut. The public
+response keeps every request slot, ordinary relay indexes cover the accepted
+slots, and Receipt evidence preserves the original request indexes. A local
+Receipt call owns one immutable Vertex per original slot and shares it with
+accepted live evidence.
 Tarp writes Graph, the applicable Receipt rows, Origin/HLC, relay and the
 Search journal on the same cut. Repeated preparation uses the same owned
 decision. Visibility releases after the Log installs the entry.
 
-A definitely refused staged GraphOnly peer Vertex write leaves only the
-unapplied sender Original queued. A disproved staged preimage does not authorize
-an applied-view fallback on that cut. An already applied Original keeps its
-accepted bytes, HLC and repair preimage through TTL changes. Receipt
+A definitely refused staged GraphOnly local Vertex write rolls back without
+creating a repair owner. Its peer counterpart leaves only the unapplied sender
+Original queued. A disproved staged preimage does not authorize an applied-view
+fallback on those cuts. An already applied Original keeps its accepted bytes,
+HLC and repair preimage through TTL changes. Receipt
 reservations roll back after a definite refusal. An indeterminate write fences
 the runtime for durable recovery, as does an interruption between Tarp
 selection and visibility release. Pending GraphOnly effects with overlapping

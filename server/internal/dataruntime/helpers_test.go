@@ -57,7 +57,7 @@ func retainLocalVertexOriginalForTest(t testing.TB, executor *Executor, request 
 	publication := &stagedPublication{service: executor}
 	defer publication.leave()
 	items := []graphcache.VertexItem[string, *pb.Vertex]{{Key: vertex.GetKey(), Value: vertex, Expiration: expiration}}
-	_, err = executor.putStagedLocalVerticesLocked(t.Context(), graph, items, executor.clock.Now(), request.GetIfAbsent(), nil, publication)
+	_, err = executor.putStagedLocalVerticesLocked(t.Context(), graph, items, []string{vertex.GetKey()}, executor.clock.Now(), request.GetIfAbsent(), nil, publication)
 	return err
 }
 
