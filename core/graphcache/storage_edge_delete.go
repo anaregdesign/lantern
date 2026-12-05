@@ -116,6 +116,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	accepted := make(map[EdgeKey[S]]bool)
 	floorFree := s.expireAt.IsZero()
 	retiringScopes := 0
+	retirementBudget := graphstore.NewEdgeSourceRetirementBudget()
 	for i, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -160,7 +161,7 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 				after := graphstore.Edge{LastOrdinal: before.header.LastOrdinal}
 				var removal graphstore.SourceRemoval[S]
 				if edit.unprojected {
-					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, keep)
+					removal, err = c.storage.rows.PlanSourceRemovalWithRetirement(ctx, view, physical, before.header, after, now, s.ts, floorFree || wholeBucket, &retirementBudget, keep)
 				} else {
 					removal, err = c.storage.rows.PlanSourceRemoval(ctx, view, physical, before.header, after, now, keep)
 				}

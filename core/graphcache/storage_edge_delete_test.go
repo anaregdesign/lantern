@@ -1199,6 +1199,16 @@ func TestStoredEdgeDeleteChecksTouchedDegreeBeforePublishing(t *testing.T) {
 }
 
 func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
+	t.Run("whole scopes", func(t *testing.T) {
+		checkStoredEdgeDeleteRetirement(t, false)
+	})
+	t.Run("one scope retains a live Source", func(t *testing.T) {
+		checkStoredEdgeDeleteRetirement(t, true)
+	})
+}
+
+func checkStoredEdgeDeleteRetirement(t *testing.T, partial bool) {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -1217,6 +1227,9 @@ func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
 	}
 	source := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 1}
 	lastID := graphstore.SourceID{Ordinal: 130}
+	survivor := graphstore.Source{HLC: hlc.Timestamp{WallNs: 7}, Weight: 0}
+	survivorID := graphstore.SourceID{ContribID: ContribID{1}}
+	partialKey := keys[len(keys)-1]
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for _, end := range []string{"a", "b", "c", "d"} {
 			if err := rows.PutVertex(w, gen, end, graphstore.Vertex[string]{Value: end}); err != nil {
@@ -1230,6 +1243,9 @@ func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
 					if err := edit.Replace(graphstore.SourceID{Ordinal: ordinal}, nil, &source); err != nil {
 						return err
 					}
+				}
+				if partial && key == partialKey {
+					return edit.Replace(survivorID, nil, &survivor)
 				}
 				return nil
 			}); err != nil {
@@ -1290,7 +1306,16 @@ func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
 		t.Helper()
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
 			for index, key := range keys {
-				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[string](key)); err != nil {
+				physical := graphstore.EdgeKey[string](key)
+				if partial && key == partialKey {
+					got, found, err := rows.GetSelectedSource(ctx, view, physical, survivorID)
+					if err != nil || !found || !got.Equal(survivor) {
+						t.Fatalf("selected partial scope = %v/%t/%v", got, found, err)
+					}
+					if _, found, err := rows.GetSelectedSource(ctx, view, physical, lastID); err != nil || found {
+						t.Fatalf("partial scope still selects a masked Source: %t/%v", found, err)
+					}
+				} else if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
 					return err
 				}
 				tombstone := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: key.Tail, Head: key.Head}
@@ -1309,7 +1334,11 @@ func TestStoredEdgeDeleteDefersFullSourceRetirement(t *testing.T) {
 		}
 	}
 	checkAbsent()
-	if obs := db.StorageObservation(); obs.GraphSourceRetirementPendingPairs != uint64(len(keys))*lastID.Ordinal ||
+	wantPairs := uint64(len(keys)) * lastID.Ordinal
+	if partial {
+		wantPairs++
+	}
+	if obs := db.StorageObservation(); obs.GraphSourceRetirementPendingPairs != wantPairs ||
 		obs.GraphSourceRetirementPendingEncodedBytes == 0 {
 		t.Fatalf("the occupied ledger did not receive both newly retired scopes: %+v", obs)
 	}

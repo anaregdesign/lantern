@@ -560,9 +560,9 @@ func TestWholeScopeRetirementRequiresTheExactSelectedSourceRevision(t *testing.T
 	}
 	t.Cleanup(func() { _ = old.Close() })
 	at := time.Unix(6100, 0)
-	prepare := func(view *ReadView) *EdgeSourceRetirementCursor[string] {
+	prepare := func(view *ReadView) *MaskedEdgeSourceRetirement[string] {
 		t.Helper()
-		proof, err := rows.PrepareFullEdgeSourceRetirement(ctx, view, entry, at, hlc.Timestamp{}, nil)
+		proof, err := rows.prepareWholeEdgeSourceRetirement(ctx, view, entry, at)
 		if err != nil || proof == nil {
 			t.Fatalf("prepare full mask: %v, %v", proof, err)
 		}
@@ -575,14 +575,10 @@ func TestWholeScopeRetirementRequiresTheExactSelectedSourceRevision(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stage := func(proof *EdgeSourceRetirementCursor[string], refuse error) error {
+	stage := func(proof *MaskedEdgeSourceRetirement[string], refuse error) error {
 		return db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, writer Writer) error {
-			applied, err := rows.StageFullEdgeSourceRetirement(ctx, writer, entry, proof, nil, nil)
-			if err != nil {
+			if err := rows.StageMaskedEdgeSourceRetirement(ctx, writer, entry, proof, nil, nil); err != nil {
 				return err
-			}
-			if !applied {
-				t.Fatal("whole Scope plan silently declined")
 			}
 			return refuse
 		})

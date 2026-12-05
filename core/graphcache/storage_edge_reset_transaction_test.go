@@ -505,13 +505,15 @@ func TestEdgeResetTransactionFoldsOrderedSlotsOverSelectedRows(t *testing.T) {
 
 func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		newer  bool
-		second bool
+		name    string
+		newer   bool
+		second  bool
+		ordered bool
 	}{
 		{name: "complete mask"},
 		{name: "two complete masks in request order", second: true},
 		{name: "newer Source survives", newer: true},
+		{name: "partial mask retains exact HLC order and TTL", ordered: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -538,6 +540,13 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			const explicitRows = 130
 			oldID := graphstore.SourceID{ContribID: ContribID{1}}
 			newerID := graphstore.SourceID{ContribID: ContribID{explicitRows}}
+			var ordered []graphstore.Source
+			if tc.ordered {
+				for index, weight := range []float32{1 << 24, 1, -(1 << 24), 7, 0, 50} {
+					ordered = append(ordered, graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(20 + index)}, Weight: weight})
+				}
+				ordered[len(ordered)-1].Expiration = now.Add(time.Second)
+			}
 			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				for _, key := range keys {
 					for _, end := range []string{key.Tail, key.Head} {
@@ -555,6 +564,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 							source := &older
 							if tc.newer && id == newerID {
 								source = &newer
+							}
+							if index := i - (explicitRows - len(ordered) + 1); index >= 0 {
+								source = &ordered[index]
 							}
 							if err := edit.Replace(id, nil, source); err != nil {
 								return err
@@ -578,6 +590,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = old.Close() })
+			if tc.ordered {
+				now = now.Add(2 * time.Second)
+			}
 			checkSource := func(view *graphstore.ReadView, key graphstore.EdgeKey[string], id graphstore.SourceID, want graphstore.Source, present bool) {
 				t.Helper()
 				got, found, err := rows.GetSelectedSource(ctx, view, key, id)
@@ -586,6 +601,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				}
 			}
 			replacement := graphstore.Source{HLC: hlc.Timestamp{WallNs: 10}, Weight: 4}
+			if tc.ordered {
+				replacement.Weight = 1
+			}
 			items := make([]EdgeItem[string], 0, len(keys))
 			wantOutcomes := make([]PutOutcome, 0, len(keys))
 			for _, key := range keys {
@@ -624,18 +642,20 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			}
 			refused := errors.New("refuse the prepared replacement")
 			revision := db.CommittedRevision()
-			if proved, err := publish(refused); proved != !tc.newer || !errors.Is(err, refused) ||
+			if proved, err := publish(refused); !proved || !errors.Is(err, refused) ||
 				db.CommittedRevision() != revision || db.StorageObservation().GraphSourceRetirementPendingPairs != 0 {
 				t.Fatalf("refused Reset = proof %t, %v", proved, err)
 			}
-			if proved, err := publish(nil); proved != !tc.newer || err != nil {
+			if proved, err := publish(nil); !proved || err != nil {
 				t.Fatalf("published Reset = proof %t, %v", proved, err)
 			}
 
 			wantWeight, wantPairs := replacement.Weight, uint64((explicitRows+1)*len(keys))
 			if tc.newer {
 				wantWeight += newer.Weight
-				wantPairs = 0
+			}
+			if tc.ordered {
+				wantWeight = 7
 			}
 			checkCurrent := func(db *graphstore.DB, graph *GraphCache[string, string], pairs uint64) {
 				t.Helper()
@@ -653,6 +673,10 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 						checkSource(view, key, graphstore.SourceID{}, replacement, true)
 						checkSource(view, key, oldID, graphstore.Source{}, false)
 						checkSource(view, key, newerID, newer, tc.newer)
+						for index, want := range ordered {
+							id := graphstore.SourceID{ContribID: ContribID{byte(explicitRows - len(ordered) + 1 + index)}}
+							checkSource(view, key, id, want, index != len(ordered)-1)
+						}
 					}
 					return nil
 				}); err != nil {
@@ -663,6 +687,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			for _, key := range keys {
 				checkSource(old, key, graphstore.SourceID{}, base, true)
 				checkSource(old, key, oldID, older, true)
+				if tc.ordered {
+					checkSource(old, key, newerID, ordered[len(ordered)-1], true)
+				}
 			}
 			if err := old.Close(); err != nil {
 				t.Fatal(err)

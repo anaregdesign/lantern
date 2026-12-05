@@ -115,13 +115,14 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 // A batch has one HLC and application time. Successive slots can change
 // the zero-ID replacement and D3/D4, but they filter the same named Sources.
 type storedEdgePutSlots[S comparable, T any] struct {
-	owner           *StoredEdgeResetOwner[S, T]
-	bucket          *weight
-	changed         bool
-	hasSuffix       bool
-	checkedSuffix   bool
-	lifetime        lifetimeBefore
-	checkedLifetime bool
+	owner             *StoredEdgeResetOwner[S, T]
+	bucket            *weight
+	changed           bool
+	hasSuffix         bool
+	checkedSuffix     bool
+	checkedRetirement bool
+	lifetime          lifetimeBefore
+	checkedLifetime   bool
 }
 
 func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
@@ -158,6 +159,11 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	order := make([]EdgeKey[S], 0, len(items))
 	outcomes := make([]PutOutcome, len(items))
 	var includesSelected bool
+	var retirementBudget *graphstore.EdgeSourceRetirementBudget
+	if !disjoint {
+		budget := graphstore.NewEdgeSourceRetirementBudget()
+		retirementBudget = &budget
+	}
 	for i, item := range items {
 		key := EdgeKey[S]{Tail: item.Tail, Head: item.Head}
 		slots := byKey[key]
@@ -206,7 +212,7 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 			}
 			owner.protectedEndpoints = proof
 		}
-		if err := slots.apply(ctx, view, item, stamp, effect); err != nil {
+		if err := slots.apply(ctx, view, item, stamp, effect, retirementBudget); err != nil {
 			return nil, nil, c.onlineStorageError(ctx, err)
 		}
 	}
@@ -224,7 +230,7 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 		if local && !owner.before.state().hasEdgeCausalIdentity() {
 			growth++
 		}
-		plan, err := slots.finish(ctx, view, key, !disjoint)
+		plan, err := slots.finish(ctx, view, key, retirementBudget)
 		if err != nil {
 			return nil, nil, c.onlineStorageError(ctx, err)
 		}
@@ -285,7 +291,9 @@ func (s *storedEdgePutSlots[S, T]) checkLifecycle(ctx context.Context, view *gra
 	return nil
 }
 
-func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.ReadView, item EdgeItem[S], stamp hlc.Timestamp, effect causalEffect) error {
+func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.ReadView, item EdgeItem[S], stamp hlc.Timestamp, effect causalEffect,
+	budget *graphstore.EdgeSourceRetirementBudget,
+) error {
 	owner := s.owner
 	after := &owner.after
 	after.tombstone = tombstoneEntry{}
@@ -298,10 +306,17 @@ func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.R
 		}
 	} else {
 		if !s.checkedSuffix && owner.before.present {
-			var err error
-			s.hasSuffix, err = owner.hasSurvivingSource(ctx, view)
-			if err != nil {
+			if err := s.prepareRetirement(ctx, view, budget); err != nil {
 				return err
+			}
+			if owner.retirement != nil {
+				s.hasSuffix = owner.retirement.Summary(nil).Count != 0
+			} else {
+				var err error
+				s.hasSuffix, err = owner.hasSurvivingSource(ctx, view)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		s.checkedSuffix = true
@@ -318,16 +333,23 @@ func (s *storedEdgePutSlots[S, T]) apply(ctx context.Context, view *graphstore.R
 	return ctx.Err()
 }
 
-func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], retireFullScope bool) (plannedStoredEdgeReset[S, T], error) {
+func (s *storedEdgePutSlots[S, T]) prepareRetirement(ctx context.Context, view *graphstore.ReadView, budget *graphstore.EdgeSourceRetirementBudget) error {
+	owner := s.owner
+	if s.checkedRetirement || budget == nil || !owner.unprojected || owner.store.settledEdgeHeaderLineage == 0 {
+		return nil
+	}
+	s.checkedRetirement = true
+	return owner.prepareMaskedRetirement(ctx, view, budget)
+}
+
+func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], budget *graphstore.EdgeSourceRetirementBudget) (plannedStoredEdgeReset[S, T], error) {
 	owner := s.owner
 	owner.effect.header = owner.after.header
 	owner.effect.replacement = owner.after.reset
 	owner.effect.requiresSurvivingSource = owner.after.present && !owner.after.reset.present
 	owner.effect.removeHeader = !owner.after.present
-	if retireFullScope && owner.unprojected && owner.store.settledEdgeHeaderLineage != 0 {
-		if err := owner.prepareFullRetirement(ctx, view); err != nil {
-			return plannedStoredEdgeReset[S, T]{}, err
-		}
+	if err := s.prepareRetirement(ctx, view, budget); err != nil {
+		return plannedStoredEdgeReset[S, T]{}, err
 	}
 	reader := &pendingStoredEdgeReader[S, T]{
 		base:       &storedEdgeReader[S, T]{store: owner.store, key: owner.key},
@@ -336,9 +358,12 @@ func (s *storedEdgePutSlots[S, T]) finish(ctx context.Context, view *graphstore.
 		reset: owner, resetPending: true, reelideAfterAck: owner.reelideAfterAck,
 	}
 	var summary graph.EdgeSummary
-	if owner.after.present && owner.retirement != nil {
-		replacement := owner.after.reset.row
-		summary.AddSource(replacement.Weight, replacement.Expiration, false)
+	if owner.retirement != nil {
+		var replacement *graphstore.Source
+		if owner.after.reset.present {
+			replacement = &owner.after.reset.row
+		}
+		summary = owner.retirement.Summary(replacement)
 	} else if owner.after.present {
 		err := reader.walkReset(ctx, view, owner.before.header, owner.before.present, func(id graphstore.SourceID, source graphstore.Source) error {
 			summary.AddSource(source.Weight, source.Expiration, id.ContribID != (ContribID{}))

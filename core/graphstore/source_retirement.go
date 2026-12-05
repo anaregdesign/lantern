@@ -11,7 +11,6 @@ import (
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
-	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -20,8 +19,6 @@ const sourceRetirementOrderSuffix = rowcodec.HLCSize + rowcodec.SourceIdentitySi
 // ErrSourceRetirementPending is a definite admission wait for the retained
 // Source ledger. Retrying after reclamation uses the same operation identity.
 var ErrSourceRetirementPending = errors.New("prior Source retirement still owns the ledger")
-
-var errSourceRetirementSurvivor = errors.New("Source remains selected after the mask")
 
 // EdgeSourceRetirementCursor resumes a bounded discovery fold for the same
 // selected Source scope and observation time. It owns no read pin.
@@ -67,75 +64,61 @@ func (c *EdgeSourceRetirementCursor[K]) ReclaimableByWeight() bool {
 	return c.complete && c.live.Reclaimable()
 }
 
-// PrepareFullEdgeSourceRetirement reuses the certified selected count and
-// inspects only the HLC suffix that can survive. Keep must reject every
-// Source at or below through. Passing nil retires the entire scope.
-func (r *Rows[K, V]) PrepareFullEdgeSourceRetirement(ctx context.Context, view *ReadView, entry EdgeEntry[K],
-	at time.Time, through hlc.Timestamp, keep func(SourceID, Source) bool,
-) (*EdgeSourceRetirementCursor[K], error) {
+func (r *Rows[K, V]) captureSourceRetirement(ctx context.Context, view *ReadView, entry EdgeEntry[K], at time.Time,
+) (*EdgeSourceRetirementCursor[K], EdgeSourceSelection, uint64, error) {
 	if at.IsZero() {
-		return nil, ErrInvalidRow
+		return nil, EdgeSourceSelection{}, 0, ErrInvalidRow
 	}
 	selected, err := r.edgeSourceScopeOnCut(ctx, view.Snapshot, view.Generation, entry.Key)
 	if err != nil || !selected.found || selected.header.incarnation == 0 {
-		return nil, err
+		return nil, EdgeSourceSelection{}, 0, err
 	}
 	if selected.header.edge != entry.Edge {
-		return nil, ErrGenerationChanged
+		return nil, EdgeSourceSelection{}, 0, ErrGenerationChanged
 	}
 	raw := view.db.lastRawRevision.Load()
-	if raw != 0 {
-		return nil, nil
+	count := selected.header.sourcePairs
+	if raw != 0 || count <= expiryChunkRows {
+		return nil, EdgeSourceSelection{}, 0, nil
 	}
-	if selected.header.sourcePairs <= expiryChunkRows {
-		return nil, nil
-	}
-	if keep != nil {
-		err := r.VisitOrderedEdgeSourcesAfter(ctx, view, entry.Key, entry.Edge, through, func(id SourceID, source Source) error {
-			if keep(id, source) {
-				return errSourceRetirementSurvivor
-			}
-			return nil
-		})
-		if errors.Is(err, errSourceRetirementSurvivor) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		ready, err := view.Rows().hasSourceOrder()
-		if err != nil {
-			return nil, err
-		}
-		if !ready {
-			return nil, fmt.Errorf("%w: Source order missing at retirement cut", ErrInvalidRow)
-		}
-	}
-	cut, err := readManifest(func(key []byte) ([]byte, error) { return view.Snapshot.GetContext(ctx, key) })
+	ready, err := view.Rows().hasSourceOrder()
 	if err != nil {
-		return nil, err
+		return nil, EdgeSourceSelection{}, 0, err
 	}
-	if cut.active != view.Generation || cut.revision != view.Revision || view.db.lastRawRevision.Load() != raw {
-		return nil, ErrGenerationChanged
-	}
-	if cut.sourceRetirement != 0 && cut.sourceRetirement != cut.active {
-		return nil, ErrSourceRetirementPending
+	if !ready {
+		return nil, EdgeSourceSelection{}, 0, fmt.Errorf("%w: Source order missing at retirement cut", ErrInvalidRow)
 	}
 	prefix, err := selected.prefix(rowcodec.SourceFamily)
 	if err != nil {
-		return nil, err
+		return nil, EdgeSourceSelection{}, 0, err
 	}
 	pairBytes := 2*uint64(len(prefix)) + 2*rowcodec.SourceIdentitySize + rowcodec.HLCSize + sourceSize
-	count := selected.header.sourcePairs
 	if count > math.MaxInt || count > math.MaxUint64/pairBytes {
-		return nil, fmt.Errorf("%w: Source retirement totals exceed their accounting range", ErrInvalidRow)
+		return nil, EdgeSourceSelection{}, 0, fmt.Errorf("%w: Source retirement totals exceed their accounting range", ErrInvalidRow)
 	}
 	return &EdgeSourceRetirementCursor[K]{
 		db: view.db, rows: r, generation: view.Generation, revision: view.Revision, rawRevision: raw,
-		entry: entry, selected: selected.header, at: at, fullMask: true, complete: true,
+		entry: entry, selected: selected.header, at: at, fullMask: true,
 		ordered: int(count), encodedBytes: count * pairBytes,
-	}, ctx.Err()
+	}, selected, pairBytes, ctx.Err()
+}
+
+func sealSourceRetirement[K comparable](ctx context.Context, view *ReadView, proof *EdgeSourceRetirementCursor[K]) error {
+	cut, err := readManifest(func(key []byte) ([]byte, error) { return view.Snapshot.GetContext(ctx, key) })
+	if err != nil {
+		return err
+	}
+	if cut.active != view.Generation || cut.revision != view.Revision || view.db.lastRawRevision.Load() != proof.rawRevision {
+		return ErrGenerationChanged
+	}
+	if cut.sourceRetirement != 0 && cut.sourceRetirement != cut.active {
+		return ErrSourceRetirementPending
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	proof.complete = true
+	return nil
 }
 
 // CheckSourceRetirementCapacity admits all newly retired scopes in one
@@ -327,49 +310,38 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	return r.stageProvenEdgeSourceRetirement(ctx, db, snap, b, gen, entry, at, proof)
 }
 
-// StageFullEdgeSourceRetirement retires a proved obsolete scope without
-// re-reading its Sources under the writer gate. A Reset selects its new
-// incarnation in the same commit. A terminal Delete leaves no active header.
-func (r *Rows[K, V]) StageFullEdgeSourceRetirement(ctx context.Context, b Writer,
-	entry EdgeEntry[K], proof *EdgeSourceRetirementCursor[K], after *Edge, replacement *Source,
-) (bool, error) {
-	if proof == nil || !proof.fullMask {
-		return false, nil
-	}
-	if (after == nil) != (replacement == nil) {
-		return false, ErrInvalidRow
-	}
+func (r *Rows[K, V]) stageRetiredEdgeSourceScope(ctx context.Context, b Writer,
+	entry EdgeEntry[K], proof *EdgeSourceRetirementCursor[K], after *Edge, edit func(*EdgeSourceEdits) error,
+) error {
 	// A GraphCache owner can borrow a separate ReadView at the same sequence.
-	// The retirement proof is rechecked against the writer's original snapshot.
+	// Recheck the complete selected Source header against this writer's pin.
 	writer, ok := unwrapGraphWriter(b).(sourceRetirementWriter)
 	if !ok {
-		return false, fmt.Errorf("%w: Source retirement requires its selected writer", ErrInvalidManifest)
+		return fmt.Errorf("%w: Source retirement requires its selected writer", ErrInvalidManifest)
 	}
 	db, snap, gen := writer.sourceWriteCut()
 	if db == nil || snap == nil {
-		return false, ErrGenerationChanged
+		return ErrGenerationChanged
 	}
 	applied, err := r.stageProvenEdgeSourceRetirement(ctx, db, snap, b, gen, entry, proof.at, proof)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !applied {
-		return false, ErrGenerationChanged
+		return ErrGenerationChanged
 	}
 	if after == nil {
-		return true, r.DeleteEdge(b, gen, entry.Key)
+		return r.DeleteEdge(b, gen, entry.Key)
 	}
 	revision := db.CommittedRevision() + 1
 	if revision == 0 {
-		return false, ErrGenerationChanged
+		return ErrGenerationChanged
 	}
 	pair, err := r.edgeTuple(gen, rowcodec.EdgeFamily, entry.Key)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return true, r.stageEdgeSourceRows(b, entry.Key, pair, revision, revision, after, func(stage *EdgeSourceEdits) error {
-		return stage.Replace(SourceID{}, nil, replacement)
-	})
+	return r.stageEdgeSourceRows(b, entry.Key, pair, revision, revision, after, edit)
 }
 
 func (r *Rows[K, V]) stageProvenEdgeSourceRetirement(
