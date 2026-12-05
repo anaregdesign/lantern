@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,8 @@ func TestEdgeAtCanonicalCausalOrderAndExpiration(t *testing.T) {
 		{1, 1, 1 << 50, time.Time{}}, {2, 3, 9, later}, {3, 2, -(1 << 50), time.Time{}}, {4, 4, 8, now},
 	} {
 		id := SourceID{ContribID: [24]byte{row.id}}
-		if err := rows.PutSource(&b, 1, k, id, Source{Weight: row.weight, HLC: hlc.Timestamp{WallNs: row.ts}, Expiration: row.expiry}); err != nil {
+		source := Source{Weight: row.weight, HLC: hlc.Timestamp{WallNs: row.ts}, Expiration: row.expiry}
+		if err := rows.ReplaceSource(&b, 1, k, id, nil, &source); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -65,6 +67,60 @@ func TestEdgeAtCanonicalCausalOrderAndExpiration(t *testing.T) {
 	d, err = rows.EdgeAt(t.Context(), view, k, later)
 	if err != nil || d.Found {
 		t.Fatalf("expired vertex exposed edge=%+v err=%v", d, err)
+	}
+	var seal tarp.WriteBatch
+	if err := rows.MarkSourceOrder(&seal, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Apply(&seal); err != nil {
+		t.Fatal(err)
+	}
+	var charges []int
+	charge := func(width int) error { charges = append(charges, width); return nil }
+	if d, err := rows.OrderedEdgeAtWithReadCharge(t.Context(), view, k, now, charge); !errors.Is(err, ErrInvalidRow) || d.Found || len(charges) != 2 {
+		t.Fatalf("old unmarked cut = %+v with %v charges, %v", d, charges, err)
+	}
+	ordered, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ordered.Close() })
+	orderedView := GenerationRows{&generationCut{snapshot: ordered, generation: 1}}
+	primary, err := rows.sourceKey(1, rowcodec.SourceFamily, k, SourceID{ContribID: [24]byte{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var damage tarp.WriteBatch
+	damage.Put(primary, []byte{1})
+	if err := db.Apply(&damage); err != nil {
+		t.Fatal(err)
+	}
+	charges = nil
+	got, err := rows.OrderedEdgeAtWithReadCharge(t.Context(), orderedView, k, now, charge)
+	if err != nil || !got.Found || got.Weight != 9 || !got.Expiration.IsZero() || len(charges) != 6 ||
+		!slices.Equal(charges[2:], []int{len(primary) + sourceSize, len(primary) + sourceSize, len(primary) + sourceSize, len(primary) + sourceSize}) {
+		t.Fatalf("old certified cut = %+v with %v charges, %v", got, charges, err)
+	}
+	corrupted, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = corrupted.Close() })
+	corruptedView := GenerationRows{&generationCut{snapshot: corrupted, generation: 1}}
+	refused := errors.New("Source workspace unavailable")
+	charges = nil
+	got, err = rows.OrderedEdgeAtWithReadCharge(t.Context(), corruptedView, k, now, func(width int) error {
+		charges = append(charges, width)
+		if len(charges) == 3 {
+			return refused
+		}
+		return nil
+	})
+	if err != refused || got.Found || len(charges) != 3 || charges[2] != len(primary)+1 {
+		t.Fatalf("Source refusal = %+v with %v charges, %v", got, charges, err)
+	}
+	if _, err := rows.OrderedEdgeAtWithReadCharge(t.Context(), corruptedView, k, now, charge); !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("otherwise admitted malformed Source = %v", err)
 	}
 }
 

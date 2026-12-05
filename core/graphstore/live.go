@@ -66,7 +66,13 @@ func (r *Rows[K, V]) EdgeAtWithReadCharge(ctx context.Context, view GenerationRo
 // OrderedEdgeAt folds a live Edge through its certified Source order. It
 // refuses a live bucket on an uncertified cut before loading any Sources.
 func (r *Rows[K, V]) OrderedEdgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time) (EdgeDetail, error) {
-	return r.edgeAt(ctx, view, key, now, nil, true)
+	return r.OrderedEdgeAtWithReadCharge(ctx, view, key, now, nil)
+}
+
+// OrderedEdgeAtWithReadCharge applies the same read charges as EdgeAtWithReadCharge
+// and requires the pinned Source order before folding a live bucket.
+func (r *Rows[K, V]) OrderedEdgeAtWithReadCharge(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error) (EdgeDetail, error) {
+	return r.edgeAt(ctx, view, key, now, charge, true)
 }
 
 func (r *Rows[K, V]) edgeAt(ctx context.Context, view GenerationRows, key EdgeKey[K], now time.Time, charge func(int) error, requireOrder bool) (EdgeDetail, error) {
