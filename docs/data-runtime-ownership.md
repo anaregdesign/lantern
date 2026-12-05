@@ -97,6 +97,11 @@ already applied Delete uses the original keys and floor deadline. The prefix
 victim limit governs accepted work. Expired or unauthorized rows
 visited during selection have their own scan cost.
 
+When a protected Add has an exact applied Original, a certified Vertex cut
+checks its retained Edge rows rather than all sender slots. Rejected slots
+that own no rows do not force a fresh Put or Delete onto Graph-first repair.
+A retained Source retirement still counts as touching its endpoints.
+
 A singleton peer D3 can also stage a barrier over an earlier applied finite
 Put on a certified isolated Vertex. The stage checks the selected payload
 and zero incidence without adopting the earlier Put's Origin or Relay. A

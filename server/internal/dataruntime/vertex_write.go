@@ -246,16 +246,34 @@ func (s *Executor) canOwnDisjointVertexScopeLocked(keys []string, includeInciden
 	for _, key := range keys {
 		touched[key] = struct{}{}
 	}
-	covered := 0
-	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
-		covered++
+	touchesVertex := func(key string) bool {
+		_, ok := touched[key]
+		return ok
+	}
+	overlaps := func(op mutationlog.MutationOp) bool {
 		if owner := ownedVertexEffect(op); owner != nil {
 			return slices.ContainsFunc(owner.items, func(item storedVertexEffect) bool {
-				_, ok := touched[item.key]
-				return ok
+				return touchesVertex(item.key)
 			})
 		}
 		return graphWriteTouchesVertexScope(op, touched, includeIncidence)
+	}
+	if includeIncidence && s.runtime != nil && s.hasCertifiedGraphOnlyVertexOwner(s.runtime.graph) {
+		return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+			if add, ok := op.(*graphAddEffectEnvelope); ok && add != nil && !add.receiptBearing() &&
+				add.GraphMutation().GetOp().GetNoEndpointCreation() &&
+				add.ownedRows.RequiresIsolatedStorage() && add.ownedRows.PreservesEndpoints() {
+				return !add.ownedRows.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
+					return touchesVertex(key.Tail) || touchesVertex(key.Head)
+				})
+			}
+			return !overlaps(op)
+		})
+	}
+	covered := 0
+	blocked := s.anyPendingGraphEffect(func(op mutationlog.MutationOp) bool {
+		covered++
+		return overlaps(op)
 	})
 	return !blocked && covered == s.publicationFaultCount
 }

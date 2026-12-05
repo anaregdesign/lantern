@@ -74,6 +74,14 @@ func (o *StoredEdgeAddOwner[S, T]) PreservesEndpoints() bool {
 	})
 }
 
+// TouchesEdges includes any retained Source retirement, even if its request
+// slot did not insert a Source.
+func (o *StoredEdgeAddOwner[S, T]) TouchesEdges(match func(EdgeKey[S]) bool) bool {
+	return o != nil && slices.ContainsFunc(o.buckets, func(bucket ownedStoredEdgeAppend[S]) bool {
+		return match(EdgeKey[S](bucket.key))
+	})
+}
+
 // PreservesEndpointIncidence certifies a protected Source-only owner over
 // already selected Edge headers. It cannot create a shared pending header.
 func (o *StoredEdgeAddOwner[S, T]) PreservesEndpointIncidence() bool {

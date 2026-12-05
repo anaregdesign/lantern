@@ -579,6 +579,182 @@ func TestGraphOnlyPeerVertexRefusalOverDisjointOriginal(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyPeerVertexOverRejectedProtectedAddSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		put, addFirst bool
+	}{
+		{name: "Put selects first", put: true},
+		{name: "Add selects before Put", put: true, addFirst: true},
+		{name: "Delete selects first"},
+		{name: "Add selects before Delete", addFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+			s := rt.Executor().WithTombstoneTTL(time.Hour)
+			const key, physical = "isolated", keyspace.DataPrefix + "isolated"
+			deadline := timestamppb.New(time.Now().Add(time.Hour))
+			selected := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "old"}, Expiration: deadline}
+			if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: selected}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "a", Head: "b", Weight: 2}}); err != nil {
+				t.Fatal(err)
+			}
+			const missing = keyspace.DataPrefix + "missing"
+			pair := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + "a", Head: keyspace.DataPrefix + "b"}
+			blockedID, liveID := graphcache.ContribID{4}, graphcache.ContribID{5}
+			addOrigin, vertexOrigin := hlc.NodeID{2}, hlc.NodeID{3}
+			addStamp := rt.clock.Now().WallNs
+			if _, err := s.Public().DeleteEdgeContribution(ctx, &pb.DeleteEdgeContributionRequest{
+				Tail: key, Head: "missing", ContribId: blockedID[:],
+			}); err != nil {
+				t.Fatal(err)
+			}
+			add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1, Hlc: newHLC(addStamp, addOrigin),
+				Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+					Edges:      []*pb.Edge{{Tail: physical, Head: missing, Weight: 99}, {Tail: pair.Tail, Head: pair.Head, Weight: 3}},
+					ContribIds: [][]byte{blockedID[:], liveID[:]},
+				}}},
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if !s.hasCertifiedGraphOnlyVertexOwner(rt.graph) || len(rt.graph.SnapshotVertices()) != 0 {
+				t.Fatal("fixture did not establish certified Vertex rows without resident descriptors")
+			}
+			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse Vertex over protected Add")}
+			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{}, {Accepted: true, Effective: 5}}, refused)
+			err = retainPeerGraphOriginalForTest(t, s, add)
+			restore()
+			held := s.provedPeerGraphOwner(addOrigin)
+			if !errors.Is(err, refused) || held == nil || s.publicationFaultCount != 1 {
+				t.Fatalf("fixture did not retain the applied Add Original: %+v/%v", held, err)
+			}
+			addEffect, ok := held.walOp.(*graphAddEffectEnvelope)
+			if !ok || !addEffect.ownedRows.RequiresIsolatedStorage() || !addEffect.ownedRows.PreservesEndpoints() ||
+				!slices.Equal(addEffect.AcceptedIndexes, []uint32{1}) {
+				t.Fatalf("retained Add did not own only the disjoint slot: %+v", held.walOp)
+			}
+			vertexStamp := rt.clock.Now()
+			vertexStamp.NodeID = vertexOrigin
+			vertex := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: vertexOrigin[:], Seq: 1, Hlc: prototime.EncodeHLC(vertexStamp)}
+			want := ""
+			if tc.put {
+				want = "new"
+				vertex.Op = &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: physical, Value: &pb.Vertex_String_{String_: want}, Expiration: deadline,
+				}}}}
+			} else {
+				vertex.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{physical, physical}}}}
+				vertex.TombstoneExpiration = timestamppb.New(time.Unix(0, vertexStamp.WallNs).Add(time.Hour))
+			}
+			check := func(view *graphstore.ReadView, added, changed bool) {
+				t.Helper()
+				value := "old"
+				if changed {
+					value = want
+				}
+				row, found, err := rows.GetVertex(view.Snapshot, view.Generation, physical)
+				if err != nil || found != (value != "") || found &&
+					(row.Value.GetString_() != value || !row.Expiration.Equal(deadline.AsTime()) || changed && row.HLC != vertexStamp) {
+					t.Fatalf("Vertex at selected cut = %+v/%t/%v, want %q", row, found, err, value)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: physical})
+				if err != nil || found != (changed && !tc.put) || found &&
+					(floor.HLC != vertexStamp || !floor.Expiration.Equal(vertex.GetTombstoneExpiration().AsTime())) {
+					t.Fatalf("Vertex floor at selected cut = %+v/%t/%v", floor, found, err)
+				}
+				source, found, err := rows.GetSource(view.Snapshot, view.Generation, pair, graphstore.SourceID{ContribID: liveID})
+				if err != nil || found != added || found && !source.Equal(graphstore.Source{Weight: 3, HLC: hlcFromProto(add.GetHlc())}) {
+					t.Fatalf("protected Source at selected cut = %+v/%t/%v", source, found, err)
+				}
+				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, graphstore.EdgeKey[string]{Tail: physical, Head: missing}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkCurrent := func(added, changed bool) {
+				t.Helper()
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { check(view, added, changed); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tip, _ := rt.log.LastSeq()
+			write := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				return refused
+			}
+			for range 2 {
+				err := s.ApplyMutation(ctx, vertex)
+				queued := s.pendingMutations[vertexOrigin][1]
+				after, _ := rt.log.LastSeq()
+				if !errors.Is(err, refused) || queued == nil || queued.applied || queued.faulted || queued.walOp != nil ||
+					queued.originProof != nil || !proto.Equal(queued.mutation, vertex) || s.publicationFaultCount != 1 ||
+					s.provedPeerGraphOwner(addOrigin) != held || rt.GraphStore().CommittedRevision() != old.Revision || after != tip ||
+					requireCommittedOriginSequence(t, s, vertexOrigin) != 0 || requireCommittedOriginSequence(t, s, addOrigin) != 0 {
+					t.Fatalf("definite Vertex refusal changed applied ownership or the cut: %+v/%v", queued, err)
+				}
+				if v, found, err := rt.graph.ReadVertex(physical); err != nil || !found || v.GetString_() != "old" {
+					t.Fatalf("refused Vertex write changed its preimage: %v/%t/%v", v, found, err)
+				}
+				checkCurrent(false, false)
+			}
+			rt.tarp.stage = write
+			first, second := vertex, add
+			if tc.addFirst {
+				first, second = add, vertex
+			}
+			if err := s.ApplyMutation(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			checkCurrent(tc.addFirst, !tc.addFirst)
+			if err := s.ApplyMutation(ctx, second); err != nil {
+				t.Fatal(err)
+			}
+			checkCurrent(true, true)
+			check(old, false, false)
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rt = openDurableD3SnapshotTestRuntime(t, dir, 1)
+			s = rt.Executor().WithTombstoneTTL(time.Hour)
+			for _, original := range []*pb.Mutation{first, second} {
+				if err := s.ApplyMutation(ctx, original); err != nil || requireCommittedOriginSequence(t, s, hlc.NodeID(original.GetOrigin())) != 1 {
+					t.Fatalf("reopened Origin did not recognize its Original: %v", err)
+				}
+			}
+			checkCurrent(true, true)
+			entries := mustRetainedPayloads(t, rt.log)
+			last := entries[len(entries)-2:]
+			for i, expected := range []*pb.Mutation{first, second} {
+				got, ok := graphMutationFromLog(last[i].Op)
+				if !ok || !proto.Equal(got, expected) || last[i].Seq != tip+uint64(i)+1 {
+					t.Fatalf("Relay lost the exact Original at position %d: %v", i, got)
+				}
+			}
+		})
+	}
+}
+
 func TestGraphOnlyPeerVertexPutSupersededRollbackKeepsCommittedCut(t *testing.T) {
 	ctx := t.Context()
 	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
