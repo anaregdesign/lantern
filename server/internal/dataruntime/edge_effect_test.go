@@ -6319,39 +6319,45 @@ func TestGraphOnlyImplicitEdgeRevivesElapsedEndpointAfterProtectedRepair(t *test
 				}
 				seq := service.LocalSeq(runtime.NodeID())
 				var sourceID graphstore.SourceID
-				var writeErr error
-				switch {
-				case trial.peer:
+				if trial.add {
+					sourceID.ContribID = graphcache.ContribID{0xb2}
+				}
+				applyLocal := func() error {
+					t.Helper()
+					if trial.add {
+						got, err := public.AddEdge(ctx, &pb.AddEdgeRequest{Edge: edge, ContribId: sourceID.ContribID[:]})
+						if err == nil && got.GetEffectiveWeight() != edge.Weight {
+							t.Fatalf("local Add revival = %v", got)
+						}
+						return err
+					}
+					got, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
+					if err == nil && got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+						t.Fatalf("local reset revival = %v", got)
+					}
+					return err
+				}
+				if trial.peer {
 					origin := hlc.NodeID{0xb1}
 					if err := applyPut(origin, runtime.clock.Now().WallNs+1, edge, false); err != nil || requireCommittedOriginSequence(t, service, origin) != 1 {
 						t.Fatalf("peer Put revival = %v", err)
 					}
-				case trial.add:
-					sourceID.ContribID = graphcache.ContribID{0xb2}
-					got, err := public.AddEdge(ctx, &pb.AddEdgeRequest{Edge: edge, ContribId: sourceID.ContribID[:]})
-					if !trial.fail && got.GetEffectiveWeight() != edge.Weight {
-						t.Fatalf("local Add revival = %v/%v", got, err)
+				} else {
+					writeErr := applyLocal()
+					runtime.tarp.stage = stage
+					if trial.fail {
+						if !errors.Is(writeErr, refused) || service.pendingLocalMutation != nil || service.publicationFaultCount != 0 ||
+							service.LocalSeq(runtime.NodeID()) != seq || runtime.GraphStore().CommittedRevision() != old.Revision {
+							t.Fatalf("definite revival refusal changed the selected cut: %v", writeErr)
+						}
+						if _, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: vertex.Key}); connect.CodeOf(err) != connect.CodeNotFound {
+							t.Fatalf("refused operation revived its endpoint: %v", err)
+						}
+						writeErr = applyLocal()
 					}
-					writeErr = err
-				default:
-					got, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
-					if !trial.fail && got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
-						t.Fatalf("local reset revival = %v/%v", got, err)
+					if writeErr != nil || service.LocalSeq(runtime.NodeID()) != seq+1 {
+						t.Fatalf("revival did not publish exactly once: %v", writeErr)
 					}
-					writeErr = err
-				}
-				runtime.tarp.stage = stage
-				if trial.fail {
-					if !errors.Is(writeErr, refused) || service.pendingLocalMutation == nil || !service.pendingLocalMutation.applied ||
-						service.LocalSeq(runtime.NodeID()) != seq || runtime.GraphStore().CommittedRevision() != old.Revision {
-						t.Fatalf("definite revival refusal = %v", writeErr)
-					}
-					if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "head"}}); err != nil ||
-						service.pendingLocalMutation != nil || service.LocalSeq(runtime.NodeID()) != seq+2 {
-						t.Fatalf("repair exact revival before independent Vertex Put = %v", err)
-					}
-				} else if writeErr != nil {
-					t.Fatal(writeErr)
 				}
 				stale := &pb.Edge{Weight: 99, Expiration: timestamppb.New(expires.Add(time.Minute))}
 				if err := applyPut(hlc.NodeID{0xb4}, priorStamp.WallNs-1, stale, false); err != nil {
