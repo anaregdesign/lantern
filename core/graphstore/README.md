@@ -9,7 +9,7 @@ to ordered row lookups, scans, and edits.
 - The row codec defines the physical key, timestamp, expiration, and ordered
   Source fields. The typed row APIs supply the logical keys and values.
   [Row codec](internal/rowcodec/)
-- A `LGS4` Vertex header owns expiration, HLC and the size and SHA-256 of its
+- An `LGS5` Vertex header owns expiration, HLC and the size and SHA-256 of its
   separate application payload. Both rows share a transaction and key
   identity. A checked header lookup proves the attached key exists on the
   same cut. Full reads and staged or startup recovery also hash the attachment
@@ -20,6 +20,11 @@ to ordered row lookups, scans, and edits.
 - The durable topology projection derives structural counts from the
   primary and incoming Edge rows on one pinned cut.
   [Stored topology](internal/topology/)
+- The selected Edge header identifies its Source incarnation and revision.
+  A large structural retirement can publish one descriptor and remove the
+  logical Edge before deleting its physical Sources. GraphStore verifies
+  and drains the descriptor in bounded pages across generation selection and
+  reopen. A pinned earlier cut keeps its original Source view.
 
 GraphStore uses the [Tarp storage options](../storage/tarp/) with Full
 validation on open. When restoring with explicit budgets, use the same budgets

@@ -32,9 +32,13 @@ fields. The codec verifies that the Vertex key and expiration agree with
 the header. An implicit endpoint has an empty application payload. Public
 backup and private Snapshot construct its wire Vertex from the header.
 
-Lantern graph format `LGS4` stores each Edge weight and its expiration in a
-Source row. The Edge header retains the causal reset HLC and local Add ordinal.
-Directories and native recovery points in `LGS3` or earlier require their
+Lantern graph format `LGS5` stores each Edge contribution and expiration in a
+Source row selected by the Edge header's Source incarnation. The header
+also retains the causal reset HLC and local Add ordinal. The native
+`lantern-graph-store-2` image includes any outstanding Source retirement
+descriptor and verifies its physical rows, including those in an inactive
+generation. A logical Snapshot transfers the selected Sources.
+Directories and native recovery points in `LGS4` or earlier require their
 matching Lantern version. The GraphStore opener rejects their manifests
 before applying any graph writes. Physical restore verifies the copied image
 in staging and installs the destination only after validating the application
