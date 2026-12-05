@@ -439,7 +439,11 @@ index generations, are not covered by this admission.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
-selector reference.
+selector reference. Retirement replaces per-base reservation markers with
+one durable allocation floor, atomically with removing the finished markers.
+Startup processes at most 64 marker-only bases per turn, preserving selected
+and pending bases and the views of old pins. This bounds logical retired-ID
+reservations, not old physical Tarp DATA/INDEX or background workspaces.
 
 Query emits one bounded terminal Search observation. The serving provider
 records it in Prometheus and on the original request trace.
