@@ -528,7 +528,14 @@ func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
 		t.Fatalf("unmetered changed cut = %v, %v", plain, err)
 	}
 	var quotes []uint64
-	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
+	var firstCandidate int
+	accept := func(string) bool {
+		if firstCandidate == 0 {
+			firstCandidate = len(quotes)
+		}
+		return true
+	}
+	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, accept, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
 		quotes = append(quotes, n)
 		return nil
 	})
@@ -536,24 +543,20 @@ func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
 		plainStats.ExpirationVisits != stats.ExpirationVisits || plainStats.ChangeVisits != stats.ChangeVisits {
 		t.Fatalf("metered changed cut = %v / %v / %v, want %v / %v", ranked, stats, err, plain, plainStats)
 	}
-	// Two value quotes follow their cursor shells, before the ranking
-	// heap is allocated. The second carries the first held block and
-	// the complete overlay as well.
-	var blockQuotes []uint64
-	for i := 1; i < len(quotes); i++ {
-		if quotes[i] <= quotes[i-1] {
-			continue
-		}
-		growth := quotes[i] - quotes[i-1]
-		if growth == 2*uint64(len(first)) || growth == 2*uint64(len(second)) {
-			blockQuotes = append(blockQuotes, quotes[i])
-		}
+	// Each term fits in one block. The first candidate follows two
+	// cursor shell/value pairs and the rank heap quote, not the overlay
+	// phase, which can read values of the same width.
+	if firstCandidate < 5 {
+		t.Fatalf("no metered cursor setup before ranking: %v", quotes)
 	}
-	if len(blockQuotes) != 2 || blockQuotes[1] <= blockQuotes[0]+uint64(len(first)+len(second)) ||
-		blockQuotes[0] <= quotes[0]+uint64(len(first)+len(second)) {
+	setup := quotes[firstCandidate-5 : firstCandidate]
+	firstWidth, secondWidth := 2*uint64(len(first)), 2*uint64(len(second))
+	growth := [2]uint64{setup[1] - setup[0], setup[3] - setup[2]}
+	if (growth != [2]uint64{firstWidth, secondWidth} && growth != [2]uint64{secondWidth, firstWidth}) ||
+		setup[3] <= setup[1]+uint64(len(first)+len(second)) || setup[1] <= quotes[0]+uint64(len(first)+len(second)) {
 		t.Fatalf("two cursor quotes did not compose with the overlay: %v", quotes)
 	}
-	largest := blockQuotes[1]
+	largest := setup[3]
 	refused := errors.New("shared search ranking workspace")
 	res, _, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 8, nil, MatchOptions{}, false, Budget{}, now, changes, func(n uint64) error {
 		if n >= largest {

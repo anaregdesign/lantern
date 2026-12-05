@@ -1003,7 +1003,11 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 	if err != nil || len(out.GetHits()) != 1 || out.GetHits()[0].GetKey() != key {
 		t.Fatalf("admitted checkpoint lost the latest postimage: %v, %v", out, err)
 	}
-	if len(quotes) <= last+1 || !slices.Equal(quotes[:last+1], refusalQuotes) || quotes[last+1] <= quotes[last]+2048 {
+	// The small old-document reads can quote first; the first quote
+	// reaching the overlay map allowance must still include the checkpoint.
+	overlay := slices.IndexFunc(quotes, func(n uint64) bool { return n >= 2048 })
+	if len(quotes) <= last+1 || !slices.Equal(quotes[:last+1], refusalQuotes) ||
+		overlay <= last || quotes[overlay] <= quotes[last]+2048 {
 		t.Fatalf("overlay growth did not join the single deduplicated checkpoint charge: %v", quotes)
 	}
 
@@ -1085,7 +1089,9 @@ func TestTarpDiskSearchChangedPreparationSharesCheckpointWorkspace(t *testing.T)
 		t.Fatalf("unadmitted postimage analysis returned %v, %v (quotes %v)", out, err, refused)
 	}
 	n := len(refused)
-	if refused[n-3] != checkpoint+refused[n-4] || refused[n-2] < refused[n-3] ||
+	checkpointAt := slices.IndexFunc(refused, func(bytes uint64) bool { return bytes >= checkpoint })
+	if checkpointAt <= 0 || checkpointAt >= n-2 || refused[checkpointAt] != checkpoint+refused[checkpointAt-1] ||
+		refused[n-2] <= refused[checkpointAt] ||
 		refused[n-1] != uint64(len(text))+refused[n-2] {
 		t.Fatalf("input normalization did not coexist with the retained query, checkpoint, and projection: %v", refused)
 	}

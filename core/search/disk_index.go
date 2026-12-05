@@ -140,6 +140,46 @@ func diskRange(ctx context.Context, snap *tarp.Snapshot, prefix []byte) iter.Seq
 	return snap.ScanRange(ctx, lower, upper)
 }
 
+type diskAdmittedInput struct {
+	tarp.Entry
+	keyBytes uint64 // scan bounds and owned row key, excluding ended read scratch
+}
+
+func diskAdmittedInputs(ctx context.Context, snap *tarp.Snapshot, lower, upper []byte, admit func(uint64) error, opts ...tarp.ScanOption) iter.Seq2[diskAdmittedInput, error] {
+	return func(yield func(diskAdmittedInput, error) bool) {
+		bounds := diskSliceBytes(lower) + diskSliceBytes(upper) + uint64(len(lower)+len(upper))
+		if err := admit(bounds); err != nil {
+			yield(diskAdmittedInput{}, err)
+			return
+		}
+		keys := snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+			// Cover key reconstruction and the lookup that precedes value admission.
+			return admit(bounds + 2*uint64(width))
+		}, opts...)
+		for key, err := range keys {
+			if err != nil {
+				yield(diskAdmittedInput{}, err)
+				return
+			}
+			keyBytes := bounds + diskSliceBytes(key)
+			value, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+				// The read holds the lookup string and may verify a separate DATA key.
+				return admit(keyBytes + 2*uint64(len(key)) + 2*uint64(width))
+			})
+			if errors.Is(err, tarp.ErrNotFound) {
+				err = diskInvalid("missing input row from the pinned index")
+			}
+			if err != nil {
+				yield(diskAdmittedInput{}, err)
+				return
+			}
+			if !yield(diskAdmittedInput{Entry: tarp.Entry{Key: key, Value: value}, keyBytes: keyBytes}, nil) {
+				return
+			}
+		}
+	}
+}
+
 func diskInvalid(detail string) error { return fmt.Errorf("%w: %s", ErrDiskIndex, detail) }
 
 func validDiskSource(source DiskSource) bool {
@@ -279,6 +319,15 @@ func encodeDiskDoc(doc diskDocValue) []byte {
 // decodeDiskDocWithinPrefix validates the full row and keeps the logical key
 // only when it can match the prefix. Empty key then means a valid filtered row.
 func decodeDiskDocWithinPrefix(value []byte, keyPrefix string) (diskDocValue, error) {
+	doc, key, err := decodeDiskDoc(value)
+	if err == nil && len(key) >= len(keyPrefix) && string(key[:len(keyPrefix)]) == keyPrefix {
+		doc.key = string(key)
+	}
+	return doc, err
+}
+
+// decodeDiskDoc borrows the key and version from the encoded row.
+func decodeDiskDoc(value []byte) (diskDocValue, []byte, error) {
 	d := diskDecoder{data: value}
 	key := d.bytes(diskMaxKeyBytes)
 	doc := diskDocValue{version: d.bytes(diskMaxKeyBytes)}
@@ -286,25 +335,22 @@ func decodeDiskDocWithinPrefix(value []byte, keyPrefix string) (diskDocValue, er
 		var err error
 		doc.expiration, err = (tarp.OrderedTimeCodec{}).Decode(expiry)
 		if err != nil || doc.expiration.IsZero() {
-			return diskDocValue{}, diskInvalid("invalid document expiry")
+			return diskDocValue{}, nil, diskInvalid("invalid document expiry")
 		}
 	}
 	for class := range doc.lengths {
 		for field := range doc.lengths[class] {
 			n, terms := d.number(), d.number()
 			if n > math.MaxInt || terms > n || (terms == 0) != (n == 0) {
-				return diskDocValue{}, diskInvalid("invalid document length or term count")
+				return diskDocValue{}, nil, diskInvalid("invalid document length or term count")
 			}
 			doc.lengths[class][field], doc.terms[class][field] = int(n), int(terms)
 		}
 	}
 	if !d.success() || len(key) == 0 {
-		return diskDocValue{}, diskInvalid("malformed document row")
+		return diskDocValue{}, nil, diskInvalid("malformed document row")
 	}
-	if len(key) >= len(keyPrefix) && string(key[:len(keyPrefix)]) == keyPrefix {
-		doc.key = string(key)
-	}
-	return doc, nil
+	return doc, key, nil
 }
 
 func encodeDiskTerm(term diskTermValue) []byte {

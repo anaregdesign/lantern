@@ -155,16 +155,16 @@ func (q *diskQuery) term(token Token) (*diskQueryTerm, error) {
 	return term, nil
 }
 
-// The ordered tuple builds a short fixed prefix and an escaped term suffix.
-func diskTermKeyWork(term string) uint64 {
-	return 512 + 4*uint64(len(term)+strings.Count(term, "\x00"))
+// The ordered tuple builds a short fixed prefix and, if needed, an escaped string.
+func diskTupleKeyWork(text string) uint64 {
+	return 512 + 4*uint64(len(text)+strings.Count(text, "\x00"))
 }
 
 func (q *diskQuery) readTerm(token Token) ([]byte, error) {
 	if q.reserveWorkspace == nil {
 		return q.read(diskKey(q.index.base, diskTermRow, uint8(token.Class), token.Term))
 	}
-	if err := q.admitWorkspace(diskTermKeyWork(token.Term)); err != nil {
+	if err := q.admitWorkspace(diskTupleKeyWork(token.Term)); err != nil {
 		return nil, err
 	}
 	key := diskKey(q.index.base, diskTermRow, uint8(token.Class), token.Term)

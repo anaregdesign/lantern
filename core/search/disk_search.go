@@ -50,7 +50,8 @@ func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyP
 }
 
 // SearchPrefixAtWithWorkspace lends one temporary workspace for analysis,
-// planning, overlays, posting cursors, authorized positions and retained ranks.
+// planning, overlays and their input rows, posting cursors, authorized positions
+// and retained ranks.
 // The callback receives the live total needed at each allocation; the caller
 // owns the high-water reservation and releases or settles it after ranking.
 func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error], reserveWorkspace func(uint64) error) ([]Result[string], Stats, error) {
@@ -198,6 +199,7 @@ type diskQuery struct {
 	rankKeyBytes     uint64
 	planningBytes    uint64
 	preparedBytes    uint64
+	overlayReadBytes uint64 // active input frames across nested absolute quotes
 	now              time.Time
 	stats            [numTokenClasses][numDocumentFields]diskFieldStats
 	capacity         diskCapacity
@@ -223,7 +225,7 @@ func (q *diskQuery) admitWorkspace(extra uint64) error {
 	if len(q.overlay.addedKeys) != 0 {
 		overlay += 512 + 64*uint64(len(q.overlay.addedKeys))
 	}
-	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.planningBytes + q.preparedBytes
+	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.planningBytes + q.preparedBytes + q.overlayReadBytes
 	if extra > math.MaxUint64-owned {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: q.work.budget.MaxDiskReadBytes}
 	}
@@ -595,17 +597,21 @@ func (q *diskQuery) document(id uint64, keyPrefix string) (diskDocValue, error) 
 		}
 		return doc, nil
 	}
+	value, err := q.required(q.documentLookupKey(id))
+	if err != nil {
+		return diskDocValue{}, err
+	}
+	return decodeDiskDocWithinPrefix(value, keyPrefix)
+}
+
+func (q *diskQuery) documentLookupKey(id uint64) []byte {
 	if q.docLookupKey == nil {
 		q.docLookupKey = diskKey(q.index.base, diskDocIDRow, id)
 	} else {
 		// Ordered keys end in the fixed-width, big-endian uint64 DocID.
 		binary.BigEndian.PutUint64(q.docLookupKey[len(q.docLookupKey)-8:], id)
 	}
-	value, err := q.required(q.docLookupKey)
-	if err != nil {
-		return diskDocValue{}, err
-	}
-	return decodeDiskDocWithinPrefix(value, keyPrefix)
+	return q.docLookupKey
 }
 
 func (q *diskQuery) score(plan diskPlan, doc diskDocValue, id uint64) (float64, bool, error) {

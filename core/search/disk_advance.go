@@ -28,7 +28,7 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 }
 
 // AdvanceDiskBaseWithWorkspace uses the rebuild workspace ceiling for the
-// live preparation, overlay, posting rewrites and their input reads, plan and
+// live preparation, overlay, posting rewrites, their input reads, plan and
 // staged writes. A workspace refusal is ErrBudgetExceeded and leaves the
 // existing footer intact so the caller may rebuild. Other source reads and row
 // encoding, and Tarp Apply, retain their own limits. Analyzers without a
@@ -236,34 +236,13 @@ func (p *diskAdvancePlan) inputRows(lower, upper []byte, opts ...tarp.ScanOption
 		return q.snap.ScanRange(q.work.ctx, lower, upper, opts...)
 	}
 	return func(yield func(tarp.Entry, error) bool) {
-		bounds := diskSliceBytes(lower) + diskSliceBytes(upper) + uint64(len(lower)+len(upper))
-		if err := p.admitInput(bounds); err != nil {
-			yield(tarp.Entry{}, err)
-			return
-		}
-		keys := q.snap.KeysRangeWithAdmission(q.work.ctx, lower, upper, func(width int) error {
-			// Cover key reconstruction as well as the lookup that precedes value admission.
-			return p.admitInput(bounds + 2*uint64(width))
-		}, opts...)
-		for key, err := range keys {
+		for row, err := range diskAdmittedInputs(q.work.ctx, q.snap, lower, upper, p.admitInput, opts...) {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
 			}
-			keyBytes := bounds + diskSliceBytes(key)
-			value, err := q.snap.GetDataWithAdmission(q.work.ctx, key, func(width int64) error {
-				// The read holds the lookup string and may verify a separate DATA key.
-				return p.admitInput(keyBytes + 2*uint64(len(key)) + 2*uint64(width))
-			})
-			if errors.Is(err, tarp.ErrNotFound) {
-				err = diskInvalid("missing advance input row")
-			}
-			if err != nil {
-				yield(tarp.Entry{}, err)
-				return
-			}
-			p.inputKeyBytes = keyBytes
-			more := yield(tarp.Entry{Key: key, Value: value}, nil)
+			p.inputKeyBytes = row.keyBytes
+			more := yield(row.Entry, nil)
 			p.inputKeyBytes = 0
 			if !more {
 				return
@@ -305,11 +284,10 @@ func (p *diskAdvancePlan) removeDocument(id uint64) error {
 				return err
 			}
 		}
-		suffix, err := diskForwardCodec.Decode(encoded)
-		if err != nil || int(suffix.Class) >= numTokenClasses || suffix.Term == "" {
-			return diskInvalid("malformed forward term reference")
+		token, err := decodeDiskForwardToken(encoded)
+		if err != nil {
+			return err
 		}
-		token := Token{Class: TokenClass(suffix.Class), Term: suffix.Term}
 		// The plan owns the encoded posting and, for the first removal of
 		// a term, the decoded term key.
 		size := 64 + len(row.Value)

@@ -73,7 +73,12 @@ func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
 }
 
 func (q *diskQuery) excludeByKey(key string) error {
-	value, err := q.read(diskKey(q.index.base, diskDocKeyRow, key))
+	if q.reserveWorkspace != nil {
+		if err := q.admitWorkspace(diskTupleKeyWork(key)); err != nil {
+			return err
+		}
+	}
+	value, err := q.readOverlayValue(diskKey(q.index.base, diskDocKeyRow, key))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil
 	}
@@ -85,14 +90,12 @@ func (q *diskQuery) excludeByKey(key string) error {
 	if !d.success() || id == 0 || id > q.index.footer.Documents {
 		return diskInvalid("invalid reverse document reference")
 	}
-	doc, err := q.document(id, "")
-	if err != nil {
-		return err
-	}
-	if doc.key != key {
-		return diskInvalid("reverse document reference does not match its key")
-	}
-	return q.excludeDocument(id, doc)
+	return q.excludeStoredDocument(id, func(_ diskDocValue, storedKey []byte) error {
+		if string(storedKey) != key {
+			return diskInvalid("reverse document reference does not match its key")
+		}
+		return nil
+	})
 }
 
 func (q *diskQuery) addChangedDocument(id uint64, input DiskDocument, prepared PreparedDocument) error {

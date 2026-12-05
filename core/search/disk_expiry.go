@@ -3,6 +3,8 @@ package search
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"iter"
 	"math"
 
 	"github.com/anaregdesign/tarp"
@@ -14,6 +16,14 @@ var diskForwardCodec = mustDiskOrderedCodec[struct {
 	Class uint8
 	Term  string
 }]()
+
+func decodeDiskForwardToken(encoded []byte) (Token, error) {
+	suffix, err := diskForwardCodec.Decode(encoded)
+	if err != nil || int(suffix.Class) >= numTokenClasses || suffix.Term == "" {
+		return Token{}, diskInvalid("malformed forward term reference")
+	}
+	return Token{Class: TokenClass(suffix.Class), Term: suffix.Term}, nil
+}
 
 type diskQueryOverlay struct {
 	excluded         map[uint64]struct{}
@@ -27,15 +37,62 @@ type diskQueryOverlay struct {
 	expiredDocuments uint64
 }
 
+func (q *diskQuery) overlayInputRows(lower, upper []byte) iter.Seq2[tarp.Entry, error] {
+	if q.reserveWorkspace == nil {
+		return q.snap.ScanRange(q.work.ctx, lower, upper)
+	}
+	return func(yield func(tarp.Entry, error) bool) {
+		outer := q.overlayReadBytes
+		for row, err := range diskAdmittedInputs(q.work.ctx, q.snap, lower, upper, q.admitWorkspace) {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			q.overlayReadBytes = outer + row.keyBytes + diskSliceBytes(row.Value)
+			more := yield(row.Entry, nil)
+			q.overlayReadBytes = outer
+			if !more {
+				return
+			}
+		}
+	}
+}
+
+func (q *diskQuery) readOverlayValue(key []byte) ([]byte, error) {
+	if q.reserveWorkspace == nil {
+		return q.read(key)
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
+		return nil, err
+	}
+	keyBytes := diskSliceBytes(key) + uint64(len(key))
+	if err := q.admitWorkspace(keyBytes); err != nil {
+		return nil, err
+	}
+	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+		return q.admitWorkspace(keyBytes + uint64(len(key)) + 2*uint64(width))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := q.work.visit(WorkDiskReadBytes, int64(len(value))); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
 func (q *diskQuery) applyDueDeadlines() error {
 	first := q.index.footer.FirstDeadline
 	if first.IsZero() || first.After(q.now) {
 		return nil
 	}
+	if err := q.admitWorkspace(diskTupleKeyWork("")); err != nil {
+		return err
+	}
 	prefix := diskKey(q.index.base, diskDeadlineRow)
 	_, upper := tarp.PrefixRange(diskKey(q.index.base, diskDeadlineRow, q.now))
 	seenDeadline := false
-	for row, err := range q.snap.ScanRange(q.work.ctx, prefix, upper) {
+	for row, err := range q.overlayInputRows(prefix, upper) {
 		if err != nil {
 			return err
 		}
@@ -59,14 +116,12 @@ func (q *diskQuery) applyDueDeadlines() error {
 			return diskInvalid("expiry references an unknown document")
 		}
 
-		doc, err := q.document(id, "")
-		if err != nil {
-			return err
-		}
-		if !at.Equal(doc.expiration) || !bytes.Equal(row.Value, doc.version) {
-			return diskInvalid("expiry does not match its document")
-		}
-		if err := q.excludeDocument(id, doc); err != nil {
+		if err := q.excludeStoredDocument(id, func(doc diskDocValue, _ []byte) error {
+			if !at.Equal(doc.expiration) || !bytes.Equal(row.Value, doc.version) {
+				return diskInvalid("expiry does not match its document")
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 	}
@@ -74,6 +129,34 @@ func (q *diskQuery) applyDueDeadlines() error {
 		return diskInvalid("missing due expiry rows")
 	}
 	return q.work.check()
+}
+
+func (q *diskQuery) excludeStoredDocument(id uint64, verify func(diskDocValue, []byte) error) error {
+	if q.docLookupKey == nil {
+		if err := q.admitWorkspace(diskTupleKeyWork("")); err != nil {
+			return err
+		}
+	}
+	key := q.documentLookupKey(id)
+	value, err := q.readOverlayValue(key)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return diskInvalid("missing published index row")
+	}
+	if err != nil {
+		return err
+	}
+	doc, storedKey, err := decodeDiskDoc(value)
+	if err != nil {
+		return err
+	}
+	if err := verify(doc, storedKey); err != nil {
+		return err
+	}
+	outer := q.overlayReadBytes
+	q.overlayReadBytes += diskSliceBytes(key) + diskSliceBytes(value)
+	err = q.excludeDocument(id, doc)
+	q.overlayReadBytes = outer
+	return err
 }
 
 func (o *diskQueryOverlay) initRemovals() {
@@ -131,21 +214,28 @@ func (q *diskQuery) subtractDocument(id uint64, doc diskDocValue) error {
 			}
 		}
 	}
-	prefix := diskKey(q.index.base, diskForwardRow, id)
+	if err := q.admitWorkspace(diskTupleKeyWork("")); err != nil {
+		return err
+	}
+	prefix, upper := tarp.PrefixRange(diskKey(q.index.base, diskForwardRow, id))
 	var seen [numTokenClasses][numDocumentFields]int
 	var terms [numTokenClasses][numDocumentFields]int
-	for row, err := range diskRange(q.work.ctx, q.snap, prefix) {
+	for row, err := range q.overlayInputRows(prefix, upper) {
 		if err != nil {
 			return err
 		}
 		if err := q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value))); err != nil {
 			return err
 		}
-		suffix, err := diskForwardCodec.Decode(row.Key[len(prefix):])
-		if err != nil || int(suffix.Class) >= numTokenClasses || suffix.Term == "" {
-			return diskInvalid("malformed forward term reference")
+		encoded := row.Key[len(prefix):]
+		// An escaped term may allocate both a decoded buffer and a string.
+		if err := q.admitWorkspace(2 * uint64(len(encoded))); err != nil {
+			return err
 		}
-		token := Token{Class: TokenClass(suffix.Class), Term: suffix.Term}
+		token, err := decodeDiskForwardToken(encoded)
+		if err != nil {
+			return err
+		}
 		d := diskDecoder{data: row.Value}
 		posting := decodeDiskPosting(&d)
 		if !d.success() {
@@ -153,6 +243,7 @@ func (q *diskQuery) subtractDocument(id uint64, doc diskDocValue) error {
 		}
 		counts, known := q.overlay.removedDF[token]
 		if !known {
+			// Move the decoded string into the map's quote, not both owners'.
 			if err := q.reserveOverlay(len(token.Term) + 64); err != nil {
 				return err
 			}
