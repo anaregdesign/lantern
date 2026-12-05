@@ -576,14 +576,6 @@ func (r *Rows[K, V]) VisitOrderedEdgeSourcesAfter(ctx context.Context, view *Rea
 	return fold.scanRange(ctx, cut.snapshot, prefix, bounds, edge.LastOrdinal, nil)
 }
 
-func (r *Rows[K, V]) foldOrderedSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], edge Edge, now time.Time, charge func(int) error) (graph.EdgeSummary, error) {
-	fold := edgeSourceFold{now: now}
-	if err := r.scanOrderedEdgeSources(ctx, snap, gen, key, edge.LastOrdinal, charge, &fold); err != nil {
-		return graph.EdgeSummary{}, err
-	}
-	return fold.live, nil
-}
-
 func (r *Rows[K, V]) scanOrderedEdgeSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], lastOrdinal uint64, charge func(int) error, fold *edgeSourceFold) error {
 	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
 	if err != nil {

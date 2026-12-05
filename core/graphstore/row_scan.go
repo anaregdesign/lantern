@@ -191,6 +191,12 @@ func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint6
 			yield(SourceEntry{}, err)
 			return
 		}
+		selectedSources(ctx, snap, selected, charge)(yield)
+	}
+}
+
+func selectedSources(ctx context.Context, snap *tarp.Snapshot, selected EdgeSourceSelection, charge func(int) error) iter.Seq2[SourceEntry, error] {
+	return func(yield func(SourceEntry, error) bool) {
 		prefix, err := selected.prefix(rowcodec.SourceFamily)
 		if err != nil {
 			yield(SourceEntry{}, err)
@@ -198,7 +204,7 @@ func (r *Rows[K, V]) sources(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		}
 		ranges := []scanBounds{prefixBounds(prefix)}
 		if !selected.found {
-			ranges, err = sourceRanges(ctx, snap, gen, rowcodec.SourceFamily, ranges[0])
+			ranges, err = sourceRanges(ctx, snap, selected.pair.Header.Generation, rowcodec.SourceFamily, ranges[0])
 			if err != nil {
 				yield(SourceEntry{}, err)
 				return

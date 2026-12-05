@@ -138,6 +138,7 @@ func TestEdgeFoldsShareOnlySuccessfulPinnedSourceOrder(t *testing.T) {
 	const count = 16
 	const gen = 1
 	var batch tarp.WriteBatch
+	batch.Put([]byte(manifestKey), (manifest{node: hlc.NodeID{1}, active: gen, allocated: gen}).encode())
 	for i := range count {
 		head := fmt.Sprintf("neighbor-%02d", i)
 		if err := rows.PutVertex(&batch, gen, head, Vertex[string]{}); err != nil {
@@ -192,9 +193,10 @@ func TestEdgeFoldsShareOnlySuccessfulPinnedSourceOrder(t *testing.T) {
 		}
 		folded++
 	}
-	// Range scans merge headers and ordered keys, probing each canonical Source.
-	if got := gets() - before; folded != count || got != count {
-		t.Fatalf("range fold returned %d Edges with %d Tarp point reads, want %d each", folded, got, count)
+	// The range reads the retirement locator once, then merges headers and
+	// ordered keys, probing each selected canonical Source.
+	if got := gets() - before; folded != count || got != count+1 {
+		t.Fatalf("range fold returned %d Edges with %d Tarp point reads, want %d/%d", folded, got, count, count+1)
 	}
 	if err := snap.Close(); err != nil {
 		t.Fatal(err)

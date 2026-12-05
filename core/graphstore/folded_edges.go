@@ -236,6 +236,10 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 	if err != nil {
 		return err
 	}
+	decodeHeader := decodeSourceSelectionHeader
+	if recovery {
+		decodeHeader = decodeScopedEdge
+	}
 	next, stop := iter.Pull2(scanSourceOrder(ctx, snap, ranges, recovery))
 	defer stop()
 	physical, scanErr, has := next()
@@ -247,7 +251,7 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return fmt.Errorf("%w: decode edge key: %w", ErrInvalidRow, err)
 		}
-		header, err := decodeSourceSelectionHeader(row.Value)
+		header, err := decodeHeader(row.Value)
 		if err != nil {
 			return err
 		}
