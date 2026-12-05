@@ -366,7 +366,7 @@ func TestDiskSearchPrefixPreservesValidationAndWork(t *testing.T) {
 	}{
 		{name: "missing"},
 		{name: "malformed", row: []byte{255}},
-		{name: "late expiry", row: encodeDiskDoc(expired)},
+		{name: "late expiry", row: appendDiskDoc(nil, expired)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error

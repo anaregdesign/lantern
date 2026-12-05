@@ -228,6 +228,109 @@ func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 	}
 }
 
+func TestDiskBuildWorkspaceAdmitsWideRowsThroughSeal(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	const width = 256 << 10
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	docs := []DiskDocument{
+		{Key: "rank:a", Document: Text("alpha distant beta")},
+		{Key: "rank:b" + strings.Repeat("\x00", 4<<10), Version: bytes.Repeat([]byte{0x5a}, width),
+			Document: Text(strings.Repeat("willow ", 70) + "alpha beta")},
+	}
+	opts := []IndexOption{WithPositions()}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, opts...); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := pinned.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	old, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refused := errors.New("rebuild workspace exhausted")
+	for i, phase := range []string{"assembly", "verification"} {
+		t.Run(phase, func(t *testing.T) {
+			id := uint64(i + 2)
+			var held uint64
+			walking := true
+			input := StaticDiskDocuments(func(yield func(DiskDocument, error) bool) {
+				defer func() { walking = false }()
+				diskTestDocuments(docs)(yield)
+			})
+			err := BuildDiskBaseWithWorkspace(ctx, db, id, source, input, analyzer, func(required uint64) error {
+				if phase == "assembly" && walking && required > 7*width/2 {
+					// The copied batch fits, but not while the wide doc row is encoded.
+					return refused
+				}
+				if phase == "verification" && !walking && required > 64<<10 {
+					// Limit only the phase after all rows, including stats, are flushed.
+					_, err := db.GetContext(ctx, diskKey(id, diskStatsRow, uint8(0), uint8(0)))
+					if err == nil {
+						return refused
+					}
+					if !errors.Is(err, tarp.ErrNotFound) {
+						t.Fatal(err)
+					}
+				}
+				held = required
+				return nil
+			}, opts...)
+			if !errors.Is(err, refused) || held != 0 {
+				t.Fatalf("refusal or workspace release at %s: held=%d err=%v", phase, held, err)
+			}
+			if _, err := OpenDiskIndex(ctx, db, id, source, analyzer, nil, opts...); !errors.Is(err, ErrDiskIndex) {
+				t.Fatalf("refused base opened: %v", err)
+			}
+			if err := RetireDiskBase(ctx, db, id); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if err := BuildDiskBase(ctx, db, 3, source, diskTestDocuments(docs), analyzer, opts...); !errors.Is(err, ErrDiskIndex) {
+		t.Fatalf("retired refused ID was reused: %v", err)
+	}
+	if raw, err := pinned.GetContext(ctx, diskKey(1, diskFooterRow)); err != nil || !bytes.Equal(raw, old.seal) {
+		t.Fatalf("old pin lost its seal: %v", err)
+	}
+	var held uint64
+	if err := BuildDiskBaseWithWorkspace(ctx, db, 4, source, StaticDiskDocuments(diskTestDocuments(docs)), analyzer, func(required uint64) error {
+		if required > 8*width {
+			return refused
+		}
+		held = required
+		return nil
+	}, opts...); err != nil || held != 0 {
+		t.Fatalf("same-cut retry did not settle: held=%d err=%v", held, err)
+	}
+	retry, err := OpenDiskIndex(ctx, db, 4, source, analyzer, nil, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []*DiskIndex{old, retry} {
+		hits, _, err := index.Search(ctx, "alpha beta", 2, nil, MatchOptions{}, true, Budget{})
+		if err != nil || len(hits) != 1 || hits[0].ID != docs[1].Key {
+			t.Fatalf("base %d: unexpected phrase results (%d), error %v", index.base, len(hits), err)
+		}
+	}
+}
+
 func TestDiskBuildSealsOnlyCompleteFreshBases(t *testing.T) {
 	ctx := t.Context()
 	db, err := tarp.Open(t.TempDir(), tarp.Options{})

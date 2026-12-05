@@ -6,12 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"iter"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search/internal/analysis"
@@ -39,7 +37,7 @@ func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source D
 		documents, _ := changes.withWorkspace(nil, nil)
 		return idx.AdvanceDiskBase(ctx, source, documents, budget)
 	}
-	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes))
+	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes, 0))
 	current, err := idx.advanceDiskBase(ctx, source, documents, budget, reserve)
 	if errors.Is(err, ErrPreparationScratch) {
 		return nil, errors.Join(ErrBudgetExceeded, err)
@@ -180,16 +178,7 @@ func (p *diskAdvancePlan) reserve(size int) error {
 
 func (p *diskAdvancePlan) tupleKey(family uint8, suffix ...any) ([]byte, error) {
 	if p.query.reserveWorkspace != nil {
-		var escaped int
-		for _, field := range suffix {
-			switch text := field.(type) {
-			case string:
-				escaped += len(text) + strings.Count(text, "\x00")
-			case []byte:
-				escaped += len(text) + bytes.Count(text, []byte{0})
-			}
-		}
-		if err := p.admitInput(diskEscapedKeyWork(escaped)); err != nil {
+		if err := p.admitInput(diskKeySuffixWork(suffix)); err != nil {
 			return nil, err
 		}
 	}
@@ -662,19 +651,12 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 	p.query.overlay = diskQueryOverlay{}
 	p.rows, p.terms, p.bytes = nil, nil, 0
 	p.footer.Digest = [32]byte(digest.Sum(nil))
-	// Three bounded source strings can escape to at most 3*512*6 bytes;
-	// the numeric and time fields and fixed arrays fit in the rest of the
-	// footer limit. Allow the growing JSON buffer and its returned copy
-	// alongside the already staged writes.
-	if err := p.admitInput(3 * diskMaxFooterBytes); err != nil {
+	if err := p.admitInput(diskFooterEncodeBytes); err != nil {
 		return nil, err
 	}
-	seal, err := json.Marshal(p.footer)
+	seal, err := encodeDiskFooter(p.footer)
 	if err != nil {
 		return nil, err
-	}
-	if len(seal) > diskMaxFooterBytes {
-		return nil, diskInvalid("commit footer exceeds size limit")
 	}
 	p.inputBytes = diskSliceBytes(seal)
 	key := diskKey(idx.base, diskFooterRow)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -80,13 +79,30 @@ func (b *diskBuildBatch) admitScratch(bytes uint64) error {
 	return b.admitWorkspace(bytes, b.bytes, b.batch.Len())
 }
 
+func (b *diskBuildBatch) admitExtra(bytes uint64) error {
+	return b.admitScratch(b.scratchBytes + bytes)
+}
+
 func (b *diskBuildBatch) retainScratch(bytes uint64) error {
 	b.scratchBytes = bytes
 	return b.admitScratch(bytes)
 }
 
-func (b *diskBuildBatch) put(ctx context.Context, key, value []byte, final bool) error {
-	if err := b.reserve(ctx, key, value); err != nil {
+func (b *diskBuildBatch) tupleKey(base uint64, family uint8, suffix ...any) ([]byte, error) {
+	if b.reserveWorkspace != nil {
+		if err := b.admitExtra(diskKeySuffixWork(suffix)); err != nil {
+			return nil, err
+		}
+	}
+	return diskKey(base, family, suffix...), nil
+}
+
+func (b *diskBuildBatch) reservePut(ctx context.Context, key []byte, valueBytes int, encodeBytes uint64, final bool) error {
+	outer := b.scratchBytes
+	// The output key remains live if the existing batch must flush first.
+	b.scratchBytes += diskSliceBytes(key)
+	defer func() { b.scratchBytes = outer }()
+	if err := b.reserve(ctx, len(key), valueBytes, encodeBytes); err != nil {
 		return err
 	}
 	if final {
@@ -95,36 +111,52 @@ func (b *diskBuildBatch) put(ctx context.Context, key, value []byte, final bool)
 		}
 		b.records++
 	}
+	return nil
+}
+
+func (b *diskBuildBatch) put(ctx context.Context, key, value []byte, final bool) error {
+	if err := b.reservePut(ctx, key, len(value), 0, final); err != nil {
+		return err
+	}
 	b.batch.Put(key, value)
 	return nil
 }
 
+func (b *diskBuildBatch) putEncoded(ctx context.Context, key []byte, size int, encode func([]byte) []byte) error {
+	if err := b.reservePut(ctx, key, size, uint64(size), true); err != nil {
+		return err
+	}
+	b.batch.Put(key, encode(make([]byte, 0, size)))
+	return nil
+}
+
 func (b *diskBuildBatch) remove(ctx context.Context, key []byte) error {
-	if err := b.reserve(ctx, key, nil); err != nil {
+	if err := b.reserve(ctx, len(key), 0, 0); err != nil {
 		return err
 	}
 	b.batch.Delete(key)
 	return nil
 }
 
-func (b *diskBuildBatch) reserve(ctx context.Context, key, value []byte) error {
+func (b *diskBuildBatch) reserve(ctx context.Context, keyBytes, valueBytes int, encodeBytes uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	size := len(key) + len(value)
+	size := keyBytes + valueBytes
 	next := b.sizer
-	err := next.Add(uint64(len(key)), uint64(len(value)))
+	err := next.Add(uint64(keyBytes), uint64(valueBytes))
 	if b.batch.Len() != 0 && (err != nil || size > diskBuildBatchBytes-b.bytes) {
 		if err := b.flush(); err != nil {
 			return err
 		}
 		next = b.sizer
-		err = next.Add(uint64(len(key)), uint64(len(value)))
+		err = next.Add(uint64(keyBytes), uint64(valueBytes))
 	}
 	if err != nil {
 		return err
 	}
-	if err := b.admitWorkspace(b.scratchBytes, b.bytes+size, b.batch.Len()+1); err != nil {
+	// Only the new batch overlaps an exact-size encoder destination.
+	if err := b.admitWorkspace(b.scratchBytes+encodeBytes, b.bytes+size, b.batch.Len()+1); err != nil {
 		return err
 	}
 	b.bytes += size
@@ -159,22 +191,22 @@ func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 
 // BuildDiskBaseWithWorkspace is the bounded production build path. For a
 // workspace-capable analyzer, reserve admits the total logical bytes of
-// the source's live quote, document preparation, posting assembly and queued
-// writes. It is reset before sealing or on failure. Individual row encoding
-// and Tarp Apply are separate.
-// A nil reserve bounds the source and derived work separately, preserving the
-// existing document and batch ceiling for the latter. Custom analyzers without
-// a workspace contract use BuildDiskBase semantics.
+// the source's live quote, document preparation, row assembly and queued
+// writes. Once those are released, the same reserve admits each verification
+// read and footer encoding. Tarp Apply is separate.
+// A nil reserve bounds the source and derived work separately. The derived
+// ceiling allows one output row alongside preparation and staged writes.
+// Custom analyzers without a workspace contract use BuildDiskBase semantics.
 func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, opts ...IndexOption) error {
 	return buildDiskBase(ctx, db, base, source, documents, analyzer, reserve, true, opts)
 }
 
-func newDiskMaintenanceReserve(maxDocumentBytes int) func(uint64) error {
+func newDiskMaintenanceReserve(maxDocumentBytes int, rowAssembly uint64) func(uint64) error {
 	// One production projection has at most source bytes + 1 fields. Use
 	// the existing conservative preparation bound as a ceiling, not a
 	// reservation. The batch can be live through any preparation stage.
-	const fixed = uint64(preparationFixedBytes + preparationPerField +
-		diskBatchCopies*diskBuildBatchBytes + diskBatchOpBytes*tarp.MaxWriteBatchEntries)
+	fixed := uint64(preparationFixedBytes+preparationPerField+
+		diskBatchCopies*diskBuildBatchBytes+diskBatchOpBytes*tarp.MaxWriteBatchEntries) + rowAssembly
 	const perByte = preparationPerInputByte + preparationPerField
 	limit := fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
 	return func(bytes uint64) error {
@@ -195,7 +227,10 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	if !bounded || workspaceAnalyzer == nil {
 		reserve = nil
 	} else if reserve == nil {
-		consumerReserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes)
+		// The legal logical key and opaque version widths are independent of
+		// searchable text. The reverse key's worst escaping dominates one
+		// document row, and neither backing is live during the other's encode.
+		consumerReserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes, diskEscapedKeyWork(2*diskMaxKeyBytes))
 	}
 	readDocuments, reserve := documents.withWorkspace(reserve, consumerReserve)
 	if readDocuments == nil {
@@ -249,7 +284,8 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	}
 	for class, stats := range footer.Stats {
 		for field, s := range stats {
-			value := appendDiskNumber(appendDiskNumber(nil, s.Count), s.Length)
+			var encoded [diskStatsRowMaxBytes]byte
+			value := appendDiskNumber(appendDiskNumber(encoded[:0], s.Count), s.Length)
 			if err := batch.put(ctx, diskKey(base, diskStatsRow, uint8(class), uint8(field)), value, true); err != nil {
 				return err
 			}
@@ -258,27 +294,31 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	if err := batch.flush(); err != nil {
 		return err
 	}
+	footer.Records = batch.records
+	if err := footer.validateCapacity(); err != nil {
+		return err
+	}
+	footer.Digest, err = verifyDiskBuild(ctx, db, base, footer.Records, marker, reserve)
+	if err != nil {
+		return err
+	}
 	if reserve != nil {
+		if err := reserve(diskFooterEncodeBytes); err != nil {
+			return err
+		}
+	}
+	value, err := encodeDiskFooter(footer)
+	if err != nil {
+		return err
+	}
+	if reserve != nil {
+		// Settle before publishing. Only one bounded seal and its fixed
+		// key survive into the final Put; no Graph input or batch does.
 		release := reserve
 		reserve = nil
 		if err := release(0); err != nil {
 			return err
 		}
-	}
-	footer.Records = batch.records
-	if err := footer.validateCapacity(); err != nil {
-		return err
-	}
-	footer.Digest, err = verifyDiskBuild(ctx, db, base, footer.Records, marker)
-	if err != nil {
-		return err
-	}
-	value, err := json.Marshal(footer)
-	if err != nil {
-		return err
-	}
-	if len(value) > diskMaxFooterBytes {
-		return diskInvalid("commit footer exceeds size limit")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -375,10 +415,17 @@ func writeDiskDocument(ctx context.Context, batch *diskBuildBatch, footer *diskF
 			}
 		}
 	}
-	if err := batch.put(ctx, diskKey(base, diskDocIDRow, id), encodeDiskDoc(doc), true); err != nil {
+	if err := batch.putEncoded(ctx, diskKey(base, diskDocIDRow, id), diskDocSize(doc), func(buf []byte) []byte {
+		return appendDiskDoc(buf, doc)
+	}); err != nil {
 		return err
 	}
-	if err := batch.put(ctx, diskKey(base, diskDocKeyRow, input.Key), appendDiskNumber(nil, id), true); err != nil {
+	reverse, err := batch.tupleKey(base, diskDocKeyRow, input.Key)
+	if err != nil {
+		return err
+	}
+	var idBuffer [binary.MaxVarintLen64]byte
+	if err := batch.put(ctx, reverse, appendDiskNumber(idBuffer[:0], id), true); err != nil {
 		return err
 	}
 	if !input.Expiration.IsZero() {
@@ -392,29 +439,46 @@ func writeDiskDocument(ctx context.Context, batch *diskBuildBatch, footer *diskF
 
 func writeDiskOccurrence(ctx context.Context, batch *diskBuildBatch, base, id uint64, class uint8, term preparedTerm) error {
 	var posting diskPosting
+	var inline [numDocumentFields][diskInlinePositions]byte
 	for field, data := range term.fields {
 		posting.frequency[field] = clampTF(data.frequency)
 		posting.positions[field] = uint64(len(data.positions))
-		if len(data.positions) <= diskInlinePositions {
-			packed := packPositions(data.positions)
-			if len(packed) <= diskInlinePositions {
-				posting.inline[field] = packed
-				continue
-			}
+		if len(data.positions) <= diskInlinePositions && packedPositionSize(data.positions) <= diskInlinePositions {
+			posting.inline[field] = appendPackedPositions(inline[field][:0], data.positions)
+			continue
 		}
 		for offset := 0; offset < len(data.positions); offset += diskPositionChunk {
 			positions := data.positions[offset:min(offset+diskPositionChunk, len(data.positions))]
-			key := diskKey(base, diskPositionRow, class, term.term, id, uint8(field), uint64(offset/diskPositionChunk))
-			if err := batch.put(ctx, key, packPositions(positions), true); err != nil {
+			key, err := batch.tupleKey(base, diskPositionRow, class, term.term, id, uint8(field), uint64(offset/diskPositionChunk))
+			if err != nil {
+				return err
+			}
+			if err := batch.putEncoded(ctx, key, packedPositionSize(positions), func(buf []byte) []byte {
+				return appendPackedPositions(buf, positions)
+			}); err != nil {
 				return err
 			}
 		}
 	}
-	value := encodeDiskPosting(nil, posting)
-	if err := batch.put(ctx, diskKey(base, diskForwardRow, id, class, term.term), value, true); err != nil {
+	size := diskPostingSize(posting)
+	outer := batch.scratchBytes
+	if err := batch.retainScratch(outer + uint64(size)); err != nil {
 		return err
 	}
-	return batch.put(ctx, diskKey(base, diskInputRow, class, term.term, id), value, false)
+	defer func() { batch.scratchBytes = outer }()
+	value := encodeDiskPosting(make([]byte, 0, size), posting)
+	forward, err := batch.tupleKey(base, diskForwardRow, id, class, term.term)
+	if err != nil {
+		return err
+	}
+	if err := batch.put(ctx, forward, value, true); err != nil {
+		return err
+	}
+	sorted, err := batch.tupleKey(base, diskInputRow, class, term.term, id)
+	if err != nil {
+		return err
+	}
+	return batch.put(ctx, sorted, value, false)
 }
 
 type diskTermBuilder struct {
@@ -476,7 +540,10 @@ func (t *diskTermBuilder) finishBlock(ctx context.Context, batch *diskBuildBatch
 		start = diskBuildBlockHeaderBytes - 1
 	}
 	binary.PutUvarint(t.block[start:diskBuildBlockHeaderBytes], uint64(t.count))
-	key := diskKey(base, diskPostingRow, t.term.Class, t.term.Term, t.blockFirst)
+	key, err := batch.tupleKey(base, diskPostingRow, t.term.Class, t.term.Term, t.blockFirst)
+	if err != nil {
+		return err
+	}
 	// WriteBatch copies its inputs before the staging buffer is reused.
 	if err := batch.put(ctx, key, t.block[start:], true); err != nil {
 		return err
@@ -495,40 +562,26 @@ func (t *diskTermBuilder) finishTerm(ctx context.Context, batch *diskBuildBatch,
 	if err := t.finishBlock(ctx, batch, base); err != nil {
 		return err
 	}
-	key := diskKey(base, diskTermRow, t.term.Class, t.term.Term)
-	if err := batch.put(ctx, key, encodeDiskTerm(t.stats), true); err != nil {
+	key, err := batch.tupleKey(base, diskTermRow, t.term.Class, t.term.Term)
+	if err != nil {
+		return err
+	}
+	var value [(2 + numDocumentFields) * binary.MaxVarintLen64]byte
+	if err := batch.put(ctx, key, appendDiskTerm(value[:0], t.stats), true); err != nil {
 		return err
 	}
 	t.stats = diskTermValue{}
 	return nil
 }
 
-func (b *diskBuildBatch) termInputs(ctx context.Context, snap *tarp.Snapshot, prefix []byte) iter.Seq2[tarp.Entry, error] {
-	if b.reserveWorkspace == nil {
-		return diskRange(ctx, snap, prefix)
+func diskBuildRange(ctx context.Context, snap *tarp.Snapshot, prefix []byte, admit func(uint64) error) iter.Seq2[diskAdmittedInput, error] {
+	if admit != nil {
+		lower, upper := tarp.PrefixRange(prefix)
+		return diskAdmittedInputs(ctx, snap, lower, upper, admit)
 	}
-	lower, upper := tarp.PrefixRange(prefix)
-	keys := snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
-		return b.admitScratch(b.scratchBytes + 2*uint64(width))
-	})
-	return func(yield func(tarp.Entry, error) bool) {
-		for key, err := range keys {
-			if err != nil {
-				yield(tarp.Entry{}, err)
-				return
-			}
-			value, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
-				// The point lookup holds its string key while reading the value.
-				return b.admitScratch(b.scratchBytes + diskSliceBytes(key) + uint64(len(key)) + 2*uint64(width))
-			})
-			if errors.Is(err, tarp.ErrNotFound) {
-				err = diskInvalid("missing sorted posting input")
-			}
-			if err != nil {
-				yield(tarp.Entry{}, err)
-				return
-			}
-			if !yield(tarp.Entry{Key: key, Value: value}, nil) {
+	return func(yield func(diskAdmittedInput, error) bool) {
+		for row, err := range diskRange(ctx, snap, prefix) {
+			if !yield(diskAdmittedInput{Entry: row, keyBytes: diskSliceBytes(row.Key)}, err) || err != nil {
 				return
 			}
 		}
@@ -544,12 +597,16 @@ func writeDiskTerms(ctx context.Context, batch *diskBuildBatch, footer *diskFoot
 	defer snap.Close()
 	prefix := diskKey(base, diskInputRow)
 	var term diskTermBuilder
-	for row, readErr := range batch.termInputs(ctx, snap, prefix) {
+	var admit func(uint64) error
+	if batch.reserveWorkspace != nil {
+		admit = batch.admitExtra
+	}
+	for row, readErr := range diskBuildRange(ctx, snap, prefix, admit) {
 		if readErr != nil {
 			return readErr
 		}
 		suffix := row.Key[len(prefix):]
-		rowBytes := diskSliceBytes(row.Key) + diskSliceBytes(row.Value)
+		rowBytes := row.keyBytes + diskSliceBytes(row.Value)
 		// An escaped term may need a temporary decoded buffer as well as
 		// the string. The previous term is still live until its last Put.
 		if err := batch.admitScratch(batch.scratchBytes + rowBytes + 2*uint64(len(suffix))); err != nil {
@@ -600,7 +657,7 @@ func writeDiskTerms(ctx context.Context, batch *diskBuildBatch, footer *diskFoot
 	return batch.retainScratch(0)
 }
 
-func verifyDiskBuild(ctx context.Context, db *tarp.DB, base, expected uint64, marker []byte) ([32]byte, error) {
+func verifyDiskBuild(ctx context.Context, db *tarp.DB, base, expected uint64, marker []byte, reserve func(uint64) error) ([32]byte, error) {
 	snap, err := db.Snapshot()
 	if err != nil {
 		return [32]byte{}, err
@@ -609,7 +666,7 @@ func verifyDiskBuild(ctx context.Context, db *tarp.DB, base, expected uint64, ma
 	digest := sha256.New()
 	prefix := diskBasePrefix(base)
 	var count uint64
-	for row, readErr := range diskRange(ctx, snap, prefix) {
+	for row, readErr := range diskBuildRange(ctx, snap, prefix, reserve) {
 		if readErr != nil {
 			return [32]byte{}, readErr
 		}

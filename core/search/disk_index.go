@@ -10,6 +10,7 @@ import (
 	"iter"
 	"math"
 	"math/bits"
+	"strings"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -138,6 +139,7 @@ const (
 	diskPositionChunk    = 1024
 	diskMaxKeyBytes      = 1 << 20
 	diskMaxFooterBytes   = 16 << 10
+	diskStatsRowMaxBytes = 2 * binary.MaxVarintLen64
 	diskTimeBytes        = 12 // Tarp ordered seconds and nanoseconds
 )
 
@@ -190,6 +192,19 @@ func diskKey(base uint64, family uint8, suffix ...any) []byte {
 		panic(err) // every internal suffix is a fixed, supported key type
 	}
 	return key
+}
+
+func diskKeySuffixWork(suffix []any) uint64 {
+	var escaped int
+	for _, field := range suffix {
+		switch text := field.(type) {
+		case string:
+			escaped += len(text) + strings.Count(text, "\x00")
+		case []byte:
+			escaped += len(text) + bytes.Count(text, []byte{0})
+		}
+	}
+	return diskEscapedKeyWork(escaped)
 }
 
 func diskBasePrefix(base uint64) []byte {
@@ -273,6 +288,22 @@ func diskSearchConfig(analyzer Analyzer, scorer Scorer, opts []IndexOption) *ana
 	return &config
 }
 
+// Three source strings of at most 512 bytes can escape to 9,216 bytes.
+// The remaining scalar fields, digests and fixed arrays fit in the rest of
+// the footer limit. Allow the growing JSON buffer and its returned copy.
+const diskFooterEncodeBytes = 3 * diskMaxFooterBytes
+
+func encodeDiskFooter(footer diskFooter) ([]byte, error) {
+	value, err := json.Marshal(footer)
+	if err != nil {
+		return nil, err
+	}
+	if len(value) > diskMaxFooterBytes {
+		return nil, diskInvalid("commit footer exceeds size limit")
+	}
+	return value, nil
+}
+
 // OpenDiskIndex opens a completed base at an exact source cut. Query snapshots
 // independently verify the chosen footer before reading other rows.
 func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, analyzer Analyzer, scorer Scorer, opts ...IndexOption) (*DiskIndex, error) {
@@ -285,7 +316,12 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return nil, err
 	}
 	defer snap.Close()
-	value, err := snap.GetContext(ctx, diskKey(base, diskFooterRow))
+	value, err := snap.GetContextWithAdmission(ctx, diskKey(base, diskFooterRow), func(bytes int64) error {
+		if bytes > diskMaxFooterBytes {
+			return diskInvalid("incompatible commit footer")
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil, diskInvalid("missing commit footer")
 	}
@@ -293,7 +329,7 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return nil, err
 	}
 	var footer diskFooter
-	if len(value) > diskMaxFooterBytes || json.Unmarshal(value, &footer) != nil ||
+	if json.Unmarshal(value, &footer) != nil ||
 		footer.Layout != diskLayout || footer.Base != base || !sameDiskSource(footer.Source, source) ||
 		footer.Positions != config.positions || footer.Digest == ([32]byte{}) ||
 		(!footer.FirstDeadline.IsZero() && !footer.FirstDeadline.After(source.Watermark)) {
@@ -308,7 +344,13 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 				(field.Count == 0) != (field.Length == 0) {
 				return nil, diskInvalid("invalid corpus statistics")
 			}
-			value, err := snap.GetContext(ctx, diskKey(base, diskStatsRow, uint8(class), uint8(fieldID)))
+			value, err := snap.GetContextWithAdmission(ctx, diskKey(base, diskStatsRow, uint8(class), uint8(fieldID)), func(bytes int64) error {
+				// Even a noncanonical encoding of two uint64 varints fits.
+				if bytes < 2 || bytes > diskStatsRowMaxBytes {
+					return diskInvalid("statistics disagree with commit footer")
+				}
+				return nil
+			})
 			if errors.Is(err, tarp.ErrNotFound) {
 				return nil, diskInvalid("missing corpus statistics")
 			}
@@ -359,10 +401,6 @@ func (d *diskDecoder) bytes(limit int) []byte {
 }
 
 func (d *diskDecoder) success() bool { return !d.bad && len(d.data) == 0 }
-
-func encodeDiskDoc(doc diskDocValue) []byte {
-	return appendDiskDoc(nil, doc)
-}
 
 func diskDocSize(doc diskDocValue) int {
 	size := diskNumberSize(uint64(len(doc.key))) + len(doc.key) +
@@ -434,10 +472,6 @@ func decodeDiskDoc(value []byte) (diskDocValue, []byte, error) {
 		return diskDocValue{}, nil, diskInvalid("malformed document row")
 	}
 	return doc, key, nil
-}
-
-func encodeDiskTerm(term diskTermValue) []byte {
-	return appendDiskTerm(nil, term)
 }
 
 func appendDiskTerm(buf []byte, term diskTermValue) []byte {

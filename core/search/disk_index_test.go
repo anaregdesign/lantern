@@ -1,6 +1,8 @@
 package search
 
 import (
+	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -32,6 +34,80 @@ func TestDiskSearchConfigLimits(t *testing.T) {
 				t.Fatalf("disk limits = %+v, want %+v; RAM limits = %+v, want %+v", disk.limits, test.disk, ram.limits, test.input)
 			}
 		})
+	}
+}
+
+func TestOpenDiskIndexAdmitsOnlyFooterAndStats(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	const base = uint64(1)
+	if err := BuildDiskBase(ctx, db, base, source, diskTestDocuments(nil), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	footerKey := diskKey(base, diskFooterRow)
+	footer, err := db.GetContext(ctx, footerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	footer = append(footer, bytes.Repeat([]byte{' '}, diskMaxFooterBytes-len(footer))...)
+	statsKey := diskKey(base, diskStatsRow, uint8(0), uint8(0))
+	write := func(key, value []byte) {
+		t.Helper()
+		if err := db.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := func() uint64 {
+		cache := db.Stats().ValueCache
+		return cache.Hits + cache.Misses
+	}
+	for _, tc := range []struct {
+		name        string
+		footer      []byte
+		stats       []byte
+		wantLookups uint64
+	}{
+		{"oversized footer", append(bytes.Clone(footer), ' '), []byte{0, 0}, 0},
+		{"oversized stats", footer, make([]byte, 64<<10), 1},
+		{"short stats", footer, []byte{0}, 1},
+		{"malformed stats", footer, []byte{0, 0, 0}, 2},
+		{"missing stats", footer, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(footerKey, tc.footer)
+			if tc.stats == nil {
+				if err := db.Delete(statsKey); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				write(statsKey, tc.stats)
+			}
+			before := reads()
+			if _, err := OpenDiskIndex(ctx, db, base, source, analyzer, nil); !errors.Is(err, ErrDiskIndex) {
+				t.Fatalf("invalid open classified as %v", err)
+			}
+			if lookups := reads() - before; lookups != tc.wantLookups {
+				t.Fatalf("value lookups=%d, want %d", lookups, tc.wantLookups)
+			}
+		})
+	}
+
+	// Each zero can still use the full ten-byte uint64 varint. Open has
+	// never certified document rows or required a canonical encoding.
+	zero := append(bytes.Repeat([]byte{0x80}, 9), 0)
+	write(statsKey, append(bytes.Clone(zero), zero...))
+	write(diskKey(base, diskDocIDRow, uint64(1)), []byte("not a document row"))
+	if index, err := OpenDiskIndex(ctx, db, base, source, analyzer, nil); err != nil || !bytes.Equal(index.seal, footer) {
+		t.Fatalf("compatible footer/stats did not open: %v", err)
 	}
 }
 
