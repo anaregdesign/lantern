@@ -496,6 +496,8 @@ impl GoServer {
             env::var_os("LANTERN_RUST_TEST_SERVER").ok_or("production Server binary required")?;
         let fixture = env::var_os("LANTERN_RUST_TEST_AUTH_FIXTURE")
             .ok_or("native authfixture binary required")?;
+        let provisioner = env::var_os("LANTERN_NATIVE_FIXTURE_AUTHORITY_PROVISIONER")
+            .ok_or("prebuilt same-source native authority provisioner required")?;
         let files = tempfile::tempdir()?;
         let credentials = files.path().join("credentials.json");
         write_private_fixture(
@@ -525,6 +527,8 @@ impl GoServer {
             .arg(&override_file)
             .arg("-serve")
             .arg(server)
+            .arg("-authority-provisioner")
+            .arg(provisioner)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(diagnostics));
