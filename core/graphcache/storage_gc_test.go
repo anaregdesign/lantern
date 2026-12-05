@@ -2503,7 +2503,7 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 			if keepsLegacy {
 				wantRetired = 2
 			}
-			if tc.revisionDrift || tc.headerDrift || tc.rotateLarge {
+			if tc.revisionDrift || tc.headerDrift || tc.writerRevisionDrift || tc.writerEarlier || tc.rotateLarge {
 				wantDeferred++
 			}
 			if retired != wantRetired || stats.DeferredStructuralEdges != wantDeferred || !tc.growWriter && probeTurns < 2 || tc.writerRevisionDrift && !grew {
@@ -2556,8 +2556,18 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if skipped, wrapped := sweep(), sweep(); skipped != 0 || wrapped != 1 {
-					t.Fatalf("rotation did not wrap from a removed anchor: %d/%d retirements", skipped, wrapped)
+				if skipped, blocked := sweep(), sweep(); skipped != 0 || blocked != 0 {
+					t.Fatalf("occupied debt slot admitted another retirement: %d/%d retirements", skipped, blocked)
+				}
+				if err := db.Reclaim(ctx); err != nil {
+					t.Fatal(err)
+				}
+				retired := sweep()
+				if retired == 0 {
+					retired += sweep()
+				}
+				if retired != 1 {
+					t.Fatalf("rotation did not resume after the old debt was drained: %d retirements", retired)
 				}
 				if err := db.WithReadView(func(view *graphstore.ReadView) error {
 					return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, legacy)

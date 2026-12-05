@@ -162,7 +162,7 @@ func TestEdgeSourceRetirementRejectsInconsistentProjection(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+			if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
 				switch tc.name {
 				case "missing marker":
 					return nil
@@ -180,13 +180,25 @@ func TestEdgeSourceRetirementRejectsInconsistentProjection(t *testing.T) {
 				case "extra canonical row":
 					return rows.PutSource(w, gen, key, SourceID{}, Source{})
 				case "malformed ordered key":
-					prefix, err := rows.edgeKey(gen, rowcodec.SourceOrderFamily, key)
+					selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+					if err != nil {
+						return err
+					}
+					prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
 					if err != nil {
 						return err
 					}
 					w.Put(append(prefix, 0), nil)
 				case "malformed canonical value":
-					key, err := rows.sourceKey(gen, rowcodec.SourceFamily, key, id)
+					selected, err := rows.edgeSourceScopeOnCut(ctx, snap, gen, key)
+					if err != nil {
+						return err
+					}
+					tuple, err := scopedSourceTuple(selected.pair, selected.header.incarnation, id)
+					if err != nil {
+						return err
+					}
+					key, err := tuple.PrimaryKey()
 					if err != nil {
 						return err
 					}
