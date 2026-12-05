@@ -211,6 +211,9 @@ func (r *Rows[K, V]) compareWithGraphSourceAppendBudget(
 
 // ReplaceSource co-stages a canonical Source and its ordering key. Before
 // describes this identity on the read cut. A nil value means absence.
+// On the active cut the caller must publish or retire the Edge header, or
+// touch its Source revision in the same transaction. StageEdgeSources owns
+// both the Source edits and the header when they can be prepared together.
 func (r *Rows[K, V]) ReplaceSource(b Writer, gen uint64, key EdgeKey[K], id SourceID, before, after *Source) error {
 	tuple, err := r.sourceTupleForWriter(b, gen, key, id)
 	if err != nil {

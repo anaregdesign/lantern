@@ -2414,8 +2414,11 @@ func TestOnlineStructuralRetirementDefersLargeIdentifiedBuckets(t *testing.T) {
 			grew := false
 			changeLegacySource := func() error {
 				return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-					return rows.ReplaceSource(w, gen, legacy, graphstore.SourceID{Ordinal: 1},
-						&graphstore.Source{Weight: 1}, &graphstore.Source{Weight: 3})
+					header := graphstore.Edge{LastOrdinal: largeCount + 1}
+					return rows.StageEdgeSources(ctx, w, legacy, nil, &header, func(edits *graphstore.EdgeSourceEdits) error {
+						return edits.Replace(graphstore.SourceID{Ordinal: 1},
+							&graphstore.Source{Weight: 1}, &graphstore.Source{Weight: 3})
+					})
 				})
 			}
 			maintenance := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
