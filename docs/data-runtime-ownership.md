@@ -135,6 +135,14 @@ retirement. It does not acquire a second repair owner. The Append can repair
 before or after the Delete's next successful attempt, with its Original
 unchanged in either order.
 
+A GraphOnly Contribution Delete can also stage a floor-only edit when exact
+applied Vertex Puts are the only pending effects touching its endpoints.
+Admission proves the accepted pairs absent from both the selected Edge and
+Source indexes and the applied topology. The writer rechecks physical absence
+before selecting the floors, Origin and Relay without writing endpoint rows.
+A definite refusal leaves the earlier Vertex Originals unchanged. Present
+buckets and unproved overlaps do not use this absence-only path.
+
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
 every touching owner and borrows its incidence on the admitted cut. It keeps

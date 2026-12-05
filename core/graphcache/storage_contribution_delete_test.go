@@ -534,6 +534,15 @@ func checkStoredContributionDeleteStagesOnlyTargetedRows(t *testing.T, unproject
 			t.Fatal("fixture did not omit the checked headers and floors")
 		}
 		witness := c.AppliedTombstoneWitnesses()
+		absent := EdgeContributionKey[string]{Tail: pair.Tail, Head: "absent", ContribID: missing.ContribID}
+		tx, err := c.TryPrepareStoredContributionDeleteOnAbsentEdges(ctx, []EdgeContributionKey[string]{absent, missing}, stamp(4), deadline.Add(time.Hour), !replicated)
+		if tx != nil {
+			tx.Abort()
+			t.Fatal("absence-only stage admitted a mixed batch with a selected Edge")
+		}
+		if err != nil || c.StorageError() != nil || c.AppliedTombstoneWitnesses() != witness {
+			t.Fatalf("absence-only stage changed the cut while declining: %v", err)
+		}
 		result, write, err := c.ApplyContributionDeletesCapturingRows([]EdgeContributionKey[string]{requested}, stamp(4), deadline.Add(time.Hour), true)
 		if result != nil || write != nil || !errors.Is(err, ErrStoredContributionDeletePreimage) ||
 			c.StorageError() != nil || c.AppliedTombstoneWitnesses() != witness || len(c.storage.pendingContributionDeletes) != 0 {

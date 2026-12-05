@@ -17,6 +17,9 @@ func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Contex
 	if c.storage == nil {
 		return errors.New("graphcache: stored contribution Delete requires a storage binding")
 	}
+	if s.absentEdges && !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return errStoredEdgeAddNeedsOwner
+	}
 	if err := c.StorageError(); err != nil {
 		return err
 	}
@@ -175,6 +178,14 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 				return err
 			}
 			preimage := c.appliedEdgeHeaderLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
+			if s.absentEdges {
+				if committed.present || preimage.kind != appliedEdgeUnprojected {
+					return errStoredEdgeAddNeedsOwner
+				}
+				if err := storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
+					return err
+				}
+			}
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
@@ -328,6 +339,13 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 		return err
 	}
 	generation := view.Generation
+	if s.absentEdges {
+		for key := range stored.edits {
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, generation, graphstore.EdgeKey[S](key)); err != nil {
+				return err
+			}
+		}
+	}
 	for _, plan := range s.base.plans {
 		if err := ctx.Err(); err != nil {
 			return err
