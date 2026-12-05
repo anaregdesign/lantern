@@ -202,7 +202,8 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	// Only a definite WAL refusal can transfer an admitted Add to repair.
 	var refused *mutationlog.DefiniteWALAbort
 	if disposition != publicationNotApplied || !errors.As(err, &refused) ||
-		errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) || diskSearchWriteRejection(err) != nil {
+		errors.Is(refused, graphcache.ErrProtectedEdgeAddEndpointChanged) ||
+		errors.Is(err, graphstore.ErrRowRunScratchBudget) || diskSearchWriteRejection(err) != nil {
 		return nil, nil, rpcErr
 	}
 	graphOnly := !s.runtime.ReceiptsEnabled()

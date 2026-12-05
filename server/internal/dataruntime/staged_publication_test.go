@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"reflect"
 	"testing"
 	"testing/synctest"
@@ -18,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -1151,5 +1153,101 @@ func assertReceiptCommitFaultDiagnostics(t *testing.T, diagnostics *bytes.Buffer
 		if row[key] != value {
 			t.Errorf("receipt fault diagnostic %s = %v, want %v", key, row[key], value)
 		}
+	}
+}
+
+func TestStagedOrdinaryPublicationRefusesVolumeBeforeAcceptance(t *testing.T) {
+	for _, name := range []string{"Vertex Put", "Edge Add", "Edge Put"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+			db, executor := rt.GraphStore(), rt.Executor().WithTombstoneTTL(time.Hour)
+			public := executor.Public()
+			seed := &pb.Edge{Tail: "tail", Head: "head", Weight: 2}
+			if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: seed}); err != nil {
+				t.Fatal(err)
+			}
+
+			const capacity = 32 << 20
+			budget := scratch.NewVolumeBudget(capacity)
+			if err := db.SetVolumeBudget(budget); err != nil {
+				t.Fatal(err)
+			}
+			volume, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = volume.Close() }()
+			connection, err := volume.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			full, err := budget.ReserveConnection(ctx, connection, capacity, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.Release()
+
+			write := func() error {
+				switch name {
+				case "Vertex Put":
+					_, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "new", Value: &pb.Vertex_String_{String_: "value"}}})
+					return err
+				case "Edge Add":
+					id := graphcache.ContribID{1}
+					_, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
+						Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:],
+					})
+					return err
+				default:
+					_, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}})
+					return err
+				}
+			}
+			revision, origin, entries := db.CommittedRevision(), requireCommittedOriginSequence(t, executor, rt.NodeID()), rt.log.Len()
+			undo := forceGraphRowRunForTest(rt)
+			defer undo()
+			err = write()
+			if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+				t.Fatalf("staged publication under full volume = %v, want a definite volume refusal", err)
+			}
+			if db.CommittedRevision() != revision || requireCommittedOriginSequence(t, executor, rt.NodeID()) != origin ||
+				rt.log.Len() != entries || executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 ||
+				executor.receiptCommitFaulted {
+				t.Fatal("definite refusal left a durable effect or a pending Original")
+			}
+			if observed := budget.Observe(); observed.AccountedBytes != capacity || observed.Refusals != 1 {
+				t.Fatalf("shared volume after refusal = %+v", observed)
+			}
+			if current, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: seed.Tail, Head: seed.Head}); err != nil ||
+				current.GetEdge().GetWeight() != seed.Weight {
+				t.Fatalf("observed Edge after refusal = %v, %v", current, err)
+			}
+
+			full.Release()
+			if err := write(); err != nil {
+				t.Fatal(err)
+			}
+			if requireCommittedOriginSequence(t, executor, rt.NodeID()) != origin+1 || rt.log.Len() != entries+1 ||
+				budget.Observe().AccountedBytes != 0 || db.StorageObservation().GraphRowRunOpenFiles != 0 {
+				t.Fatal("retry did not settle exactly once and release its workspace")
+			}
+			switch name {
+			case "Vertex Put":
+				v, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "new"})
+				if err != nil || v.GetVertex().GetString_() != "value" {
+					t.Fatalf("Vertex after retry = %v, %v", v, err)
+				}
+			case "Edge Add", "Edge Put":
+				edge, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: seed.Tail, Head: seed.Head})
+				want := float32(3)
+				if name == "Edge Add" {
+					want += seed.Weight
+				}
+				if err != nil || edge.GetEdge().GetWeight() != want {
+					t.Fatalf("Edge after retry = %v, %v, want weight %v", edge, err, want)
+				}
+			}
+		})
 	}
 }

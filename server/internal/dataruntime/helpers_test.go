@@ -725,3 +725,26 @@ func holdProtectedAddConnectingFiniteTestVertex(t *testing.T, runtime *ServingRu
 	}
 	return second
 }
+
+// Missing service rows force ordinary-count fallback and a run flush.
+// The coalesced storage effect and original accepted graph envelope are unchanged.
+func forceGraphRowRunForTest(rt *ServingRuntime) func() {
+	stage := rt.tarp.stage
+	rt.tarp.stage = func(ctx context.Context, generation uint64, snap *tarp.Snapshot, out graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		if err := stage(ctx, generation, snap, out, keys, writer); err != nil {
+			return err
+		}
+		// Sequence zero with a suffix cannot be a retained relay entry.
+		missing := append(tarpEntryKey(generation, 0), 0)
+		for range tarp.MaxWriteBatchEntries {
+			out.Delete(missing)
+		}
+		missing = append(missing, make([]byte, 2048)...)
+		for i := range uint32(2200) {
+			binary.BigEndian.PutUint32(missing[len(missing)-4:], i)
+			out.Delete(missing)
+		}
+		return nil
+	}
+	return func() { rt.tarp.stage = stage }
+}

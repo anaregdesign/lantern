@@ -236,6 +236,10 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	}
 	err = db.commitStagedRows(ctx, snap, next, &plan)
 	if canReplaceStagedLimit(err) {
+		if plan.byteLease != nil && plan.byteLease.Volume != nil {
+			// Full-generation copy has a different publication footprint.
+			return errors.Join(ErrRowRunScratchBudget, err)
+		}
 		return db.replaceRows(ctx, snap, &plan, next)
 	}
 	return err
