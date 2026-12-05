@@ -306,6 +306,10 @@ scratch, live stream slots, the retained-history proof and delivered response
 bytes. Each certified member can hold two streams within the cohort limit.
 The responder proves continuity against a committed cut before emitting
 mutations in relay order.
+When the donor proof spills, it reserves the sort-run payload from the exact
+retained window and file allowance on the Graph filesystem. It releases that
+charge when the proof closes. Volume refusal returns `ResourceExhausted` so
+the peer can retry the same committed cursor.
 At the end of the captured relay suffix, a stream with at most one ahead
 Origin releases the upload file and member scratch reservation. It keeps a
 single admitted position when needed to suppress earlier live sequences and
