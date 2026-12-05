@@ -126,7 +126,7 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 	if len(encoded) > 8<<10 {
 		return errTarpSearchCut
 	}
-	prepare := func(gen, lineage uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	prepare := func(gen, lineage uint64, snapshot *tarp.Snapshot, batch graphstore.Writer) error {
 		if err := tarpSearchSelectorContextError(ctx); err != nil {
 			return err
 		}
@@ -158,7 +158,7 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 		}
 		return nil
 	}
-	return commit.run(ctx, func() error { return graph.UpdateWithLineage(prepare) })
+	return commit.run(ctx, func() error { return graph.UpdateServiceRowsWithLineage(ctx, prepare) })
 }
 
 // checkGraph compares the admitted lineage and selector on the same writer cut.
@@ -219,7 +219,7 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 			return err
 		}
 		done := false
-		prepare := func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		prepare := func(gen uint64, snapshot *tarp.Snapshot, batch graphstore.Writer) error {
 			selected, err := snapshot.GetContext(ctx, tarpServiceKey(gen, tarpSearchBase))
 			if err != nil {
 				return err
@@ -250,7 +250,7 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 			done = cut.first > activated.Source.Sequence
 			return ctx.Err()
 		}
-		err = reader.commitGraph.run(ctx, func() error { return graph.Update(prepare) })
+		err = reader.commitGraph.run(ctx, func() error { return graph.UpdateServiceRows(ctx, prepare) })
 		release()
 		if err != nil || done {
 			return err
@@ -270,7 +270,7 @@ func (s *Executor) reclaimSearchMaintenanceTurn(ctx context.Context) error {
 	if s.publicGraphFaultLocked() || s.snapshotInstallFaulted {
 		return nil
 	}
-	return r.tarp.db.Update(func(gen uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	return r.tarp.db.UpdateServiceRows(ctx, func(gen uint64, snapshot *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := readTarpSearchCut(ctx, snapshot, gen)
 		if errors.Is(err, tarp.ErrNotFound) {
 			return nil
@@ -294,7 +294,7 @@ func (s *Executor) reclaimSearchMaintenanceTurn(ctx context.Context) error {
 	})
 }
 
-func (c *tarpSearchCut) reclaim(ctx context.Context, snapshot *tarp.Snapshot, batch *tarp.WriteBatch, gen, first, through uint64) (uint64, error) {
+func (c *tarpSearchCut) reclaim(ctx context.Context, snapshot *tarp.Snapshot, batch graphstore.Writer, gen, first, through uint64) (uint64, error) {
 	next, removed, err := stageTarpSearchReclaim(ctx, snapshot, batch, gen, first, through, searchJournalMaxRows)
 	if err != nil {
 		return 0, err
@@ -309,7 +309,7 @@ func (c *tarpSearchCut) reclaim(ctx context.Context, snapshot *tarp.Snapshot, ba
 
 // stageTarpSearchReclaim validates and deletes complete sequences in order.
 // The requested interval contains only actual journal rows.
-func stageTarpSearchReclaim(ctx context.Context, snapshot *tarp.Snapshot, batch *tarp.WriteBatch, gen, first, through uint64, maxRows int) (uint64, tarpSearchJournalUsage, error) {
+func stageTarpSearchReclaim(ctx context.Context, snapshot *tarp.Snapshot, batch graphstore.Writer, gen, first, through uint64, maxRows int) (uint64, tarpSearchJournalUsage, error) {
 	lower := tarpSearchSequencePrefix(gen, first)
 	next := through + 1 // readTarpSearchCut rejects MaxUint64
 	upper := tarpSearchSequencePrefix(gen, next)

@@ -150,7 +150,7 @@ func (r *ServingRuntime) ClearDiskSearchSelection(ctx context.Context) error {
 	if r == nil || r.tarp == nil || r.tarp.searchRefresh != nil || r.closed.Load() {
 		return errTarpSearchCut
 	}
-	return r.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	return r.tarp.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		key := tarpServiceKey(gen, tarpSearchBase)
 		if _, err := snap.GetContext(ctx, key); err == nil {
 			batch.Delete(key)
@@ -176,7 +176,7 @@ func (r *ServingRuntime) ClearDiskSearchSelection(ctx context.Context) error {
 // Initialize an empty Search change stream when enabling Search on a Graph
 // that has no active Search source.
 func (r *tarpRelay) ensureTarpSearchSource(ctx context.Context) error {
-	return r.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	return r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := readTarpSearchCut(ctx, snap, gen)
 		if err == nil && !cut.disabled {
 			return nil

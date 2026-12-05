@@ -101,7 +101,7 @@ func (r *tarpRelay) selectStartupRelayRetention(ctx context.Context, log *mutati
 		return nil
 	}
 	tip, _ := log.LastSeq()
-	err := r.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	err := r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := r.readCut(snap, gen)
 		if err != nil {
 			return err
@@ -130,7 +130,7 @@ func (r *tarpRelay) reclaimRelayTurn(ctx context.Context) (more bool, err error)
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	err = r.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+	err = r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		cut, err := r.readCut(snap, gen)
 		if err != nil {
 			return err

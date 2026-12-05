@@ -377,16 +377,20 @@ func (db *DB) commit(next manifest, batch *tarp.WriteBatch) error {
 	return nil
 }
 
-// Update reads and prepares active service bookkeeping under the writer gate.
-// Queue generation-scoped service rows. Returning an error discards
-// every queued operation; a committed or unknown Apply failure remains an
-// inspectable *tarp.OpError. The callback must not retain its borrowed inputs.
-// Use UpdateRows for graph changes so this DB can maintain derived rows and
-// account for automatic key-ordered compaction.
+// Update allows an embedded caller to prepare a raw batch under the writer
+// gate. A raw commit invalidates the current Source proof. Serving code uses
+// UpdateServiceRows or UpdateRows to preserve GraphStore's row ownership.
 func (db *DB) Update(prepare func(generation uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error) error {
+	return db.updateBatch(context.Background(), prepare, true)
+}
+
+func (db *DB) updateBatch(ctx context.Context, prepare func(uint64, *tarp.Snapshot, *tarp.WriteBatch) error, raw bool) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	snap, err := db.raw.Snapshot()
@@ -396,6 +400,9 @@ func (db *DB) Update(prepare func(generation uint64, snapshot *tarp.Snapshot, ba
 	defer snap.Close()
 	var batch tarp.WriteBatch
 	if err := prepare(db.head.active, snap, &batch); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if batch.Len() == 0 {
@@ -408,31 +415,36 @@ func (db *DB) Update(prepare func(generation uint64, snapshot *tarp.Snapshot, ba
 	if err := db.commit(next, &batch); err != nil {
 		return err
 	}
-	// A raw batch has no observable operation stream, so it may have
-	// changed Sources without advancing an Edge's Source revision.
-	db.lastRawRevision.Store(next.revision)
+	if raw {
+		// A raw batch may change Sources without advancing their revision.
+		db.lastRawRevision.Store(next.revision)
+	}
 	return nil
 }
 
-// UpdateWithLineage lends the Graph image identity and service rows from the
-// writer's verified Snapshot. A selector retry can check both without taking
-// another pin. The callback borrows the same inputs as Update.
+// UpdateWithLineage lends the Graph image identity to a raw writer.
 func (db *DB) UpdateWithLineage(prepare func(generation, lineage uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error) error {
 	return db.Update(func(generation uint64, snapshot *tarp.Snapshot, batch *tarp.WriteBatch) error {
-		cut, err := readManifest(snapshot.Get)
-		if err != nil {
+		if err := db.checkWriterManifest(generation, snapshot); err != nil {
 			return err
 		}
-		if cut.node != db.node {
-			db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
-			return ErrInvalidManifest
-		}
-		if cut.active != generation {
-			return ErrGenerationChanged
-		}
-		// A whole-image publish owns the same writer gate when changing lineage.
 		return prepare(generation, db.lineage, snapshot, batch)
 	})
+}
+
+func (db *DB) checkWriterManifest(generation uint64, snapshot *tarp.Snapshot) error {
+	cut, err := readManifest(snapshot.Get)
+	if err != nil {
+		return err
+	}
+	if cut.node != db.node {
+		db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
+		return ErrInvalidManifest
+	}
+	if cut.active != generation {
+		return ErrGenerationChanged
+	}
+	return nil
 }
 
 // ReadView pins the manifest and rows from a single database snapshot.

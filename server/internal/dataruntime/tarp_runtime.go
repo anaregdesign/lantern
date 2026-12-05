@@ -261,7 +261,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				return tarpRelayStartup{}, fmt.Errorf("build initial Origin recovery image: %w", err)
 			}
 		}
-		if err = r.db.Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+		if err = r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 			for _, domain := range []byte{'G', 'S'} {
 				prefix := binary.BigEndian.AppendUint64([]byte{domain}, gen)
 				for _, e := range snap.KeysPrefix(ctx, prefix) {
