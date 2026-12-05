@@ -120,6 +120,7 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 			errors.New("scan vertex keys: cursor order does not match request order"))
 	}
 	capture, materialization := s.projectedPageRead(ctx)
+	defer func() { _ = materialization.settle(false) }()
 	keys, after, err := graphread.ScanVertexKeys(ctx, borrowVertexRead(capture), graphread.KeyPage{
 		Prefix: in.GetPrefix(), After: cursor.LastKey, Limit: int(limit), Reverse: order == scanOrderDesc,
 	})
@@ -133,6 +134,9 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 			return nil, err
 		}
 		resp.NextCursor = encodeKeysCursor(scanKeysCursor{LastKey: after, Order: order})
+	}
+	if err := materialization.settle(true); err != nil {
+		return nil, err
 	}
 	s.metrics.OnScan("ScanVertexKeys", len(keys), time.Since(start))
 	return resp, nil
@@ -783,6 +787,7 @@ func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.
 	}
 
 	capture, materialization := s.projectedPageRead(ctx)
+	defer func() { _ = materialization.settle(false) }()
 	edges, after, err := graphread.ScanEdges(ctx, borrowEdgeRead(capture), graphread.EdgePage{
 		TailPrefix: in.GetTailPrefix(),
 		HeadPrefix: in.GetHeadPrefix(),
@@ -798,6 +803,9 @@ func (s *Executor) ScanEdges(ctx context.Context, in *pb.ScanEdgesRequest) (*pb.
 			return nil, err
 		}
 		resp.NextCursor = encodeEdgesCursor(scanEdgesCursor{LastTail: after.Tail, LastHead: after.Head})
+	}
+	if err := materialization.settle(true); err != nil {
+		return nil, err
 	}
 	s.metrics.OnScan("ScanEdges", len(edges), time.Since(start))
 	return resp, nil

@@ -4,15 +4,23 @@ import (
 	"context"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 )
 
-// projectedPageMaterialization covers the detached response keys and the
-// objects that retain them through namespace mapping and HTTP encoding.
-// GraphStore still owns each borrowed row and the ordered fold workspace.
+// A Tail pivot may have an unreadable Head. A fixed allowance covers the
+// encoded key, tuple validation, and Tail prefix construction before the
+// iterator probes any physical key. Hidden Head widths cannot change it.
+const edgeTailPivotWork = uint64(6*tarpstorage.GraphMaxRecordBytes + vertexPositionBytes)
+
+// projectedPageMaterialization covers borrowed ordered keys, fold workspace
+// and the detached response kept through namespace mapping and HTTP encoding.
 type projectedPageMaterialization struct {
-	reserve  requestbudget.ResponseMaterialization
-	retained uint64
+	reserve     requestbudget.ResponseMaterialization
+	finish      func(uint64) error
+	retained    uint64
+	rawEdgeWork uint64
+	headWork    uint64
 }
 
 func (s *Executor) projectedPageRead(ctx context.Context) (func(context.Context, func(graphRead) error) error, *projectedPageMaterialization) {
@@ -21,6 +29,9 @@ func (s *Executor) projectedPageRead(ctx context.Context) (func(context.Context,
 		return s.withGraphRows, nil
 	}
 	page := &projectedPageMaterialization{reserve: reserve}
+	if workspace := requestbudget.ResponseWorkspaceFrom(ctx); workspace.Reserve != nil && workspace.Finish != nil {
+		page.reserve, page.finish = workspace.Reserve, workspace.Finish
+	}
 	return func(ctx context.Context, visit func(graphRead) error) error {
 		return s.withGraphRows(ctx, func(read graphRead) error {
 			if read.cut == nil {
@@ -29,18 +40,36 @@ func (s *Executor) projectedPageRead(ctx context.Context) (func(context.Context,
 			// A retry discards the previous page. The HTTP owner retains
 			// the largest reservation until the request finishes.
 			page.retained = vertexPositionBytes
+			page.headWork = 0
+			if page.finish != nil {
+				if err := page.reserve(page.retained); err != nil {
+					return err
+				}
+			}
 			read.projectedPage = page
 			return visit(read)
 		})
 	}, page
 }
 
-func (p *projectedPageMaterialization) retain(keyBytes int) error {
+func (p *projectedPageMaterialization) settle(keep bool) error {
+	if p == nil || p.finish == nil {
+		return nil
+	}
+	finish := p.finish
+	p.finish = nil
+	if keep {
+		return finish(p.retained)
+	}
+	return finish(0)
+}
+
+func (p *projectedPageMaterialization) retain(keyBytes int, scratch uint64) error {
 	if p == nil {
 		return nil
 	}
 	next := p.retained + vertexPositionBytes + 2*uint64(keyBytes)
-	if err := p.reserve(next); err != nil {
+	if err := p.reserve(next + scratch); err != nil {
 		return err
 	}
 	p.retained = next
@@ -54,10 +83,46 @@ func (p *projectedPageMaterialization) reserveVertexKeyWork(encodedBytes int) er
 	return p.reserve(p.retained + vertexPositionBytes + 4*uint64(encodedBytes))
 }
 
+func (p *projectedPageMaterialization) reserveEdgeKeys(scoped bool) error {
+	if p == nil {
+		return nil
+	}
+	p.rawEdgeWork = edgeTailPivotWork
+	if scoped {
+		// Range admission can leave pair filters and Vertex grants to the
+		// decoded pair check. Cover those Head candidates before any probe.
+		p.rawEdgeWork += edgeTailPivotWork
+	}
+	return p.reserve(p.retained + p.rawEdgeWork)
+}
+
+func (p *projectedPageMaterialization) reserveEdgeHeadWork(encodedBytes int) error {
+	p.headWork = vertexPositionBytes + 4*uint64(encodedBytes)
+	return p.reserve(p.retained + p.rawEdgeWork + p.headWork)
+}
+
+func (p *projectedPageMaterialization) reserveEdgeFoldWork(encodedBytes int) error {
+	// Canonical Source and endpoint reads reuse one row's workspace. Their
+	// encoded key and value can coexist with the seek keys and decoded pair.
+	return p.reserve(p.retained + p.rawEdgeWork + p.headWork + vertexPositionBytes + vertexFetchFactor*uint64(encodedBytes))
+}
+
+func (p *projectedPageMaterialization) retainEdge(keyBytes int) error {
+	if p == nil {
+		return nil
+	}
+	return p.retain(keyBytes, p.rawEdgeWork+p.headWork)
+}
+
 func (p *projectedPageMaterialization) reserveCursor(keyBytes int) error {
 	if p == nil || keyBytes == 0 {
 		return nil
 	}
 	// Budget escaped JSON, base64 and the mapped namespace envelope.
-	return p.reserve(p.retained + 64*(uint64(keyBytes)+32))
+	next := p.retained + 64*(uint64(keyBytes)+32)
+	if err := p.reserve(next); err != nil {
+		return err
+	}
+	p.retained = next
+	return nil
 }
