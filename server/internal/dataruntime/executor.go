@@ -557,49 +557,13 @@ func (s *Executor) sampleDeleteStamp() (hlc.Timestamp, time.Time, error) {
 	return ts, expiration, nil
 }
 
-// OriginStates copies the standalone Origin projection. In namespaced
-// serving callers use CommittedOriginStates, which can report a proof failure.
+// OriginStates copies the standalone Origin projection. Namespaced serving
+// uses scoped Origin reads and the counted Resume and Snapshot protocols.
 func (s *Executor) OriginStates() []OriginState {
 	if s.origins == nil || s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.requiresOriginRecovery() {
 		return nil
 	}
 	return s.origins.States()
-}
-
-// CommittedOriginStates reports the authenticated published frontier. During
-// a publication fault it uses the independent acknowledged image.
-func (s *Executor) CommittedOriginStates(ctx context.Context) ([]OriginState, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, graphReadError(err)
-	}
-	if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
-		return s.OriginStates(), nil
-	}
-	var states []OriginState
-	appendState := func(state OriginState) error { states = append(states, state); return nil }
-	s.replicationCutMu.RLock()
-	if s.publicGraphFaultLocked() {
-		relay := s.runtime.tarp
-		owned, err := relay.recoveryOrigins.visit(ctx, relay.acknowledgedOrigins.Load(), appendState)
-		s.replicationCutMu.RUnlock()
-		if !owned {
-			return nil, originRecoveryReadError(errOriginRecoveryUnavailable)
-		}
-		if err != nil {
-			return nil, originRecoveryReadError(err)
-		}
-		return states, nil
-	}
-	cut, err := s.pinPublishedOrigins(ctx)
-	s.replicationCutMu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	defer cut.close()
-	if err := cut.visit(ctx, appendState); err != nil {
-		return nil, err
-	}
-	return states, nil
 }
 
 // SubscribeResumeCursor captures the committed vector for in-process callers

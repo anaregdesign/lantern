@@ -25,6 +25,17 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func requireTarpPeerOriginFrontier(t *testing.T, runtime *ServingRuntime) []*pb.OriginState {
+	t.Helper()
+	status, err := runtime.Replication().PeerStatus(t.Context(), &pb.PeerStatusRequest{
+		NamespaceFormat: runtime.DataNamespaceFormat(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status.GetOrigins()
+}
+
 func openCertifiedReceiptGraph(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
 	t.Helper()
 	ctx := t.Context()

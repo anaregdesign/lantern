@@ -17,6 +17,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -298,7 +299,24 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 				}
 				finish(false)
 			}
-			beforeGraph, beforeOrigins := graphs[1].SnapshotReplication(), requireOriginStates(t, fixture.primary[1])
+			beforeGraph := graphs[1].SnapshotReplication()
+			beforeResume := requireOriginResumeCursor(t, fixture.primary[1])
+			// The selected state digest includes the durable Origin rows
+			// and their HLCs even while public graph reads are fenced.
+			selectedDigest := func() [32]byte {
+				t.Helper()
+				view, err := fixture.data[1].GraphStore().Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer view.Close()
+				digest, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return digest
+			}
+			beforeDigest := selectedDigest()
 			beforeSeq, beforeHasSeq := fixture.lastSeq(1)
 			apply := &snapshotStageGateApply{LanternService: fixture.primary[1]}
 			graph := &snapshotStageGateGraph{GraphCache: graphs[1]}
@@ -432,9 +450,15 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 			if afterSeq, afterHasSeq := fixture.lastSeq(1); afterSeq != beforeSeq || afterHasSeq != beforeHasSeq {
 				t.Fatal("rejected install changed publication log")
 			}
+			if got := requireOriginResumeCursor(t, fixture.primary[1]); !reflect.DeepEqual(beforeResume, got) {
+				t.Fatalf("rejected install changed the acknowledged origin cutoffs: got %+v, want %+v", got, beforeResume)
+			}
+			if selectedDigest() != beforeDigest {
+				t.Fatal("rejected install changed the selected durable state")
+			}
 			if !tc.expireFinish {
-				if !reflect.DeepEqual(beforeGraph, graphs[1].SnapshotReplication()) || !reflect.DeepEqual(beforeOrigins, requireOriginStates(t, fixture.primary[1])) {
-					t.Fatal("pre-publication rejection changed graph or origin watermarks")
+				if !reflect.DeepEqual(beforeGraph, graphs[1].SnapshotReplication()) {
+					t.Fatal("pre-publication rejection changed the graph")
 				}
 			} else {
 				// Graph replay completed and submitted the cutoffs while the
@@ -442,9 +466,6 @@ func TestSnapshotStageNativeAdmissionAndCancellation(t *testing.T) {
 				// and the last committed origin vector visible for recovery.
 				if len(graphs[1].SnapshotReplication().Graph.Vertices) != 9 {
 					t.Fatal("finish guard case did not reach complete graph replay")
-				}
-				if got := requireOriginStates(t, fixture.primary[1]); !reflect.DeepEqual(beforeOrigins, got) {
-					t.Fatalf("rejected finish published the staged origin cutoffs: got %+v, want %+v", got, beforeOrigins)
 				}
 				for sequence := range 8 {
 					key := fmt.Sprintf("data:stage-source-%d", sequence)
