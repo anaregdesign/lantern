@@ -124,6 +124,15 @@ Edge and endpoint plans to original-owner repair. A changed preimage discards
 the plan, and a failure after selection fences serving until recovery. An
 older peer Put can advance Origin and Relay with no Edge writes.
 
+An eligible singleton Reset or terminal Delete of a large settled Edge
+proves complete masking and exact Source coverage on its admitted pin. The
+writer selects a retirement descriptor for the old incarnation and selects
+any replacement Source on a new incarnation in the same transaction. The
+foreground writer does bounded work. The admission proof still streams the
+old bucket. Mixed survivors, multi-Edge plans and a busy retirement slot use
+the existing streaming writer. The reclamation worker wakes on committed
+debt and when the database reopens with pending debt.
+
 Eligible peer Put and local or peer exact Delete can use that same writer
 while an earlier Edge Add awaits WAL repair. The reset borrows its committed
 predecessor and keeps the Add's original Source owner. An aborted stage leaves
