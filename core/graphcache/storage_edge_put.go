@@ -31,8 +31,9 @@ func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 }
 
 // BeginStoredDisjointEdgePuts requires every target to be unprojected or
-// have a proved absence on the selected cut. The caller excludes pending
-// Originals from the requested endpoints while holding publication.
+// have a proved absence on the selected cut. The caller proves pending
+// Originals leave those Edges, endpoint rows and required incidence unchanged
+// while holding publication.
 func (c *GraphCache[S, T]) BeginStoredDisjointEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
 ) (*EdgeResetTransaction[S, T], error) {

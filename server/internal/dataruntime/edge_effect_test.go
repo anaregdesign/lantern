@@ -6819,7 +6819,7 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 	for _, tc := range []struct {
 		name                                                                 string
 		peerPut, protected, repairOwnerFirst, changedPayload, sharedEndpoint bool
-		expired, newHeader, reply, zeroDegree                                bool
+		expired, newHeader, reply, zeroDegree, terminal                      bool
 	}{
 		{name: "local Put retries first"},
 		{name: "peer Put retries first", peerPut: true},
@@ -6840,6 +6840,10 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 		{name: "ordinary local shared endpoint reply", sharedEndpoint: true, reply: true},
 		{name: "ordinary peer Put before pending new header", peerPut: true, sharedEndpoint: true, newHeader: true},
 		{name: "pending new header before ordinary peer Put", peerPut: true, sharedEndpoint: true, newHeader: true, repairOwnerFirst: true},
+		{name: "protected peer Put before pending new header", peerPut: true, protected: true, sharedEndpoint: true, newHeader: true},
+		{name: "pending new header before protected peer Put", peerPut: true, protected: true, sharedEndpoint: true, newHeader: true, repairOwnerFirst: true},
+		{name: "protected terminal Put before pending new header", peerPut: true, protected: true, sharedEndpoint: true, newHeader: true, terminal: true},
+		{name: "pending new header before protected terminal Put", peerPut: true, protected: true, sharedEndpoint: true, newHeader: true, terminal: true, repairOwnerFirst: true},
 		{name: "ordinary local Put before pending new header", sharedEndpoint: true, newHeader: true},
 		{name: "pending new header before ordinary local Put", sharedEndpoint: true, newHeader: true, repairOwnerFirst: true},
 		{name: "ordinary peer revival before pending new header", peerPut: true, sharedEndpoint: true, newHeader: true, expired: true},
@@ -6879,6 +6883,9 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				}
 			}
 			put := graphstore.EdgeKey[string]{Tail: incident.Tail, Head: "data:fresh"}
+			if tc.terminal {
+				put = incident
+			}
 			stamp := runtime.clock.Now().WallNs + 1
 			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject original publication")}
 			if owner == nil {
@@ -6894,7 +6901,8 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 					t.Fatalf("reject protected Add publication = %v", err)
 				}
 			}
-			if executor.provedPeerGraphOwner(origin) == nil || requireCommittedOriginSequence(t, executor, origin) != 0 {
+			originalAdd := executor.provedPeerGraphOwner(origin)
+			if originalAdd == nil || requireCommittedOriginSequence(t, executor, origin) != 0 {
 				t.Fatal("protected Add did not retain its original WAL owner")
 			}
 			if tc.sharedEndpoint {
@@ -6904,7 +6912,7 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 					endpoints := map[string]struct{}{put.Tail: {}, put.Head: {}}
 					candidate := []graphcache.EdgeItem[string]{{Tail: put.Tail, Head: put.Head, NoEndpointCreation: tc.protected}}
 					borrowed, admitted := executor.stageEdgeWriteSharedEndpointOwnersLocked(candidate, endpoints)
-					if executor.canStageDisjointEdgeEndpointsLocked(endpoints) || !admitted || (len(borrowed) != 0) != tc.newHeader {
+					if executor.canStageDisjointEdgeEndpointsLocked(endpoints) || !admitted || (len(borrowed) != 0) != (tc.newHeader && !tc.protected) {
 						t.Fatal("shared endpoint scope did not match the original Add's physical incidence")
 					}
 					if _, admitted := executor.stageEdgeWriteSharedEndpointOwnersLocked([]graphcache.EdgeItem[string]{{
@@ -6946,7 +6954,10 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			if tc.expired {
 				time.Sleep(time.Minute)
 			}
-			write := &pb.Edge{Tail: vertex.Key, Head: "fresh", Weight: 7, Expiration: timestamppb.New(time.Now().Add(10 * time.Minute))}
+			write := &pb.Edge{Tail: vertex.Key, Head: strings.TrimPrefix(put.Head, keyspace.DataPrefix), Weight: 7, Expiration: timestamppb.New(time.Now().Add(10 * time.Minute))}
+			if tc.terminal {
+				write.Expiration = timestamppb.New(time.Now().Add(-time.Minute))
+			}
 			local := executor.LocalSeq(runtime.NodeID())
 			if !tc.peerPut && tc.sharedEndpoint {
 				limits := executor.capacityLimits()
@@ -6983,16 +6994,22 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				if tc.peerPut {
 					return executor.ApplyMutation(ctx, mutation)
 				}
-				_, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: write})
+				out, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: write})
+				if err == nil && out.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || err != nil && out != nil {
+					t.Fatalf("local Put did not return a single definitive outcome: %v/%v", out, err)
+				}
 				return err
 			}
+			wantStage := !tc.newHeader || tc.protected
+			resident := runtime.graph.ResidentEdgeCount()
+			tip, _ := runtime.log.LastSeq()
 			stage := runtime.tarp.stage
 			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
 				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
 			) error {
 				_, staged := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
-				if (tc.sharedEndpoint && (writer != nil || !keys.EdgeRemovals.HasWriteScope())) ||
-					(!tc.sharedEndpoint && !staged) || keys.SkipImplicitVertices != tc.protected ||
+				if staged != wantStage || (!wantStage && (writer != nil || !keys.EdgeRemovals.HasWriteScope())) ||
+					keys.SkipImplicitVertices != tc.protected ||
 					!slices.Equal(keys.Edges, []graphcache.EdgeKey[string]{graphcache.EdgeKey[string](put)}) {
 					t.Fatalf("unexpected Put writer = %T/%v", writer, keys.Edges)
 				}
@@ -7004,25 +7021,29 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			err = apply()
 			runtime.tarp.stage = stage
 			faults := 1
-			if tc.sharedEndpoint {
+			if !wantStage {
 				faults++
 			}
 			if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != prior.Revision || executor.publicationFaultCount != faults {
 				t.Fatalf("refused Put changed the selected cut or fault custody: %v", err)
 			}
+			if last, _ := runtime.log.LastSeq(); last != tip || executor.provedPeerGraphOwner(origin) != originalAdd ||
+				wantStage && runtime.graph.ResidentEdgeCount() != resident {
+				t.Fatal("refusal changed the prior Original, relay tip or projection")
+			}
 			original := executor.pendingLocalMutation
 			if tc.peerPut {
 				original = executor.provedPeerGraphOwner(putOrigin)
 			}
-			if (original != nil) != tc.sharedEndpoint || original != nil && !original.applied ||
+			if (original == nil) != wantStage || original != nil && !original.applied ||
 				requireCommittedOriginSequence(t, executor, origin) != 0 {
 				t.Fatal("refused Put has the wrong applied-owner evidence")
 			}
-			if !tc.sharedEndpoint && tc.peerPut {
+			if wantStage && tc.peerPut {
 				pending := executor.pendingMutations[putOrigin][1]
 				if pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
 					pending.originProof != nil || !proto.Equal(pending.mutation, mutation) {
-					t.Fatalf("refused disjoint Put changed its queued peer delivery: %+v", pending)
+					t.Fatalf("refused staged Put changed its queued peer delivery: %+v", pending)
 				}
 			}
 			wantValue := before.Value
@@ -7106,6 +7127,11 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 			if _, found, err := rows.GetSource(prior.Snapshot, prior.Generation, queued, graphstore.SourceID{ContribID: queuedID}); err != nil || found {
 				t.Fatalf("old pin acquired the original Add Source = %t/%v", found, err)
 			}
+			if tc.terminal {
+				if source, found, err := rows.GetSource(prior.Snapshot, prior.Generation, incident, incidentID); err != nil || !found || !source.Equal(graphstore.Source{HLC: incidentStamp, Weight: 3}) {
+					t.Fatalf("old pin lost the Source retired by the terminal Put = %+v/%t/%v", source, found, err)
+				}
+			}
 			if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				got, present, err := rows.GetVertex(view.Snapshot, view.Generation, incident.Tail)
 				wantExpiry := before.Expiration
@@ -7115,8 +7141,8 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				if err != nil || !present || got.HLC != before.HLC || !got.Expiration.Equal(wantExpiry) || !proto.Equal(got.Value, wantValue) {
 					t.Fatalf("independent finite Vertex = %+v/%t/%v", got, present, err)
 				}
-				if _, present, err := rows.GetVertex(view.Snapshot, view.Generation, put.Head); err != nil || present == tc.protected {
-					t.Fatalf("target Vertex presence = %t/%v, protected %t", present, err, tc.protected)
+				if _, present, err := rows.GetVertex(view.Snapshot, view.Generation, put.Head); err != nil || present != (!tc.protected || tc.terminal) {
+					t.Fatalf("target Vertex presence = %t/%v, protected %t, terminal %t", present, err, tc.protected, tc.terminal)
 				}
 				type sourceCheck struct {
 					key  graphstore.EdgeKey[string]
@@ -7125,9 +7151,19 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 				}
 				checks := []sourceCheck{
 					{queued, graphstore.SourceID{ContribID: queuedID}, graphstore.Source{HLC: hlcFromProto(owner.Hlc), Weight: queuedWeight}},
-					{put, graphstore.SourceID{}, graphstore.Source{HLC: acceptedStamp, Weight: 7, Expiration: write.Expiration.AsTime()}},
 				}
-				if !tc.zeroDegree {
+				if tc.terminal {
+					if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, put); err != nil {
+						t.Fatal(err)
+					}
+					floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), put)
+					if err != nil || floors.Barrier != acceptedStamp || floors.Tombstone != (graphstore.Floor{}) {
+						t.Fatalf("terminal Put lost its D3 or installed D4: %+v/%v", floors, err)
+					}
+				} else {
+					checks = append(checks, sourceCheck{put, graphstore.SourceID{}, graphstore.Source{HLC: acceptedStamp, Weight: 7, Expiration: write.Expiration.AsTime()}})
+				}
+				if !tc.zeroDegree && !tc.terminal {
 					checks = append(checks, sourceCheck{incident, incidentID, graphstore.Source{HLC: incidentStamp, Weight: 3}})
 				}
 				for _, check := range checks {

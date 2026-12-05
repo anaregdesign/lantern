@@ -147,6 +147,14 @@ and batches of only proved absences. A changed preimage also discards the plan,
 and a failure after selection fences serving until recovery. An older peer Put
 can advance Origin and Relay with no Edge writes.
 
+An Edge-disjoint GraphOnly Put can share endpoints with an applied protected
+Add when the Original preserves those Vertex rows. A protected Put verifies
+the rows without needing pending incidence. An implicit Put, including an
+elapsed endpoint revival, uses the staged writer only when required degree
+is already settled. A definite refusal leaves the earlier Original and the
+selected Graph unchanged. Implicit Puts that still require another owner's
+uncommitted incidence retain their existing applied-owner path.
+
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The
 writer selects a retirement descriptor for the old incarnation and selects

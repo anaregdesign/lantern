@@ -422,7 +422,17 @@ func (s *Executor) canStageDisjointEdgePutsLocked(graph *graphcache.GraphCache[s
 	if graph == nil || len(items) == 0 || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
 		return false
 	}
-	return s.canStageDisjointEdgeEndpointsLocked(edgeWriteEndpointSet(items))
+	endpoints := edgeWriteEndpointSet(items)
+	if s.canStageDisjointEdgeEndpointsLocked(endpoints) {
+		return true
+	}
+	if s.runtime.namespaceFormat != keyspace.Version {
+		return false
+	}
+	// A protected Put only observes Vertex rows. An implicit Put also needs
+	// settled degree, so a shared uncommitted header still needs its owner.
+	owners, proved := s.stageEdgeWriteSharedEndpointOwnersLocked(items, endpoints)
+	return proved && len(owners) == 0
 }
 
 func edgeWriteEndpointSet(items []graphcache.EdgeItem[string]) map[string]struct{} {
