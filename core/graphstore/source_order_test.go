@@ -348,7 +348,7 @@ func TestEdgeSourcesReclaimableRejectsUnindexedPrimaryAfterBoundedProbe(t *testi
 	}
 	before := db.CommittedRevision()
 	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
-		reclaim, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, w)
+		reclaim, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, now, w, nil)
 		if err != nil || reclaim || !deferred {
 			t.Fatalf("bounded retirement = %t/%t/%v, want deferred", reclaim, deferred, err)
 		}
@@ -384,6 +384,7 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Unix(100, 0)
+	const orphanedLocalOrder = "orphaned local order"
 	cases := []struct {
 		head                string
 		count               int
@@ -399,7 +400,7 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 		{head: "primary missing from order", count: 2, missingOrder: true},
 		{head: "local ordinal", count: 2, lastOrdinal: 1, localLast: true, reclaim: true},
 		{head: "local primary missing from order", count: 2, lastOrdinal: 1, localLast: true, missingOrder: true},
-		{head: "orphaned local order", count: 2, lastOrdinal: 1, localLast: true, breakLast: true},
+		{head: orphanedLocalOrder, count: 2, lastOrdinal: 1, localLast: true, breakLast: true},
 	}
 	idFor := func(i int, local bool) SourceID {
 		if local {
@@ -464,11 +465,11 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 			key := EdgeKey[string]{Tail: "tail", Head: tc.head}
 			before := db.CommittedRevision()
 			err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
-				if local, err := rows.HasLocalEdgeSources(ctx, snap, gen, key); err != nil || local != (tc.localLast && !tc.breakLast) {
+				if local, err := rows.HasLocalEdgeSources(ctx, snap, gen, key, nil); err != nil || local != (tc.localLast && !tc.breakLast) {
 					return fmt.Errorf("local Source prefix = %t/%v, want %t", local, err, tc.localLast && !tc.breakLast)
 				}
 				edge := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: tc.lastOrdinal}}
-				reclaim, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, edge, now, w)
+				reclaim, deferred, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, edge, now, w, nil)
 				if err == nil && (reclaim != tc.reclaim || deferred != tc.deferred) {
 					return fmt.Errorf("retirement = %t/%t, want %t/%t", reclaim, deferred, tc.reclaim, tc.deferred)
 				}
@@ -483,6 +484,45 @@ func TestBoundedEdgeSourceRetirementChecksOnlyAdmittedRows(t *testing.T) {
 			}
 		})
 	}
+	t.Run("turn refusal precedes canonical lookup", func(t *testing.T) {
+		entry := EdgeEntry[string]{Key: EdgeKey[string]{Tail: "tail", Head: orphanedLocalOrder}, Edge: Edge{LastOrdinal: 1}}
+		if err := db.WithReadView(func(view *ReadView) error {
+			snap, gen := view.Snapshot, view.Generation
+			selected, err := rows.SelectedEdgeSources(ctx, view, entry.Key)
+			if err != nil {
+				return err
+			}
+			header, err := rows.edgeKey(gen, rowcodec.EdgeFamily, entry.Key)
+			if err != nil {
+				return err
+			}
+			prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
+			if err != nil {
+				return err
+			}
+			// Leave room for setup, one pair and the next order key, but
+			// not its canonical key and DATA. That primary is missing.
+			remaining := len(header) + scopedEdgeValueBytes + 2*(len(prefix)+1) +
+				sourceRetirementPairBytes(len(prefix)) + len(prefix) + sourceRetirementOrderSuffix
+			pause := errors.New("discovery turn full")
+			admit := func(width int) error {
+				if width > remaining {
+					return pause
+				}
+				remaining -= width
+				return nil
+			}
+			if reclaim, deferred, err := rows.CheckBoundedDanglingEdgeSourceRetirement(ctx, snap, gen, entry, now, nil, admit); !errors.Is(err, pause) || reclaim || deferred {
+				t.Fatalf("turn refusal = %t/%t/%v, want an unclassified Edge", reclaim, deferred, err)
+			}
+			if _, _, err := rows.CheckBoundedDanglingEdgeSourceRetirement(ctx, snap, gen, entry, now, nil, nil); !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("admitted fold did not detect the missing primary: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestSummarizeEdgeSourcesOmitsOnlyRequestedRows(t *testing.T) {

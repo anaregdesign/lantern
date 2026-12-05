@@ -84,9 +84,21 @@ func readScopedEdgeSourceHeader(ctx context.Context, snap *tarp.Snapshot, key []
 // edgeSourceScopeOnCut accepts both shapes while the isolated format cutover
 // is assembled. The legacy shape is removed when all writers are scoped.
 func (r *Rows[K, V]) edgeSourceScopeOnCut(ctx context.Context, snap *tarp.Snapshot, generation uint64, key EdgeKey[K]) (EdgeSourceSelection, error) {
+	return r.edgeSourceProbeScopeOnCut(ctx, snap, generation, key, nil)
+}
+
+func (r *Rows[K, V]) edgeSourceProbeScopeOnCut(ctx context.Context, snap *tarp.Snapshot, generation uint64, key EdgeKey[K], admit func(int) error) (EdgeSourceSelection, error) {
 	pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
 	if err != nil {
 		return EdgeSourceSelection{}, err
+	}
+	if admit != nil {
+		width := rowcodec.EdgeKeyBytes(pair)
+		// The header lookup and both seek bounds, including the scoped
+		// incarnation and optional local-ordinal prefix byte.
+		if err := admit(width + scopedEdgeValueBytes + 2*(width+8+1)); err != nil {
+			return EdgeSourceSelection{}, err
+		}
 	}
 	physical, err := rowcodec.EncodeEdgeKey(pair)
 	if err != nil {

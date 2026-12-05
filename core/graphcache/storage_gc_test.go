@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -2123,6 +2124,120 @@ func TestOnlineStructuralExpiryAdmitsHeadersBeforeDecoding(t *testing.T) {
 		t.Fatalf("resumed header turn = %d/%d/%t/%v stats=%+v, next key decoded %d times",
 			zero, dangling, more, err, stats, codec.laterDecodes)
 	}
+}
+
+func TestOnlineStructuralExpirySharesSourceWorkAcrossEdges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		codec := new(expiryRetryKeyCodec)
+		rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Both headers and the two seek setups fit with the first Source
+		// pair. Reading the second ordered key and primary crosses 1 MiB.
+		suffix := strings.Repeat("\x00", 45<<10)
+		first := graphstore.EdgeKey[string]{Tail: "tail", Head: "a" + suffix}
+		later := graphstore.EdgeKey[string]{Tail: "tail", Head: "b" + suffix}
+		stamp := hlc.Timestamp{WallNs: 4}
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			for _, key := range []string{first.Tail, first.Head, later.Head} {
+				if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{}); err != nil {
+					return err
+				}
+			}
+			return errors.Join(
+				putTestResetEdge(rows, w, gen, first, graphstore.Edge{}, graphstore.Source{Weight: 1}),
+				putTestResetEdge(rows, w, gen, later, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp}),
+				rows.MarkSourceOrder(w, gen),
+			)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		graph := NewGraphCacheWithStaging[string, string](time.Hour)
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			return graph.RestoreStorage(ctx, rows, view)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		old, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = old.Close() })
+		writes := 0
+		refuse := true
+		gate := storageMaintenance{ownsSettledGraph: true, run: func(apply func() error) error {
+			writes++
+			if refuse {
+				codec.encodeErr = &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+				defer func() { codec.encodeErr = nil }()
+			}
+			return apply()
+		}}
+		at, before := time.Now(), db.CommittedRevision()
+		floor := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: later.Tail, Head: later.Head}
+		checkRetained := func(view *graphstore.ReadView) error {
+			if source, found, err := rows.GetSource(view.Snapshot, view.Generation, later, graphstore.SourceID{}); err != nil || !found || source.HLC != stamp {
+				t.Fatalf("pending Edge lost its Source: %v/%t/%v", source, found, err)
+			}
+			if _, found, err := rows.GetFloor(view.Snapshot, view.Generation, floor); err != nil || found {
+				t.Fatalf("D3 published before its retirement: %t/%v", found, err)
+			}
+			return nil
+		}
+		checkUnsettled := func() {
+			t.Helper()
+			if cursor := graph.storage.structuralCursor; !cursor.hasAfter || cursor.after != first || cursor.probe.active {
+				t.Fatal("turn did not keep the later Edge as the next candidate")
+			}
+			if err := db.WithReadView(checkRetained); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var stats GCSweepStats
+		zero, dangling, more, err := graph.reclaimStoredStructuralEdges(ctx, gate, at, &stats)
+		if err != nil || !more || zero != 0 || dangling != 0 || writes != 0 || stats.ScannedEdges != 1 || db.CommittedRevision() != before {
+			t.Fatalf("first nested turn = %d/%d/%t/%v; stats=%+v; revision=%d -> %d",
+				zero, dangling, more, err, stats, before, db.CommittedRevision())
+		}
+		checkUnsettled()
+		zero, dangling, more, err = graph.reclaimStoredStructuralEdges(ctx, gate, at, &stats)
+		if !errors.Is(err, tarp.ErrNoSpace) || graph.StorageError() != nil || !more ||
+			zero != 0 || dangling != 0 || writes != 1 || stats.ScannedEdges != 1 || db.CommittedRevision() != before {
+			t.Fatalf("refused nested turn = %d/%d/%t/%v; stats=%+v; revision=%d", zero, dangling, more, err, stats, db.CommittedRevision())
+		}
+		checkUnsettled()
+		refuse = false
+		zero, dangling, more, err = graph.reclaimStoredStructuralEdges(ctx, gate, at, &stats)
+		if err != nil || more || zero != 1 || dangling != 0 || writes != 2 || stats.ScannedEdges != 2 ||
+			stats.ScannedTails != 1 || db.CommittedRevision() != before+1 {
+			t.Fatalf("resumed nested turn = %d/%d/%t/%v; stats=%+v; revision=%d -> %d",
+				zero, dangling, more, err, stats, before, db.CommittedRevision())
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, later); err != nil {
+				return err
+			}
+			if found, ok, err := rows.GetFloor(view.Snapshot, view.Generation, floor); err != nil || !ok || found.HLC != stamp {
+				t.Fatalf("resumed retirement lost the Edge D3: %v/%t/%v", found, ok, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkRetained(old); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {

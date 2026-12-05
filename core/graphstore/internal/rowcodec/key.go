@@ -111,13 +111,21 @@ func EncodeVertexKey(header Header, key string) ([]byte, error) {
 // EncodeEdgeKey emits the fixed graph row tuple without reflection. Its
 // bytes must match NewOrderedCodec[EdgeTuple] (the persisted decoder).
 func EncodeEdgeKey(tuple EdgeTuple) ([]byte, error) {
-	buf, err := newRowBuffer(14, len(tuple.Tail), len(tuple.Head))
+	buf, err := newRowBuffer(edgeKeyFramingBytes, len(tuple.Tail), len(tuple.Head))
 	if err != nil {
 		return nil, err
 	}
 	buf = AppendHeader(buf, tuple.Header)
 	buf = AppendKeyString(buf, tuple.Tail)
 	return AppendKeyString(buf, tuple.Head), nil
+}
+
+const edgeKeyFramingBytes = 1 + 8 + 1 + 2 + 2
+
+// EdgeKeyBytes is the encoded width, including escapes, before allocation.
+func EdgeKeyBytes(tuple EdgeTuple) int {
+	return edgeKeyFramingBytes + len(tuple.Tail) + len(tuple.Head) +
+		strings.Count(tuple.Tail, "\x00") + strings.Count(tuple.Head, "\x00")
 }
 
 func AppendHeader(dst []byte, header Header) []byte {

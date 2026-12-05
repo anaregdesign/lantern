@@ -182,7 +182,7 @@ func TestEdgeSourceRetirementBoundsWideFoldAndCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDeferred := func(gen uint64, snap *tarp.Snapshot, w Writer) error {
-		reclaim, more, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, at, w)
+		reclaim, more, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, at, w, nil)
 		if reclaim || !more || err != nil {
 			t.Fatalf("wide scope fit the single retirement proof: %t/%t/%v", reclaim, more, err)
 		}
