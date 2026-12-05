@@ -92,9 +92,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 	return results, s.publishLocalGraphAddLocked(m, results, effects)
 }
 
-// Callers already own the serving cut. A fresh local Add on a clean
-// certified cut is accepted at durable selection. Supported applied
-// recovery paths keep their Original, and uncertain publication fences.
+// Callers already own the serving cut. A fresh Add on a clean certified
+// serving cut is accepted at durable selection. Supported applied recovery
+// paths keep their Original, and uncertain publication fences.
 func (s *Executor) tryPublishStoredEdgeAppend(
 	ctx context.Context, m *pb.Mutation, items []graphcache.EdgeItem[string], ts hlc.Timestamp, admission *graphcache.WriteAdmission, local bool,
 ) (graphcache.EdgeAddOutcomes, *graphAddEffectEnvelope, error) {
@@ -205,7 +205,7 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, err
 	}
 	rpcErr := publicationRPCError(err, disposition)
-	if local && !overPending && settledHeaders {
+	if !overPending && settledHeaders && (local || s.runtime.namespaceFormat == keyspace.Version) {
 		return nil, nil, rpcErr
 	}
 	// Only a definite WAL refusal can transfer an admitted Add to repair.

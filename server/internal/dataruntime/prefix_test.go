@@ -1442,7 +1442,7 @@ func checkStoredAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T, t
 		}}}}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject scoped WAL")}
 	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 5}}, rejected)
-	err = svc.ApplyMutation(ctx, remote)
+	err = retainPeerGraphOriginalForTest(t, svc, remote)
 	restore()
 	if !errors.Is(err, rejected) {
 		t.Fatalf("pending peer Add: %v", err)
@@ -1551,7 +1551,7 @@ func TestGraphOnlyEdgePrefixDeleteChecksPendingCandidateOrder(t *testing.T) {
 						}}}}
 					rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject pending prefix candidate")}
 					restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, rejected)
-					err := svc.ApplyMutation(ctx, remote)
+					err := retainPeerGraphOriginalForTest(t, svc, remote)
 					restore()
 					owner := svc.pendingMutations[peer][remote.Seq]
 					if !errors.Is(err, rejected) || owner == nil || !owner.applied || rt.graph.EdgeCount() != 2 {
@@ -1632,7 +1632,7 @@ func checkStoredEdgePrefixDeleteOutsidePendingProtectedAdd(t *testing.T, ttl tim
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject peer Add")}
 	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 12}}, rejected)
-	err := svc.ApplyMutation(ctx, remote)
+	err := retainPeerGraphOriginalForTest(t, svc, remote)
 	restore()
 	if !errors.Is(err, rejected) {
 		t.Fatalf("peer Add WAL rejection = %v", err)
@@ -3181,7 +3181,7 @@ func TestGraphOnlyPrefixDeleteOfRepairedFiniteEndpoint(t *testing.T) {
 				}
 				refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject protected prefix interval Add")}
 				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refused)
-				err := executor.ApplyMutation(ctx, appendSource)
+				err := retainPeerGraphOriginalForTest(t, executor, appendSource)
 				restore()
 				owner := executor.pendingMutations[peer][1]
 				if !errors.Is(err, refused) || owner == nil || !owner.applied {

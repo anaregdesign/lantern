@@ -2309,7 +2309,7 @@ func TestSelectedGraphOnlyAddRetainsExpiredSourceReplacement(t *testing.T) {
 				if peerMutation == nil {
 					_, err = api.AddEdge(ctx, request)
 				} else {
-					err = service.ApplyMutation(ctx, peerMutation)
+					err = retainPeerGraphOriginalForTest(t, service, peerMutation)
 				}
 				restore()
 				if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, origin) != priorSeq ||
@@ -3493,7 +3493,7 @@ func TestCertifiedReceiptOrdinaryAddUsesExactWALCustody(t *testing.T) {
 			if local {
 				_, err = svc.Public().AddEdge(ctx, localRequest)
 			} else {
-				err = svc.ApplyMutation(ctx, operation)
+				err = retainPeerGraphOriginalForTest(t, svc, operation)
 			}
 			restore()
 			if !errors.Is(err, refusal) || svc.LocalSeq(rt.NodeID()) != beforeLocal {
@@ -3642,7 +3642,7 @@ func TestCertifiedReceiptDirtyOrdinaryAddRetainsExactOriginal(t *testing.T) {
 				}}}}
 			refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("definite Add refusal")}
 			restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 8}}, refused)
-			err := service.ApplyMutation(ctx, earlier)
+			err := retainPeerGraphOriginalForTest(t, service, earlier)
 			restore()
 			if !errors.Is(err, refused) || service.provedPeerGraphOwner(prior) == nil {
 				t.Fatalf("earlier Add did not own its refused original: %v", err)
@@ -4014,7 +4014,7 @@ func TestGraphOnlyLocalPointDeleteOverPendingAdd(t *testing.T) {
 				}}}}
 			refusedAdd := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse pending Add")}
 			restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 6}}, refusedAdd)
-			err = service.ApplyMutation(ctx, add)
+			err = retainPeerGraphOriginalForTest(t, service, add)
 			restore()
 			if !errors.Is(err, refusedAdd) || requireCommittedOriginSequence(t, service, addOrigin) != 0 || service.publicationFaultCount != 1 {
 				t.Fatalf("refused original Add = %v", err)
@@ -5898,7 +5898,7 @@ func TestGraphOnlyOrdinaryAddAfterProtectedFiniteEndpointRepair(t *testing.T) {
 		effective float32
 	}{{pending, 4}, {linked, 3}} {
 		restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: attempt.effective}}, refusal)
-		err := service.ApplyMutation(ctx, attempt.mutation)
+		err := retainPeerGraphOriginalForTest(t, service, attempt.mutation)
 		restore()
 		if !errors.Is(err, refusal) {
 			t.Fatalf("protected Add did not retain a definite original: %v", err)
@@ -6115,7 +6115,7 @@ func TestGraphOnlyRejectedFloorFreeDeletePreservesDurableAddEndpoints(t *testing
 	if pendingDelete == nil || pendingDelete.applied || pendingDelete.faulted || executor.publicationFaultCount != 0 {
 		t.Fatal("refused staged Delete changed the applied topology")
 	}
-	if err := executor.ApplyMutation(ctx, insertion); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
+	if err := retainPeerGraphOriginalForTest(t, executor, insertion); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
 		t.Fatalf("ordinary Add did not admit its shared omitted endpoint: %v", err)
 	}
 	retained := executor.pendingMutations[addOrigin][1]
@@ -6459,7 +6459,7 @@ func TestGraphOnlyPutStagesSelectedEdgeOverIndependentOriginal(t *testing.T) {
 			held := add(other, otherOrigin, unrelated, otherHeader.HLC.WallNs+1, 3)
 			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject staged Edge publication")}
 			restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 4}}, refusal)
-			err = executor.ApplyMutation(ctx, held)
+			err = retainPeerGraphOriginalForTest(t, executor, held)
 			restore()
 			if !errors.Is(err, refusal) || executor.provedPeerGraphOwner(otherOrigin) == nil {
 				t.Fatalf("unrelated Add did not retain the first Original: %v", err)
@@ -6658,7 +6658,7 @@ func TestGraphOnlyPutWithPendingWALAfterProtectedFiniteEndpointRepair(t *testing
 					}}},
 				}
 				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: queuedEffective}}, refusal)
-				err := executor.ApplyMutation(ctx, owner)
+				err := retainPeerGraphOriginalForTest(t, executor, owner)
 				restore()
 				if !errors.Is(err, refusal) {
 					t.Fatalf("reject protected Add publication = %v", err)
@@ -6909,7 +6909,7 @@ func TestGraphOnlyDisjointImplicitAddStagesNewEndpointsOverPendingWAL(t *testing
 		}}}}
 	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Add publication")}
 	restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refusal)
-	err := executor.ApplyMutation(ctx, baseMutation)
+	err := retainPeerGraphOriginalForTest(t, executor, baseMutation)
 	restore()
 	if !errors.Is(err, refusal) || executor.provedPeerGraphOwner(owner) == nil {
 		t.Fatalf("original Add has no repair custody: %v", err)
@@ -7024,7 +7024,7 @@ func testGraphOnlyDisjointMixedAppend(t *testing.T, local bool) {
 		}
 		return refused
 	}
-	err := executor.ApplyMutation(ctx, otherMutation)
+	err := retainPeerGraphOriginalForTest(t, executor, otherMutation)
 	runtime.tarp.stage = originalStage
 	if !errors.Is(err, refused) || executor.provedPeerGraphOwner(unrelated) == nil {
 		t.Fatalf("unrelated mutation has no pending Original: %v", err)
@@ -7214,7 +7214,7 @@ func TestGraphOnlyOrdinaryAddWithPendingWALAfterProtectedFiniteEndpointRepair(t 
 					}}},
 				}
 				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: queuedEffective}}, refusal)
-				err := executor.ApplyMutation(ctx, owner)
+				err := retainPeerGraphOriginalForTest(t, executor, owner)
 				restore()
 				if !errors.Is(err, refusal) {
 					t.Fatalf("reject protected Add publication = %v", err)
@@ -7583,7 +7583,7 @@ func TestGraphOnlyFiniteEndpointsSettleAfterAcknowledgement(t *testing.T) {
 						}
 						return refusal
 					}
-					err := service.ApplyMutation(ctx, mutation)
+					err := retainPeerGraphOriginalForTest(t, service, mutation)
 					rt.tarp.stage = stage
 					if !errors.Is(err, refusal) || rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, service, origin) != 0 {
 						t.Fatalf("protected Add selected despite definite refusal: %v", err)
@@ -7698,7 +7698,7 @@ func TestGraphOnlyLastProtectedAddSettlesFiniteEndpoint(t *testing.T) {
 							}}},
 					}
 					restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: []float32{3, 7}[i]}}, refusal)
-					err := service.ApplyMutation(ctx, mutations[i])
+					err := retainPeerGraphOriginalForTest(t, service, mutations[i])
 					restore()
 					if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, origin) != 0 {
 						t.Fatalf("original %d rejection = %v", i, err)
@@ -7980,7 +7980,7 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 						Edge: &pb.Edge{Tail: "data:unrelated", Head: "data:unrelated", Weight: 2}, ContribId: otherID[:],
 					}}}}
 				restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 3}}, refusal)
-				err := executor.ApplyMutation(ctx, other)
+				err := retainPeerGraphOriginalForTest(t, executor, other)
 				restore()
 				if !errors.Is(err, refusal) || executor.provedPeerGraphOwner(otherOrigin) == nil {
 					t.Fatalf("independent Original = %v", err)
@@ -8286,12 +8286,23 @@ func TestSelectedGraphOnlyUnkeyedAddPublishesSyntheticSourceWithOrigin(t *testin
 	reject = rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Effective: 9, Accepted: true}}, refusal)
 	err = service.ApplyMutation(ctx, mutation)
 	reject()
-	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, peer) != 0 {
-		t.Fatalf("definitely refused peer unkeyed Add = %v", err)
+	if !errors.Is(err, refusal) || requireCommittedOriginSequence(t, service, peer) != 0 ||
+		rt.GraphStore().CommittedRevision() != old.Revision || service.publicationFaultCount != 0 ||
+		rt.graph.ResidentEdgeCount() != 0 {
+		t.Fatalf("definitely refused peer unkeyed Add changed the published cut: %v", err)
 	}
 	pending := service.pendingMutations[peer][1]
-	if pending == nil || !pending.applied || !pending.faulted {
-		t.Fatalf("definitely refused peer unkeyed Add lost its Original: %+v", pending)
+	if pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
+		pending.originProof != nil || !proto.Equal(pending.mutation, mutation) {
+		t.Fatalf("definitely refused peer unkeyed Add did not keep the identical unapplied delivery: %+v", pending)
+	}
+	if got, err := public.GetEdge(ctx, pair); err != nil || got.GetEdge().GetWeight() != 2 {
+		t.Fatalf("refused peer Add changed the visible fold: %v/%v", got, err)
+	}
+	conflict := proto.CloneOf(mutation)
+	conflict.GetOp().GetAddEdge().GetEdge().Weight++
+	if err := service.ApplyMutation(ctx, conflict); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("different retry replaced the queued delivery: %v", err)
 	}
 	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 		check(view, localSources)
@@ -8336,5 +8347,61 @@ func TestSelectedGraphOnlyUnkeyedAddPublishesSyntheticSourceWithOrigin(t *testin
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCertifiedReceiptCleanPeerAddRetainsOnlyTheQueuedDelivery(t *testing.T) {
+	ctx := t.Context()
+	rt, service := openCertifiedReceiptOrdinaryAddRuntime(t)
+	peer, id, other := hlc.NodeID{0xd1}, graphcache.ContribID{0xd2}, graphcache.ContribID{0xd3}
+	tail, head := keyspace.DataPrefix+"a", keyspace.DataPrefix+"b"
+	mutation := &pb.Mutation{
+		NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1, Hlc: newHLC(rt.clock.Now().WallNs, peer),
+		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+			Edges: []*pb.Edge{
+				{Tail: tail, Head: head, Weight: 3},
+				{Tail: tail, Head: head, Weight: 99},
+				{Tail: tail, Head: head, Weight: -2},
+			},
+			ContribIds: [][]byte{id[:], id[:], other[:]},
+		}}},
+	}
+	before, _ := rt.log.LastSeq()
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse staged Receipt peer Add")}
+	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 8}, {Effective: 8}, {Accepted: true, Effective: 6}}, refusal)
+	err := service.ApplyMutation(ctx, mutation)
+	restore()
+	after, _ := rt.log.LastSeq()
+	if !errors.Is(err, refusal) || after != before || service.publicationFaultCount != 0 ||
+		service.receiptCommitFaulted || rt.graph.ResidentEdgeCount() != 0 ||
+		requireCommittedOriginSequence(t, service, peer) != 0 {
+		t.Fatalf("definitely refused peer Add changed the selected cut: %v", err)
+	}
+	pending := service.pendingMutations[peer][1]
+	if pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
+		pending.originProof != nil || !proto.Equal(pending.mutation, mutation) {
+		t.Fatalf("definitely refused Add did not retain its unapplied delivery: %+v", pending)
+	}
+	pair := &pb.GetEdgeRequest{Tail: "a", Head: "b"}
+	if got, err := service.Public().GetEdge(ctx, pair); err != nil || got.GetEdge().GetWeight() != 5 {
+		t.Fatalf("definitely refused Add changed the live weight: %v/%v", got, err)
+	}
+	for range 2 {
+		if err := service.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if requireCommittedOriginSequence(t, service, peer) != 1 || rt.graph.ResidentEdgeCount() != 0 {
+		t.Fatal("retry did not settle exactly one peer delivery")
+	}
+	if got, err := service.Public().GetEdge(ctx, pair); err != nil || got.GetEdge().GetWeight() != 6 {
+		t.Fatalf("retry did not publish the exact Source once: %v/%v", got, err)
+	}
+	entries := mustRetainedPayloads(t, rt.log)
+	last := entries[len(entries)-1]
+	effect, ok := last.Op.(*graphAddEffectEnvelope)
+	if !ok || last.Seq != before+1 || !proto.Equal(effect.GraphMutation(), mutation) ||
+		!slices.Equal(effect.AcceptedIndexes, []uint32{0, 2}) {
+		t.Fatalf("retry changed the immutable wire slots: %+v", last)
 	}
 }

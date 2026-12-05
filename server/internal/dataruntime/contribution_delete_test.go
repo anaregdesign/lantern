@@ -774,7 +774,7 @@ func TestGraphOnlyOrdinaryAddRepairsAfterContributionDelete(t *testing.T) {
 				}
 				return refused
 			}
-			if err := executor.ApplyMutation(ctx, otherMutation); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, otherPeer) != 0 {
+			if err := retainPeerGraphOriginalForTest(t, executor, otherMutation); !errors.Is(err, refused) || requireCommittedOriginSequence(t, executor, otherPeer) != 0 {
 				t.Fatalf("unrelated write did not retain a pending WAL: %v", err)
 			}
 			resident := runtime.graph.ResidentEdgeCount()

@@ -61,6 +61,85 @@ func retainLocalVertexOriginalForTest(t testing.TB, executor *Executor, request 
 	return err
 }
 
+// retainPeerGraphOriginalForTest establishes an already accepted Edge write
+// for recovery tests. The peer entry admits its immutable queue payload and
+// the caller's WAL refusal. If the serving transaction rolls back, the fixture
+// explicitly transfers a staged replay of those rows to the repair owner.
+func retainPeerGraphOriginalForTest(t testing.TB, executor *Executor, mutation *pb.Mutation) error {
+	t.Helper()
+	ctx := t.Context()
+	refusal := executor.ApplyMutation(ctx, mutation)
+	var definite *mutationlog.DefiniteWALAbort
+	if !errors.As(refusal, &definite) {
+		t.Fatalf("peer graph fixture requires a definite WAL refusal: %v", refusal)
+	}
+	origin, seq := hlc.NodeID(mutation.GetOrigin()), mutation.GetSeq()
+	gate := executor.lockPublicationGate("remote_apply", false)
+	defer gate.Unlock()
+	pending := executor.pendingMutations[origin][seq]
+	if pending == nil || !proto.Equal(pending.mutation, mutation) {
+		t.Fatalf("peer graph fixture lost its admitted delivery: %+v", pending)
+	}
+	if pending.applied && pending.faulted {
+		return refusal // A supported dirty path already retained the Original.
+	}
+	graph := executor.storedEdgeGraphLocked()
+	if graph == nil || !graph.UsesSettledUnprojectedEdgeHeaders() || pending.applied || pending.faulted {
+		t.Fatal("peer graph fixture does not own a clean staged publication cut")
+	}
+	if err := executor.admitOriginWrite(ctx, origin, seq-1, true); err != nil {
+		t.Fatal(err)
+	}
+	executor.receiptOriginCutMu.Lock()
+	defer executor.receiptOriginCutMu.Unlock()
+	stamp := hlcFromProto(pending.mutation.GetHlc())
+	switch pending.mutation.GetOp().GetOp().(type) {
+	case *pb.MutationOp_PutEdge, *pb.MutationOp_PutEdges, *pb.MutationOp_ReplicatedPutEdges:
+		name, items, err := replicatedEdgePutItems(pending.mutation.GetOp())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage, err := graph.BeginStoredPeerEdgePuts(ctx, items, stamp)
+		if err != nil || stage == nil {
+			t.Fatalf("stage accepted Edge Put: %v", err)
+		}
+		defer stage.Abort()
+		effect, err := newOwnedGraphPutEffectEnvelope(pending.mutation, stage.Result())
+		if err != nil {
+			t.Fatal(err)
+		}
+		effect.ownedReset = stage.RetainForRepair()
+		if len(effect.ownedReset) == 0 {
+			t.Fatal("peer Put fixture has no exact repair owner")
+		}
+		stage.Commit()
+		executor.retainReplicatedEdgeReset(pending, name, effect, refusal)
+		return refusal
+	}
+	name, items := replicatedEdgeAddItems(pending.mutation)
+	stage, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
+	if err != nil || stage == nil {
+		t.Fatalf("stage accepted Original: %v", err)
+	}
+	defer stage.Abort()
+	effect, err := buildGraphAddEffectEnvelope(pending.mutation, stage.Result(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retain := stage.RetainGraphOnlyStoredEdgeAppend
+	if executor.runtime.ReceiptsEnabled() {
+		retain = stage.TryRetainScopedStoredEdgeAppend
+	}
+	if retained, err := retain(); err != nil || !retained {
+		t.Fatalf("peer Add fixture has no exact repair owner: %t/%v", retained, err)
+	}
+	effect.ownedRows = stage.StoredEdgeAddOwner()
+	stage.Commit()
+	pending.applied, pending.opName, pending.walOp = true, name, effect
+	executor.markGraphWALPublicationFault(pending, refusal)
+	return refusal
+}
+
 func requireTarpPeerOriginFrontier(t *testing.T, runtime *ServingRuntime) []*pb.OriginState {
 	t.Helper()
 	status, err := runtime.Replication().PeerStatus(t.Context(), &pb.PeerStatusRequest{
@@ -759,7 +838,7 @@ func holdProtectedAddConnectingFiniteTestVertex(t *testing.T, runtime *ServingRu
 	for i, op := range []*pb.Mutation{first, second} {
 		want := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: float32(4 - i)}}
 		restore := rejectStoredAddStage(t, runtime, want, refusal)
-		err := executor.ApplyMutation(ctx, op)
+		err := retainPeerGraphOriginalForTest(t, executor, op)
 		restore()
 		origin := hlcFromProto(op.GetHlc()).NodeID
 		pending := executor.pendingMutations[origin][1]
