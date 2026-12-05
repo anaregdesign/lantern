@@ -36,8 +36,8 @@ func TestTarpSearchChangesFollowAtomicGraphCut(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	baseline := tarpSearchCut{epoch: 17, first: 1, digest: sha256.Sum256([]byte("base"))}
 	var next tarpSearchCut
-	keys := []string{"data:a", "data:" + strings.Repeat("a", 70_000), "data:b", "data:" + strings.Repeat("b", 40_000)}
-	const journalBytes = 128 << 10
+	keys := []string{"data:a", "data:" + strings.Repeat("a", searchChangeMaxKeyBytes-len("data:")), "data:b", "data:" + strings.Repeat("b", 40_000)}
+	const journalBytes = 2 << 20
 	before, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

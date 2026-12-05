@@ -8,7 +8,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationlog"
@@ -154,12 +153,14 @@ func (f tarpSearchChangeFooter) encode() []byte {
 
 func readTarpSearchChangeFooter(ctx context.Context, snap *tarp.Snapshot, gen, seq uint64) (tarpSearchChangeFooter, error) {
 	key := tarpSearchChangeKey(gen, seq, 0)
-	b, err := snap.GetContext(ctx, key)
+	b, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width != searchChangeFooterBytes {
+			return errTarpSearchCut
+		}
+		return nil
+	})
 	if err != nil {
 		return tarpSearchChangeFooter{}, errors.Join(errTarpSearchCut, err)
-	}
-	if len(b) != searchChangeFooterBytes {
-		return tarpSearchChangeFooter{}, errTarpSearchCut
 	}
 	footer := tarpSearchChangeFooter{chunks: binary.BigEndian.Uint32(b[:4]),
 		usage: tarpSearchJournalUsage{keys: binary.BigEndian.Uint64(b[4:12]), bytes: binary.BigEndian.Uint64(b[12:20])},
@@ -259,10 +260,20 @@ func stageTarpSearchRebuildBoundary(b graphstore.Writer, gen uint64, cut tarpSea
 	return cut, nil
 }
 
-// visitTarpSearchChanges decodes a complete contiguous suffix with explicit
-// limits. The visitor may stage work and the caller discards it on any error.
-// baseDigest is the source digest certified by the selected disk Search base.
 func visitTarpSearchChanges(ctx context.Context, snap *tarp.Snapshot, gen uint64, cut tarpSearchCut, baseSeq uint64, baseDigest [sha256.Size]byte, maxBytes, maxKeys int, visit func(seq uint64, key string) error) error {
+	if visit == nil {
+		return errTarpSearchCut
+	}
+	return visitTarpSearchChangeKeys(ctx, snap, gen, cut, baseSeq, baseDigest, maxBytes, maxKeys, func(seq uint64, key []byte) error {
+		return visit(seq, string(key))
+	})
+}
+
+// visitTarpSearchChangeKeys verifies the complete contiguous suffix. The
+// callback borrows each key; a caller must admit any retained copy separately.
+// Proof scratch is independent of borrower admission: only the preceding
+// chunk (for key order) and the bounded current DATA read/copy are live.
+func visitTarpSearchChangeKeys(ctx context.Context, snap *tarp.Snapshot, gen uint64, cut tarpSearchCut, baseSeq uint64, baseDigest [sha256.Size]byte, maxBytes, maxKeys int, visit func(seq uint64, key []byte) error) error {
 	if !cut.valid() || cut.disabled || baseSeq > cut.last || baseSeq+1 < cut.first || maxBytes < 0 || maxKeys < 0 || visit == nil {
 		return errTarpSearchCut
 	}
@@ -283,14 +294,16 @@ func visitTarpSearchChanges(ctx context.Context, snap *tarp.Snapshot, gen uint64
 		var count uint64
 		keyBytes := uint64(len(tarpSearchChangeKey(gen, seq, 0)))
 		encodedBytes := keyBytes + searchChangeFooterBytes
-		prev := ""
+		var prev []byte
 		for chunk := uint32(1); chunk <= footer.chunks; chunk++ {
-			data, err := snap.GetContext(ctx, tarpSearchChangeKey(gen, seq, chunk))
+			data, err := snap.GetContextWithAdmission(ctx, tarpSearchChangeKey(gen, seq, chunk), func(width int64) error {
+				if width <= 0 || width > searchChangeMaxKeyBytes+binary.MaxVarintLen64 || width > int64(maxBytes) {
+					return errTarpSearchCut
+				}
+				return nil
+			})
 			if err != nil {
 				return errors.Join(errTarpSearchCut, err)
-			}
-			if len(data) == 0 || len(data) > searchChangeMaxKeyBytes+binary.MaxVarintLen64 || len(data) > maxBytes {
-				return errTarpSearchCut
 			}
 			jumbo := len(data) > searchChangeChunkBytes
 			maxBytes -= len(data)
@@ -305,8 +318,8 @@ func visitTarpSearchChanges(ctx context.Context, snap *tarp.Snapshot, gen uint64
 				if n > searchChangeMaxKeyBytes || n > uint64(len(data)) || jumbo && n != uint64(len(data)) {
 					return errTarpSearchCut
 				}
-				key := string(data[:n])
-				if strings.Compare(prev, key) >= 0 {
+				key := data[:n:n]
+				if bytes.Compare(prev, key) >= 0 {
 					return errTarpSearchCut
 				}
 				if err := visit(seq, key); err != nil {

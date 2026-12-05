@@ -146,11 +146,13 @@ func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V],
 // GetVertexBytes verifies the attached record against its authoritative
 // header and returns the original application bytes from the same snapshot.
 func (r *Rows[K, V]) GetVertexBytes(snap *tarp.Snapshot, gen uint64, k K) (Vertex[[]byte], bool, error) {
-	return r.readVertexBytes(snap, gen, k, nil)
+	return r.GetVertexBytesWithReadCharge(context.Background(), snap, gen, k, nil)
 }
 
-func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[[]byte], bool, error) {
-	ctx := context.Background()
+// GetVertexBytesWithReadCharge charges the encoded attachment key and the
+// header's proven width before reading the attachment. The caller must admit
+// key construction and the header probe before calling it.
+func (r *Rows[K, V]) GetVertexBytesWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[[]byte], bool, error) {
 	header, retained, err := r.readVertexHeader(ctx, snap, gen, k, nil)
 	if err != nil {
 		return Vertex[[]byte]{}, false, err

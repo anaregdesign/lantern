@@ -24,7 +24,7 @@ func (r *Rows[K, V]) VertexAt(view GenerationRows, key K, now time.Time) (V, boo
 // against the same header before decoding.
 func (r *Rows[K, V]) VertexAtWithReadCharge(view GenerationRows, key K, now time.Time, charge func(int) error) (V, bool, error) {
 	var zero V
-	v, found, err := r.readVertexBytes(view.snapshot, view.generation, key, charge)
+	v, found, err := r.GetVertexBytesWithReadCharge(context.Background(), view.snapshot, view.generation, key, charge)
 	if err != nil || !found {
 		return zero, false, err
 	}

@@ -154,18 +154,18 @@ func (b *diskBuildBatch) flush() error {
 // stream. The caller serializes builders and allocates increasing base IDs. A
 // failed build leaves an unpublished reserved base; it can never be opened.
 func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, opts ...IndexOption) error {
-	return buildDiskBase(ctx, db, base, source, documents, analyzer, nil, false, opts)
+	return buildDiskBase(ctx, db, base, source, StaticDiskDocuments(documents), analyzer, nil, false, opts)
 }
 
 // BuildDiskBaseWithWorkspace is the bounded production build path. For a
 // workspace-capable analyzer, reserve admits the total logical bytes of
-// document preparation, posting assembly and queued writes. It is reset before
-// sealing or on failure. Graph reads, individual row encoding and Tarp Apply
-// are separate.
-// A nil reserve uses a local ceiling derived from the existing document and
-// batch limits. Custom analyzers without a workspace contract use BuildDiskBase
-// semantics.
-func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, reserve func(uint64) error, opts ...IndexOption) error {
+// the source's live quote, document preparation, posting assembly and queued
+// writes. It is reset before sealing or on failure. Individual row encoding
+// and Tarp Apply are separate.
+// A nil reserve bounds the source and derived work separately, preserving the
+// existing document and batch ceiling for the latter. Custom analyzers without
+// a workspace contract use BuildDiskBase semantics.
+func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, opts ...IndexOption) error {
 	return buildDiskBase(ctx, db, base, source, documents, analyzer, reserve, true, opts)
 }
 
@@ -185,16 +185,21 @@ func newDiskMaintenanceReserve(maxDocumentBytes int) func(uint64) error {
 	}
 }
 
-func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {
-	if db == nil || base == 0 || !validDiskSource(source) || documents == nil || analyzer == nil {
+func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {
+	if db == nil || base == 0 || !validDiskSource(source) || documents.Read == nil || analyzer == nil {
 		return diskInvalid("missing database, source, document stream or Analyzer")
 	}
 	config := diskSearchConfig(analyzer, nil, opts)
 	workspaceAnalyzer, _ := config.analyzer.(analysis.WorkspaceDocumentAnalyzer)
+	var consumerReserve func(uint64) error
 	if !bounded || workspaceAnalyzer == nil {
 		reserve = nil
 	} else if reserve == nil {
-		reserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes)
+		consumerReserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes)
+	}
+	readDocuments, reserve := documents.withWorkspace(reserve, consumerReserve)
+	if readDocuments == nil {
+		return diskInvalid("missing document stream")
 	}
 	if reserve != nil {
 		defer func() {
@@ -233,7 +238,7 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	if reserve != nil {
 		workspace = &preparationWorkspace{reserve: batch.admitScratch, analyzer: workspaceAnalyzer}
 	}
-	if err := writeDiskDocuments(ctx, batch, &footer, config, documents, workspace); err != nil {
+	if err := writeDiskDocuments(ctx, batch, &footer, config, readDocuments, workspace); err != nil {
 		return err
 	}
 	if err := batch.flush(); err != nil {
@@ -253,7 +258,13 @@ func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 	if err := batch.flush(); err != nil {
 		return err
 	}
-	reserve = nil // The final flush released the queued writes.
+	if reserve != nil {
+		release := reserve
+		reserve = nil
+		if err := release(0); err != nil {
+			return err
+		}
+	}
 	footer.Records = batch.records
 	if err := footer.validateCapacity(); err != nil {
 		return err

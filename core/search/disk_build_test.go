@@ -57,7 +57,7 @@ func TestDiskBuildWorkspaceCountsStagedRows(t *testing.T) {
 	build := func(id, limit uint64, documents []DiskDocument) error {
 		t.Helper()
 		var held uint64
-		err := BuildDiskBaseWithWorkspace(ctx, db, id, source, diskTestDocuments(documents), analyzer, func(bytes uint64) error {
+		err := BuildDiskBaseWithWorkspace(ctx, db, id, source, StaticDiskDocuments(diskTestDocuments(documents)), analyzer, func(bytes uint64) error {
 			if bytes > limit {
 				return refused
 			}
@@ -133,7 +133,7 @@ func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 			diskTestDocuments(docs)(yield)
 			postings = true
 		}
-		err := BuildDiskBaseWithWorkspace(ctx, db, id, source, input, analyzer, func(required uint64) error {
+		err := BuildDiskBaseWithWorkspace(ctx, db, id, source, StaticDiskDocuments(input), analyzer, func(required uint64) error {
 			if postings {
 				peak = max(peak, required)
 				if required > limit {

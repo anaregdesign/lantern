@@ -293,7 +293,7 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	if out, err := run(8 << 20); err != nil || len(out) != 1 || out[0].ID != key {
 		t.Fatalf("legal maximum-width JSON did not retain its phrase hit: %v, %v", out, err)
 	}
-	if err := search.BuildDiskBaseWithWorkspace(ctx, db, 2, source, changes, analyzer, nil, opts...); err != nil {
+	if err := search.BuildDiskBaseWithWorkspace(ctx, db, 2, source, search.StaticDiskDocuments(changes), analyzer, nil, opts...); err != nil {
 		t.Fatalf("rebuilding a base with a legal maximum-width JSON document: %v", err)
 	}
 	rebuilt, err := search.OpenDiskIndex(ctx, db, 2, source, analyzer, nil, opts...)
@@ -313,7 +313,7 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	if out != nil || !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
 		t.Fatalf("oversized JSON became a workspace failure: %v, %v", out, err)
 	}
-	err = search.BuildDiskBaseWithWorkspace(ctx, db, 3, source, changes, analyzer, nil, opts...)
+	err = search.BuildDiskBaseWithWorkspace(ctx, db, 3, source, search.StaticDiskDocuments(changes), analyzer, nil, opts...)
 	if !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
 		t.Fatalf("rebuilding oversized JSON changed the analysis limit: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	next := source
 	next.Sequence++
 	next.Digest[0]++
-	advanced, err := index.AdvanceDiskBaseWithWorkspace(ctx, next, changes, search.Budget{})
+	advanced, err := index.AdvanceDiskBaseWithWorkspace(ctx, next, search.StaticDiskDocuments(changes), search.Budget{})
 	if err != nil {
 		t.Fatalf("advancing a base with a legal maximum-width JSON document: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	doc = oversized
 	next.Sequence++
 	next.Digest[0]++
-	_, err = advanced.AdvanceDiskBaseWithWorkspace(ctx, next, changes, search.Budget{})
+	_, err = advanced.AdvanceDiskBaseWithWorkspace(ctx, next, search.StaticDiskDocuments(changes), search.Budget{})
 	if !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
 		t.Fatalf("advancing oversized JSON changed the analysis limit: %v", err)
 	}

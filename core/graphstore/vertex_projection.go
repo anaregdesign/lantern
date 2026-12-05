@@ -188,8 +188,19 @@ func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 // key set and must keep it stable across both scans. Unselected rows contribute
 // no values or proof of presence to the result.
 func (r *Rows[K, V]) VerifiedVertexBytesMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[VertexEntry[K, []byte], error] {
+	return r.verifiedVertexBytes(ctx, snap, gen, includes, nil, nil)
+}
+
+// VerifiedVertexBytesWithReadCharge is the complete, ordered pair traversal,
+// including elapsed rows. Admit each encoded key before reconstruction and
+// charge the matched attachment before materializing its verified DATA.
+func (r *Rows[K, V]) VerifiedVertexBytesWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, admitKey func(int) error, charge func(K, VertexHeader, int) error) iter.Seq2[VertexEntry[K, []byte], error] {
+	return r.verifiedVertexBytes(ctx, snap, gen, nil, admitKey, charge)
+}
+
+func (r *Rows[K, V]) verifiedVertexBytes(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool, admitKey func(int) error, charge func(K, VertexHeader, int) error) iter.Seq2[VertexEntry[K, []byte], error] {
 	return func(yield func(VertexEntry[K, []byte], error) bool) {
-		for row, err := range r.verifiedVertexRecordsMatching(ctx, snap, gen, includes) {
+		for row, err := range r.verifiedVertexRecordsMatching(ctx, snap, gen, includes, charge, admitKey) {
 			if !yield(row.entry, err) || err != nil {
 				return
 			}
@@ -203,10 +214,10 @@ type verifiedVertexRecord[K comparable] struct {
 }
 
 func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[verifiedVertexRecord[K], error] {
-	return r.verifiedVertexRecordsMatching(ctx, snap, gen, nil)
+	return r.verifiedVertexRecordsMatching(ctx, snap, gen, nil, nil, nil)
 }
 
-func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[verifiedVertexRecord[K], error] {
+func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool, charge func(K, VertexHeader, int) error, admitKey func(int) error) iter.Seq2[verifiedVertexRecord[K], error] {
 	return r.vertexRecordsInBounds(ctx, snap, gen, false, includes, func(family byte, prefix []byte) (scanBounds, error) {
 		if family == rowcodec.VertexFamily {
 			if err := verifyGraphFamilyBounds(ctx, snap, gen, prefix); err != nil {
@@ -214,7 +225,7 @@ func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *ta
 			}
 		}
 		return prefixBounds(prefix), nil
-	}, nil, nil)
+	}, charge, admitKey)
 }
 
 // Pair ordered keys from each family on the same snapshot. Keeping the header

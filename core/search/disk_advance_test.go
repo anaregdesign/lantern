@@ -81,7 +81,7 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{})
+	sealed, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(changes)), Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,13 +132,13 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 		}
 	}
 	beforeCommits = db.Stats().WriteCommits
-	unchanged, err := sealed.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(nil), Budget{})
+	unchanged, err := sealed.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(nil)), Budget{})
 	if err != nil || unchanged != sealed || db.Stats().WriteCommits != beforeCommits {
 		t.Fatalf("unchanged source emitted a disk commit: %v", err)
 	}
 	reapedSource := next
 	reapedSource.Watermark = deadline.Add(time.Hour)
-	reaped, err := sealed.AdvanceDiskBaseWithWorkspace(ctx, reapedSource, nil, Budget{})
+	reaped, err := sealed.AdvanceDiskBaseWithWorkspace(ctx, reapedSource, DiskDocumentSource{}, Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,7 +470,7 @@ func TestAdvanceDiskBaseAdmitsExistingPostingAndForwardRows(t *testing.T) {
 	if seal, err := db.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
 		t.Fatalf("refusal changed the live footer: %v", err)
 	}
-	idx, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, changes, Budget{})
+	idx, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(changes), Budget{})
 	if err != nil || idx == nil || !sameDiskSource(idx.Source(), next) || db.Stats().WriteCommits != commits+1 {
 		t.Fatalf("retry did not publish the same suffix: %v", err)
 	}
@@ -643,7 +643,7 @@ func TestAdvanceDiskBaseAdmitsDerivedPublication(t *testing.T) {
 	if seal, err := db.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
 		t.Fatalf("workspace refusal superseded the old footer: %v", err)
 	}
-	retry, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{})
+	retry, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(changes)), Budget{})
 	if err != nil || retry == nil || db.Stats().WriteCommits != commits+1 || !sameDiskSource(retry.Source(), next) {
 		t.Fatalf("same suffix and cutoff did not publish once: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestAdvanceDiskBaseAdmitsDerivedPublication(t *testing.T) {
 	if err != nil || !slices.Equal(hits, want) {
 		t.Fatalf("bounded publication changed phrase results = %v, %v; want %v", hits, err, want)
 	}
-	if got, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{}); got != nil ||
+	if got, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(changes)), Budget{}); got != nil ||
 		!errors.Is(err, ErrDiskIndex) || errors.Is(err, ErrBudgetExceeded) || db.Stats().WriteCommits != commits+1 {
 		t.Fatalf("superseded footer was retried as a budget failure or committed again: %v", err)
 	}
@@ -715,7 +715,7 @@ func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 	next.Digest[0]++
 	changes := []DiskDocument{{Key: docs[0].Key, Document: Text(shared + " changed")}}
 	commits := db.Stats().WriteCommits
-	updated, err := idx.AdvanceDiskBaseWithWorkspace(ctx, next, diskTestDocuments(changes), Budget{})
+	updated, err := idx.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(changes)), Budget{})
 	if err != nil {
 		t.Fatal(err)
 	}

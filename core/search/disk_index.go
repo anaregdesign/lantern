@@ -37,6 +37,70 @@ type DiskDocument struct {
 	Document   Document
 }
 
+// DiskDocumentSource streams documents with an optional absolute quote for
+// source-owned work. The declared ceiling comes from the source's own input
+// limits. A quote stays live across yield and is released on iterator exit.
+type DiskDocumentSource struct {
+	Read              func(reserve func(uint64) error) iter.Seq2[DiskDocument, error]
+	MaxWorkspaceBytes uint64
+}
+
+// StaticDiskDocuments adapts input already owned by the caller.
+func StaticDiskDocuments(documents iter.Seq2[DiskDocument, error]) DiskDocumentSource {
+	if documents == nil {
+		return DiskDocumentSource{}
+	}
+	return DiskDocumentSource{Read: func(func(uint64) error) iter.Seq2[DiskDocument, error] { return documents }}
+}
+
+func (source DiskDocumentSource) withWorkspace(shared, consumerReserve func(uint64) error) (iter.Seq2[DiskDocument, error], func(uint64) error) {
+	if source.Read == nil {
+		if shared != nil {
+			return nil, shared
+		}
+		return nil, consumerReserve
+	}
+	if shared == nil && consumerReserve == nil {
+		return source.Read(nil), nil
+	}
+	var input, consumer uint64
+	admit := func(input, consumer uint64) error {
+		if input > source.MaxWorkspaceBytes || input > math.MaxUint64-consumer {
+			return ErrPreparationScratch
+		}
+		if shared != nil {
+			return shared(input + consumer)
+		}
+		// Native Graph rows may be wider than their searchable text. The
+		// default has a fixed input partition and the original derived limit.
+		return consumerReserve(consumer)
+	}
+	quoteInput := func(bytes uint64) error {
+		if bytes != 0 {
+			if err := admit(bytes, consumer); err != nil {
+				return err
+			}
+		}
+		input = bytes
+		return nil
+	}
+	return func(yield func(DiskDocument, error) bool) {
+			defer func() { input = 0 }()
+			stream := source.Read(quoteInput)
+			if stream == nil {
+				yield(DiskDocument{}, diskInvalid("missing document stream"))
+				return
+			}
+			stream(yield)
+		}, func(bytes uint64) error {
+			if err := admit(input, bytes); err != nil {
+				return err
+			}
+			consumer = bytes
+			return nil
+		}
+}
+
 // ErrDiskIndex identifies missing, incompatible, or invalid immutable index data.
 var ErrDiskIndex = errors.New("search: invalid disk index")
 

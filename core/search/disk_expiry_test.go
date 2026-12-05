@@ -216,7 +216,7 @@ func TestDiskExpiryOverlayAdmitsNestedInputs(t *testing.T) {
 	if seal, err := db.Get(footerKey); err != nil || !bytes.Equal(seal, old.seal) {
 		t.Fatalf("refusal changed the live footer: %v", err)
 	}
-	current, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, changes, Budget{})
+	current, err := old.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(changes), Budget{})
 	if err != nil || current == nil || !sameDiskSource(current.Source(), next) || db.Stats().WriteCommits != commits+1 {
 		t.Fatalf("same cutoff and suffix did not commit on retry: %v", err)
 	}

@@ -796,6 +796,7 @@ func TestSearchVertices_ProductionStructuredFieldsOverRealH2C(t *testing.T) {
 
 func TestSearchVertices_TarpStructuredFieldsOverRealH2C(t *testing.T) {
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	t.Setenv("LANTERN_SEARCH_MAX_DOCUMENT_BYTES", "1048576")
 	cfg, err := provider.NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
@@ -807,13 +808,30 @@ func TestSearchVertices_TarpStructuredFieldsOverRealH2C(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	checkStructuredSearchOverRealH2C(t, runtime.Executor().WithTombstoneTTL(time.Hour))
+	raw := checkStructuredSearchOverRealH2C(t, runtime.Executor().WithTombstoneTTL(time.Hour))
+	const key = "wide-json"
+	const empty = `{"a":"lantern workspace","b":""}`
+	text := strings.Replace(empty, `""`, `"`+strings.Repeat(".", (1<<20)-len(empty)-len(key)-1)+`"`, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: key, Value: &pb.Vertex_String_{String_: text}, Expiration: timestamppb.New(time.Now().Add(time.Hour)),
+	}})); err != nil {
+		t.Fatalf("put at the Search document-byte limit: %v", err)
+	}
+	wide, err := raw.SearchVertices(ctx, connect.NewRequest(&pb.SearchVerticesRequest{
+		Query: "lantern workspace", Limit: 1, Options: &pb.SearchOptions{Phrase: true},
+		Projection: pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE,
+	}))
+	if err != nil || len(wide.Msg.GetHits()) != 1 || wide.Msg.GetHits()[0].GetKey() != key {
+		t.Fatalf("maximum-width Tarp JSON lost the phrase: %v, %v", wide, err)
+	}
 	if stats := runtime.GraphCache().SearchIndexMemoryStats(); stats.Documents != 0 || stats.Postings != 0 {
 		t.Fatalf("durable serving retained the RAM index: %+v", stats)
 	}
 }
 
-func checkStructuredSearchOverRealH2C(t *testing.T, svc *service.LanternService) {
+func checkStructuredSearchOverRealH2C(t *testing.T, svc *service.LanternService) graphv1connect.LanternServiceClient {
 	t.Helper()
 	svc.WithSearchLimits(service.SearchLimits{
 		Enabled: true, PositionsEnabled: true, DefaultLimit: 20, MaxLimit: 100,
@@ -889,6 +907,7 @@ func checkStructuredSearchOverRealH2C(t *testing.T, svc *service.LanternService)
 	if got := status.Msg.GetSearch().GetConfigFingerprint(); len(got) != 64 {
 		t.Fatalf("config fingerprint = %q, want 64 hex chars", got)
 	}
+	return raw
 }
 
 func TestSearchVertices_SharedConformanceManifest(t *testing.T) {

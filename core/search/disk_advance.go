@@ -28,17 +28,19 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 	return idx.advanceDiskBase(ctx, source, changes, budget, nil)
 }
 
-// AdvanceDiskBaseWithWorkspace uses the rebuild workspace ceiling for the
-// live preparation, overlay, derived reads and rewrites, plan, and staged
-// writes through footer encoding. A workspace refusal is ErrBudgetExceeded
-// and leaves the existing footer intact so the caller may rebuild. Graph
-// input and Tarp's internal Apply are separate. Analyzers without a workspace
-// contract use AdvanceDiskBase.
-func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes iter.Seq2[DiskDocument, error], budget Budget) (*DiskIndex, error) {
+// AdvanceDiskBaseWithWorkspace bounds the source quote and uses the rebuild
+// workspace ceiling for preparation, overlay, derived reads and rewrites,
+// plan, and staged writes through footer encoding. A refusal is
+// ErrBudgetExceeded and leaves the existing footer intact so the caller may
+// rebuild. Tarp's internal Apply is separate. Analyzers without a workspace
+// contract use AdvanceDiskBase semantics.
+func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes DiskDocumentSource, budget Budget) (*DiskIndex, error) {
 	if _, ok := idx.config.analyzer.(analysis.WorkspaceDocumentAnalyzer); !ok {
-		return idx.AdvanceDiskBase(ctx, source, changes, budget)
+		documents, _ := changes.withWorkspace(nil, nil)
+		return idx.AdvanceDiskBase(ctx, source, documents, budget)
 	}
-	current, err := idx.advanceDiskBase(ctx, source, changes, budget, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes))
+	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes))
+	current, err := idx.advanceDiskBase(ctx, source, documents, budget, reserve)
 	if errors.Is(err, ErrPreparationScratch) {
 		return nil, errors.Join(ErrBudgetExceeded, err)
 	}
