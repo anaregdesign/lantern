@@ -208,8 +208,8 @@ func Descriptions() map[string]string { return maps.Clone(descriptions) }
 var descriptions = map[string]string{
 	AuthMode.Key():                  "Authentication mode: off (default) or oidc. OFF has anonymous data and unavailable security management; complete OIDC configuration enables Role-only RBAC. Empty/unknown modes, partial trust settings and retired authentication options fail startup.",
 	Port.Key():                      "TCP port of the primary Connect listener (h2c without TLS, HTTPS when TLS is configured).",
-	MaxRecvMsgBytes.Key():           "Maximum accepted request size per Protobuf message. OFF public Data routes use up to 64 MiB, including when set to 0. OIDC requires a finite positive setting. This setting is independent of replication response expansion.",
-	MaxSendMsgBytes.Key():           "Maximum produced response size per Protobuf message (0 = unlimited); certified before publication against both actual binary SubscribeResponse frames and maximal receiver-local receipt relays.",
+	MaxRecvMsgBytes.Key():           "Maximum accepted request size per Protobuf message. OFF public Data routes use up to 64 MiB, including when set to 0. OIDC requires a finite positive setting. A signed private listener requires a limit that fits a native Resume header and Origin row.",
+	MaxSendMsgBytes.Key():           "Maximum produced response size per Protobuf message (0 = unlimited without a signed private listener). Signed private replication requires a finite positive setting, certified against actual binary SubscribeResponse frames and maximal receiver-local receipt relays.",
 	MaxConcurrentStreams.Key():      "HTTP/2 max concurrent streams per connection (0 = unlimited).",
 	BackupSnapshotMaxLifetime.Key(): "Maximum lifetime of a stored public logical BackupSnapshot, including blocked writes (0s = no server-imposed lifetime).",
 

@@ -44,15 +44,18 @@ func NewPeerPlaneServer(config PeerPlaneConfig, peer *PeerIdentityRuntime, repli
 	if peer == nil || replication == nil || peer.CheckWorkload(context.Background()) != nil {
 		return nil, nil, errors.New("private listener requires certified workload and replication runtime")
 	}
+	namespace, dir, receipts, ok := replication.CountedResumeProfile()
+	if !ok || limits.MaxSendMsgBytes <= 0 {
+		return nil, nil, errors.New("private replication requires a finite positive LANTERN_MAX_SEND_MSG_BYTES and a certified native Resume source")
+	}
+	resume := newPeerResumeUploadHandler(limits, namespace, dir, receipts, peer.store.FixedMemberCount(), replication.SubscribeCounted)
+	if resume.native == nil {
+		return nil, nil, errors.New("private replication LANTERN_MAX_RECV_MSG_BYTES must fit a native Resume header and Origin row")
+	}
 	options := []connect.HandlerOption{connect.WithReadMaxBytes(limits.MaxRecvMsgBytes), connect.WithSendMaxBytes(limits.MaxSendMsgBytes), rpcwire.StrictJSONHandlerOption()}
 	mux := http.NewServeMux()
-	if namespace, dir, receipts, ok := replication.CountedResumeProfile(); ok {
-		resume := newPeerResumeUploadHandler(limits, namespace, dir, receipts, peer.store.FixedMemberCount(), replication.SubscribeCounted)
-		if resume.native != nil {
-			mux.Handle(graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure, resume)
-			options = append(options, connect.WithInterceptors(resume.advertise()))
-		}
-	}
+	mux.Handle(graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure, resume)
+	options = append(options, connect.WithInterceptors(resume.advertise()))
 	mux.Handle(peerReplicationHandler(replication, limits.MaxRecvMsgBytes, peer.store.FixedMemberCount(), options...))
 	var listener net.Listener
 	var err error

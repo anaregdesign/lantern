@@ -280,8 +280,8 @@ member within the cohort limit. These slots cover request decoding, an idle
 live follower and a same-responder Snapshot tail through handler exit.
 The request frame is limited to 16 KiB or the configured smaller read limit.
 
-The namespaced GraphOnly and Receipt peer planes advertise counted Resume on
-authenticated `PeerStatus` when finite message limits permit it. Pump and
+The signed GraphOnly and Receipt peer planes require finite message limits
+that support counted Resume and advertise it on authenticated `PeerStatus`. Pump and
 anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
 stream. The responder separately accounts for upload decoding, member-owned
 scratch, live stream slots, the retained-history proof and delivered response

@@ -323,7 +323,7 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	}
 	t.Cleanup(func() { _ = runtime.Close() })
 	replication := runtime.Replication()
-	limits := NetConfig{MaxSendMsgBytes: 1 << 20}
+	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
 	certified, err := NewRuntimeCertified(runtime, runtime.Executor(), replication, limits)
 	if err != nil {
 		t.Fatal(err)
@@ -346,8 +346,17 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 			t.Fatalf("seed %s: %v", key, err)
 		}
 	}
-	server, cleanup, err := NewPeerPlaneServer(PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}, peer, replication, limits,
-		slog.New(slog.NewTextHandler(io.Discard, nil)), certified, nil)
+	planeConfig := PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, invalidSize := range []int{0, 1} {
+		invalid := limits
+		invalid.MaxRecvMsgBytes = invalidSize
+		if server, cleanup, err := NewPeerPlaneServer(planeConfig, peer, replication, invalid, logger, certified, nil); err == nil {
+			cleanup()
+			t.Fatalf("signed peer listener accepted unusable Resume limit %d: %v", invalidSize, server)
+		}
+	}
+	server, cleanup, err := NewPeerPlaneServer(planeConfig, peer, replication, limits, logger, certified, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,7 +479,7 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 		err = rejected.Err()
 	}
 	if connect.CodeOf(err) != connect.CodeResourceExhausted {
-		t.Fatalf("ordinary Subscribe without a global request limit: %v", err)
+		t.Fatalf("ordinary Subscribe did not enforce its smaller request limit: %v", err)
 	}
 
 	stopLive := make([]context.CancelFunc, peerSubscribeStreamsPerMember)
