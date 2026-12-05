@@ -764,7 +764,7 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			return rows.PutSource(b, gen, first, newID, add)
 		}},
 		{name: "order without primary", write: func(gen uint64, b Writer) error {
-			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, first, newID)
+			tuple, err := rows.sourceTupleForWriter(b, gen, first, newID)
 			if err != nil {
 				return err
 			}
@@ -779,7 +779,7 @@ func TestCompareGraphSourceAppendsRequiresExactBoundedPairs(t *testing.T) {
 			if err := rows.PutSource(b, gen, first, newID, add); err != nil {
 				return err
 			}
-			tuple, err := rows.sourceTuple(gen, rowcodec.SourceFamily, first, newID)
+			tuple, err := rows.sourceTupleForWriter(b, gen, first, newID)
 			if err != nil {
 				return err
 			}
