@@ -15,10 +15,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 )
 
@@ -1768,16 +1770,68 @@ func TestEdgeDeleteReceiptFollowerConvergesAndRecoversAboveCausalLimit(t *testin
 }
 
 func TestStoredEdgeDeleteReceiptSurvivesInterruptedPublication(t *testing.T) {
+	t.Run("ordered duplicate slots", func(t *testing.T) {
+		checkStoredEdgeDeleteReceiptInterruption(t, false)
+	})
+	t.Run("certified singleton with deferred Sources", func(t *testing.T) {
+		checkStoredEdgeDeleteReceiptInterruption(t, true)
+	})
+}
+
+func checkStoredEdgeDeleteReceiptInterruption(t *testing.T, deferred bool) {
+	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
-	config := durableRuntimeTestConfig("")
+	config := durableRuntimeTestConfig(dir)
+	if deferred {
+		config.NamespaceFormat = keyspace.Version
+		config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graph.RetainDanglingEdgeHistory()
+			graphcache.EnableStorageKeyPrefixIndex(graph)
+			return nil
+		}
+	}
 	config.BaselineCodec = &receiptBaselineTestCodec{}
 	runtime, executor := openTarpReceiptTestRuntime(t, dir, config, true)
 	key := &pb.EdgeKey{Tail: "tail", Head: "head"}
-	if _, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}}); err != nil {
+	if _, err := executor.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 3}}); err != nil {
 		t.Fatal(err)
 	}
-	request := &pb.DeleteEdgesRequest{Edges: []*pb.EdgeKey{key, key}, ReceiptContext: publicReceiptContext(t, runtime, 0x65, 2)}
+	keys, wantExisted := []*pb.EdgeKey{key, key}, []bool{true, false}
+	var previous *graphstore.ReadView
+	var selectedKey graphstore.EdgeKey[string]
+	var priorID graphstore.SourceID
+	var retired uint64
+	if deferred {
+		const adds = 130
+		req := &pb.AddEdgesRequest{}
+		for i := 1; i <= adds; i++ {
+			req.Edges = append(req.Edges, &pb.Edge{Tail: key.Tail, Head: key.Head, Weight: 1})
+			id := graphcache.ContribID{byte(i)}
+			req.ContribIds = append(req.ContribIds, id[:])
+		}
+		if _, err := executor.Public().AddEdges(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if err := runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		runtime, executor = openCertifiedReceiptGraph(t, config)
+		if !runtime.graph.UsesSettledUnprojectedEdgeHeaders() || runtime.graph.ResidentEdgeCount() != 0 {
+			t.Fatal("certified fixture retained the Edge header in memory")
+		}
+		var err error
+		previous, err = runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = previous.Close() })
+		selectedKey = graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + key.Tail, Head: keyspace.DataPrefix + key.Head}
+		priorID.ContribID = graphcache.ContribID{adds}
+		retired = adds + 1
+		keys, wantExisted = keys[:1], wantExisted[:1]
+	}
+	request := &pb.DeleteEdgesRequest{Edges: keys, ReceiptContext: publicReceiptContext(t, runtime, 0x65, len(keys))}
 	// Keep the real Tarp WAL and interrupt only its in-memory ring publication.
 	// At this point the graph, receipt and origin rows already share a commit.
 	tip, _ := runtime.log.LastSeq()
@@ -1795,20 +1849,42 @@ func TestStoredEdgeDeleteReceiptSurvivesInterruptedPublication(t *testing.T) {
 	var interrupted any
 	func() {
 		defer func() { interrupted = recover() }()
-		_, _ = executor.DeleteEdges(ctx, request)
+		_, _ = executor.Public().DeleteEdges(ctx, request)
 	}()
 	if interrupted != fault || !executor.receiptCommitFaulted {
 		t.Fatalf("interrupted receipt publication: %v, fenced=%t", interrupted, executor.receiptCommitFaulted)
 	}
+	if deferred {
+		if obs := runtime.GraphStore().StorageObservation(); obs.GraphSourceRetirementPendingPairs != retired {
+			t.Fatalf("interrupted commit did not publish Source debt: %+v", obs)
+		}
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if source, found, err := rows.GetSelectedSource(ctx, previous, selectedKey, priorID); err != nil || !found || source.Weight != 1 {
+			t.Fatalf("interrupted commit lost the prior selected Source: %+v/%t/%v", source, found, err)
+		}
+		if err := previous.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runtime, executor = openTarpReceiptTestRuntime(t, dir, config, false)
-	if _, live := runtime.graph.GetWeight(key.Tail, key.Head); live {
-		t.Fatal("recovery restored a deleted edge")
+	if deferred {
+		runtime, executor = openCertifiedReceiptGraph(t, config)
+		if obs := runtime.GraphStore().StorageObservation(); obs.GraphSourceRetirementPendingPairs != retired {
+			t.Fatalf("reopened commit lost Source debt: %+v", obs)
+		}
+	} else {
+		runtime, executor = openTarpReceiptTestRuntime(t, dir, config, false)
 	}
-	replay, err := executor.DeleteEdges(ctx, request)
-	if err != nil || replay.GetDeleted() != 1 || !reflect.DeepEqual(replay.GetExisted(), []bool{true, false}) {
+	if _, err := executor.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: key.Tail, Head: key.Head}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("recovery did not preserve Edge absence: %v", err)
+	}
+	replay, err := executor.Public().DeleteEdges(ctx, request)
+	if err != nil || replay.GetDeleted() != 1 || !reflect.DeepEqual(replay.GetExisted(), wantExisted) {
 		t.Fatalf("recovered original Delete result = %v, %v", replay, err)
 	}
 	if got, _ := runtime.log.LastSeq(); got != tip+1 {
