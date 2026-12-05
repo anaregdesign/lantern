@@ -2270,7 +2270,7 @@ func TestPublishRemoteMutation_BoundsReceiptStructureThroughPromotion(t *testing
 	}
 }
 
-func TestPublishRemoteMutation_BoundsDirectStructureThroughOriginalRepair(t *testing.T) {
+func TestPublishRemoteMutation_BoundsDirectStructureThroughRefusalAndRetry(t *testing.T) {
 	ctx := t.Context()
 	rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
 	s := rt.Executor()
@@ -2308,14 +2308,20 @@ func TestPublishRemoteMutation_BoundsDirectStructureThroughOriginalRepair(t *tes
 		}
 		return nil
 	}
+	revision := rt.GraphStore().CommittedRevision()
 	for index := range 2 {
 		if err := s.ApplyMutation(ctx, mutations[index]); connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, rejection) {
 			t.Fatalf("WAL refusal for disjoint Original %d = %v", index, err)
 		}
 		pending := s.pendingMutations[ids[index]][1]
-		if pending == nil || !pending.applied || !pending.faulted || pending.walOp == nil ||
+		if pending == nil || pending.applied || pending.faulted || pending.walOp != nil ||
 			!proto.Equal(pending.mutation, mutations[index]) || pending.directFrontier != (index == 1) {
-			t.Fatalf("Original %d lost its exact ownership: %+v", index, pending)
+			t.Fatalf("refused delivery %d lost its unapplied Original: %+v", index, pending)
+		}
+		if attempts[index] != 1 || requireCommittedOriginSequence(t, s, ids[index]) != 0 ||
+			rt.graph.VertexCount() != 0 || rt.log.Len() != 0 || rt.GraphStore().CommittedRevision() != revision ||
+			s.publicationFaultCount != 0 {
+			t.Fatal("definite refusal changed the applied or durable cut")
 		}
 	}
 	regular, frontier := s.pendingDirectStructure, s.pendingDirectFrontier
@@ -2324,19 +2330,18 @@ func TestPublishRemoteMutation_BoundsDirectStructureThroughOriginalRepair(t *tes
 		s.pendingCount != 2 || s.pendingFutureStructure != 0 {
 		t.Fatalf("direct accounting = regular %d, frontier %+v, pending %d", regular, frontier, s.pendingCount)
 	}
-	revision := rt.GraphStore().CommittedRevision()
 	if err := s.ApplyMutation(ctx, mutations[2]); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, protoschema.ErrRequestStructureLimit) {
 		t.Fatalf("fresh contiguous peer at structural capacity = %v", err)
 	}
 	if _, exists := rt.graph.GetVertex(key(2)); exists || attempts[2] != 0 || rt.GraphStore().CommittedRevision() != revision ||
 		s.pendingCount != 2 || s.pendingDirectStructure != regular || s.pendingDirectFrontier != frontier ||
-		s.pendingMutations[ids[2]] != nil || s.publicationFaultCount != 2 {
+		s.pendingMutations[ids[2]] != nil || s.publicationFaultCount != 0 {
 		t.Fatal("structural refusal touched a new scope or changed the existing Originals")
 	}
 	reject[1] = false
 	if err := s.ApplyMutation(ctx, mutations[1]); err != nil || s.pendingDirectFrontier != nil ||
 		s.pendingDirectStructure != regular || requireCommittedOriginSequence(t, s, ids[1]) != 1 {
-		t.Fatalf("exact frontier repair did not release its structure: %v", err)
+		t.Fatalf("frontier retry did not release its structure: %v", err)
 	}
 	reject[2] = false
 	if err := s.ApplyMutation(ctx, mutations[2]); err != nil || attempts[2] == 0 ||
@@ -2347,7 +2352,10 @@ func TestPublishRemoteMutation_BoundsDirectStructureThroughOriginalRepair(t *tes
 	if err := s.ApplyMutation(ctx, mutations[0]); err != nil || s.pendingDirectStructure != 0 ||
 		s.pendingDirectFrontier != nil || s.pendingCount != 0 || s.pendingBytes != 0 ||
 		s.publicationFaultCount != 0 || requireCommittedOriginSequence(t, s, ids[0]) != 1 {
-		t.Fatalf("exact regular repair did not release its structure: %v", err)
+		t.Fatalf("regular retry did not release its structure: %v", err)
+	}
+	if attempts != [len(ids)]int{2, 2, 1} || rt.log.Len() != len(ids) || rt.graph.VertexCount() != 3*len(mutations[0].GetOp().GetReplicatedPutVertices().GetEntries()) {
+		t.Fatalf("retry wrote the wrong set of Originals: attempts %v, relay %d, Vertices %d", attempts, rt.log.Len(), rt.graph.VertexCount())
 	}
 }
 

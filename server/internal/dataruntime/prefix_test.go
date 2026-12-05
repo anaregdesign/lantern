@@ -1242,14 +1242,17 @@ func checkStoredEdgePrefixDeleteMasksOwnedVertexAbsence(t *testing.T, endpoint s
 	}
 	write := rt.tarp.stage
 	vertexRejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Vertex Delete")}
-	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
-		return vertexRejected
-	}
-	if err := svc.ApplyMutation(ctx, remove); !errors.Is(err, vertexRejected) {
+	err = withStoredEdgePrefixPeerOnDirtyCut(t, rt, svc, func() error {
+		rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+			return vertexRejected
+		}
+		return svc.ApplyMutation(ctx, remove)
+	})
+	if !errors.Is(err, vertexRejected) {
 		t.Fatalf("pending Vertex Delete = %v", err)
 	}
-	pending := svc.pendingMutations[peer][remove.Seq]
-	if pending == nil || !pending.applied || !edgePrefixOwnsVertexAbsences(pending.walOp) {
+	pending := svc.provedPeerGraphOwner(peer)
+	if pending == nil || !pending.applied || !edgePrefixOwnsVertexAbsences(pending.walOp) || svc.publicationFaultCount != 1 {
 		t.Fatal("missing original applied endpoint absence")
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject Edge prefix Delete")}
@@ -1348,10 +1351,12 @@ func checkCausalEdgePrefixDeleteDefersUnprovedOmittedScope(t *testing.T, rt *Ser
 		}}},
 	}
 	rejected := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("reject overlapping protected Add")}
-	restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 4}}, rejected)
-	err := svc.ApplyMutation(ctx, add)
-	restore()
-	if !errors.Is(err, rejected) {
+	err := withStoredEdgePrefixPeerOnDirtyCut(t, rt, svc, func() error {
+		restore := rejectStoredAddStage(t, rt, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 4}}, rejected)
+		defer restore()
+		return svc.ApplyMutation(ctx, add)
+	})
+	if !errors.Is(err, rejected) || svc.provedPeerGraphOwner(peer) == nil || svc.publicationFaultCount != 1 {
 		t.Fatalf("pending overlapping protected Add = %v", err)
 	}
 	seq := svc.LocalSeq(rt.NodeID())
@@ -1366,6 +1371,31 @@ func checkCausalEdgePrefixDeleteDefersUnprovedOmittedScope(t *testing.T, rt *Ser
 	if res, err := svc.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}); err != nil || res.GetEdge().GetWeight() != 4 {
 		t.Fatalf("deferred prefix changed the survivor: %v/%v", res, err)
 	}
+}
+
+// Run the peer attempt with an independent applied Original. Then repair that
+// Original so only the peer's exact owner can affect the prefix ordering proof.
+func withStoredEdgePrefixPeerOnDirtyCut(t *testing.T, rt *ServingRuntime, svc *Executor, apply func() error) error {
+	t.Helper()
+	write := rt.tarp.stage
+	defer func() { rt.tarp.stage = write }()
+	refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("hold independent Vertex Put")}
+	rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+		return refused
+	}
+	if err := retainLocalVertexOriginalForTest(t, svc, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "independent"}}); !errors.Is(err, refused) || svc.pendingLocalMutation == nil {
+		t.Fatalf("independent Original = %v", err)
+	}
+	rt.tarp.stage = write
+	peerErr := apply()
+	rt.tarp.stage = write
+	gate := svc.lockPublicationGate("test_prefix_seed_repair", false)
+	err := svc.repairLocalOriginWrite(t.Context(), svc.pendingLocalMutation)
+	gate.Unlock()
+	if err != nil || svc.pendingLocalMutation != nil {
+		t.Fatalf("could not isolate the peer Original: %v", err)
+	}
+	return peerErr
 }
 
 func TestStoredAppliedEdgePrefixDeleteRetainsExactRejectedOwner(t *testing.T) {
