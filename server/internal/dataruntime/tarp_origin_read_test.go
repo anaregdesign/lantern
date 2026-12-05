@@ -55,25 +55,8 @@ func testFreshPeerOriginRotation(t *testing.T, withReceipt bool) {
 		t.Fatal(err)
 	}
 	db := runtime.GraphStore()
-	const capacity = 32 << 20
-	budget := scratch.NewVolumeBudget(capacity)
-	if err := db.SetVolumeBudget(budget); err != nil {
-		t.Fatal(err)
-	}
-	volume, err := os.Open(db.Directory())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = volume.Close() }()
-	raw, err := volume.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	full, err := budget.ReserveConnection(ctx, raw, capacity, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer full.Release()
+	budget, fill := configureOriginRotationVolume(t, db)
+	full := fill()
 
 	original := mutation(next, "next")
 	var receiptID []byte
@@ -115,7 +98,7 @@ func testFreshPeerOriginRotation(t *testing.T, withReceipt bool) {
 	} else if !proto.Equal(pending.mutation, original) {
 		t.Fatal("volume refusal changed the pending Graph original")
 	}
-	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) {
+	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: originRotationTestVolumeBytes, Refusals: 1}) {
 		t.Fatalf("volume accounting after refusal = %+v", got)
 	}
 	request := &pb.GetVertexRequest{Key: "next"}
@@ -145,6 +128,34 @@ func testFreshPeerOriginRotation(t *testing.T, withReceipt bool) {
 	}
 	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) {
 		t.Fatalf("peer retry retained overlap: %+v", got)
+	}
+}
+
+const originRotationTestVolumeBytes = 32 << 20
+
+func configureOriginRotationVolume(t *testing.T, db *graphstore.DB) (*scratch.VolumeBudget, func() *scratch.VolumeLease) {
+	t.Helper()
+	budget := scratch.NewVolumeBudget(originRotationTestVolumeBytes)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	volume, err := os.Open(db.Directory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = volume.Close() })
+	raw, err := volume.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return budget, func() *scratch.VolumeLease {
+		t.Helper()
+		lease, err := budget.ReserveConnection(t.Context(), raw, originRotationTestVolumeBytes, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lease.Release)
+		return lease
 	}
 }
 
@@ -882,7 +893,17 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	}
 	second := put(owner, 2, "tail", "head")
 	refuse(second, originRow{seq: 1, hlc: hlcFromProto(first.Hlc)})
-	if err := replica.ApplyMutation(ctx, put(disjoint, 1, "other-tail", "other-head")); err != nil {
+	budget, fill := configureOriginRotationVolume(t, runtime.GraphStore())
+	full := fill()
+	newPeer := put(disjoint, 1, "other-tail", "other-head")
+	if err := replica.ApplyMutation(ctx, newPeer); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("new peer while an Original needs repair and the volume is full: %v", err)
+	}
+	if replica.publicationFaultCount != 1 || requireCommittedOriginSequence(t, replica, disjoint) != 0 {
+		t.Fatal("fresh peer's refusal changed the committed cut or retained repair")
+	}
+	full.Release()
+	if err := replica.ApplyMutation(ctx, newPeer); err != nil {
 		t.Fatalf("disjoint peer advance: %v", err)
 	}
 	image.mu.RLock()
@@ -909,9 +930,14 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 		t.Fatal("namespaced Receipt runtime retained an Origin projection")
 	}
 	check()
+	full = fill()
 	if err := replica.ApplyMutation(ctx, second); err != nil || replica.publicationFaultCount != 0 {
 		t.Fatalf("original Graph WAL repair = %v, pending faults = %d", err, replica.publicationFaultCount)
 	}
+	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: originRotationTestVolumeBytes, Refusals: 1}) {
+		t.Fatalf("Original repair acquired a fresh operation's charge: %+v", got)
+	}
+	full.Release()
 	want[hex.EncodeToString(owner[:])] = 3
 	check()
 

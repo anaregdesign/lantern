@@ -88,7 +88,7 @@ func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, prev
 		var volume *scratch.VolumeBudget
 		// Apply the cooperating quota before new work can change the local
 		// graph. Repairs keep custody of an already accepted Original.
-		if newOperation && s.publicationFaultCount == 0 {
+		if newOperation {
 			volume = relay.db.VolumeBudget()
 		}
 		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin, volume); err != nil {
