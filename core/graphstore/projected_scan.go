@@ -73,15 +73,15 @@ func (r *Rows[K, V]) liveVertexRange(ctx context.Context, cut GenerationRows, lo
 					yield(zero, err)
 					return
 				}
-				if !cache.IsLiveAt(row.entry.Vertex.Expiration, now) {
+				if !cache.IsLiveAt(row.Vertex.Expiration, now) {
 					continue
 				}
-				vertex, err := r.DecodeVertexBytes(row.entry.Key, row.entry.Vertex)
+				vertex, err := r.DecodeVertexBytes(row.Key, row.Vertex)
 				if err != nil {
 					yield(zero, err)
 					return
 				}
-				if !yield(VertexEntry[K, V]{row.entry.Key, vertex}, nil) {
+				if !yield(VertexEntry[K, V]{row.Key, vertex}, nil) {
 					return
 				}
 			}

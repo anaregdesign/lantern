@@ -415,6 +415,92 @@ func TestCompareGraphVertexReplacementAdmitsPairsBeforeDATA(t *testing.T) {
 	}
 }
 
+func TestCompareGraphVertexReplacementDoesNotLoadUnneededAttachments(t *testing.T) {
+	for _, removing := range []bool{false, true} {
+		name := "elapsed insertion before active payload"
+		if removing {
+			name = "owned removal before hidden payload"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, rows := openGraphSealTestStore(t)
+			const early, late = "a\x00early", "b\x00late"
+			at := time.Unix(10, 0).UTC()
+			floorKey := FloorKey[string]{Kind: VertexBarrier, Key: early}
+			floor := Floor{HLC: hlc.Timestamp{WallNs: 1}}
+			previous := Vertex[string]{Value: strings.Repeat("active wide\x00", 128<<10)}
+			selected := Vertex[string]{Value: strings.Repeat("hidden wide\x00", 128<<10)}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				if removing {
+					return errors.Join(rows.PutVertex(w, gen, early, previous), rows.PutFloor(w, gen, floorKey, floor))
+				}
+				return rows.PutVertex(w, gen, late, previous)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(target.Abort)
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				if removing {
+					return errors.Join(rows.PutVertex(w, gen, late, selected), rows.PutFloor(w, gen, floorKey, floor))
+				}
+				return errors.Join(rows.PutVertex(w, gen, late, selected), rows.PutVertex(w, gen, early, Vertex[string]{
+					Value: "not live on the normalized cut", Expiration: at,
+				}))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			compare := func() (plan *GraphVertexReplacement[string], err error) {
+				err = target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+					plan, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+					return err
+				})
+				return plan, err
+			}
+			unneeded := previous.Value
+			if removing {
+				unneeded = selected.Value
+			}
+			restore := corruptDATAValue(t, db.Directory(), []byte(unneeded))
+			plan, err := compare()
+			restore()
+			if plan != nil || err != nil {
+				t.Fatalf("ineligible shape fetched an unrelated attachment: plan=%v err=%v", plan, err)
+			}
+
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				return rows.PutVertex(w, gen, early, Vertex[string]{Value: "live"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			plan, err = compare()
+			if err != nil || plan == nil || !plan.ChangesVertexMembership() {
+				t.Fatalf("eligible shapes could not be retried: plan=%v err=%v", plan, err)
+			}
+			insertions := slices.Collect(plan.VertexInsertions())
+			inserted, retained := early, late
+			if removing {
+				inserted, retained = late, early
+			}
+			if len(insertions) != 1 || insertions[0].Key != inserted || !insertions[0].Expiration.IsZero() ||
+				plan.VertexRemovals() != nil || db.CommittedRevision() != old.Revision {
+				t.Fatalf("retry changed the selected cut or proved the wrong edit: %v", insertions)
+			}
+			if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, retained); err != nil || !found || got != previous {
+				t.Fatalf("prior pin lost the original Vertex: found=%t err=%v", found, err)
+			}
+		})
+	}
+}
+
 func TestCompareGraphVertexReplacementDescriptorLimit(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

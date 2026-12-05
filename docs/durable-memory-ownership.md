@@ -61,6 +61,15 @@ bounds individual Graph reads, not the aggregate of reconstructed keys, both
 sides of a comparison, opaque service rows and concurrent pins. It does not
 account for native copy or reopen work.
 
+The Snapshot Vertex descriptor planner joins ordered keys and fixed headers
+before reading either attachment. It reads one payload for an eligible
+insertion or removal and at most two for an exact matched-key comparison.
+The predecessor payload is released before decoding the selected payload
+or advancing the join. A successful proof still verifies every attachment
+on both cuts. This bound is specific to raw payloads in the descriptor
+planner; the physical digest pass, keys, decode scratch, retained edit plan
+and Tarp buffers have separate lifetimes.
+
 ## Derived and transient state
 
 | State | Current owner and bound | Lifetime and remaining work |

@@ -191,42 +191,75 @@ func (r *Rows[K, V]) VerifiedVertexBytesWithReadCharge(ctx context.Context, snap
 }
 
 func (r *Rows[K, V]) verifiedVertexBytes(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool, admitKey func(int) error, charge func(K, VertexHeader, int) error) iter.Seq2[VertexEntry[K, []byte], error] {
-	return func(yield func(VertexEntry[K, []byte], error) bool) {
-		for row, err := range r.verifiedVertexRecordsMatching(ctx, snap, gen, includes, charge, admitKey) {
-			if !yield(row.entry, err) || err != nil {
-				return
-			}
-		}
+	return r.vertexRecordsInBounds(ctx, snap, gen, false, includes, verifiedVertexBounds(ctx, snap, gen), charge, admitKey)
+}
+
+type vertexRecordPair[K comparable] struct {
+	key        K
+	attachment tarp.Entry
+	header     VertexHeader
+}
+
+func (p vertexRecordPair[K]) encodedKey() []byte {
+	return p.attachment.Key[graphImageFamilyOffset+1:]
+}
+
+func (p vertexRecordPair[K]) read(ctx context.Context, snap *tarp.Snapshot) (Vertex[[]byte], error) {
+	value, err := readAdmittedVertexAttachment(ctx, snap, p.attachment.Key, p.header.PayloadBytes)
+	if err != nil {
+		return Vertex[[]byte]{}, err
 	}
+	return matchVertexAttachment(p.header, value)
 }
 
-type verifiedVertexRecord[K comparable] struct {
-	encodedKey []byte
-	entry      VertexEntry[K, []byte]
-}
-
-func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[verifiedVertexRecord[K], error] {
-	return r.verifiedVertexRecordsMatching(ctx, snap, gen, nil, nil, nil)
-}
-
-func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool, charge func(K, VertexHeader, int) error, admitKey func(int) error) iter.Seq2[verifiedVertexRecord[K], error] {
-	return r.vertexRecordsInBounds(ctx, snap, gen, false, includes, func(family byte, prefix []byte) (scanBounds, error) {
+func verifiedVertexBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64) func(byte, []byte) (scanBounds, error) {
+	return func(family byte, prefix []byte) (scanBounds, error) {
 		if family == rowcodec.VertexFamily {
 			if err := verifyGraphFamilyBounds(ctx, snap, gen, prefix); err != nil {
 				return scanBounds{}, err
 			}
 		}
 		return prefixBounds(prefix), nil
-	}, charge, admitKey)
+	}
 }
 
-// Pair ordered keys from each family on the same snapshot. Keeping the header
-// as the pulled iterator avoids holding two large payloads while advancing it.
 func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
 	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), charge func(K, VertexHeader, int) error, admitKey func(int) error,
-) iter.Seq2[verifiedVertexRecord[K], error] {
-	return func(yield func(verifiedVertexRecord[K], error) bool) {
-		var zero verifiedVertexRecord[K]
+) iter.Seq2[VertexEntry[K, []byte], error] {
+	return func(yield func(VertexEntry[K, []byte], error) bool) {
+		var zero VertexEntry[K, []byte]
+		for pair, err := range r.vertexPairsInBounds(ctx, snap, gen, reverse, includes, bounds, admitKey) {
+			if err == nil && charge != nil {
+				err = charge(pair.key, pair.header, len(pair.attachment.Key))
+			}
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			var vertex Vertex[[]byte]
+			if includes == nil {
+				vertex, err = pair.read(ctx, snap)
+			} else {
+				vertex, err = matchVertexAttachment(pair.header, pair.attachment.Value)
+			}
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(VertexEntry[K, []byte]{Key: pair.key, Vertex: vertex}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// The complete pair traversal can advance ordered headers without reading
+// attachment DATA. Selective recovery still verifies all physical DATA.
+func (r *Rows[K, V]) vertexPairsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
+	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), admitKey func(int) error,
+) iter.Seq2[vertexRecordPair[K], error] {
+	return func(yield func(vertexRecordPair[K], error) bool) {
+		var zero vertexRecordPair[K]
 		first, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexFamily)
 		if err != nil {
 			yield(zero, err)
@@ -291,27 +324,7 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 				yield(zero, err)
 				return
 			}
-			if charge != nil {
-				if err := charge(k, header, len(row.Key)); err != nil {
-					yield(zero, err)
-					return
-				}
-			}
-			if includes == nil {
-				row.Value, err = readAdmittedVertexAttachment(ctx, snap, row.Key, header.PayloadBytes)
-				if err != nil {
-					yield(zero, err)
-					return
-				}
-			}
-			vertex, err := matchVertexAttachment(header, row.Value)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			if !yield(verifiedVertexRecord[K]{row.Key[len(first):], VertexEntry[K, []byte]{
-				Key: k, Vertex: vertex,
-			}}, nil) {
+			if !yield(vertexRecordPair[K]{key: k, attachment: row, header: header}, nil) {
 				return
 			}
 		}

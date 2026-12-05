@@ -215,12 +215,12 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 				yield(zero, err)
 				return
 			}
-			value, err := r.DecodeVertexBytes(row.entry.Key, row.entry.Vertex)
+			value, err := r.DecodeVertexBytes(row.Key, row.Vertex)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			if !yield(VertexEntry[K, V]{row.entry.Key, value}, nil) {
+			if !yield(VertexEntry[K, V]{row.Key, value}, nil) {
 				return
 			}
 		}
