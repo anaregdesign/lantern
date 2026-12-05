@@ -7941,8 +7941,18 @@ func TestGraphOnlyDisjointFinitePointsDuringDetachedReset(t *testing.T) {
 }
 
 func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *testing.T) {
-	for _, order := range []string{"first publication", "Original then terminal C2", "terminal C2 then Original"} {
-		t.Run(order, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		local, c2First, mixed bool
+	}{
+		{name: "first publication", local: true},
+		{name: "Original then terminal C2"},
+		{name: "terminal C2 then Original", c2First: true},
+		{name: "mixed first publication", local: true, mixed: true},
+		{name: "mixed Original then terminal C2", mixed: true},
+		{name: "mixed terminal C2 then Original", c2First: true, mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
 				runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
@@ -7972,11 +7982,30 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 
 				time.Sleep(time.Until(beforeExpiry))
 				expiry := time.Now().Add(time.Minute)
+				fresh := graphstore.EdgeKey[string]{Tail: "data:fresh-tail", Head: "data:fresh-head"}
+				createdID := graphcache.ContribID{0xc8}
+				request := &pb.AddEdgesRequest{
+					Edges:      []*pb.Edge{{Tail: "finite", Head: "head", Weight: 7, Expiration: timestamppb.New(expiry)}},
+					ContribIds: [][]byte{addedID[:]},
+				}
+				positions := []uint32{0}
+				outcomes := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 10}}
+				weights := []float32{10}
+				if tc.mixed {
+					request.Edges = append(request.Edges, &pb.Edge{Tail: "fresh-tail", Head: "fresh-head", Weight: 11},
+						&pb.Edge{Tail: "finite", Head: "head", Weight: 99, Expiration: timestamppb.New(expiry)})
+					request.ContribIds = append(request.ContribIds, createdID[:], addedID[:])
+					positions = append(positions, 1)
+					outcomes = append(outcomes, graphcache.EdgeAddOutcome{Accepted: true, Effective: 11}, graphcache.EdgeAddOutcome{Effective: 10})
+					weights = append(weights, 11, 10)
+				}
+				peer := proto.CloneOf(request)
+				for _, edge := range peer.Edges {
+					edge.Tail, edge.Head = keyspace.DataPrefix+edge.Tail, keyspace.DataPrefix+edge.Head
+				}
 				add := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: addOrigin[:], Seq: 1,
 					Hlc: newHLC(runtime.clock.Now().WallNs, addOrigin),
-					Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-						Edge: &pb.Edge{Tail: target.Tail, Head: target.Head, Weight: 7, Expiration: timestamppb.New(expiry)}, ContribId: addedID[:],
-					}}}}
+					Op:  &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: peer}}}
 				old, err := runtime.GraphStore().Read()
 				if err != nil {
 					t.Fatal(err)
@@ -8003,6 +8032,24 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 					} else if !proto.Equal(vertex.Value, base.Value) || !vertex.Expiration.Equal(base.Expiration) {
 						t.Fatalf("unselected revival changed the prior endpoint: %+v", vertex)
 					}
+					if tc.mixed {
+						if !revived {
+							if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, fresh); err != nil {
+								return err
+							}
+						} else {
+							got, present, err := rows.GetSource(view.Snapshot, view.Generation, fresh, graphstore.SourceID{ContribID: createdID})
+							if err != nil || !present || got.Weight != 11 || !got.Expiration.IsZero() {
+								t.Fatalf("new bucket did not keep its own accepted Source: %+v/%t/%v", got, present, err)
+							}
+						}
+						for _, key := range [...]string{fresh.Tail, fresh.Head} {
+							got, present, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+							if err != nil || present != revived || present && (got.Value != nil || !got.Expiration.IsZero() || got.HLC != (hlc.Timestamp{})) {
+								t.Fatalf("new implicit endpoint %q = %+v/%t/%v, want presence %t", key, got, present, err, revived)
+							}
+						}
+					}
 					if terminal {
 						return rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, target)
 					}
@@ -8021,7 +8068,7 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 					}
 				}
 				resident := runtime.graph.ResidentEdgeCount()
-				if order == "first publication" {
+				if tc.local {
 					writer := runtime.tarp.stage
 					staged := false
 					runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], stage graphcache.StorageRowWriter[string, *pb.Vertex]) error {
@@ -8030,17 +8077,15 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 					}
 					local := runtime.NodeID()
 					sequence := requireCommittedOriginSequence(t, executor, local)
-					response, err := public.AddEdge(ctx, &pb.AddEdgeRequest{
-						Edge: &pb.Edge{Tail: "finite", Head: "head", Weight: 7, Expiration: timestamppb.New(expiry)}, ContribId: addedID[:],
-					})
+					response, err := public.AddEdges(ctx, request)
 					runtime.tarp.stage = writer
-					if !staged || err != nil || response.GetEffectiveWeight() != 10 ||
+					if !staged || err != nil || !slices.Equal(response.GetEffectiveWeights(), weights) ||
 						requireCommittedOriginSequence(t, executor, local) != sequence+1 || executor.pendingLocalMutation != nil {
 						t.Fatalf("first ordinary Add did not stage and select: %t/%v/%v", staged, response, err)
 					}
 					check(true, true, false)
 				} else {
-					restore := rejectStoredAddStage(t, runtime, []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 10}}, refusal)
+					restore := rejectStoredAddStage(t, runtime, outcomes, refusal)
 					err := executor.ApplyMutation(ctx, add)
 					restore()
 					if !errors.Is(err, refusal) || runtime.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, executor, addOrigin) != 0 {
@@ -8052,7 +8097,8 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 						t.Fatal("refused Add lost its Original")
 					}
 					effect, ok := pending.walOp.(*graphAddEffectEnvelope)
-					if !ok || effect.ownedRows != nil || !effect.addStorage.Floors.HasWriteScope() || len(effect.addStorage.EndpointRevivals) != 1 {
+					if !ok || effect.ownedRows != nil || !effect.addStorage.Floors.HasWriteScope() || len(effect.addStorage.EndpointRevivals) != 1 ||
+						!slices.Equal(effect.AcceptedIndexes, positions) {
 						t.Fatal("refused Add lacked independent C2 and Endpoint custody")
 					}
 					original, err := encodeReceiptWALUnion(effect)
@@ -8073,7 +8119,7 @@ func TestGraphOnlySelectedAppendRevivalSurvivesTerminalContributionDelete(t *tes
 						}
 					}
 					time.Sleep(time.Until(expiry))
-					c2First := order == "terminal C2 then Original"
+					c2First := tc.c2First
 					if !c2First {
 						repair()
 						check(true, true, false)

@@ -147,11 +147,7 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 	}
 	for _, bucket := range plan.buckets {
 		if bucket.create {
-			if plan.writeDormantEndpoints {
-				s.storedAppend = nil
-				return nil
-			}
-			ok, err := s.qualifyOrdinaryMixedAppend(ctx, view, items)
+			ok, err := s.qualifyOrdinaryMixedAppend(ctx, view, items, now)
 			if !ok {
 				s.storedAppend = nil
 			}
@@ -162,49 +158,53 @@ func (s *stagedEdgeAdd[S, T]) planOrdinaryAppendRepair(ctx context.Context, item
 		s.storedAppend = nil
 		return nil
 	}
-	ok, err := s.qualifyOrdinaryAppendRevival(ctx, view, endpoints, now)
-	if !ok {
-		s.storedAppend = nil
-	}
-	return err
-}
-
-func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryAppendRevival(ctx context.Context, view *graphstore.ReadView, endpoints []S, at time.Time) (bool, error) {
-	c, plan := s.cache, s.storedAppend
 	for _, key := range endpoints {
 		if plan.endpoints[key] {
 			continue
 		}
-		prior := plan.unprojectedEndpoints[key]
-		if !plan.writeDormantEndpoints || !prior.present || cache.IsLiveAt(prior.meta.Expiration, at) {
-			return false, nil
+		ok, err := s.qualifyOrdinaryAppendRevival(ctx, view, key, now)
+		if !ok {
+			s.storedAppend = nil
+			return err
 		}
-		if c.pendingVertexAbsenceLocked(key) != nil || c.appliedVertexSlotLocked(key).kind == appliedVertexWarm {
-			return false, nil
-		}
-		before, err := c.storage.checkedVertexRow(ctx, view, key)
-		if err != nil {
-			return false, c.storage.fence(err)
-		}
-		if !prior.matches(before.preimage.meta, before.preimage.present) {
-			return false, c.storage.fence(fmt.Errorf("%w: ordinary Edge Add revival lost its selected Vertex preimage", graphstore.ErrInvalidRow))
-		}
-		degree, err := c.committedEndpointIncidenceLocked(ctx, view, key)
-		if err != nil {
-			return false, c.storage.fence(err)
-		}
-		if degree == (graphstore.TopologyDegree{}) {
-			return false, c.storage.fence(fmt.Errorf("%w: ordinary Edge Add revival lacks selected incidence", graphstore.ErrInvalidRow))
-		}
-		if plan.ordinaryRepairEndpoints == nil {
-			plan.ordinaryRepairEndpoints = make(map[S]storedVertexPhysicalRow)
-		}
-		plan.ordinaryRepairEndpoints[key] = before
 	}
+	return nil
+}
+
+func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryAppendRevival(ctx context.Context, view *graphstore.ReadView, key S, at time.Time) (bool, error) {
+	c, plan := s.cache, s.storedAppend
+	if before, checked := plan.ordinaryRepairEndpoints[key]; checked {
+		return before.preimage.present, nil
+	}
+	prior := plan.unprojectedEndpoints[key]
+	if !plan.writeDormantEndpoints || !prior.present || cache.IsLiveAt(prior.meta.Expiration, at) {
+		return false, nil
+	}
+	if c.pendingVertexAbsenceLocked(key) != nil || c.appliedVertexSlotLocked(key).kind == appliedVertexWarm {
+		return false, nil
+	}
+	before, err := c.storage.checkedVertexRow(ctx, view, key)
+	if err != nil {
+		return false, c.storage.fence(err)
+	}
+	if !prior.matches(before.preimage.meta, before.preimage.present) {
+		return false, c.storage.fence(fmt.Errorf("%w: ordinary Edge Add revival lost its selected Vertex preimage", graphstore.ErrInvalidRow))
+	}
+	degree, err := c.committedEndpointIncidenceLocked(ctx, view, key)
+	if err != nil {
+		return false, c.storage.fence(err)
+	}
+	if degree == (graphstore.TopologyDegree{}) {
+		return false, c.storage.fence(fmt.Errorf("%w: ordinary Edge Add revival lacks selected incidence", graphstore.ErrInvalidRow))
+	}
+	if plan.ordinaryRepairEndpoints == nil {
+		plan.ordinaryRepairEndpoints = make(map[S]storedVertexPhysicalRow)
+	}
+	plan.ordinaryRepairEndpoints[key] = before
 	return true, nil
 }
 
-func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S]) (bool, error) {
+func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], at time.Time) (bool, error) {
 	c, plan := s.cache, s.storedAppend
 	buckets := make(map[EdgeKey[S]]struct{}, len(plan.buckets))
 	hasExisting := false
@@ -217,6 +217,13 @@ func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, vi
 		}
 		for _, endpoint := range [...]S{key.Tail, key.Head} {
 			if plan.endpoints[endpoint] {
+				continue
+			}
+			if bucket.present {
+				ok, err := s.qualifyOrdinaryAppendRevival(ctx, view, endpoint, at)
+				if !ok {
+					return false, err
+				}
 				continue
 			}
 			if !bucket.create || plan.endpointPreimages[endpoint].present ||
@@ -271,6 +278,11 @@ func (tx *EdgeAddTransaction[S, T]) RetainOrdinaryStoredAppend() (EdgeAddStorage
 		owner.appendEndpointRevivals = make(EdgeEndpointRevivals[S], len(stage.vertex.keys))
 		for _, key := range stage.vertex.keys {
 			before, captured := plan.ordinaryRepairEndpoints[key]
+			if captured && !before.preimage.present {
+				// The new bucket keeps ownership of its implicit endpoint
+				// through the selected absence checked by the row writer.
+				continue
+			}
 			slot := c.appliedVertexSlotLocked(key)
 			if !captured || slot.kind != appliedVertexWarm || c.vertexHLC[key] != before.preimage.meta.HLC {
 				return EdgeAddStorageEffects[S]{}, fmt.Errorf("%w: ordinary Edge Add revival lost its accepted Vertex slot", graphstore.ErrInvalidRow)
