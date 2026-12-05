@@ -440,3 +440,53 @@ func TestOrdinarySourceWriterKeepsIncarnationAndTouchesRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHiddenBuilderSealsScopedSourcesAcrossWriterBatches(t *testing.T) {
+	ctx := t.Context()
+	db, rows := openGraphSealTestStore(t)
+	target, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(target.Abort)
+	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	source := Source{Weight: 8}
+	// An ordinary hidden writer can flush the Source and order rows before
+	// writing their Edge header because only the sealed selector publishes.
+	chunk := target.NewBatch(ctx, 1, 1<<20)
+	gen := chunk.ID()
+	if err := errors.Join(
+		rows.ReplaceSource(chunk, gen, key, SourceID{}, nil, &source),
+		rows.PutVertex(chunk, gen, key.Tail, Vertex[string]{Value: "left"}),
+		rows.PutVertex(chunk, gen, key.Head, Vertex[string]{Value: "right"}),
+		rows.MarkIncomingEdgeIndex(chunk, gen), rows.MarkSourceOrder(chunk, gen), chunk.Flush(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Use the equally ordinary Generation.Apply writer for the header.
+	if err := target.Apply(func(generation uint64, writer Writer) error {
+		return rows.PutEdge(writer, generation, key, Edge{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(target.BuildTopologyStats(ctx), target.BuildTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0).UTC()
+	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+		t.Fatal(err)
+	}
+	view, selected, err := target.PublishAndPinSealedGraph(ctx, nil)
+	if err != nil || !selected {
+		t.Fatalf("scoped hidden publish = %t/%v", selected, err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	header, err := rows.SelectedEdgeSources(ctx, view, key)
+	if err != nil || !header.found || header.header.incarnation != 1 || header.header.revision != 1 {
+		t.Fatalf("canonical hidden Source scope = %+v/%v", header, err)
+	}
+	got, found, err := rows.GetSource(view.Snapshot, view.Generation, key, SourceID{})
+	if err != nil || !found || !got.Equal(source) {
+		t.Fatalf("sealed hidden Source = %+v/%t/%v", got, found, err)
+	}
+}

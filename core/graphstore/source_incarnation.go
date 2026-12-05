@@ -199,13 +199,24 @@ func (p *rowUpdate) sourceWriteCut() (*DB, *tarp.Snapshot, uint64) {
 }
 
 // activeSourceRevision binds ordinary row helpers to the same manifest and
-// selected header as StageEdgeSources. Hidden/raw writers use their own
-// generation construction until that path switches to scoped output.
+// selected header as StageEdgeSources. A hidden generation builds each Edge
+// in its own fixed initial incarnation.
 func (r *Rows[K, V]) activeSourceRevision(ctx context.Context, writer Writer, generation uint64, key EdgeKey[K]) (EdgeSourceSelection, uint64, error) {
 	owner, ok := writer.(activeSourceWriter)
 	if !ok {
 		pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
-		return EdgeSourceSelection{pair: pair}, 0, err
+		if err != nil {
+			return EdgeSourceSelection{}, 0, err
+		}
+		selected := EdgeSourceSelection{pair: pair}
+		if hidden, ok := writer.(interface{ sourceGeneration() uint64 }); ok {
+			if hidden.sourceGeneration() != generation {
+				return EdgeSourceSelection{}, 0, ErrGenerationChanged
+			}
+			selected.header.incarnation = 1
+			return selected, 1, nil
+		}
+		return selected, 0, nil
 	}
 	_, snap, actual := owner.sourceWriteCut()
 	if snap == nil || actual != generation {
@@ -231,6 +242,9 @@ func (r *Rows[K, V]) activeSourceRevision(ctx context.Context, writer Writer, ge
 	}
 	return selected, revision, nil
 }
+
+func (b *GenerationBatch) sourceGeneration() uint64  { return b.ID() }
+func (w *generationWriter) sourceGeneration() uint64 { return w.id }
 
 func (r *Rows[K, V]) sourceTupleForWriter(writer Writer, generation uint64, key EdgeKey[K], id SourceID) (physicalSourceTuple, error) {
 	selected, _, err := r.activeSourceRevision(context.Background(), writer, generation, key)
