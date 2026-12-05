@@ -705,12 +705,7 @@ func (f *edgeSourceFold) add(ctx context.Context, snap *tarp.Snapshot, primary, 
 		return fmt.Errorf("%w: Add ordinal exceeds Edge high-water mark", ErrInvalidRow)
 	}
 	primary = append(primary, identity...)
-	source, found, err := rowcodec.ReadSized(ctx, snap, primary, id.decode, charge, func(size int64) error {
-		if size != sourceSize {
-			return fmt.Errorf("%w: invalid source", ErrInvalidRow)
-		}
-		return nil
-	})
+	source, found, err := rowcodec.ReadSized(ctx, snap, primary, id.decode, charge, checkSourceValueWidth)
 	if err != nil {
 		return err
 	}
