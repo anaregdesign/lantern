@@ -252,9 +252,11 @@ func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 		}
 	}
 	stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
-	if err != nil || stage != nil || !disjoint {
+	if err != nil || stage != nil {
 		return stage, false, err
 	}
+	// Sharing endpoints is safe here: any touching Original owns neither
+	// these buckets nor an endpoint edit or unpublished incidence.
 	stage, err = graph.TryStoredEdgeAppendWithOrdinaryRepair(ctx, items, ts)
 	return stage, stage != nil, err
 }

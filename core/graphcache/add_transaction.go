@@ -125,9 +125,9 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppendOnNewBuckets(ctx context.Context, 
 }
 
 // TryStoredEdgeAppendWithOrdinaryRepair stages an implicit Append that
-// includes settled unprojected headers. The caller excludes pending
-// publications on every affected Edge and endpoint. A definite refusal can
-// retain one ordinary Original, including any newly created bucket.
+// includes settled unprojected headers. The caller excludes pending writes
+// to those Edges, their endpoint rows, and their unpublished incidence.
+// When allowed by the caller, a definite refusal can retain the Original.
 func (c *GraphCache[S, T]) TryStoredEdgeAppendWithOrdinaryRepair(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil

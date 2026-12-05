@@ -165,6 +165,13 @@ rolls back the new plan; it does not transfer ownership of a second effect.
 The earlier Original and a successful retry can select their own Source
 and relay rows in either order.
 
+A GraphOnly ordinary Add can also append to a different, already selected
+bucket while a floor-only Contribution Delete or protected Source-only Add
+shares its endpoint. The touching Original must own neither the target bucket
+nor an endpoint edit or unpublished incidence. Core rechecks the selected
+bucket and endpoint preimages in the staged writer. A definite refusal does
+not transfer custody, and either Original can select first.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first
