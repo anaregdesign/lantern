@@ -152,6 +152,52 @@ func TestAntiEntropyDiscardsDepartedPeerResumePosition(t *testing.T) {
 	if got := driver.observedSeq; !maps.Equal(got, map[string]uint64{present: 4}) {
 		t.Fatalf("observed state retained outside current discovery: %v", got)
 	}
+	driver.ForgetPeerCheckpoints(present)
+	if driver.snapshotResumeLocal(present) != 0 || len(driver.observedSeq) != 0 {
+		t.Fatalf("retired peer still owns checkpoints: resume=%v observed=%v", driver.resumeLocal, driver.observedSeq)
+	}
+}
+
+type retireDuringProbeSource struct {
+	StaticSource
+	retired *atomic.Bool
+}
+
+func (s retireDuringProbeSource) ObservePeer(string) PeerObservation {
+	return func(_ string, _ uint64, record func()) {
+		if !s.retired.Load() {
+			record()
+		}
+	}
+}
+
+func TestAntiEntropyPeerRetiredDuringProbeDropsProgress(t *testing.T) {
+	peer := &installerTestPeer{
+		requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:     hlc.NodeID{0x4a},
+		originSeq:      6,
+	}
+	server := startInstallerTestPeer(t, peer)
+	var retired atomic.Bool
+	client := defaultH2CClient()
+	next := client.Transport
+	client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(req)
+		if req.URL.Path == graphv1connect.LanternReplicationServicePeerStatusProcedure {
+			retired.Store(true)
+		}
+		return resp, err
+	})
+	source := retireDuringProbeSource{StaticSource{Peers: []string{server.URL}}, &retired}
+	pump := &Pump{tracker: newPeerTracker()}
+	driver := NewAntiEntropy(AntiEntropyConfig{Source: source, HTTPClient: client, Pump: pump}, fixedLocalState{}, nil, nil)
+	driver.tickPeer(t.Context(), server.URL)
+	if status := peer.statusRequests(); len(status) != 1 || !retired.Load() {
+		t.Fatalf("retired fixture: PeerStatus calls=%d, retired=%t", len(status), retired.Load())
+	}
+	if subs, snaps := peer.requests(); len(subs) != 0 || len(snaps) != 0 || len(driver.observedSeq) != 0 {
+		t.Fatalf("retired call republished a checkpoint or resumed: observed=%v Subscribe=%d Snapshot=%d", driver.observedSeq, len(subs), len(snaps))
+	}
 }
 
 func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
@@ -609,6 +655,9 @@ func TestAntiEntropySnapshotTailDrainsForeignOriginRange(t *testing.T) {
 				}
 				if status := peer.statusRequests(); len(status) != 0 {
 					t.Fatalf("finite Snapshot tail requested an Origin vector: %v", status)
+				}
+				if cursor := driver.snapshotResumeLocal(server.URL); cursor != 0 {
+					t.Fatalf("signed tail retained a local-only checkpoint: %d", cursor)
 				}
 				state.mu.Lock()
 				defer state.mu.Unlock()

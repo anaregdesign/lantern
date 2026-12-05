@@ -28,10 +28,11 @@ type observedPeer struct {
 // calling the network. Pointer identity distinguishes a rejoin even when
 // the operator restores the exact same member credentials.
 type peerObservations struct {
-	mu        sync.Mutex
-	peers     map[string]*observedPeer
-	readiness peerObservationReadiness
-	metrics   []peerObservationMetrics
+	mu                sync.Mutex
+	peers             map[string]*observedPeer
+	readiness         peerObservationReadiness
+	metrics           []peerObservationMetrics
+	forgetCheckpoints func(string)
 }
 
 func (o *peerObservations) reconcile(members []peerauth.Member, localLive bool) {
@@ -52,6 +53,7 @@ func (o *peerObservations) reconcile(members []peerauth.Member, localLive bool) 
 	}
 	for peer, observed := range o.peers {
 		if observed != next[peer] {
+			o.forgetCheckpoints(peer)
 			o.readiness.ForgetPeer(peer, observed.origin)
 			for _, metric := range o.metrics {
 				metric.ForgetReplicationPeer(peer, observed.origin)
@@ -84,7 +86,7 @@ func (o *peerObservations) capture(peer string) replication.PeerObservation {
 	}
 }
 
-func bindPeerObservations(resolver *PeerResolver, lifecycle replication.LifecycleObserver, pump replication.Metrics, anti replication.AntiEntropyMetrics) error {
+func bindPeerObservations(resolver *PeerResolver, lifecycle replication.LifecycleObserver, pump replication.Metrics, anti replication.AntiEntropyMetrics, forgetCheckpoints func(string)) error {
 	if resolver == nil {
 		return nil
 	}
@@ -93,10 +95,10 @@ func bindPeerObservations(resolver *PeerResolver, lifecycle replication.Lifecycl
 		return nil
 	}
 	readiness, ok := lifecycle.(peerObservationReadiness)
-	if !ok {
+	if !ok || forgetCheckpoints == nil {
 		return errManagedReplication
 	}
-	o := &peerObservations{readiness: readiness}
+	o := &peerObservations{readiness: readiness, forgetCheckpoints: forgetCheckpoints}
 	for _, metric := range []any{pump, anti} {
 		if metric != nil {
 			retire, ok := metric.(peerObservationMetrics)
