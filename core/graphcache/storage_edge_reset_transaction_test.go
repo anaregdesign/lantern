@@ -827,7 +827,7 @@ func TestEdgeResetTransactionPublishesPrewrittenSourceCandidate(t *testing.T) {
 	}
 	stamp := hlc.Timestamp{WallNs: 2}
 	items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 5, NoEndpointCreation: true}}
-	plans, outcomes, err := graph.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, true, nil, false, budget)
+	plans, outcomes, err := graph.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, true, nil, storedEdgePutSelected, budget)
 	if err != nil || len(plans) != 1 || !slices.Equal(outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) {
 		_ = budget.Close()
 		t.Fatalf("candidate plan = %v/%v, want one applied Reset", outcomes, err)

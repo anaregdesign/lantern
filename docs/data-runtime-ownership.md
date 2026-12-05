@@ -269,6 +269,13 @@ the same staged owner can borrow the shared endpoint. A Put on a pair
 owned by that Delete does not qualify. The Delete keeps its floor and
 Original, independently of the new Source and any new endpoint.
 
+On a certified GraphOnly cut, a protected peer Put containing only explicit
+causal barriers can stage when every target Edge and its Sources are absent,
+even if exact applied Vertex Puts own shared endpoints. The writer changes
+only Edge floors, Origin and Relay. A definite refusal leaves only the
+queued peer delivery and the earlier Vertex repair owner. Either can select
+first. This scope does not admit a live Put or an Edge retirement.
+
 A fresh GraphOnly Contribution Delete can use the selected Source preimage
 beside a floor-only Original or a protected Source-only Original on a
 different pair, even with a shared endpoint. For a terminal Source removal,

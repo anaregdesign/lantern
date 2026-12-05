@@ -96,6 +96,25 @@ func testStoredPutOwnsOnlyItsCertifiedEdges(t *testing.T, staged bool) {
 	t.Cleanup(func() { _ = old.Close() })
 	prepareTestUnprojectedEdges(t, graph, old, retained, terminal, recreated, superseded, untouched)
 
+	if staged {
+		t.Run("absent barrier scope declines a live slot or selected pair", func(t *testing.T) {
+			absent := EdgeItem[string]{Tail: bornExpired.Tail, Head: bornExpired.Head, CausalBarrier: true, NoEndpointCreation: true}
+			for _, second := range []EdgeItem[string]{
+				{Tail: terminal.Tail, Head: terminal.Head, CausalBarrier: true, NoEndpointCreation: true},
+				{Tail: created.Tail, Head: created.Head, Weight: 17, NoEndpointCreation: true},
+			} {
+				tx, err := graph.BeginStoredPeerEdgeBarriersOnAbsentPairs(t.Context(), []EdgeItem[string]{absent, second}, stamp(11))
+				tx.Abort()
+				if err != nil || tx != nil {
+					t.Fatalf("barrier-only stage accepted a mixed batch: %v/%v", tx, err)
+				}
+			}
+			if db.CommittedRevision() != old.Revision || graph.StorageError() != nil {
+				t.Fatal("scope refusal changed or fenced the selected cut")
+			}
+		})
+	}
+
 	item := func(key EdgeKey[string], weight float32, expiration time.Time) EdgeItem[string] {
 		return EdgeItem[string]{Tail: key.Tail, Head: key.Head, Weight: weight, Expiration: expiration}
 	}

@@ -508,6 +508,21 @@ func edgeWriteEndpointSet(items []graphcache.EdgeItem[string]) map[string]struct
 	return endpoints
 }
 
+func (s *Executor) canStagePeerEdgeBarriersBesideVertexPutsLocked(graph *graphcache.GraphCache[string, *pb.Vertex], items []graphcache.EdgeItem[string]) bool {
+	if slices.ContainsFunc(items, func(item graphcache.EdgeItem[string]) bool { return !item.CausalBarrier || !item.NoEndpointCreation }) ||
+		!s.hasCertifiedGraphOnlyVertexOwner(graph) {
+		return false
+	}
+	endpoints := edgeWriteEndpointSet(items)
+	return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
+		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
+			return true
+		}
+		owner := ownedVertexEffect(op)
+		return owner != nil && owner.putRepair != nil
+	})
+}
+
 func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *pendingMutation) (string, error) {
 	graph := s.storedEdgeGraphLocked()
 	overPending := graph == nil
@@ -539,6 +554,8 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	if overPending {
 		if owners, proved := s.disjointEdgePutOwnersLocked(graph, items); proved {
 			stage, err = graph.BeginStoredDisjointEdgePuts(ctx, items, stamp, false, nil, owners)
+		} else if s.canStagePeerEdgeBarriersBesideVertexPutsLocked(graph, items) {
+			stage, err = graph.BeginStoredPeerEdgeBarriersOnAbsentPairs(ctx, items, stamp)
 		}
 		if err == nil && stage == nil && !s.runtime.ReceiptsEnabled() {
 			retainAfterRefusal = s.retainOverlappingEdgeResetAfterRefusal(graph)

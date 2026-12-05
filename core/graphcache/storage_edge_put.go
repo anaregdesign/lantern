@@ -14,12 +14,20 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+type storedEdgePutScope uint8
+
+const (
+	storedEdgePutSelected storedEdgePutScope = iota
+	storedEdgePutDisjoint
+	storedEdgePutAbsentBarriers
+)
+
 // BeginStoredLocalEdgePuts prepares ordered Edge resets. Nil
 // declines the whole request without changing the graph.
 func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, admission *WriteAdmission,
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission, false, nil)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, true, admission, storedEdgePutSelected, nil)
 }
 
 // BeginStoredPeerEdgePuts prepares ordered Edge resets under peer replay
@@ -27,7 +35,7 @@ func (c *GraphCache[S, T]) BeginStoredLocalEdgePuts(
 func (c *GraphCache[S, T]) BeginStoredPeerEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, false, nil)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, storedEdgePutSelected, nil)
 }
 
 // BeginStoredDisjointEdgePuts requires every target to be unprojected or
@@ -39,11 +47,23 @@ func (c *GraphCache[S, T]) BeginStoredDisjointEdgePuts(
 	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission,
 	owners []*StoredEdgeAddOwner[S, T],
 ) (*EdgeResetTransaction[S, T], error) {
-	return c.beginStoredSettledEdgePuts(ctx, items, stamp, local, admission, true, owners)
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, local, admission, storedEdgePutDisjoint, owners)
+}
+
+// BeginStoredPeerEdgeBarriersOnAbsentPairs stages only causal floors, with
+// no Vertex or topology effects. The caller proves that unpublished owners
+// leave every target Edge pair unchanged.
+func (c *GraphCache[S, T]) BeginStoredPeerEdgeBarriersOnAbsentPairs(
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp,
+) (*EdgeResetTransaction[S, T], error) {
+	if slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return !item.CausalBarrier || !item.NoEndpointCreation }) {
+		return nil, nil
+	}
+	return c.beginStoredSettledEdgePuts(ctx, items, stamp, false, nil, storedEdgePutAbsentBarriers, nil)
 }
 
 func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
-	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission, disjoint bool,
+	ctx context.Context, items []EdgeItem[S], stamp hlc.Timestamp, local bool, admission *WriteAdmission, scope storedEdgePutScope,
 	addOwners []*StoredEdgeAddOwner[S, T],
 ) (*EdgeResetTransaction[S, T], error) {
 	if len(items) == 0 || stamp == (hlc.Timestamp{}) || c.publicationGate == nil {
@@ -57,8 +77,9 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 	}
 	durableHeaders := c.usesSettledUnprojectedEdgeHeadersLocked()
 	receipt := store.receiptVertexHeaders && store.topologyRequired && store.sourceOrderVerified.Load() && c.readsCertifiedServingEdgeFloorsLocked()
+	disjoint := scope != storedEdgePutSelected
 	canStageDisjoint := durableHeaders && (!store.receiptVertexHeaders ||
-		len(addOwners) == 0 && !store.hasDetachedReset.Load())
+		scope == storedEdgePutDisjoint && len(addOwners) == 0 && !store.hasDetachedReset.Load())
 	if !durableHeaders && !receipt || disjoint && !canStageDisjoint {
 		c.mu.Unlock()
 		return nil, nil
@@ -80,7 +101,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 		return nil, err
 	}
 	now := c.applicationTime()
-	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, retirementBudget)
+	plans, outcomes, err := c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, scope, retirementBudget)
 	if errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) {
 		// The candidate stages only the survivor rows. Planning repeats on
 		// the original selected cut and application time.
@@ -91,7 +112,7 @@ func (c *GraphCache[S, T]) beginStoredSettledEdgePuts(
 			if err != nil {
 				err = c.onlineStorageError(ctx, err)
 			} else {
-				plans, outcomes, err = c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, disjoint, retirementBudget)
+				plans, outcomes, err = c.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, local, admission, scope, retirementBudget)
 			}
 		}
 	}
@@ -153,7 +174,7 @@ type storedEdgePutSlots[S comparable, T any] struct {
 
 func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 	ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], stamp hlc.Timestamp, now time.Time,
-	local bool, admission *WriteAdmission, disjoint bool, retirementBudget *graphstore.EdgeSourceRetirementBudget,
+	local bool, admission *WriteAdmission, scope storedEdgePutScope, retirementBudget *graphstore.EdgeSourceRetirementBudget,
 ) ([]plannedStoredEdgeReset[S, T], []PutOutcome, error) {
 	if slices.ContainsFunc(items, func(item EdgeItem[S]) bool { return item.DerivedAggregate }) {
 		return nil, nil, nil
@@ -197,7 +218,8 @@ func (c *GraphCache[S, T]) planStoredSettledEdgePutsLocked(
 			if err != nil {
 				return nil, nil, c.onlineStorageError(ctx, err)
 			}
-			if disjoint && slots.bucket != nil {
+			if scope != storedEdgePutSelected && slots.bucket != nil ||
+				scope == storedEdgePutAbsentBarriers && slots.owner.before.present {
 				return nil, nil, nil
 			}
 			order = append(order, key)

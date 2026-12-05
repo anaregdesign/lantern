@@ -4457,6 +4457,180 @@ func TestGraphOnlyPointResetOverPendingAdd(t *testing.T) {
 	}
 }
 
+func TestGraphOnlyPeerBarrierBesideAppliedVertexPut(t *testing.T) {
+	for _, vertexFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("vertex-first=%t", vertexFirst), func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, service := openNamespacedStoredPrefixRuntime(t, dir)
+			selectedExpiry := time.Now().Add(time.Hour).UTC()
+			if _, err := service.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+				Key: "tail", Value: &pb.Vertex_String_{String_: "selected"}, Expiration: timestamppb.New(selectedExpiry),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			const tail = keyspace.DataPrefix + "tail"
+			blocked := graphstore.EdgeKey[string]{Tail: tail, Head: keyspace.DataPrefix + "blocked"}
+			target := graphstore.EdgeKey[string]{Tail: tail, Head: keyspace.DataPrefix + "new"}
+			barrier := func(origin hlc.NodeID, wall int64, keys ...graphstore.EdgeKey[string]) *pb.Mutation {
+				entries := make([]*pb.ReplicatedPutEdge, len(keys))
+				for i, key := range keys {
+					entries[i] = &pb.ReplicatedPutEdge{Outcome: &pb.ReplicatedPutEdge_CausalBarrier{
+						CausalBarrier: &pb.EdgeCausalBarrier{Tail: key.Tail, Head: key.Head},
+					}}
+				}
+				return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(wall, origin), NamespaceFormat: keyspace.Version,
+					Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_ReplicatedPutEdges{ReplicatedPutEdges: &pb.ReplicatedPutEdges{Entries: entries}}}}
+			}
+			base := rt.clock.Now().WallNs
+			vertexOrigin, barrierOrigin := hlc.NodeID{0x71}, hlc.NodeID{0x72}
+			seed := barrier(hlc.NodeID{0x73}, base+3, blocked)
+			mutation := barrier(barrierOrigin, base+2, blocked, target)
+			if err := service.ApplyMutation(ctx, seed); err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			acceptedExpiry := selectedExpiry.Add(time.Hour)
+			check := func(view *graphstore.ReadView, vertexSelected, barrierSelected bool) {
+				t.Helper()
+				snap, gen := view.Snapshot, view.Generation
+				vertex, found, err := rows.GetVertex(snap, gen, tail)
+				wantValue, wantExpiry := "selected", selectedExpiry
+				if vertexSelected {
+					wantValue, wantExpiry = "accepted", acceptedExpiry
+				}
+				if err != nil || !found || vertex.Value.GetString_() != wantValue || !vertex.Expiration.Equal(wantExpiry) {
+					t.Fatalf("Vertex = %+v/%t/%v, want %q", vertex, found, err, wantValue)
+				}
+				for key, stamp := range map[graphstore.EdgeKey[string]]hlc.Timestamp{
+					blocked: hlcFromProto(seed.Hlc),
+					target:  {},
+				} {
+					if barrierSelected && key == target {
+						stamp = hlcFromProto(mutation.Hlc)
+					}
+					if err := rows.VerifyNoEdgeRows(ctx, snap, gen, key); err != nil {
+						t.Fatal(err)
+					}
+					floor, present, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head})
+					if err != nil || present != (stamp != hlc.Timestamp{}) || floor.HLC != stamp {
+						t.Fatalf("Edge barrier %q = %+v/%t/%v, want %v", key.Head, floor, present, err, stamp)
+					}
+				}
+			}
+			vertex := &pb.Mutation{Origin: vertexOrigin[:], Seq: 1, Hlc: newHLC(base+1, vertexOrigin), NamespaceFormat: keyspace.Version,
+				Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: tail, Value: &pb.Vertex_String_{String_: "accepted"}, Expiration: timestamppb.New(acceptedExpiry),
+				}}}}}
+			write := rt.tarp.stage
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse prepared Edge barrier")}
+			rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				return refusal
+			}
+			err = retainPeerGraphOriginalForTest(t, service, vertex)
+			rt.tarp.stage = write
+			held := service.provedPeerGraphOwner(vertexOrigin)
+			if !errors.Is(err, refusal) || held == nil {
+				t.Fatalf("fixture did not retain the applied Vertex Put: %v", err)
+			}
+			if owner := ownedVertexEffect(held.walOp); owner == nil || owner.putRepair == nil {
+				t.Fatalf("fixture did not retain exact Vertex repair: %T", held.walOp)
+			}
+			vertexRelay := pendingEdgeRelayRecord(t, service, vertexOrigin)
+			wantOutcomes := []graphcache.PutOutcome{graphcache.PutOutcomeSuperseded, graphcache.PutOutcomeExpired}
+			attempts, staged := 0, false
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, w graphstore.Writer, keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+				attempts++
+				stage, ok := writer.(*graphcache.EdgeResetTransaction[string, *pb.Vertex])
+				staged = ok
+				if ok && !slices.Equal(stage.Result(), wantOutcomes) {
+					t.Fatalf("staged barrier outcomes = %v, want %v", stage.Result(), wantOutcomes)
+				}
+				if err := write(ctx, gen, snap, w, keys, writer); err != nil {
+					return err
+				}
+				return refusal
+			}
+			tip, _ := rt.log.LastSeq()
+			err = service.ApplyMutation(ctx, mutation)
+			rt.tarp.stage = write
+			pending := service.pendingMutations[barrierOrigin][1]
+			if !errors.Is(err, refusal) || attempts != 1 || !staged || pending == nil || pending.applied ||
+				pending.faulted || pending.walOp != nil || pending.originProof != nil || !proto.Equal(pending.mutation, mutation) {
+				t.Fatalf("refused barrier = %v; attempts=%d staged=%t pending=%+v", err, attempts, staged, pending)
+			}
+			if last, _ := rt.log.LastSeq(); last != tip || rt.GraphStore().CommittedRevision() != old.Revision ||
+				service.LocalSeq(barrierOrigin) != 0 || service.LocalSeq(vertexOrigin) != 0 ||
+				service.publicationFaultCount != 1 || service.provedPeerGraphOwner(vertexOrigin) != held {
+				t.Fatal("refused barrier changed the selected cut or replaced the applied Original")
+			}
+			if got, found, err := rt.graph.ReadVertex(tail); err != nil || !found || !proto.Equal(got, vertex.GetOp().GetPutVertex().GetVertex()) {
+				t.Fatalf("refused barrier changed the applied Vertex: %v/%t/%v", got, found, err)
+			}
+			check(old, false, false)
+			first, second := mutation, vertex
+			barrierSeq, vertexSeq := tip+1, tip+2
+			if vertexFirst {
+				first, second = second, first
+				barrierSeq, vertexSeq = vertexSeq, barrierSeq
+			}
+			if err := service.ApplyMutation(ctx, first); err != nil {
+				t.Fatalf("select first Original: %v", err)
+			}
+			if requireCommittedOriginSequence(t, service, hlc.NodeID(first.GetOrigin())) != 1 ||
+				requireCommittedOriginSequence(t, service, hlc.NodeID(second.GetOrigin())) != 0 {
+				t.Fatal("first selection advanced the other Original")
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				check(view, vertexFirst, !vertexFirst)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.ApplyMutation(ctx, second); err != nil {
+				t.Fatalf("select second Original: %v", err)
+			}
+			if err := service.ApplyMutation(ctx, mutation); err != nil {
+				t.Fatal(err)
+			}
+			if last, _ := rt.log.LastSeq(); last != tip+2 || service.publicationFaultCount != 0 {
+				t.Fatal("barrier retry did not settle each Original exactly once")
+			}
+			check(old, false, false)
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt, service = openNamespacedStoredPrefixRuntime(t, dir)
+			if requireCommittedOriginSequence(t, service, barrierOrigin) != 1 || requireCommittedOriginSequence(t, service, vertexOrigin) != 1 {
+				t.Fatal("Full reopen lost a selected Original")
+			}
+			want, err := newOwnedGraphPutEffectEnvelope(mutation, wantOutcomes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			barrierRelay, err := encodeRelayRecord(want, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				check(view, true, true)
+				assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, barrierSeq, barrierRelay)
+				assertSelectedEdgeRelayRecord(t, view.Snapshot, view.Generation, vertexSeq, vertexRelay)
+				return view.Rows().VerifyGraphMetadata(ctx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func checkGraphOnlyPeerResetBatch(t *testing.T, deleting bool, pendingBuckets int, pendingVertexKey string) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
