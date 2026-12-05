@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -134,10 +135,7 @@ func (c *GraphCache[S, T]) CompleteStorageRecovery(ctx context.Context) error {
 	}
 	if c.storage.recoveryExpired {
 		if err := c.reclaimStartupExpiryLocked(ctx); err != nil {
-			if err != ctx.Err() {
-				return c.storage.fence(err)
-			}
-			return err
+			return c.onlineStorageError(ctx, err)
 		}
 		if err := c.StorageError(); err != nil {
 			return err
@@ -910,7 +908,7 @@ func (c *GraphCache[S, T]) onlineStorageError(ctx context.Context, err error) er
 	}
 	// A definitely rejected maintenance write leaves the selected rows
 	// intact. Retry on the next tick after compaction or space pressure.
-	if op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(op, tarp.ErrNoSpace)) {
+	if op != nil && (errors.Is(err, tarp.ErrBusy) || errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, scratch.ErrVolumeBudget)) {
 		return err
 	}
 	return c.storage.fence(err)

@@ -1,13 +1,17 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -78,6 +82,168 @@ func TestReclaimExpiredWithEffectsObservesOnlyCommittedChunks(t *testing.T) {
 	}
 	if err := rows.ReclaimExpiredWithEffects(ctx, db, at, observe); err != nil || seen != expiryChunkRows+1 {
 		t.Fatalf("retry reclamation = %v/%d", err, seen)
+	}
+}
+
+func TestReclaimExpiredChunkSharesStagedVolumeAfterPriorProgress(t *testing.T) {
+	ctx, directory := t.Context(), t.TempDir()
+	node := hlc.NodeID{1}
+	raw, err := tarp.Open(directory, tarp.Options{MaxRecordBytes: 2 << 20, TargetSegmentBytes: 3 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openDB(ctx, raw, directory, node, 0, true)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(7000, 0).UTC()
+	firstDue := at.Add(-time.Second)
+	shortKey, wideKey := "first", strings.Repeat("z", 1536<<10)
+	stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, shortKey, Vertex[string]{HLC: stamp, Expiration: firstDue}),
+			rows.PutVertex(w, gen, wideKey, Vertex[string]{HLC: stamp, Expiration: at}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var witness TombstoneWitnesses
+	if err := db.WithReadView(func(view *ReadView) error {
+		vertex, vertexErr := view.VertexTombstoneWitness(ctx)
+		contribution, contributionErr := view.ContributionTombstoneWitness(ctx)
+		edge, edgeErr := view.EdgeTombstoneWitness(ctx)
+		witness = TombstoneWitnesses{Vertex: vertex, Contribution: contribution, Edge: edge}
+		return errors.Join(vertexErr, contributionErr, edgeErr)
+	}); err != nil || !witness.Vertex.Certified() || !witness.Contribution.Certified() || !witness.Edge.Certified() {
+		t.Fatalf("initial witness = %+v, err = %v", witness, err)
+	}
+
+	const capacity = 32 << 20
+	budget := scratch.NewVolumeBudget(capacity)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dir.Close() })
+	connection, err := dir.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := func(available uint64) *scratch.VolumeLease {
+		t.Helper()
+		lease, err := budget.ReserveConnection(ctx, connection, capacity-available, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lease.Release)
+		return lease
+	}
+	discover := func(cursor ExpiryCursor) ExpiryPlan {
+		t.Helper()
+		plan, err := rows.DiscoverExpiryChunk(ctx, db, at, cursor)
+		if err != nil || len(plan.rows) != 1 {
+			t.Fatalf("discovered %d expired rows: %v", len(plan.rows), err)
+		}
+		return plan
+	}
+	first := discover(ExpiryCursor{})
+	full := hold(0)
+	before := db.head
+	cursor, effects, selected, err := rows.ReclaimExpiredChunkChecked(ctx, db, at, first, witness, nil)
+	if err != nil || len(effects.Vertices) != 1 || effects.Vertices[0].Key != shortKey ||
+		selected != witness || db.CommittedRevision() != before.revision+1 {
+		t.Fatalf("ordinary expiry under shared pressure: effects=%d witness=%+v revision=%d err=%v", len(effects.Vertices), selected, db.CommittedRevision(), err)
+	}
+	full.Release()
+	prior := db.head
+	plan := discover(cursor)
+	verifyCut := func(widePresent bool, deadline time.Time) {
+		t.Helper()
+		if err := db.WithReadView(func(view *ReadView) error {
+			for _, probe := range []struct {
+				key     string
+				present bool
+			}{
+				{shortKey, false}, {wideKey, widePresent},
+			} {
+				_, found, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, probe.key)
+				if err != nil || found != probe.present {
+					t.Fatalf("Vertex present=%t, want %t, err=%v", found, probe.present, err)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, FloorKey[string]{Kind: VertexBarrier, Key: probe.key})
+				if err != nil || found == probe.present || found && floor.HLC != stamp {
+					t.Fatalf("Vertex barrier = %+v/%t/%v", floor, found, err)
+				}
+			}
+			at, err := VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
+			if err != nil || !at.Equal(deadline) {
+				t.Fatalf("expiry watermark = %v/%v, want %v", at, err, deadline)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, trial := range []struct {
+		phase     string
+		available uint64
+	}{
+		// One wide Vertex yields three wide edits. Their overlapping sort
+		// runs need about 9 MiB, and input and DATA need about 4.5 MiB each.
+		{phase: "scratch"},
+		{phase: "input", available: 13 << 20},
+		{phase: "data-admission", available: 17 << 20},
+	} {
+		t.Run(trial.phase, func(t *testing.T) {
+			pressure := hold(trial.available)
+			defer pressure.Release()
+			charged := budget.Observe().AccountedBytes
+			next, effects, selected, err := rows.ReclaimExpiredChunkChecked(ctx, db, at, plan, witness, nil)
+			var op, staged *tarp.OpError
+			if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &op) || op.Outcome != tarp.NotApplied {
+				t.Fatalf("configured refusal = %v", err)
+			}
+			phase := op.Phase
+			if errors.As(op.Err, &staged) {
+				phase = staged.Phase
+			}
+			if phase != trial.phase || db.head != prior || db.available() != nil ||
+				next.family != cursor.family || next.generation != cursor.generation || !bytes.Equal(next.after, cursor.after) ||
+				len(effects.Vertices)+len(effects.Edges)+len(effects.Sources)+len(effects.Floors) != 0 || selected != (TombstoneWitnesses{}) {
+				t.Fatalf("refused expiry changed its selected cut or progress: phase=%s revision=%d effects=%d witness=%+v", phase, db.CommittedRevision(), len(effects.Vertices), selected)
+			}
+			verifyCut(true, firstDue)
+			run, volume := db.StorageObservation(), budget.Observe()
+			if run.GraphRowRunOpenFiles != 0 || run.GraphRowRunEncodedBytes != 0 || volume.AccountedBytes != charged {
+				t.Fatalf("refused expiry retained scratch: run=%+v volume=%+v", run, volume)
+			}
+		})
+	}
+
+	next, effects, selected, err := rows.ReclaimExpiredChunkChecked(ctx, db, at, plan, witness, nil)
+	if err != nil || len(effects.Vertices) != 1 || effects.Vertices[0].Key != wideKey || effects.Vertices[0].BarrierAfter != stamp ||
+		next.family != plan.next.family || next.generation != plan.next.generation || !bytes.Equal(next.after, plan.next.after) ||
+		selected != witness || db.head.active != prior.active || db.head.allocated != prior.allocated || db.head.revision != prior.revision+1 {
+		t.Fatalf("retry changed expiry effects or generation: effects=%d witness=%+v head=%+v err=%v", len(effects.Vertices), selected, db.head, err)
+	}
+	verifyCut(false, at)
+	if run, volume := db.StorageObservation(), budget.Observe(); run.GraphRowRunPeakEncodedBytes == 0 ||
+		run.GraphRowRunOpenFiles != 0 || run.GraphRowRunEncodedBytes != 0 || volume.AccountedBytes != 0 || volume.Refusals != 3 {
+		t.Fatalf("retry failed to spill or release its reservations: run=%+v volume=%+v", run, volume)
 	}
 }
 

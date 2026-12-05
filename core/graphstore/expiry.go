@@ -350,14 +350,12 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 		}
 		return nil
 	}
-	var witness TombstoneWitnesses
-	var err error
-	if expected == nil {
-		err = db.UpdateRows(ctx, prepare)
-	} else {
-		witness, err = db.UpdateRowsWithTombstoneWitnesses(ctx, prepare, nil, *expected)
+	var before, witness TombstoneWitnesses
+	var published *TombstoneWitnesses
+	if expected != nil {
+		before, published = *expected, &witness
 	}
-	if err != nil {
+	if err := db.updateRows(ctx, prepare, nil, before, published, rowUpdateLimits{finitePage: true}); err != nil {
 		return plan.start, ExpiryEffects[K]{}, TombstoneWitnesses{}, err
 	}
 	return next, effects, witness, nil
