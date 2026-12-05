@@ -27,6 +27,8 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 			GraphSnapshotGenerationReservations: 1,
 			GraphRowRunOpenFiles:                2, GraphRowRunEncodedBytes: 120, GraphRowRunPeakOpenFiles: 4, GraphRowRunPeakEncodedBytes: 321,
 			GraphScratchVolumeAccountedBytes: 420, GraphScratchVolumeRefusals: 3,
+
+			GraphSourceRetirementPendingPairs: 17, GraphSourceRetirementPendingEncodedBytes: 2200,
 		}, tarpstorage.Observation{}
 	})
 	families, err := reg.Gather()
@@ -74,6 +76,9 @@ func TestTarpStorageCollectorUsesOneSampleAndFixedLabels(t *testing.T) {
 		"lantern_tarp_graph_row_run_peak_encoded_bytes/graph":           321,
 		"lantern_tarp_graph_scratch_volume_accounted_bytes/graph":       420,
 		"lantern_tarp_graph_scratch_volume_refusals_total/graph":        3,
+
+		"lantern_tarp_graph_source_retirement_pending_pairs/graph":         17,
+		"lantern_tarp_graph_source_retirement_pending_encoded_bytes/graph": 2200,
 	} {
 		if got, ok := seen[key]; !ok || got != want {
 			t.Errorf("%s = %g (present=%t), want %g", key, got, ok, want)
@@ -108,6 +113,9 @@ func TestTarpStorageCollectorUsesEachStoreDataAndCleanerSample(t *testing.T) {
 		"lantern_tarp_pinned_reclaim_data_bytes":              {"graph": 44, "search": 54},
 		"lantern_tarp_pinned_retired_data_bytes":              {"graph": 45, "search": 55},
 		"lantern_tarp_graph_snapshot_generation_reservations": {"graph": 0},
+
+		"lantern_tarp_graph_source_retirement_pending_pairs":         {"graph": 0},
+		"lantern_tarp_graph_source_retirement_pending_encoded_bytes": {"graph": 0},
 	}
 	for _, family := range families {
 		expected, ok := want[family.GetName()]

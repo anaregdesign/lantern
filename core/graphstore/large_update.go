@@ -180,6 +180,14 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			return fmt.Errorf("%w: Source retirement has no vacant selector slot", ErrInvalidManifest)
 		}
 		next.sourceRetirement = batch.sourceRetirement
+		sample := batch.retirementSample
+		defer func() {
+			// All row publication paths acknowledge the same head. This also
+			// accounts for a committed write whose scratch cleanup then fails.
+			if db.head.revision == next.revision && db.head.sourceRetirement == next.sourceRetirement {
+				db.setSourceRetirementSample(sample)
+			}
+		}()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -450,15 +458,17 @@ func canReplaceStagedLimit(err error) bool {
 // The digest bounds what the ordinary writer retains after its batch overflows.
 type sourceRetirementPreparation struct {
 	sourceRetirement uint64
+	retirementSample sourceRetirementSample
 	hasDescriptor    bool
 	descriptor       [sha256.Size]byte
 }
 
-func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64) error {
+func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64, sample sourceRetirementSample) error {
 	if gen == 0 || p.sourceRetirement != 0 {
 		return fmt.Errorf("%w: duplicate or invalid Source retirement intent", ErrInvalidManifest)
 	}
 	p.sourceRetirement = gen
+	p.retirementSample = sample
 	return nil
 }
 

@@ -57,6 +57,25 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The fixture writes the descriptor directly. Reopen through
+			// normal recovery to publish the verified observation.
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = OpenExisting(ctx, directory, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertSourceRetirementObservation(t, db, want.pairs, want.encodedBytes)
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Publish(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			assertSourceRetirementObservation(t, db, want.pairs, want.encodedBytes)
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
@@ -67,12 +86,14 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 			if ok, _, err := db.reclaimSourceRetirementPage(stopped); ok || !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled reclaim published = %t, %v", ok, err)
 			}
+			assertSourceRetirementObservation(t, db, want.pairs, want.encodedBytes)
 			if ok, more, err := db.reclaimSourceRetirementPage(ctx); err != nil || !ok || !more {
 				t.Fatalf("first retirement page = %t/%t/%v", ok, more, err)
 			}
 			removed := min(uint64(sourceRetirementPagePairs), uint64(sourceRetirementPageBytes)/bytesPerPair)
 			want.pairs -= removed
 			want.encodedBytes -= removed * bytesPerPair
+			assertSourceRetirementObservation(t, db, want.pairs, want.encodedBytes)
 			if _, err := old.Snapshot.Get(first); err != nil {
 				t.Fatalf("retired Source disappeared from the old read cut: %v", err)
 			}
@@ -87,6 +108,7 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reopened.Close() })
+			assertSourceRetirementObservation(t, reopened, want.pairs, want.encodedBytes)
 			if err := reopened.WithReadView(func(view *ReadView) error {
 				debt, err := readSourceRetirementDebt(ctx, view.Snapshot, reopened.head)
 				if err != nil || debt != want {
@@ -105,6 +127,7 @@ func TestReclaimSourceRetirementPagesThroughReopen(t *testing.T) {
 			if reopened.head.sourceRetirement != 0 {
 				t.Fatal("completed retirement still owns the manifest slot")
 			}
+			assertSourceRetirementObservation(t, reopened, 0, 0)
 			for _, removedKey := range [][]byte{last, key, generationMarker(1)} {
 				if _, err := reopened.raw.Get(removedKey); !errors.Is(err, tarp.ErrNotFound) {
 					t.Fatalf("completed physical retirement retained %x: %v", removedKey, err)

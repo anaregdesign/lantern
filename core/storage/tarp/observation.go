@@ -34,6 +34,10 @@ type Observation struct {
 	// GraphSnapshotGenerationReservations is 1 while the acknowledged managed
 	// Graph Snapshot reservation is held by a staging or abandoned generation.
 	GraphSnapshotGenerationReservations uint64
+	// Remaining Source pairs and encoded key/value bytes in the same
+	// acknowledged retirement descriptor.
+	GraphSourceRetirementPendingPairs        uint64
+	GraphSourceRetirementPendingEncodedBytes uint64
 	// Open files and logical encoded lengths of GraphStore's ordinary
 	// oversized update runs, including overlapping merge inputs and output.
 	GraphRowRunOpenFiles    uint64

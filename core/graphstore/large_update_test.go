@@ -686,7 +686,7 @@ func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) 
 			b.Put(append(ServicePrefix(gen), 100), payload)
 		}
 		writer := b.(sourceRetirementWriter)
-		if err := writer.stageSourceRetirementGeneration(gen); err != nil {
+		if err := writer.stageSourceRetirementGeneration(gen, sourceRetirementSample{pairs: 1, encodedBytes: 1}); err != nil {
 			return err
 		}
 		key, err := sourceRetirementKey(gen)
@@ -699,4 +699,5 @@ func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) 
 	if !errors.Is(err, ErrInvalidManifest) || prepares != 2 || db.CommittedRevision() != 0 || db.head.sourceRetirement != 0 {
 		t.Fatalf("different descriptor published through repeated preparation: tries=%d head=%+v err=%v", prepares, db.head, err)
 	}
+	assertSourceRetirementObservation(t, db, 0, 0)
 }

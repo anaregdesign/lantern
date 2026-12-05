@@ -380,16 +380,29 @@ func TestStageProvenEdgeSourceRetirementRequiresExactWriterCutAndTime(t *testing
 			break
 		}
 	}
-	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+	stage := func(gen uint64, snap *tarp.Snapshot, w Writer) error {
 		selected, err := rows.StageProvenEdgeSourceRetirement(ctx, db, snap, w, gen, entry, at, &proof)
 		if err != nil || !selected {
 			t.Fatalf("fresh writer did not stage retirement debt: %t/%v", selected, err)
 		}
+		assertSourceRetirementObservation(t, db, 0, 0)
 		_, err = rows.StageEdgeRetirement(ctx, snap, w, gen, key, entry.Edge)
 		return err
-	}); err != nil {
+	}
+	refused := errors.New("refuse prepared Source retirement")
+	if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		if err := stage(gen, snap, w); err != nil {
+			return err
+		}
+		return refused
+	}); !errors.Is(err, refused) {
+		t.Fatalf("refused Source retirement: %v", err)
+	}
+	assertSourceRetirementObservation(t, db, 0, 0)
+	if err := db.UpdateRows(ctx, stage); err != nil {
 		t.Fatal(err)
 	}
+	assertSourceRetirementObservation(t, db, 3, proof.encodedBytes)
 	if _, found, err := rows.GetSource(before.Snapshot, before.Generation, key, firstID); err != nil || !found {
 		t.Fatalf("old read Cut lost the retired Source: %t/%v", found, err)
 	}
