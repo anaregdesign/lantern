@@ -116,6 +116,94 @@ func TestCaptureSubscribeResumeFrontierRetainsOneCheckedCut(t *testing.T) {
 	requireResumeFrontierSequence(t, captured, target, 1)
 }
 
+func TestSubscribeResumeCursorBoundsInlineNativeFrontier(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	origin := func(i int) hlc.NodeID { return hlc.NodeID{0x81, byte(i)} }
+	for i := range maxInlinePeerOrigins {
+		commitResumeTarget(t, executor, origin(i), 1)
+	}
+	cursor, err := executor.SubscribeResumeCursorContext(ctx)
+	if err != nil || len(cursor) != maxInlinePeerOrigins {
+		t.Fatalf("inline frontier at limit has %d rows: %v", len(cursor), err)
+	}
+	for i := range maxInlinePeerOrigins {
+		id := origin(i)
+		if got := cursor[hex.EncodeToString(id[:])]; got != 2 {
+			t.Fatalf("inline Origin %x next = %d, want 2", id, got)
+		}
+	}
+
+	last := origin(maxInlinePeerOrigins)
+	commitResumeTarget(t, executor, last, 1)
+	commitResumeTarget(t, executor, last, 2)
+	if cursor, err := executor.SubscribeResumeCursorContext(ctx); cursor != nil ||
+		connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "counted Resume is required") {
+		t.Fatalf("oversized inline frontier = %d rows, %v", len(cursor), err)
+	}
+
+	limit, _ := snapshotorigin.GraphStorageBytes(maxInlinePeerOrigins + 1)
+	captured, err := executor.CaptureSubscribeResumeFrontier(ctx, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = captured.Close() }()
+	var count int
+	for row, err := range captured.Rows(ctx) {
+		lastSeq := uint64(1)
+		if row.Origin == last {
+			lastSeq = 2
+		}
+		if err != nil || count > maxInlinePeerOrigins || row.Origin != origin(count) || row.LastSeq != lastSeq {
+			t.Fatalf("counted row %d = %v, %v", count, row, err)
+		}
+		count++
+	}
+	if count != maxInlinePeerOrigins+1 {
+		t.Fatalf("counted frontier has %d rows", count)
+	}
+
+	// Capacity cannot hide corruption in a later Origin. Its original proved
+	// sequence remains available on the already sealed counted capture.
+	if err := runtime.tarp.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
+		key := tarpOriginKey(gen, last)
+		raw, err := snap.Get(key)
+		if err != nil {
+			return err
+		}
+		row, err := readTarpOrigin(raw, last)
+		if err != nil {
+			return err
+		}
+		row.LastHLC.Logical++
+		batch.Put(key, encodeTarpOrigin(row.LastSeq, row.LastHLC))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cursor, err := executor.SubscribeResumeCursorContext(ctx); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("corrupt oversized inline frontier = %d rows, %v", len(cursor), err)
+	}
+	if got := runtime.GraphStore().StorageObservation().GraphReadViews; got != 0 {
+		t.Fatalf("frontier attempts retained %d GraphStore views", got)
+	}
+	requireResumeFrontierSequence(t, captured, last, 2)
+}
+
+func TestSubscribeResumeCursorPreservesStandaloneFrontier(t *testing.T) {
+	executor := NewExecutor(nil)
+	for i := range maxInlinePeerOrigins + 1 {
+		id := hlc.NodeID{0x82, byte(i)}
+		if !executor.origins.Record(id, 1, hlc.Timestamp{WallNs: 1, NodeID: id}) {
+			t.Fatalf("standalone Origin %x was not recorded", id)
+		}
+	}
+	cursor, err := executor.SubscribeResumeCursorContext(t.Context())
+	if err != nil || len(cursor) != maxInlinePeerOrigins+1 {
+		t.Fatalf("standalone frontier has %d rows: %v", len(cursor), err)
+	}
+}
+
 func TestCaptureSubscribeResumeFrontierDiscardsReceiptFaultPrefix(t *testing.T) {
 	ctx := t.Context()
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph"))

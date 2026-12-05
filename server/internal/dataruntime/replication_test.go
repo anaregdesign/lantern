@@ -204,12 +204,12 @@ func TestDurablePeerStatusRequiresScopeAboveOriginLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for i := range maxPeerStatusOrigins {
+	for i := range maxInlinePeerOrigins {
 		putFrom(hlc.NodeID{0x81, byte(i)})
 	}
 	replication := runtime.Replication()
 	full := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
-	if status, err := replication.PeerStatus(ctx, full); err != nil || len(status.GetOrigins()) != maxPeerStatusOrigins {
+	if status, err := replication.PeerStatus(ctx, full); err != nil || len(status.GetOrigins()) != maxInlinePeerOrigins {
 		t.Fatalf("complete status at diagnostic limit has %d rows: %v", len(status.GetOrigins()), err)
 	}
 	last := hlc.NodeID{0x82}

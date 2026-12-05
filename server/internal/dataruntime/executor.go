@@ -619,17 +619,25 @@ func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
 	return s.SubscribeResumeCursorContext(context.Background())
 }
 
-// SubscribeResumeCursorContext captures the next sequence for every committed
-// Origin, including during a publication fault. Canceling the attempt discards
-// the entire cursor and releases any read cut owned by this call.
+// SubscribeResumeCursorContext captures the complete ordinary Subscribe
+// cursor, including during a publication fault. Namespaced storage uses
+// counted Resume when the frontier exceeds the inline Origin limit.
 func (s *Executor) SubscribeResumeCursorContext(ctx context.Context) (map[string]uint64, error) {
 	cursor := make(map[string]uint64)
+	bounded := s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.requiresOriginRecovery()
+	overflow := false
 	add := func(state OriginState) error {
+		if bounded && len(cursor) == maxInlinePeerOrigins {
+			// Finish authenticating the cut without retaining further rows.
+			overflow = true
+			return nil
+		}
 		cursor[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
 		return nil
 	}
 	reset := func() error {
 		clear(cursor)
+		overflow = false
 		return nil
 	}
 	legacy := func() error { return s.origins.appendResumeCursor(ctx, cursor) }
@@ -638,6 +646,10 @@ func (s *Executor) SubscribeResumeCursorContext(ctx context.Context) (map[string
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, graphReadError(err)
+	}
+	if overflow {
+		return nil, connect.NewError(connect.CodeResourceExhausted,
+			fmt.Errorf("ordinary Subscribe cursor exceeds %d Origins; counted Resume is required", maxInlinePeerOrigins))
 	}
 	return cursor, nil
 }

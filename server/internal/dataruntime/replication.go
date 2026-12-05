@@ -57,9 +57,9 @@ type checkedReplicationSnapshotter interface {
 // grpc.health.v1.
 const ReplicationServiceName = "graph.v1.LanternReplicationService"
 
-// The unscoped diagnostic response has a fixed size even after membership
-// churn accumulates a larger historical frontier. Replication uses points.
-const maxPeerStatusOrigins = 128
+// An inline diagnostic or ordinary Resume vector has a fixed row limit even
+// after membership churn accumulates a larger historical frontier.
+const maxInlinePeerOrigins = 128
 
 // SubscribeMetrics is the narrow surface the replication service uses to
 // publish per-stream metrics. *server/metrics.DomainMetrics satisfies it.
@@ -840,7 +840,7 @@ func (s *Replication) PeerStatus(ctx context.Context, req *pb.PeerStatusRequest)
 				if err != nil {
 					return err
 				}
-				if manifest.origins > maxPeerStatusOrigins {
+				if manifest.origins > maxInlinePeerOrigins {
 					return connect.NewError(connect.CodeResourceExhausted, errors.New("PeerStatus Origin limit exceeded; select an Origin"))
 				}
 				return cut.visitRows(ctx, manifest, func(row OriginState) error { appendOrigin(row); return nil })
