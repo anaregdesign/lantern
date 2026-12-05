@@ -72,7 +72,7 @@ func TestStagedGraphSealSharesRestoreValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			receipt := NewGraphCacheWithStaging[string, string](0)
-			receiptErr := receipt.RestoreStagedStorage(ctx, rows, target, at)
+			receiptErr := receipt.restoreStagedTestGraph(ctx, rows, target, at)
 			graphOnly := NewGraphCacheWithStaging[string, string](0)
 			_, searchErr, graphOnlyErr := graphOnly.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, target, at)
 			verifyErr := rows.SealStagedGraph(ctx, target, at)
@@ -438,7 +438,7 @@ func TestGraphOnlyStorageCandidateKeepsGraphAfterSearchLimit(t *testing.T) {
 		t.Fatal("Search failure discarded graph rows or advertised partial postings")
 	}
 	strict := live.NewStorageSnapshotCandidate()
-	if err := strict.RestoreStagedStorage(ctx, rows, target, now); !errors.As(err, &limit) {
+	if err := strict.restoreStagedTestGraph(ctx, rows, target, now); !errors.As(err, &limit) {
 		t.Fatalf("strict staged recovery accepted oversized Search input: %v", err)
 	}
 	if err := target.Publish(ctx, nil); err != nil {
@@ -989,7 +989,7 @@ func testRestoreStorageProjectionFromHiddenCut(t *testing.T, profile string) {
 	}
 	candidate := NewGraphCacheWithStaging[string, string](time.Hour)
 	candidate.EnableSearchIndex(textExtract, compareStringID)
-	if err := candidate.RestoreStagedStorage(ctx, rows, target, at); err != nil {
+	if err := candidate.restoreStagedTestGraph(ctx, rows, target, at); err != nil {
 		t.Fatal(err)
 	}
 	switch profile {

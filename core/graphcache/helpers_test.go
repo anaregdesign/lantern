@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -14,6 +15,13 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/tarp"
 )
+
+// restoreStagedTestGraph exercises dense recovery from a hidden row cut.
+func (c *GraphCache[S, T]) restoreStagedTestGraph(ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, at time.Time) error {
+	return c.restoreStagedStorage(ctx, rows, target, func(recovery graphstore.RecoveryRows[S, T]) error {
+		return c.restoreStorageLocked(ctx, recovery, at, restoreStorageDefault)
+	})
+}
 
 func assertTransactionPanics(t *testing.T, operation func()) {
 	t.Helper()

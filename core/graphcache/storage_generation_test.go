@@ -212,7 +212,7 @@ func TestWriteStorageGenerationRejectsUnselectedDetachedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
-	if err := c.RestoreStagedStorage(ctx, rows, staged, time.Unix(100, 0)); err != nil {
+	if err := c.restoreStagedTestGraph(ctx, rows, staged, time.Unix(100, 0)); err != nil {
 		t.Fatal(err)
 	}
 	other, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{2})

@@ -71,28 +71,21 @@ type MutationApplier interface {
 	ApplyMutation(ctx context.Context, m *pb.Mutation) error
 }
 
-// A native owner borrows the caller's lifetime for its complete certified
-// cursor. In-process standalone helpers can still supply the older method.
-type contextualResumeCursorProvider interface {
+// A resume cursor belongs to the caller's lifetime, including when an
+// in-process standalone owner supplies the committed frontier.
+type resumeCursorProvider interface {
 	SubscribeResumeCursorContext(context.Context) (map[string]uint64, error)
 }
 
-type subscribeResumeCursorProvider interface {
-	SubscribeResumeCursor() (map[string]uint64, error)
-}
-
-func committedResumeCursor(ctx context.Context, source any) (cursor map[string]uint64, found bool, err error) {
+func committedResumeCursor(ctx context.Context, source any) (map[string]uint64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	switch owner := source.(type) {
-	case contextualResumeCursorProvider:
-		cursor, err = owner.SubscribeResumeCursorContext(ctx)
-	case subscribeResumeCursorProvider:
-		cursor, err = owner.SubscribeResumeCursor()
-	default:
+	owner, ok := source.(resumeCursorProvider)
+	if !ok {
 		return nil, false, nil
 	}
+	cursor, err := owner.SubscribeResumeCursorContext(ctx)
 	if err != nil {
 		return nil, true, err
 	}

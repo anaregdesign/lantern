@@ -110,7 +110,7 @@ func TestStoredEdgeMutationsRequireMatchingSelectedProjection(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			graph := newGraph()
-			if err := graph.RestoreStagedStorage(ctx, rows, hidden, now); err != nil {
+			if err := graph.restoreStagedTestGraph(ctx, rows, hidden, now); err != nil {
 				t.Fatal(err)
 			}
 			before := graph.edges.bucket(key.Tail, key.Head)

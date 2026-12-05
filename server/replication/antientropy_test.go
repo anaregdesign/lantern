@@ -537,7 +537,7 @@ func (s *tailVectorState) LocalSeq(origin hlc.NodeID) uint64 {
 	return s.seqs[origin]
 }
 
-func (s *tailVectorState) SubscribeResumeCursor() (map[string]uint64, error) {
+func (s *tailVectorState) SubscribeResumeCursorContext(context.Context) (map[string]uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cursor := make(map[string]uint64, len(s.seqs))

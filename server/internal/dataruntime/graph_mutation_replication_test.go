@@ -204,6 +204,46 @@ func TestGraphMutationUnattemptedProjectionDoesNotDropOriginEffects(t *testing.T
 	})
 }
 
+// Detached replay in this fixture may expire a previously live Vertex. It
+// preserves the recorded admission decisions and immutable origin effects.
+func graphMutationReplayProjectionMatches(recorded, replayed []*pb.GraphMutationProjection) bool {
+	if len(recorded) != len(replayed) {
+		return false
+	}
+	for i, left := range recorded {
+		right := replayed[i]
+		if proto.Equal(left, right) {
+			continue
+		}
+		if left.GetItemIndex() != right.GetItemIndex() {
+			return false
+		}
+		live, barrier := left.GetPutVertex().GetLive(), right.GetPutVertex().GetCausalBarrier()
+		if live == nil || live.GetExpiration() == nil || live.GetExpiration().CheckValid() != nil || barrier == nil || barrier.GetKey() != live.GetKey() {
+			return false
+		}
+	}
+	return true
+}
+
+func replayGraphMutation(graph *graphcache.GraphCache[string, *pb.Vertex], e *graphMutationEnvelope) error {
+	vertices, vi, edges, ei := graphMutationEffects(e, true)
+	tx, err := graph.BeginReplicatedGraphMutation(context.Background(), vertices, edges, e.HLC, uint64(4*e.wireSize))
+	if err != nil {
+		return err
+	}
+	defer tx.Abort()
+	replayed, err := graphMutationProjection(tx.Result(), vertices, vi, ei)
+	if err != nil {
+		return err
+	}
+	if !graphMutationReplayProjectionMatches(e.Projection, replayed) {
+		return walwire.Invalidf("mixed graph projection drift")
+	}
+	tx.Commit()
+	return nil
+}
+
 func TestGraphMutationCommittedProjectionRejectsDrift(t *testing.T) {
 	committed, err := takeGraphMutation(graphMutationEnvelopeFixture(t).GraphMutation())
 	if err != nil {

@@ -189,7 +189,7 @@ func TestTarpPublishedOriginsKeepTheirPinnedFrontier(t *testing.T) {
 		t.Fatalf("fresh PeerStatus = %v, %v", status, err)
 	}
 	id := rt.NodeID()
-	if cursor, err := s.SubscribeResumeCursor(); err != nil || cursor[hex.EncodeToString(id[:])] != 3 {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || cursor[hex.EncodeToString(id[:])] != 3 {
 		t.Fatalf("fresh resume cursor = %v, %v", cursor, err)
 	}
 }
@@ -310,7 +310,7 @@ func TestTarpPublishedOriginsRejectUnprovedCut(t *testing.T) {
 			if status, err := rt.Replication().PeerStatus(ctx, point); status != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved point PeerStatus = %v, %v", status, err)
 			}
-			if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+			if cursor, err := s.SubscribeResumeCursorContext(t.Context()); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("unproved resume cursor = %v, %v", cursor, err)
 			}
 			if seq, err := s.CommittedOriginSequence(ctx, rt.NodeID()); seq != 0 || connect.CodeOf(err) != connect.CodeDataLoss {
@@ -531,7 +531,7 @@ func TestTarpGraphFirstUncertainWriteTransfersThePreGraphOriginView(t *testing.T
 			t.Fatal("uncertain graph-first WAL retained a different Origin cut")
 		}
 	}()
-	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(node[:])] != 2 {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(node[:])] != 2 {
 		t.Fatalf("uncertain graph-first Origin cursor = %v, %v", cursor, err)
 	}
 	if err := rt.Close(); err != nil {
@@ -642,7 +642,7 @@ func TestTarpResumeCursorKeepsPublishedCutDuringFault(t *testing.T) {
 	if !advanced {
 		t.Fatal("could not construct a partially published Origin")
 	}
-	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || len(cursor) != 1 || cursor[hex.EncodeToString(id[:])] != 2 {
 		t.Fatalf("faulted recovery cursor = %v, %v", cursor, err)
 	}
 	if seq, err := s.CommittedOriginSequence(ctx, id); err != nil || seq != 1 {
@@ -707,7 +707,7 @@ func TestTarpResumeCursorUsesCurrentCutForCoveredGraphWALFaults(t *testing.T) {
 	}
 	check := func() {
 		t.Helper()
-		if cursor, err := s.SubscribeResumeCursor(); err != nil || !maps.Equal(cursor, want) {
+		if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || !maps.Equal(cursor, want) {
 			t.Fatalf("resume cursor = %v, %v, want %v", cursor, err, want)
 		}
 	}
@@ -742,7 +742,7 @@ func TestTarpResumeCursorUsesCurrentCutForCoveredGraphWALFaults(t *testing.T) {
 	}
 	expectCorrupt := func() {
 		t.Helper()
-		if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+		if cursor, err := s.SubscribeResumeCursorContext(t.Context()); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 			t.Fatalf("unproved resume cursor = %v, %v", cursor, err)
 		}
 	}
@@ -809,7 +809,7 @@ func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
 	}
 	id := rt.NodeID()
 	key := hex.EncodeToString(id[:])
-	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[key] != 2 {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || len(cursor) != 1 || cursor[key] != 2 {
 		t.Fatalf("pending local resume cursor = %v, %v", cursor, err)
 	}
 	prior, _ := s.origins.rowAndCount(id)
@@ -825,14 +825,14 @@ func TestTarpResumeCursorCoversTheLocalPendingWAL(t *testing.T) {
 	altered := prior.hlc
 	altered.Logical++
 	write(altered)
-	if cursor, err := s.SubscribeResumeCursor(); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); cursor != nil || connect.CodeOf(err) != connect.CodeDataLoss {
 		t.Fatalf("unproved local resume cursor = %v, %v", cursor, err)
 	}
 	write(prior.hlc)
 	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "after repair"}}); err != nil {
 		t.Fatal(err)
 	}
-	if cursor, err := s.SubscribeResumeCursor(); err != nil || len(cursor) != 1 || cursor[key] != 4 {
+	if cursor, err := s.SubscribeResumeCursorContext(t.Context()); err != nil || len(cursor) != 1 || cursor[key] != 4 {
 		t.Fatalf("repaired local resume cursor = %v, %v", cursor, err)
 	}
 }
@@ -919,7 +919,7 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	}
 	check := func() {
 		t.Helper()
-		if got, err := replica.SubscribeResumeCursor(); err != nil || !maps.Equal(got, want) {
+		if got, err := replica.SubscribeResumeCursorContext(t.Context()); err != nil || !maps.Equal(got, want) {
 			t.Fatalf("resume cursor = %v, %v, want %v", got, err, want)
 		}
 		if seq, err := replica.CommittedOriginSequence(ctx, disjoint); err != nil || seq != 1 {

@@ -211,7 +211,7 @@ type nativeResumeWorkerState struct {
 
 func (s *nativeResumeWorkerState) LocalSeq(hlc.NodeID) uint64 { return s.seq }
 
-func (s *nativeResumeWorkerState) SubscribeResumeCursor() (map[string]uint64, error) {
+func (s *nativeResumeWorkerState) SubscribeResumeCursorContext(context.Context) (map[string]uint64, error) {
 	s.legacyCalls++
 	return nil, errors.New("native worker attempted legacy map capture")
 }

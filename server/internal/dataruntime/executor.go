@@ -566,12 +566,6 @@ func (s *Executor) OriginStates() []OriginState {
 	return s.origins.States()
 }
 
-// SubscribeResumeCursor captures the committed vector for in-process callers
-// without a request context. Native replication uses SubscribeResumeCursorContext.
-func (s *Executor) SubscribeResumeCursor() (map[string]uint64, error) {
-	return s.SubscribeResumeCursorContext(context.Background())
-}
-
 // SubscribeResumeCursorContext captures the complete ordinary Subscribe
 // cursor, including during a publication fault. Namespaced storage uses
 // counted Resume when the frontier exceeds the inline Origin limit.

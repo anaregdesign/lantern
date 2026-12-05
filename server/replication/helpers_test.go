@@ -401,7 +401,7 @@ type cursorTestState struct {
 	err    error
 }
 
-func (s *cursorTestState) SubscribeResumeCursor() (map[string]uint64, error) {
+func (s *cursorTestState) SubscribeResumeCursorContext(context.Context) (map[string]uint64, error) {
 	return s.cursor, s.err
 }
 
@@ -556,7 +556,7 @@ type tailAppliedState struct {
 }
 
 func (s *tailAppliedState) LocalSeq(hlc.NodeID) uint64 { return s.seq.Load() }
-func (s *tailAppliedState) SubscribeResumeCursor() (map[string]uint64, error) {
+func (s *tailAppliedState) SubscribeResumeCursorContext(context.Context) (map[string]uint64, error) {
 	return map[string]uint64{hex.EncodeToString(s.origin[:]): s.seq.Load() + 1}, nil
 }
 func (s *tailAppliedState) ApplyMutation(_ context.Context, m *pb.Mutation) error {

@@ -9,7 +9,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -111,44 +110,4 @@ func maximalGraphMutationEnvelope(e *graphMutationEnvelope) (*graphMutationEnvel
 
 func sameGraphMutationProjection(a, b []*pb.GraphMutationProjection) bool {
 	return slices.EqualFunc(a, b, func(x, y *pb.GraphMutationProjection) bool { return proto.Equal(x, y) })
-}
-
-// Committed WAL replay may expire a previously live Vertex, but may neither
-// re-admit effects nor change immutable origin decisions.
-func graphMutationReplayProjectionMatches(recorded, replayed []*pb.GraphMutationProjection) bool {
-	if len(recorded) != len(replayed) {
-		return false
-	}
-	for i, left := range recorded {
-		right := replayed[i]
-		if proto.Equal(left, right) {
-			continue
-		}
-		if left.GetItemIndex() != right.GetItemIndex() {
-			return false
-		}
-		live, barrier := left.GetPutVertex().GetLive(), right.GetPutVertex().GetCausalBarrier()
-		if live == nil || live.GetExpiration() == nil || live.GetExpiration().CheckValid() != nil || barrier == nil || barrier.GetKey() != live.GetKey() {
-			return false
-		}
-	}
-	return true
-}
-
-func replayGraphMutation(graph *graphcache.GraphCache[string, *pb.Vertex], e *graphMutationEnvelope) error {
-	vertices, vi, edges, ei := graphMutationEffects(e, true)
-	tx, err := graph.BeginReplicatedGraphMutation(context.Background(), vertices, edges, e.HLC, uint64(4*e.wireSize))
-	if err != nil {
-		return err
-	}
-	defer tx.Abort()
-	replayed, err := graphMutationProjection(tx.Result(), vertices, vi, ei)
-	if err != nil {
-		return err
-	}
-	if !graphMutationReplayProjectionMatches(e.Projection, replayed) {
-		return walwire.Invalidf("mixed graph projection drift")
-	}
-	tx.Commit()
-	return nil
 }

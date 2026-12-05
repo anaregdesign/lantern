@@ -2320,8 +2320,8 @@ func TestTarpInitialGraphSnapshotRetriesAfterRejectedSelection(t *testing.T) {
 		if err := initial.stage.Finish(); err != nil {
 			return err
 		}
-		initial.graph = runtime.graph.NewStorageSnapshotCandidate()
-		if err := initial.graph.RestoreStagedStorage(ctx, rows, initial.target, initial.at); err != nil {
+		initial.graph, initial.searchIndexErr, err = runtime.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
+		if err != nil {
 			return err
 		}
 		if err := receiver.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(remote[:]): 3}, stamp); err != nil {
@@ -5472,7 +5472,7 @@ func testSelectedGraphOnlyProjectionWindow(
 	if !originSelected || !priorReleased {
 		t.Fatal("confirmed marker did not retire the prior Origin cut before the Graph rebuild")
 	}
-	cursor, err := receiver.SubscribeResumeCursor()
+	cursor, err := receiver.SubscribeResumeCursorContext(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

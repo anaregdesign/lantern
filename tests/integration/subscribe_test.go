@@ -449,7 +449,7 @@ func TestPeerStatusAndResumeUseSameStoredResponderCutOnRealWire(t *testing.T) {
 	if err := snapshot.Err(); err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := node.svc.SubscribeResumeCursor()
+	cursor, err := node.svc.SubscribeResumeCursorContext(t.Context())
 	if err != nil || len(cursor) != 2 || cursor[localKey] != 2 || cursor[remoteKey] != 8 {
 		t.Fatalf("resume cursor does not follow the selected frontier: %v, %v", cursor, err)
 	}

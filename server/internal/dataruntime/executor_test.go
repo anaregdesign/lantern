@@ -280,7 +280,7 @@ func TestLanternService_SubscribeResumeCursorCommittedAndFaulted(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := svc.SubscribeResumeCursor()
+	cursor, err := svc.SubscribeResumeCursorContext(t.Context())
 	if err != nil || !maps.Equal(cursor, map[string]uint64{
 		hex.EncodeToString(local[:]): 2, hex.EncodeToString(remote[:]): 2,
 	}) {
@@ -296,7 +296,7 @@ func TestLanternService_SubscribeResumeCursorCommittedAndFaulted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := svc.SubscribeResumeCursor(); err != nil || !maps.Equal(got, map[string]uint64{
+	if got, err := svc.SubscribeResumeCursorContext(t.Context()); err != nil || !maps.Equal(got, map[string]uint64{
 		hex.EncodeToString(local[:]): 3, hex.EncodeToString(remote[:]): 2,
 	}) {
 		t.Fatalf("internal recovery cursor during Snapshot install = (%v, %v)", got, err)
@@ -305,7 +305,7 @@ func TestLanternService_SubscribeResumeCursorCommittedAndFaulted(t *testing.T) {
 		t.Fatalf("public read during Snapshot install = %v, want FailedPrecondition", err)
 	}
 	finish(true)
-	if got, err := svc.SubscribeResumeCursor(); err != nil || got[hex.EncodeToString(local[:])] != 3 {
+	if got, err := svc.SubscribeResumeCursorContext(t.Context()); err != nil || got[hex.EncodeToString(local[:])] != 3 {
 		t.Fatalf("cursor after verified Snapshot install = (%v, %v)", got, err)
 	}
 
@@ -315,7 +315,7 @@ func TestLanternService_SubscribeResumeCursorCommittedAndFaulted(t *testing.T) {
 	}, hlc.Timestamp{WallNs: 1, NodeID: remote}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := exhausted.SubscribeResumeCursor(); connect.CodeOf(err) != connect.CodeResourceExhausted || got != nil {
+	if got, err := exhausted.SubscribeResumeCursorContext(t.Context()); connect.CodeOf(err) != connect.CodeResourceExhausted || got != nil {
 		t.Fatalf("exhausted origin cursor = (%v, %v), want ResourceExhausted", got, err)
 	}
 }
@@ -354,7 +354,7 @@ func TestLanternService_SubscribeResumeCursorWaitsForPublication(t *testing.T) {
 	started, readDone := make(chan struct{}), make(chan cursorResult, 1)
 	go func() {
 		close(started)
-		cursor, err := svc.SubscribeResumeCursor()
+		cursor, err := svc.SubscribeResumeCursorContext(t.Context())
 		readDone <- cursorResult{cursor, err}
 	}()
 	<-started
