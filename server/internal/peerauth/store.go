@@ -218,6 +218,13 @@ func (s *Store) manifestLiveLocked(m Manifest, high time.Time) bool {
 }
 
 func (s *Store) Apply(raw []byte) error {
+	return s.ApplyWithPeerObservation(raw, nil)
+}
+
+// ApplyWithPeerObservation informs a local observer after a new signed roster
+// is durably applied and before another Store operation can observe it. The
+// callback must not call the Store and is never invoked for a refused update.
+func (s *Store) ApplyWithPeerObservation(raw []byte, observe func(peers []Member, localLive bool)) error {
 	if s == nil {
 		return ErrMembership
 	}
@@ -246,6 +253,9 @@ func (s *Store) Apply(raw []byte) error {
 		return errors.Join(ErrMembership, err)
 	}
 	s.current = snapshot(m, raw)
+	if observe != nil {
+		observe(s.appliedPeersLocked(), s.liveLocked(now))
+	}
 	return nil
 }
 
@@ -283,6 +293,28 @@ func (s *Store) wireProfile() (string, [32]byte) {
 		return ControlHeader, *s.controlBinding
 	}
 	return DomainHeader, s.Domain().Digest()
+}
+
+// AppliedPeers returns the last successfully applied signed roster for observer
+// cleanup. It does not check liveness or grant authority. A failed reload
+// leaves this roster unchanged.
+func (s *Store) AppliedPeers() []Member {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appliedPeersLocked()
+}
+
+func (s *Store) appliedPeersLocked() []Member {
+	if self := s.options.Self; self != (Member{}) && s.current.members[self.Identity] != self {
+		return nil
+	}
+	peers := make([]Member, 0, len(s.current.manifest.Members))
+	for _, member := range s.current.manifest.Members {
+		if member.Identity != s.options.Self.Identity {
+			peers = append(peers, member)
+		}
+	}
+	return peers
 }
 
 func (s *Store) Origins() ([]string, error) {

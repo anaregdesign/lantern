@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,8 +26,11 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestStagedPublicationAcquisitionPanicReleasesCuts(t *testing.T) {
@@ -1677,6 +1683,356 @@ func TestStagedPublicationKeepsOriginalAcrossPhysicalSpaceRefusal(t *testing.T) 
 	refused, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: "refused"})
 	if connect.CodeOf(err) != connect.CodeNotFound || refused != nil {
 		t.Fatalf("operation refused before acceptance became visible: %v, %v", refused, err)
+	}
+}
+
+// TestNativeTarpPhysicalENOSPC expects an already-mounted, disposable volume.
+// It never creates or mounts a filesystem and is skipped by the normal suite.
+func TestNativeTarpPhysicalENOSPC(t *testing.T) {
+	root := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_DIR")
+	confirmation := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_CONFIRM")
+	if root == "" && confirmation == "" {
+		t.Skip("requires an explicitly supplied disposable filesystem")
+	}
+	if confirmation != "disposable-fs-only" || !filepath.IsAbs(root) || filepath.Clean(root) != root || filepath.Dir(root) == root {
+		t.Fatal("supply a canonical absolute mount root and disposable-fs-only confirmation")
+	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil || canonical != root {
+		t.Fatalf("disposable mount root must resolve to itself: %v", err)
+	}
+
+	var mount, parent unix.Stat_t
+	var fs, parentFS unix.Statfs_t
+	if err := errors.Join(unix.Stat(root, &mount), unix.Stat(filepath.Dir(root), &parent),
+		unix.Statfs(root, &fs), unix.Statfs(filepath.Dir(root), &parentFS)); err != nil {
+		t.Fatal(err)
+	}
+	const maxVolume = 256 << 20
+	block := uint64(fs.Bsize)
+	if mount.Mode&unix.S_IFMT != unix.S_IFDIR || mount.Dev == parent.Dev || fs.Fsid == parentFS.Fsid || block == 0 ||
+		block > 1<<20 || fs.Blocks == 0 || uint64(fs.Blocks) > maxVolume/block {
+		t.Fatal("test requires a separate mount and device with a filesystem of at most 256 MiB")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "lost+found", ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", ".metadata_never_index":
+			// OS-managed mount contents can exist on a newly created volume.
+		default:
+			t.Fatal("disposable mount root contains existing files")
+		}
+	}
+	volume := physicalENOSPCVolume{root: root, fs: fs, bytes: int64(uint64(fs.Blocks) * block)}
+	t.Logf("disposable filesystem: %d bytes, %d-byte blocks", volume.bytes, block)
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, physicalENOSPCVolume, string)
+	}{
+		{"StartupExpiry", testPhysicalENOSPCStartupExpiry},
+		{"RetainedPeerOriginal", testPhysicalENOSPCRetainedPeerOriginal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace, err := os.MkdirTemp(volume.root, "lantern-enospc-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(workspace); err != nil {
+					t.Error(err)
+				}
+			})
+			tc.run(t, volume, workspace)
+		})
+	}
+}
+
+type physicalENOSPCVolume struct {
+	root  string
+	fs    unix.Statfs_t
+	bytes int64
+}
+
+func (v physicalENOSPCVolume) exhaust(t *testing.T, workspace string) func() {
+	t.Helper()
+	path := filepath.Join(workspace, "filler")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+	})
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(file.Fd()), &fs); err != nil || fs.Fsid != v.fs.Fsid || fs.Blocks != v.fs.Blocks {
+		_ = file.Close()
+		t.Fatalf("the opened filler is outside the verified mounted filesystem: %v", err)
+	}
+	buffer := bytes.Repeat([]byte{0xd9}, 1<<20)
+	chunk, block := len(buffer), int(fs.Bsize)
+	var written int64
+	exhausted := false
+	for attempt := 0; attempt < 1024 && written < v.bytes; attempt++ {
+		size := min(int64(chunk), v.bytes-written)
+		n, failure := file.Write(buffer[:size])
+		written += int64(n)
+		if failure == nil {
+			failure = file.Sync()
+		}
+		if failure == nil {
+			continue
+		}
+		if !errors.Is(failure, syscall.ENOSPC) {
+			_ = file.Close()
+			t.Fatalf("filler failed before kernel ENOSPC: %v", failure)
+		}
+		if chunk != block {
+			// A large write can fail even though one more block fits.
+			chunk = block
+			continue
+		}
+		if err := unix.Fstatfs(int(file.Fd()), &fs); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		exhausted = true
+		t.Logf("kernel ENOSPC after %d filler bytes, %d available blocks: %v", written, fs.Bavail, failure)
+		break
+	}
+	if err := file.Close(); err != nil && !errors.Is(err, syscall.ENOSPC) {
+		t.Fatal(err)
+	}
+	if !exhausted {
+		t.Fatal("bounded filler did not observe a kernel ENOSPC")
+	}
+	return func() {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func requirePhysicalCapacityFailure(t *testing.T, err error) *tarp.OpError {
+	t.Helper()
+	var failure *tarp.OpError
+	if !errors.Is(err, tarp.ErrNoSpace) || !errors.As(err, &failure) {
+		t.Fatalf("expected a native typed Tarp space failure after kernel ENOSPC: %v", err)
+	}
+	t.Logf("Lantern Tarp phase=%s outcome=%s syscall_ENOSPC=%t", failure.Phase, failure.Outcome,
+		errors.Is(failure, syscall.ENOSPC))
+	return failure
+}
+
+func testPhysicalENOSPCStartupExpiry(t *testing.T, volume physicalENOSPCVolume, workspace string) {
+	ctx, dir := t.Context(), filepath.Join(workspace, "graph")
+	node := hlc.NodeID{1}
+	runtime := openDurableD3SnapshotTestRuntime(t, dir, node[0])
+	deadline := time.Now().Add(2 * time.Second).UTC()
+	vertices := make([]*pb.Vertex, 32)
+	for i := range vertices {
+		vertices[i] = &pb.Vertex{Key: fmt.Sprintf("expiry-%02d-%s", i, strings.Repeat("k", 512)),
+			Expiration: timestamppb.New(deadline)}
+	}
+	response, err := runtime.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices})
+	if err != nil || len(response.GetOutcomes()) != len(vertices) {
+		t.Fatalf("seed ordinary Vertex write: %v/%v", response, err)
+	}
+	for _, outcome := range response.GetOutcomes() {
+		if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("seed Vertex was not live: %v", outcome)
+		}
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Until(deadline))
+
+	open := func() (*graphstore.DB, *graphcache.GraphCache[string, *pb.Vertex], TarpGraphStager) {
+		t.Helper()
+		db, err := graphstore.OpenExisting(ctx, dir, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, graph, stage
+	}
+	db, graph, _ := open()
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamps := make([]hlc.Timestamp, len(vertices))
+	selected := func(db *graphstore.DB, readStamps bool) (reclaimed bool) {
+		t.Helper()
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			count := 0
+			for i, probe := range vertices {
+				key := keyspace.DataPrefix + probe.GetKey()
+				meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
+				floor, retained, floorErr := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key})
+				if err != nil || floorErr != nil || present == retained {
+					t.Fatalf("expiry selected mixed Vertex and D3 rows at slot %d: %t/%t/%v", i, present, retained, errors.Join(err, floorErr))
+				}
+				if present {
+					if readStamps {
+						stamps[i] = meta.HLC
+					}
+					if meta.HLC == (hlc.Timestamp{}) || meta.HLC != stamps[i] || !meta.Expiration.Equal(deadline) {
+						t.Fatalf("expiry changed the original metadata at slot %d: %+v", i, meta)
+					}
+				} else {
+					count++
+					if floor.HLC != stamps[i] {
+						t.Fatalf("expiry selected the wrong D3 at slot %d: %+v", i, floor)
+					}
+				}
+			}
+			watermark, err := graphstore.VertexExpiryWatermark(ctx, view.Snapshot, view.Generation)
+			reclaimed = count == len(vertices)
+			if err != nil || count != 0 && !reclaimed ||
+				reclaimed && !watermark.Equal(deadline) || !reclaimed && !watermark.IsZero() {
+				t.Fatalf("expiry selected a partial page or watermark: %d/%v/%v", count, watermark, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return reclaimed
+	}
+	if selected(db, true) {
+		t.Fatal("expiry was reclaimed before startup certification")
+	}
+	before := db.CommittedRevision()
+	release := volume.exhaust(t, workspace)
+	failure := requirePhysicalCapacityFailure(t, graph.CompleteStorageRecovery(ctx))
+	if failure.Outcome == tarp.NotApplied && db.CommittedRevision() != before {
+		t.Fatal("definitely refused expiry advanced the selected page")
+	}
+	release()
+	if err := db.Close(); err != nil && !errors.Is(err, tarp.ErrNoSpace) {
+		t.Fatal(err)
+	}
+	db, graph, stage := open()
+	reclaimed := selected(db, false)
+	if failure.Outcome == tarp.NotApplied && reclaimed || failure.Outcome == tarp.Committed && !reclaimed {
+		t.Fatalf("reopen contradicted expiry outcome %s", failure.Outcome)
+	}
+	ready, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ready.Close() })
+	if !selected(db, false) || ready.Executor().LocalSeq(node) != 1 {
+		t.Fatal("startup did not settle the complete expiry page and preserve the previous Origin")
+	}
+}
+
+func testPhysicalENOSPCRetainedPeerOriginal(t *testing.T, volume physicalENOSPCVolume, workspace string) {
+	ctx, dir := t.Context(), filepath.Join(workspace, "graph")
+	runtime := openDurableD3SnapshotTestRuntime(t, dir, 1)
+	executor := runtime.Executor()
+	peer := hlc.NodeID{2}
+	stamp := runtime.clock.Now()
+	stamp.NodeID = peer
+	value := bytes.Repeat([]byte("o"), 512<<10)
+	original := &pb.Mutation{
+		Origin: peer[:], Seq: 1, Hlc: prototime.EncodeHLC(stamp), NamespaceFormat: keyspace.Version,
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: keyspace.DataPrefix + "retained", Value: &pb.Vertex_Bytes{Bytes: value},
+		}}}},
+	}
+	write := runtime.tarp.stage
+	refusal := &tarp.OpError{Operation: "hold peer Original", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("fixture: hold exact Original before filling")}
+	runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, writer graphstore.Writer,
+		keys graphcache.StorageKeys[string], rows graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if err := write(ctx, gen, snap, writer, keys, rows); err != nil {
+			return err
+		}
+		return refusal
+	}
+	err := executor.ApplyMutation(ctx, original)
+	runtime.tarp.stage = write
+	pending := executor.pendingMutations[peer][1]
+	if !errors.Is(err, refusal) || pending == nil || !pending.applied || !pending.faulted ||
+		requireCommittedOriginSequence(t, executor, peer) != 0 {
+		t.Fatalf("fixture did not retain one exact unapplied-to-WAL Original: %v", err)
+	}
+	expected, err := encodeGraphPutEffectWAL(pending.walOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := runtime.GraphStore().CommittedRevision()
+	release := volume.exhaust(t, workspace)
+	// The production writer is restored above. This attempt receives its
+	// failure from the filled filesystem, after acquiring the known Original.
+	err = executor.ApplyMutation(ctx, original)
+	failure := requirePhysicalCapacityFailure(t, err)
+	if connect.CodeOf(err) != connect.CodeUnavailable || executor.pendingMutations[peer][1] != pending ||
+		failure.Outcome == tarp.NotApplied && runtime.GraphStore().CommittedRevision() != revision {
+		t.Fatalf("capacity failure abandoned the exact peer Original or its old cut: %v", err)
+	}
+	retained, err := encodeGraphPutEffectWAL(pending.walOp)
+	if err != nil || !bytes.Equal(retained, expected) {
+		t.Fatalf("capacity failure changed the retained Original: %v", err)
+	}
+	release()
+	if err := runtime.Close(); err != nil && !errors.Is(err, tarp.ErrNoSpace) {
+		t.Fatal(err)
+	}
+	reopened := openDurableD3SnapshotTestRuntime(t, dir, 1)
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyVertex := func(present bool) {
+		t.Helper()
+		if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			key := original.GetOp().GetPutVertex().GetVertex().GetKey()
+			vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+			if err != nil || found != present || present && (vertex.HLC != stamp || !bytes.Equal(vertex.Value.GetBytes(), value)) {
+				t.Fatalf("recovered Vertex differs from the selected Origin cut: present=%t expected=%t err=%v", found, present, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sequence := requireCommittedOriginSequence(t, reopened.Executor(), peer)
+	if sequence > 1 || failure.Outcome == tarp.NotApplied && sequence != 0 || failure.Outcome == tarp.Committed && sequence != 1 {
+		t.Fatalf("reopen contradicted the Original outcome %s: Origin sequence %d", failure.Outcome, sequence)
+	}
+	verifyVertex(sequence == 1)
+	for range 2 {
+		if err := reopened.Executor().ApplyMutation(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if requireCommittedOriginSequence(t, reopened.Executor(), peer) != 1 || reopened.log.Len() != 1 {
+		t.Fatal("exact replay did not select the peer Original once")
+	}
+	verifyVertex(true)
+	if err := reopened.log.VisitRetained(func(entry mutationlog.Entry) error {
+		encoded, err := encodeGraphPutEffectWAL(entry.Op)
+		if err != nil || !bytes.Equal(encoded, expected) {
+			return fmt.Errorf("replay changed the original decisions or bytes: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

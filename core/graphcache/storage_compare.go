@@ -387,6 +387,62 @@ func (c *GraphCache[S, T]) matchesCleanStorageEdges(ctx context.Context, rows *g
 	return edges+newBuckets == c.edges.count() && matchedAdds == len(adds), nil
 }
 
+// Recheck the resident overlay under the final Graph lock. Unchanged durable
+// rows already belong to the exact revision checked by the whole-state gate.
+func (c *GraphCache[S, T]) matchesCoveredAddProjectionLocked(
+	base *ColdVertexSnapshotBase, adds map[EdgeContributionKey[S]]StoredEdgeAddSnapshotSource[S, T],
+) bool {
+	if !c.supportsUnprojectedEdgeSnapshotLocked() || !completeSelectedTopologyWitnesses(c.AppliedTombstoneWitnesses()) {
+		return false
+	}
+	newOwners := make(map[EdgeKey[S]]*storedEdgeAddOwnership)
+	matched := 0
+	valid := true
+	c.edges.rangeBuckets(func(tail, head S, bucket *weight) bool {
+		bucket.mu.Lock()
+		defer bucket.mu.Unlock()
+		pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
+		if !ok {
+			valid = bucket.cold && bucket.reader == nil && len(bucket.changes) == 0
+			return valid
+		}
+		key := EdgeKey[S]{Tail: tail, Head: head}
+		valid = bucket.cold && pending.base != nil && pending.base.store == c.storage &&
+			pending.base.key == graphstore.EdgeKey[S](key) && pending.generation == base.generation &&
+			pending.lineage == base.lineage && pending.revision <= base.revision &&
+			pending.reset == nil && !pending.resetPending && !pending.pruneExpired && pending.expiryOwner == nil &&
+			pending.ordinaryEdit == nil && pending.created == pending.sharedHeader &&
+			bucket.lastHLC == pending.header.HLC && bucket.lastOrdinal == pending.header.LastOrdinal &&
+			len(pending.sources) != 0 && len(pending.sources) == len(bucket.changes) &&
+			(!pending.created || len(pending.sources) == 1)
+		if !valid {
+			return false
+		}
+		for index, edit := range pending.sources {
+			if index != 0 {
+				prev := pending.sources[index-1]
+				if edit.Source.HLC.Less(prev.Source.HLC) ||
+					(edit.Source.HLC == prev.Source.HLC && bytes.Compare(prev.ID.ContribID[:], edit.ID.ContribID[:]) >= 0) {
+					valid = false
+					return false
+				}
+			}
+			add, found := adds[EdgeContributionKey[S]{Tail: tail, Head: head, ContribID: edit.ID.ContribID}]
+			if !found || add.owner.cache != c || add.owner.storage != c.storage || add.CreatesBucket() != pending.created ||
+				!add.MatchesHeader(pending.header) || !add.matchesPendingEdit(bucket, edit) {
+				valid = false
+				return false
+			}
+			if pending.created {
+				newOwners[key] = add.owner.token
+			}
+			matched++
+		}
+		return true
+	})
+	return valid && matched == len(adds) && c.storage.pendingProtectedIncidence.coveredBySnapshot(newOwners)
+}
+
 // A new bucket accounts for one resident Edge absent from the active cut.
 // Require its sole overlay Source and an empty physical and causal preimage.
 func (c *GraphCache[S, T]) matchesSnapshotNewAddBucket(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView,

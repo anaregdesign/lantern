@@ -431,8 +431,10 @@ committed for repository builds; the published library resolves its runtime
 dependencies independently of that lockfile.
 
 The opt-in real-wire suite starts the production Go server on fresh local
-h2c and HTTPS ports and generates ephemeral TLS certificates. Build the
-server at the repository root, then run:
+h2c and HTTPS ports and generates ephemeral TLS certificates. The runner
+builds the same-source authority provisioner once before launching any
+fixture. Build the server and fixture supervisor at the repository root,
+then run:
 
 ```sh
 mkdir -p sdks/rust/target

@@ -21,9 +21,9 @@ rate(go_memstats_gc_cpu_fraction[1m])
 
 # --- replication health (HA topology) ----------------------------------
 # Metric names follow server/metrics/metrics.go:
-#   lantern_replication_applied_total{origin}  — counter, per-origin apply count
+#   lantern_replication_apply_total{op}        — counter, per-operation apply count
 #   lantern_replication_lag_seq{peer,origin}   — gauge,  peer.last_seq - local.last_applied_seq
-sum by (instance, origin) (rate(lantern_replication_applied_total[30s]))
+sum by (instance) (rate(lantern_replication_apply_total[30s]))
 max by (instance, peer, origin) (lantern_replication_lag_seq)
 
 # --- pubsub fan-out (#240) --------------------------------------------

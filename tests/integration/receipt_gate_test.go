@@ -1075,15 +1075,57 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	if err != nil {
 		t.Fatal(err)
 	}
-	installer := newDurableReceiptSnapshotInstaller(t, target.config, target.server)
+	// Both Edge sizes use the same limits. An Edge can contribute a causal
+	// barrier frame as well as its live Source frame.
+	const graphFrameLimit, receiptLimit = 160, 32
+	installer := newDurableReceiptSnapshotInstallerWithTargetLimits(t, target.config, target.server.svc, backup.ReceiptSnapshotCollectorLimits{
+		MaxFrameBytes: 8 << 20, MaxFrames: 2 + graphFrameLimit + 2*receiptLimit,
+		MaxTransportBytes: 16 << 20, MaxCanonicalSpoolBytes: 16 << 20,
+		MaxActiveReceipts: receiptLimit, MaxRetiredEpochs: receiptLimit, MaxRetiredReceipts: receiptLimit,
+		MaxOrigins: 16, MaxGraphFrames: graphFrameLimit,
+	})
 	vertex := func(key, value string) *pb.Vertex {
 		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}, Expiration: expires}
 	}
-	wantEdge := &pb.Edge{Tail: left, Head: right, Weight: 2, Expiration: expires}
+	endpoints := []string{left, right, "endpoint-2", "endpoint-3", "endpoint-4", "endpoint-5", "endpoint-6", "endpoint-7"}
+	edgeKey := func(edge *pb.Edge) graphstore.EdgeKey[string] {
+		return graphstore.EdgeKey[string]{Tail: "data:" + edge.GetTail(), Head: "data:" + edge.GetHead()}
+	}
+	initialEdges, expandedEdges := make(map[graphstore.EdgeKey[string]]*pb.Edge), make(map[graphstore.EdgeKey[string]]*pb.Edge)
+	var ring, extraEdges []*pb.Edge
+	for tail, from := range endpoints {
+		for head, to := range endpoints {
+			if head == tail {
+				continue
+			}
+			edge := &pb.Edge{Tail: from, Head: to, Weight: float32(tail + head + 1), Expiration: expires}
+			key := edgeKey(edge)
+			expandedEdges[key] = edge
+			if head == (tail+1)%len(endpoints) {
+				ring = append(ring, edge)
+				initialEdges[key] = edge
+			} else {
+				extraEdges = append(extraEdges, edge)
+			}
+		}
+	}
+	wantEdge := ring[0]
 	put := func(key, value string, receipt *pb.MutationReceiptContext) {
 		t.Helper()
 		if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex(key, value), ReceiptContext: receipt})); err != nil {
 			t.Fatal(err)
+		}
+	}
+	putEdges := func(edges []*pb.Edge) {
+		t.Helper()
+		got, err := source.raw.PutEdges(ctx, connect.NewRequest(&pb.PutEdgesRequest{Edges: edges}))
+		if err != nil || len(got.Msg.GetOutcomes()) != len(edges) {
+			t.Fatalf("seed %d Edge buckets = %v, %v", len(edges), got, err)
+		}
+		for i, outcome := range got.Msg.GetOutcomes() {
+			if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("Edge %d of %d: %v", i, len(edges), outcome)
+			}
 		}
 	}
 	applySnapshot := func() {
@@ -1141,9 +1183,17 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 			t.Fatal(err)
 		}
 	}
-	check := func(wire receiptProtocolWireServer, value string, extra ...*pb.Vertex) {
+	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(wire receiptProtocolWireServer, value string, wantEdges map[graphstore.EdgeKey[string]]*pb.Edge, extra ...*pb.Vertex) {
 		t.Helper()
-		wantVertices := append([]*pb.Vertex{vertex(island, value), vertex(left, left), vertex(right, right)}, extra...)
+		wantVertices := []*pb.Vertex{vertex(island, value)}
+		for _, key := range endpoints {
+			wantVertices = append(wantVertices, vertex(key, key))
+		}
+		wantVertices = append(wantVertices, extra...)
 		graph := wire.runtime.GraphCache()
 		if !graph.OmitsPermanentIsolatedVertices() || graph.VertexCount() != len(wantVertices) {
 			t.Fatalf("signed sparse cut has %d physical Vertices, want %d", graph.VertexCount(), len(wantVertices))
@@ -1151,10 +1201,40 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 		if projection := graph.SnapshotVertices(); len(projection) != 0 {
 			t.Fatalf("signed cut retained %d finite Vertex descriptors, want none", len(projection))
 		}
-		physical := graphcache.EdgeKey[string]{Tail: "data:" + left, Head: "data:" + right}
-		if graph.ResidentEdgeCount() != 0 || !graph.UsesSettledUnprojectedEdgeHeaders() ||
-			!graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{physical}) {
-			t.Fatal("signed cut did not keep the Edge in durable rows only")
+		representative := graphcache.EdgeKey[string](edgeKey(wantEdge))
+		if graph.EdgeCount() != len(wantEdges) || graph.ResidentEdgeCount() != 0 || !graph.UsesSettledUnprojectedEdgeHeaders() ||
+			!graph.UsesUnprojectedEdgePrefixCandidates([]graphcache.EdgeKey[string]{representative}) {
+			t.Fatalf("signed cut has %d logical Edges and %d resident Edge descriptors; want %d and 0",
+				graph.EdgeCount(), graph.ResidentEdgeCount(), len(wantEdges))
+		}
+		if err := wire.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			stats, err := view.Rows().VerifyTopology(ctx)
+			if err != nil || stats.Edges != uint64(len(wantEdges)) {
+				return fmt.Errorf("certified topology has %d Edges, want %d: %v", stats.Edges, len(wantEdges), err)
+			}
+			witness, err := wire.runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+			if err != nil || witness.ReceiptCount != 1 || witness.ReceiptRetiredCount != 0 {
+				return fmt.Errorf("selected Receipt counts = %d active and %d retired, want 1 and 0: %v",
+					witness.ReceiptCount, witness.ReceiptRetiredCount, err)
+			}
+			seen := 0
+			for edge, err := range rows.Recovery(view.Rows()).Edges(ctx, now) {
+				if err != nil {
+					return err
+				}
+				want := wantEdges[edge.Key]
+				if want == nil || edge.Retained.Count != 1 || edge.Weight != want.GetWeight() ||
+					!edge.Retained.Latest.Equal(want.GetExpiration().AsTime()) {
+					return fmt.Errorf("unexpected selected Edge or Source: %+v, want %v", edge, want)
+				}
+				seen++
+			}
+			if seen != len(wantEdges) {
+				return fmt.Errorf("selected Source order covers %d Edges, want %d", seen, len(wantEdges))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 		for _, want := range wantVertices {
 			got, err := wire.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: want.GetKey()}))
@@ -1188,11 +1268,10 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	capability := receiptProtocolCapability(t, source)
 	identity := receiptProtocolContext(t, capability, 0x55, 1, time.UnixMilli(int64(capability.GetServerNowUnixMs())))
 	put(island, original, identity)
-	put(left, left, nil)
-	put(right, right, nil)
-	if _, err := source.raw.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{Edge: wantEdge})); err != nil {
-		t.Fatal(err)
+	for _, key := range endpoints {
+		put(key, key, nil)
 	}
+	putEdges(ring)
 	status := func(wire receiptProtocolWireServer) *pb.MutationReceipt {
 		t.Helper()
 		got, err := wire.raw.GetReceiptStatus(ctx, connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: identity.GetOperationIds()[0]}))
@@ -1203,7 +1282,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	}
 	sentReceipt := status(source)
 	applySnapshot()
-	check(target, original)
+	check(target, original, initialEdges)
 	if !proto.Equal(status(target), sentReceipt) {
 		t.Fatal("fresh signed Snapshot changed the original receipt")
 	}
@@ -1218,7 +1297,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	// the status probe above observed the first receipt.
 	_ = receiptProtocolCapability(t, source)
 	applySnapshot()
-	check(target, changed, detached...)
+	check(target, changed, initialEdges, detached...)
 	if !proto.Equal(status(target), sentReceipt) {
 		t.Fatal("changed signed Snapshot altered the original receipt")
 	}
@@ -1232,6 +1311,36 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	if pinned.GetString_() != original || !proto.Equal(pinned.GetExpiration(), expires) {
 		t.Fatalf("old public Backup crossed the signed Graph selection: %v", old)
 	}
+
+	// Vary the retained Edge count with identical Vertex keys and one Source
+	// per Edge. Three batches force the two-entry relay to require a Snapshot.
+	finishEdgeBackup := pinNativeSnapshotBackup(t, ctx, target.server.svc.Public().BackupSnapshot)
+	const batchSize = 16
+	for start := 0; start < len(extraEdges); start += batchSize {
+		putEdges(extraEdges[start:min(start+batchSize, len(extraEdges))])
+	}
+	_ = receiptProtocolCapability(t, source)
+	applySnapshot()
+	check(target, changed, expandedEdges, detached...)
+	if !proto.Equal(status(target), sentReceipt) {
+		t.Fatal("Edge-only signed Snapshot altered the original receipt")
+	}
+	pinnedEdges, pinnedVertices := make(map[graphstore.EdgeKey[string]]bool), 0
+	for _, row := range finishEdgeBackup() {
+		if edge := row.GetEdge(); edge != nil {
+			key := edgeKey(edge)
+			if want := initialEdges[key]; pinnedEdges[key] || !proto.Equal(edge, want) {
+				t.Fatalf("unexpected or repeated Edge in the old public Backup: %v, want %v", edge, want)
+			}
+			pinnedEdges[key] = true
+		} else if row.GetVertex() != nil {
+			pinnedVertices++
+		}
+	}
+	if wantVertices := 1 + len(endpoints) + len(detached); len(pinnedEdges) != len(initialEdges) || pinnedVertices != wantVertices {
+		t.Fatalf("old public Backup has %d Edges and %d Vertices, want %d and %d",
+			len(pinnedEdges), pinnedVertices, len(initialEdges), wantVertices)
+	}
 	target.server.srv.Close()
 	if err := target.runtime.Close(); err != nil {
 		t.Fatal(err)
@@ -1244,7 +1353,7 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	}
 	t.Cleanup(cleanup)
 	reopenedWire := mount(reopened, 1, provider.ReceiptModeRestart)
-	check(reopenedWire, changed, detached...)
+	check(reopenedWire, changed, expandedEdges, detached...)
 	if !proto.Equal(status(reopenedWire), sentReceipt) {
 		t.Fatal("Full provider restart altered the original receipt")
 	}

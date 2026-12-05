@@ -151,7 +151,7 @@ func TestPeerMutationSubscribeUsesCertifiedResponseLimit(t *testing.T) {
 							case "legacy":
 								err = pump.session(ctx, server.URL)
 							case "live tail":
-								err = pump.subscribeWithTail(ctx, client, server.URL, nil, 1, false, "reservation")
+								err = pump.subscribeWithTail(ctx, client, pump.beginPeerAttempt(server.URL), nil, 1, false, "reservation")
 							case "anti-entropy":
 								_, err = anti.catchUp(ctx, server.URL, client, origin, 1, 1, nil)
 							case "finite tail":

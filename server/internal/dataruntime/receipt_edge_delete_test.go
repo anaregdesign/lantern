@@ -998,12 +998,12 @@ func TestEdgeDeleteReceiptFollowerAppliesAndDeduplicates(t *testing.T) {
 	wire := replicatedReceiptDelete(t, f, origin, 1, 0x61, keys,
 		[]time.Time{now.Add(-time.Minute), now.Add(-time.Minute)},
 		[]bool{true, false}, []bool{true, false}, now, now.Add(30*time.Minute))
-	var applies, origins atomic.Int32
+	var applies atomic.Int32
 	var appliedOp string
 	f.service.WithReplicationApplyHook(func(op string) {
 		appliedOp = op
 		applies.Add(1)
-	}).WithAppliedHook(func(string) { origins.Add(1) })
+	})
 
 	if err := f.service.ApplyMutation(context.Background(), wire); err != nil {
 		t.Fatal(err)
@@ -1025,8 +1025,8 @@ func TestEdgeDeleteReceiptFollowerAppliesAndDeduplicates(t *testing.T) {
 		relay.Receipts[0].Result[0] != 1 || relay.Receipts[1].Result[0] != 0 {
 		t.Fatalf("receiver-local relay envelope = %T %+v", f.log.RetainedEntries()[0].Op, relay)
 	}
-	if applies.Load() != 1 || origins.Load() != 1 || appliedOp != "replicated_receipt_edge_delete" {
-		t.Fatalf("success metrics = applies %d origins %d op %q", applies.Load(), origins.Load(), appliedOp)
+	if applies.Load() != 1 || appliedOp != "replicated_receipt_edge_delete" {
+		t.Fatalf("success metrics = applies %d op %q", applies.Load(), appliedOp)
 	}
 
 	duplicate := proto.Clone(wire).(*pb.Mutation)
@@ -1036,8 +1036,8 @@ func TestEdgeDeleteReceiptFollowerAppliesAndDeduplicates(t *testing.T) {
 	if err := applyReadOnlyDuplicate(t, f.service, duplicate); err != nil {
 		t.Fatalf("committed duplicate with relay-local accepted-bit drift = %v", err)
 	}
-	if f.log.Len() != 1 || applies.Load() != 1 || origins.Load() != 1 {
-		t.Fatalf("committed duplicate republished: log=%d metrics=%d/%d", f.log.Len(), applies.Load(), origins.Load())
+	if f.log.Len() != 1 || applies.Load() != 1 {
+		t.Fatalf("committed duplicate republished: log=%d applies=%d", f.log.Len(), applies.Load())
 	}
 }
 

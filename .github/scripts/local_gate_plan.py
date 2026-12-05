@@ -70,9 +70,7 @@ def steps(evidence: Path) -> tuple[Step, ...]:
     add("rust-doc", "sdks/rust", "cargo", "doc", "--locked", "--no-deps", "--all-features")
     add("rust-server-build", ".", "go", "test", "-c", "-tags=lantern_test_time", "-o", "sdks/rust/target/lantern-smoke", "./server/cmd")
     add("rust-authfixture-build", ".", "go", "build", "-o", "sdks/rust/target/lantern-authfixture", "./server/cmd/authfixture")
-    # Public current authority is owned by the native-time SDK4 root gate;
-    # the standalone server/authfixture cannot supply its provisioned cohort.
-    add("rust-real-wire", "sdks/rust", "cargo", "test", "--locked", "--all-features", "--", "--ignored", "--test-threads=1", "--skip", "scoped_changes::tests::real_public_scoped_wire", "--skip", "security::tests::real_public_current_wire")
+    add("rust-real-wire", "sdks/rust", "python3", "-B", "../../.github/scripts/rust_wire.py")
     # Complete controlled-source functional validation includes scoped Rust.
     # Configured-source integration remains an independent CI/release gate.
     add("current-functional-wire", ".", "python3", "-B", ".github/scripts/current_sdk4_gate.py", "run", "--proof-kind", "functional-validation", "--fresh-child", "--evidence", str(evidence / "current-sdk4"))

@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -448,12 +449,13 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 		wireOrder           bool
 		receipt             bool
 		missingContribution bool
+		vertexBarriers      int
 	}{
-		{name: "sealed"},
-		{name: "materialized_normalization", normalize: true},
+		{name: "sealed", vertexBarriers: 256},
+		{name: "materialized_normalization", normalize: true, vertexBarriers: 2},
 		{name: "wire_order_payload", wireOrder: true},
-		{name: "receipt_sealed_retained_sources", receipt: true, wireOrder: true},
-		{name: "receipt_materialized_normalization", receipt: true, normalize: true},
+		{name: "receipt_sealed_retained_sources", receipt: true, wireOrder: true, vertexBarriers: 256},
+		{name: "receipt_materialized_normalization", receipt: true, normalize: true, vertexBarriers: 2},
 		{name: "receipt_refuses_incomplete_predecessor_witness", receipt: true, missingContribution: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -587,6 +589,13 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if err := seed.Seed(graph); err != nil {
 				t.Fatal(err)
 			}
+			var lastBarrier string
+			for i := range test.vertexBarriers {
+				lastBarrier = fmt.Sprintf("retained-d3-%04d", i)
+				if err := seed.VertexCausalBarrier(SnapshotVertexCausalBarrier[string]{Key: lastBarrier, HLC: stamp}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			next := hlc.Timestamp{WallNs: 9, NodeID: db.NodeID()}
 			stale := hlc.Timestamp{WallNs: 7, NodeID: db.NodeID()}
 			reset := hlc.Timestamp{WallNs: 8, NodeID: db.NodeID()}
@@ -598,6 +607,13 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+			}
+			if test.vertexBarriers != 0 {
+				if err := seed.VertexTombstone(SnapshotVertexTombstone[string]{Key: "removed-vertex", HLC: stamp, Expiration: deadline}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.wireOrder {
 				// The second marker ends the first Edge's C2 group. A
 				// later frame revisits that Edge's hidden predecessor.
 				for _, key := range []EdgeContributionKey[string]{
@@ -701,6 +717,31 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if err := stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published); err != nil {
 				t.Fatal(err)
 			}
+			wantVertexBarriers := test.vertexBarriers
+			if test.normalize {
+				wantVertexBarriers++
+				if graph.storage.readsSettledVertexBarriers() || graph.vertexCausalBarriers["elapsed"] != stamp {
+					t.Fatal("selected recovery lost the synthesized Vertex floor")
+				}
+			} else if !graph.storage.readsSettledVertexBarriers() || len(stage.candidate.vertexCausalBarriers) != 0 {
+				t.Fatalf("selected recovery materialized %d durable Vertex floors", len(stage.candidate.vertexCausalBarriers))
+			}
+			if count, _ := graph.CausalBarrierCounts(); count != wantVertexBarriers {
+				t.Fatalf("selected Vertex barriers = %d, want %d", count, wantVertexBarriers)
+			}
+			wantVertexEntries := wantVertexBarriers + 1 // "tail" carries a live HLC.
+			if test.vertexBarriers != 0 {
+				wantVertexEntries++ // "removed-vertex" carries D4.
+			}
+			if test.wireOrder {
+				wantVertexEntries++ // "other" carries a live HLC.
+			}
+			if stats := graph.CausalMetadataStats(); stats.VertexEntries != wantVertexEntries {
+				t.Fatalf("selected Vertex causal identities = %d, want %d", stats.VertexEntries, wantVertexEntries)
+			}
+			if !test.normalize && graph.AppliedTombstoneWitnesses() != published {
+				t.Fatal("selected recovery lost its tombstone witnesses")
+			}
 			projected, unprojected := 0, 2
 			if test.normalize {
 				lineage = 0
@@ -731,6 +772,12 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 				t.Fatalf("old pin certified the new selected projection: %v/%v", staleCertificate, err)
 			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if lastBarrier != "" {
+					floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: lastBarrier})
+					if err != nil || !found || floor.HLC != stamp {
+						t.Fatalf("selected Vertex floor = %+v/%t/%v", floor, found, err)
+					}
+				}
 				untouched, found, err := rows.GetSource(view.Snapshot, view.Generation, second, graphstore.SourceID{})
 				if err != nil || !found || untouched.Weight != 3 {
 					t.Fatalf("selected seed lost untouched Source = %+v/%t/%v", untouched, found, err)
@@ -766,6 +813,18 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 	}
 }
 
+type selectedSnapshotVertexKeys struct {
+	tarp.StringCodec
+	elapsedDecodeError error
+}
+
+func (c *selectedSnapshotVertexKeys) Decode(raw []byte) (string, error) {
+	if c.elapsedDecodeError != nil && string(raw) == "elapsed" {
+		return "", c.elapsedDecodeError
+	}
+	return c.StringCodec.Decode(raw)
+}
+
 func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -778,6 +837,8 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 		wrongWitness  bool
 		cancelled     bool
 		omitBarriers  bool
+		elapsedDecode bool
+		laterPin      bool
 	}{
 		{name: "GraphOnly"},
 		{name: "DenseReceipt", receipt: true},
@@ -791,6 +852,8 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 		{name: "NormalizeElapsedVertex", elapsedVertex: true},
 		{name: "RejectWrongEdgeWitness", receipt: true, wrongWitness: true},
 		{name: "CancelledSelectedCompletion", cancelled: true},
+		{name: "UnreadableVertexExpiryLookahead", elapsedVertex: true, elapsedDecode: true},
+		{name: "RejectLaterPinOfSelectedGeneration", laterPin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -804,7 +867,8 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 					t.Error(err)
 				}
 			})
-			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			keys := &selectedSnapshotVertexKeys{}
+			rows, err := graphstore.NewRows[string, string](keys, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -935,7 +999,27 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 			}); err != nil || db.CommittedRevision() <= view.Revision {
 				t.Fatalf("advance Service revision after selector: %v", err)
 			}
+			lookaheadErr := errors.New("elapsed Vertex identity is unreadable")
 			switch {
+			case tc.elapsedDecode:
+				// The exact cut already sealed with this identity readable.
+				// Fault the expiry lookahead before the new cache binds storage.
+				keys.elapsedDecodeError = lookaheadErr
+				err = stage.CompletePinnedWithTombstoneWitnesses(ctx, view, nil, previous, published)
+				keys.elapsedDecodeError = nil
+			case tc.laterPin:
+				later, readErr := db.Read()
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				defer later.Close()
+				if later.Generation != view.Generation || later.Revision <= view.Revision {
+					t.Fatal("fixture did not advance the same selected generation")
+				}
+				if closeErr := view.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				err = stage.CompletePinnedWithTombstoneWitnesses(ctx, later, nil, previous, published)
 			case tc.cancelled:
 				cancelled, cancel := context.WithCancel(ctx)
 				cancel()
@@ -954,12 +1038,18 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 			if pins := db.StorageObservation().GraphReadViews; pins != 1 {
 				t.Fatalf("selected completion retained %d pins, want only the old caller pin", pins)
 			}
-			if tc.wrongWitness || tc.unwitnessed && optedIn || tc.cancelled {
+			if tc.wrongWitness || tc.unwitnessed && optedIn || tc.cancelled || tc.elapsedDecode || tc.laterPin {
 				wantErr := graphstore.ErrInvalidRow
-				if tc.cancelled {
+				switch {
+				case tc.cancelled:
 					wantErr = context.Canceled
+				case tc.elapsedDecode:
+					wantErr = lookaheadErr
+				case tc.laterPin:
+					wantErr = graphstore.ErrGenerationChanged
 				}
-				if !errors.Is(err, wantErr) || graph.StorageError() == nil || graph.edges != before {
+				if !errors.Is(err, wantErr) || !errors.Is(graph.StorageError(), wantErr) || graph.edges != before ||
+					graph.AppliedTombstoneWitnesses() != previous || stage.candidate.storage != nil {
 					t.Fatalf("failed selected completion did not fence before rebuilding: %v/%v", err, graph.StorageError())
 				}
 				selectedCut, err := db.Read()
@@ -977,6 +1067,18 @@ func TestSelectedStorageRebuildPreservesOptedInEdgeDeadlineOwnership(t *testing.
 				if err := recovered.CertifyStorageEdgeTombstones(ctx); err != nil ||
 					!recovered.storage.omitsSettledEdgeTombstoneDeadlines || recovered.edgeCausalIdentityCount != 3 {
 					t.Fatalf("confirmed selection did not recover its D4 cut: identities=%d err=%v", recovered.edgeCausalIdentityCount, err)
+				}
+				if tc.elapsedDecode {
+					if err := db.WithReadView(func(view *graphstore.ReadView) error {
+						floor, found, err := rows.GetFloor(view.Snapshot, view.Generation,
+							graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: "elapsed"})
+						if err != nil || !found || floor.HLC != earlier {
+							t.Fatalf("reopen did not normalize the selected expired Vertex: %+v/%t/%v", floor, found, err)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
 				}
 				return
 			}

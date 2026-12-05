@@ -270,7 +270,7 @@ type preparedTarpGraphSnapshot struct {
 	origins            tarpGraphOriginUnion
 	pendingAdds        snapshotAddOwners
 	pendingAddsAt      time.Time
-	walOnlyAddRepairs  int
+	coveredAddRepairs  int
 	tombstoneAdmission time.Time
 }
 
@@ -504,7 +504,11 @@ func (s *Executor) prepareInitialSnapshotProjection(
 		return projection, nil
 	}
 	if rebuildProjection {
-		if err := initial.rows.SealStagedGraph(ctx, projection.target, initial.at); err != nil {
+		seal := initial.rows.SealStagedGraph
+		if len(initial.pendingAdds) != 0 {
+			seal = initial.rows.SealNormalizedStagedGraph
+		}
+		if err := seal(ctx, projection.target, initial.at); err != nil {
 			return snapshotProjectionSelection{}, err
 		}
 		projection.method = snapshotProjectionSelectedRebuild
@@ -654,7 +658,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	if projection.reusesDescriptors() || projection.method == snapshotProjectionSelectedRebuild {
 		wantFaults := 1
 		if projection.method == snapshotProjectionSelectedRebuild {
-			wantFaults += prepared.walOnlyAddRepairs
+			wantFaults += prepared.coveredAddRepairs
 		}
 		if projection.method == snapshotProjectionCoveredAdds {
 			owners := projection.coveredAdds.OwnerCount()

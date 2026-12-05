@@ -298,12 +298,16 @@ func (a *AntiEntropy) tickAll(ctx context.Context) {
 // single peer. Errors are logged and metric'd; the next tick will
 // retry.
 func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
-	a.cfg.Metrics.OnAntiEntropyTick(addr)
+	observe := capturePeerObservation(a.cfg.Source, addr)
+	observe.record(func() { a.cfg.Metrics.OnAntiEntropyTick(addr) })
+	reportError := func(reason string) {
+		observe.record(func() { a.cfg.Metrics.OnAntiEntropyError(addr, reason) })
+	}
 	log := a.cfg.Logger.With(slog.String("peer", addr))
 	baseURL, err := peerURL(addr, a.cfg.PeerTransport)
 	if err != nil {
 		log.Warn("anti-entropy: unapproved peer", slog.Any("err", err))
-		a.cfg.Metrics.OnAntiEntropyError(addr, "peer_rejected")
+		reportError("peer_rejected")
 		return
 	}
 
@@ -317,40 +321,42 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	}))
 	if err != nil {
 		log.Warn("anti-entropy: PeerStatus failed", slog.Any("err", err))
-		a.cfg.Metrics.OnAntiEntropyError(addr, "peerstatus_failed")
+		reportError("peerstatus_failed")
 		return
 	}
 	msg := resp.Msg
 	if err := compatibleDataNamespace(a.cfg.NamespaceFormat, msg.GetNamespaceFormat()); err != nil {
 		log.Error("anti-entropy: peer namespace format is incompatible")
-		a.cfg.Metrics.OnAntiEntropyError(addr, "namespace_format_mismatch")
+		reportError("namespace_format_mismatch")
 		return
 	}
 	if !snapshotInstallerCompatible(a.installer, msg.GetRequiredSnapshotFormat()) {
 		log.Error("anti-entropy: peer Snapshot format is incompatible with installer",
 			slog.String("peer_format", msg.GetRequiredSnapshotFormat().String()),
 			slog.String("required_format", requiredSnapshotFormat(a.installer).String()))
-		a.cfg.Metrics.OnAntiEntropyError(addr, "snapshot_format_mismatch")
+		reportError("snapshot_format_mismatch")
 		return
 	}
 	if a.cfg.SearchConfigFingerprint != "" {
 		remote := msg.GetSearchConfigFingerprint()
 		matched := remote != "" && remote == a.cfg.SearchConfigFingerprint
-		a.cfg.Metrics.OnSearchConfig(addr, matched)
-		a.cfg.Lifecycle.SetSearchConfig(addr, matched)
+		observe.record(func() {
+			a.cfg.Metrics.OnSearchConfig(addr, matched)
+			a.cfg.Lifecycle.SetSearchConfig(addr, matched)
+		})
 		if !matched {
 			log.Error("anti-entropy: search config mismatch",
 				slog.String("local_fingerprint", a.cfg.SearchConfigFingerprint),
 				slog.String("peer_fingerprint", remote))
 		}
 	}
-	if len(msg.GetSelfOrigin()) == 0 {
-		// Peer cannot identify itself — older binary or
-		// replication unwired on the peer side. Nothing to do.
+	if len(msg.GetSelfOrigin()) != len(hlc.NodeID{}) {
 		return
 	}
-	var peerNID hlc.NodeID
-	copy(peerNID[:], msg.GetSelfOrigin())
+	peerNID := hlc.NodeID(msg.GetSelfOrigin())
+	if peerNID == (hlc.NodeID{}) {
+		return
+	}
 	// Self-skip: a configured peer pointing back to ourselves (e.g.
 	// stale DNS in a single-node test) should be ignored.
 	if peerNID == a.cfg.NodeID {
@@ -382,25 +388,35 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 			break
 		}
 	}
-	if !found || target == 0 {
-		// Peer has never appended anything, or no row for self.
+	originHex := hex.EncodeToString(peerNID[:])
+	if !found {
+		if observe != nil && len(msg.GetOrigins()) == 0 {
+			// A successful native self-point response proves absence.
+			a.observeCaughtUp(observe, addr, originHex)
+		}
+		return
+	}
+	if target == 0 {
 		return
 	}
 
 	localSeq, _, err := localOriginSequence(ctx, a.local, peerNID)
 	if err != nil {
 		log.Warn("anti-entropy: local origin cut unavailable", slog.Any("err", err))
-		a.cfg.Metrics.OnAntiEntropyError(addr, "local_origin_unavailable")
+		reportError("local_origin_unavailable")
 		return
 	}
 	pumpAdvancing := a.pumpAdvancing(addr, localSeq)
 	if localSeq >= target {
+		// The live Pump may have caught up since the last probe. Clear
+		// its old observed lag even if anti-entropy did not replay.
+		a.observeCaughtUp(observe, addr, originHex)
 		return
 	}
 	gap := target - localSeq
-	originHex := hex.EncodeToString(peerNID[:])
-	a.cfg.Metrics.OnAntiEntropyBehind(addr, originHex, gap)
-	a.cfg.Lifecycle.SetLag(addr, originHex, gap)
+	a.observeLag(observe, addr, originHex, gap, func() {
+		a.cfg.Metrics.OnAntiEntropyBehind(addr, originHex, gap)
+	})
 	log.Info("anti-entropy: peer ahead, catching up",
 		slog.Uint64("local_seq", localSeq),
 		slog.Uint64("peer_seq", target),
@@ -421,14 +437,33 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	if err != nil {
 		log.Warn("anti-entropy: catch-up failed", append([]any{
 			slog.Any("err", err), slog.Uint64("applied", applied)}, snapshotFailureAttrs(err)...)...)
-		a.cfg.Metrics.OnAntiEntropyError(addr, "catchup_failed")
+		reportError("catchup_failed")
 		return
 	}
-	a.cfg.Metrics.OnAntiEntropyCaughtUp(addr, originHex, applied)
-	a.cfg.Lifecycle.SetLag(addr, originHex, 0)
+	a.observeLag(observe, addr, originHex, 0, func() {
+		a.cfg.Metrics.OnAntiEntropyCaughtUp(addr, originHex, applied)
+	})
 	log.Info("anti-entropy: caught up",
 		slog.Uint64("applied", applied),
 		slog.Uint64("target_seq", target))
+}
+
+func (a *AntiEntropy) observeCaughtUp(observe PeerObservation, addr, origin string) {
+	a.observeLag(observe, addr, origin, 0, func() {
+		// A zero from a probe is not an anti-entropy replay outcome.
+		if metrics, ok := a.cfg.Metrics.(interface{ SetReplicationLag(string, string, uint64) }); ok {
+			metrics.SetReplicationLag(addr, origin, 0)
+		}
+	})
+}
+
+func (a *AntiEntropy) observeLag(observe PeerObservation, addr, origin string, gap uint64, record func()) {
+	if observe != nil {
+		observe(origin, gap, record)
+		return
+	}
+	record()
+	a.cfg.Lifecycle.SetLag(addr, origin, gap)
 }
 
 func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {

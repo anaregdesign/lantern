@@ -211,7 +211,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	defer cancelOrdinary()
 	ordinaryResult := make(chan error, 1)
 	go func() {
-		ordinaryResult <- pump.subscribe(ordinaryCtx, client, server.URL, nil, 0, false)
+		ordinaryResult <- pump.subscribe(ordinaryCtx, client, pump.beginPeerAttempt(server.URL), nil, 0, false)
 	}()
 	select {
 	case <-state.started:

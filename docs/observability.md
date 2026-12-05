@@ -228,10 +228,9 @@ a leader. Grouped by concern:
   pump holds a `Subscribe` to `peer`, 0 after disconnect, back to 1 on
   reconnect. The single clearest "a peer died / healed" edge.
   `lantern_subscribe_active_streams` is the inbound counterpart.
-- **Apply throughput (RCA).** `lantern_replication_apply_total{op}` (per
-  received `MutationOp`) and
-  `lantern_replication_applied_total{origin}` (per originating node). After a
-  pod restart, watching every `op` row refill is how you *prove* the backlog
+- **Apply throughput (RCA).** `lantern_replication_apply_total{op}` counts
+  received mutations using a fixed set of `MutationOp` labels. After a pod
+  restart, watching every `op` row refill is how you *prove* the backlog
   re-applied. Accepted Put batches appear as `op="ReplicatedPutVertices"` or
   `op="ReplicatedPutEdges"`: each observation is one ordered authoritative
   batch, not one item. Live and causal-barrier entries remain interleaved in

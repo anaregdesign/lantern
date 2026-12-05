@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -20,11 +21,21 @@ const (
 // reserved cut without building a serving projection. Service rows may still
 // be staged, including while verification runs. The caller aborts on failure.
 func (r *Rows[K, V]) SealStagedGraph(ctx context.Context, target *Generation, at time.Time) error {
+	return r.sealStagedGraph(ctx, target, at, false)
+}
+
+// SealNormalizedStagedGraph requires the hidden Graph to need no TTL
+// normalization. A physical Edge header without Sources remains valid.
+func (r *Rows[K, V]) SealNormalizedStagedGraph(ctx context.Context, target *Generation, at time.Time) error {
+	return r.sealStagedGraph(ctx, target, at, true)
+}
+
+func (r *Rows[K, V]) sealStagedGraph(ctx context.Context, target *Generation, at time.Time, normalized bool) error {
 	if r == nil || target == nil || at.IsZero() {
 		return fmt.Errorf("%w: staged Graph verification requires a generation and application time", ErrInvalidRow)
 	}
 	return target.sealGraph(ctx, func(cut GenerationRows) error {
-		return r.Recovery(cut).verifyGraph(ctx, at)
+		return r.Recovery(cut).verifyGraph(ctx, at, normalized)
 	})
 }
 
@@ -152,7 +163,7 @@ func (g *Generation) freezeGraphLocked(ctx context.Context) error {
 
 // Use the same row streams as descriptor recovery. Exhaust the Edge stream
 // to prove complete Source coverage, including physical rows past expiry.
-func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time) error {
+func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time, normalized bool) error {
 	if err := r.cut.VerifyGraphMetadata(ctx); err != nil {
 		return err
 	}
@@ -160,19 +171,31 @@ func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time) error
 	if err := verifyTombstoneDeadlines(ctx, snap, gen, true); err != nil {
 		return err
 	}
-	for _, err := range r.Edges(ctx, at) {
+	for edge, err := range r.Edges(ctx, at) {
 		if err != nil {
 			return err
 		}
+		if normalized && edge.Expired {
+			return fmt.Errorf("%w: normalized staged Graph contains an elapsed Source", ErrInvalidRow)
+		}
 	}
 	for kind := EdgeBarrier; kind <= ContributionTombstone; kind++ {
-		for _, err := range r.FloorsOfKind(ctx, kind) {
+		for floor, err := range r.FloorsOfKind(ctx, kind) {
 			if err != nil {
 				return err
 			}
+			if normalized && !cache.IsLiveAt(floor.Floor.Expiration, at) {
+				return fmt.Errorf("%w: normalized staged Graph contains an elapsed floor", ErrInvalidRow)
+			}
 		}
 	}
-	if err := r.VisitVerticesWithBarriers(ctx, func(VertexEntry[K, V], bool) error { return nil }, func(FloorEntry[K]) error { return nil }); err != nil {
+	vertex := func(entry VertexEntry[K, V], _ bool) error {
+		if normalized && !cache.IsLiveAt(entry.Vertex.Expiration, at) {
+			return fmt.Errorf("%w: normalized staged Graph contains an elapsed Vertex", ErrInvalidRow)
+		}
+		return nil
+	}
+	if err := r.VisitVerticesWithBarriers(ctx, vertex, func(FloorEntry[K]) error { return nil }); err != nil {
 		return err
 	}
 	_, err := r.cut.VerifyTopology(ctx)

@@ -199,7 +199,13 @@ func (c *GraphCache[S, T]) beginSelectedStorageRebuild(
 		omission &^= restoreStorageOmitFiniteConnected
 	}
 	if partition != nil || c.storage.settledEdgeHeaderLineage != 0 {
-		if partition == nil || !c.cleanUnprojectedEdgeSnapshotLocked() ||
+		var matches bool
+		if base.coveredAddReplacement == nil {
+			matches = c.cleanUnprojectedEdgeSnapshotLocked()
+		} else {
+			matches = mode == restoreStorageGraphOnlySnapshot && base.coveredAddReplacement(c)
+		}
+		if partition == nil || !matches ||
 			receiptPartition && !completeSelectedTopologyWitnesses(c.AppliedTombstoneWitnesses()) ||
 			partition.lineage != c.storage.settledEdgeHeaderLineage ||
 			partition.unprojected != c.storage.unprojectedEdgeCount || partition.projected != c.edges.count() {
@@ -461,6 +467,20 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 		}
 	}
 	rows := c.storage.rows
+	recovery := rows.Recovery(view.Rows())
+	useDurableVertexBarriers := c.storage.tracksVertexBarrierEdits()
+	if useDurableVertexBarriers {
+		// An elapsed Vertex can synthesize a D3 absent from the selected
+		// Graph. Only keep D3 wholly durable when this sealed cut needs no
+		// such normalization at the rebuild's application time.
+		for _, err := range recovery.ExpiredVertices(ctx, s.at) {
+			if err != nil {
+				return false, false, err
+			}
+			useDurableVertexBarriers = false
+			break
+		}
+	}
 	candidate := s.candidate
 	var connectedCut *graphstore.ReadView
 	if omitConnected {
@@ -502,7 +522,8 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 			return err
 		}
 		candidate.storage.expectedGeneration = view.Generation
-		return candidate.restoreStorageRowsFromCut(ctx, rows.Recovery(view.Rows()), s.at, mode, nil, connectedCut, deferFloors)
+		candidate.storage.trackVertexBarrierEdits = useDurableVertexBarriers
+		return candidate.restoreStorageRowsFromCut(ctx, recovery, s.at, mode, nil, connectedCut, deferFloors)
 	}
 	if err := restore(candidate, mode); err != nil {
 		return false, false, err

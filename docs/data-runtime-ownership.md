@@ -190,6 +190,10 @@ topology. Edge D3/D4 edits are held in unselectable scratch through refusal and
 retry. The selected cut and its acknowledged floor witness replace those edits.
 An interrupted projection after selection fences the runtime until recovery.
 
+The selected GraphOnly and Receipt rebuilds verify persisted Vertex D3
+directly on the sealed cut. On a cut normalized at its application time,
+they keep the D3 rows in storage and acknowledge the selected witness.
+
 The namespaced GraphOnly provider can omit a permanent connected Vertex
 descriptor while its primary and metadata remain in Tarp. Startup and a
 selected Snapshot verify the Vertex pair and the matching topology on the
@@ -204,6 +208,10 @@ write changes membership before its WAL commits, the original writer owns
 that change until acknowledgement. Dirty endpoint proofs apply the pending
 membership only when the borrowed view still contains its predecessor.
 Contribution retirement can keep a physical header under separate custody.
+An ordered GraphOnly Snapshot can replace covered Source and WAL-only Add
+owners through the same sealed selected rebuild. It rechecks the prior
+topology and the exact pending Source owners before the selector. A
+selector refusal preserves the prior cut and those Originals.
 
 Fresh namespaced GraphOnly startup certifies an empty topology at its initial
 revision. Reopen and staged Snapshot verify the durable Edge headers,
@@ -305,6 +313,10 @@ that limit it requires a point query before visiting rows. Ordinary portable
 resume captures hold at most 128 durable Origin rows and require counted
 Resume for a larger verified frontier. Anti-entropy discards local Snapshot
 resume positions for peers that have left discovery.
+Signed PeerStatus requests use two concurrent slots per member within the
+cohort limit. The owner acquires its slot before decoding and releases it
+when the HTTP handler exits. The decoded request is limited to 1 KiB or the
+configured smaller read limit. The transport also bounds the unread body.
 
 An ordinary peer mutation received ahead of its predecessor charges the
 encoded frame and a separate 32 MiB shared logical allowance for retained

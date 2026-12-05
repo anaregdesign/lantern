@@ -282,7 +282,7 @@ func TestDomainMetrics_ReplicationFamilies(t *testing.T) {
 	m := New(reg, Options{Version: "v", Commit: "c", SampleInterval: time.Hour})
 
 	// Drive each emission path once.
-	m.OnReplicationApplied("aabbccdd")
+	m.OnReplicationApply("PutVertex")
 	m.OnReplicationDropped("peer-a:7000", "ctx_cancel")
 	m.OnPumpDropSelfEcho("peer-b:7000") // → dropped{peer,self_echo}
 	m.OnAntiEntropyCycle()
@@ -300,7 +300,7 @@ func TestDomainMetrics_ReplicationFamilies(t *testing.T) {
 		names[mf.GetName()] = true
 	}
 	for _, want := range []string{
-		"lantern_replication_applied_total",
+		"lantern_replication_apply_total",
 		"lantern_replication_dropped_total",
 		"lantern_replication_lag_seq",
 		"lantern_anti_entropy_cycles_total",
@@ -313,8 +313,8 @@ func TestDomainMetrics_ReplicationFamilies(t *testing.T) {
 		}
 	}
 
-	if got := testutil.ToFloat64(m.replicationApplied.WithLabelValues("aabbccdd")); got != 1 {
-		t.Errorf("replication_applied_total{origin=aabbccdd} = %v, want 1", got)
+	if got := testutil.ToFloat64(m.replicationApplyTotal.WithLabelValues("PutVertex")); got != 1 {
+		t.Errorf("replication_apply_total{op=PutVertex} = %v, want 1", got)
 	}
 	if got := testutil.ToFloat64(m.replicationDropped.WithLabelValues("peer-a:7000", "ctx_cancel")); got != 1 {
 		t.Errorf("replication_dropped_total{peer-a,ctx_cancel} = %v, want 1", got)

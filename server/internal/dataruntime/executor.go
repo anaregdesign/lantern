@@ -70,7 +70,6 @@ type Executor struct {
 	logger                 *slog.Logger
 	tombstoneTTL           time.Duration
 	origins                *originStateTracker
-	onApplied              func(origin string)
 	onReplicationApply     func(op string)
 	onValidationReject     func(reason string)
 	onTombstoneClampReject func()
@@ -397,18 +396,6 @@ func (s *Executor) WithHotPathMetrics(m HotPathMetrics) *Executor {
 // Wired from LANTERN_TOMBSTONE_TTL via provider.ReplicationConfig.
 func (s *Executor) WithTombstoneTTL(d time.Duration) *Executor {
 	s.tombstoneTTL = d
-	return s
-}
-
-// WithAppliedHook registers a callback invoked after every successful
-// remote-mutation apply (ApplyMutation path). The hook receives the
-// lowercase-hex encoding of the originating HLC NodeID and is used by
-// provider/metrics to bump lantern_replication_applied_total{origin}.
-// A nil hook (the default) disables the callback. The hook MUST be
-// non-blocking; the apply path holds no locks but synchronously waits
-// for the callback to return.
-func (s *Executor) WithAppliedHook(f func(origin string)) *Executor {
-	s.onApplied = f
 	return s
 }
 
