@@ -396,7 +396,9 @@ func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		return err
 	}
 	head, err := readManifest(snap.Get)
-	if err != nil {
+	// Standalone Vertex rows have no manifest and own no Source retirement
+	// records. A managed retirement still requires its exact locator.
+	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 		return err
 	}
 	_, retirementEnd := tarp.PrefixRange(retirement)

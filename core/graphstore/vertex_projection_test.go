@@ -352,12 +352,16 @@ func TestVerifiedVertexBytesChecksExpiryWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, malformed := range [][]byte{append(append([]byte(nil), key...), 1), key} {
+	retirement, err := sourceRetirementPrefix(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, malformed := range [][]byte{append(append([]byte(nil), key...), 1), key, append(retirement, 1)} {
 		if err := db.Put(malformed, []byte("invalid")); err != nil {
 			t.Fatal(err)
 		}
 		if count, err := verify(); !errors.Is(err, ErrInvalidRow) || count != 0 {
-			t.Fatalf("invalid watermark yielded %d Vertices, err=%v", count, err)
+			t.Fatalf("invalid standalone row yielded %d Vertices, err=%v", count, err)
 		}
 		if err := db.Delete(malformed); err != nil {
 			t.Fatal(err)

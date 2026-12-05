@@ -100,7 +100,7 @@ func TestRecoveryRowsSelectHiddenGraph(t *testing.T) {
 		if err := rows.PutFloor(w, gen, floor, Floor{HLC: stamp(n), Expiration: now}); err != nil {
 			return err
 		}
-		return rows.MarkSourceOrder(w, gen)
+		return errors.Join(rows.MarkSourceOrder(w, gen), rows.MarkIncomingEdgeIndex(w, gen))
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return write(gen, w, 2) }); err != nil {
 		t.Fatal(err)
@@ -111,6 +111,9 @@ func TestRecoveryRowsSelectHiddenGraph(t *testing.T) {
 	}
 	defer target.Abort()
 	if err := target.Apply(func(gen uint64, w Writer) error { return write(gen, w, 7) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.BuildTopologyStats(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var closed RecoveryRows[string, string]
