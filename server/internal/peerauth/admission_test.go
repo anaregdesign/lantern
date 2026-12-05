@@ -387,3 +387,77 @@ func TestAdmissionDiagnosticsPreserveErrorsAndOriginalBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmissionRetiresAcrossSignedRemoveAndIdenticalRejoin(t *testing.T) {
+	for _, removeSelf := range []bool{false, true} {
+		name := "remote removed"
+		if removeSelf {
+			name = "local removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			manifest, key, options, now := membershipFixture(t)
+			remote := manifest.Members[0]
+			uri, _ := url.Parse(remote.Identity)
+			leaf := &x509.Certificate{URIs: []*url.URL{uri}, RawSubjectPublicKeyInfo: []byte("peer"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+			remote.SPKI = sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+			self := Member{ID: [16]byte{5}, Identity: "spiffe://lantern.test/node-b", SPKI: [32]byte{6}, Origin: "https://localhost:6382"}
+			unrelated := Member{ID: [16]byte{7}, Identity: "spiffe://lantern.test/node-c", SPKI: [32]byte{8}, Origin: "https://localhost:6383"}
+			options.Self = self
+			manifest.Members = []Member{remote, self, unrelated}
+			store, err := CreateStore(options, signFixture(t, manifest, key))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			state := &tls.ConnectionState{Version: tls.VersionTLS13, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+			inbound, err := store.Admit(state, remote.Origin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outbound, err := store.admitOrigin(remote.Origin, time.Now())
+			if err != nil || !outbound.SamePeer(inbound) {
+				t.Fatal("same uninterrupted member did not bind", err)
+			}
+			oldDeadline := inbound.ExpiresAt()
+			apply := func(members ...Member) {
+				t.Helper()
+				manifest.Version++
+				manifest.Members = members
+				if err := store.Apply(signFixture(t, manifest, key)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			*now = now.Add(time.Second)
+			apply(remote, self)
+			renewed, err := store.Admit(state, remote.Origin)
+			if err != nil || !renewed.SamePeer(inbound) || inbound.Check(t.Context()) != nil || inbound.ExpiresAt() != oldDeadline {
+				t.Fatal("unrelated retirement changed the original admission or lifetime", err)
+			}
+
+			// Neither a watcher nor a foreground Check samples the omitted
+			// member before the exact same credentials rejoin.
+			if removeSelf {
+				apply(remote)
+			} else {
+				apply(self)
+			}
+			apply(remote, self)
+			fresh, err := store.Admit(state, remote.Origin)
+			if err != nil || fresh.Check(t.Context()) != nil || fresh.Member() != inbound.Member() {
+				t.Fatal("fresh admission for the exact rejoined member failed", err)
+			}
+			for _, old := range []*Admission{inbound, outbound, renewed} {
+				diagnostics, err := old.CheckWithDiagnostics(t.Context())
+				if !errors.Is(err, ErrMembership) || diagnostics.Reason != "member_changed" ||
+					fresh.SamePeer(old) || !errors.Is(fresh.restrict(old), ErrMembership) {
+					t.Fatalf("retired membership reauthorized old evidence: %+v, %v", diagnostics, err)
+				}
+			}
+			apply(remote, self)
+			next, err := store.Admit(state, remote.Origin)
+			if err != nil || !fresh.SamePeer(next) || fresh.Check(t.Context()) != nil {
+				t.Fatal("subsequent unchanged renewal retired the fresh member", err)
+			}
+		})
+	}
+}

@@ -52,7 +52,18 @@ type membershipSnapshot struct {
 	manifest Manifest
 	raw      []byte
 	digest   [32]byte
-	members  map[string]Member
+	members  map[string]*appliedMember
+}
+
+// An applied member spans uninterrupted membership across signed data
+// rosters. An admission borrows only this identity, never the whole roster.
+type appliedMember struct{ member Member }
+
+func (m *membershipSnapshot) member(identity string) Member {
+	if current := m.members[identity]; current != nil {
+		return current.member
+	}
+	return Member{}
 }
 
 func prepareStore(options StoreOptions) (*Store, error) {
@@ -98,7 +109,7 @@ func CreateStore(options StoreOptions, raw []byte) (*Store, error) {
 	if err := writeCheckpoint(options.Path, raw, true); err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	s.current = snapshot(m, raw)
+	s.current = snapshot(m, raw, nil)
 	return s, nil
 }
 
@@ -120,14 +131,21 @@ func ResumeStore(options StoreOptions) (*Store, error) {
 	}
 	// Expired signed state retains its version floor while accepting no peers.
 	// A fresh operator-signed higher revision may restore membership serving.
-	s.current = snapshot(m, raw)
+	s.current = snapshot(m, raw, nil)
 	return s, nil
 }
 
-func snapshot(m Manifest, raw []byte) *membershipSnapshot {
-	result := &membershipSnapshot{manifest: m, raw: bytes.Clone(raw), digest: sha256.Sum256(raw), members: make(map[string]Member, len(m.Members))}
+func snapshot(m Manifest, raw []byte, previous *membershipSnapshot) *membershipSnapshot {
+	result := &membershipSnapshot{manifest: m, raw: bytes.Clone(raw), digest: sha256.Sum256(raw), members: make(map[string]*appliedMember, len(m.Members))}
 	for _, member := range m.Members {
-		result.members[member.Identity] = member
+		var current *appliedMember
+		if previous != nil {
+			current = previous.members[member.Identity]
+		}
+		if current == nil || current.member != member {
+			current = &appliedMember{member: member}
+		}
+		result.members[member.Identity] = current
 	}
 	return result
 }
@@ -201,7 +219,7 @@ func (s *Store) FixedMemberCount() int {
 
 func (s *Store) liveLocked(now time.Time) bool {
 	return s.current != nil && s.manifestLiveLocked(s.current.manifest, now) && s.selfLiveLocked(now) &&
-		(s.options.Self == (Member{}) || s.current.members[s.options.Self.Identity] == s.options.Self)
+		(s.options.Self == (Member{}) || s.current.member(s.options.Self.Identity) == s.options.Self)
 }
 
 func (s *Store) selfLiveLocked(high time.Time) bool {
@@ -252,7 +270,14 @@ func (s *Store) ApplyWithPeerObservation(raw []byte, observe func(peers []Member
 		s.faultLocked("checkpoint_failure")
 		return errors.Join(ErrMembership, err)
 	}
-	s.current = snapshot(m, raw)
+	previous := s.current
+	if self := s.options.Self; self != (Member{}) &&
+		(previous.member(self.Identity) != self || !slices.Contains(m.Members, self)) {
+		// Existing admissions also lose continuity when this endpoint
+		// leaves the signed roster, even if their remote member stays.
+		previous = nil
+	}
+	s.current = snapshot(m, raw, previous)
 	if observe != nil {
 		observe(s.appliedPeersLocked(), s.liveLocked(now))
 	}
@@ -279,8 +304,8 @@ func (s *Store) Member(identity string) (Member, time.Time, error) {
 	if !valid || !s.liveLocked(now) {
 		return Member{}, time.Time{}, ErrMembership
 	}
-	member, known := s.current.members[identity]
-	if !known {
+	member := s.current.member(identity)
+	if member == (Member{}) {
 		return Member{}, time.Time{}, ErrMembership
 	}
 	return member, s.current.manifest.ExpiresAt.Add(-ClockMargin), nil
@@ -305,7 +330,7 @@ func (s *Store) AppliedPeers() []Member {
 }
 
 func (s *Store) appliedPeersLocked() []Member {
-	if self := s.options.Self; self != (Member{}) && s.current.members[self.Identity] != self {
+	if self := s.options.Self; self != (Member{}) && s.current.member(self.Identity) != self {
 		return nil
 	}
 	peers := make([]Member, 0, len(s.current.manifest.Members))

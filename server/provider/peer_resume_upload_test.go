@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -363,6 +364,11 @@ type nativeResumeWireFixture struct {
 func startNativeResumeWire(t *testing.T, receiveMax int, consume peerResumeConsumer) *nativeResumeWireFixture {
 	t.Helper()
 	config, _, _ := generatedPeerIdentityFixture(t, 1)
+	return startNativeResumeWireWithConfig(t, config, receiveMax, consume)
+}
+
+func startNativeResumeWireWithConfig(t *testing.T, config PeerIdentityConfig, receiveMax int, consume peerResumeConsumer) *nativeResumeWireFixture {
+	t.Helper()
 	peer, closePeer, err := NewPeerIdentityRuntime(config)
 	if err != nil {
 		t.Fatal(err)
@@ -627,5 +633,124 @@ func TestPeerResumeStreamAndScratchCreditsReleaseIndependently(t *testing.T) {
 	}
 	if pool.streams != 0 || len(pool.streamsPerMember) != 0 || pool.scratchRemaining != 100 {
 		t.Fatalf("credits remain charged: streams=%d free scratch=%d", pool.streams, pool.scratchRemaining)
+	}
+}
+
+func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
+	config, manifest, key := generatedPeerIdentityFixture(t, 2)
+	// OFF permits changing the signed roster while the private listener
+	// remains in place. The loopback TLS client exercises local removal.
+	config.AuthMode, config.CurrentProfile = "off", ""
+	config.ExpectedDomain = peerauth.Domain{}
+	config.ExpectedOperatorKey = [32]byte{}
+	config.FixedMembers = nil
+	config.SecurityGeneration = [16]byte{}
+	manifest.Domain.AuthMode, manifest.Domain.CurrentProfile = "off", ""
+	manifest.Domain.SecurityGeneration = [16]byte{}
+	manifest.Domain.WriterPublicKey = [32]byte{}
+
+	all := manifest.Members
+	others := make([]peerauth.Member, 0, len(all)-1)
+	for _, member := range all {
+		if member.Identity != config.SelfIdentity {
+			others = append(others, member)
+		}
+	}
+	if len(others) != 1 {
+		t.Fatal("fixture has no alternate signed member")
+	}
+	write := func(members []peerauth.Member) {
+		t.Helper()
+		manifest.Members = members
+		raw, err := peerauth.SignManifest(manifest, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(config.ManifestFile, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(all)
+
+	entered, canceled := make(chan *peerauth.Admission, 2), make(chan struct{}, 2)
+	wire := startNativeResumeWireWithConfig(t, config, 1024, func(ctx context.Context, upload *dataruntime.StagedResumeUpload, _ func(*pb.Mutation) error) error {
+		admission, ok := peerauth.AdmissionFromContext(ctx)
+		if !ok {
+			return peerauth.ErrMembership
+		}
+		if next, err := upload.Next(ctx, hlc.NodeID{1}); next != 6 || err != nil {
+			return fmt.Errorf("Resume fixture lost its sealed frontier: %d, %w", next, err)
+		}
+		entered <- admission
+		<-ctx.Done()
+		canceled <- struct{}{}
+		return ctx.Err()
+	})
+	advance := func(members []peerauth.Member) {
+		t.Helper()
+		manifest.Version++
+		write(members)
+		if err := wire.peer.ReloadMembership(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := snapshotorigin.AppendGraphRow(snapshotorigin.AppendGraphRow(nil, hlc.NodeID{1}, 5), hlc.NodeID{2}, 8)
+	client := wire.connectClient(t)
+	start := func() *peerauth.Admission {
+		t.Helper()
+		stream := wire.open(t, client, wire.ctx, true)
+		for _, frame := range nativeResumeTestFrames(raw) {
+			sendNativeResumeFrame(t, stream, frame)
+		}
+		if err := stream.CloseRequest(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case admission := <-entered:
+			return admission
+		case <-wire.ctx.Done():
+			t.Fatal("Resume did not reach the live owner", wire.ctx.Err())
+			return nil
+		}
+	}
+
+	capacity := &wire.handler.capacity
+	capacity.mu.Lock()
+	maxScratch := capacity.scratchRemaining
+	capacity.mu.Unlock()
+	old := start()
+	advance(all)
+	if old.Check(wire.ctx) != nil {
+		t.Fatal("unchanged signed renewal revoked the original Resume")
+	}
+	advance(others)
+	advance(all)
+	if !errors.Is(old.Check(wire.ctx), peerauth.ErrMembership) {
+		t.Fatal("exact signed rejoin reauthorized an old live Resume")
+	}
+	select {
+	case <-canceled:
+	case <-wire.ctx.Done():
+		t.Fatal("retired Resume did not relinquish its live handler")
+	}
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		capacity.mu.Lock()
+		released := capacity.streams == 0 && len(capacity.streamsPerMember) == 0 && capacity.scratchRemaining == maxScratch
+		capacity.mu.Unlock()
+		if released {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-wire.ctx.Done():
+			t.Fatal("retired Resume retained stream or scratch credit")
+		}
+	}
+	fresh := start()
+	if fresh.Member() != old.Member() || fresh.SamePeer(old) || fresh.Check(wire.ctx) != nil {
+		t.Fatal("fresh Resume failed to own the rejoined membership")
 	}
 }
