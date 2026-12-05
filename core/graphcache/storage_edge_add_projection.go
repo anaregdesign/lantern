@@ -187,7 +187,7 @@ func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, vi
 			if _, checked := plan.ordinaryRepairEndpoints[endpoint]; checked {
 				continue
 			}
-			before, err := c.storage.checkedVertexRow(ctx, view, endpoint)
+			before, err := c.storage.checkedAbsentEdgeEndpoint(ctx, view, endpoint)
 			if err != nil {
 				return false, c.storage.fence(err)
 			}
@@ -195,7 +195,7 @@ func (s *stagedEdgeAdd[S, T]) qualifyOrdinaryMixedAppend(ctx context.Context, vi
 			if err != nil {
 				return false, c.storage.fence(err)
 			}
-			if before.preimage.present || degree != (graphstore.TopologyDegree{}) || before.preimage.barrier != (graphstore.Floor{}) ||
+			if degree != (graphstore.TopologyDegree{}) || before.preimage.barrier != (graphstore.Floor{}) ||
 				before.preimage.tombstone != (graphstore.Floor{}) {
 				return false, nil
 			}

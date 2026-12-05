@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -197,6 +198,23 @@ func (s *storageResidency[S, T]) checkOmittedFiniteEndpointPreimage(ctx context.
 	return nil
 }
 
+func (s *storageResidency[S, T]) checkedAbsentEdgeEndpoint(ctx context.Context, view *graphstore.ReadView, key S) (storedVertexPhysicalRow, error) {
+	// A previously absent endpoint only needs the paired row identities.
+	// If a Vertex now exists, reject before reading its attachment DATA.
+	_, present, err := s.rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+	if err != nil {
+		return storedVertexPhysicalRow{}, err
+	}
+	if present {
+		return storedVertexPhysicalRow{}, fmt.Errorf("%w: disjoint Edge write Vertex preimage changed", graphstore.ErrInvalidRow)
+	}
+	floors, err := s.readVertexFloors(view.Snapshot, view.Generation, key, storedVertexBefore{})
+	if err != nil {
+		return storedVertexPhysicalRow{}, err
+	}
+	return storedVertexPhysicalRow{preimage: floors, payload: storedVertexPayloadIdentity{digest: sha256.Sum256(nil)}}, nil
+}
+
 func (c *GraphCache[S, T]) checkStoredDisjointEdgeEndpoints(ctx context.Context, view *graphstore.ReadView,
 	keys map[EdgeKey[S]]struct{}, endpointPreimages map[S]storedVertexPhysicalRow,
 ) error {
@@ -213,7 +231,13 @@ func (c *GraphCache[S, T]) checkStoredDisjointEdgeEndpoints(ctx context.Context,
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			before, err := c.storage.checkedVertexRow(ctx, view, key)
+			var before storedVertexPhysicalRow
+			var err error
+			if expected.preimage.present {
+				before, err = c.storage.checkedVertexRow(ctx, view, key)
+			} else {
+				before, err = c.storage.checkedAbsentEdgeEndpoint(ctx, view, key)
+			}
 			if err != nil {
 				return err
 			}
