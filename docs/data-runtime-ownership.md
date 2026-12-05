@@ -480,7 +480,12 @@ Foreground changed-document projection, analysis and preparation reserve
 their allocations against that same workspace before allocating. The
 prepared position backing transfers to the overlay without a second copy;
 temporary backing is released from the live quote when it is no longer
-needed. Full disk base builds bound document projection and analysis together
+needed. Expiry and replacement overlays admit deadline, old-document and
+forward inputs before reading DATA. Outer inputs remain charged through
+nested reads, term decoding and overlay growth. A retained term key transfers
+to the overlay without a second scratch charge.
+
+Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Sorted posting input, term decoding and
 the reusable block (including overlapping backing during growth) share that
 budget with queued Deletes and Puts. A flush releases the batch backing;
@@ -494,10 +499,10 @@ scans admit reconstructed keys and verified DATA before reading the values.
 The plan takes ownership of the encoded forward value without copying it.
 Advance drops the overlay and plan before sealing the batch. A refusal keeps
 the current footer and selector and leaves the accepted Graph suffix
-available for retry. The bound does not cover the expiry pass's earlier
-document subtraction, Graph source and journal reads, generic publication
-probes and individual metadata or footer encoding, Tarp internals, or
-overlapping physical generations.
+available for retry. The bound does not cover the advance plan's document
+rereads, the first-deadline candidate probe, Graph source and journal reads,
+generic lookup, verification and publication probes, individual metadata or
+footer encoding, Tarp internals, or overlapping physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
