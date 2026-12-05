@@ -526,10 +526,16 @@ default limits bound native input separately from the existing derived
 ceiling, so legal Graph values need not fit the searchable document limit.
 
 Full disk base builds bound document projection and analysis together
-with the queued derived write batch. Sorted posting input, term decoding and
-the reusable block (including overlapping backing during growth) share that
-budget with queued Deletes and Puts. A flush releases the batch backing;
-refusal releases the workspace without sealing or selecting the candidate.
+with the queued derived write batch. Variable row keys and encoded values
+are admitted before allocation, including their overlap with that batch.
+The default rebuild ceiling allows one maximum-width escaped output key
+independently of the searchable text limit; the advance ceiling is unchanged.
+Sorted posting input, term decoding and the growing block share the build
+budget with queued Deletes and Puts. After flushing the batch, final
+verification admits each key and DATA value before reading it and checks the
+row count and digest. Footer encoding is bounded separately on that same
+workspace, which must settle before the candidate is sealed. On cold open,
+footer and corpus-statistics widths are checked before reading DATA.
 Incremental advance uses the same maintenance ceiling for live document
 preparation, the TTL overlay, the rewrite plan and queued writes. New posting
 runs borrow the overlay. Tail growth admits both posting arrays while they
@@ -542,9 +548,10 @@ same budget covers derived document and term reads, the first-deadline scan,
 and existing-row probes as the ordered write batch grows. Advance drops the
 overlay and plan before reserving footer encoding alongside the staged
 writes. A refusal keeps the current footer and selector and leaves the
-accepted Graph suffix available for retry. This scope excludes transient
-allocations inside storage Protobuf decoding, cold and rebuild certification,
-Graph writer preparation, Tarp internals, and overlapping physical generations.
+accepted Graph suffix available for retry. This scope excludes the rebuild's
+initial retired-floor and marker probes, transient allocations inside storage
+Protobuf decoding, Graph writer preparation, Tarp internals, and overlapping
+physical generations.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
