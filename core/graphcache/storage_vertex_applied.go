@@ -712,8 +712,10 @@ func (c *GraphCache[S, T]) settledEndpointIncidenceLocked(ctx context.Context, v
 	if witness != c.appliedEdgeTombstoneWitness() {
 		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 	}
-	for edge := range store.pendingContributionDeletes {
-		if edge.Tail == key || edge.Head == key {
+	for owner := range store.pendingContributionWriters {
+		if !owner.FloorOnly() && owner.TouchesEdges(func(edge EdgeKey[S]) bool {
+			return edge.Tail == key || edge.Head == key
+		}) {
 			return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 		}
 	}

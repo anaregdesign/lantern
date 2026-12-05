@@ -260,12 +260,18 @@ func (s *Executor) canOwnDisjointVertexScopeLocked(keys []string, includeInciden
 	}
 	if includeIncidence && s.runtime != nil && s.hasCertifiedGraphOnlyVertexOwner(s.runtime.graph) {
 		return s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
-			if add, ok := op.(*graphAddEffectEnvelope); ok && add != nil && !add.receiptBearing() &&
-				add.GraphMutation().GetOp().GetNoEndpointCreation() &&
-				add.ownedRows.RequiresIsolatedStorage() && add.ownedRows.PreservesEndpoints() {
-				return !add.ownedRows.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
-					return touchesVertex(key.Tail) || touchesVertex(key.Head)
-				})
+			switch effect := op.(type) {
+			case *graphAddEffectEnvelope:
+				if effect != nil && !effect.receiptBearing() && effect.GraphMutation().GetOp().GetNoEndpointCreation() &&
+					effect.ownedRows.RequiresIsolatedStorage() && effect.ownedRows.PreservesEndpoints() {
+					return !effect.ownedRows.TouchesEdges(func(key graphcache.EdgeKey[string]) bool {
+						return touchesVertex(key.Tail) || touchesVertex(key.Head)
+					})
+				}
+			case *graphDeleteEffectEnvelope:
+				if effect != nil && effect.contributionRows.FloorOnly() {
+					return true
+				}
 			}
 			return !overlaps(op)
 		})

@@ -101,6 +101,11 @@ When a protected Add has an exact applied Original, a certified Vertex cut
 checks its retained Edge rows rather than all sender slots. Rejected slots
 that own no rows do not force a fresh Put or Delete onto Graph-first repair.
 A retained Source retirement still counts as touching its endpoints.
+A retained Contribution Delete proved to own only floors on absent pairs
+does not prevent a staged Vertex Put on either endpoint. The Vertex writer
+still checks the selected preimage and incidence; the C2 owner still holds
+its own floor and repair dependency. A retained Source, terminal Append,
+or pending topology edit does not qualify for this exception.
 
 A singleton peer D3 can also stage a barrier over an earlier applied finite
 Put on a certified isolated Vertex. The stage checks the selected payload
