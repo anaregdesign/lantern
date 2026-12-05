@@ -24,6 +24,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -66,7 +67,7 @@ func TestNativeResumeTLSHTTP2HonorsUploadAdmissionAndHandoff(t *testing.T) {
 			return connect.NewError(connect.CodeInternal, errors.New("unexpected second handoff"))
 		}
 		credit, _ := ctx.Value(peerResumeRequestKey{}).(*peerResumeRequest)
-		if credit == nil || !credit.hasScratch || credit.releaseDecoder != nil {
+		if credit == nil || credit.scratchFiles != 1 || credit.releaseDecoder != nil {
 			return connect.NewError(connect.CodeInternal, errors.New("verified handoff lost its scratch credit"))
 		}
 		var rows []dataruntime.ResumePosition
@@ -374,7 +375,7 @@ func startNativeResumeWireWithConfig(t *testing.T, config PeerIdentityConfig, re
 		t.Fatal(err)
 	}
 	t.Cleanup(closePeer)
-	handler := newPeerResumeUploadHandler(NetConfig{MaxRecvMsgBytes: receiveMax, MaxSendMsgBytes: 1024}, keyspace.Version, t.TempDir(), false, 1, consume)
+	handler := newPeerResumeUploadHandler(NetConfig{MaxRecvMsgBytes: receiveMax, MaxSendMsgBytes: 1024}, keyspace.Version, t.TempDir(), false, 1, nil, consume)
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure, handler)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -479,7 +480,7 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 	t.Cleanup(closePeer)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
-	donor, third, self, ahead := hlc.NodeID{1}, hlc.NodeID{3}, hlc.NodeID{5}, hlc.NodeID{7}
+	donor, third, self, ahead, otherAhead := hlc.NodeID{1}, hlc.NodeID{3}, hlc.NodeID{5}, hlc.NodeID{7}, hlc.NodeID{8}
 	db, err := graphstore.Open(ctx, t.TempDir(), donor)
 	if err != nil {
 		t.Fatal(err)
@@ -523,6 +524,24 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 	apply(self, 1)
 	putDonor("second")
 
+	volume := scratch.NewVolumeBudget(8 << 20)
+	if err := db.SetVolumeBudget(volume); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(db.Directory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bytes, _ := snapshotorigin.GraphStorageBytes(2)
+	probe, err := volume.Reserve(ctx, dir, bytes, 1)
+	closeErr := dir.Close()
+	if err := errors.Join(err, closeErr); err != nil {
+		probe.Release()
+		t.Fatal(err)
+	}
+	liveCharge := volume.Observe().AccountedBytes
+	probe.Release()
+
 	limits := NetConfig{MaxRecvMsgBytes: 1024, MaxSendMsgBytes: 1024}
 	certified, err := NewRuntimeCertified(rt, owner, replication, limits)
 	if err != nil {
@@ -557,6 +576,7 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 	raw := snapshotorigin.AppendGraphRow(nil, donor, 1)
 	raw = snapshotorigin.AppendGraphRow(raw, self, 1)
 	raw = snapshotorigin.AppendGraphRow(raw, ahead, 5)
+	raw = snapshotorigin.AppendGraphRow(raw, otherAhead, 2)
 	frames := nativeResumeTestFrames(raw)
 	frames[0].GetHeader().ExcludedGraphOrigin = self[:]
 	client := wire.connectClient(t)
@@ -578,10 +598,18 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 	}
 	readMutation(third, 1)
 	readMutation(donor, 2)
+	apply(self, 2) // GraphOnly exclusion also applies after the upload is closed.
 	for i := uint64(1); i <= 6; i++ {
 		apply(ahead, i)
 	}
 	readMutation(ahead, 6)
+	for i := uint64(1); i <= 3; i++ {
+		apply(otherAhead, i)
+	}
+	readMutation(otherAhead, 3)
+	if got := volume.Observe().AccountedBytes; got != liveCharge {
+		t.Fatalf("production live Resume volume charge = %d, want %d", got, liveCharge)
+	}
 	stop()
 	_, _ = stream.Receive()
 
@@ -609,9 +637,11 @@ func TestPeerResumeStreamAndScratchCreditsReleaseIndependently(t *testing.T) {
 	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
 	first, second := pool.reserveStream(a), pool.reserveStream(a)
 	third, fourth := pool.reserveStream(b), pool.reserveStream(c)
-	firstScratch, secondScratch := pool.reserveScratch(20), pool.reserveScratch(80)
+	request := &peerResumeRequest{capacity: &pool}
+	firstScratch, secondScratch := request.reserveScratch(20), request.reserveScratch(80)
 	if first == nil || second == nil || third == nil || fourth == nil ||
-		firstScratch == nil || secondScratch == nil || pool.reserveScratch(1) != nil || pool.reserveStream(c) != nil {
+		firstScratch == nil || secondScratch == nil || request.reserveScratch(0) != nil ||
+		pool.reserveScratch(1) != nil || pool.reserveStream(c) != nil {
 		t.Fatal("credits did not enforce stream count and scratch bytes")
 	}
 	firstScratch()
@@ -672,19 +702,26 @@ func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
 	}
 	write(all)
 
-	entered, canceled := make(chan *peerauth.Admission, 2), make(chan struct{}, 2)
-	wire := startNativeResumeWireWithConfig(t, config, 1024, func(ctx context.Context, upload *dataruntime.StagedResumeUpload, _ func(*pb.Mutation) error) error {
+	limits := NetConfig{MaxRecvMsgBytes: 1024, MaxSendMsgBytes: 1024}
+	donor := openCountedPumpTestNode(t, t.TempDir(), hlc.NodeID{9}, false, true, limits)
+	entered, stopped := make(chan *peerauth.Admission, 2), make(chan error, 2)
+	wire := startNativeResumeWireWithConfig(t, config, limits.MaxRecvMsgBytes, func(ctx context.Context, upload *dataruntime.StagedResumeUpload, send func(*pb.Mutation) error) error {
 		admission, ok := peerauth.AdmissionFromContext(ctx)
 		if !ok {
 			return peerauth.ErrMembership
 		}
-		if next, err := upload.Next(ctx, hlc.NodeID{1}); next != 6 || err != nil {
-			return fmt.Errorf("Resume fixture lost its sealed frontier: %d, %w", next, err)
-		}
-		entered <- admission
-		<-ctx.Done()
-		canceled <- struct{}{}
-		return ctx.Err()
+		err := donor.data.Replication().SubscribeCounted(ctx, upload, func(m *pb.Mutation) error {
+			if m != nil {
+				return errors.New("empty donor sent a mutation")
+			}
+			if err := send(nil); err != nil {
+				return err
+			}
+			entered <- admission
+			return nil
+		})
+		stopped <- err
+		return err
 	})
 	advance := func(members []peerauth.Member) {
 		t.Helper()
@@ -695,11 +732,39 @@ func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
 		}
 	}
 	raw := snapshotorigin.AppendGraphRow(snapshotorigin.AppendGraphRow(nil, hlc.NodeID{1}, 5), hlc.NodeID{2}, 8)
+	excluded := hlc.NodeID{3}
+	raw = snapshotorigin.AppendGraphRow(raw, excluded, 1)
+	frames := nativeResumeTestFrames(raw)
+	frames[0].GetHeader().ExcludedGraphOrigin = excluded[:]
+	sparseBytes, _ := snapshotorigin.GraphStorageBytes(2)
+	capacity := &wire.handler.capacity
+	capacity.mu.Lock()
+	maxScratch := capacity.scratchRemaining
+	capacity.mu.Unlock()
+	waitCapacity := func(wantStreams int, wantScratch uint64) {
+		t.Helper()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			capacity.mu.Lock()
+			streams, scratch := capacity.streams, capacity.scratchRemaining
+			memberCount := len(capacity.streamsPerMember)
+			capacity.mu.Unlock()
+			if streams == wantStreams && memberCount == wantStreams && scratch == wantScratch {
+				return
+			}
+			select {
+			case <-wire.ctx.Done():
+				t.Fatalf("live handler capacity = %d/%d/%d, want %d/%d/%d", streams, memberCount, scratch, wantStreams, wantStreams, wantScratch)
+			case <-ticker.C:
+			}
+		}
+	}
 	client := wire.connectClient(t)
 	start := func() *peerauth.Admission {
 		t.Helper()
 		stream := wire.open(t, client, wire.ctx, true)
-		for _, frame := range nativeResumeTestFrames(raw) {
+		for _, frame := range frames {
 			sendNativeResumeFrame(t, stream, frame)
 		}
 		if err := stream.CloseRequest(); err != nil {
@@ -707,17 +772,16 @@ func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
 		}
 		select {
 		case admission := <-entered:
+			waitCapacity(1, maxScratch-sparseBytes)
 			return admission
+		case err := <-stopped:
+			t.Fatalf("Resume ended before the live handoff: %v", err)
 		case <-wire.ctx.Done():
 			t.Fatal("Resume did not reach the live owner", wire.ctx.Err())
-			return nil
 		}
+		return nil
 	}
 
-	capacity := &wire.handler.capacity
-	capacity.mu.Lock()
-	maxScratch := capacity.scratchRemaining
-	capacity.mu.Unlock()
 	old := start()
 	advance(all)
 	if old.Check(wire.ctx) != nil {
@@ -729,26 +793,15 @@ func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
 		t.Fatal("exact signed rejoin reauthorized an old live Resume")
 	}
 	select {
-	case <-canceled:
+	case err := <-stopped:
+		if err == nil {
+			t.Fatal("retired Resume did not report authority loss")
+		}
 	case <-wire.ctx.Done():
 		t.Fatal("retired Resume did not relinquish its live handler")
 	}
 
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		capacity.mu.Lock()
-		released := capacity.streams == 0 && len(capacity.streamsPerMember) == 0 && capacity.scratchRemaining == maxScratch
-		capacity.mu.Unlock()
-		if released {
-			break
-		}
-		select {
-		case <-ticker.C:
-		case <-wire.ctx.Done():
-			t.Fatal("retired Resume retained stream or scratch credit")
-		}
-	}
+	waitCapacity(0, maxScratch)
 	fresh := start()
 	if fresh.Member() != old.Member() || fresh.SamePeer(old) || fresh.Check(wire.ctx) != nil {
 		t.Fatal("fresh Resume failed to own the rejoined membership")

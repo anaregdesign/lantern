@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 )
 
 const (
@@ -23,9 +25,9 @@ const (
 var errStopCountedResumeScan = errors.New("counted Resume scan stopped")
 
 type countedResumeStart struct {
-	first, live   uint64
-	ahead         ResumePosition
-	multipleAhead bool
+	first, live uint64
+	ahead       ResumePosition
+	sparse      resumeUploadScratch
 }
 
 // proveCountedResume joins the submitted cursor and certified durable Origin
@@ -39,6 +41,77 @@ func proveCountedResume(ctx context.Context, upload *StagedResumeUpload, cut tar
 	if retained > cut.relay.capacity {
 		return countedResumeStart{}, invalidCountedResumeCut()
 	}
+	start := countedResumeStart{live: tip + 1}
+	var aheadProof *snapshotorigin.Proof
+	rememberAhead := func(row ResumePosition) error {
+		if start.ahead.Next == 0 {
+			start.ahead = row
+			return nil
+		}
+		var raw [snapshotorigin.GraphRowBytes]byte
+		if aheadProof == nil {
+			aheadProof = snapshotorigin.NewGraphProof()
+			if err := aheadProof.Add(snapshotorigin.AppendGraphRow(raw[:0], start.ahead.Origin, start.ahead.Next-1)); err != nil {
+				return resumeUploadScratchReadError(err)
+			}
+		}
+		return resumeUploadScratchReadError(aheadProof.Add(snapshotorigin.AppendGraphRow(raw[:0], row.Origin, row.Next-1)))
+	}
+	firstNeeded, err := walkCountedResumeJoin(ctx, upload, cut, start.live, rememberAhead, func(verify func(string) error) error {
+		return cut.relay.db.VerifyOrderedScratchKeys(ctx, countedResumeReferenceKey, retained, func(add func([]byte) error) error {
+			return copyCountedResumeReferences(ctx, follower, first, tip, add)
+		}, verify)
+	})
+	if err != nil {
+		return countedResumeStart{}, err
+	}
+	start.first = firstNeeded
+	if aheadProof != nil {
+		// Size the sparse file exactly, then replay only the ordered join
+		// on the same pinned cut. No second relay proof or new donor cut.
+		count, digest := aheadProof.Witness()
+		start.sparse, err = stageCountedResumeHandoff(ctx, upload, cut, count, digest)
+		start.ahead = ResumePosition{}
+	}
+	return start, err
+}
+
+func stageCountedResumeHandoff(ctx context.Context, upload *StagedResumeUpload, cut tarpPublishedOriginCut, count uint64, digest [sha256.Size]byte) (_ resumeUploadScratch, resultErr error) {
+	sparse, err := upload.openScratch(ctx, count, digest)
+	if err != nil {
+		return resumeUploadScratch{}, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			if err := sparse.close(); err != nil {
+				resultErr = errors.Join(resultErr, graphReadError(err))
+			}
+		}
+	}()
+	var index uint64
+	var raw [snapshotorigin.GraphRowBytes]byte
+	_, err = walkCountedResumeJoin(ctx, upload, cut, 0, func(row ResumePosition) error {
+		if err := sparse.spool.Append(ctx, index, snapshotorigin.AppendGraphRow(raw[:0], row.Origin, row.Next-1)); err != nil {
+			return resumeUploadScratchReadError(err)
+		}
+		index++
+		return nil
+	}, nil)
+	if err != nil {
+		return resumeUploadScratch{}, err
+	}
+	if err := sparse.spool.Seal(ctx); err != nil {
+		return resumeUploadScratch{}, resumeUploadScratchReadError(err)
+	}
+	if err := upload.checkRequestOwner(ctx); err != nil {
+		return resumeUploadScratch{}, err
+	}
+	keep = true
+	return sparse, nil
+}
+
+func walkCountedResumeJoin(ctx context.Context, upload *StagedResumeUpload, cut tarpPublishedOriginCut, first uint64, ahead func(ResumePosition) error, verifyReferences func(func(string) error) error) (uint64, error) {
 	nextRequest, stopRequest := iter.Pull2(upload.Rows(ctx))
 	defer stopRequest()
 	donor := func(yield func(OriginState, error) bool) {
@@ -56,24 +129,23 @@ func proveCountedResume(ctx context.Context, upload *StagedResumeUpload, cut tar
 	defer stopDonor()
 	proof := countedResumeJoin{
 		nextRequest: nextRequest, nextDonor: nextDonor, excluded: upload.Options().ExcludedGraphOrigin,
-		start: countedResumeStart{first: tip + 1, live: tip + 1},
+		first: first, ahead: ahead,
 	}
 	if err := proof.advanceRequest(); err != nil {
-		return countedResumeStart{}, err
+		return 0, err
 	}
 	if err := proof.advanceDonor(); err != nil {
-		return countedResumeStart{}, err
+		return 0, err
 	}
-	err := cut.relay.db.VerifyOrderedScratchKeys(ctx, countedResumeReferenceKey, retained, func(add func([]byte) error) error {
-		return copyCountedResumeReferences(ctx, follower, first, tip, add)
-	}, proof.reference)
-	if err != nil {
-		return countedResumeStart{}, countedResumeProofError(err)
+	if verifyReferences != nil {
+		if err := verifyReferences(proof.reference); err != nil {
+			return 0, countedResumeProofError(err)
+		}
 	}
-	if err := proof.finish(); err != nil {
-		return countedResumeStart{}, err
+	if err := proof.finish(verifyReferences != nil); err != nil {
+		return 0, err
 	}
-	return proof.start, proof.admissionErr
+	return proof.first, proof.admissionErr
 }
 
 func copyCountedResumeReferences(ctx context.Context, follower *mutationlog.RetainedFollower, first, tip uint64, add func([]byte) error) error {
@@ -109,7 +181,8 @@ func copyCountedResumeReferences(ctx context.Context, follower *mutationlog.Reta
 }
 
 type countedResumeJoin struct {
-	start        countedResumeStart
+	first        uint64
+	ahead        func(ResumePosition) error
 	excluded     hlc.NodeID
 	nextRequest  func() (ResumePosition, error, bool)
 	nextDonor    func() (OriginState, error, bool)
@@ -135,13 +208,17 @@ func (p *countedResumeJoin) advanceDonor() error {
 		return err
 	}
 	for p.request.Origin != (hlc.NodeID{}) && bytes.Compare(p.request.Origin[:], donor.Origin[:]) < 0 {
-		p.markAhead(0)
+		if err := p.markAhead(0); err != nil {
+			return err
+		}
 		if err := p.advanceRequest(); err != nil {
 			return err
 		}
 	}
 	if p.request.Origin == donor.Origin {
-		p.markAhead(donor.LastSeq)
+		if err := p.markAhead(donor.LastSeq); err != nil {
+			return err
+		}
 		p.want, p.next = p.request.Next, p.request.Next
 		if err := p.advanceRequest(); err != nil {
 			return err
@@ -153,16 +230,11 @@ func (p *countedResumeJoin) advanceDonor() error {
 	return nil
 }
 
-func (p *countedResumeJoin) markAhead(donorLast uint64) {
-	if p.start.multipleAhead || p.request.Origin == p.excluded || p.request.Next-1 <= donorLast {
-		return
+func (p *countedResumeJoin) markAhead(donorLast uint64) error {
+	if p.request.Origin != p.excluded && p.request.Next-1 > donorLast {
+		return p.ahead(p.request)
 	}
-	if p.start.ahead.Next != 0 {
-		p.start.ahead = ResumePosition{}
-		p.start.multipleAhead = true
-		return
-	}
-	p.start.ahead = p.request
+	return nil
 }
 
 func (p *countedResumeJoin) reference(key string) error {
@@ -181,7 +253,7 @@ func (p *countedResumeJoin) reference(key string) error {
 	if seq < p.want {
 		return nil
 	}
-	p.start.first = min(p.start.first, binary.BigEndian.Uint64([]byte(key[16:24])))
+	p.first = min(p.first, binary.BigEndian.Uint64([]byte(key[16:24])))
 	if seq == p.next {
 		p.next++
 	}
@@ -195,15 +267,19 @@ func (p *countedResumeJoin) finishDonor() {
 	}
 }
 
-func (p *countedResumeJoin) finish() error {
+func (p *countedResumeJoin) finish(verifySuffix bool) error {
 	for p.donor.Origin != (hlc.NodeID{}) {
-		p.finishDonor()
+		if verifySuffix {
+			p.finishDonor()
+		}
 		if err := p.advanceDonor(); err != nil {
 			return err
 		}
 	}
 	for p.request.Origin != (hlc.NodeID{}) {
-		p.markAhead(0)
+		if err := p.markAhead(0); err != nil {
+			return err
+		}
 		if err := p.advanceRequest(); err != nil {
 			return err
 		}

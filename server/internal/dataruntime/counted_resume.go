@@ -38,7 +38,7 @@ func (s *Replication) CountedResumeProfile() (namespace, scratchDir string, rece
 
 // SubscribeCounted consumes a sealed same-request native cursor. A nil send
 // flushes response headers without advancing the relay.
-func (s *Replication) SubscribeCounted(ctx context.Context, upload *StagedResumeUpload, send func(*pb.Mutation) error) error {
+func (s *Replication) SubscribeCounted(ctx context.Context, upload *StagedResumeUpload, send func(*pb.Mutation) error) (resultErr error) {
 	namespace, _, receipts, ok := s.CountedResumeProfile()
 	if !ok {
 		return connect.NewError(connect.CodeUnimplemented, errors.New("counted native Resume is unavailable"))
@@ -57,6 +57,11 @@ func (s *Replication) SubscribeCounted(ctx context.Context, upload *StagedResume
 		return proofErr
 	}
 	defer anchor.follower.Close()
+	defer func() {
+		if err := start.sparse.close(); err != nil {
+			resultErr = errors.Join(resultErr, graphReadError(err))
+		}
+	}()
 	// Publication faults are distinct from a genuine proof of missing history.
 	// DataLoss and short-retention failures keep their original classifications.
 	if proofErr != nil && connect.CodeOf(proofErr) != connect.CodeFailedPrecondition {
@@ -151,34 +156,34 @@ func withCountedResumeCut(owner *Executor, fault <-chan struct{}, visit func() e
 func (s *Replication) deliverCountedResume(ctx context.Context, owner *Executor, anchor countedResumeCut, start countedResumeStart, options ResumeUploadOptions, upload *StagedResumeUpload, delivery *replicationDelivery) error {
 	var page [countedResumeReferencePage]mutationlog.Entry
 	originNext := upload.Next
-	uploadOpen := true
+	historical := true
 	for next := start.first; ; {
 		if err := delivery.ready(); err != nil {
 			return err
 		}
-		if uploadOpen && next >= start.live && !start.multipleAhead {
+		if historical && next >= start.live {
 			// Same-lineage future entries cannot fall below positions the
-			// donor already reached at the cut. Keep the one ahead position
-			// inline and release the uploaded history before waiting for live rows.
+			// donor already reached at the cut. Use only the proved ahead
+			// positions and release the full upload before waiting for live rows.
 			if err := upload.Close(); err != nil {
 				return graphReadError(err)
 			}
-			uploadOpen = false
-			originNext = nil
-			if ahead := start.ahead; ahead.Next != 0 {
-				originNext = func(ctx context.Context, id hlc.NodeID) (uint64, error) {
-					if err := upload.checkRequestOwner(ctx); err != nil {
-						return 0, err
-					}
-					if id == ahead.Origin {
-						return ahead.Next, nil
-					}
-					return 1, nil
+			historical = false
+			originNext = func(ctx context.Context, id hlc.NodeID) (uint64, error) {
+				if err := upload.checkRequestOwner(ctx); err != nil {
+					return 0, err
 				}
+				if start.sparse.spool != nil {
+					return start.sparse.next(ctx, id)
+				}
+				if start.ahead.Next != 0 && id == start.ahead.Origin {
+					return start.ahead.Next, nil
+				}
+				return 1, nil
 			}
 		}
 		window := page[:]
-		if uploadOpen && !start.multipleAhead && next < start.live {
+		if historical {
 			window = window[:min(uint64(len(window)), start.live-next)]
 		}
 		count, err := anchor.follower.CopyReferences(next, window)
@@ -217,13 +222,9 @@ func (s *Replication) deliverCountedResumeReference(ctx context.Context, owner *
 	if !ok {
 		return invalidCountedResumeCut()
 	}
-	want := uint64(1)
-	if originNext != nil {
-		var err error
-		want, err = originNext(ctx, id)
-		if err != nil {
-			return err
-		}
+	want, err := originNext(ctx, id)
+	if err != nil {
+		return err
 	}
 	if id == options.ExcludedGraphOrigin {
 		want = math.MaxUint64

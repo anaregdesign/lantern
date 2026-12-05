@@ -17,6 +17,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 const fileRowBytes = RowBytes + sha256.Size
@@ -52,6 +53,7 @@ type Spool struct {
 	file       io.ReaderAt
 	owned      *os.File
 	ownedPath  string
+	volume     *scratch.VolumeLease
 	syncOnSeal bool
 	writer     *bufio.Writer
 	proof      *Proof
@@ -144,15 +146,25 @@ func CaptureGraphOrigins(ctx context.Context, dir, prefix string, maxBytes uint6
 	return s, nil
 }
 
-// NewEphemeralGraphSpool owns a checked sequence spool for one admitted
-// transfer. Unlike a durable archive, it needs only a buffered Seal.
-func NewEphemeralGraphSpool(dir, prefix string, count uint64, digest []byte) (*Spool, error) {
+// NewEphemeralGraphSpool owns an unlinked sequence spool and its optional
+// shared volume charge before receiving data. Seal need not sync the file.
+func NewEphemeralGraphSpool(ctx context.Context, dir, prefix string, count uint64, digest []byte, budget *scratch.VolumeBudget) (*Spool, error) {
 	s, err := prepareSpool(count, digest, NewGraphProof())
 	if err != nil {
 		return nil, err
 	}
 	if err := s.openEphemeral(dir, prefix); err != nil {
 		return nil, err
+	}
+	if s.ownedPath != "" {
+		return nil, errors.Join(errors.New("could not unlink ephemeral Origin scratch"), s.Close())
+	}
+	if budget != nil {
+		size, _ := GraphStorageBytes(count)
+		s.volume, err = budget.Reserve(ctx, s.owned, size, 1)
+		if err != nil {
+			return nil, errors.Join(err, s.Close())
+		}
 	}
 	return s, nil
 }
@@ -348,5 +360,7 @@ func (s *Spool) Close() error {
 		}
 		s.ownedPath = ""
 	}
+	s.volume.Release()
+	s.volume = nil
 	return err
 }

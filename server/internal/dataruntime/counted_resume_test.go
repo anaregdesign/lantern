@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -11,8 +12,10 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"github.com/anaregdesign/tarp"
 	"golang.org/x/sync/semaphore"
@@ -118,7 +121,7 @@ func TestCountedNativeReceiptResumeValidatesAndSendsOriginalEnvelope(t *testing.
 	}
 }
 
-func TestCountedNativeResumeReleasesSingleAheadUpload(t *testing.T) {
+func TestCountedNativeResumeReleasesUploadAtLiveCut(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		donorLast     uint64
@@ -132,8 +135,8 @@ func TestCountedNativeResumeReleasesSingleAheadUpload(t *testing.T) {
 			fixture := newSnapshotTailAdmissionFixture(t, 1)
 			ctx, cancel := fixture.context(t, 0, 10*time.Second)
 			defer cancel()
-			_, owner, replication := openCountedResumeReceipt(t)
-			first, ahead, otherAhead, covered := hlc.NodeID{3}, hlc.NodeID{7}, hlc.NodeID{8}, hlc.NodeID{9}
+			rt, owner, replication := openCountedResumeReceipt(t)
+			first, ahead, covered, otherAhead := hlc.NodeID{3}, hlc.NodeID{7}, hlc.NodeID{9}, hlc.NodeID{10}
 			if tc.donorLast != 0 {
 				commitResumeTarget(t, owner, ahead, tc.donorLast)
 			}
@@ -142,24 +145,36 @@ func TestCountedNativeResumeReleasesSingleAheadUpload(t *testing.T) {
 			commitResumeTarget(t, owner, covered, 2)
 
 			raw := snapshotorigin.AppendGraphRow(nil, ahead, 2)
-			if tc.multipleAhead {
-				raw = snapshotorigin.AppendGraphRow(raw, otherAhead, 2)
-			}
 			raw = snapshotorigin.AppendGraphRow(raw, covered, 1)
+			if tc.multipleAhead {
+				raw = snapshotorigin.AppendGraphRow(raw, otherAhead, 3)
+			}
 			released := make(chan struct{})
 			upload := countedResumeTestUpload(t, ctx, raw, true, func() { close(released) })
 			replies := make(chan *pb.Mutation, 1)
 			done := make(chan error, 1)
+			flushed, resume := make(chan struct{}), make(chan struct{})
 			go func() {
 				err := replication.SubscribeCounted(ctx, upload, func(m *pb.Mutation) error {
 					if m == nil {
-						return nil
+						close(flushed)
+						select {
+						case <-resume:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
 					}
-					if hlc.NodeID(m.GetOrigin()) == covered && m.GetSeq() == 2 {
+					if hlc.NodeID(m.GetOrigin()) == covered {
 						select {
 						case <-released:
-							return errors.New("released upload before delivering the historical suffix")
+							if m.GetSeq() == 2 {
+								return errors.New("released upload before delivering the historical suffix")
+							}
 						default:
+							if m.GetSeq() == 3 {
+								return errors.New("sent a live row before releasing the full upload")
+							}
 						}
 					}
 					select {
@@ -171,6 +186,17 @@ func TestCountedNativeResumeReleasesSingleAheadUpload(t *testing.T) {
 				})
 				done <- errors.Join(err, upload.Close())
 			}()
+			select {
+			case <-flushed:
+			case err := <-done:
+				t.Fatalf("counted stream stopped before its proved cut: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			// Already queued when the historical page is copied, but on the
+			// live side of the original donor cut.
+			commitResumeTarget(t, owner, covered, 3)
+			close(resume)
 			read := func(origin hlc.NodeID, seq uint64) {
 				t.Helper()
 				select {
@@ -186,41 +212,144 @@ func TestCountedNativeResumeReleasesSingleAheadUpload(t *testing.T) {
 			}
 			read(first, 1)
 			read(covered, 2)
-			if !tc.multipleAhead {
-				select {
-				case <-released:
-				case err := <-done:
-					t.Fatalf("counted stream stopped before releasing the upload: %v", err)
-				case <-ctx.Done():
-					t.Fatal("live stream retained the full single-ahead upload")
-				}
-			}
+			read(covered, 3)
 			for seq := tc.donorLast + 1; seq <= 3; seq++ {
 				commitResumeTarget(t, owner, ahead, seq)
 			}
 			read(ahead, 3)
 			if tc.multipleAhead {
-				for seq := uint64(1); seq <= 3; seq++ {
+				for seq := uint64(1); seq <= 4; seq++ {
 					commitResumeTarget(t, owner, otherAhead, seq)
 				}
-				read(otherAhead, 3)
-				select {
-				case <-released:
-					t.Fatal("released upload with two ahead Origins")
-				default:
+				read(otherAhead, 4)
+				if err := rt.log.Close(); err != nil {
+					t.Fatal(err)
+				}
+				err := <-done
+				transient, classificationErr := replicationstatus.IsTransientGap(err)
+				if !transient || classificationErr != nil {
+					t.Fatalf("closed live relay changed reconnect classification: %v", err)
+				}
+			} else {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("counted stream shutdown = %v", err)
 				}
 			}
-			commitResumeTarget(t, owner, covered, 3)
-			read(covered, 3)
-			cancel()
-			if err := <-done; !errors.Is(err, context.Canceled) {
+		})
+	}
+}
+
+func TestCountedNativeResumeChargesOnlyAheadRowsDuringLiveDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		covered int
+	}{{"short history", 1}, {"large history", 96}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newSnapshotTailAdmissionFixture(t, 1)
+			rt, owner := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+			replication := rt.Replication()
+			if err := rt.CertifyInstallationWithReplicationSendLimit(owner, replication, 1<<20); err != nil {
+				t.Fatal(err)
+			}
+			ahead, excluded, covered, absent := hlc.NodeID{3}, hlc.NodeID{4}, hlc.NodeID{8, 1}, hlc.NodeID{9}
+			commitResumeTarget(t, owner, ahead, 1)
+			raw := snapshotorigin.AppendGraphRow(nil, ahead, 3)
+			raw = snapshotorigin.AppendGraphRow(raw, excluded, 100)
+			for i := range tc.covered {
+				id := hlc.NodeID{8, byte(i + 1)}
+				commitResumeTarget(t, owner, id, 1)
+				raw = snapshotorigin.AppendGraphRow(raw, id, 1)
+			}
+			raw = snapshotorigin.AppendGraphRow(raw, absent, 5)
+			header := resumeTestHeader(raw)
+			header.Options.ExcludedGraphOrigin = excluded
+			uploadBytes, _ := snapshotorigin.GraphStorageBytes(header.OriginCount)
+			liveBytes, _ := snapshotorigin.GraphStorageBytes(2)
+
+			const capacity = 8 << 20
+			volume := scratch.NewVolumeBudget(capacity)
+			if err := rt.GraphStore().SetVolumeBudget(volume); err != nil {
+				t.Fatal(err)
+			}
+			ctx, _ := fixture.context(t, 0, 10*time.Second)
+			var charged uint64
+			limits := resumeTestLimits(t, func(bytes uint64) func() {
+				charged += bytes
+				return func() { charged -= bytes }
+			})
+			limits.MaxChunkBytes = 64 << 10
+			limits.MaxScratchBytes = 64 << 10
+			limits.VolumeBudget = volume
+			dir, err := os.Open(limits.ScratchDirectory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = dir.Close() })
+			charge := func(payload uint64) uint64 {
+				t.Helper()
+				probe, err := volume.Reserve(ctx, dir, payload, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer probe.Release()
+				return volume.Observe().AccountedBytes
+			}
+			uploadCharge, liveCharge := charge(uploadBytes), charge(liveBytes)
+			rawDir, err := dir.SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			competingBytes := capacity - uploadCharge
+			competing, err := volume.ReserveConnection(ctx, rawDir, competingBytes, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer competing.Release()
+			subscribe := func(send func(*pb.Mutation) error) error {
+				t.Helper()
+				upload, err := ReceiveResumeUpload(ctx, limits, resumeTestFrames(header, &ResumeUploadChunk{Rows: raw}, &ResumeUploadSeal{}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return errors.Join(replication.SubscribeCounted(ctx, upload, send), upload.Close())
+			}
+			err = subscribe(func(*pb.Mutation) error {
+				t.Fatal("underfunded handoff started the stream")
+				return nil
+			})
+			if connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+				t.Fatalf("handoff with room only for the source upload = %v", err)
+			}
+			if got := volume.Observe(); got.Refusals != 1 || got.AccountedBytes != competingBytes || charged != 0 {
+				t.Fatalf("refused handoff leaked credit: %+v; request bytes %d", got, charged)
+			}
+			competing.Release()
+
+			stop := errors.New("finished observing live scratch")
+			err = subscribe(func(m *pb.Mutation) error {
+				if m == nil {
+					if vol := volume.Observe().AccountedBytes; vol != uploadCharge+liveCharge || charged != uploadBytes+liveBytes {
+						t.Fatalf("overlapping upload and handoff: volume %d, request %d", vol, charged)
+					}
+					commitResumeTarget(t, owner, covered, 2)
+					return nil
+				}
+				if hlc.NodeID(m.GetOrigin()) != covered || m.GetSeq() != 2 {
+					t.Fatalf("unexpected live row: %v", m)
+				}
+				if vol := volume.Observe().AccountedBytes; vol != liveCharge || charged != liveBytes {
+					t.Fatalf("live scratch depended on %d historical Origins: volume %d, request %d", tc.covered, vol, charged)
+				}
+				return stop
+			})
+			if !errors.Is(err, stop) {
 				t.Fatalf("counted stream shutdown = %v", err)
 			}
-			select {
-			case <-released:
-			default:
-				t.Fatal("counted stream shutdown retained the upload")
+			if vol := volume.Observe().AccountedBytes; vol != 0 || charged != 0 {
+				t.Fatalf("failed Send retained scratch: volume %d, request %d", vol, charged)
 			}
+			requireNoResumeScratch(t, limits.ScratchDirectory)
 		})
 	}
 }
@@ -321,7 +450,11 @@ func countedResumeTestUpload(t *testing.T, ctx context.Context, raw []byte, rece
 		frames = append(frames, &ResumeUploadChunk{Rows: raw})
 	}
 	frames = append(frames, &ResumeUploadSeal{})
-	limits := resumeTestLimits(t, func(uint64) func() { return release })
+	limits := resumeTestLimits(t, func(uint64) func() {
+		original := release
+		release = func() {}
+		return original
+	})
 	limits.RequireReceiptEnvelopes = receipts
 	upload, err := ReceiveResumeUpload(ctx, limits, resumeTestFrames(frames...))
 	if err != nil {
