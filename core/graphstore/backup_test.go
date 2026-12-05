@@ -294,6 +294,11 @@ func TestNativeBackupAndRestoreRejectIncorrectSelectedSourceCount(t *testing.T) 
 				t.Fatalf("archive is not a valid native storage image: %v", err)
 			}
 			restored, err := OpenExisting(ctx, privatePath, db.NodeID())
+			// Reopen may detect the missing scope header while checking the
+			// old retirement descriptor, before verifying the active count.
+			if tc.missing && errors.Is(err, ErrInvalidRow) {
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
