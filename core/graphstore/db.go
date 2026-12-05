@@ -28,22 +28,25 @@ var (
 )
 
 const manifestKey = "H"
-const manifestFormat = "LGS4"
+const manifestFormat = "LGS5"
+const manifestSize = 4 + len(hlc.NodeID{}) + 4*8
 
 const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
 
 type manifest struct {
-	node      hlc.NodeID
-	active    uint64
-	allocated uint64
-	revision  uint64 // active application commits; staging/cleanup do not advance it
+	node             hlc.NodeID
+	active           uint64
+	allocated        uint64
+	revision         uint64 // active application commits; staging/cleanup do not advance it
+	sourceRetirement uint64 // generation that owns the one outstanding Source retirement, or zero
 }
 
 func (m manifest) encode() []byte {
 	b := append([]byte(manifestFormat), m.node[:]...)
 	b = binary.BigEndian.AppendUint64(b, m.active)
 	b = binary.BigEndian.AppendUint64(b, m.allocated)
-	return binary.BigEndian.AppendUint64(b, m.revision)
+	b = binary.BigEndian.AppendUint64(b, m.revision)
+	return binary.BigEndian.AppendUint64(b, m.sourceRetirement)
 }
 
 func readManifest(get func([]byte) ([]byte, error)) (manifest, error) {
@@ -51,11 +54,16 @@ func readManifest(get func([]byte) ([]byte, error)) (manifest, error) {
 	if err != nil {
 		return manifest{}, err
 	}
-	if len(b) != 44 || string(b[:4]) != manifestFormat {
+	if len(b) != manifestSize || string(b[:4]) != manifestFormat {
 		return manifest{}, ErrInvalidManifest
 	}
-	m := manifest{node: hlc.NodeID(b[4:20]), active: binary.BigEndian.Uint64(b[20:28]), allocated: binary.BigEndian.Uint64(b[28:36]), revision: binary.BigEndian.Uint64(b[36:])}
-	if m.node == (hlc.NodeID{}) || m.active == 0 || m.active > m.allocated || (m.revision == 0 && m.active != 1) {
+	m := manifest{
+		node: hlc.NodeID(b[4:20]), active: binary.BigEndian.Uint64(b[20:28]),
+		allocated: binary.BigEndian.Uint64(b[28:36]), revision: binary.BigEndian.Uint64(b[36:44]),
+		sourceRetirement: binary.BigEndian.Uint64(b[44:52]),
+	}
+	if m.node == (hlc.NodeID{}) || m.active == 0 || m.active > m.allocated ||
+		m.sourceRetirement > m.active || (m.revision == 0 && (m.active != 1 || m.sourceRetirement != 0)) {
 		return manifest{}, ErrInvalidManifest
 	}
 	return m, nil
@@ -214,6 +222,11 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	}
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
+	}
+	if recovered {
+		if _, err := readSourceRetirementDebt(ctx, snap, head); err != nil {
+			return nil, err
+		}
 	}
 	snapshotGeneration, err := readSnapshotGeneration(ctx, snap, head)
 	if err != nil {
