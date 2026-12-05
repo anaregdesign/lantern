@@ -536,8 +536,24 @@ Public ranking admits stored candidate DATA before reading it, even for
 candidates later excluded by prefix, authorization or rank. A detached
 candidate key stays charged alongside live cursors, positions and rank
 backing until it is dropped or transferred to the rank window. Ranking
-does not retain the encoded document version. This does not account for
-status or mutation capacity checks that run without a workspace.
+does not retain the encoded document version.
+
+Native status inspects the committed Search cut with a bounded workspace
+in both OFF and OIDC. It releases that work with `Finish(0)` before encoding
+the fixed-shape counters. A work refusal reports an incomplete view without
+invalidating the selected base. Serialized metrics inspections use the
+same bounded validation without a response reservation.
+
+Write-side capacity validation accounts for current Graph postimages,
+derived overlay and preparation, proposed decoded fields, and already
+held encoded proposal backing together. Both input streams can have one
+postimage live while the overlay is checked. The proposal backing stays
+charged even after a stream ends. The local ceiling adds source allowances
+and retained proposal bytes to the derived maintenance ceiling; an external
+reservation quotes live work, not that full ceiling. The Graph journal
+has its own retained limit and integrity proof. Fixed probes, storage
+protobuf decode transients, Graph staging outside the captured proposal,
+and Tarp engine or physical capacity are not covered by this accounting.
 
 The Graph input admits encoded key work, verified postimage DATA and
 overlapping retained decoded Vertex fields before projection. Foreground
