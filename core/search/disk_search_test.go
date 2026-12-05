@@ -308,7 +308,7 @@ func TestDiskSearchPositionWorkspaceFollowsAuthorizedCandidateAndExistingLimit(t
 		}
 		var positionQuotes []uint64
 		for _, quote := range reservations {
-			if quote > 8*occurrences {
+			if quote > 32*occurrences {
 				positionQuotes = append(positionQuotes, quote)
 			}
 		}
@@ -450,4 +450,54 @@ func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
 		t.Fatalf("pressure masked malformed posting width: %v, %v", res, err)
 	}
 
+}
+
+func TestDiskSearchProximityWorkspaceAccountsHeldPositionsAndPriorField(t *testing.T) {
+	const instance = uint64(1) << 32
+	var terms []*diskQueryTerm
+	for term, offset := range []uint64{0, 1} {
+		posting := diskPosting{id: 1}
+		posting.positions[FieldDefault] = 3
+		posting.inline[FieldDefault] = packPositions([]uint64{offset, instance + offset, 2*instance + offset})
+		posting.positions[FieldValue] = 2
+		posting.inline[FieldValue] = packPositions([]uint64{offset, instance + offset})
+		terms = append(terms, &diskQueryTerm{token: Token{Class: ClassWord, Term: fmt.Sprint(term)}, posting: posting})
+	}
+	run := func(reserve func(uint64) error) (float64, int64, error) {
+		query := &diskQuery{
+			cursorBytes: 400, work: newWorkTracker(t.Context(), Budget{MaxPositionVisits: 20}),
+			reserveWorkspace: reserve,
+		}
+		score, err := query.proximity(terms, 1)
+		return score, query.work.stats.PositionVisits, err
+	}
+	score, visits, err := run(nil)
+	if err != nil || score != 1 || visits != 10 {
+		t.Fatalf("unmetered proximity = %v, %v, %v", score, visits, err)
+	}
+
+	// First decode both position lists. Next quote the position view plus
+	// each new scratch backing while the old backing is still owned.
+	// The second field still owns 96 bytes of reusable scoring scratch.
+	wantQuotes := []uint64{656, 752, 848, 500, 508, 520, 544, 552, 600, 592, 752, 816, 880}
+	var quotes []uint64
+	gotScore, gotVisits, err := run(func(bytes uint64) error {
+		quotes = append(quotes, bytes)
+		return nil
+	})
+	if err != nil || gotScore != score || gotVisits != visits || !slices.Equal(quotes, wantQuotes) {
+		t.Fatalf("metered proximity = %v / %v / %v, quotes %v; want %v", gotScore, gotVisits, err, quotes, wantQuotes)
+	}
+	refusal := errors.New("shared scoring scratch is busy")
+	quotes = quotes[:0]
+	gotScore, gotVisits, err = run(func(bytes uint64) error {
+		quotes = append(quotes, bytes)
+		if len(quotes) == 4 {
+			return refusal
+		}
+		return nil
+	})
+	if gotScore != 0 || gotVisits != 6 || !errors.Is(err, refusal) || !slices.Equal(quotes, wantQuotes[:4]) {
+		t.Fatalf("scoring refusal returned partial state: %v / %v / %v, quotes %v", gotScore, gotVisits, err, quotes)
+	}
 }

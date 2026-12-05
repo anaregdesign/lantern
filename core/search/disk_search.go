@@ -615,7 +615,7 @@ func (q *diskQuery) phraseMatches(terms []*diskQueryTerm, id uint64) (bool, erro
 		if !allPresent {
 			continue
 		}
-		positions, err := q.positionsFor(terms, id, int(field))
+		positions, _, err := q.positionsFor(terms, id, int(field), 0)
 		if err != nil {
 			return false, err
 		}
@@ -630,11 +630,17 @@ func (q *diskQuery) proximity(terms []*diskQueryTerm, id uint64) (float64, error
 	var best float64
 	var scratch executorScratch
 	for field := range numDocumentFields {
-		positions, err := q.positionsFor(terms, id, int(field))
+		positions, held, err := q.positionsFor(terms, id, int(field), scratch.proximityBytes())
 		if err != nil {
 			return 0, err
 		}
-		bonus, err := scratch.proximityBonus(positions, q.work)
+		var reserve func(uint64) error
+		if q.reserveWorkspace != nil {
+			reserve = func(bytes uint64) error {
+				return q.admitWorkspace(held + min(bytes, math.MaxUint64-held))
+			}
+		}
+		bonus, err := scratch.proximityBonusWithWorkspace(positions, q.work, reserve)
 		if err != nil {
 			return 0, err
 		}
@@ -643,27 +649,28 @@ func (q *diskQuery) proximity(terms []*diskQueryTerm, id uint64) (float64, error
 	return best, nil
 }
 
-func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int) ([][]uint64, error) {
+func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int, scratchBytes uint64) ([][]uint64, uint64, error) {
 	var out [][]uint64
 	var cache map[*diskQueryTerm][]uint64
-	var retained uint64
+	var held, retained uint64
 	for _, term := range terms {
 		if term.posting.id != id || term.posting.positions[field] == 0 {
 			continue
 		}
 		count := term.posting.positions[field]
 		if count > uint64(q.work.budget.MaxPositionVisits) {
-			return nil, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
+			return nil, 0, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
 		}
 		if err := q.work.visit(WorkPositionVisits, int64(count)); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if out == nil {
 			if q.reserveWorkspace != nil {
 				// The result slice and term map coexist for the field.
-				retained = 128 * uint64(len(terms))
+				held = 24 * uint64(len(terms))
+				retained = scratchBytes + 128*uint64(len(terms))
 				if err := q.admitWorkspace(retained); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			out = make([][]uint64, 0, len(terms))
@@ -685,23 +692,28 @@ func (q *diskQuery) positionsFor(terms []*diskQueryTerm, id uint64, field int) (
 				// Four uint64 widths cover capacity rounding and
 				// simultaneous old/new Go backing arrays during growth.
 				if scratch > math.MaxUint64-retained || count > (math.MaxUint64-retained-scratch)/32 {
-					return nil, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
+					return nil, 0, &BudgetExceededError{Kind: WorkPositionVisits, Limit: q.work.budget.MaxPositionVisits}
 				}
 				retained += 32 * count
 				if err := q.admitWorkspace(retained + scratch); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			var err error
 			positions, err = q.readPositions(term.token, id, field, count, term.posting.inline[field])
 			if err != nil {
-				return nil, err
+				return nil, 0, err
+			}
+			if q.reserveWorkspace != nil {
+				// Only this term's decoded backing is newly owned. The
+				// map and decoder temporaries end with the field read.
+				held += 8 * uint64(cap(positions))
 			}
 			cache[term] = positions
 		}
 		out = append(out, positions)
 	}
-	return out, nil
+	return out, held, nil
 }
 
 func (q *diskQuery) readPositions(token Token, id uint64, field int, count uint64, inline []byte) ([]uint64, error) {
