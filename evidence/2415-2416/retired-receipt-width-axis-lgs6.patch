@@ -1,0 +1,237 @@
+diff --git a/server/internal/dataruntime/tarp_receipt_test.go b/server/internal/dataruntime/tarp_receipt_test.go
+--- a/server/internal/dataruntime/tarp_receipt_test.go
++++ b/server/internal/dataruntime/tarp_receipt_test.go
+@@ -21,6 +21,7 @@
+ 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+ 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+ 	"github.com/anaregdesign/lantern/server/internal/keyspace"
++	"github.com/anaregdesign/lantern/server/internal/requestbudget"
+ 	"github.com/anaregdesign/tarp"
+ 	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+@@ -1445,6 +1446,225 @@
+ 			t.Logf("active=%d retired=0 result_bytes=%d charged=%d max_bytes=%d page=%d max_page_proto_bytes=%d graph=%dV/%dE/%dS origin=1(seq=%d) relay=%d(%dB) clock_store_entries=0 clock_store_bytes=0",
+ 				frames, resultBytes, logicalBytes, cfg.Receipt.MaxBytes, pageSize, maxPageBytes,
+ 				footer.GetVertexCount(), footer.GetEdgeCount(), sources, seq, cfg.Log.Capacity, relayBytes)
++			t.Run("retired", func(t *testing.T) {
++				checkTarpRetiredReceiptWidth(t, rt, cfg, resultBytes, logicalBytes)
++			})
+ 		})
+ 	}
+ }
++
++func checkTarpRetiredReceiptWidth(t *testing.T, source *ServingRuntime, cfg ReceiptDatabaseConfig, wantPayload, wantCharge uint64) {
++	t.Helper()
++	ctx, dir := t.Context(), t.TempDir()
++	var original mutationreceipt.Snapshot
++	if err := source.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++		table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, cfg.Receipt)
++		if err != nil {
++			return err
++		}
++		original, _, err = table.capture(ctx)
++		return err
++	}); err != nil {
++		t.Fatal(err)
++	}
++	oldPolicy := cfg.Receipt
++	oldPolicy.ClockHighWater = original.ClockHighWater()
++	retired, err := mutationreceipt.RetiredCatalogSnapshotFromActive(oldPolicy, original)
++	if err != nil || len(retired.Epochs) != 1 {
++		t.Fatalf("convert admitted native Originals to retired evidence: %+v / %v", retired, err)
++	}
++
++	cfg.Path, cfg.Now = dir, original.ClockHighWater()
++	cfg.Receipt.Epoch = mutationreceipt.Epoch{0x88}
++	cfg.Receipt.ClockHighWater = cfg.Now
++	store, err := mutationreceipt.New(cfg.Receipt)
++	if err != nil {
++		t.Fatal(err)
++	}
++	active, err := store.Snapshot()
++	if err != nil {
++		t.Fatal(err)
++	}
++	image := ReceiptWholeStateCapture{Receipts: active, Retired: retired, Policy: cfg.Receipt}
++	codec := &receiptBaselineTestCodec{raw: []byte("retired-width live"), build: func() (*ReceiptBaselineCandidate, error) {
++		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
++		if err := cfg.ConfigureGraph(graph); err != nil {
++			return nil, err
++		}
++		return &ReceiptBaselineCandidate{
++			Graph: graph, Receipts: store, Retired: image.Retired, Policy: cfg.Receipt,
++			CutoffHLC: hlc.Timestamp{WallNs: cfg.Now.UnixNano(), NodeID: cfg.NodeID},
++		}, nil
++	}}
++	cfg.BaselineCodec = codec
++	rt, exec := openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, true, true)
++	if err := exec.InstallReceiptBaseline(ctx, image); err != nil {
++		t.Fatalf("install live retired baseline: %v", err)
++	}
++	if err := rt.Close(); err != nil {
++		t.Fatal(err)
++	}
++	rt, exec = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
++
++	first := original.Receipts[0]
++	id := first.ID
++	get := func() *pb.ReceiptStatus {
++		t.Helper()
++		resp, err := exec.Public().GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: id[:]})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return resp.GetStatus()
++	}
++	wantStatus, err := receiptStatusProto(id, mutationreceipt.Observation{Status: mutationreceipt.Confirmed, Receipt: first})
++	if err != nil || !proto.Equal(get(), wantStatus) {
++		t.Fatalf("retired status did not preserve admitted Original: %v / %v", get(), err)
++	}
++
++	var reservations int
++	reserved := requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
++		reservations++
++		return connect.NewError(connect.CodeResourceExhausted, errors.New("test byte budget has no credit"))
++	})
++	response, err := exec.Public().GetReceiptStatuses(reserved, &pb.GetReceiptStatusesRequest{
++		OperationIds: slices.Repeat([][]byte{id[:]}, MaxReceiptStatusBatchSize),
++	})
++	if err != nil || len(response.GetStatuses()) != MaxReceiptStatusBatchSize || reservations != 0 ||
++		!proto.Equal(response.GetStatuses()[MaxReceiptStatusBatchSize-1], wantStatus) {
++		t.Fatalf("status budget probe changed: replies=%d reservations=%d err=%v", len(response.GetStatuses()), reservations, err)
++	}
++	pageBytes := proto.Size(response)
++	response = nil
++
++	export := func(wantRows int) (uint64, uint64) {
++		t.Helper()
++		var index int
++		var payload, charged uint64
++		var policies int
++		var footer *pb.SnapshotFooter
++		if err := rt.Replication().Snapshot(ctx, &pb.SnapshotRequest{
++			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
++			MaxFrameBytes: 4096,
++		}, receiptWidthSender(func(frame *pb.SnapshotResponse) error {
++			if header := frame.GetHeader(); header != nil {
++				policies = len(header.GetReceiptMetadata().GetRetiredPolicies())
++			}
++			if row := frame.GetReceipt(); row != nil {
++				got, err := receiptFromSnapshotRow(row)
++				if err != nil || index >= wantRows || !sameReceiptWALDecision(got, original.Receipts[index]) {
++					t.Fatalf("retired Original at index %d changed: %v / %v", index, got, err)
++				}
++				index++
++				payload += uint64(len(got.Result))
++				charged += got.LogicalBytes()
++			}
++			if end := frame.GetFooter(); end != nil {
++				footer = end
++			}
++			return nil
++		})); err != nil {
++			t.Fatal(err)
++		}
++		wantPolicies := 0
++		if wantRows != 0 {
++			wantPolicies = 1
++		}
++		if index != wantRows || policies != wantPolicies || footer.GetRetiredReceiptCount() != uint64(wantRows) ||
++			footer.GetActiveReceiptCount() != 0 || footer.GetVertexCount() != 0 || footer.GetEdgeCount() != 0 ||
++			footer.GetOriginCount() != 0 || footer.GetRetiredEpochCount() != uint64(wantPolicies) {
++			t.Fatalf("retired stream shape rows=%d/epochs=%d: %v", index, policies, footer)
++		}
++		return payload, charged
++	}
++	assertNoMirrors := func() {
++		t.Helper()
++		stats := rt.receipt.store.Stats()
++		if stats.Entries != 0 || stats.Bytes != 0 || rt.receipt.retired != nil ||
++			rt.GraphStore().StorageObservation().GraphReadViews != 0 {
++			t.Fatalf("retained ledger, mirror or pin at steady state: %+v / %p", stats, rt.receipt.retired)
++		}
++	}
++	assertNoMirrors()
++	payload, charged := export(len(original.Receipts))
++	if payload != wantPayload || charged != wantCharge || charged > cfg.Receipt.MaxBytes {
++		t.Fatalf("retired bytes payload/charged %d/%d; expected %d/%d under %d",
++			payload, charged, wantPayload, wantCharge, cfg.Receipt.MaxBytes)
++	}
++	oldView, err := rt.GraphStore().Read()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer oldView.Close()
++	readPhysical := func(view *graphstore.ReadView) (mutationreceipt.Receipt, error) {
++		key := append(tarpServiceKey(view.Generation, tarpRetiredRow), oldPolicy.Epoch[:]...)
++		raw, err := view.Snapshot.Get(append(key, id[:]...))
++		if err != nil {
++			return mutationreceipt.Receipt{}, err
++		}
++		return decodeTarpReceipt(raw, id[:])
++	}
++	deadline := original.Receipts[len(original.Receipts)-1].DeadlineMillis
++	if err := exec.withCommittedView(func() error {
++		_, err := rt.tarp.observeReceiptStatuses(ctx, rt.receipt, []mutationreceipt.ID{id}, time.UnixMilli(deadline))
++		return err
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if expired := get(); expired.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE || expired.GetReceipt() != nil {
++		t.Fatalf("expired retired Original is still disclosed: %v", expired)
++	}
++	export(0)
++	if err := exec.pruneReceiptMaintenanceTurn(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++		row, err := readPhysical(view)
++		if err != nil || !sameReceiptWALDecision(row, first) {
++			t.Fatalf("active maintenance changed immutable retired row: %+v / %v", row, err)
++		}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	if _, _, err := store.ObserveMany(nil, time.UnixMilli(deadline)); err != nil {
++		t.Fatal(err)
++	}
++	image.Receipts, err = store.Snapshot()
++	if err != nil {
++		t.Fatal(err)
++	}
++	image.Retired = mutationreceipt.RetiredCatalogSnapshot{
++		Version: 1, ClockHighWaterMillis: image.Receipts.ClockHighWaterMillis,
++	}
++	codec.raw = []byte("retired-width expired")
++	if err := exec.InstallReceiptBaseline(ctx, image); err != nil {
++		t.Fatalf("select compacted retired baseline: %v", err)
++	}
++	if row, err := readPhysical(oldView); err != nil || !sameReceiptWALDecision(row, first) {
++		t.Fatalf("baseline selection invalidated old pin: %+v / %v", row, err)
++	}
++	if err := errors.Join(oldView.Close(), rt.Close()); err != nil {
++		t.Fatal(err)
++	}
++	rt, exec = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, cfg, false, true)
++	export(0)
++	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
++		if _, err := readPhysical(view); !errors.Is(err, tarp.ErrNotFound) {
++			t.Fatalf("expired retired Original remains in newly selected generation: %v", err)
++		}
++		cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
++		if err != nil || cut.retiredCount != 0 {
++			t.Fatalf("expired retired rows or epoch policies remain selected: %+v / %v", cut, err)
++		}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if expired := get(); expired.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE || expired.GetReceipt() != nil {
++		t.Fatalf("retired expiry semantics changed after reopen: %v", expired)
++	}
++	assertNoMirrors()
++	t.Logf("active=0 retired=%d epochs=1 result_bytes=%d charged=%d max_bytes=%d status_items=%d proto_bytes=%d byte_reservations=%d expired=hidden_then_removed_on_baseline_reopen",
++		len(original.Receipts), payload, charged, cfg.Receipt.MaxBytes, MaxReceiptStatusBatchSize, pageBytes, reservations)
++}

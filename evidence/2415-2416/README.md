@@ -73,7 +73,15 @@ The certified namespaced Receipt profile holds 64 active Originals and a fixed G
 Use the same exact source in its own clean checkout with `search-matching-set-lgs6.patch`.
 
 ```sh
-go test -p=1 -race -count=3 -shuffle=on ./server/internal/dataruntime -run '^TestTarpSearchMatchingSetGrowthKeepsCertifiedBoundedPages$' -v
+go test -p=1 -race -count=3 -shuffle=on ./server/internal/dataruntime -run '^TestTarpDiskSearchMatchingSetAcrossSelectedCut$' -v
 ```
 
 The GraphOnly namespaced corpus keeps 128 documents, 12 analyzed terms, 768 postings, one admitted search and fixed page, session and storage budgets. A selected native Snapshot changes the matching set from 8 to 120 with the initial hot rows unchanged. The query moves from 96 posting visits to a typed ResourceExhausted at visit 129 under a 128-visit limit, without a partial response. The old Graph pin and full-Vertex cursor preserve exact results. A complementary query succeeds after refusal and all Graph pins and disk-reader ownership are released. This case changes per-term document frequency while holding corpus and index size fixed. It exercises the native in-process Snapshot path.
+
+## LGS6 and retired Receipt Original result width
+
+Apply `receipt-width-axis-lgs6.patch` first and then `retired-receipt-width-axis-lgs6.patch` to the same exact source. Reuse the active Receipt test command above. The incremental patch adds the retired subcases.
+
+The native selected retired baseline uses Originals from the active fixture and holds zero active receipts, 64 retired receipts in one epoch, and an empty selected Graph and Origin set. It preserves 64 and 256 result bytes and the fixed-cap logical charges across Full reopen, status, and the Snapshot producer. The persisted deadline makes the status NO_LONGER_PROVABLE, omits expired evidence from Snapshot, and a subsequent baseline removes the physical rows and epoch from the newly selected generation. An old pin keeps its exact copy. The input baseline uses the paired test codec.
+
+The negative status-budget fixture finds that a handler call at the 10,000-item ceiling produces 1,740,000 or 1,770,000 protobuf bytes without invoking the existing work-byte reservation hook. Preserve this exact checkpoint when reproducing the gap. The transport has independent output admission, and the functional worklist still requires admission before status materialization.
