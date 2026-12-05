@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -282,6 +283,135 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	}
 	if counts, plan, err := rows.CompareGraphVertexReplacementWithSourceAppends(ctx, GenerationRows{}, GenerationRows{}, at); counts != nil || plan != nil || err != nil {
 		t.Fatalf("missing combined cut = %v/%v/%v", counts, plan, err)
+	}
+}
+
+func TestCompareGraphVertexReplacementAdmitsPairsBeforeDATA(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family byte
+		active bool
+		width  string
+	}{
+		{"active header", rowcodec.VertexMetadataFamily, true, "invalid Vertex header size"},
+		{"hidden header", rowcodec.VertexMetadataFamily, false, "invalid Vertex header size"},
+		{"active attachment", rowcodec.VertexFamily, true, "indexed Vertex attachment size"},
+		{"hidden attachment", rowcodec.VertexFamily, false, "indexed Vertex attachment size"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, rows := openGraphSealTestStore(t)
+			const key = "wide\x00Vertex"
+			at := time.Unix(10, 0).UTC()
+			before := Vertex[string]{Value: strings.Repeat("old\x00", 256<<10), Expiration: at.Add(time.Minute)}
+			after := Vertex[string]{Value: strings.Repeat("new\x00", 256<<10), Expiration: at.Add(time.Hour)}
+			writeActive := func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				return rows.PutVertex(w, gen, key, before)
+			}
+			if err := db.UpdateRows(ctx, writeActive); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			malformed := []byte(strings.Repeat("wrong indexed width ", 4096) + tc.name)
+			writeMalformed := func(gen uint64, w Writer) error {
+				physical, err := rows.vertexKey(gen, tc.family, key)
+				if err == nil {
+					w.Put(physical, malformed)
+				}
+				return err
+			}
+			if tc.active {
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+					return writeMalformed(gen, w)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeHidden := func(gen uint64, w Writer) error {
+				return rows.PutVertex(w, gen, key, after)
+			}
+			begin := func() *Generation {
+				t.Helper()
+				g, err := db.BeginGeneration()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(g.Abort)
+				if err := g.Apply(writeHidden); err != nil {
+					t.Fatal(err)
+				}
+				return g
+			}
+			target := begin()
+			if !tc.active {
+				if err := target.Apply(writeMalformed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			compare := func() (plan *GraphVertexReplacement[string], err error) {
+				err = target.InspectBase(ctx, func(active *ReadView, staged GenerationRows) error {
+					var err error
+					plan, err = rows.CompareGraphVertexReplacementShape(ctx, active.Rows(), staged, at)
+					return err
+				})
+				return plan, err
+			}
+			revision := db.CommittedRevision()
+			restore := corruptDATAValue(t, db.Directory(), malformed)
+			plan, refused := compare()
+			restore()
+			if plan != nil || !errors.Is(refused, ErrInvalidRow) || !strings.Contains(refused.Error(), tc.width) {
+				t.Fatalf("malformed pair reached DATA: plan=%v err=%v", plan, refused)
+			}
+			if db.CommittedRevision() != revision {
+				t.Fatal("refused proof changed the selected revision")
+			}
+			if tc.active {
+				target.Abort()
+				if err := db.UpdateRows(ctx, writeActive); err != nil {
+					t.Fatal(err)
+				}
+				target = begin()
+			} else if err := target.Apply(writeHidden); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.active && tc.family == rowcodec.VertexFamily {
+				if err := target.Apply(func(gen uint64, w Writer) error {
+					physical, err := rows.vertexKey(gen, tc.family, key)
+					if err == nil {
+						wrong := append(rowcodec.AppendMetadata(nil, after.Expiration, after.HLC), after.Value...)
+						wrong[len(wrong)-1] ^= 1
+						w.Put(physical, wrong)
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				plan, err := compare()
+				if plan != nil || !errors.Is(err, ErrInvalidRow) || !strings.Contains(err.Error(), "Vertex attachment differs from its header") {
+					t.Fatalf("admitted-width pair skipped DATA verification: plan=%v err=%v", plan, err)
+				}
+				if err := target.Apply(writeHidden); err != nil {
+					t.Fatal(err)
+				}
+			}
+			plan, err = compare()
+			if err != nil || plan == nil || plan.ChangesVertexMembership() {
+				t.Fatalf("corrected proof = %v/%v", plan, err)
+			}
+			changes := slices.Collect(plan.ExpirationChanges())
+			if len(changes) != 1 || changes[0].Key != key || !changes[0].Before.Equal(before.Expiration) ||
+				!changes[0].After.Equal(after.Expiration) {
+				t.Fatalf("corrected proof did not retain the exact deadline edit: %v", changes)
+			}
+			if got, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); err != nil || !found || got != before {
+				t.Fatalf("old pin lost its Vertex: found=%t err=%v", found, err)
+			}
+		})
 	}
 }
 

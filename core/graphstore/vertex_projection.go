@@ -247,20 +247,22 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 			yield(zero, err)
 			return
 		}
-		options := scanOptions(reverse)
-		headers := snap.ScanRange(ctx, metadata.lower, metadata.upper, options...)
-		attachments := snap.ScanRange(ctx, vertices.lower, vertices.upper, options...)
-		if charge != nil {
-			headers = projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
-			attachments = func(yield func(tarp.Entry, error) bool) {
-				for key, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
-					if !yield(tarp.Entry{Key: key}, err) || err != nil {
-						return
-					}
+		headers := projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
+		attachments := func(yield func(tarp.Entry, error) bool) {
+			for key, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
+				if !yield(tarp.Entry{Key: key}, err) || err != nil {
+					return
 				}
 			}
 		}
-		next, stop := iter.Pull2(r.filterVertexRecords(headers, includes))
+		// Selective recovery does not require paired rows for excluded keys,
+		// but its scan still verifies their physical DATA.
+		if includes != nil {
+			options := scanOptions(reverse)
+			headers = r.filterVertexRecords(snap.ScanRange(ctx, metadata.lower, metadata.upper, options...), includes)
+			attachments = snap.ScanRange(ctx, vertices.lower, vertices.upper, options...)
+		}
+		next, stop := iter.Pull2(headers)
 		defer stop()
 		for row, err := range attachments {
 			if err != nil {
@@ -294,6 +296,8 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 					yield(zero, err)
 					return
 				}
+			}
+			if includes == nil {
 				row.Value, err = readAdmittedVertexAttachment(ctx, snap, row.Key, header.PayloadBytes)
 				if err != nil {
 					yield(zero, err)
@@ -319,9 +323,8 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 	}
 }
 
-// A charged range validates the actual DATA record just like an uncharged
-// range. Reject an indexed width beyond the header's exact admitted width
-// before allocating the raw record.
+// Reject any indexed width that differs from the header's exact admitted
+// width before allocating and verifying the raw DATA record.
 func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key []byte, payloadBytes uint64) ([]byte, error) {
 	value, err := snap.GetDataWithAdmission(ctx, key, func(bytes int64) error {
 		if bytes < rowcodec.MetadataSize || uint64(bytes-rowcodec.MetadataSize) != payloadBytes {
@@ -336,9 +339,6 @@ func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key 
 }
 
 func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], includes func(K) bool) iter.Seq2[tarp.Entry, error] {
-	if includes == nil {
-		return entries
-	}
 	return func(yield func(tarp.Entry, error) bool) {
 		for row, err := range entries {
 			if err != nil {
