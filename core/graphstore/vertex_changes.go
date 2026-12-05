@@ -33,6 +33,10 @@ type VertexWriteTracker[K comparable, V any] struct {
 	err      error
 }
 
+func (w *VertexWriteTracker[K, V]) underlyingGraphWriter() Writer {
+	return w.Writer
+}
+
 func (w *VertexWriteTracker[K, V]) Put(key, value []byte) {
 	w.observe(key, value)
 	w.Writer.Put(key, value)

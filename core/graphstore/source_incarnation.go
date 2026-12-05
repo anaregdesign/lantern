@@ -190,6 +190,18 @@ type activeSourceWriter interface {
 	sourceWriteCut() (*DB, *tarp.Snapshot, uint64)
 }
 
+// unwrapGraphWriter locates storage ownership through observation adapters.
+// Actual row edits still use the outer writer.
+func unwrapGraphWriter(writer Writer) Writer {
+	for {
+		adapter, ok := writer.(interface{ underlyingGraphWriter() Writer })
+		if !ok {
+			return writer
+		}
+		writer = adapter.underlyingGraphWriter()
+	}
+}
+
 func (b *boundedUpdate) sourceWriteCut() (*DB, *tarp.Snapshot, uint64) {
 	return b.db, b.snapshot, b.generation
 }
@@ -202,14 +214,15 @@ func (p *rowUpdate) sourceWriteCut() (*DB, *tarp.Snapshot, uint64) {
 // selected header as StageEdgeSources. A hidden generation builds each Edge
 // in its own fixed initial incarnation.
 func (r *Rows[K, V]) activeSourceRevision(ctx context.Context, writer Writer, generation uint64, key EdgeKey[K]) (EdgeSourceSelection, uint64, error) {
-	owner, ok := writer.(activeSourceWriter)
+	bound := unwrapGraphWriter(writer)
+	owner, ok := bound.(activeSourceWriter)
 	if !ok {
 		pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
 		if err != nil {
 			return EdgeSourceSelection{}, 0, err
 		}
 		selected := EdgeSourceSelection{pair: pair}
-		if hidden, ok := writer.(interface{ sourceGeneration() uint64 }); ok {
+		if hidden, ok := bound.(interface{ sourceGeneration() uint64 }); ok {
 			if hidden.sourceGeneration() != generation {
 				return EdgeSourceSelection{}, 0, ErrGenerationChanged
 			}
@@ -321,7 +334,7 @@ func scopedSourceTuple(pair rowcodec.EdgeTuple, incarnation uint64, id SourceID)
 // must still describe the same database, generation, Edge and Source revision.
 // A nil after removes the Edge header after the caller stages Source removal.
 func (r *Rows[K, V]) StageEdgeSources(ctx context.Context, writer Writer, key EdgeKey[K], expected *EdgeSourceSelection, after *Edge, edit func(*EdgeSourceEdits) error) error {
-	owner, ok := writer.(activeSourceWriter)
+	owner, ok := unwrapGraphWriter(writer).(activeSourceWriter)
 	if !ok {
 		return fmt.Errorf("%w: Source changes require an active graph writer", ErrInvalidRow)
 	}

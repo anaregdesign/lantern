@@ -233,7 +233,7 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 			return false, err
 		}
 	}
-	writer, ok := b.(sourceRetirementWriter)
+	writer, ok := unwrapGraphWriter(b).(sourceRetirementWriter)
 	if !ok {
 		return false, fmt.Errorf("%w: Source retirement requires its selected writer", ErrInvalidManifest)
 	}
@@ -259,7 +259,7 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	if err := writer.stageSourceRetirementGeneration(gen); err != nil {
 		return false, err
 	}
-	writer.Put(key, value)
+	b.Put(key, value)
 	return true, nil
 }
 
