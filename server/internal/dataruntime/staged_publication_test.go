@@ -1224,7 +1224,7 @@ func TestNativeReceiptGraphHandoffFailurePreservesCommittedOutcome(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer stream.Close()
+		t.Cleanup(func() { _ = stream.Close() })
 		request := &pb.PutVerticesRequest{
 			Vertices:       []*pb.Vertex{{Key: "new", Value: &pb.Vertex_String_{String_: "original"}}},
 			IfAbsent:       true,

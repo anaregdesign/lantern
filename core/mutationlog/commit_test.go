@@ -614,12 +614,12 @@ func TestCommitPreservesDirectCommittedWALInterruption(t *testing.T) {
 			wal := &scriptedWAL{fail: tc.wal}
 			wal.onWrite = func(entry Entry) { wal.entries = append(wal.entries, entry) }
 			log := New(Options{Capacity: 4, WAL: wal})
-			defer log.Close()
+			t.Cleanup(func() { _ = log.Close() })
 			stream, err := log.SubscribeStream(1, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer stream.Close()
+			t.Cleanup(func() { _ = stream.Close() })
 			released := false
 			_, err = log.CommitPrepared("original", ts(1), func(w WAL, entry Entry, _ RetentionPlanner) (MutationOp, error) {
 				return nil, w.Write(entry)
@@ -653,7 +653,7 @@ func TestCommitPreservesDirectCommittedWALInterruption(t *testing.T) {
 	}
 	t.Run("legacy append also fences an explicitly committed result", func(t *testing.T) {
 		log := New(Options{WAL: &scriptedWAL{fail: proven}})
-		defer log.Close()
+		t.Cleanup(func() { _ = log.Close() })
 		if _, err := log.Append("original", ts(1)); err != proven {
 			t.Fatalf("first Append changed the direct proof: %v", err)
 		}
