@@ -175,7 +175,8 @@ type expansionCandidate struct {
 	id      uint32
 	term    string
 	kind    expansionKind
-	quality int // prefix rune-extension length or Levenshtein distance
+	owned   bool // the disk expansion heap can own a decoded term string
+	quality int  // prefix rune-extension length or Levenshtein distance
 }
 
 // betterExpansion defines the history-independent expansion order after the

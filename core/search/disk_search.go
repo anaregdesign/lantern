@@ -49,9 +49,10 @@ func (idx *DiskIndex) SearchPrefixAtWithChanges(ctx context.Context, query, keyP
 	return idx.SearchPrefixAtWithWorkspace(ctx, query, keyPrefix, k, accept, opts, phrase, budget, now, changes, nil)
 }
 
-// SearchPrefixAtWithWorkspace lends a temporary workspace for retained
-// overlays, posting cursor blocks and authorized candidate position lists and retained rank results.
-// The caller releases the high-water reservation after ranking returns.
+// SearchPrefixAtWithWorkspace lends one temporary workspace for analysis,
+// planning, overlays, posting cursors, authorized positions and retained ranks.
+// The callback receives the live total needed at each allocation; the caller
+// owns the high-water reservation and releases or settles it after ranking.
 func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, keyPrefix string, k int, accept func(string) bool, opts MatchOptions, phrase bool, budget Budget, now time.Time, changes iter.Seq2[DiskDocument, error], reserveWorkspace func(uint64) error) ([]Result[string], Stats, error) {
 	if now.Before(idx.footer.Source.Watermark) {
 		return nil, Stats{}, ErrIndexIncomplete
@@ -74,12 +75,21 @@ func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, ke
 	case <-ctx.Done():
 		return nil, work.stats, ctx.Err()
 	}
+	q := diskQuery{
+		index: idx, work: work, reserveWorkspace: reserveWorkspace,
+		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, keyPrefix: keyPrefix,
+	}
 	started := time.Now()
-	tokens := idx.config.analyzeQuery(query)
+	tokens, tokenBacking, err := q.analyzeQuery(query)
+	if err != nil {
+		return nil, work.stats, err
+	}
 	if err := work.visit(WorkQueryTokens, int64(len(tokens))); err != nil {
 		return nil, work.stats, err
 	}
-	if phrase {
+	if tokenBacking != 0 {
+		tokens = diskWorkspaceQueryTerms(tokens, opts, phrase)
+	} else if phrase {
 		tokens = diskPhraseTokens(tokens)
 	} else {
 		tokens = queryTermsForMatchOptions(distinctQueryTerms(tokens), opts)
@@ -100,16 +110,20 @@ func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, ke
 		return nil, work.stats, err
 	}
 	defer snap.Close()
-	q := &diskQuery{
-		index: idx, snap: snap, work: work, terms: make(map[Token]*diskQueryTerm), reserveWorkspace: reserveWorkspace,
-		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, keyPrefix: keyPrefix,
-	}
+	q.snap = snap
 	value, err := q.required(diskKey(idx.base, diskFooterRow))
 	if err != nil {
 		return nil, work.stats, err
 	}
 	if !bytes.Equal(value, idx.seal) {
 		return nil, work.stats, diskInvalid("commit footer changed")
+	}
+	if tokenBacking != 0 {
+		// The caller's change stream can admit its checkpoint before it
+		// yields any rows. Publish what survived analysis, not its peak.
+		if err := q.admitWorkspace(0); err != nil {
+			return nil, work.stats, err
+		}
 	}
 	if err := q.applyChanges(changes); err != nil {
 		return nil, work.stats, err
@@ -122,6 +136,7 @@ func (idx *DiskIndex) SearchPrefixAtWithWorkspace(ctx context.Context, query, ke
 	}
 	started = time.Now()
 	plan, err := q.plan(tokens, opts, phrase)
+	q.planningBytes -= tokenBacking // term cache keys still borrow the analysis text
 	work.stats.ExpansionDuration = time.Since(started)
 	if err != nil || plan.impossible {
 		return nil, work.stats, err
@@ -181,6 +196,7 @@ type diskQuery struct {
 	cursorKeyBytes   uint64
 	rankBackingBytes uint64
 	rankKeyBytes     uint64
+	planningBytes    uint64
 	now              time.Time
 	stats            [numTokenClasses][numDocumentFields]diskFieldStats
 	capacity         diskCapacity
@@ -206,7 +222,7 @@ func (q *diskQuery) admitWorkspace(extra uint64) error {
 	if len(q.overlay.addedKeys) != 0 {
 		overlay += 512 + 64*uint64(len(q.overlay.addedKeys))
 	}
-	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes
+	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.planningBytes
 	if extra > math.MaxUint64-owned {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: q.work.budget.MaxDiskReadBytes}
 	}
@@ -240,6 +256,7 @@ type diskQueryTerm struct {
 	meta    diskTermValue
 	liveDF  [numDocumentFields]int
 	posting diskPosting
+	planned bool
 }
 
 type diskPostingCursor struct {

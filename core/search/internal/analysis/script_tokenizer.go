@@ -52,12 +52,24 @@ func (t ScriptAwareTokenizer) Tokenize(text string) []Token {
 // true when more output exists, allowing callers to reject a large document
 // without retaining its complete token stream.
 func (t ScriptAwareTokenizer) TokenizeBounded(text string, maxTokens int) ([]Token, bool) {
+	var tokens []Token
+	if !t.visitTokens([]rune(text), func(term []rune, class TokenClass) bool {
+		if maxTokens > 0 && len(tokens) == maxTokens {
+			return false
+		}
+		tokens = append(tokens, Token{Term: string(term), Class: class})
+		return true
+	}) {
+		return nil, true
+	}
+	return tokens, false
+}
+
+func (t ScriptAwareTokenizer) visitTokens(runes []rune, yield func([]rune, TokenClass) bool) bool {
 	n := t.N
 	if n < 2 {
 		n = 2
 	}
-	runes := []rune(text)
-	var tokens []Token
 	for i := 0; i < len(runes); {
 		switch r := runes[i]; {
 		case IsUnboundedScript(r):
@@ -65,10 +77,8 @@ func (t ScriptAwareTokenizer) TokenizeBounded(text string, maxTokens int) ([]Tok
 			for j < len(runes) && (IsUnboundedScript(runes[j]) || unicode.IsMark(runes[j])) {
 				j++
 			}
-			var exceeded bool
-			tokens, exceeded = appendRunGramsBounded(tokens, runes[i:j], n, ClassWord, maxTokens)
-			if exceeded {
-				return nil, true
+			if !visitRunGrams(runes[i:j], n, ClassWord, yield) {
+				return false
 			}
 			i = j
 		case isWordRune(r):
@@ -77,33 +87,29 @@ func (t ScriptAwareTokenizer) TokenizeBounded(text string, maxTokens int) ([]Tok
 				j++
 			}
 			word := runes[i:j]
-			tokens = append(tokens, Token{Term: string(word), Class: ClassWord})
-			if maxTokens > 0 && len(tokens) > maxTokens {
-				return nil, true
+			if !yield(word, ClassWord) {
+				return false
 			}
 			if len(word) > n {
 				// Document analysis omits a redundant exact-width gram. The
 				// production QueryAnalyzer adds it only to queries, where it
 				// closes the short-infix discontinuity without growing postings.
-				var exceeded bool
-				tokens, exceeded = appendRunGramsBounded(tokens, word, n, ClassGram, maxTokens)
-				if exceeded {
-					return nil, true
+				if !visitRunGrams(word, n, ClassGram, yield) {
+					return false
 				}
 			}
 			i = j
 		case unicode.IsSymbol(r):
 			j := symbolClusterEnd(runes, i)
-			tokens = append(tokens, Token{Term: string(runes[i:j]), Class: ClassWord})
-			if maxTokens > 0 && len(tokens) > maxTokens {
-				return nil, true
+			if !yield(runes[i:j], ClassWord) {
+				return false
 			}
 			i = j
 		default:
 			i++ // delimiter: whitespace, punctuation, orphaned mark/control
 		}
 	}
-	return tokens, false
+	return true
 }
 
 func symbolClusterEnd(runes []rune, start int) int {
@@ -122,20 +128,17 @@ func symbolClusterEnd(runes []rune, start int) int {
 
 func isEmojiModifier(r rune) bool { return r >= 0x1f3fb && r <= 0x1f3ff }
 
-// appendRunGramsBounded emits every n-rune window, stopping at the cap. A
-// short run is emitted whole (the CJKBigramFilter unigram fallback).
-func appendRunGramsBounded(tokens []Token, run []rune, n int, class TokenClass, maxTokens int) ([]Token, bool) {
+// A short run is emitted whole (the CJKBigramFilter unigram fallback).
+func visitRunGrams(run []rune, n int, class TokenClass, yield func([]rune, TokenClass) bool) bool {
 	if len(run) < n {
-		tokens = append(tokens, Token{Term: string(run), Class: class})
-		return tokens, maxTokens > 0 && len(tokens) > maxTokens
+		return yield(run, class)
 	}
 	for i := 0; i+n <= len(run); i++ {
-		tokens = append(tokens, Token{Term: string(run[i : i+n]), Class: class})
-		if maxTokens > 0 && len(tokens) > maxTokens {
-			return nil, true
+		if !yield(run[i:i+n], class) {
+			return false
 		}
 	}
-	return tokens, false
+	return true
 }
 
 // unboundedScripts mirrors Lucene CJKBigramFilter's documented script set.
@@ -174,12 +177,14 @@ func isCJKPrimaryTerm(term string) bool {
 		return false
 	}
 	for _, r := range term {
-		if !IsUnboundedScript(r) && !unicode.IsMark(r) {
+		if !isCJKPrimaryRune(r) {
 			return false
 		}
 	}
 	return true
 }
+
+func isCJKPrimaryRune(r rune) bool { return IsUnboundedScript(r) || unicode.IsMark(r) }
 
 // isWordRune reports whether r continues a word run of a space-delimited
 // script: letters and digits, minus the runes the unbounded scripts claim.

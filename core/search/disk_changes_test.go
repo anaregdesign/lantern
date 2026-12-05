@@ -138,7 +138,7 @@ func TestDiskSearchChangedPostimagesMatchDirectIndex(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, stats, err := index.SearchAtWithChanges(ctx, tc.query, 4, accept, tc.opts, tc.phrase, Budget{}, now, diskTestDocuments(changes))
+			got, stats, err := index.SearchPrefixAtWithWorkspace(ctx, tc.query, "", 4, accept, tc.opts, tc.phrase, Budget{}, now, diskTestDocuments(changes), func(uint64) error { return nil })
 			if err != nil || len(got) != len(want) || stats.ChangeVisits != int64(len(changes)) {
 				t.Fatalf("query %q: got %v, %v, changed %d; want %v", tc.query, got, err, stats.ChangeVisits, want)
 			}

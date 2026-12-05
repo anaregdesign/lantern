@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -715,7 +716,7 @@ func TestTarpDiskSearchWorkspaceSettlesFirstPageAndKeepsOldCursor(t *testing.T) 
 	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
 		corpus: "docs", fingerprint: "position-work/v1",
 		project:  func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
-		analyzer: search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil), options: []search.IndexOption{search.WithPositions()},
+		analyzer: search.NewScriptAwareAnalyzer(), options: []search.IndexOption{search.WithPositions()},
 		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
 	}); err != nil {
 		t.Fatal(err)
@@ -723,12 +724,14 @@ func TestTarpDiskSearchWorkspaceSettlesFirstPageAndKeepsOldCursor(t *testing.T) 
 	projection := pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX
 	request := &pb.SearchVerticesRequest{Query: "alpha beta", Options: &pb.SearchOptions{Phrase: true}, Limit: 1, Projection: projection}
 	for _, test := range []struct {
-		name string
-		code connect.Code
+		name  string
+		code  connect.Code
+		limit uint64
 	}{
-		{"Refused", connect.CodeResourceExhausted},
-		{"Canceled", connect.CodeCanceled},
-		{"ExactRetryAndOldCursor", 0},
+		{"AnalysisRefused", connect.CodeResourceExhausted, 1},
+		{"PositionRefused", connect.CodeResourceExhausted, 150 << 10},
+		{"PositionCanceled", connect.CodeCanceled, 150 << 10},
+		{"ExactRetryAndOldCursor", 0, 150 << 10},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
@@ -747,8 +750,7 @@ func TestTarpDiskSearchWorkspaceSettlesFirstPageAndKeepsOldCursor(t *testing.T) 
 					inUse = true
 					reserves++
 					peak = max(peak, bytes)
-					// Refuse after the first list has already been read.
-					if bytes > 150<<10 {
+					if bytes > test.limit {
 						switch test.code {
 						case connect.CodeResourceExhausted:
 							return connect.NewError(test.code, errors.New("shared search capacity"))
@@ -770,7 +772,7 @@ func TestTarpDiskSearchWorkspaceSettlesFirstPageAndKeepsOldCursor(t *testing.T) 
 				},
 			})
 			response, err := executor.SearchVertices(requestCtx, request)
-			if reserves < 3 || finishes != 1 || inUse {
+			if (test.limit == 1 && reserves != 1) || (test.limit > 1 && reserves < 3) || finishes != 1 || inUse {
 				t.Fatalf("position workspace reserves=%d finishes=%d", reserves, finishes)
 			}
 			if !runtime.tarp.diskSearch.mu.TryLock() {
@@ -827,7 +829,7 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
 		corpus: "docs", fingerprint: "checkpoint-work/v1",
 		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
-		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		analyzer:       search.NewScriptAwareAnalyzer(),
 		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
 	}); err != nil {
 		t.Fatal(err)
@@ -836,6 +838,9 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 	// its latest postimage, using one retained checkpoint membership.
 	put("intermediate")
 	put("selected")
+	// One unique changed key: the membership shell, entry and key text.
+	// The checkpoint would fit by itself but must also cover live query tokens.
+	const checkpointOnly = 512 + 128 + uint64(len(key))
 	track := func(allow bool) (*pb.SearchVerticesResponse, []uint64, error) {
 		t.Helper()
 		var quotes []uint64
@@ -844,7 +849,7 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 		ctx := requestbudget.WithResponseWorkspace(ctx, func(uint64) error { return nil }, requestbudget.ResponseWorkspace{
 			Reserve: func(bytes uint64) error {
 				quotes = append(quotes, bytes)
-				if !allow {
+				if !allow && bytes > checkpointOnly {
 					return connect.NewError(connect.CodeResourceExhausted, errors.New("shared search capacity"))
 				}
 				return nil
@@ -866,14 +871,18 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 		return out, quotes, err
 	}
 	out, refusalQuotes, err := track(false)
-	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || len(refusalQuotes) != 1 {
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || len(refusalQuotes) < 2 {
 		t.Fatalf("verified refused checkpoint returned %v, %v, with quotes %v", out, err, refusalQuotes)
+	}
+	last := len(refusalQuotes) - 1
+	if liveQuery := refusalQuotes[last-1]; liveQuery == 0 || refusalQuotes[last] != checkpointOnly+liveQuery {
+		t.Fatalf("checkpoint did not compose with the live query, quotes %v", refusalQuotes)
 	}
 	out, quotes, err := track(true)
 	if err != nil || len(out.GetHits()) != 1 || out.GetHits()[0].GetKey() != key {
 		t.Fatalf("admitted checkpoint lost the latest postimage: %v, %v", out, err)
 	}
-	if len(quotes) < 2 || quotes[0] != refusalQuotes[0] || quotes[1] <= 2048 || quotes[1] <= quotes[0]+2048 {
+	if len(quotes) <= last+1 || !slices.Equal(quotes[:last+1], refusalQuotes) || quotes[last+1] <= quotes[last]+2048 {
 		t.Fatalf("overlay growth did not join the single deduplicated checkpoint charge: %v", quotes)
 	}
 
@@ -888,7 +897,7 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, quotes, err = track(false)
-	if out != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || len(quotes) != 1 {
+	if out != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || !slices.Equal(quotes, refusalQuotes) {
 		t.Fatalf("pressure masked the later broken checkpoint proof: %v, %v, quotes %v", out, err, quotes)
 	}
 }

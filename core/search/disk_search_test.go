@@ -87,6 +87,8 @@ func TestDiskSearchMatchesReopenedRAMOracle(t *testing.T) {
 		{query: "harbor storage", phrase: true},
 		{query: "東京駅", phrase: true},
 		{query: "東京駅", mode: MatchOptions{PrefixTerms: true, Fuzziness: 2}},
+		{query: "ＡＲ ar", mode: MatchOptions{PrefixTerms: true}},
+		{query: "ＡＲ ar"},
 		{query: "unknown_word"},
 	}
 	filtered := func(key string) bool { return !strings.HasPrefix(key, "a/") && !strings.HasPrefix(key, "bulk/") }
@@ -115,6 +117,13 @@ func TestDiskSearchMatchesReopenedRAMOracle(t *testing.T) {
 						t.Fatalf("disk rank = %#v, RAM = %#v", got, want)
 					}
 				}
+				metered, actualWork, err := disk.SearchPrefixAtWithWorkspace(ctx, tc.query, "", 8, accept, tc.mode, tc.phrase, Budget{}, source.Watermark, nil, func(uint64) error { return nil })
+				for _, work := range []*Stats{&stats, &actualWork} {
+					work.AnalysisDuration, work.ExpansionDuration, work.SelectionDuration = 0, 0, 0
+				}
+				if err != nil || !slices.Equal(metered, got) || actualWork != stats {
+					t.Fatalf("admitted disk rank = %v, work %+v, err %v; want %v, %+v", metered, actualWork, err, got, stats)
+				}
 			}
 		})
 	}
@@ -129,6 +138,128 @@ func TestDiskSearchMatchesReopenedRAMOracle(t *testing.T) {
 	cancel()
 	if got, _, err := disk.Search(canceled, "lantern", 5, nil, MatchOptions{}, false, Budget{}); !errors.Is(err, context.Canceled) || got != nil {
 		t.Fatalf("cancelled search = %v, %v", got, err)
+	}
+}
+
+func TestDiskSearchWorkspaceRefusesBeforeRanking(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewScriptAwareAnalyzer()
+	longTerm := strings.Repeat("z", 4096)
+	docs := []DiskDocument{{Key: "document", Document: Text(longTerm)}}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const query = "x"
+	refused := errors.New("shared search workspace is busy")
+	limit := func(maximum uint64) func(uint64) error {
+		return func(n uint64) error {
+			if n > maximum {
+				return refused
+			}
+			return nil
+		}
+	}
+	rank := func(opts MatchOptions, phrase bool, budget Budget, reserve func(uint64) error) ([]Result[string], Stats, error) {
+		return index.SearchPrefixAtWithWorkspace(ctx, query, "", 1, nil, opts, phrase, budget, source.Watermark, nil, reserve)
+	}
+	got, stats, err := rank(MatchOptions{}, false, Budget{}, limit(0))
+	if got != nil || !errors.Is(err, refused) || stats.QueryTokens != 0 || stats.DiskReadBytes != 0 {
+		t.Fatalf("analysis refusal returned %v, %+v, %v", got, stats, err)
+	}
+	got, _, err = index.SearchPrefixAtWithWorkspace(ctx, "xx", "", 1, nil, MatchOptions{}, false, Budget{MaxQueryBytes: 1}, source.Watermark, nil, limit(0))
+	var exceeded *BudgetExceededError
+	if got != nil || !errors.As(err, &exceeded) || exceeded.Kind != WorkQueryBytes {
+		t.Fatalf("workspace masked the query byte limit: %v, %v", got, err)
+	}
+	var missPeak uint64
+	got, miss, err := rank(MatchOptions{}, true, Budget{}, func(n uint64) error {
+		missPeak = max(missPeak, n)
+		return nil
+	})
+	if got != nil || err != nil || missPeak == 0 || miss.DiskReadBytes == 0 {
+		t.Fatalf("missing phrase term returned %v, %+v, %v; peak = %d", got, miss, err, missPeak)
+	}
+	got, stats, err = rank(MatchOptions{}, true, Budget{}, limit(missPeak-1))
+	if got != nil || !errors.Is(err, refused) || stats.DiskReadBytes != miss.DiskReadBytes || stats.CandidateVisits != 0 {
+		t.Fatalf("term cache miss was not admitted after lookup: %v, %+v, %v", got, stats, err)
+	}
+	got, stats, err = rank(MatchOptions{Fuzziness: 1}, false, Budget{}, limit(uint64(len(longTerm))))
+	if got != nil || !errors.Is(err, refused) || stats.DictionaryVisits != 0 {
+		t.Fatalf("dictionary materialized the first key before refusal: %v, %+v, %v", got, stats, err)
+	}
+}
+
+func TestDiskSearchWorkspaceRetiresTokenBackingBeforePositions(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewScriptAwareAnalyzer()
+	docs := []DiskDocument{{Key: "standing", Document: Text(strings.Repeat("x y ", 2050))}}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("shared Search position capacity")
+	type observation struct {
+		overlay uint64
+		scoring uint64
+	}
+	rank := func(query string, limit uint64) ([]Result[string], Stats, observation, error) {
+		var observed observation
+		var applying, scoring bool
+		changes := func(yield func(DiskDocument, error) bool) {
+			applying = true
+			yield(DiskDocument{Key: "other", Document: Text("independent")}, nil)
+			applying = false
+		}
+		results, stats, err := index.SearchPrefixAtWithWorkspace(ctx, query, "", 1, func(_ string) bool {
+			scoring = true
+			return true
+		}, MatchOptions{}, false, Budget{}, source.Watermark, changes, func(n uint64) error {
+			if applying {
+				observed.overlay = max(observed.overlay, n)
+			}
+			if scoring {
+				observed.scoring = max(observed.scoring, n)
+			}
+			if n > limit {
+				return refused
+			}
+			return nil
+		})
+		return results, stats, observed, err
+	}
+	want, _, small, err := rank("x y", math.MaxUint64)
+	if err != nil || len(want) != 1 || small.scoring <= small.overlay {
+		t.Fatalf("baseline rank = %v, quotes %+v, err %v", want, small, err)
+	}
+	const repetitions = 512
+	query := strings.Repeat("x ", repetitions) + "y"
+	got, _, large, err := rank(query, math.MaxUint64)
+	if err != nil || !slices.Equal(got, want) || large.overlay <= small.overlay+repetitions ||
+		large.scoring <= small.scoring || large.scoring-small.scoring >= large.overlay-small.overlay {
+		t.Fatalf("analysis backing must coexist with the overlay but only borrowed text should survive into positions: %v, quotes %+v vs %+v, err %v", got, large, small, err)
+	}
+	got, stats, limited, err := rank(query, small.scoring)
+	if got != nil || !errors.Is(err, refused) || limited.overlay >= small.scoring || stats.PositionVisits == 0 {
+		t.Fatalf("combined position pressure returned %v, %+v, quotes %+v, err %v", got, stats, limited, err)
 	}
 }
 

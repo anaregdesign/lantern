@@ -277,7 +277,7 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	var reserveWorkspace, reserveCheckpoint func(uint64) error
 	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
 	var usedWorkspace bool
-	var checkpointBytes uint64
+	var checkpointBytes, searchBytes uint64
 	defer func() {
 		if usedWorkspace && result.Settle == nil {
 			if result.BackendError != nil {
@@ -295,7 +295,7 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 				return nil
 			}
 			usedWorkspace = true
-			if err := workspace.Reserve(bytes); err != nil {
+			if err := workspace.Reserve(searchBytes + min(bytes, math.MaxUint64-searchBytes)); err != nil {
 				return err
 			}
 			checkpointBytes = bytes
@@ -303,7 +303,11 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 		}
 		reserveWorkspace = func(bytes uint64) error {
 			usedWorkspace = true
-			return workspace.Reserve(checkpointBytes + min(bytes, math.MaxUint64-checkpointBytes))
+			if err := workspace.Reserve(checkpointBytes + min(bytes, math.MaxUint64-checkpointBytes)); err != nil {
+				return err
+			}
+			searchBytes = bytes
+			return nil
 		}
 	}
 	changes := input.changesWithWorkspace(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys, reserveCheckpoint)

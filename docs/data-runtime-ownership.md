@@ -413,6 +413,16 @@ storage and publication faults. A fault that was repaired during ranking still
 refuses the result. A refresh wait releases both Graph latches before selecting
 a new pair.
 
+On the durable public path, built-in query analysis admits its normalization
+and token backing before allocation. The retained tokens share the request
+workspace with the verified change checkpoint and overlay. The term cache
+(including misses), clause plan, dictionary rows and expansion scratch join
+the same live accounting before posting cursors, authorized positions and
+ranked output. Ended scratch is not counted in later quotes; the request
+settles the one high-water reservation after ranking and projection. This
+does not cover changed-document analysis, refresh, or overlapping index
+generations.
+
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
 selector reference.
