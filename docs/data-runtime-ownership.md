@@ -583,9 +583,12 @@ reserving a sidecar base.
 
 GraphStore bounds the fixed-width LGS6 manifest, Vertex expiry watermark
 and each D4 deadline completion marker and revision before reading their
-DATA. Width-valid rows still need the same content proof on the pinned cut.
-This covers the application reads, not Tarp's verification during open or
-the remaining Graph topology, Source and generation metadata probes.
+DATA. It also checks the empty incoming-Edge and Source-order markers and
+exact incoming pair rows, and the 16-byte topology totals and degrees.
+Topology verification matches ordered degree keys before reading their
+values directly from DATA. Width-valid rows still need the same content
+proof on the pinned cut. These bounds do not cover reconstructed Graph keys,
+other Source and generation probes, or Tarp's verification during open.
 
 Full disk base builds bound document projection and analysis together
 with the queued derived write batch. Variable row keys and encoded values

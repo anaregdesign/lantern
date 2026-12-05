@@ -2,7 +2,6 @@ package topology
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"iter"
 	"math"
@@ -81,9 +80,9 @@ func VerifyDegrees(ctx context.Context, snap *tarp.Snapshot, gen uint64, verify 
 		if err != nil {
 			return err
 		}
-		value, err := snap.GetContext(ctx, key)
-		if errors.Is(err, tarp.ErrNotFound) || err == nil && len(value) != 0 {
-			return fmt.Errorf("%w: missing or malformed exact incoming Edge projection", rowcodec.ErrInvalidRow)
+		found, err := rowcodec.ReadEmpty(ctx, snap, key, "incoming Edge row")
+		if err == nil && !found {
+			return fmt.Errorf("%w: missing exact incoming Edge projection", rowcodec.ErrInvalidRow)
 		}
 		return err
 	})

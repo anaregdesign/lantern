@@ -3,6 +3,7 @@ package rowcodec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/anaregdesign/tarp"
@@ -20,6 +21,25 @@ func ReadCharged[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, de
 // caller's refusal still takes precedence over decoding an invalid row.
 func ReadSized[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error, checkSize func(int64) error) (T, bool, error) {
 	return read(ctx, snap, key, decode, charge, checkSize)
+}
+
+func RequireValueWidth(want int64, row string) func(int64) error {
+	return func(width int64) error {
+		if width != want {
+			return fmt.Errorf("%w: invalid %s size", ErrInvalidRow, row)
+		}
+		return nil
+	}
+}
+
+// ReadEmpty distinguishes an absent projection row from a malformed one
+// without materializing any unexpected value.
+func ReadEmpty(ctx context.Context, snap *tarp.Snapshot, key []byte, row string) (bool, error) {
+	_, err := snap.GetContextWithAdmission(ctx, key, RequireValueWidth(0, row))
+	if errors.Is(err, tarp.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func read[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error, checkSize func(int64) error) (T, bool, error) {

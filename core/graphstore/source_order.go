@@ -269,13 +269,7 @@ func hasSourceOrder(snap *tarp.Snapshot, gen uint64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, found, err := rowcodec.Read(snap, marker, func(value []byte) (struct{}, error) {
-		if len(value) != 0 {
-			return struct{}{}, fmt.Errorf("%w: nonempty Source order marker", ErrInvalidRow)
-		}
-		return struct{}{}, nil
-	})
-	return found, err
+	return rowcodec.ReadEmpty(context.Background(), snap, marker, "Source order marker")
 }
 
 // HasSourceOrder reports whether the pinned generation advertises an ordered

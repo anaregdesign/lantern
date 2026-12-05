@@ -50,13 +50,7 @@ func hasIncomingEdgeIndex(snap *tarp.Snapshot, gen uint64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, found, err := rowcodec.Read(snap, marker, func(value []byte) (struct{}, error) {
-		if len(value) != 0 {
-			return struct{}{}, fmt.Errorf("%w: nonempty incoming index marker", ErrInvalidRow)
-		}
-		return struct{}{}, nil
-	})
-	return found, err
+	return rowcodec.ReadEmpty(context.Background(), snap, marker, "incoming Edge marker")
 }
 
 // CheckIncomingEdge verifies one retained pair's exact projection row.
@@ -66,12 +60,7 @@ func (r *Rows[K, V]) CheckIncomingEdge(snap *tarp.Snapshot, gen uint64, key Edge
 	if err != nil {
 		return err
 	}
-	_, found, err := rowcodec.Read(snap, incoming, func(value []byte) (struct{}, error) {
-		if len(value) != 0 {
-			return struct{}{}, fmt.Errorf("%w: nonempty incoming Edge row", ErrInvalidRow)
-		}
-		return struct{}{}, nil
-	})
+	found, err := rowcodec.ReadEmpty(context.Background(), snap, incoming, "incoming Edge row")
 	if err == nil && !found {
 		err = fmt.Errorf("%w: retained Edge has no incoming row", ErrInvalidRow)
 	}
