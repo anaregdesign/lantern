@@ -88,15 +88,28 @@ func (config *analysisConfig) analyzeQuery(query string) []Token {
 // prepareDocument keeps the caller's document type through analysis, including
 // sized and fielded projections. It requires no mutable index state.
 func prepareDocument[D Document](config *analysisConfig, doc D) (PreparedDocument, AnalysisStats, error) {
+	return prepareDocumentInWorkspace(config, doc, nil)
+}
+
+func prepareDocumentInWorkspace[D Document](config *analysisConfig, doc D, workspace *preparationWorkspace) (PreparedDocument, AnalysisStats, error) {
 	if sized, ok := any(doc).(SizedDocument); ok {
 		hint := sized.SizeHint()
 		if err := limitError(LimitDocumentBytes, int64(hint), int64(config.limits.MaxDocumentBytes)); err != nil {
 			return PreparedDocument{}, AnalysisStats{ProjectedBytes: hint}, err
 		}
 	}
-	fields := []DocumentField{{ID: FieldDefault, Text: doc.String()}}
-	if fielded, ok := any(doc).(FieldedDocument); ok {
-		fields = fielded.SearchFields()
+	var fields []DocumentField
+	if workspace != nil {
+		var err error
+		fields, err = workspace.project(doc)
+		if err != nil {
+			return PreparedDocument{}, AnalysisStats{}, err
+		}
+	} else {
+		fields = []DocumentField{{ID: FieldDefault, Text: doc.String()}}
+		if fielded, ok := any(doc).(FieldedDocument); ok {
+			fields = fielded.SearchFields()
+		}
 	}
 	var stats AnalysisStats
 	for _, field := range fields {
@@ -122,18 +135,33 @@ func prepareDocument[D Document](config *analysisConfig, doc D) (PreparedDocumen
 			}
 		}
 		var tokens []Token
-		if analyzer, ok := config.analyzer.(analysis.BoundedAnalyzer); ok {
-			var exceeded bool
-			tokens, exceeded = analyzer.AnalyzeBounded(field.Text, remaining)
-			if exceeded {
-				return PreparedDocument{}, stats, &AnalysisLimitError{Kind: LimitDocumentTokens, Got: int64(config.limits.MaxDocumentTokens + 1), Limit: int64(config.limits.MaxDocumentTokens)}
+		var textBytes uint64
+		var exceeded bool
+		if workspace != nil {
+			var err error
+			tokens, textBytes, exceeded, err = workspace.analyzer.AnalyzeBoundedWithWorkspace(field.Text, remaining, workspace.admit)
+			if err != nil {
+				return PreparedDocument{}, stats, err
 			}
+		} else if analyzer, ok := config.analyzer.(analysis.BoundedAnalyzer); ok {
+			tokens, exceeded = analyzer.AnalyzeBounded(field.Text, remaining)
 		} else {
 			tokens = config.analyzer.Analyze(field.Text)
+		}
+		if exceeded {
+			return PreparedDocument{}, stats, &AnalysisLimitError{Kind: LimitDocumentTokens, Got: int64(config.limits.MaxDocumentTokens + 1), Limit: int64(config.limits.MaxDocumentTokens)}
 		}
 		stats.Tokens += len(tokens)
 		if err := limitError(LimitDocumentTokens, int64(stats.Tokens), int64(config.limits.MaxDocumentTokens)); err != nil {
 			return PreparedDocument{}, stats, err
+		}
+		if workspace != nil {
+			workspace.text += textBytes
+			var err error
+			occurrences, err = workspace.growOccurrences(occurrences, tokens, config.limits.MaxDocumentTokens)
+			if err != nil {
+				return PreparedDocument{}, stats, err
+			}
 		}
 		var wordPosition uint32
 		for _, token := range tokens {
@@ -184,6 +212,23 @@ func prepareDocument[D Document](config *analysisConfig, doc D) (PreparedDocumen
 			distinctTerms[occurrences[i].token.Class]++
 		}
 	}
+	for _, count := range distinctTerms {
+		stats.UniqueTerms += count
+	}
+	if err := limitError(LimitDocumentTerms, int64(stats.UniqueTerms), int64(config.limits.MaxDocumentTerms)); err != nil {
+		stats.PositionEntries = prepared.positionEntries
+		for i, occurrence := range occurrences {
+			if i == 0 || occurrence.token != occurrences[i-1].token || occurrence.field != occurrences[i-1].field {
+				stats.Postings++
+			}
+		}
+		return PreparedDocument{}, stats, err
+	}
+	if workspace != nil {
+		if err := workspace.admitPrepared(stats.UniqueTerms, prepared.positionEntries); err != nil {
+			return PreparedDocument{}, stats, err
+		}
+	}
 	for class, count := range distinctTerms {
 		if count > 0 {
 			prepared.classes[class].terms = make([]preparedTerm, 0, count)
@@ -215,14 +260,8 @@ func prepareDocument[D Document](config *analysisConfig, doc D) (PreparedDocumen
 		prepared.classes[class].terms = append(prepared.classes[class].terms, term)
 		i = j
 	}
-	for class := range prepared.classes {
-		stats.UniqueTerms += len(prepared.classes[class].terms)
-	}
 	stats.Postings = prepared.postings
 	stats.PositionEntries = prepared.positionEntries
-	if err := limitError(LimitDocumentTerms, int64(stats.UniqueTerms), int64(config.limits.MaxDocumentTerms)); err != nil {
-		return PreparedDocument{}, stats, err
-	}
 	return prepared, stats, nil
 }
 

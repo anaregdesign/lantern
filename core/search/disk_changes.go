@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/anaregdesign/lantern/core/search/internal/analysis"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -23,6 +24,11 @@ func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
 	}
 	var previous string
 	nextID := q.index.footer.Documents
+	analyzer, _ := q.index.config.analyzer.(analysis.WorkspaceDocumentAnalyzer)
+	var workspace *preparationWorkspace
+	if q.reserveWorkspace != nil && analyzer != nil {
+		workspace = &preparationWorkspace{reserve: q.admitWorkspace, analyzer: analyzer}
+	}
 	for input, streamErr := range changes {
 		if streamErr != nil {
 			return streamErr
@@ -40,7 +46,10 @@ func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
 		if input.Document == nil || !expirationLiveAt(input.Expiration, q.now) {
 			continue
 		}
-		prepared, _, err := prepareDocument(q.index.config, input.Document)
+		if workspace != nil {
+			*workspace = preparationWorkspace{reserve: workspace.reserve, analyzer: analyzer}
+		}
+		prepared, _, err := prepareDocumentInWorkspace(q.index.config, input.Document, workspace)
 		if err != nil {
 			return err
 		}
@@ -51,7 +60,12 @@ func (q *diskQuery) applyChanges(changes iter.Seq2[DiskDocument, error]) error {
 			return diskInvalid("overlay document ID exhausted")
 		}
 		nextID++
-		if err := q.addChangedDocument(nextID, input, prepared); err != nil {
+		if workspace != nil {
+			q.preparedBytes = workspace.prepared
+		}
+		err = q.addChangedDocument(nextID, input, prepared)
+		q.preparedBytes = 0
+		if err != nil {
 			return err
 		}
 	}
@@ -169,7 +183,7 @@ func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term prepared
 		if len(occurrence.positions) > diskQueryOverlayBytes/8 {
 			return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: diskQueryOverlayBytes}
 		}
-		if err := q.reserveOverlay(8 * len(occurrence.positions)); err != nil {
+		if err := q.reserveOverlayPositions(8 * len(occurrence.positions)); err != nil {
 			return err
 		}
 		if q.capacityOnly {
@@ -188,4 +202,13 @@ func (q *diskQuery) addChangedPosting(id uint64, class TokenClass, term prepared
 		entry.postings = append(entry.postings, posting)
 	}
 	return nil
+}
+
+func (q *diskQuery) reserveOverlayPositions(size int) error {
+	if q.preparedBytes != 0 && !q.capacityOnly {
+		// The overlay borrows the already admitted slice, not a second copy.
+		q.preparedBytes -= uint64(size)
+		q.overlay.positionBytes += size
+	}
+	return q.reserveOverlay(size)
 }

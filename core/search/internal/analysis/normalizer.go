@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
@@ -193,19 +195,109 @@ func (JSONStringValueNormalizer) Normalize(text string) string {
 // instance. structured is false for plain text and malformed JSON, whose
 // caller should preserve the original input as one field.
 func (JSONStringValueNormalizer) Values(text string) (values []string, structured bool) {
+	values, structured, _, _ = jsonStringValues(text, nil)
+	return values, structured
+}
+
+// ValuesWithWorkspace admits the JSON tree and extraction scratch separately.
+// On return only the slice and the reported decoded text bytes remain live.
+func (JSONStringValueNormalizer) ValuesWithWorkspace(text string, reserve func(uint64) error) (values []string, structured bool, textBytes uint64, err error) {
+	return jsonStringValues(text, reserve)
+}
+
+func jsonStringValues(text string, reserve func(uint64) error) ([]string, bool, uint64, error) {
 	trimmed := strings.TrimSpace(text)
 	// Only a JSON object or array is treated as structured JSON. Plain prose
 	// and bare scalars (including a quoted JSON string) are left untouched, so
 	// values like "true" or "42" stay searchable as their literal text.
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
-		return nil, false
+		return nil, false, 0, nil
+	}
+	var treeBytes uint64
+	if reserve != nil {
+		treeBytes = jsonTreeScratch(trimmed)
+		if err := reserve(treeBytes); err != nil {
+			return nil, false, 0, err
+		}
 	}
 	var parsed any
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return nil, false // looked like JSON but is not: preserve raw text.
+		return nil, false, 0, nil // looked like JSON but is not: preserve raw text.
+	}
+	var values []string
+	var textBytes uint64
+	if reserve != nil {
+		count, bytes, keySlots := jsonFieldFootprint(parsed)
+		textBytes = bytes
+		if err := reserve(treeBytes + uint64(count+keySlots)*uint64(unsafe.Sizeof(""))); err != nil {
+			return nil, false, 0, err
+		}
+		values = make([]string, 0, count)
 	}
 	appendJSONStringValueFields(&values, parsed)
-	return values, true
+	return values, true, textBytes, nil
+}
+
+func jsonTreeScratch(text string) uint64 {
+	// Reserve the input copy, decoded literals and unquoting scratch. Invalid
+	// UTF-8 can expand to replacement runes and grow the unquote buffer.
+	bytes := 4 * uint64(len(text))
+	if !utf8.ValidString(text) {
+		bytes *= 4
+	}
+	inString, escaped := false, false
+	for i := 0; i < len(text); i++ {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if text[i] == '"' {
+				inString = false
+			} else if text[i] == '\\' {
+				escaped = true
+			}
+			continue
+		}
+		// encoding/json decodes into any: these per-shape allowances cover
+		// container headers, first groups/elements, interface boxes and
+		// backing growth, without pricing punctuation inside a quoted value.
+		switch text[i] {
+		case '"':
+			inString = true
+			bytes += 32
+		case '{':
+			bytes += 512
+		case '[':
+			bytes += 128
+		case ':', ',':
+			bytes += 128
+		}
+	}
+	return bytes
+}
+
+func jsonFieldFootprint(v any) (count int, textBytes uint64, keySlots int) {
+	switch val := v.(type) {
+	case string:
+		if val != "" {
+			return 1, uint64(len(val)), 0
+		}
+	case []any:
+		for _, e := range val {
+			n, bytes, keys := jsonFieldFootprint(e)
+			count += n
+			textBytes += bytes
+			keySlots = max(keySlots, keys)
+		}
+	case map[string]any:
+		for _, e := range val {
+			n, bytes, keys := jsonFieldFootprint(e)
+			count += n
+			textBytes += bytes
+			keySlots = max(keySlots, keys)
+		}
+		keySlots += len(val)
+	}
+	return count, textBytes, keySlots
 }
 
 func appendJSONStringValueFields(out *[]string, v any) {

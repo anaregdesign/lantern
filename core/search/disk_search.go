@@ -197,6 +197,7 @@ type diskQuery struct {
 	rankBackingBytes uint64
 	rankKeyBytes     uint64
 	planningBytes    uint64
+	preparedBytes    uint64
 	now              time.Time
 	stats            [numTokenClasses][numDocumentFields]diskFieldStats
 	capacity         diskCapacity
@@ -215,14 +216,14 @@ func (q *diskQuery) admitWorkspace(extra uint64) error {
 	if q.reserveWorkspace == nil {
 		return nil
 	}
-	overlay := uint64(q.overlay.bytes) * 4
+	overlay := uint64(q.overlay.bytes-q.overlay.positionBytes)*4 + uint64(q.overlay.positionBytes)
 	if overlay != 0 {
 		overlay += 2048 // initial backing for the overlay maps
 	}
 	if len(q.overlay.addedKeys) != 0 {
 		overlay += 512 + 64*uint64(len(q.overlay.addedKeys))
 	}
-	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.planningBytes
+	owned := overlay + q.cursorKeyBytes + uint64(q.cursorBytes) + q.rankBackingBytes + q.rankKeyBytes + q.planningBytes + q.preparedBytes
 	if extra > math.MaxUint64-owned {
 		return &BudgetExceededError{Kind: WorkDiskReadBytes, Limit: q.work.budget.MaxDiskReadBytes}
 	}

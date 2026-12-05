@@ -25,3 +25,16 @@ func TestQueryWorkspacePreservesProductionTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestDocumentWorkspacePreservesBoundedProductionTokens(t *testing.T) {
+	analyzer := NewScriptAwareAnalyzer().(*scriptAwareAnalyzer)
+	text := "Ar ＴＯＫＹＯ Straße cafe\u0301 ｶﾞｯｺｳ 👩\u200d💻 東京駅"
+	want, _ := analyzer.AnalyzeBounded(text, 0)
+	for _, limit := range []int{len(want) - 1, len(want)} {
+		got, _, exceeded, err := analyzer.AnalyzeBoundedWithWorkspace(text, limit, func(uint64) error { return nil })
+		bounded, wantExceeded := analyzer.AnalyzeBounded(text, limit)
+		if err != nil || exceeded != wantExceeded || !slices.Equal(got, bounded) {
+			t.Fatalf("token budget %d = %+v/%t, %v; want %+v/%t", limit, got, exceeded, err, bounded, wantExceeded)
+		}
+	}
+}

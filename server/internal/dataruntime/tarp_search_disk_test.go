@@ -901,3 +901,76 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 		t.Fatalf("pressure masked the later broken checkpoint proof: %v, %v, quotes %v", out, err, quotes)
 	}
 }
+
+func TestTarpDiskSearchChangedPreparationSharesCheckpointWorkspace(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	executor.WithSearchLimits(SearchLimits{Enabled: true, PositionsEnabled: true})
+	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = derived.Close() })
+	if _, err := runtime.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "changed-preparation/v1",
+		project:  func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		analyzer: search.NewScriptAwareAnalyzer(), options: []search.IndexOption{search.WithPositions()},
+		maxChangeBytes: 1 << 20, maxChangeKeys: 32,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const key = "doc:changed"
+	text := "alpha beta" + strings.Repeat(".", 96<<10)
+	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader := runtime.tarp.diskSearch
+	base := reader.base.Load()
+	const checkpoint = 512 + 128 + uint64(len(key))
+	run := func(limit uint64) (*pb.SearchVerticesResponse, []uint64, error) {
+		t.Helper()
+		var quotes []uint64
+		var finishes int
+		var settled uint64
+		searchCtx := requestbudget.WithResponseWorkspace(ctx, nil, requestbudget.ResponseWorkspace{
+			Reserve: func(bytes uint64) error {
+				quotes = append(quotes, bytes)
+				if bytes > limit {
+					return connect.NewError(connect.CodeResourceExhausted, errors.New("shared search capacity"))
+				}
+				return nil
+			},
+			Finish: func(retained uint64) error {
+				finishes++
+				settled = retained
+				return nil
+			},
+		})
+		out, err := executor.SearchVertices(searchCtx, &pb.SearchVerticesRequest{
+			Query: "alpha beta", Options: &pb.SearchOptions{Phrase: true}, Limit: 1,
+			Projection: pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE,
+		})
+		if finishes != 1 || (settled != 0) != (err == nil) || reader.base.Load() != base || reader.badBase.Load() != nil ||
+			!reader.mu.TryLock() {
+			t.Fatalf("preparation did not settle on the same readable base: finishes=%d settled=%d error=%v", finishes, settled, err)
+		}
+		reader.mu.Unlock()
+		return out, quotes, err
+	}
+	out, refused, err := run(uint64(len(text)) + checkpoint)
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || len(refused) < 4 {
+		t.Fatalf("unadmitted postimage analysis returned %v, %v (quotes %v)", out, err, refused)
+	}
+	n := len(refused)
+	if refused[n-3] != checkpoint+refused[n-4] || refused[n-2] < refused[n-3] ||
+		refused[n-1] != uint64(len(text))+refused[n-2] {
+		t.Fatalf("input normalization did not coexist with the retained query, checkpoint, and projection: %v", refused)
+	}
+	out, quotes, err := run(1 << 20)
+	if err != nil || len(out.GetHits()) != 1 || out.GetHits()[0].GetKey() != key ||
+		len(quotes) <= n || !slices.Equal(quotes[:n], refused) || quotes[len(quotes)-1] >= uint64(len(text)) {
+		t.Fatalf("admitted analysis did not release its scratch and return the phrase hit: %v, %v (quotes %v)", out, err, quotes)
+	}
+}

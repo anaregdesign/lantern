@@ -22,6 +22,7 @@ type diskQueryOverlay struct {
 	addedKeys        map[string]struct{} // borrowed key identities for ranked ownership
 	terms            map[Token]*diskOverlayTerm
 	bytes            int
+	positionBytes    int // position slices transferred from metered preparation
 	removedDeadlines uint64
 	expiredDocuments uint64
 }

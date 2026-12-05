@@ -18,31 +18,51 @@ type WorkspaceQueryAnalyzer interface {
 	AnalyzeQueryWithWorkspace(text string, reserve func(uint64) error) ([]Token, uint64, error)
 }
 
+// WorkspaceDocumentAnalyzer stops at the document token limit without
+// retaining a token vector that will be rejected.
+type WorkspaceDocumentAnalyzer interface {
+	AnalyzeBoundedWithWorkspace(text string, maxTokens int, reserve func(uint64) error) ([]Token, uint64, bool, error)
+}
+
 func (a *scriptAwareAnalyzer) AnalyzeQueryWithWorkspace(text string, reserve func(uint64) error) ([]Token, uint64, error) {
+	tokens, textBytes, _, err := a.analyzeWithWorkspace(text, 0, true, reserve)
+	return tokens, textBytes, err
+}
+
+func (a *scriptAwareAnalyzer) AnalyzeBoundedWithWorkspace(text string, maxTokens int, reserve func(uint64) error) ([]Token, uint64, bool, error) {
+	return a.analyzeWithWorkspace(text, maxTokens, false, reserve)
+}
+
+func (a *scriptAwareAnalyzer) analyzeWithWorkspace(text string, maxTokens int, query bool, reserve func(uint64) error) ([]Token, uint64, bool, error) {
 	if strings.TrimSpace(text) == "" {
-		return nil, 0, nil
+		return nil, 0, false, nil
 	}
-	runes, err := queryRunes(text, reserve)
+	runes, err := workspaceRunes(text, reserve)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	tokenizer := a.pipeline.tokenizer.(ScriptAwareTokenizer)
 	var base, recall, textBytes int
-	tokenizer.visitTokens(runes, func(term []rune, class TokenClass) bool {
+	if !tokenizer.visitTokens(runes, func(term []rune, class TokenClass) bool {
+		if maxTokens > 0 && base == maxTokens {
+			return false
+		}
 		base++
 		for _, r := range term {
 			textBytes += utf8.RuneLen(r)
 		}
-		if queryRecallGram(term, class) {
+		if query && queryRecallGram(term, class) {
 			recall++
 		}
 		return true
-	})
+	}) {
+		return nil, 0, true, nil
+	}
 	if base == 0 {
-		return nil, 0, nil
+		return nil, 0, false, nil
 	}
 	if err := reserve(4*uint64(cap(runes)) + uint64(base+recall)*uint64(unsafe.Sizeof(Token{})) + uint64(textBytes)); err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	tokens := make([]Token, base+recall)
 	// All term strings refer to this one logical byte slab. Query-only grams
@@ -58,20 +78,20 @@ func (a *scriptAwareAnalyzer) AnalyzeQueryWithWorkspace(text string, reserve fun
 		value := backing.String()[start:]
 		tokens[i] = Token{Term: value, Class: class}
 		i++
-		if queryRecallGram(term, class) {
+		if query && queryRecallGram(term, class) {
 			tokens[j] = Token{Term: value, Class: ClassGram}
 			j++
 		}
 		return true
 	})
-	return tokens, uint64(textBytes), nil
+	return tokens, uint64(textBytes), false, nil
 }
 
 func queryRecallGram(term []rune, class TokenClass) bool {
 	return class == ClassWord && len(term) == 2 && (!isCJKPrimaryRune(term[0]) || !isCJKPrimaryRune(term[1]))
 }
 
-func queryRunes(text string, reserve func(uint64) error) ([]rune, error) {
+func workspaceRunes(text string, reserve func(uint64) error) ([]rune, error) {
 	if err := reserve(uint64(len(text))); err != nil {
 		return nil, err
 	}
@@ -80,7 +100,7 @@ func queryRunes(text string, reserve func(uint64) error) ([]rune, error) {
 	// can share the rune buffer; a space run is just a lexical boundary.
 	for _, step := range [...]transform.SpanningTransformer{width.Fold, norm.NFC, cases.Fold()} {
 		var err error
-		src, err = transformQuery(src, step, reserve)
+		src, err = transformWithWorkspace(src, step, reserve)
 		if err != nil {
 			return nil, err
 		}
@@ -110,7 +130,7 @@ func queryRunes(text string, reserve func(uint64) error) ([]rune, error) {
 	return runes, nil
 }
 
-func transformQuery(src []byte, step transform.SpanningTransformer, reserve func(uint64) error) ([]byte, error) {
+func transformWithWorkspace(src []byte, step transform.SpanningTransformer, reserve func(uint64) error) ([]byte, error) {
 	if n, err := step.Span(src, true); n == len(src) && err == nil {
 		return src, nil
 	}

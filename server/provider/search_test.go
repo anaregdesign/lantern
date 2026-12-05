@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/lantern/core/search/relevance"
 	v1 "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -245,6 +247,57 @@ func TestVertexSearchDocumentPreservesFieldInstances(t *testing.T) {
 	endpoint := vertexSearchDocument("implicit.endpoint", nil).(vertexSearchProjection)
 	if got := endpoint.SearchFields(); !reflect.DeepEqual(got, []search.DocumentField{{ID: search.FieldKey, Text: "implicit.endpoint"}}) {
 		t.Fatalf("endpoint fields = %+v", got)
+	}
+}
+
+func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
+	ctx := t.Context()
+	const key = "item"
+	const limit = 1 << 20
+	const empty = `{"b":"beta","a":["alpha beta",""]}`
+	text := strings.Replace(empty, `""`, `"`+strings.Repeat(".", limit-len(empty)-len(key)-1)+`"`, 1)
+	doc := vertexSearchDocument(key, &v1.Vertex{Value: &v1.Vertex_String_{String_: text}})
+	source := search.DiskSource{Store: "node", Corpus: "search", Fingerprint: "workspace", Epoch: 1, Watermark: time.Unix(1000, 0).UTC()}
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	analyzer := search.NewScriptAwareAnalyzer()
+	opts := []search.IndexOption{search.WithPositions(), search.WithAnalysisLimits(search.SearchAnalysisLimits{MaxDocumentBytes: limit})}
+	if err := search.BuildDiskBase(ctx, db, 1, source, func(func(search.DiskDocument, error) bool) {}, analyzer, opts...); err != nil {
+		t.Fatal(err)
+	}
+	index, err := search.OpenDiskIndex(ctx, db, 1, source, analyzer, nil, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := func(yield func(search.DiskDocument, error) bool) {
+		yield(search.DiskDocument{Key: key, Document: doc}, nil)
+	}
+	refused := errors.New("projection has no shared workspace")
+	run := func(available uint64) ([]search.Result[string], error) {
+		t.Helper()
+		out, _, err := index.SearchPrefixAtWithWorkspace(ctx, "alpha beta", "", 1, nil, search.MatchOptions{}, true,
+			search.Budget{}, source.Watermark, changes, func(bytes uint64) error {
+				if bytes > available {
+					return refused
+				}
+				return nil
+			})
+		return out, err
+	}
+	if out, err := run(64 << 10); out != nil || !errors.Is(err, refused) {
+		t.Fatalf("wide production JSON escaped projection admission: %v, %v", out, err)
+	}
+	if out, err := run(8 << 20); err != nil || len(out) != 1 || out[0].ID != key {
+		t.Fatalf("legal maximum-width JSON did not retain its phrase hit: %v, %v", out, err)
+	}
+	doc = vertexSearchDocument(key, &v1.Vertex{Value: &v1.Vertex_String_{String_: text + " "}})
+	out, err := run(64 << 10)
+	var analysisLimit *search.AnalysisLimitError
+	if out != nil || !errors.As(err, &analysisLimit) || analysisLimit.Kind != search.LimitDocumentBytes {
+		t.Fatalf("oversized JSON became a workspace failure: %v, %v", out, err)
 	}
 }
 
