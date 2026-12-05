@@ -3,6 +3,7 @@ package graphstore
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -342,8 +343,19 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 
 func TestSealNormalizedStagedGraph(t *testing.T) {
 	at := time.Unix(100, 0).UTC()
-	for _, family := range []string{"empty Edge", "elapsed Source", "elapsed Vertex", "elapsed floor"} {
-		t.Run(family, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "empty Edge"},
+		{name: "live ordered Source"},
+		{name: "elapsed Source", want: "normalized staged Graph contains an elapsed Source"},
+		{name: "elapsed Vertex", want: "normalized staged Graph contains an elapsed Vertex"},
+		{name: "elapsed floor", want: "normalized staged Graph contains an elapsed floor"},
+		{name: "missing incoming marker", want: "staged graph projections"},
+		{name: "orphan Edge census", want: "Edge floor census without a deadline marker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, rows := openGraphSealTestStore(t)
 			prior := db.CommittedRevision()
@@ -358,9 +370,14 @@ func TestSealNormalizedStagedGraph(t *testing.T) {
 				if err := errors.Join(rows.PutEdge(w, gen, key, Edge{}), rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen)); err != nil {
 					return err
 				}
-				switch family {
-				case "elapsed Source":
-					return rows.PutSource(w, gen, key, SourceID{ContribID: [24]byte{1}}, Source{HLC: stamp, Expiration: at})
+				switch tc.name {
+				case "live ordered Source", "elapsed Source":
+					expiration := at
+					if tc.name == "live ordered Source" {
+						expiration = at.Add(time.Nanosecond)
+					}
+					source := Source{HLC: stamp, Expiration: expiration}
+					return rows.ReplaceSource(w, gen, key, SourceID{ContribID: [24]byte{1}}, nil, &source)
 				case "elapsed Vertex":
 					return rows.PutVertex(w, gen, key.Tail, Vertex[string]{HLC: stamp, Expiration: at})
 				case "elapsed floor":
@@ -374,18 +391,162 @@ func TestSealNormalizedStagedGraph(t *testing.T) {
 			if err := errors.Join(target.BuildTopologyStats(ctx), target.BuildTombstoneDeadlines(ctx)); err != nil {
 				t.Fatal(err)
 			}
+			if tc.name == "missing incoming marker" || tc.name == "orphan Edge census" {
+				if err := target.Apply(func(gen uint64, w Writer) error {
+					if tc.name == "missing incoming marker" {
+						key, err := rowcodec.FamilyPrefix(gen, rowcodec.IncomingEdgeFamily)
+						if err != nil {
+							return err
+						}
+						w.Delete(key)
+					} else {
+						index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+						w.Delete(deadlineRowPrefix(gen, index.family))
+						w.Delete(index.revisionKey(gen))
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			err = rows.SealNormalizedStagedGraph(ctx, target, at)
-			if family == "empty Edge" {
+			if tc.want == "" {
 				if err != nil {
-					t.Fatalf("an empty physical Edge failed normalized sealing: %v", err)
+					t.Fatalf("valid hidden graph failed normalized sealing: %v", err)
 				}
 				return
 			}
-			if !errors.Is(err, ErrInvalidRow) || !errors.Is(target.Publish(ctx, nil), ErrGenerationGraphUnverified) ||
-				db.CommittedRevision() != prior {
-				t.Fatalf("normalized sealing admitted elapsed rows: revision=%d err=%v", db.CommittedRevision(), err)
+			if !errors.Is(err, ErrInvalidRow) || !strings.Contains(err.Error(), tc.want) ||
+				!errors.Is(target.Publish(ctx, nil), ErrGenerationGraphUnverified) || db.CommittedRevision() != prior {
+				t.Fatalf("normalized seal for %s: revision=%d err=%v", tc.name, db.CommittedRevision(), err)
 			}
 		})
+	}
+}
+
+func TestSealNormalizedStagedGraphChecksExactTombstoneOwners(t *testing.T) {
+	ctx := t.Context()
+	db, rows := openGraphSealTestStore(t)
+	at := time.Unix(100, 0).UTC()
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	witnesses := func(view *ReadView) TombstoneWitnesses {
+		t.Helper()
+		vertex, e1 := view.VertexTombstoneWitness(ctx)
+		contribution, e2 := view.ContributionTombstoneWitness(ctx)
+		edge, e3 := view.EdgeTombstoneWitness(ctx)
+		if err := errors.Join(e1, e2, e3); err != nil || !vertex.Certified() || !contribution.Certified() || !edge.Certified() {
+			t.Fatalf("floor witnesses unavailable: %v", err)
+		}
+		return TombstoneWitnesses{Vertex: vertex, Contribution: contribution, Edge: edge}
+	}
+	previous, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer previous.Close()
+	stale := witnesses(previous)
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1, NodeID: db.NodeID()}, Expiration: at.Add(time.Second)}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, "key", Vertex[string]{Value: "active"}),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexTombstone, Key: "deleted"}, floor),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: ContributionTombstone, Tail: "tail", Head: "head", ContribID: [24]byte{1}}, floor),
+			rows.PutFloor(w, gen, FloorKey[string]{Kind: EdgeTombstone, Tail: "tail", Head: "head"}, floor),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	current := witnesses(active)
+	if stale.Vertex == current.Vertex || stale.Contribution == current.Contribution || stale.Edge == current.Edge {
+		t.Fatal("fixture did not advance all three acknowledged owners")
+	}
+	newTarget := func(withVertexDeadline bool) *Generation {
+		t.Helper()
+		target, err := db.BeginSnapshotGenerationContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(target.Abort)
+		if err := target.Apply(func(gen uint64, w Writer) error {
+			return errors.Join(rows.PutVertex(w, gen, "key", Vertex[string]{Value: "selected", Expiration: at.Add(time.Second)}),
+				rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		indexes := tombstoneDeadlineIndexes[:]
+		if !withVertexDeadline {
+			indexes = indexes[1:]
+		}
+		if err := errors.Join(target.BuildTopologyStats(ctx), target.buildTombstoneDeadlines(ctx, indexes)); err != nil {
+			t.Fatal(err)
+		}
+		// Invalid input and an already canceled call must leave it possible
+		// to build and verify the original hidden graph.
+		if err := rows.SealNormalizedStagedGraph(ctx, target, time.Time{}); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("unsampled normalization: %v", err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := rows.SealNormalizedStagedGraph(canceled, target, at); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled normalization: %v", err)
+		}
+		if err := rows.SealNormalizedStagedGraph(ctx, target, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.SealNormalizedStagedGraph(ctx, target, at); !errors.Is(err, ErrGenerationGraphSealed) {
+			t.Fatalf("verified graph was allowed to reseal: %v", err)
+		}
+		return target
+	}
+	refused := func(target *Generation, expected TombstoneWitnesses, want string) {
+		t.Helper()
+		visit := func(uint64, uint64, *tarp.Snapshot) error {
+			t.Fatal("unproved owner reached selection callback")
+			return nil
+		}
+		pin, evidence, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, visit, expected)
+		if pin != nil || evidence != (TombstoneWitnesses{}) || selected || !errors.Is(err, ErrInvalidRow) || !strings.Contains(err.Error(), want) ||
+			db.CommittedRevision() != active.Revision {
+			t.Fatalf("refused selector = %v/%+v/%t/%v at revision %d", pin, evidence, selected, err, db.CommittedRevision())
+		}
+	}
+	incomplete := newTarget(false)
+	refused(incomplete, current, "selected Graph has no Vertex tombstone revision")
+	incomplete.Abort()
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.raw.Get(generationMarker(incomplete.ID())); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("aborted staging still visible to reclamation: %v", err)
+	}
+
+	target := newTarget(true)
+	refused(target, TombstoneWitnesses{Vertex: stale.Vertex, Contribution: current.Contribution, Edge: current.Edge}, "Vertex tombstone selector cut differs")
+	refused(target, TombstoneWitnesses{Vertex: current.Vertex, Contribution: stale.Contribution, Edge: current.Edge}, "Contribution tombstone selector cut differs")
+	refused(target, TombstoneWitnesses{Vertex: current.Vertex, Contribution: current.Contribution, Edge: stale.Edge}, "Edge floor selector cut differs")
+	pin, evidence, selected, err := target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, nil, current)
+	if err != nil || pin == nil || !selected {
+		t.Fatalf("retry with exact witness cut = %v/%t/%v", pin, selected, err)
+	}
+	defer pin.Close()
+	if want := witnesses(pin); evidence != want || evidence == current || !target.MatchesSelectedRead(pin) {
+		t.Fatalf("selected proof %v, want %v", evidence, want)
+	}
+	for _, sample := range []struct {
+		pin   *ReadView
+		value string
+	}{{active, "active"}, {pin, "selected"}} {
+		vertex, found, err := rows.GetVertex(sample.pin.Snapshot, sample.pin.Generation, "key")
+		if err != nil || !found || vertex.Value != sample.value {
+			t.Fatalf("pinned Vertex = %v/%t/%v, want %q", vertex, found, err, sample.value)
+		}
 	}
 }
 
