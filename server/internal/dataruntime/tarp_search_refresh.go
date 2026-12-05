@@ -189,9 +189,8 @@ func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView
 	if !errors.Is(err, tarp.ErrNotFound) {
 		return nil, err
 	}
-	// A true incoming graph replacement omitted the local Search source.
-	// Initialize a new epoch from the currently committed Graph relay. Borrow
-	// the same admission as base selection because this advances Graph revision.
+	// Initialize a missing Search source from the committed Graph relay.
+	// Borrow the base selector's admission because this advances Graph revision.
 	release, err := w.relay.diskSearch.holdAdmission(ctx)
 	if err != nil {
 		return nil, err

@@ -173,8 +173,8 @@ func (r *ServingRuntime) ClearDiskSearchSelection(ctx context.Context) error {
 	})
 }
 
-// initialize an empty accepted Search change stream underneath the verified
-// receiver-local relay cut. A graph generation replacement omits this row.
+// Initialize an empty Search change stream when enabling Search on a Graph
+// that has no active Search source.
 func (r *tarpRelay) ensureTarpSearchSource(ctx context.Context) error {
 	return r.db.Update(func(gen uint64, snap *tarp.Snapshot, batch *tarp.WriteBatch) error {
 		cut, err := readTarpSearchCut(ctx, snap, gen)
@@ -188,18 +188,22 @@ func (r *tarpRelay) ensureTarpSearchSource(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		node := r.db.NodeID()
-		digest := sha256.New()
-		digest.Write([]byte("Lantern disk Search source 2"))
-		digest.Write(node[:])
-		digest.Write(binary.BigEndian.AppendUint64(nil, gen))
-		digest.Write(relay.digest[:])
-		digest.Write(cut.digest[:])
-		cut.epoch = gen
-		cut.first = cut.last + 1
-		cut.disabled = false
-		copy(cut.digest[:], digest.Sum(nil))
-		batch.Put(tarpServiceKey(gen, tarpSearchSource), cut.encode())
+		batch.Put(tarpServiceKey(gen, tarpSearchSource), r.newTarpSearchSource(gen, relay.digest, cut).encode())
 		return ctx.Err()
 	})
+}
+
+func (r *tarpRelay) newTarpSearchSource(gen uint64, relayDigest [sha256.Size]byte, cut tarpSearchCut) tarpSearchCut {
+	node := r.db.NodeID()
+	digest := sha256.New()
+	digest.Write([]byte("Lantern disk Search source 2"))
+	digest.Write(node[:])
+	digest.Write(binary.BigEndian.AppendUint64(nil, gen))
+	digest.Write(relayDigest[:])
+	digest.Write(cut.digest[:])
+	cut.epoch = gen
+	cut.first = cut.last + 1
+	cut.disabled = false
+	copy(cut.digest[:], digest.Sum(nil))
+	return cut
 }

@@ -371,10 +371,10 @@ func (l *Log) RetainedReferences() iter.Seq[Entry] {
 // dedup on (origin, origin_seq), so this stamping is mandatory for
 // any payload that re-enters the system via Subscribe relay.
 //
-// This legacy append path assumes a failed WAL.Write definitely aborted and
-// permits retry with the same seq. A real WAL failure may be indeterminate,
-// so Append is not a receipt-safe commit seam. New receipt-capable writes
-// must use [Log.CommitWithPublication], which fails closed on that ambiguity.
+// This legacy append path permits retry with the same seq after an unclassified
+// WAL failure. It fences when the WAL directly proves a committed interruption.
+// New receipt-capable writes must use [Log.CommitWithPublication], which also
+// fails closed when a WAL result is indeterminate.
 func (l *Log) Append(op MutationOp, ts hlc.Timestamp, stampers ...SeqStamper) (Entry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -390,7 +390,9 @@ func (l *Log) Append(op MutationOp, ts hlc.Timestamp, stampers ...SeqStamper) (E
 	entry := Entry{Seq: seq, HLC: ts, Op: op}
 	reference, err := l.writeForRing(l.wal, entry, l.retentionPlanner(entry.Seq))
 	if err != nil {
-		if !definitelyAborted(err) {
+		if IsCommittedWALInterruption(err) {
+			l.markUnusableLocked(ErrPublicationInterrupted)
+		} else if !definitelyAborted(err) {
 			l.legacyWALUncertain = true
 		}
 		return Entry{}, err

@@ -38,7 +38,7 @@ type RowApplyWindow func(generation, revision uint64, active bool)
 // UpdateRowsWithApplyWindow has UpdateRows' publication semantics and exposes
 // its ordinary synchronous Apply window without acquiring another read pin.
 func (db *DB) UpdateRowsWithApplyWindow(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow) error {
-	return db.updateRows(ctx, prepare, window, TombstoneWitnesses{}, nil, 0)
+	return db.updateRows(ctx, prepare, window, TombstoneWitnesses{}, nil, rowUpdateLimits{})
 }
 
 // UpdateRowsWithVertexTombstoneWitness couples the selected D4 postimage to
@@ -58,7 +58,7 @@ func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
 	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses,
 ) (TombstoneWitnesses, error) {
 	var published TombstoneWitnesses
-	if err := db.updateRows(ctx, prepare, window, expected, &published, 0); err != nil {
+	if err := db.updateRows(ctx, prepare, window, expected, &published, rowUpdateLimits{}); err != nil {
 		return TombstoneWitnesses{}, err
 	}
 	return published, nil
@@ -76,15 +76,22 @@ func (db *DB) UpdateRowsWithScratchBudget(ctx context.Context,
 	if expected.Certified() {
 		witness = &published
 	}
-	err := db.updateRows(ctx, prepare, window, expected, witness, scratchBytes)
+	err := db.updateRows(ctx, prepare, window, expected, witness, rowUpdateLimits{scratchBytes: scratchBytes})
 	if err != nil {
 		return TombstoneWitnesses{}, err
 	}
 	return published, nil
 }
 
+type rowUpdateLimits struct {
+	scratchBytes uint64
+	// A finite page derives its lease from the checked edits and refuses a
+	// whole-generation copy if the staged writer reaches a limit.
+	finitePage bool
+}
+
 func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow,
-	expected TombstoneWitnesses, published *TombstoneWitnesses, scratchBytes uint64,
+	expected TombstoneWitnesses, published *TombstoneWitnesses, limits rowUpdateLimits,
 ) (result error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -105,7 +112,8 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	}
 	batch := boundedUpdate{generation: db.head.active, sizer: sizer, ctx: ctx, snapshot: snap, db: db}
 	var charge rowRunCharge
-	if scratchBytes != 0 {
+	chargeScratch := limits.scratchBytes != 0 || limits.finitePage
+	if chargeScratch {
 		batch.charge = &charge
 	}
 	if published != nil {
@@ -180,6 +188,14 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			return fmt.Errorf("%w: Source retirement has no vacant selector slot", ErrInvalidManifest)
 		}
 		next.sourceRetirement = batch.sourceRetirement
+		sample := batch.retirementSample
+		defer func() {
+			// All row publication paths acknowledge the same head. This also
+			// accounts for a committed write whose scratch cleanup then fails.
+			if db.head.revision == next.revision && db.head.sourceRetirement == next.sourceRetirement {
+				db.setSourceRetirementSample(sample)
+			}
+		}()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -194,12 +210,12 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
 	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
 	plan.db, plan.snapshot = db, snap
-	if scratchBytes != 0 {
+	if chargeScratch {
 		// This writer gate covers every user of rowRunFiles. One lease
 		// covers the primary sorter, both derived sorters and merge overlap.
 		// A denied lease still permits coalescing entirely in memory.
 		allowance := charge.finish()
-		if charge.overflow || allowance > scratchBytes {
+		if charge.overflow || limits.scratchBytes != 0 && allowance > limits.scratchBytes {
 			allowance = 0
 		}
 		plan.useByteLease(&rowrun.ByteLease{Limit: allowance, Volume: db.volumeBudget.Load()})
@@ -252,7 +268,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	err = db.commitStagedRows(ctx, snap, next, &plan)
-	if batch.sourceRetirement == 0 && canReplaceStagedLimit(err) {
+	if !limits.finitePage && batch.sourceRetirement == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
 			// Full-generation copy has a different publication footprint.
 			return errors.Join(ErrRowRunScratchBudget, err)
@@ -450,15 +466,17 @@ func canReplaceStagedLimit(err error) bool {
 // The digest bounds what the ordinary writer retains after its batch overflows.
 type sourceRetirementPreparation struct {
 	sourceRetirement uint64
+	retirementSample sourceRetirementSample
 	hasDescriptor    bool
 	descriptor       [sha256.Size]byte
 }
 
-func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64) error {
+func (p *sourceRetirementPreparation) stageSourceRetirementGeneration(gen uint64, sample sourceRetirementSample) error {
 	if gen == 0 || p.sourceRetirement != 0 {
 		return fmt.Errorf("%w: duplicate or invalid Source retirement intent", ErrInvalidManifest)
 	}
 	p.sourceRetirement = gen
+	p.retirementSample = sample
 	return nil
 }
 

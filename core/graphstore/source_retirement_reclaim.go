@@ -94,6 +94,7 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 	if err := db.commitSourceRetirementPage(ctx, next, edits); err != nil {
 		return false, false, err
 	}
+	db.setSourceRetirementSample(remaining.sample())
 	if next.sourceRetirement == 0 && head.sourceRetirement != head.active {
 		db.requestReclamation()
 	}

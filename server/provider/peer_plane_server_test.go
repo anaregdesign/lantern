@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -345,8 +346,17 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 			t.Fatalf("seed %s: %v", key, err)
 		}
 	}
-	server, cleanup, err := NewPeerPlaneServer(PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}, peer, replication, limits,
-		slog.New(slog.NewTextHandler(io.Discard, nil)), certified, nil)
+	planeConfig := PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, invalidSize := range []int{0, 1} {
+		invalid := limits
+		invalid.MaxRecvMsgBytes = invalidSize
+		if server, cleanup, err := NewPeerPlaneServer(planeConfig, peer, replication, invalid, logger, certified, nil); err == nil {
+			cleanup()
+			t.Fatalf("signed peer listener accepted unusable Resume limit %d: %v", invalidSize, server)
+		}
+	}
+	server, cleanup, err := NewPeerPlaneServer(planeConfig, peer, replication, limits, logger, certified, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,4 +467,50 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	cancelRetry()
 	_ = retry.Close()
 	waitPins(0)
+
+	oversized := connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: strings.Repeat("x", peerSubscribeMaxRequestBytes+1)})
+	oversized.Header().Set(peerauth.DomainHeader, domain)
+	rejected, err := client.Subscribe(ctx, oversized)
+	if err == nil {
+		defer func() { _ = rejected.Close() }()
+		if rejected.Receive() {
+			t.Fatal("oversized Subscribe received a frame")
+		}
+		err = rejected.Err()
+	}
+	if connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("ordinary Subscribe did not enforce its smaller request limit: %v", err)
+	}
+
+	stopLive := make([]context.CancelFunc, peerSubscribeStreamsPerMember)
+	for i := range stopLive {
+		stream, stop := open(relayCapacity + 1)
+		stopLive[i] = stop
+		if header := stream.ResponseHeader(); header.Get("Content-Type") == "" {
+			t.Fatal("live stream did not complete its handshake")
+		}
+	}
+	assertRefused(relayCapacity+1, full, true, connect.CodeResourceExhausted)
+	stopLive[0]()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		stream, stop := open(1)
+		if stream.Receive() {
+			stop()
+			break
+		}
+		stop()
+		if connect.CodeOf(stream.Err()) != connect.CodeResourceExhausted {
+			t.Fatalf("ordinary Subscribe did not recover after stream cancellation: %v", stream.Err())
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("ordinary Subscribe cancellation did not refund the stream slot")
+		case <-ticker.C:
+		}
+	}
+	for _, stop := range stopLive[1:] {
+		stop()
+	}
 }

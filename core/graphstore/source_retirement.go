@@ -187,7 +187,7 @@ func (c *EdgeSourceRetirementCursor[K]) matchesRevision(revision, rawRevision ui
 
 type sourceRetirementWriter interface {
 	activeSourceWriter
-	stageSourceRetirementGeneration(uint64) error
+	stageSourceRetirementGeneration(uint64, sourceRetirementSample) error
 }
 
 // EdgeEndpointsLiveAt checks each endpoint's header and attachment
@@ -256,7 +256,7 @@ func (r *Rows[K, V]) StageProvenEdgeSourceRetirement(
 	if err != nil {
 		return false, err
 	}
-	if err := writer.stageSourceRetirementGeneration(gen); err != nil {
+	if err := writer.stageSourceRetirementGeneration(gen, debt.sample()); err != nil {
 		return false, err
 	}
 	b.Put(key, value)

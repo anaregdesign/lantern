@@ -609,6 +609,29 @@ func (r *selectedGraphSnapshotRebuild) complete(ctx context.Context) error {
 	return r.stage.CompletePinnedWithTombstoneWitnesses(ctx, view, r.pinErr, r.d4.expected, r.d4.published)
 }
 
+// Stage the receiver's Search journal anchor alongside the selected relay.
+// A derived Search base can reopen or rebuild independently of this cut.
+func (r *tarpRelay) stageSnapshotRelayCut(gen uint64, b graphstore.Writer, relay tarpRelayCut) {
+	b.Put(tarpServiceKey(gen, tarpRelayManifest), relay.encode(r.namespace))
+	if r.trackSearch {
+		b.Put(tarpServiceKey(gen, tarpSearchSource), r.newTarpSearchSource(gen, relay.digest, tarpSearchCut{}).encode())
+	}
+}
+
+func (r *tarpRelay) verifySnapshotSearchSource(ctx context.Context, snap *tarp.Snapshot, gen uint64, relay tarpRelayCut) error {
+	if !r.trackSearch {
+		return nil
+	}
+	got, err := readTarpSearchCut(ctx, snap, gen)
+	if err != nil {
+		return err
+	}
+	if got != r.newTarpSearchSource(gen, relay.digest, tarpSearchCut{}) {
+		return errTarpSearchCut
+	}
+	return nil
+}
+
 // publishTarpGraphSnapshot runs under the final publication latch. The
 // generation checks its original active revision before selecting the target.
 func (s *Executor) publishTarpGraphSnapshot(
@@ -675,7 +698,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
 	if err := projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
-		b.Put(tarpServiceKey(gen, tarpRelayManifest), next.encode(r.namespace))
+		r.stageSnapshotRelayCut(gen, b, next)
 		return nil
 	}); err != nil {
 		return nil, err
@@ -712,6 +735,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 			if !projection.matchesCuts(active, staged) || actual != next ||
 				!prepared.origins.seal.matches(projection.target, staged, actual) {
 				return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot publication cut changed")}
+			}
+			if err := r.verifySnapshotSearchSource(ctx, snap, staged, actual); err != nil {
+				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
 			if projection.method == snapshotProjectionEdgeInsertion {
 				rows, err := diskRows()
@@ -1283,7 +1309,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
 	err = projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
-		b.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
+		r.stageSnapshotRelayCut(gen, b, cut)
 		b.Put(tarpServiceKey(gen, tarpReceiptManifest), stage.ledger.encode())
 		b.Put(tarpServiceKey(gen, tarpReceiptBaseline), raw)
 		return nil
@@ -1331,6 +1357,9 @@ func (s *Executor) publishTarpReceiptBaseline(
 			}
 			if got != cut || ledger != stage.ledger {
 				return errors.New("Tarp receipt baseline cut mismatch")
+			}
+			if err := r.verifySnapshotSearchSource(ctx, snap, staged, got); err != nil {
+				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
 			if projection.edgeRemoval != nil {
 				rows, err := diskRows()

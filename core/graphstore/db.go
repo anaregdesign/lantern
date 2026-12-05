@@ -122,6 +122,8 @@ type DB struct {
 	// Live or abandoned managed Snapshot reservation. Writes hold mu after
 	// open. Storage observations load it without entering the writer gate.
 	snapshotGeneration atomic.Uint64
+
+	sourceRetirementSample atomic.Pointer[sourceRetirementSample]
 }
 
 type generationReadPins struct {
@@ -226,8 +228,9 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if expected != (hlc.NodeID{}) && head.node != expected {
 		return nil, ErrNodeMismatch
 	}
+	var debt sourceRetirementDebt
 	if recovered {
-		debt, err := readSourceRetirementDebt(ctx, snap, head)
+		debt, err = readSourceRetirementDebt(ctx, snap, head)
 		if err != nil {
 			return nil, err
 		}
@@ -258,6 +261,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	if err := verifyTombstoneDeadlines(ctx, snap, head.active, false); err != nil {
 		return nil, err
 	}
+	db.setSourceRetirementSample(debt.sample())
 	return db, nil
 }
 
@@ -272,6 +276,10 @@ func (db *DB) StorageObservation() tarpstorage.Observation {
 	observation := tarpstorage.Observe(db.raw, db.btreeBudget)
 	if db.snapshotGeneration.Load() != 0 {
 		observation.GraphSnapshotGenerationReservations = 1
+	}
+	if debt := db.sourceRetirementSample.Load(); debt != nil {
+		observation.GraphSourceRetirementPendingPairs = debt.pairs
+		observation.GraphSourceRetirementPendingEncodedBytes = debt.encodedBytes
 	}
 	rowRuns := db.rowRunFiles.Observe()
 	observation.GraphRowRunOpenFiles = rowRuns.OpenFiles

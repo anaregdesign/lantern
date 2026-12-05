@@ -97,6 +97,15 @@ peer Add shares the queue-owned original Edge, Contribution IDs and Receipt
 data with its receiver decision. The receiver retains its own accepted
 positions and detaches outward wire messages.
 
+A disjoint ordinary Add can also revive an expired endpoint for a selected
+Edge. It retains a compact predecessor consisting of the selected Vertex
+header, causal floors and payload identity. Count one maximum encoded Vertex
+row in the process budget for the exclusive writer's raw verification.
+GraphStore checks the indexed attachment size before loading it, and the
+operation retains only the checked identity across publication or repair.
+The revived Vertex remains part of that Original if an independent
+Contribution Delete retires its accepted Sources first.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first
@@ -136,6 +145,11 @@ row buffers bound its row workspace, and only actual frontier advances retain
 undo state. The serving origin tracker stages those advances before selector
 publication and releases them in the Log boundary callback. A refused selector
 restores the tracker to its prior values. Old readers retain their original pin.
+When Search is enabled, native GraphOnly and Receipt Snapshot selection
+includes an empty Graph Search journal anchored to the same receiver-local
+relay digest. The derived Search index can rebuild separately. Reopening the
+selected cut can verify the existing journal without advancing the Graph
+revision.
 
 `PeerStatus` and healthy replication and CDC cursors read Tarp Origin rows
 from a pinned publication cut. The acknowledged tip, count and proof root
@@ -195,7 +209,10 @@ Fresh namespaced GraphOnly startup certifies an empty topology at its initial
 revision. Reopen and staged Snapshot verify the durable Edge headers,
 incoming rows, endpoint degrees and totals on the same cut. On reopen, each
 expiry chunk checks the prior cut and binds its exact successor before
-startup publishes the final topology. The
+startup publishes the final topology. A chunk that needs staged writing
+reserves its row runs, engine input and candidate DATA from the same volume
+budget. Configured refusal keeps completed chunks and leaves the current
+chunk unapplied at its original cursor. The
 GraphCache serves settled headers from that cut and tracks their occupancy
 with a scalar. An accepted writer that needs a temporary bucket transfers
 occupancy to the bucket. Acknowledgement returns a retained header to
@@ -261,18 +278,42 @@ position without loading the value. Eviction between queuing and delivery
 ends the stream with a retryable error. The next cursor admission decides
 whether the peer needs a Snapshot.
 
-The namespaced GraphOnly and Receipt peer planes advertise counted Resume on
-authenticated `PeerStatus` when finite message limits permit it. Pump and
+The ordinary signed Subscribe handler admits four streams per certified
+member within the cohort limit. These slots cover request decoding, an idle
+live follower and a same-responder Snapshot tail through handler exit.
+The request frame is limited to 16 KiB or the configured smaller read limit.
+
+The signed GraphOnly and Receipt peer planes require finite message limits
+that support counted Resume and advertise it on authenticated `PeerStatus`. Pump and
 anti-entropy send an ordered, sealed Origin upload over the admitted HTTP/2
 stream. The responder separately accounts for upload decoding, member-owned
-scratch, the retained-history proof and delivered response bytes. It proves
-continuity against a committed cut before emitting mutations in relay order.
+scratch, live stream slots, the retained-history proof and delivered response
+bytes. Each certified member can hold two streams within the cohort limit.
+The responder proves continuity against a committed cut before emitting
+mutations in relay order.
 At the end of the captured relay suffix, a stream with at most one ahead
 Origin releases the upload file and member scratch reservation. It keeps a
-single admitted position when needed to suppress earlier live sequences.
+single admitted position when needed to suppress earlier live sequences and
+holds its stream slot through handler exit.
 Requests with several ahead Origins retain their charged upload until closing.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
+
+Pump and anti-entropy query a single Origin on the committed cut. An unscoped
+durable `PeerStatus` returns the complete vector through 128 Origins. Above
+that limit it requires a point query before visiting rows. Ordinary portable
+resume captures hold at most 128 durable Origin rows and require counted
+Resume for a larger verified frontier. Anti-entropy discards local Snapshot
+resume positions for peers that have left discovery.
+
+An ordinary peer mutation received ahead of its predecessor charges the
+encoded frame and a separate 32 MiB shared logical allowance for retained
+protobuf structure before cloning. Promotion to the frontier keeps that
+charge until publication or discard, including Original repair. A contiguous
+mutation uses a separate 32 MiB structure allowance and one extra slot for a
+wire-admitted frontier when its normal allowance is full. A predecessor can
+enter even when the future buffer is full. The structure allowance remains
+with an Original through repair.
 
 An admitted private Snapshot request holds the runtime export credit before
 decoding the request and through transport cleanup. Direct Snapshot callers

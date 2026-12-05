@@ -50,6 +50,38 @@ func (e *DefiniteWALAbort) Unwrap() error {
 	return e.Cause
 }
 
+// CommittedWALInterruption certifies that the WAL has durably committed the
+// assigned entry, but that the writer's post-commit handoff failed. A WAL
+// owner must return it directly and only after proving the commit. A wrapped
+// assertion, lost acknowledgement or unknown physical result is indeterminate.
+type CommittedWALInterruption struct{ Cause error }
+
+func (e *CommittedWALInterruption) Error() string {
+	if e == nil || e.Cause == nil {
+		return ErrPublicationInterrupted.Error()
+	}
+	return fmt.Sprintf("%v: %v", ErrPublicationInterrupted, e.Cause)
+}
+
+func (e *CommittedWALInterruption) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func (e *CommittedWALInterruption) Is(target error) bool {
+	return e != nil && target == ErrPublicationInterrupted
+}
+
+// IsCommittedWALInterruption reports direct proof that the assigned entry
+// committed without releasing visibility. Joined or wrapped assertions cannot
+// override evidence that a write is indeterminate.
+func IsCommittedWALInterruption(err error) bool {
+	interruption, ok := err.(*CommittedWALInterruption)
+	return ok && interruption != nil && !errors.Is(err, ErrWALIndeterminate) && !errors.Is(err, ErrLegacyWALUncertain)
+}
+
 // writeReadyLocked checks all conditions that prevent assignment of another
 // sequence. The caller holds l.mu.
 func (l *Log) writeReadyLocked() error {
@@ -86,6 +118,10 @@ func definitelyAborted(err error) bool {
 // classifyWALFailureLocked accepts seq reuse only when the WAL proves that
 // its failed write could not reappear during recovery. The caller holds l.mu.
 func (l *Log) classifyWALFailureLocked(err error) error {
+	if IsCommittedWALInterruption(err) {
+		l.markUnusableLocked(ErrPublicationInterrupted)
+		return err
+	}
 	if definitelyAborted(err) {
 		return err
 	}
@@ -122,9 +158,11 @@ func (l *Log) markUnusableLocked(cause error) {
 //
 // A WAL error wrapped in [DefiniteWALAbort] certifies that the entry did not
 // commit: publish is skipped, status remains unchanged, and the seq may be
-// safely reused. Every other WAL error is indeterminate. In that case this
-// Log rejects future writes with [ErrWALIndeterminate], because reusing the
-// seq could conflict with a record recovered from durable storage. A panic
+// safely reused. A direct [CommittedWALInterruption] fences the Log with
+// [ErrPublicationInterrupted] before installing the entry. Other WAL errors
+// are indeterminate. The Log then rejects future writes with
+// [ErrWALIndeterminate], since reusing the seq could conflict with a record
+// recovered from durable storage. A panic
 // after WAL.Write succeeds also poisons the Log with
 // [ErrPublicationInterrupted] before propagating; callers must treat recovery
 // as incomplete rather than resume serving from it.
@@ -161,8 +199,8 @@ func (l *Log) CommitWithPostRingPublication(op MutationOp, ts hlc.Timestamp, rel
 
 // CommitPrepared carries operation-local state into the same WAL publication as
 // the assigned entry. The supplied write must commit through the configured
-// WAL and obey its durability and DefiniteWALAbort contract. For example, a
-// graph store can include rows from an open graph transaction in the commit.
+// WAL and obey its durability, [DefiniteWALAbort] and [CommittedWALInterruption]
+// contracts. A graph store can include rows from an open graph transaction.
 // With a RetainedStore, write plans retention for the encoded row and returns
 // the immutable reference for that commit.
 // The release callback has the same contract as CommitWithPostRingPublication.

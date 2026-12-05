@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -29,9 +30,11 @@ import (
 // These global bounds limit memory while a peer is missing; a rejected entry
 // remains absent from graph, log, and cutoff so anti-entropy can recover it.
 const (
-	maxPendingMutations = 4096
-	maxPendingBytes     = 32 << 20
-	maxPendingSeqGap    = 4096
+	maxPendingMutations       = 4096
+	maxPendingBytes           = 32 << 20
+	maxPendingFutureStructure = 32 << 20
+	maxPendingDirectStructure = 32 << 20
+	maxPendingSeqGap          = 4096
 )
 
 func mixedPendingCharge(wireBytes, items int) int {
@@ -65,22 +68,54 @@ func (s *Executor) pendingPredecessorBytes() int {
 }
 
 type pendingMutation struct {
-	mutation       *pb.Mutation // graph-only input owned through publication
-	receipt        receiptMutationEnvelope
-	receiptStamp   hlc.Timestamp           // admitted HLC of the owned receipt envelope
-	localReceipt   receiptMutationEnvelope // receiver-accepted WAL record retained across retries
-	walOp          mutationlog.MutationOp
-	vertexApproval *localVertexWALApproval
-	originProof    *pendingOriginProof
-	size           int
-	applied        bool // graph committed; retry the log append without applying twice
-	faulted        bool // relay WAL failed after graph apply; all CDC streams are gapped
-	released       bool // the Origin and relay have both published
-	opName         string
+	mutation        *pb.Mutation // graph-only input owned through publication
+	receipt         receiptMutationEnvelope
+	receiptStamp    hlc.Timestamp           // admitted HLC of the owned receipt envelope
+	localReceipt    receiptMutationEnvelope // receiver-accepted WAL record retained across retries
+	walOp           mutationlog.MutationOp
+	vertexApproval  *localVertexWALApproval
+	originProof     *pendingOriginProof
+	size            int
+	futureStructure int64 // held through promotion and any Original repair
+	directStructure int64
+	directFrontier  bool
+	applied         bool // graph committed; retry the log append without applying twice
+	faulted         bool // relay WAL failed after graph apply; all CDC streams are gapped
+	released        bool // the Origin and relay have both published
+	opName          string
 }
 
 type receiptMutationEnvelope interface {
 	GraphMutation() *pb.Mutation
+}
+
+func (s *Executor) preparePendingGraphStructure(m *pb.Mutation, pending *pendingMutation, future bool) error {
+	if future {
+		charge, err := protoschema.RetainedMessageStructureBytes(m, maxPendingFutureStructure-s.pendingFutureStructure)
+		pending.futureStructure = charge
+		return err
+	}
+	regular := maxPendingDirectStructure - s.pendingDirectStructure
+	limit := regular
+	if s.pendingDirectFrontier == nil {
+		// Keep one frontier available for a legal dense predecessor. The
+		// byte check bounds size by maxPendingBytes. The certified schema
+		// uses at most one retained structural node per encoded byte plus
+		// the root, including nil message slots. Reuse the wire envelope.
+		encoded := uint64(pending.size)
+		var certified bool
+		limit, certified = protoschema.CheckedBinaryDecodeCharge(m, encoded, encoded+1)
+		if !certified {
+			return protoschema.ErrUncertifiedRequestSchema
+		}
+	}
+	charge, err := protoschema.RetainedMessageStructureBytes(m, limit)
+	if err != nil {
+		return err
+	}
+	pending.directStructure = charge
+	pending.directFrontier = charge > regular
+	return nil
 }
 
 func (s *Executor) validateReplicatedReceiptEnvelope(envelope receiptMutationEnvelope) error {
@@ -160,7 +195,7 @@ func (s *Executor) commitReplicatedReceipt(
 	ts hlc.Timestamp,
 	pending *pendingMutation,
 ) (string, error) {
-	if err := s.admitOriginWrite(ctx, origin, seq-1); err != nil {
+	if err := s.admitOriginWrite(ctx, origin, seq-1, false); err != nil {
 		return "", err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
@@ -715,7 +750,7 @@ func (s *Executor) prepareLocalMutationLocked() error {
 		return connect.NewError(connect.CodeInternal, errors.New("mutation origin state is unavailable"))
 	}
 	localSeq := s.localOriginSequence()
-	if err := s.admitOriginWrite(context.Background(), origin, localSeq); err != nil {
+	if err := s.admitOriginWrite(context.Background(), origin, localSeq, true); err != nil {
 		return err
 	}
 	if localSeq == ^uint64(0) {
@@ -734,7 +769,7 @@ func (s *Executor) repairLocalOriginWrite(ctx context.Context, pending *pendingM
 		if !bytes.Equal(m.GetOrigin(), origin[:]) || m.GetSeq() == 0 {
 			return connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
 		}
-		if err := s.admitOriginWrite(ctx, origin, m.GetSeq()-1); err != nil {
+		if err := s.admitOriginWrite(ctx, origin, m.GetSeq()-1, false); err != nil {
 			return err
 		}
 		defer s.replicationCutMu.closeAdmittedOrigin()
@@ -1339,11 +1374,15 @@ func (s *Executor) publishRemoteMutation(
 		if mixed != nil {
 			size = mixedPendingCharge(size, len(mixed.Receipts))
 		}
-		if !s.canAdmitPendingMutation(size, m.GetSeq()-committed > 1) {
+		future := m.GetSeq()-committed > 1
+		if !s.canAdmitPendingMutation(size, future) {
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
 		pending := &pendingMutation{receipt: receipt, size: size}
 		if receipt == nil {
+			if err := s.preparePendingGraphStructure(m, pending, future); err != nil {
+				return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation structure: %w", err))
+			}
 			pending.mutation = cloneQueuedMutation(m)
 		} else {
 			// The decoded envelope owns the original Receipt intent. Its
@@ -1364,6 +1403,12 @@ func (s *Executor) publishRemoteMutation(
 		queue[m.GetSeq()] = pending
 		s.pendingCount++
 		s.pendingBytes += size
+		s.pendingFutureStructure += pending.futureStructure
+		if pending.directFrontier {
+			s.pendingDirectFrontier = pending
+		} else {
+			s.pendingDirectStructure += pending.directStructure
+		}
 	}
 	result.released, err = s.drainRemoteOriginFrom(ctx, origin, committed)
 	return result, err
@@ -1502,7 +1547,7 @@ func (s *Executor) drainRemoteOriginFrom(ctx context.Context, origin hlc.NodeID,
 // The ordinary peer drain owns one admitted cut per operation. Later queued
 // entries begin only after the previous entry's ring and Origin release.
 func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeID, seq uint64, pending *pendingMutation) error {
-	if err := s.admitOriginWrite(ctx, origin, seq-1); err != nil {
+	if err := s.admitOriginWrite(ctx, origin, seq-1, false); err != nil {
 		return err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
@@ -1643,6 +1688,12 @@ func (s *Executor) dropPending(origin hlc.NodeID, seq uint64) {
 		}
 		s.pendingCount--
 		s.pendingBytes -= pending.size
+		s.pendingFutureStructure -= pending.futureStructure
+		if s.pendingDirectFrontier == pending {
+			s.pendingDirectFrontier = nil
+		} else {
+			s.pendingDirectStructure -= pending.directStructure
+		}
 		s.clearPublicationFault(pending)
 	}
 	if len(queue) == 0 {

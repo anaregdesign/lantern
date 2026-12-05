@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"sync/atomic"
 	"time"
@@ -509,10 +510,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 		err = r.db.UpdateRowsWithApplyWindow(context.Background(), prepare, window)
 	}
 	if err == nil {
+		interrupt := func(operation string, cause error) error {
+			return &mutationlog.CommittedWALInterruption{Cause: fmt.Errorf("%s: %w", operation, cause)}
+		}
 		if stagedReset != nil && (len(keys.Contributions) != 0 || expectedD4.Contribution != publishedD4.Contribution) {
 			// The staged Reset holds the graph lock and owns no Contribution
 			// tombstones. Recovery must settle any unexpected witness change.
-			return nil, &tarp.OpError{Operation: "acknowledge Edge reset Contribution witness", Outcome: tarp.Committed, Err: graphstore.ErrInvalidRow}
+			return nil, interrupt("acknowledge Edge reset Contribution witness", graphstore.ErrInvalidRow)
 		}
 		if retiring {
 			r.reclaimPending.Store(new(byte))
@@ -532,7 +536,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				ackErr = addOwner.StorageRepairPublished()
 			}
 			if ackErr != nil {
-				return nil, &tarp.OpError{Operation: "acknowledge Edge Add publication", Outcome: tarp.Committed, Err: ackErr}
+				return nil, interrupt("acknowledge Edge Add publication", ackErr)
 			}
 		case resetOwner != nil || stagedReset != nil:
 			// The reset acknowledgement settles its exact Edge and endpoint rows.
@@ -581,7 +585,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			}
 		}
 		if err := r.graph.StorageVertexTombstonesPublished(expectedD4.Vertex, publishedD4.Vertex); err != nil {
-			return nil, &tarp.OpError{Operation: "acknowledge Vertex tombstone publication", Outcome: tarp.Committed, Err: err}
+			return nil, interrupt("acknowledge Vertex tombstone publication", err)
 		}
 		switch {
 		case stagedReset != nil:
@@ -596,7 +600,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			err = r.graph.StorageEdgeWritePublished(expectedD4.Edge, publishedD4.Edge, keys)
 		}
 		if err != nil {
-			return nil, &tarp.OpError{Operation: "acknowledge Edge tombstone publication", Outcome: tarp.Committed, Err: err}
+			return nil, interrupt("acknowledge Edge tombstone publication", err)
 		}
 		contributionKeys := keys.Contributions
 		if tx, ok := staged.(*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex]); ok {
@@ -605,21 +609,21 @@ func (r *tarpRelay) writeWithApplyWindow(
 			err = r.graph.StorageContributionTombstonesPublished(expectedD4.Contribution, publishedD4.Contribution, contributionKeys)
 		}
 		if err != nil {
-			return nil, &tarp.OpError{Operation: "acknowledge Contribution tombstone publication", Outcome: tarp.Committed, Err: err}
+			return nil, interrupt("acknowledge Contribution tombstone publication", err)
 		}
 		if vertexSettlement != nil {
 			if err := vertexSettlement.StorageVerticesSettled(context.Background(), vertexKeys); err != nil {
-				return nil, &tarp.OpError{Operation: "settle Vertex descriptors", Outcome: tarp.Committed, Err: err}
+				return nil, interrupt("settle Vertex descriptors", err)
 			}
 		}
 		if add, ok := staged.(interface{ StorageNewEdgesSettled(context.Context) error }); ok {
 			if err := add.StorageNewEdgesSettled(context.Background()); err != nil {
-				return nil, &tarp.OpError{Operation: "settle Edge descriptors", Outcome: tarp.Committed, Err: err}
+				return nil, interrupt("settle Edge descriptors", err)
 			}
 		}
 		if retainedAdd, ok := staged.(*graphcache.StoredEdgeAddOwner[string, *pb.Vertex]); ok {
 			if err := retainedAdd.StorageFiniteEndpointsSettled(context.Background()); err != nil {
-				return nil, &tarp.OpError{Operation: "settle repaired Add endpoints", Outcome: tarp.Committed, Err: err}
+				return nil, interrupt("settle repaired Add endpoints", err)
 			}
 		}
 		if staged == nil {
@@ -634,12 +638,12 @@ func (r *tarpRelay) writeWithApplyWindow(
 				}
 			}
 			if err != nil {
-				return nil, &tarp.OpError{Operation: "settle implicit Edge endpoints", Outcome: tarp.Committed, Err: err}
+				return nil, interrupt("settle implicit Edge endpoints", err)
 			}
 		}
 		if create, ok := staged.(*graphcache.EdgeCreateTransaction[string, *pb.Vertex]); ok {
 			if err := create.StorageCreateEdgesSettled(context.Background()); err != nil {
-				return nil, &tarp.OpError{Operation: "settle Create Edge descriptors", Outcome: tarp.Committed, Err: err}
+				return nil, interrupt("settle Create Edge descriptors", err)
 			}
 		}
 		if prepared != nil {

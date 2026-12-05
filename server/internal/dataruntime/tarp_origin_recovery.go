@@ -23,6 +23,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 // An Origin recovery image is scratch derived from an already certified
@@ -370,12 +371,32 @@ func (image *originRecoveryImage) rotate(ctx context.Context, dir string, before
 // Callers serialize publication on the GraphStore publication cut. The lock
 // also keeps file access and the shutdown lifetime independent of that cut.
 type tarpOriginRecovery struct {
-	mu           sync.RWMutex
-	scratch      originRecoveryScratch
-	base         *originRecoveryImage
-	delta        []OriginState
-	acknowledged tarpOriginWitness
-	closed       bool
+	mu              sync.RWMutex
+	scratch         originRecoveryScratch
+	base            *originRecoveryImage
+	delta           []OriginState
+	acknowledged    tarpOriginWitness
+	rotationCleanup originRotationCleanup
+	closed          bool
+}
+
+// originRotationCleanup owns the one unsettled shared-volume charge from a
+// fresh rotation. The charge covers the overlap until a file actually closes.
+type originRotationCleanup struct {
+	image *originRecoveryImage
+	lease *scratch.VolumeLease
+}
+
+func (cleanup *originRotationCleanup) close() error {
+	if cleanup.image == nil {
+		return nil
+	}
+	if err := cleanup.image.close(); err != nil {
+		return err
+	}
+	cleanup.lease.Release()
+	*cleanup = originRotationCleanup{}
+	return nil
 }
 
 // tarpOriginRecoveryReuse identifies a checked independent image and its
@@ -476,7 +497,7 @@ func (state *tarpOriginRecovery) matches(witness *tarpAcknowledgedOrigins) bool 
 // Reserve room before the GraphStore WAL runs. Rotation rewrites an already
 // acknowledged image and may fail without making the subsequent write
 // indeterminate. A qualified native writer requires a prepared successor.
-func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID) error {
+func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID, volume *scratch.VolumeBudget) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if !state.matches(prior) {
@@ -485,15 +506,60 @@ func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior 
 	if err := state.base.check(state.base.witness); err != nil {
 		return err
 	}
+	var cleanupErr error
+	if volume != nil {
+		cleanupErr = state.rotationCleanup.close()
+	}
 	index := state.deltaIndex(id)
 	if len(state.delta) < cap(state.delta) || index < len(state.delta) && state.delta[index].Origin == id {
 		return nil
+	}
+	if volume != nil {
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		return state.rotateFresh(ctx, dir, volume)
 	}
 	next, err := state.base.rotate(ctx, dir, state.base.witness, state.acknowledged, state.delta)
 	if err != nil {
 		return err
 	}
 	_ = state.base.close()
+	state.base = next
+	state.delta = state.delta[:0]
+	return nil
+}
+
+// rotateFresh runs under the recovery owner lock. Only additional physical
+// scratch for a new local admission shares the optional volume budget.
+func (state *tarpOriginRecovery) rotateFresh(ctx context.Context, dir string, volume *scratch.VolumeBudget) (result error) {
+	builder, err := state.scratch.newBuilder(ctx, dir, state.acknowledged)
+	if err != nil {
+		return err
+	}
+	cleanup := originRotationCleanup{image: builder.image}
+	defer func() {
+		if err := cleanup.close(); err != nil {
+			state.rotationCleanup = cleanup
+			result = errors.Join(result, err)
+		}
+	}()
+	cleanup.lease, err = volume.Reserve(ctx, cleanup.image.file, cleanup.image.scratchBytes, 1)
+	if err != nil {
+		return err
+	}
+	if err := state.base.visitMerged(ctx, state.delta, func(row OriginState) error {
+		return builder.add(ctx, row)
+	}); err != nil {
+		return err
+	}
+	next, err := builder.finish(ctx)
+	if err != nil {
+		return err
+	}
+	// The equivalent verified image becomes the base. The overlap remains
+	// charged until the prior image's file and any name have been released.
+	cleanup.image = state.base
 	state.base = next
 	state.delta = state.delta[:0]
 	return nil
@@ -548,17 +614,21 @@ func (state *tarpOriginRecovery) close() error {
 	defer state.mu.Unlock()
 	state.closed = true
 	state.delta = nil
+	cleanupErr := state.rotationCleanup.close()
 	if state.base == nil {
-		return nil
+		return cleanupErr
 	}
 	err := state.base.close()
 	state.base = nil
-	return err
+	return errors.Join(cleanupErr, err)
 }
 
 func originRecoveryReadError(err error) error {
 	if errors.Is(err, errInvalidTarpOriginProof) {
 		return connect.NewError(connect.CodeDataLoss, err)
+	}
+	if errors.Is(err, scratch.ErrVolumeBudget) {
+		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	var rpcErr *connect.Error
 	if errors.As(err, &rpcErr) {

@@ -269,6 +269,13 @@ func (a *AntiEntropy) tickAll(ctx context.Context) {
 		}
 		peers = resolved
 	}
+	a.resumeMu.Lock()
+	for addr := range a.resumeLocal {
+		if !slices.Contains(peers, addr) {
+			delete(a.resumeLocal, addr)
+		}
+	}
+	a.resumeMu.Unlock()
 	a.observedMu.Lock()
 	for addr := range a.observedSeq {
 		if !slices.Contains(peers, addr) {

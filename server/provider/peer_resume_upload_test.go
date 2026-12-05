@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,6 +156,103 @@ func TestNativeResumeTLSHTTP2HonorsUploadAdmissionAndHandoff(t *testing.T) {
 	wire.waitSlots(t, 0)
 	if calls.Load() != 1 {
 		t.Fatalf("verified uploads handed off %d times", calls.Load())
+	}
+}
+
+func TestNativeResumeTLSHTTP2HoldsStreamCreditAfterUpload(t *testing.T) {
+	first, last := hlc.NodeID{1}, hlc.NodeID{3}
+	raw := snapshotorigin.AppendGraphRow(snapshotorigin.AppendGraphRow(nil, first, 5), last, 11)
+	frames := nativeResumeTestFrames(raw)
+	live := make(chan struct{}, 3)
+	firstCanceled, firstReturn := make(chan struct{}), make(chan struct{})
+	allowFirstReturn := sync.OnceFunc(func() { close(firstReturn) })
+	defer allowFirstReturn()
+	var calls atomic.Int32
+	wire := startNativeResumeWire(t, 1024, func(ctx context.Context, upload *dataruntime.StagedResumeUpload, send func(*pb.Mutation) error) error {
+		isFirst := calls.Add(1) == 1
+		if err := upload.Close(); err != nil {
+			return err
+		}
+		if err := send(nil); err != nil {
+			return err
+		}
+		live <- struct{}{}
+		<-ctx.Done()
+		if isFirst {
+			close(firstCanceled)
+			<-firstReturn
+		}
+		return ctx.Err()
+	})
+	capacity := &wire.handler.capacity
+	capacity.mu.Lock()
+	maxScratch := capacity.scratchRemaining
+	capacity.mu.Unlock()
+	waitResources := func(wantStreams int) {
+		t.Helper()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			capacity.mu.Lock()
+			streams, scratch := capacity.streams, capacity.scratchRemaining
+			capacity.mu.Unlock()
+			decoders := len(wire.handler.uploads)
+			if streams == wantStreams && scratch == maxScratch && decoders == 0 {
+				return
+			}
+			select {
+			case <-wire.ctx.Done():
+				t.Fatalf("stream count %d, free scratch %d, decoders %d; want %d/%d/0", streams, scratch, decoders, wantStreams, maxScratch)
+			case <-ticker.C:
+			}
+		}
+	}
+	start := func(client graphv1connect.LanternNativeResumeServiceClient, ctx context.Context) {
+		t.Helper()
+		stream := wire.open(t, client, ctx, true)
+		for _, frame := range frames {
+			sendNativeResumeFrame(t, stream, frame)
+		}
+		if err := stream.CloseRequest(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-live:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	firstClient, secondClient := wire.connectClient(t), wire.connectClient(t)
+	firstCtx, stopFirst := context.WithCancel(wire.ctx)
+	defer stopFirst()
+	start(firstClient, firstCtx)
+	start(secondClient, wire.ctx)
+	waitResources(2)
+	refusedBeforeDecode := func() {
+		t.Helper()
+		denied := wire.open(t, secondClient, wire.ctx, true)
+		// This would be InvalidArgument if it reached the upload decoder.
+		sendNativeResumeFrame(t, denied, &pb.SubscribeWithResumeRequest{})
+		_ = denied.CloseRequest()
+		_, err := denied.Receive()
+		if connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("third live stream admission = %v", err)
+		}
+	}
+	refusedBeforeDecode()
+	stopFirst()
+	select {
+	case <-firstCanceled:
+	case <-wire.ctx.Done():
+		t.Fatal(wire.ctx.Err())
+	}
+	refusedBeforeDecode()
+	allowFirstReturn()
+	waitResources(1)
+	start(firstClient, wire.ctx)
+	waitResources(2)
+	if calls.Load() != 3 {
+		t.Fatalf("admitted handoffs = %d, want 3", calls.Load())
 	}
 }
 
@@ -498,26 +596,36 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 	}
 }
 
-func TestPeerResumeScratchMembersAndBytesReleaseIndependently(t *testing.T) {
-	pool := peerResumeScratch{perMember: make(map[[16]byte]int), maxSlots: 6, remaining: 100}
-	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
-	first, second, third := pool.reserve(a, 20), pool.reserve(a, 20), pool.reserve(b, 20)
-	if first == nil || second == nil || third == nil || pool.reserve(a, 0) != nil || pool.reserve(c, 41) != nil {
-		t.Fatal("scratch did not enforce exact member or aggregate byte ownership")
+func TestPeerResumeStreamAndScratchCreditsReleaseIndependently(t *testing.T) {
+	pool := peerStreamCapacity{
+		streamsPerMember: make(map[[16]byte]int), maxStreams: 4, maxPerMember: 2, scratchRemaining: 100,
 	}
-	fourth := pool.reserve(c, 40)
-	if fourth == nil {
-		t.Fatal("two retained cursors on one member blocked another member")
+	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
+	first, second := pool.reserveStream(a), pool.reserveStream(a)
+	third, fourth := pool.reserveStream(b), pool.reserveStream(c)
+	firstScratch, secondScratch := pool.reserveScratch(20), pool.reserveScratch(80)
+	if first == nil || second == nil || third == nil || fourth == nil ||
+		firstScratch == nil || secondScratch == nil || pool.reserveScratch(1) != nil || pool.reserveStream(c) != nil {
+		t.Fatal("credits did not enforce stream count and scratch bytes")
+	}
+	firstScratch()
+	retryScratch := pool.reserveScratch(20)
+	if retryScratch == nil || pool.reserveStream(a) != nil {
+		t.Fatal("refunded disk credit also returned a live stream slot")
+	}
+	fourth()
+	if pool.reserveStream(a) != nil {
+		t.Fatal("a free cohort slot bypassed the member limit")
 	}
 	second()
-	retry := pool.reserve(a, 20)
-	if retry == nil {
-		t.Fatal("released scratch did not refund member and byte authority")
+	replacement := pool.reserveStream(a)
+	if replacement == nil || pool.reserveScratch(1) != nil {
+		t.Fatal("refunded stream credit did not stay independent of scratch capacity")
 	}
-	for _, release := range []func(){first, third, fourth, retry} {
+	for _, release := range []func(){first, third, replacement, secondScratch, retryScratch} {
 		release()
 	}
-	if pool.count != 0 || len(pool.perMember) != 0 || pool.remaining != 100 {
-		t.Fatalf("scratch remains charged: count=%d bytes=%d", pool.count, pool.remaining)
+	if pool.streams != 0 || len(pool.streamsPerMember) != 0 || pool.scratchRemaining != 100 {
+		t.Fatalf("credits remain charged: streams=%d free scratch=%d", pool.streams, pool.scratchRemaining)
 	}
 }

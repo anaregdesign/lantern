@@ -13,6 +13,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -1258,6 +1259,8 @@ func TestOnlineStorageExpiryErrorOutcomes(t *testing.T) {
 		{name: "busy staged admission", err: &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrBusy}},
 		{name: "space staged admission", err: &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}},
 		{name: "space without outcome", err: tarp.ErrNoSpace, fence: true},
+		{name: "configured space admission", err: &tarp.OpError{Outcome: tarp.NotApplied, Err: scratch.ErrVolumeBudget}},
+		{name: "configured space without outcome", err: scratch.ErrVolumeBudget, fence: true},
 		{name: "unhealthy space failure", err: errors.Join(tarp.ErrUnhealthy, &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}), fence: true},
 		{name: "committed space failure", err: &tarp.OpError{Outcome: tarp.Committed, Err: tarp.ErrNoSpace}, fence: true},
 		{name: "uncertain space failure", err: &tarp.OpError{Outcome: tarp.Unknown, Err: tarp.ErrNoSpace}, fence: true},
