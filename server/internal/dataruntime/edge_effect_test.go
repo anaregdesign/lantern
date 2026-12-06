@@ -4009,8 +4009,8 @@ func TestCertifiedReceiptDirtyOrdinaryAddRollsBackOnDefiniteRefusal(t *testing.T
 
 func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		peer, resetFirst, cold bool
+		name                                      string
+		peer, resetFirst, cold, existing, corrupt bool
 	}{
 		{name: "local Add first"},
 		{name: "local Reset first", resetFirst: true},
@@ -4020,6 +4020,9 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 		{name: "local cold endpoints Reset first", cold: true, resetFirst: true},
 		{name: "peer cold endpoints Add first", cold: true, peer: true},
 		{name: "peer cold endpoints Reset first", cold: true, peer: true, resetFirst: true},
+		{name: "local existing bucket waits for Reset", cold: true, existing: true, resetFirst: true},
+		{name: "peer existing bucket waits for Reset", cold: true, existing: true, peer: true, resetFirst: true},
+		{name: "peer existing bucket with broken Source order fences", cold: true, existing: true, peer: true, corrupt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -4057,7 +4060,7 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				}
 				expiry := time.Now().Add(10 * time.Minute)
 				pair := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
-				reverse := graphstore.EdgeKey[string]{Tail: pair.Head, Head: pair.Tail}
+				seedPair := graphstore.EdgeKey[string]{Tail: pair.Head, Head: pair.Tail}
 				seedFirst, seedLast := graphcache.ContribID{0xf2}, graphcache.ContribID{0xf3}
 				wantEdges := 1
 				if tc.cold {
@@ -4083,11 +4086,17 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				}
 				defer func() { _ = old.Close() }()
 
+				wantWeight, wantBucketIncrease := float32(7), 1
+				if tc.existing {
+					pair = seedPair
+					wantWeight, wantBucketIncrease = 15, 0
+				}
+				tail, head := strings.TrimPrefix(pair.Tail, keyspace.DataPrefix), strings.TrimPrefix(pair.Head, keyspace.DataPrefix)
 				id := graphcache.ContribID{0xf1}
 				request := &pb.AddEdgesRequest{
 					Edges: []*pb.Edge{
-						{Tail: "new-tail", Head: "new-head", Weight: 7, Expiration: timestamppb.New(expiry)},
-						{Tail: "new-tail", Head: "new-head", Weight: 99, Expiration: timestamppb.New(expiry.Add(time.Minute))},
+						{Tail: tail, Head: head, Weight: 7, Expiration: timestamppb.New(expiry)},
+						{Tail: tail, Head: head, Weight: 99, Expiration: timestamppb.New(expiry.Add(time.Minute))},
 					},
 					ContribIds: [][]byte{id[:], id[:]},
 				}
@@ -4101,15 +4110,24 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 					Hlc: newHLC(time.Now().Add(2*time.Millisecond).UnixNano(), addOrigin),
 					Op:  &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: physical}},
 				}
-				outcomes := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: 7}, {Effective: 7}}
+				outcomes := []graphcache.EdgeAddOutcome{{Accepted: true, Effective: wantWeight}, {Effective: wantWeight}}
 				apply := func(reject error) error {
 					t.Helper()
-					defer rejectStoredAddStage(t, rt, outcomes, reject)()
+					if tc.existing && reject != nil {
+						write := rt.tarp.stage
+						defer func() { rt.tarp.stage = write }()
+						rt.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer, graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+							t.Fatal("waiting Add reached a Graph row writer")
+							return reject
+						}
+					} else {
+						defer rejectStoredAddStage(t, rt, outcomes, reject)()
+					}
 					if tc.peer {
 						return svc.ApplyMutation(ctx, incoming)
 					}
 					reply, err := svc.Public().AddEdges(ctx, request)
-					if err == nil && (reply.GetWritten() != 2 || !slices.Equal(reply.GetEffectiveWeights(), []float32{7, 7})) {
+					if err == nil && (reply.GetWritten() != 2 || !slices.Equal(reply.GetEffectiveWeights(), []float32{wantWeight, wantWeight})) {
 						t.Fatalf("Add reply lost its ordered results: %v", reply)
 					}
 					return err
@@ -4126,15 +4144,18 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 					}
 					return header
 				}
+				readSeedHeader := func(view *graphstore.ReadView) graphstore.Edge {
+					t.Helper()
+					header, found, err := rows.GetEdge(view.Snapshot, view.Generation, seedPair)
+					if err != nil || !found {
+						t.Fatalf("missing seed bucket: %t/%v", found, err)
+					}
+					return header
+				}
 				orderedSeed := func(view *graphstore.ReadView) []graphstore.SourceEntry {
 					t.Helper()
-					recovery := rows.Recovery(view.Rows())
-					header, found, err := recovery.GetEdge(reverse)
-					if err != nil || !found {
-						t.Fatalf("missing reverse bucket: %t/%v", found, err)
-					}
 					var sources []graphstore.SourceEntry
-					for source, err := range recovery.OrderedSources(ctx, reverse, header) {
+					for source, err := range rows.Recovery(view.Rows()).OrderedSources(ctx, seedPair, readSeedHeader(view)) {
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -4143,9 +4164,11 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 					return sources
 				}
 				var priorHeaders [2]graphstore.VertexHeader
+				var priorEdge graphstore.Edge
 				var priorSources []graphstore.SourceEntry
 				if tc.cold {
 					priorHeaders = [2]graphstore.VertexHeader{vertexHeader(old, pair.Tail), vertexHeader(old, pair.Head)}
+					priorEdge = readSeedHeader(old)
 					priorSources = orderedSeed(old)
 					if len(priorSources) != 2 || priorSources[0].ID.ContribID != seedFirst || priorSources[1].ID.ContribID != seedLast {
 						t.Fatalf("fixture did not select both reverse Sources in canonical order: %+v", priorSources)
@@ -4164,7 +4187,10 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 					if floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), resetPair); err != nil || floors != wantFloor {
 						t.Fatalf("Reset floors = %+v/%v, want %+v", floors, err, wantFloor)
 					}
-					if !selected {
+					if floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), pair); err != nil || floors != (graphstore.EdgeCausalFloors{}) {
+						t.Fatalf("Add changed the target causal floors: %+v/%v", floors, err)
+					}
+					if !selected && !tc.existing {
 						if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, pair); err != nil {
 							t.Fatal(err)
 						}
@@ -4176,8 +4202,17 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 						found != selected || found && !source.Equal(wantSource) {
 						t.Fatalf("Add Source = %+v/%t/%v, want %+v/%t", source, found, err, wantSource, selected)
 					}
-					if tc.cold && !slices.Equal(orderedSeed(view), priorSources) {
-						t.Fatal("Add changed the reverse bucket's existing Sources or order")
+					if tc.cold {
+						wantSources := priorSources
+						if tc.existing && selected {
+							wantSources = append(slices.Clone(priorSources), graphstore.SourceEntry{ID: graphstore.SourceID{ContribID: id}, Source: wantSource})
+						}
+						got := orderedSeed(view)
+						if readSeedHeader(view) != priorEdge || !slices.EqualFunc(got, wantSources, func(a, b graphstore.SourceEntry) bool {
+							return a.ID == b.ID && a.Source.Equal(b.Source)
+						}) {
+							t.Fatalf("Add changed the seed header or the exact ordered Sources: %+v, want %+v", got, wantSources)
+						}
 					}
 					for i, key := range []string{pair.Tail, pair.Head} {
 						want := graphstore.TopologyDegree{}
@@ -4185,10 +4220,10 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 							if got := vertexHeader(view, key); got != priorHeaders[i] {
 								t.Fatalf("Add changed the selected Vertex %q: %+v, want %+v", key, got, priorHeaders[i])
 							}
-							if i == 0 {
-								want.In = 1
-							} else {
+							if key == seedPair.Tail {
 								want.Out = 1
+							} else {
+								want.In = 1
 							}
 						} else if vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil ||
 							found != selected || found && (vertex.Value != nil || !vertex.Expiration.Equal(expiry)) {
@@ -4199,10 +4234,12 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 								t.Fatalf("Add unexpectedly wrote Vertex floor %d for %q: %+v/%t/%v", kind, key, floor, found, err)
 							}
 						}
-						if selected && key == pair.Tail {
-							want.Out = 1
-						} else if selected {
-							want.In = 1
+						if selected && !tc.existing {
+							if key == pair.Tail {
+								want.Out++
+							} else {
+								want.In++
+							}
 						}
 						if degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key); err != nil || degree != want {
 							t.Fatalf("implicit Vertex %q degree = %+v/%v, want %+v", key, degree, err, want)
@@ -4218,26 +4255,73 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 					}
 					wantRevision++
 				}
-				if err := apply(refusal); !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable {
-					t.Fatalf("definite Add refusal: %v", err)
-				}
-				if tip, _ := rt.log.LastSeq(); tip != beforeTip || rt.GraphStore().CommittedRevision() != wantRevision ||
-					rt.ReceiptStats().HighWaterMillis != wantClock || requireCommittedOriginSequence(t, svc, addOrigin) != beforeOrigin ||
-					svc.publicationFaultCount != 1 || svc.pendingLocalMutation != nil || svc.receiptCommitFaulted ||
-					svc.provedPeerGraphOwner(resetOrigin) != held || rt.graph.StorageError() != nil || rt.graph.EdgeCount() != wantEdges {
-					t.Fatal("refused Add changed the selected cut beyond its separate peer clock write or took custody")
-				}
-				if tc.peer {
-					queued := svc.pendingMutations[addOrigin][incoming.Seq]
-					if queued == nil || queued.applied || queued.faulted || queued.walOp != nil || queued.originProof != nil ||
-						!proto.Equal(queued.mutation, incoming) {
-						t.Fatalf("peer Add did not keep only its immutable delivery: %+v", queued)
+				if tc.corrupt {
+					// Deliberately remove only the primary; the ordered fold must
+					// fail rather than treating the damaged cut as a deferral.
+					if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+						return rows.DeleteSource(batch, gen, seedPair, graphstore.SourceID{ContribID: seedFirst})
+					}); err != nil {
+						t.Fatal(err)
 					}
+					err := apply(refusal)
+					if connect.CodeOf(err) != connect.CodeInternal || !errors.Is(err, graphstore.ErrInvalidRow) ||
+						!strings.Contains(err.Error(), "Source order does not match primary") || errors.Is(err, errReceiptEdgeAddPreimage) ||
+						!errors.Is(rt.graph.StorageError(), graphstore.ErrInvalidRow) || !svc.receiptCommitFaulted ||
+						svc.provedPeerGraphOwner(resetOrigin) != held {
+						t.Fatalf("corrupt checked cut was not fenced: %v", err)
+					}
+					if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+						if _, err := view.Snapshot.Get(tarpOriginKey(view.Generation, addOrigin)); !errors.Is(err, tarp.ErrNotFound) {
+							t.Fatalf("corrupt cut changed durable Add Origin: %v", err)
+						}
+						if _, err := view.Snapshot.Get(tarpEntryKey(view.Generation, beforeTip+1)); !errors.Is(err, tarp.ErrNotFound) {
+							t.Fatalf("corrupt cut added a durable Relay entry: %v", err)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := checkCut(old, hlc.Timestamp{}, false); err != nil {
+						t.Fatal(err)
+					}
+					return
 				}
-				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
-					return checkCut(view, hlc.Timestamp{}, false)
-				}); err != nil {
-					t.Fatal(err)
+				attempts := 1
+				var wantRefusal error = refusal
+				if tc.existing {
+					attempts, wantRefusal = 2, errReceiptEdgeAddPreimage
+				}
+				for range attempts {
+					if err := apply(refusal); !errors.Is(err, wantRefusal) || connect.CodeOf(err) != connect.CodeUnavailable {
+						t.Errorf("definite Add refusal: %v", err)
+					}
+					if tip, _ := rt.log.LastSeq(); tip != beforeTip || rt.GraphStore().CommittedRevision() != wantRevision ||
+						rt.ReceiptStats().HighWaterMillis != wantClock || requireCommittedOriginSequence(t, svc, addOrigin) != beforeOrigin ||
+						svc.publicationFaultCount != 1 || svc.pendingLocalMutation != nil || svc.receiptCommitFaulted ||
+						svc.provedPeerGraphOwner(resetOrigin) != held || requireCommittedOriginSequence(t, svc, resetOrigin) != 0 ||
+						rt.graph.StorageError() != nil ||
+						rt.graph.EdgeCount() != wantEdges || rt.graph.ResidentEdgeCount() != 0 {
+						t.Errorf("refused Add changed the cut or custody: revision %d (want %d), faults %d, Receipt fence %t, Graph fault %v",
+							rt.GraphStore().CommittedRevision(), wantRevision, svc.publicationFaultCount, svc.receiptCommitFaulted, rt.graph.StorageError())
+					}
+					if tc.peer {
+						queued := svc.pendingMutations[addOrigin][incoming.Seq]
+						if queued == nil || queued.applied || queued.faulted || queued.walOp != nil || queued.originProof != nil ||
+							!proto.Equal(queued.mutation, incoming) {
+							t.Fatalf("peer Add did not keep only its immutable delivery: %+v", queued)
+						}
+					}
+					if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+						if _, err := view.Snapshot.Get(tarpEntryKey(view.Generation, beforeTip+1)); !errors.Is(err, tarp.ErrNotFound) {
+							t.Fatalf("refused Add changed durable Relay after %d: %v", beforeTip, err)
+						}
+						return checkCut(view, hlc.Timestamp{}, false)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if t.Failed() {
+						return
+					}
 				}
 
 				repairReset := func() {
@@ -4297,7 +4381,7 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				if err := errors.Join(old.Close(), rt.Close()); err != nil {
 					t.Fatal(err)
 				}
-				rt, svc = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, wantEdges+1)
+				rt, svc = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, wantEdges+wantBucketIncrease)
 				if err := svc.ApplyMutation(ctx, reset); err != nil {
 					t.Fatal(err)
 				}

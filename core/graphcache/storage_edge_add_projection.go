@@ -12,6 +12,10 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// ErrStoredEdgeAddAwaitingReset is a pre-write refusal to promote a selected
+// Receipt Edge while a detached Reset owns an applied Original.
+var ErrStoredEdgeAddAwaitingReset = errors.New("graphcache: Add to a selected Edge must wait for detached Reset publication")
+
 // prepareOrdinaryStoredEdgeAppendLocked plans omitted buckets on the same
 // cut that certifies their original headers. The ordinary WAL keeps only
 // its request's changes and the ordered fold, even for a large base bucket.
@@ -52,6 +56,9 @@ func (c *GraphCache[S, T]) prepareOrdinaryStoredEdgeAppendLocked(
 		}
 		appendPlan := staged.storedAppend
 		if appendPlan == nil {
+			if c.storage.receiptVertexHeaders && c.storage.hasDetachedReset.Load() {
+				return ErrStoredEdgeAddAwaitingReset
+			}
 			return errStoredEdgeAddNeedsOwner
 		}
 		handled = make([]bool, len(items))

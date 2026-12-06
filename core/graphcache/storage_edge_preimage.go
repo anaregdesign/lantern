@@ -166,7 +166,8 @@ func (c *GraphCache[S, T]) withAppliedEdgeWriteCutLocked(
 	defer func() {
 		if closeErr := view.Close(); closeErr != nil {
 			err = c.storage.fence(errors.Join(err, closeErr))
-		} else if err != nil && !errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) &&
+		} else if err != nil && err != ErrStoredEdgeAddAwaitingReset &&
+			!errors.Is(err, ctx.Err()) && !errors.Is(err, errStoredEdgeAddNeedsOwner) &&
 			!errors.Is(err, ErrEdgeEndpointNotLive) && !errors.Is(err, ErrStoredVertexPutPreimage) && !errors.Is(err, ErrStoredVertexAbsencePending) {
 			err = c.storage.fence(err)
 		}

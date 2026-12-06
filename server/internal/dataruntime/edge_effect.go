@@ -959,7 +959,10 @@ func (s *Executor) applyOrdinaryStoredEdgeAdd(
 		}
 		if checked {
 			outcomes, effects, err := graph.AddEdgesCapturingStorageEffectsOnCheckedCut(ctx, items, ts, admission, owners)
-			if s.runtime.ReceiptsEnabled() && errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints) {
+			// A failed read pin release can join a storage fault to the Reset
+			// refusal. Only the bare refusal is safe to route to retry.
+			waitingForReset := s.runtime.namespaceFormat == keyspace.Version && err == graphcache.ErrStoredEdgeAddAwaitingReset
+			if s.runtime.ReceiptsEnabled() && (waitingForReset || errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints)) {
 				err = errors.Join(errReceiptEdgeAddPreimage, err)
 			}
 			return outcomes, effects, err

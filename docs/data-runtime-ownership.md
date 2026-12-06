@@ -242,6 +242,13 @@ operation can select first. Selected buckets, omitted live descriptors,
 and elapsed endpoints do not qualify for this route.
 The peer's separate retention clock write still precedes the Add stage.
 
+While the Reset is detached, a disjoint ordinary Add that needs to promote
+a selected bucket returns `Unavailable` before applying Graph. The Reset
+keeps its Original; the Add owns no Graph rows, Origin advance or Relay
+entry. A peer retains only its unapplied delivery and may already have
+observed its clock high-water. Retry after the Reset publishes; a failed
+preimage read or pin release is still a fault, not this deferral.
+
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
 Sources, keeping newer survivors and the selected causal floors. The first
