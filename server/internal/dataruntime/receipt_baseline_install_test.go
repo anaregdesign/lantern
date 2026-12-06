@@ -1187,6 +1187,44 @@ func TestInstallReceiptBaselineRejectsRetainedReceiptRegressionBeforeMarker(t *t
 	}
 }
 
+func TestReceiptBaselineDominanceReleasesRowsDuringDrain(t *testing.T) {
+	epoch := mutationreceipt.Epoch{1}
+	issued := time.UnixMilli(1)
+	receipt := func(n byte) mutationreceipt.Receipt {
+		return mutationreceipt.Receipt{
+			Intent: mutationreceipt.Intent{
+				ID:       receiptOperationID(t, epoch, issued, n),
+				Resource: mutationreceipt.ResourceIdentity{Key: strings.Repeat("key", int(n))},
+			},
+			Result:         []byte{n},
+			DeadlineMillis: 100,
+		}
+	}
+	first, last := receipt(2), receipt(4)
+	terminal := errors.New("receipt replay checksum mismatch")
+	var dominance *receiptBaselineDominance
+	dominance, stop := newReceiptBaselineDominance(10, func(yield func(mutationreceipt.Receipt, error) bool) {
+		for _, row := range []mutationreceipt.Receipt{receipt(1), first, receipt(3), last, receipt(5), receipt(6)} {
+			if !yield(row, nil) {
+				return
+			}
+			if dominance.row.Resource.Key != "" || dominance.row.Result != nil {
+				t.Error("consumed receipt still owns payload backing at producer advance")
+			}
+		}
+		yield(mutationreceipt.Receipt{}, terminal)
+	})
+	defer stop()
+	for _, row := range []mutationreceipt.Receipt{first, last} {
+		if err := dominance.retain(row); err != nil || dominance.missing {
+			t.Fatalf("retain selected receipt: missing=%t, err=%v", dominance.missing, err)
+		}
+	}
+	if err := dominance.finish(); !errors.Is(err, terminal) {
+		t.Fatalf("drain must report terminal replay error, got %v", err)
+	}
+}
+
 func TestInstallReceiptBaselineRejectsChangedActiveWitnessBeforeSelection(t *testing.T) {
 	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
 	image := newReceiptBaselineTestImage(t, config)

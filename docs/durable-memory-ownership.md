@@ -79,6 +79,31 @@ ordinary pending page can still overlap the next row. Independent old pins
 and Tarp's own scan, Apply and cached backing are separate; dropping the
 writer's reference does not force GC or establish a heap or RSS bound.
 
+**Native Receipt baseline restore.** The
+[dominance comparison](../server/internal/dataruntime/receipt_baseline_install.go)
+borrows the selected ledger scan and one incoming decoded original. The
+pull iterator carries only a signal and the consumer clears the row slot
+before the producer advances. In the native probe, the previous decoded
+4 MiB key no longer overlaps the next row in the terminal drain. The
+reusable raw frame buffer still has its wide capacity until the pass ends.
+The witness pass that follows has its own raw, decoded and re-encoded
+current row. A Receipt's resource strings alias the decoded protobuf;
+its copied result bytes do not.
+
+The retired union adds up to two input lookaheads, the current re-encoding
+and a copied page, not a collection of Originals. Ordinary pages target
+128 edits and 1 MiB and clear their pending relationships at Apply. A
+legal wide Original can carry its own relationship edits; that arena
+drops before the next input. Active staging can overlap two such bounded
+generation arenas (primary/bindings and deadline projection) with one
+current row and the fixed-depth deadline builder. Group staging and the
+later retired generation writer are separate. Relationship verification
+sorts bounded fixed-width postings, not decoded Receipts. Retired policy
+and count metadata are per epoch, not per Original. Count the receive and
+retired spool files and the canonical archive separately. A Tarp row
+returned to the caller is a raw input; the engine's own iterator, cache
+and Apply backing and independent old pins are separate.
+
 **Hidden Source census.** On one pinned native Snapshot generation,
 the [census](../core/graphstore/source_census.go) compares the validated
 ordered Edge tuple and at most eight incarnation bytes directly against
