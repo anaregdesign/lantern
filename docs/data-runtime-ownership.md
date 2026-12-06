@@ -153,11 +153,13 @@ unprojected Edge can replace an elapsed, omitted finite endpoint without
 writing a Source or changing incidence. A clean batch can combine these
 endpoint edits with Source appends on other selected Edges in one typed
 transaction. A new header can join with disjoint endpoints or share an
-unchanged permanent omitted endpoint with certified selected incidence. The
-stage retains one exact predecessor for that shared endpoint, leaves its
-Vertex row unchanged, and rechecks the original degree before the new
-incidence is selected. Absence and first-incidence proofs still use the same cut.
-Changing or finite shared endpoints and pending Originals do not qualify.
+unchanged, live omitted endpoint with certified selected incidence. For a
+finite shared endpoint, every new Source on the new header must expire no
+later than the endpoint. The stage retains one exact predecessor for that
+shared endpoint, leaves its Vertex row unchanged, and rechecks the original
+degree before the new incidence is selected. Absence and first-incidence
+proofs still use the same cut. Changing or elapsed shared endpoints and
+pending Originals do not qualify.
 The Vertex stage checks the predecessor's payload, deadline,
 HLC, floors and selected degree on one pin, once per shared endpoint, then
 rechecks them before writing. Only the payload identity is retained across

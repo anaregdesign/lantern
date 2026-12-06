@@ -4554,20 +4554,25 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 }
 
 func TestCertifiedReceiptPeerBornExpiredAppendStagesEndpoint(t *testing.T) {
-	checkCertifiedPeerBornExpiredAppend(t, true, "")
+	checkCertifiedPeerBornExpiredAppend(t, true, "", false)
 }
 
 func TestCertifiedPeerBornExpiredAppendBesideNewEdge(t *testing.T) {
-	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "isolated-tail") })
-	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "isolated-tail") })
+	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "isolated-tail", false) })
+	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "isolated-tail", false) })
 }
 
 func TestCertifiedPeerBornExpiredAppendBesideNewEdgeWithSharedHead(t *testing.T) {
-	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "head") })
-	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "head") })
+	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "head", false) })
+	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "head", false) })
 }
 
-func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail string) {
+func TestCertifiedPeerBornExpiredAppendBesideNewEdgeWithFiniteSharedHead(t *testing.T) {
+	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "head", true) })
+	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "head", true) })
+}
+
+func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail string, finiteSharedHead bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
@@ -4600,10 +4605,14 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 			t.Fatal(err)
 		}
 		const newHead, newTailValue = "absent-head", "selected payload"
+		var newTailExpiry time.Time
 		if newEdge {
-			if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{
-				Vertex: &pb.Vertex{Key: newTail, Value: &pb.Vertex_String_{String_: newTailValue}},
-			}); err != nil {
+			vertex := &pb.Vertex{Key: newTail, Value: &pb.Vertex_String_{String_: newTailValue}}
+			if finiteSharedHead {
+				newTailExpiry = deadline.Add(45 * time.Minute)
+				vertex.Expiration = timestamppb.New(newTailExpiry)
+			}
+			if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -4636,8 +4645,8 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 			t.Fatalf("selected finite endpoint = %+v/%t/%v", before, found, err)
 		}
 		head, found, err := rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, key.Head)
-		if err != nil || !found || !head.Metadata.Expiration.IsZero() {
-			t.Fatalf("selected permanent endpoint = %+v/%t/%v", head, found, err)
+		if err != nil || !found || !head.Metadata.Expiration.Equal(newTailExpiry) {
+			t.Fatalf("selected head = %+v/%t/%v, wanted expiry %v", head, found, err, newTailExpiry)
 		}
 		barrierKey := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key.Tail}
 		barrier, _, err := rows.GetFloor(old.Snapshot, old.Generation, barrierKey)
@@ -4701,6 +4710,9 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 		}
 		newKey := graphstore.EdgeKey[string]{Tail: keyspace.DataPrefix + newTail, Head: keyspace.DataPrefix + newHead}
 		liveExpiry, liveID := deadline.Add(time.Hour), graphcache.ContribID{0xe5}
+		if finiteSharedHead {
+			liveExpiry = deadline.Add(30 * time.Minute)
+		}
 		const liveWeight = float32(-3)
 		want := graphcache.EdgeAddOutcomes{{Effective: weight}, {Accepted: true, Effective: weight}}
 		accepted := []uint32{1}
@@ -4708,8 +4720,8 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 		var newTailBefore graphstore.VertexHeader
 		if newEdge {
 			newTailBefore, found, err = rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, newKey.Tail)
-			if err != nil || !found || !newTailBefore.Metadata.Expiration.IsZero() || newTailBefore.PayloadBytes == 0 {
-				t.Fatalf("new Edge needs a permanent selected tail: %+v/%t/%v", newTailBefore, found, err)
+			if err != nil || !found || !newTailBefore.Metadata.Expiration.Equal(newTailExpiry) || newTailBefore.PayloadBytes == 0 {
+				t.Fatalf("new Edge needs a selected tail: %+v/%t/%v", newTailBefore, found, err)
 			}
 			adds.Edges = append(adds.Edges, &pb.Edge{
 				Tail: newKey.Tail, Head: newKey.Head, Weight: liveWeight, Expiration: timestamppb.New(liveExpiry),
@@ -4737,10 +4749,18 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 			t.Helper()
 			gen, snap := view.Generation, view.Snapshot
 			if got, present, err := rows.GetVertexHeader(ctx, snap, gen, newKey.Tail); err != nil || !present || got != newTailBefore {
-				t.Fatalf("added incidence changed the permanent Vertex: %+v/%t/%v, want %+v", got, present, err, newTailBefore)
+				t.Fatalf("added incidence changed the selected Vertex: %+v/%t/%v, want %+v", got, present, err, newTailBefore)
 			}
 			if got, present, err := rows.GetVertex(snap, gen, newKey.Tail); err != nil || !present || got.Value.GetString_() != newTailValue {
-				t.Fatalf("added incidence changed the permanent Vertex payload: %+v/%t/%v", got, present, err)
+				t.Fatalf("added incidence changed the selected Vertex payload: %+v/%t/%v", got, present, err)
+			}
+			if finiteSharedHead {
+				for _, kind := range [...]graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+					floor := graphstore.FloorKey[string]{Kind: kind, Key: newKey.Tail}
+					if got, present, err := rows.GetFloor(snap, gen, floor); err != nil || present {
+						t.Fatalf("unexpected shared Vertex floor %v: %+v/%t/%v", kind, got, present, err)
+					}
+				}
 			}
 			if got, present, err := rows.GetVertex(snap, gen, newKey.Head); err != nil || present != selected ||
 				present && (!got.Expiration.Equal(liveExpiry) || got.Value.GetValue() != nil || got.HLC != (hlc.Timestamp{})) {
@@ -4796,7 +4816,7 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 				t.Fatalf("endpoint selected=%t reopened=%t: %+v/%t/%v", selected, reopened, vertex, present, err)
 			}
 			if got, present, err := rows.GetVertexHeader(ctx, snap, gen, key.Head); err != nil || !present || got != head {
-				t.Fatalf("permanent endpoint changed: %+v/%t/%v, want %+v", got, present, err, head)
+				t.Fatalf("selected head changed: %+v/%t/%v, want %+v", got, present, err, head)
 			}
 			wantBarrier := barrier
 			if reopened {
@@ -4898,6 +4918,13 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 		if err := svc.ApplyMutation(ctx, delivery); err != nil || calls != 2 || staged != 2 || !slices.Equal(outcomes, want) ||
 			rt.GraphStore().CommittedRevision() != wantClockRevision+1 || svc.pendingMutations[origin][1] != nil {
 			t.Fatalf("retry did not apply once: %v, writer=%T calls=%d staged=%d outcomes=%+v", err, writer, calls, staged, outcomes)
+		}
+		if finiteSharedHead {
+			for _, vertex := range rt.graph.SnapshotVertices() {
+				if vertex.Key == newKey.Tail {
+					t.Fatal("new incidence promoted the unchanged finite endpoint")
+				}
+			}
 		}
 		rt.tarp.stage = stage
 		if got := readWitness(rt, old); got != oldWitness {

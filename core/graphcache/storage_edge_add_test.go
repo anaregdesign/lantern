@@ -1869,9 +1869,10 @@ func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
 	existing := graphstore.EdgeKey[string]{Tail: "a", Head: "c"}
 	newOnSharedHead := graphstore.EdgeKey[string]{Tail: "b", Head: "d"}
 	for _, tc := range []struct {
-		name                           string
-		second                         graphstore.EdgeKey[string]
-		liveFirst, receipt, finiteHead bool
+		name                                   string
+		second                                 graphstore.EdgeKey[string]
+		liveFirst, receipt, declinesSharedHead bool
+		sharedHeadTTL                          time.Duration
 	}{
 		{name: "one bucket"},
 		{name: "endpoint only first", second: existing},
@@ -1879,15 +1880,20 @@ func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
 		{name: "Receipt attachment only drift after live append", second: existing, liveFirst: true, receipt: true},
 		{name: "new Edge uses permanent head", second: newOnSharedHead},
 		{name: "Receipt new Edge first uses permanent head", second: newOnSharedHead, liveFirst: true, receipt: true},
-		{name: "new Edge cannot borrow finite head", second: newOnSharedHead, finiteHead: true},
+		{name: "new Edge uses live finite head", second: newOnSharedHead, sharedHeadTTL: 2 * time.Minute},
+		{name: "Receipt new Edge first uses live finite head", second: newOnSharedHead, liveFirst: true, receipt: true, sharedHeadTTL: 2 * time.Minute},
+		{name: "new Source outlives finite head", second: newOnSharedHead, sharedHeadTTL: time.Second, declinesSharedHead: true},
+		{name: "shared finite head is elapsed", second: newOnSharedHead, sharedHeadTTL: -time.Second, declinesSharedHead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkStoredBornExpiredAppendPayloadDrift(t, tc.second, tc.liveFirst, tc.receipt, tc.finiteHead)
+			checkStoredBornExpiredAppendPayloadDrift(t, tc.second, tc.liveFirst, tc.receipt, tc.sharedHeadTTL, tc.declinesSharedHead)
 		})
 	}
 }
 
-func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, second graphstore.EdgeKey[string], liveFirst, receipt, finiteHead bool) {
+func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, second graphstore.EdgeKey[string], liveFirst, receipt bool,
+	sharedHeadTTL time.Duration, declinesSharedHead bool,
+) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -1896,8 +1902,8 @@ func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, second graphstore.Ed
 	shared := second != (graphstore.EdgeKey[string]{})
 	newHeader := second.Tail == "b"
 	headBefore := graphstore.Vertex[string]{Value: "retained", HLC: before.HLC}
-	if finiteHead {
-		headBefore.Expiration = deadline.Add(time.Hour)
+	if sharedHeadTTL != 0 {
+		headBefore.Expiration = deadline.Add(sharedHeadTTL)
 	}
 	_, db, rows := newStoredEdgeReadTestGraph(t, deadline, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
 		if err := rows.PutVertex(w, gen, key.Tail, before); err != nil || !shared {
@@ -1952,13 +1958,13 @@ func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, second graphstore.Ed
 			}
 		}
 	}
-	if finiteHead {
+	if declinesSharedHead {
 		for range 2 {
 			if tx, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil); err != nil || tx != nil {
 				if tx != nil {
 					tx.Abort()
 				}
-				t.Fatalf("new incidence borrowed finite endpoint's proof: %v/%v", tx, err)
+				t.Fatalf("new incidence borrowed a finite endpoint that cannot remain unchanged: %v/%v", tx, err)
 			}
 			slices.Reverse(items)
 		}

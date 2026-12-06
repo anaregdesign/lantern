@@ -338,11 +338,11 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	captureEndpointOnly := ownsCut && s.canWriteDormantEndpoints && c.releasesFiniteConnectedVerticesLocked() &&
 		(!c.storage.receiptVertexHeaders || s.canComposeDormantEndpoints)
-	var sharedPermanentEndpoints map[S]struct{}
+	var sharedEndpoints map[S]struct{}
 	if captureEndpointOnly && len(buckets) > 1 {
 		captureEndpointOnly = s.canComposeDormantEndpoints
 		if captureEndpointOnly {
-			sharedPermanentEndpoints, captureEndpointOnly = storedAppendSharedPermanentEndpoints(buckets, endpoints, endpointPreimages)
+			sharedEndpoints, captureEndpointOnly = storedAppendSharedUnchangedEndpoints(buckets, endpoints, endpointPreimages)
 		}
 	}
 	writeBuckets := buckets[:0]
@@ -462,7 +462,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					continue
 				}
 				settledTopology := c.usesSettledUnprojectedEdgeHeadersLocked()
-				if _, shared := sharedPermanentEndpoints[endpoint]; shared {
+				if _, shared := sharedEndpoints[endpoint]; shared {
 					prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, endpoint, before.meta, before.present)
 					if errors.Is(err, ErrStoredVertexPutPreimage) {
 						return nil
@@ -537,8 +537,9 @@ func (b *storedEdgeAppendBucket[S]) writesRows() bool {
 	return len(b.sources) != 0 || b.pruneExpired || b.create
 }
 
-// Only unchanged permanent endpoints can share a new header's incidence proof.
-func storedAppendSharedPermanentEndpoints[S comparable](buckets []*storedEdgeAppendBucket[S], live map[S]bool,
+// An endpoint shared with a new header must already be live on the selected
+// cut. None of the new Sources may outlive a finite shared endpoint.
+func storedAppendSharedUnchangedEndpoints[S comparable](buckets []*storedEdgeAppendBucket[S], live map[S]bool,
 	preimages map[S]storedEdgeEndpointBefore,
 ) (map[S]struct{}, bool) {
 	var endpointOnly map[S]bool
@@ -568,8 +569,15 @@ func storedAppendSharedPermanentEndpoints[S comparable](buckets []*storedEdgeApp
 				continue
 			}
 			before := preimages[endpoint]
-			if !dormant || b.edgeOnly || len(b.sources) == 0 || !before.present || !before.meta.Expiration.IsZero() {
+			if !dormant || b.edgeOnly || len(b.sources) == 0 || !before.present || !live[endpoint] {
 				return nil, false
+			}
+			if expiry := before.meta.Expiration; !expiry.IsZero() {
+				for _, row := range b.sources {
+					if until := row.Source.Expiration; until.IsZero() || until.After(expiry) {
+						return nil, false
+					}
+				}
 			}
 			if shared == nil {
 				shared = make(map[S]struct{})
