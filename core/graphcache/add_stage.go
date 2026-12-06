@@ -26,6 +26,7 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	floorReads          AppliedEdgeRemovals[S]
 
 	canWriteDormantEndpoints   bool
+	canComposeDormantEndpoints bool
 	disjointDetachedNewBuckets bool
 }
 

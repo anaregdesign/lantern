@@ -1866,12 +1866,24 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 }
 
 func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
+	t.Run("one bucket", func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, false, false) })
+	t.Run("endpoint only first", func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, true, false) })
+	t.Run("live append first", func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, true, true) })
+}
+
+func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst bool) {
+	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
 	deadline := now.Add(time.Hour)
 	before := graphstore.Vertex[string]{Value: "original", HLC: hlc.Timestamp{WallNs: 1}, Expiration: deadline}
+	second := graphstore.EdgeKey[string]{Tail: "a", Head: "c"}
 	_, db, rows := newStoredEdgeReadTestGraph(t, deadline, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
-		return rows.PutVertex(w, gen, key.Tail, before)
+		if err := rows.PutVertex(w, gen, key.Tail, before); err != nil || !shared {
+			return err
+		}
+		return errors.Join(rows.PutVertex(w, gen, second.Head, graphstore.Vertex[string]{}),
+			putTestResetEdge(rows, w, gen, second, graphstore.Edge{HLC: before.HLC}, graphstore.Source{HLC: before.HLC, Weight: 2}))
 	})
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.RetainDanglingEdgeHistory()
@@ -1896,7 +1908,31 @@ func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
 	}
 	now = deadline
 	item := EdgeItem[string]{Tail: "a", Head: "b", ContribID: ContribID{1}, Weight: 1, Expiration: deadline}
-	tx, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, hlc.Timestamp{WallNs: 2}, nil)
+	items := []EdgeItem[string]{item}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: item.Tail, Head: item.Head}}}
+	stamp := hlc.Timestamp{WallNs: 2}
+	if shared {
+		items = append(items, EdgeItem[string]{Tail: second.Tail, Head: second.Head, ContribID: ContribID{2}, Weight: 3, Expiration: deadline.Add(time.Minute)})
+		keys.Edges = append(keys.Edges, EdgeKey[string](second))
+		if liveFirst {
+			items[0], items[1] = items[1], items[0]
+		}
+		if tx, err := graph.TryStoredEdgeAppendBesidePending(ctx, items, stamp, nil); err != nil || tx != nil {
+			if tx != nil {
+				tx.Abort()
+			}
+			t.Fatalf("scoped cut borrowed clean batch admission: %v/%v", tx, err)
+		}
+	} else {
+		withNewHeader := []EdgeItem[string]{item, {Tail: "c", Head: "d", ContribID: ContribID{2}, Weight: 3}}
+		if tx, err := graph.TryStoredEdgeAppend(ctx, withNewHeader, stamp, nil); err != nil || tx != nil {
+			if tx != nil {
+				tx.Abort()
+			}
+			t.Fatalf("new header borrowed existing-bucket endpoint proof: %v/%v", tx, err)
+		}
+	}
+	tx, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
 	if err != nil || tx == nil {
 		t.Fatalf("stage born-expired Source: %v/%v", tx, err)
 	}
@@ -1909,7 +1945,6 @@ func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	revision := db.CommittedRevision()
-	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: item.Tail, Head: item.Head}}}
 	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
 	})

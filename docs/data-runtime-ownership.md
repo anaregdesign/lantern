@@ -148,12 +148,15 @@ Relay. An already applied renewal keeps its original expiry cut and row
 digest, and repair verifies the selected rows and preserves Source order and
 deadlines.
 
-On a certified GraphOnly cut, a born-expired implicit Append to one
+On a certified GraphOnly cut, a born-expired implicit Append to an
 unprojected Edge can replace an elapsed, omitted finite endpoint without
-writing a Source or changing incidence. The Vertex stage checks the
-predecessor's payload, deadline, HLC, floors and selected degree on one pin,
-then rechecks them before writing. Only the payload identity is retained
-across those checks.
+writing a Source or changing incidence. A clean batch can combine these
+endpoint edits with Source appends on other selected Edges in one typed
+transaction; new headers and pending Originals do not qualify for this
+composition. The Vertex stage checks the predecessor's payload, deadline,
+HLC, floors and selected degree on one pin, once per shared endpoint, then
+rechecks them before writing. Only the payload identity is retained across
+those checks.
 A definite refusal leaves the peer delivery unapplied, not an applied
 Original for later repair. Full reopen can reclaim the elapsed endpoint
 while preserving its HLC in the Vertex barrier.

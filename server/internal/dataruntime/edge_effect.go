@@ -160,11 +160,13 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		stage, ordinaryRecovery, err = s.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, ts, admission, endpoints, disjoint, rollbackRefusal)
 	case overPending && !rollbackRefusal:
 		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
-	default:
-		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
-		if err == nil && stage == nil && overPending && receiptTopology && rollbackRefusal && admission == nil {
+	case overPending:
+		stage, err = graph.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
+		if err == nil && stage == nil && receiptTopology && admission == nil {
 			stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
 		}
+	default:
+		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}
 	if err != nil {
 		if overPending && receiptTopology && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||
@@ -265,7 +267,7 @@ func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 	}
 	if items[0].NoEndpointCreation {
 		if disjoint {
-			stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+			stage, err = graph.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
 		}
 		return stage, false, err
 	}
@@ -292,7 +294,7 @@ func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 	// Repair planners can decline settled duplicates or a new bucket with
 	// an elapsed endpoint. A proved selected cut can stage either without
 	// retaining its effects on a definite refusal.
-	stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+	stage, err = graph.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
 	return stage, false, err
 }
 

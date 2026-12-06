@@ -46,6 +46,7 @@ const (
 	edgeAddAppliedView edgeAddPlan = iota
 	edgeAddCommittedView
 	edgeAddStoredAppend
+	edgeAddStoredAppendBesidePending
 	edgeAddStoredAppendOverPending
 	edgeAddStoredAppendWithCommittedEndpoints
 	edgeAddStoredAppendOnNewBuckets
@@ -86,11 +87,21 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppend(ctx context.Context, items []Edge
 	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddStoredAppend)
 }
 
+// TryStoredEdgeAppendBesidePending stages on a scope proved independent of
+// pending Originals by the caller. Only a clean cut can compose a batch of
+// endpoint-only effects with other bucket edits.
+func (c *GraphCache[S, T]) TryStoredEdgeAppendBesidePending(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	return c.beginEdgeAdd(ctx, items, ts, admission, edgeAddStoredAppendBesidePending)
+}
+
 // TryStoredEdgeAppendWithScopedRepair stages an independent Append whose
 // exact accepted rows can survive a definite WAL refusal. The caller proves
 // independence from pending publication owners on the serving cut.
 func (c *GraphCache[S, T]) TryStoredEdgeAppendWithScopedRepair(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, admission *WriteAdmission) (*EdgeAddTransaction[S, T], error) {
-	tx, err := c.TryStoredEdgeAppend(ctx, items, ts, admission)
+	tx, err := c.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
 	if errors.Is(err, ErrStoredVertexPutPreimage) || errors.Is(err, ErrStoredVertexAbsencePending) || errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return nil, nil
 	}
@@ -242,7 +253,8 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			continue
 		}
 		ordinaryRecovery := plan == edgeAddStoredAppendWithOrdinaryRepair
-		storedAppend := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendOnNewBuckets || ordinaryRecovery
+		selectedAppend := plan == edgeAddStoredAppend || plan == edgeAddStoredAppendBesidePending
+		storedAppend := selectedAppend || plan == edgeAddStoredAppendOnNewBuckets || ordinaryRecovery
 		if c.searchIndex != nil && c.searchIndex.Health() != search.IndexHealthy {
 			unlockMu()
 			if storedAppend {
@@ -257,13 +269,15 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 		lockState = 3
 		applicationTime := c.applicationTime()
 		stage := &stagedEdgeAdd[S, T]{
-			cache: c, canWriteDormantEndpoints: storedAppend && c.usesSettledUnprojectedEdgeHeadersLocked(),
+			cache:                      c,
+			canWriteDormantEndpoints:   storedAppend && c.usesSettledUnprojectedEdgeHeadersLocked(),
+			canComposeDormantEndpoints: plan == edgeAddStoredAppend,
 		}
 		overPending := plan == edgeAddStoredAppendOverPending || plan == edgeAddStoredAppendWithCommittedEndpoints
 		graphFirst := storedAppend || overPending
 		// An acknowledged Contribution Delete can still own a physical
 		// header outside the applied degree until its expired Sources drain.
-		settledGraphFirst := plan == edgeAddStoredAppend && c.storage.readsOmittedVertexSlots() &&
+		settledGraphFirst := selectedAppend && c.storage.readsOmittedVertexSlots() &&
 			c.storage.topologyRequired && len(c.storage.contributionEdgeRetirements) == 0
 		logicalProtected := (plan == edgeAddCommittedView || settledGraphFirst) && c.supportsStoredProtectedAddEndpointsLocked(items)
 		if plan != edgeAddAppliedView && len(items) != 0 {

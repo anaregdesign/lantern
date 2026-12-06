@@ -336,6 +336,13 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			bucket.identities[id] = struct{}{}
 		}
 	}
+	captureEndpointOnly := ownsCut && s.canWriteDormantEndpoints && !c.storage.receiptVertexHeaders &&
+		c.releasesFiniteConnectedVerticesLocked()
+	if captureEndpointOnly && len(buckets) > 1 {
+		// New headers need their own incidence and endpoint-promotion proof.
+		captureEndpointOnly = s.canComposeDormantEndpoints &&
+			!slices.ContainsFunc(buckets, func(b *storedEdgeAppendBucket[S]) bool { return b.create })
+	}
 	writeBuckets := buckets[:0]
 	var endpointPromotions map[S]storedEdgeEndpointBefore
 	var unprojectedEndpoints map[S]storedEdgeEndpointBefore
@@ -343,8 +350,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
-			if len(buckets) == 1 && ownsCut && s.canWriteDormantEndpoints && !c.storage.receiptVertexHeaders && c.releasesFiniteConnectedVerticesLocked() &&
-				bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
+			if captureEndpointOnly && bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
 				checked, err := c.captureBornExpiredAppendEndpoints(ctx, view, bucket.plan.key, endpoints, endpointPreimages)
 				if errors.Is(err, ErrStoredVertexPutPreimage) {
 					return nil
@@ -398,7 +404,12 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					if endpointPreimages == nil {
 						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 					}
-					endpointPreimages[endpoint] = before
+					// A preceding endpoint-only bucket may already own the same physical row.
+					preimage := before
+					if checked := endpointPreimages[endpoint].omittedBefore; checked != nil {
+						preimage.omittedBefore = checked
+					}
+					endpointPreimages[endpoint] = preimage
 					writeDormantEndpoints = true
 				}
 				if unprojectedEndpoints == nil {
