@@ -348,7 +348,7 @@ func (c *GraphCache[S, T]) captureStoredReceiptAppendEndpoint(
 		return err
 	}
 	before.promotionDegree = &degree
-	before.receiptOmitted = &prior
+	before.omittedBefore = &prior
 	return nil
 }
 

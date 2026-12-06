@@ -394,6 +394,9 @@ func (c *GraphCache[S, T]) beginEdgeAdd(
 			unlockAll()
 			return nil, err
 		}
+		if stage.storedAppend != nil {
+			vertexStage.bindCheckedVertexPreimages(touchedVertices, omittedPreimages, stage.storedAppend.lineage)
+		}
 		stage.vertex = vertexStage
 		pending = stage
 		stage.applyLocked(finalEndpoints, endpointIndexes, clocks)
@@ -470,7 +473,7 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 			return nil
 		}
 		if detached {
-			prior, before, err := s.cache.readDisjointNewBucketEndpointLocked(ctx, view, endpoint, meta, present)
+			prior, before, err := s.cache.readStoredAppendVertexPreimageLocked(ctx, view, endpoint, meta, present)
 			if errors.Is(err, ErrStoredVertexPutPreimage) {
 				return nil
 			}
@@ -491,9 +494,9 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 	return err
 }
 
-// The selected Vertex can lend liveness without transferring its postimage.
-// An omitted live endpoint also needs proof that its current degree is settled.
-func (c *GraphCache[S, T]) readDisjointNewBucketEndpointLocked(ctx context.Context, view *graphstore.ReadView,
+// Prove the selected Vertex before borrowing its liveness or replacing its
+// elapsed row. An omitted endpoint also needs proof of settled incidence.
+func (c *GraphCache[S, T]) readStoredAppendVertexPreimageLocked(ctx context.Context, view *graphstore.ReadView,
 	key S, meta graphstore.VertexMetadata, present bool,
 ) (storedVertexBefore, storedVertexPhysicalRow, error) {
 	store := c.storage

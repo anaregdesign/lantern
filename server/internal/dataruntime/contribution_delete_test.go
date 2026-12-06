@@ -1310,6 +1310,35 @@ func TestGraphOnlyContributionDeleteBesideAppliedOriginal(t *testing.T) {
 	}
 }
 
+// These C2 contracts start with an already applied Original. Normal ingress
+// now rolls back this fresh Add; only the fixture uses the graph-first handoff.
+func holdBornExpiredAppendForC2Test(t *testing.T, rt *ServingRuntime, s *Executor, m *pb.Mutation, refusal error) *pendingMutation {
+	t.Helper()
+	ctx := t.Context()
+	restore := rejectGraphStageAfterRowsForTest(rt, refusal)
+	err := s.ApplyMutation(ctx, m)
+	restore()
+	var definite *mutationlog.DefiniteWALAbort
+	if !errors.Is(err, refusal) || !errors.As(err, &definite) {
+		t.Fatalf("fixture requires a definite Add refusal: %v", err)
+	}
+	origin, seq := hlc.NodeID(m.GetOrigin()), m.GetSeq()
+	gate := s.lockPublicationGate("remote_apply", false)
+	defer gate.Unlock()
+	pending := s.pendingMutations[origin][seq]
+	if pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, m) {
+		t.Fatalf("fixture requires the unapplied original delivery: %+v", pending)
+	}
+	if err := s.admitOriginWrite(ctx, origin, seq-1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
+		t.Fatal(err)
+	}
+	s.markGraphWALPublicationFault(pending, definite)
+	return s.provedPeerGraphOwner(origin)
+}
+
 func TestGraphOnlyAbsentContributionDeleteBesideOrdinaryAppend(t *testing.T) {
 	for _, ingress := range []string{"local", "peer"} {
 		t.Run(ingress, func(t *testing.T) {
@@ -1349,13 +1378,10 @@ func TestGraphOnlyAbsentContributionDeleteBesideOrdinaryAppend(t *testing.T) {
 					}}},
 				}
 				refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse the ordinary Add WAL")}
-				restore := rejectGraphStageAfterRowsForTest(rt, refused)
-				err = s.ApplyMutation(ctx, prior)
-				restore()
-				held := s.provedPeerGraphOwner(priorOrigin)
-				if !errors.Is(err, refused) || held == nil || s.publicationFaultCount != 1 ||
+				held := holdBornExpiredAppendForC2Test(t, rt, s, prior, refused)
+				if held == nil || s.publicationFaultCount != 1 ||
 					rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, s, priorOrigin) != 0 {
-					t.Fatalf("ordinary Add did not retain its unpublished Original: %v", err)
+					t.Fatal("C2 fixture did not retain an unpublished Append Original")
 				}
 				add, ok := held.walOp.(*graphAddEffectEnvelope)
 				if !ok || add.ownedRows != nil || !add.addStorage.Floors.HasWriteScope() ||
@@ -1550,13 +1576,10 @@ func TestGraphOnlyMixedContributionDeleteBesideOrdinaryAppend(t *testing.T) {
 					}}},
 				}
 				refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse the prior ordinary Append WAL")}
-				restore := rejectGraphStageAfterRowsForTest(rt, refused)
-				err = s.ApplyMutation(ctx, prior)
-				restore()
-				held := s.provedPeerGraphOwner(priorOrigin)
-				if !errors.Is(err, refused) || held == nil || s.publicationFaultCount != 1 ||
+				held := holdBornExpiredAppendForC2Test(t, rt, s, prior, refused)
+				if held == nil || s.publicationFaultCount != 1 ||
 					rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, s, priorOrigin) != 0 {
-					t.Fatalf("ordinary Add did not retain its unpublished Original: %v", err)
+					t.Fatal("C2 fixture did not retain an unpublished Append Original")
 				}
 				add, ok := held.walOp.(*graphAddEffectEnvelope)
 				if !ok || add.ownedRows != nil || !add.addStorage.Floors.HasWriteScope() ||

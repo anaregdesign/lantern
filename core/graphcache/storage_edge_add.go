@@ -54,7 +54,7 @@ type storedEdgeEndpointBefore struct {
 	retainOmission  bool // The checked endpoint needs no promotion.
 	promotionDegree *graphstore.TopologyDegree
 	receiptHeader   *graphstore.VertexHeader
-	receiptOmitted  *storedVertexBefore
+	omittedBefore   *storedVertexBefore
 }
 
 func (b storedEdgeEndpointBefore) matches(meta graphstore.VertexMetadata, found bool) bool {
@@ -343,6 +343,17 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
 		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
+			if len(buckets) == 1 && ownsCut && s.canWriteDormantEndpoints && !c.storage.receiptVertexHeaders && c.releasesFiniteConnectedVerticesLocked() &&
+				bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
+				checked, err := c.captureBornExpiredAppendEndpoints(ctx, view, bucket.plan.key, endpoints, endpointPreimages)
+				if errors.Is(err, ErrStoredVertexPutPreimage) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				writeDormantEndpoints = writeDormantEndpoints || checked
+			}
 			continue
 		}
 		if key := bucket.plan.key; bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
@@ -496,6 +507,37 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	s.results = results
 	return nil
+}
+
+// A born-expired Source may still replace an elapsed endpoint's physical
+// row. The Vertex stage owns that preimage even when no Source is written.
+func (c *GraphCache[S, T]) captureBornExpiredAppendEndpoints(ctx context.Context, view *graphstore.ReadView, edge EdgeKey[S],
+	live map[S]bool, preimages map[S]storedEdgeEndpointBefore,
+) (bool, error) {
+	endpoints := [...]S{edge.Tail, edge.Head}
+	for _, key := range endpoints {
+		if !live[key] && (!preimages[key].present || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing) {
+			return false, nil
+		}
+	}
+	checked := false
+	for _, key := range endpoints {
+		before := preimages[key]
+		if live[key] || before.omittedBefore != nil {
+			continue
+		}
+		prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, key, before.meta, true)
+		if err != nil {
+			return false, err
+		}
+		if prior.connected == nil {
+			return false, ErrStoredVertexPutPreimage
+		}
+		before.omittedBefore = &prior
+		preimages[key] = before
+		checked = true
+	}
+	return checked, nil
 }
 
 func (b *storedEdgeAppendBucket[S]) hasPendingSource(id graphstore.SourceID) bool {
@@ -879,8 +921,8 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
 				return store.fence(err)
 			}
-			if before.receiptOmitted != nil {
-				if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.receiptOmitted); err != nil {
+			if before.omittedBefore != nil {
+				if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.omittedBefore); err != nil {
 					return err
 				}
 				if err := checkStoredEndpointDegree(rows, snap, gen, key, *before.promotionDegree); err != nil {
@@ -911,8 +953,8 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if before.receiptOmitted != nil {
-			if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.receiptOmitted); err != nil {
+		if before.omittedBefore != nil {
+			if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.omittedBefore); err != nil {
 				return err
 			}
 		}

@@ -7125,6 +7125,236 @@ func TestGraphOnlyPeerVertexPutAfterProtectedFiniteEndpointRepair(t *testing.T) 
 	}
 }
 
+func TestGraphOnlyPeerBornExpiredAppendStagesEndpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, dir := t.Context(), t.TempDir()
+		rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+		s := rt.Executor()
+		if err := rt.CertifyInstallation(s, rt.Replication()); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(time.Minute)
+		vertex := &pb.Vertex{Key: "tail", Value: &pb.Vertex_String_{String_: "selected finite"}, Expiration: timestamppb.New(deadline)}
+		if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+			t.Fatal(err)
+		}
+		const baseWeight = 1 << 24
+		if _, err := s.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: baseWeight}}); err != nil {
+			t.Fatal(err)
+		}
+		survivor, expired := graphcache.ContribID{2}, graphcache.ContribID{3}
+		if _, err := s.Public().AddEdge(ctx, &pb.AddEdgeRequest{
+			Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: survivor[:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(deadline))
+
+		old, err := rt.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := graphstore.EdgeKey[string]{Tail: "data:tail", Head: "data:head"}
+		before, found, err := rows.GetVertex(old.Snapshot, old.Generation, key.Tail)
+		if err != nil || !found || !before.Expiration.Equal(deadline) || before.Value.GetString_() != vertex.GetString_() ||
+			before.HLC == (hlc.Timestamp{}) {
+			t.Fatalf("selected predecessor = %+v/%t/%v", before, found, err)
+		}
+		floors, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edgeBefore, found, err := rows.GetEdge(old.Snapshot, old.Generation, key)
+		if err != nil || !found {
+			t.Fatalf("selected Edge header = %+v/%t/%v", edgeBefore, found, err)
+		}
+		sourceID := graphstore.SourceID{ContribID: survivor}
+		sourceBefore, found, err := rows.GetSource(old.Snapshot, old.Generation, key, sourceID)
+		if err != nil || !found || sourceBefore.Weight != 3 || !sourceBefore.Expiration.IsZero() {
+			t.Fatalf("selected permanent Source = %+v/%t/%v", sourceBefore, found, err)
+		}
+		vertexBarrier := graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: key.Tail}
+		barrierBefore, _, err := rows.GetFloor(old.Snapshot, old.Generation, vertexBarrier)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, _ := rt.log.LastSeq()
+		oldRelay, err := rt.TarpBackupWitness(old.Snapshot, old.Generation)
+		if err != nil || oldRelay.LocalSeq != tip {
+			t.Fatalf("selected Relay witness = %+v/%v, want tip %d", oldRelay, err, tip)
+		}
+		origin := hlc.NodeID{2}
+		newDeadline := deadline.Add(-time.Second)
+		delivery := &pb.Mutation{
+			NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(time.Now().UnixNano(), origin),
+			Op: &pb.MutationOp{Op: &pb.MutationOp_AddEdges{AddEdges: &pb.AddEdgesRequest{
+				Edges: []*pb.Edge{
+					{Tail: key.Tail, Head: key.Head, Weight: 100},
+					{Tail: key.Tail, Head: key.Head, Weight: 7, Expiration: timestamppb.New(newDeadline)},
+				},
+				ContribIds: [][]byte{survivor[:], expired[:]},
+			}}},
+		}
+		const effective = baseWeight + 4
+		checkRows := func(view *graphstore.ReadView, selected, reopened bool) error {
+			t.Helper()
+			if view.Generation != old.Generation {
+				t.Fatalf("generation = %d, want %d", view.Generation, old.Generation)
+			}
+			snap, gen := view.Snapshot, view.Generation
+			tail, present, err := rows.GetVertex(snap, gen, key.Tail)
+			if err != nil || present == reopened || present && (tail.HLC != before.HLC ||
+				selected && (!tail.Expiration.Equal(newDeadline) || tail.Value.GetValue() != nil) ||
+				!selected && (!tail.Expiration.Equal(before.Expiration) || !proto.Equal(tail.Value, before.Value))) {
+				t.Fatalf("endpoint selected=%t reopened=%t: %+v/%t/%v", selected, reopened, tail, present, err)
+			}
+			wantBarrier := barrierBefore
+			if reopened {
+				wantBarrier.HLC = before.HLC
+			}
+			if got, _, err := rows.GetFloor(snap, gen, vertexBarrier); err != nil || got != wantBarrier {
+				t.Fatalf("endpoint D3 = %+v/%v, want %+v", got, err, wantBarrier)
+			}
+			if got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key); err != nil || got != floors {
+				t.Fatalf("Edge floors changed: %+v/%v, want %+v", got, err, floors)
+			}
+			if degree, err := rows.GetTopologyDegree(snap, gen, key.Tail); err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+				t.Fatalf("tail incidence changed: %+v/%v", degree, err)
+			}
+			if err := rows.CheckIncomingEdge(snap, gen, key); err != nil {
+				t.Fatal(err)
+			}
+			header, present, err := rows.GetEdge(snap, gen, key)
+			if err != nil || !present || header != edgeBefore {
+				t.Fatalf("selected Edge header = %+v/%t/%v, want %+v", header, present, err, edgeBefore)
+			}
+			source, present, err := rows.GetSource(snap, gen, key, sourceID)
+			if err != nil || !present || !source.Equal(sourceBefore) {
+				t.Fatalf("selected permanent Source = %+v/%t/%v, want %+v", source, present, err, sourceBefore)
+			}
+			if _, present, err := rows.GetSource(snap, gen, key, graphstore.SourceID{ContribID: expired}); err != nil || present {
+				t.Fatalf("born-expired Source was materialized: %t/%v", present, err)
+			}
+			summary, err := rows.Recovery(view.Rows()).SummarizeEdgeSources(ctx, key, header, time.Now())
+			if err != nil || summary.Count != 2 || summary.Weight != effective {
+				t.Fatalf("selected Source fold = %+v/%v", summary, err)
+			}
+			return nil
+		}
+		refused := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse born-expired peer Add")}
+		write := rt.tarp.stage
+		defer func() { rt.tarp.stage = write }()
+		var staged graphcache.EdgeAddOutcomes
+		var rowWriter graphcache.StorageRowWriter[string, *pb.Vertex]
+		attempts := 0
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+			keys graphcache.StorageKeys[string], owner graphcache.StorageRowWriter[string, *pb.Vertex],
+		) error {
+			if err := write(ctx, gen, snap, batch, keys, owner); err != nil {
+				return err
+			}
+			attempts++
+			rowWriter = owner
+			if tx, ok := owner.(*graphcache.EdgeAddTransaction[string, *pb.Vertex]); ok {
+				staged = tx.Result()
+			} else {
+				staged = nil
+			}
+			if attempts == 1 {
+				return refused
+			}
+			return nil
+		}
+		err = s.ApplyMutation(ctx, delivery)
+		var definite *mutationlog.DefiniteWALAbort
+		pending := s.pendingMutations[origin][1]
+		if !errors.Is(err, refused) || !errors.As(err, &definite) || attempts != 1 || pending == nil || !proto.Equal(pending.mutation, delivery) {
+			t.Fatalf("real row staging did not leave a retryable delivery: writer=%T pending=%+v err=%v", rowWriter, pending, err)
+		}
+		if rt.GraphStore().CommittedRevision() != old.Revision || requireCommittedOriginSequence(t, s, origin) != 0 {
+			t.Fatal("refused Add selected Graph or Origin")
+		}
+		if last, _ := rt.log.LastSeq(); last != tip {
+			t.Fatalf("refused Add advanced Relay: %d, want %d", last, tip)
+		}
+		if pending.applied || pending.faulted || pending.walOp != nil || s.publicationFaultCount != 0 {
+			t.Fatalf("refused Add acquired an Original: writer=%T applied=%t faulted=%t Original=%T faults=%d",
+				rowWriter, pending.applied, pending.faulted, pending.walOp, s.publicationFaultCount)
+		}
+		want := graphcache.EdgeAddOutcomes{{Effective: effective}, {Accepted: true, Effective: effective}}
+		if !slices.Equal(staged, want) {
+			t.Fatalf("typed Add results = %+v, want %+v (writer %T)", staged, want, rowWriter)
+		}
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error { return checkRows(view, false, false) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ApplyMutation(ctx, delivery); err != nil {
+			t.Fatalf("retry exact delivery: %v", err)
+		}
+		rt.tarp.stage = write
+		if attempts != 2 || !slices.Equal(staged, want) {
+			t.Fatalf("retry did not use the same typed writer: attempts=%d writer=%T outcomes=%+v", attempts, rowWriter, staged)
+		}
+		if rt.GraphStore().CommittedRevision() != old.Revision+1 || requireCommittedOriginSequence(t, s, origin) != 1 ||
+			s.pendingMutations[origin][1] != nil {
+			t.Fatal("retry did not select exactly one Graph and Origin")
+		}
+		if witness, err := rt.TarpBackupWitness(old.Snapshot, old.Generation); err != nil || witness != oldRelay {
+			t.Fatalf("retry changed Relay on old pin: %+v/%v, want %+v", witness, err, oldRelay)
+		}
+		if err := errors.Join(checkRows(old, false, false), old.Close()); err != nil {
+			t.Fatal(err)
+		}
+		checkSelected := func(rt *ServingRuntime, reopened bool) TarpBackupWitness {
+			t.Helper()
+			var witness TarpBackupWitness
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				if err := checkRows(view, true, reopened); err != nil {
+					return err
+				}
+				var err error
+				witness, err = rt.TarpBackupWitness(view.Snapshot, view.Generation)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			entries := mustRetainedPayloads(t, rt.log)
+			last := entries[len(entries)-1]
+			effect, ok := last.Op.(*graphAddEffectEnvelope)
+			if !ok || last.Seq != tip+1 || witness.LocalSeq != last.Seq || witness.Digest == oldRelay.Digest ||
+				!proto.Equal(effect.GraphMutation(), delivery) || !slices.Equal(effect.AcceptedIndexes, []uint32{1}) {
+				t.Fatalf("selected Relay = %+v, witness %+v", last, witness)
+			}
+			return witness
+		}
+		selected := checkSelected(rt, false)
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened := openDurableD3SnapshotTestRuntime(t, dir, 1)
+		receiver := reopened.Executor()
+		if err := reopened.CertifyInstallation(receiver, reopened.Replication()); err != nil {
+			t.Fatal(err)
+		}
+		revision := reopened.GraphStore().CommittedRevision()
+		if got := checkSelected(reopened, true); got != selected || requireCommittedOriginSequence(t, receiver, origin) != 1 {
+			t.Fatalf("Full reopen changed Relay or Origin: %+v, want %+v", got, selected)
+		}
+		if err := receiver.ApplyMutation(ctx, delivery); err != nil {
+			t.Fatal(err)
+		}
+		if got := checkSelected(reopened, true); got != selected || reopened.GraphStore().CommittedRevision() != revision ||
+			requireCommittedOriginSequence(t, receiver, origin) != 1 {
+			t.Fatal("duplicate after Full reopen selected a second effect or append")
+		}
+	})
+}
+
 func TestGraphOnlyImplicitEdgeRevivesElapsedEndpointAfterProtectedRepair(t *testing.T) {
 	for _, trial := range []struct {
 		name                       string

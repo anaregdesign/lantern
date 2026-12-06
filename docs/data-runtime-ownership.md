@@ -147,6 +147,17 @@ After admission, a refused stage does not publish Graph effects, Origin or
 Relay. An already applied renewal keeps its original expiry cut and row
 digest, and repair verifies the selected rows and preserves Source order and
 deadlines.
+
+On a certified GraphOnly cut, a born-expired implicit Append to one
+unprojected Edge can replace an elapsed, omitted finite endpoint without
+writing a Source or changing incidence. The Vertex stage checks the
+predecessor's payload, deadline, HLC, floors and selected degree on one pin,
+then rechecks them before writing. Only the payload identity is retained
+across those checks.
+A definite refusal leaves the peer delivery unapplied, not an applied
+Original for later repair. Full reopen can reclaim the elapsed endpoint
+while preserving its HLC in the Vertex barrier.
+
 For a staged ordinary Add, cancellation before the WAL attempt releases the
 stage without selecting Graph, Origin or relay. It does not discard an
 already-applied Original, or undo the separate Receipt peer clock write.

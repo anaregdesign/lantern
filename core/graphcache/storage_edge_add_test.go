@@ -1865,6 +1865,59 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 	}
 }
 
+func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	before := graphstore.Vertex[string]{Value: "original", HLC: hlc.Timestamp{WallNs: 1}, Expiration: deadline}
+	_, db, rows := newStoredEdgeReadTestGraph(t, deadline, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
+		return rows.PutVertex(w, gen, key.Tail, before)
+	})
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx),
+		graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture did not certify the omitted topology")
+	}
+	now = deadline
+	item := EdgeItem[string]{Tail: "a", Head: "b", ContribID: ContribID{1}, Weight: 1, Expiration: deadline}
+	tx, err := graph.TryStoredEdgeAppend(ctx, []EdgeItem[string]{item}, hlc.Timestamp{WallNs: 2}, nil)
+	if err != nil || tx == nil {
+		t.Fatalf("stage born-expired Source: %v/%v", tx, err)
+	}
+	defer tx.Abort()
+	changed := before
+	changed.Value = "modified"
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(w, gen, item.Tail, changed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := db.CommittedRevision()
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: item.Tail, Head: item.Head}}}
+	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+	})
+	if !errors.Is(err, ErrStoredVertexWriterPreimage) || db.CommittedRevision() != revision {
+		t.Fatalf("payload-only drift authorized endpoint replacement: %v", err)
+	}
+}
+
 func TestStoredEdgeAppendUsesSelectedImplicitEndpointPreimages(t *testing.T) {
 	for _, mode := range []string{"revival", "no-create", "dirty", "changed-before-WAL"} {
 		t.Run(mode, func(t *testing.T) {
