@@ -360,6 +360,15 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	const completionHeader = "Lantern-Test-Track-Completion"
+	firstFinished := make(chan struct{})
+	handler := server.server.Handler
+	server.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(completionHeader) == "1" {
+			defer close(firstFinished)
+		}
+		handler.ServeHTTP(w, r)
+	})
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Run(ctx) }()
 	t.Cleanup(func() {
@@ -384,20 +393,23 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	client := graphv1connect.NewLanternReplicationServiceClient(&http.Client{Transport: transport}, "https://"+server.listener.Addr().String())
 	digest := peer.store.Domain().Digest()
 	domain := hex.EncodeToString(digest[:])
-	subscribe := func(ctx context.Context, from uint64, projection pb.SubscribeProjection, authenticate bool) (*connect.ServerStreamForClient[pb.SubscribeResponse], error) {
+	newSubscribeRequest := func(from uint64, projection pb.SubscribeProjection, authenticate bool) *connect.Request[pb.SubscribeRequest] {
 		req := connect.NewRequest(&pb.SubscribeRequest{FromLocalSeq: from, NamespaceFormat: keyspace.Version, Projection: projection})
 		if authenticate {
 			req.Header().Set(peerauth.DomainHeader, domain)
 		}
-		return client.Subscribe(ctx, req)
+		return req
 	}
 	const full = pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION
 	const identity = pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY
-	open := func(from uint64) (*connect.ServerStreamForClient[pb.SubscribeResponse], context.CancelFunc) {
+	fullRequest := func(from uint64) *connect.Request[pb.SubscribeRequest] {
+		return newSubscribeRequest(from, full, true)
+	}
+	open := func(req *connect.Request[pb.SubscribeRequest]) (*connect.ServerStreamForClient[pb.SubscribeResponse], context.CancelFunc) {
 		t.Helper()
 		child, stop := context.WithCancel(ctx)
 		t.Cleanup(stop)
-		stream, err := subscribe(child, from, full, true)
+		stream, err := client.Subscribe(child, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -422,7 +434,7 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	}
 	assertRefused := func(from uint64, projection pb.SubscribeProjection, authenticate bool, want connect.Code) {
 		t.Helper()
-		stream, err := subscribe(ctx, from, projection, authenticate)
+		stream, err := client.Subscribe(ctx, newSubscribeRequest(from, projection, authenticate))
 		if err == nil {
 			defer func() { _ = stream.Close() }()
 			if stream.Receive() {
@@ -435,15 +447,17 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 		}
 	}
 
-	first, cancelFirst := open(1)
-	second, cancelSecond := open(1)
+	firstRequest := fullRequest(1)
+	firstRequest.Header().Set(completionHeader, "1")
+	first, cancelFirst := open(firstRequest)
+	second, cancelSecond := open(fullRequest(1))
 	waitPins(2)
 	assertRefused(1, full, false, connect.CodeUnavailable)
 	assertRefused(1, full, true, connect.CodeResourceExhausted)
 	assertRefused(0, identity, true, connect.CodeResourceExhausted)
 	waitPins(2)
 
-	live, cancelLive := open(relayCapacity + 1)
+	live, cancelLive := open(fullRequest(relayCapacity + 1))
 	if header := live.ResponseHeader(); header.Get("Content-Type") == "" {
 		t.Fatal("live-only Subscribe did not complete its handshake")
 	}
@@ -453,8 +467,15 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 
 	cancelFirst()
 	_ = first.Close()
+	// The pin drops before the reference credit is refunded. Handler return
+	// joins the subscription cleanup before the retry uses that credit.
+	select {
+	case <-firstFinished:
+	case <-ctx.Done():
+		t.Fatalf("canceled historical Subscribe did not finish: %v", ctx.Err())
+	}
 	waitPins(1)
-	retry, cancelRetry := open(1)
+	retry, cancelRetry := open(fullRequest(1))
 	if !retry.Receive() {
 		t.Fatalf("historical retry did not resume: %v", retry.Err())
 	}
@@ -484,7 +505,7 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 
 	stopLive := make([]context.CancelFunc, peerSubscribeStreamsPerMember)
 	for i := range stopLive {
-		stream, stop := open(relayCapacity + 1)
+		stream, stop := open(fullRequest(relayCapacity + 1))
 		stopLive[i] = stop
 		if header := stream.ResponseHeader(); header.Get("Content-Type") == "" {
 			t.Fatal("live stream did not complete its handshake")
@@ -495,7 +516,7 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		stream, stop := open(1)
+		stream, stop := open(fullRequest(1))
 		if stream.Receive() {
 			stop()
 			break
