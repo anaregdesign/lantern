@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"time"
 
@@ -547,38 +548,65 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 	if pinned {
 		return true, nil
 	}
-	var batch tarp.WriteBatch
-	var total uint64
-	complete := true
-scan:
-	for _, family := range []byte{'G', 'S'} {
-		prefix := binary.BigEndian.AppendUint64([]byte{family}, id)
-		for key, err := range db.raw.KeysPrefix(ctx, prefix) {
-			if err != nil {
-				return false, err
-			}
-			if len(key) < 10 || !bytes.HasPrefix(key, prefix) {
-				return false, ErrInvalidManifest
-			}
-			cost := uint64(len(key)) + 48
-			if batch.Len() > 0 && (batch.Len() >= 256 || total+cost > 1<<20) {
-				complete = false
-				break scan
-			}
-			total += cost
-			batch.Delete(key)
-		}
+	snapshot, err := db.raw.Snapshot()
+	if err != nil {
+		return false, err
 	}
-	// Release the index iterator before applying deletes. The writer gate
-	// still owns the chunk. Remove the marker only after the final row.
+	var batch tarp.WriteBatch
+	complete, err := collectGenerationReclaimChunk(ctx, id, &batch, snapshot.KeysRangeWithAdmission)
+	// Release the index and DATA pin before applying deletes. The writer
+	// gate still owns the chunk.
+	if err := errors.Join(err, snapshot.Close()); err != nil {
+		return false, err
+	}
 	if complete {
 		batch.Delete(generationMarker(id))
 	}
-	err := db.apply(&batch)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	err = db.apply(&batch)
 	if err == nil && complete && db.snapshotGeneration.Load() == id {
 		db.snapshotGeneration.Store(0)
 	}
 	return complete, err
+}
+
+var errGenerationReclaimPageFull = errors.New("graphstore: generation reclaim page full")
+
+func collectGenerationReclaimChunk(ctx context.Context, id uint64, batch *tarp.WriteBatch,
+	keysRange func(context.Context, []byte, []byte, func(int) error, ...tarp.ScanOption) iter.Seq2[[]byte, error],
+) (bool, error) {
+	var total uint64
+	admit := func(width int) error {
+		if width < 10 {
+			return ErrInvalidManifest
+		}
+		cost := uint64(width) + 48
+		// Always admit the first legal row, even if it exceeds the byte target.
+		if batch.Len() > 0 && (batch.Len() >= 256 || total+cost > 1<<20) {
+			return errGenerationReclaimPageFull
+		}
+		total += cost
+		return nil
+	}
+	for _, domain := range []byte{rowcodec.GraphDomain, 'S'} {
+		prefix := binary.BigEndian.AppendUint64([]byte{domain}, id)
+		lower, upper := tarp.PrefixRange(prefix)
+		for key, err := range keysRange(ctx, lower, upper, admit) {
+			if err == errGenerationReclaimPageFull {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if !bytes.HasPrefix(key, prefix) {
+				return false, ErrInvalidManifest
+			}
+			batch.Delete(key)
+		}
+	}
+	return true, nil
 }
 
 // StartMaintenance starts generation cleanup and idle key-ordered compaction

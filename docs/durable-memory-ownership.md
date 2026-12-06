@@ -440,6 +440,37 @@ The application LRU can share typed eviction, cost accounting and metrics. Each 
 
 GraphStore admits one managed Snapshot generation at a time, including an abandoned candidate recovered after reopen. Its existing generation marker owns reclamation in bounded row-deletion batches. A retry can advance one batch before deferring admission. The selected Graph, replay scratch, foreground repair and pinned retired generations follow their own lifetimes. The managed Snapshot limit counts indexed candidates. Physical file size and time to reuse depend on Tarp reclamation, compaction and the release of reader pins.
 
+**Ordinary retired-generation reclaim.** The [worker and managed Snapshot
+retry](../core/graphstore/generation.go) share one `DB.mu` chunk. Both Graph
+and opaque Service keys at public GraphStore opens and restores fit
+`K <= R - 48` (`R = 33 MiB`): Tarp admits and Full recovery checks the
+encoded record, including its 48-byte header and any value. The hidden
+generation writer enforces the same per-record limit. Internal handles
+can have different Tarp limits; reclaim imposes no new record cap.
+
+One Tarp snapshot supplies the sequential Graph and Service key ranges.
+The iterator admits the encoded width before reconstructing a key. The
+shared budget is 256 rows and a 1 MiB target (`K + 48` per delete).
+A legal wide first key occupies a page by itself; the next position can
+prove that more work remains without copying its key. There are no DATA
+values or decoded rows. The copying `WriteBatch` keeps at most 257 slots,
+including the marker delete on a completed page. For ordinary pages,
+count one yielded key (at most 1 MiB) plus up to `2.25Q` for old and new
+arena backing during growth, with `Q = 1 MiB + 9` and fixed rounding
+slack. A wide page copies its only yielded key into an empty arena.
+Marker append can grow that arena with `Q = K + 9`, but the yielded key
+is no longer live. Apply borrows the settled batch; Tarp's own index,
+DATA segment set and commit backing are separate.
+
+Both iterators and their short engine snapshot release before Apply.
+No row key or new pin spans pages. The worker keeps at most 64 marker
+IDs and the pass bound outside the chunk. Active, staged, replay-owned,
+pinned retired and Source-debt-owned generations remain protected.
+The marker and managed reservation stay until the final deletes apply.
+Take the maximum with the other `DB.mu` phases, not a second writer
+budget. Those phases can still overlap caller work outside the mutex and
+independent old pins, which are charged to their owners.
+
 Graph Backup discovery keeps one candidate when it needs the newest point.
 Finite retention seals the canonical IDs from one directory scan in fixed-size
 sort runs. The owned attempt holds those keys through publication and cleanup,
