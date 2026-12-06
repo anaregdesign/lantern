@@ -79,12 +79,17 @@ func (c *GraphCache[S, T]) refreshDurableVertexTombstoneOldestLocked() error {
 		if witness != wanted {
 			return fmt.Errorf("%w: retained Vertex tombstone minimum is on a different applied cut", graphstore.ErrInvalidRow)
 		}
-		excluded := make(map[S]struct{}, len(c.vertexTombstoneEdits))
 		var pending time.Time
-		for key, edit := range c.vertexTombstoneEdits {
-			excluded[key] = struct{}{}
+		for _, edit := range c.vertexTombstoneEdits {
 			if !edit.expiration.IsZero() && (pending.IsZero() || edit.expiration.Before(pending)) {
 				pending = edit.expiration
+			}
+		}
+		var excluded func(S) bool
+		if len(c.vertexTombstoneEdits) != 0 {
+			excluded = func(key S) bool {
+				_, masked := c.vertexTombstoneEdits[key]
+				return masked
 			}
 		}
 		oldest, certified, err := c.storage.rows.OldestVertexTombstoneDeadlineExcluding(ctx, view.Rows(), excluded)

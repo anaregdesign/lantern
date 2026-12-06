@@ -10,16 +10,16 @@ import (
 )
 
 // OldestEdgeTombstoneDeadlineExcluding resolves the checked minimum after
-// masking at most one deadline per edited Edge in the supplied cut.
-func (r *Rows[K, V]) OldestEdgeTombstoneDeadlineExcluding(ctx context.Context, cut GenerationRows, excluded map[EdgeKey[K]]struct{}) (time.Time, bool, error) {
+// masking at most one deadline per edited Edge. The optional predicate
+// borrows each checked identity and must not retain it.
+func (r *Rows[K, V]) OldestEdgeTombstoneDeadlineExcluding(ctx context.Context, cut GenerationRows, excluded func(EdgeKey[K]) bool) (time.Time, bool, error) {
 	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
-	if len(excluded) == 0 {
+	if excluded == nil {
 		return index.oldest(ctx, cut, nil)
 	}
 	return index.oldest(ctx, cut, func(row tarp.Entry) (bool, error) {
 		key, err := r.decodeFloorKey(EdgeTombstone, row.Key)
-		_, masked := excluded[EdgeKey[K]{Tail: key.Tail, Head: key.Head}]
-		return masked, err
+		return err == nil && excluded(EdgeKey[K]{Tail: key.Tail, Head: key.Head}), err
 	})
 }
 

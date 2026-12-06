@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2688,13 +2689,14 @@ func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
 
 func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		overlap     bool
-		unprojected bool
+		name          string
+		overlap       bool
+		unprojected   bool
+		wideSuccessor bool
 	}{
 		{name: "pending renewal masks the new committed minimum"},
 		{name: "due floor has its own pending renewal", overlap: true},
-		{name: "unprojected header with a disjoint pending renewal", unprojected: true},
+		{name: "unprojected header with a disjoint renewal and wide successor", unprojected: true, wideSuccessor: true},
 		{name: "unprojected header with an overlapping pending renewal", unprojected: true, overlap: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2704,7 +2706,8 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
-			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			codec := new(expiryRetryKeyCodec)
+			rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2712,6 +2715,9 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			due, soon, later, renewed := now.Add(time.Minute), now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
 			key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
 			floorOnly, retained, masked, future := key("floor-only"), key("earlier-retained"), key("masked"), key("future")
+			if tc.wideSuccessor {
+				future.Head += strings.Repeat("\x00", 1<<19)
+			}
 			floorKey := func(kind graphstore.FloorKind, edge EdgeKey[string]) graphstore.FloorKey[string] {
 				return graphstore.FloorKey[string]{Kind: kind, Tail: edge.Tail, Head: edge.Head}
 			}
@@ -2774,6 +2780,22 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			pending := graph.storage.pendingEdgeFloors[ownerKey]
 			before := graph.CausalMetadataStats()
 			beforeWitness := graph.appliedEdgeTombstoneWitness()
+			if tc.wideSuccessor {
+				refused := &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+				var beforeCursor graphstore.ExpiryCursor
+				_, _, _, err := graph.reclaimOnlineStorage(ctx, func(work func() error) error {
+					beforeCursor = graph.storage.onlineExpiry.cursor
+					codec.encodeErr = refused
+					defer func() { codec.encodeErr = nil }()
+					return work()
+				}, due)
+				sweep := graph.storage.onlineExpiry
+				if !errors.Is(err, refused) || graph.StorageError() != nil || db.CommittedRevision() != old.Revision ||
+					graph.appliedEdgeTombstoneWitness() != beforeWitness || graph.CausalMetadataStats() != before ||
+					sweep == nil || !sweep.at.Equal(due) || !reflect.DeepEqual(sweep.cursor, beforeCursor) {
+					t.Fatalf("refused D4 page changed its selected cut or cursor: %v", err)
+				}
+			}
 			_, _, _, err = graph.reclaimOnlineStorage(ctx, func(work func() error) error { return work() }, due)
 			heap := graph.edgeTombstoneDeadlines
 			if !graph.storage.omitsSettledEdgeTombstoneDeadlines || heap.entries != nil || heap.positions != nil || heap.peak != 0 {

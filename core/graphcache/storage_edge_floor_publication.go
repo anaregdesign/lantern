@@ -88,8 +88,8 @@ func (s *storageResidency[S, T]) trackPendingEdgeDeadline(key EdgeKey[S], edit e
 	s.edgeFloors.Store(&appliedEdgeFloorCut{witness: cut.witness, census: cut.census, oldest: oldest})
 }
 
-// Use the scalar committed minimum unless an accepted edit masks it. A
-// replacement then visits at most one ordered row per mask plus one survivor.
+// Use the scalar committed minimum unless an accepted edit masks it.
+// edgeDeadlineMu protects the borrowed masks through the successor lookup.
 func (s *storageResidency[S, T]) edgeMinimumOnCutLocked(ctx context.Context, view *graphstore.ReadView, census graphstore.EdgeFloorCensus) (time.Time, error) {
 	var pending time.Time
 	masked := false
@@ -102,12 +102,11 @@ func (s *storageResidency[S, T]) edgeMinimumOnCutLocked(ctx context.Context, vie
 	if !masked || !pending.IsZero() && !pending.After(census.OldestDeadline) {
 		return earlierContributionDeadline(pending, census.OldestDeadline), nil
 	}
-	excluded := make(map[graphstore.EdgeKey[S]]struct{}, len(s.pendingEdgeDeadlines))
-	for key := range s.pendingEdgeDeadlines {
-		excluded[graphstore.EdgeKey[S](key)] = struct{}{}
-	}
 	lookup := func(cut *graphstore.ReadView) error {
-		oldest, certified, err := s.rows.OldestEdgeTombstoneDeadlineExcluding(ctx, cut.Rows(), excluded)
+		oldest, certified, err := s.rows.OldestEdgeTombstoneDeadlineExcluding(ctx, cut.Rows(), func(key graphstore.EdgeKey[S]) bool {
+			_, masked := s.pendingEdgeDeadlines[EdgeKey[S](key)]
+			return masked
+		})
 		if err != nil {
 			return err
 		}

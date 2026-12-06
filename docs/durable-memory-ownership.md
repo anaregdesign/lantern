@@ -93,21 +93,22 @@ generation restarts discovery, and renewed rows do not become effects. This
 does not qualify Source or D4 expiry workspaces, restart capacity, heap peaks
 or RSS.
 
-**Certified Contribution D4 expiry workspace.** Let `P` be the sum of
-primary key widths in one Contribution D4 page and `N` its row count.
-Discovery already charges the primary and projected keys together: the
-page holds at most 128 rows and 1 MiB of charged input or one legal wide
-row. Thus `P <= R` (`R = 33 MiB`). The page retains the primary keys and
-one new projected cursor. Identity decoding for its exact effects keeps
-at most another `P` bytes with the serving identity codec. This gives
-`2P + R` plus fixed metadata, separate from inherited sweep cursors.
+**Certified D4 expiry page and minimum refresh.** Let `P` be the sum of
+primary key widths in one Vertex, Edge or Contribution D4 page and `N`
+its row count. Discovery charges the primary and projected keys together:
+the page holds at most 128 rows and 1 MiB of charged input or one legal
+wide row. Thus `P <= R` (`R = 33 MiB`). The page retains the primary keys
+and one new projected cursor. Identity decoding for its exact effects
+keeps at most another `P` bytes with the serving identity codec. This
+gives `2P + R` plus fixed metadata, separate from inherited sweep cursors.
 
-The writer rereads the fixed-width HLC and deadline, then checks the
-derived empty companion before staging its removal. A renewed primary
-does not produce an expiry effect. The companion key adds exactly 12
-bytes to the primary, with capacity sized once rather than grown from
-the header. The page writes at most `Q = 2P + 12N` bytes of delete keys,
-plus fixed revision and manifest rows.
+Discovery checks each empty projection against its primary. The writer
+rereads the fixed-width HLC and deadline; a renewed primary produces no
+expiry effect. Edge and Contribution also recheck the exact empty
+companion when deriving the deletes on the writer cut. The companion
+key adds exactly 12 bytes to the primary, with capacity sized once. The
+page writes at most `Q = 2P + 12N` bytes of delete keys plus fixed
+revision, Edge census and manifest rows.
 
 | Phase | Backing beyond the retained page and effects |
 | --- | --- |
@@ -115,20 +116,53 @@ plus fixed revision and manifest rows.
 | Re-preparation and staging | Release the ordinary batch and edit map before preparing again on the same `DB.mu` cut. The primary and deadline-delta sorters each hold up to 4 MiB pending or one wide edit within `R`. One paused run row adds up to `2R` for raw bytes and its string, with the same `4R` proof allowance and up to `7R` of overlapping scratch for one active merge. After sealing, the coalesced attempt can hold a new `2.25Q` arena and up to `10R` for one exact delete-existence probe and its bounds and copies, alongside the sealed sorter and its current row, not merge scratch. Staging streams one edit at a time and cannot fall back to whole-generation replacement. |
 | Selected minimum refresh | The writer has released its preimage and staging. With the expiry mutex, Graph lock and serving publication gate still held, borrow one selected pin and check the new witness. Admit one projected key within `R` before reconstructing it, check its zero-width DATA, and derive the primary in exactly the projected width minus 12 bytes. The fixed-width primary must match the projected deadline before testing an exclusion. The two keys plus point lookup copies or one tuple decode (endpoint strings and unescape scratch) fit `4R` plus fixed rows. Each candidate is released before the next. |
 
-Allow `22R + 1 MiB` for these application phases of one page, including
-fixed rows, slots and rounding. This is a static allowance, not an
-allocation or a new refusal after selection. The refresh borrows the
-existing pending-identity index and heap minimum, without copying its
-map or allocating per skipped row beyond the one active decode. A
-certified projection permits at most one skipped row per masked
-identity, followed by at most one unmasked successor. Retained settled
-membership does not determine workspace. A bad width, missing primary
-or mismatched deadline fails the proof rather than returning a minimum.
-The shared deadline iterator also serves Vertex/Edge and offline
-verification; it does not shorten the bidirectional verification or
-scratch replay. Other pins, concurrent work not serialized by these
-owners, Source/other expiry writers, Tarp internals, physical recovery
-capacity, heap peaks and RSS are separate.
+Allow `22R + 1 MiB` for the common application phases of one page,
+including fixed rows, slots and rounding. This is a static allowance,
+not an allocation or a new refusal after selection. The one active
+family proof and mask ownership differ:
+
+- **Contribution:** No extra writer row proof. Refresh uses the existing
+  pending-identity index and heap minimum under the Graph lock.
+- **Vertex:** The writer probes the fixed Vertex header and, only when
+  no retained clock owns the identity, the D3 barrier. It reads neither
+  the attachment nor a collection of keys. These are sequential point
+  proofs within the common `4R` probe allowance before the exact
+  effect's flags cross selection. Under the Graph lock, refresh checks
+  the applied D4 witness, folds pending deadlines and borrows
+  `vertexTombstoneEdits` membership, including clears.
+- **Edge:** The writer checks the retained fixed Edge header and D3.
+  GraphCache borrows that cut to check the applied owner and, for a
+  settled unprojected header, the exact empty incoming membership or
+  bucket absence. The absence proof additionally has one active Source
+  range: allow up to `16R` instead of the sequential `4R` probe, for
+  the bucket and descriptor seek bounds (`6R`), the previous lower bound,
+  current descriptor and translated scope (`5R`), and either its decoded
+  point proof or one nested Source key seek (`5R`). It stops at the first
+  uncovered Source key and retains no Source rows. This is not structural
+  retirement paging. The checked Edge effects share the decoded endpoints;
+  on re-preparation the preceding proof can hold `P` until replaced.
+  After selection, `acknowledgeEdgeFloorCut` holds `edgeDeadlineMu` while
+  checking the witness and census, verifying one selected header/floor
+  postimage at a time (including an acknowledged C2's physical header),
+  and resolving the scalar or masked minimum. These checks are
+  consecutive on the same pin, not additive. The scalar fast path and
+  pending deadline minimum are unchanged; only the masked scan borrows
+  `pendingEdgeDeadlines` membership.
+
+An expiry refresh keeps no copied mask map or per-candidate state beyond
+one active decode. A certified projection permits at most one skipped
+row per masked identity before a survivor or a certified empty result.
+Nonzero pending deadlines compete with that survivor; deletion masks do
+not contribute a deadline. A bad width, missing primary or mismatched
+deadline fails the proof before masking. Vertex and Edge foreground
+edits can also refresh a minimum with the same mask lock and a pin,
+outside `DB.mu`. A waiting plan (`P + R`) or selected handoff (`2P + R`
+and the active read, plus fixed metadata) can overlap an independent
+writer, so neither is covered by taking a maximum under `DB.mu`. Other
+pins and inherited sweep cursors remain separate.
+The shared deadline iterator does not shorten offline bidirectional
+verification or scratch replay. Structural Source paging, Tarp internals,
+physical recovery capacity, heap peaks and RSS are outside these allowances.
 
 **Online finite Source expiry writer workspace.** The serving sweep owns one
 page from discovery through effect installation. Let `P` be its captured

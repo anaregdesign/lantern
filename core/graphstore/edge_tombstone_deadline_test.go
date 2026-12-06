@@ -60,11 +60,11 @@ func TestEdgeTombstoneDeadlineProvesRetainedBucketAndBarrier(t *testing.T) {
 		t.Fatalf("startup witness=%+v/%v", expected, err)
 	}
 	for _, tc := range []struct {
-		exclude map[EdgeKey[string]]struct{}
+		exclude func(EdgeKey[string]) bool
 		want    time.Time
 	}{
-		{map[EdgeKey[string]]struct{}{a: {}}, at},
-		{map[EdgeKey[string]]struct{}{a: {}, b: {}}, at.Add(time.Hour)},
+		{func(key EdgeKey[string]) bool { return key == a }, at},
+		{func(key EdgeKey[string]) bool { return key == a || key == b }, at.Add(time.Hour)},
 	} {
 		got, certified, err := rows.OldestEdgeTombstoneDeadlineExcluding(ctx, pinned.Rows(), tc.exclude)
 		if err != nil || !certified || !got.Equal(tc.want) {
@@ -194,5 +194,21 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 	}
 	if count != 1 {
 		t.Fatalf("old stream emitted %d rows", count)
+	}
+	if err := db.raw.Put(tombstoneDeadlineIndexes[edgeDeadlineIndex].key(old.Generation, raw, floor.Expiration.Add(time.Second)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		masked := false
+		deadline, certified, err := rows.OldestEdgeTombstoneDeadlineExcluding(ctx, view.Rows(), func(candidate EdgeKey[string]) bool {
+			masked = true
+			return candidate == edge
+		})
+		if !errors.Is(err, ErrInvalidRow) || !certified || !deadline.IsZero() || masked {
+			t.Fatalf("mismatched Edge deadline reached the mask: %v/%t/%v, called=%t", deadline, certified, err, masked)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

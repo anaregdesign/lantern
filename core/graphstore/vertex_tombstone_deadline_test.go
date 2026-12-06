@@ -76,10 +76,10 @@ func TestVertexTombstoneDeadlinesBuildPublishAndReclaim(t *testing.T) {
 		t.Fatalf("index build advanced revision %d to %d", legacy.Revision, pinned.Revision)
 	}
 	assertOldest(pinned, first, true)
-	if deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, pinned.Rows(), map[string]struct{}{a.Key: {}}); err != nil || !certified || !deadline.Equal(second) {
+	if deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, pinned.Rows(), func(key string) bool { return key == a.Key }); err != nil || !certified || !deadline.Equal(second) {
 		t.Fatalf("masked oldest = %v/%t/%v, want %v", deadline, certified, err, second)
 	}
-	if deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, pinned.Rows(), map[string]struct{}{a.Key: {}, b.Key: {}}); err != nil || !certified || !deadline.IsZero() {
+	if deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, pinned.Rows(), func(key string) bool { return key == a.Key || key == b.Key }); err != nil || !certified || !deadline.IsZero() {
 		t.Fatalf("all masked oldest = %v/%t/%v", deadline, certified, err)
 	}
 	cursor := ExpiryCursor{generation: pinned.Generation, family: slices.Index(expiryFamilies[:], byte(VertexTombstone))}
@@ -268,6 +268,21 @@ func TestVertexTombstoneDeadlinesRejectCorruptGenerationOrReopen(t *testing.T) {
 			}
 			if err := db.raw.Apply(&batch); err != nil {
 				t.Fatal(err)
+			}
+			if mode == "wrong-expiration" {
+				if err := db.WithReadView(func(view *ReadView) error {
+					masks := 0
+					deadline, certified, err := rows.OldestVertexTombstoneDeadlineExcluding(ctx, view.Rows(), func(candidate string) bool {
+						masks++
+						return candidate == key.Key
+					})
+					if !errors.Is(err, ErrInvalidRow) || !certified || !deadline.IsZero() || masks != 1 {
+						t.Fatalf("masked mismatch = %v/%t/%v after %d predicate calls", deadline, certified, err, masks)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
