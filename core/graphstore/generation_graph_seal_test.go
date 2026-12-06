@@ -59,8 +59,12 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	if view, selected, err := target.PublishAndPinSealedGraph(ctx, nil); view != nil || selected || !errors.Is(err, ErrGenerationGraphUnverified) {
 		t.Fatalf("unsealed publish = %v/%t/%v", view, selected, err)
 	}
-	if err := rows.SealStagedGraph(ctx, target, time.Unix(100, 0)); err != nil {
+	at := time.Unix(100, 0)
+	if err := rows.SealStagedGraph(ctx, target, at); err != nil {
 		t.Fatal(err)
+	}
+	if err := rows.SealNormalizedStagedGraph(ctx, target, at); !errors.Is(err, ErrGenerationGraphSealed) {
+		t.Fatalf("ordinary sealed Graph was allowed to reseal: %v", err)
 	}
 	denied := errors.New("selection denied")
 	validate := func(active, staged uint64, snapshot *tarp.Snapshot) error {
@@ -89,6 +93,9 @@ func TestPublishAndPinSealedGraphKeepsSelectedCutAcrossServiceWrites(t *testing.
 	}()
 	if view.Generation != target.ID() || view.Lineage() != target.ID() || view.Revision != target.baseRevision+1 {
 		t.Fatalf("selected cut = %d/%d/%d", view.Generation, view.Lineage(), view.Revision)
+	}
+	if target.SelectedGraphNormalizedAt(view, at) {
+		t.Fatal("ordinary seal gave the selected pin a normalization proof")
 	}
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
 		if gen != target.ID() {
@@ -616,6 +623,9 @@ func TestSealNormalizedStagedGraphChecksExactTombstoneOwners(t *testing.T) {
 			db.CommittedRevision() != active.Revision {
 			t.Fatalf("refused selector = %v/%+v/%t/%v at revision %d", pin, evidence, selected, err, db.CommittedRevision())
 		}
+		if pin, err := target.PinSelectedSealedGraph(ctx); pin != nil || !errors.Is(err, ErrGenerationChanged) {
+			t.Fatalf("refused Graph has a selected pin: %v/%v", pin, err)
+		}
 	}
 	incomplete := newTarget(false)
 	refused(incomplete, current, "selected Graph has no Vertex tombstone revision")
@@ -638,6 +648,44 @@ func TestSealNormalizedStagedGraphChecksExactTombstoneOwners(t *testing.T) {
 	defer pin.Close()
 	if want := witnesses(pin); evidence != want || evidence == current || !target.MatchesSelectedRead(pin) {
 		t.Fatalf("selected proof %v, want %v", evidence, want)
+	}
+	if !target.SelectedGraphNormalizedAt(pin, at) || target.SelectedGraphNormalizedAt(pin, at.Add(time.Second)) ||
+		target.SelectedGraphNormalizedAt(active, at) || incomplete.SelectedGraphNormalizedAt(pin, at) {
+		t.Fatal("normalization proof did not stay with the selected pin, generation and sample")
+	}
+	readback, err := target.PinSelectedSealedGraph(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proved := target.SelectedGraphNormalizedAt(readback, at)
+	if err := readback.Close(); err != nil || !proved {
+		t.Fatalf("exact selector readback proof = %t/%v", proved, err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != pin.Generation || view.Revision != pin.Revision || target.SelectedGraphNormalizedAt(view, at) {
+			t.Fatal("an ordinary read of the same cut borrowed a selector proof")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(append(ServicePrefix(gen), 42), []byte("later"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(later *ReadView) error {
+		if later.Generation != pin.Generation || later.Revision != pin.Revision+1 || !target.SelectedGraphNormalizedAt(pin, at) {
+			t.Fatal("Service commit changed the normalization proof on the immutable pin")
+		}
+		later.Revision = pin.Revision
+		if target.SelectedGraphNormalizedAt(later, at) {
+			t.Fatal("later pin borrowed normalization by copying the revision label")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	for _, sample := range []struct {
 		pin   *ReadView
@@ -679,7 +727,7 @@ func TestSealStagedGraphFencesWritersAndSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	witness := func(gen uint64, family byte) []byte { return append(ServicePrefix(gen), family) }
-	if err := target.sealGraph(ctx, func(cut GenerationRows) error {
+	if err := target.sealGraph(ctx, time.Time{}, func(cut GenerationRows) error {
 		if err := target.Publish(ctx, nil); !errors.Is(err, ErrGenerationGraphUnverified) {
 			t.Fatalf("Publish during verification = %v", err)
 		}
@@ -773,8 +821,9 @@ func TestSealStagedGraphRejectsInterruptedVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantErr, wantPublish := context.Canceled, ErrGenerationGraphUnverified
-			err = target.sealGraph(ctx, func(cut GenerationRows) error {
-				if err := rows.Recovery(cut).verifyGraph(ctx, time.Unix(100, 0), false); err != nil {
+			at := time.Unix(100, 0)
+			err = target.sealGraph(ctx, at, func(cut GenerationRows) error {
+				if err := rows.Recovery(cut).verifyGraph(ctx, at, true); err != nil {
 					return err
 				}
 				if name == "canceled" {
@@ -791,6 +840,9 @@ func TestSealStagedGraphRejectsInterruptedVerification(t *testing.T) {
 			}
 			if err := target.Publish(t.Context(), nil); !errors.Is(err, wantPublish) {
 				t.Fatalf("interrupted verification allowed publication: %v, want %v", err, wantPublish)
+			}
+			if target.graphNormalizedAt != nil {
+				t.Fatal("interrupted verification recorded a normalization proof")
 			}
 		})
 	}

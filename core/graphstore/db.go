@@ -473,6 +473,8 @@ type ReadView struct {
 	query      bool
 	closeOnce  sync.Once
 	closeErr   error
+
+	graphNormalizedAt *time.Time // set only on a selector pin
 }
 
 // Database returns the node database that owns this view.
