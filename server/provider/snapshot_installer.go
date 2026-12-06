@@ -67,9 +67,10 @@ func NewSnapshotInstallerSelection(
 		return nil, errors.New("receipt Snapshot independent section limits exceed platform frame capacity")
 	}
 	maxFrames := 2 + maxReceipts + maxReceipts + receiptSnapshotInstallerMaxGraphFrames
-	collector, err := backup.NewReceiptSnapshotCollector(backup.ReceiptSnapshotCollectorConfig{
+	store := runtime.GraphStore()
+	collectorConfig := backup.ReceiptSnapshotCollectorConfig{
 		TempDir:                    cacheConfig.DataDir,
-		CanonicalSpoolVolumeBudget: runtime.GraphStore().VolumeBudget(),
+		CanonicalSpoolVolumeBudget: store.VolumeBudget(),
 		Limits: backup.ReceiptSnapshotCollectorLimits{
 			MaxFrameBytes:          receiptSnapshotInstallerMaxFrameBytes,
 			MaxFrames:              maxFrames,
@@ -89,7 +90,11 @@ func NewSnapshotInstallerSelection(
 		},
 		DefaultTTL:     cacheConfig.TTL,
 		ConfigureGraph: receiptGraphConfigurator(cacheConfig, searchConfig),
-	})
+	}
+	if runtime.DataNamespaceFormat() != "" {
+		collectorConfig.VerifyRelationshipKeys = store.VerifyOrderedScratchKeys
+	}
+	collector, err := backup.NewReceiptSnapshotCollector(collectorConfig)
 	if err != nil {
 		return nil, err
 	}

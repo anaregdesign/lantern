@@ -471,7 +471,8 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 	}
 	maxRetiredRows := min(uint64(retiredConfig.MaxEntries), t.cut.retiredCount-policies)
 	// Small histories use an explicit, fixed bound without requiring scratch
-	// beside the database. Larger histories use the same owner as native install.
+	// beside the database. Larger histories use private runs without fresh
+	// volume admission because this cut has already been accepted.
 	const maxInMemoryRetiredRelationships = 256
 	if maxRetiredRows <= maxInMemoryRetiredRelationships {
 		retiredConfig.MaxEntries = int(max(1, maxRetiredRows))
@@ -485,7 +486,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		return tarpReceiptCut{}, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratchDir)) }()
-	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch,
+	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch, nil,
 		func(record func(mutationreceipt.SnapshotRelationship) error) error {
 			retired, err := mutationreceipt.NewRetiredSnapshotValidatorRecordingRelationships(retiredConfig, record)
 			if err != nil {

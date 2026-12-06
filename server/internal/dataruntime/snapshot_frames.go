@@ -391,30 +391,13 @@ type sealedReceiptSnapshotInput struct {
 	origins       *snapshotorigin.Spool
 	scratchDir    string
 	receiptFrames uint64
+	verifyKeys    ReceiptSnapshotKeyVerifier
 }
 
-// DecodeSealedReceiptSnapshot validates the native Snapshot with one receipt
-// frame at a time. The envelope holds the original header and footer, and
-// the receipt, Graph and floor readers check their privately sealed spool.
-// The native caller owns the envelope and may not mutate a handed-off header.
-// Relationship postings may spill in scratchDir and must be fully verified
-// before any cursor is handed off. receiptFrames counts the received rows.
-func DecodeSealedReceiptSnapshot(
-	ctx context.Context,
-	envelope [2]*pb.SnapshotResponse,
-	rows func(context.Context) iter.Seq2[*pb.SnapshotResponse, error],
-	source ReceiptBaselineGraphSource,
-	expected mutationreceipt.Config,
-	retiredConfig mutationreceipt.RetiredCatalogConfig,
-	scratchDir string,
-	receiptFrames uint64,
-) (ReceiptWholeStateCapture, error) {
-	return DecodeSealedReceiptSnapshotWithOrigins(ctx, envelope, rows, source, expected, retiredConfig, scratchDir, receiptFrames, nil)
-}
-
-// DecodeSealedReceiptSnapshotWithOrigins accepts the counted native Frontier
-// from the collector's sealed spool. The spool stays open through installation.
-// Passing nil requires the original inline header format.
+// DecodeSealedReceiptSnapshotWithOrigins verifies a privately sealed native
+// Snapshot before handing off its cursors. The caller must not mutate the
+// envelope and keeps the spool open through installation. A nil Origin spool
+// requires the inline header; a nil verifier uses unmetered runs in scratchDir.
 func DecodeSealedReceiptSnapshotWithOrigins(
 	ctx context.Context,
 	envelope [2]*pb.SnapshotResponse,
@@ -425,12 +408,13 @@ func DecodeSealedReceiptSnapshotWithOrigins(
 	scratchDir string,
 	receiptFrames uint64,
 	origins *snapshotorigin.Spool,
+	verifyKeys ReceiptSnapshotKeyVerifier,
 ) (ReceiptWholeStateCapture, error) {
 	if source == nil || rows == nil || scratchDir == "" {
 		return ReceiptWholeStateCapture{}, fmt.Errorf("sealed receipt Snapshot requires receipt and graph sources and a scratch directory")
 	}
 	return decodeReceiptSnapshotFrames(ctx, envelope[:], expected, retiredConfig, receiptSnapshotTakeFrames,
-		&sealedReceiptSnapshotInput{graph: source, rows: rows, origins: origins, scratchDir: scratchDir, receiptFrames: receiptFrames})
+		&sealedReceiptSnapshotInput{graph: source, rows: rows, origins: origins, scratchDir: scratchDir, receiptFrames: receiptFrames, verifyKeys: verifyKeys})
 }
 
 func validateCanonicalReceiptEnvelope(ctx context.Context, capture ReceiptWholeStateCapture, frames []*pb.SnapshotResponse, bodyStart int) error {
@@ -631,7 +615,7 @@ func decodeReceiptSnapshotFrames(
 	var source ReceiptBaselineGraphSource
 	if sealed != nil {
 		source = sealed.graph
-		err := verifyReceiptSnapshotRelationships(ctx, sealed.scratchDir, sealed.receiptFrames, config.Epoch, func(record func(mutationreceipt.SnapshotRelationship) error) error {
+		err := verifyReceiptSnapshotRelationships(ctx, sealed.scratchDir, sealed.receiptFrames, config.Epoch, sealed.verifyKeys, func(record func(mutationreceipt.SnapshotRelationship) error) error {
 			var err error
 			activeValidator, err = mutationreceipt.NewActiveSnapshotValidatorRecordingRelationships(config, state, record)
 			if err != nil {
@@ -663,7 +647,7 @@ func decodeReceiptSnapshotFrames(
 			return nil
 		})
 		if err != nil {
-			return ReceiptWholeStateCapture{}, err
+			return ReceiptWholeStateCapture{}, fmt.Errorf("verify receipt Snapshot relationships: %w", err)
 		}
 	} else {
 		for i, frame := range frames[1 : len(frames)-1] {

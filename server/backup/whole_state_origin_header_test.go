@@ -88,7 +88,7 @@ func TestWholeStateArchiveCountedOriginHeaderKeepsV4Digest(t *testing.T) {
 	envelope[0].GetHeader().GetReceiptMetadata().OriginSection = section
 	decode := func(envelope [2]*pb.SnapshotResponse, spool *snapshotorigin.Spool) (dataruntime.ReceiptWholeStateCapture, error) {
 		capture, err := dataruntime.DecodeSealedReceiptSnapshotWithOrigins(
-			ctx, envelope, legacy.sealed.receiptRows, legacy.sealed, policy, retired, dir, legacy.sealed.receipts.frames, spool,
+			ctx, envelope, legacy.sealed.receiptRows, legacy.sealed, policy, retired, dir, legacy.sealed.receipts.frames, spool, nil,
 		)
 		capture.GraphSource = legacy.sealed
 		return capture, err

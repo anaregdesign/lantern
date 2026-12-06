@@ -102,10 +102,18 @@ relationships at Apply. A legal wide Original can carry its own relationship
 edits; that arena drops before the next input. Active staging can overlap
 two such bounded generation arenas (primary/bindings and deadline projection)
 with one current row and the fixed-depth deadline builder. Group staging and the
-later retired generation writer are separate. Relationship verification
-sorts bounded fixed-width postings, not decoded Receipts. Retired policy
-and count metadata are per epoch, not per Original. Count the receive and
-retired spool files and the canonical archive separately. A Tarp row
+later retired generation writer are separate. Incoming relationship verification
+sorts bounded fixed-width postings, not decoded Receipts. On a certified
+namespaced receiver, add the sort's lease to the still-live receive lease:
+no additional reservation if resident, otherwise up to two copies of
+`2 × received Receipt rows` at 62 encoded bytes per posting, rounded with
+the existing ten-file allowance. Merge inputs can coexist with one output.
+The anonymous runs close and return their lease before hidden staging;
+the canonical and counted Origin spool still own their original combined
+reservation. Full reopen of previously accepted retired rows uses separate
+verification scratch without fresh quota admission. Retired policy and
+count metadata are per epoch, not per Original. Count the retired union
+spool files and the canonical archive separately. A Tarp row
 returned to the caller is a raw input; the engine's own iterator, cache
 and Apply backing and independent old pins are separate.
 

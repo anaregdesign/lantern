@@ -82,6 +82,9 @@ type ReceiptSnapshotCollectorConfig struct {
 	// capacity with other scratch producers. It covers the combined
 	// canonical and counted Origin payload with an allowance for each file.
 	CanonicalSpoolVolumeBudget *scratch.VolumeBudget
+	// VerifyRelationshipKeys optionally enrolls sealed native proof spills in
+	// the same filesystem budget as the canonical spool.
+	VerifyRelationshipKeys dataruntime.ReceiptSnapshotKeyVerifier
 }
 
 // ReceiptSnapshotCollector consumes RECEIPT streams into detached state.
@@ -397,7 +400,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		wireHeader = envelope[0].GetHeader()
 		capture, err = dataruntime.DecodeSealedReceiptSnapshotWithOrigins(
 			ctx, envelope, sealed.receiptRows, sealed, c.config.ExpectedPolicy, retiredConfig,
-			c.config.TempDir, sealed.receipts.frames, state.originSpool,
+			c.config.TempDir, sealed.receipts.frames, state.originSpool, c.config.VerifyRelationshipKeys,
 		)
 	} else {
 		frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
