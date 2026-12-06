@@ -3,6 +3,7 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
@@ -311,21 +312,36 @@ func buildHiddenSourceCensus(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		if err != nil {
 			return err
 		}
-		pair, err := rowcodec.EdgeTupleCodec.Decode(row.Key)
-		if err != nil {
-			return fmt.Errorf("%w: decode hidden Source census owner: %w", ErrInvalidRow, err)
+		// The cursors already matched the generation and family. Compare
+		// the ordered tuple in place, followed by its optional incarnation.
+		edge := row.Key[len(edgePrefix):]
+		if err := rowcodec.ValidateEdgeKeyFields(edge); err != nil {
+			return fmt.Errorf("invalid hidden Source census owner: %w", err)
 		}
 		header, err := decodeSourceSelectionHeader(row.Value)
 		if err != nil {
 			return err
 		}
-		prefix, err := sourcePrefix(pair, rowcodec.SourceFamily, header.incarnation)
-		if err != nil {
-			return err
+		var incarnation [8]byte
+		scope := incarnation[:0]
+		if header.incarnation != 0 {
+			scope = binary.BigEndian.AppendUint64(scope, header.incarnation)
 		}
 		var count uint64
-		for more && sourceErr == nil && bytes.HasPrefix(physical, prefix) {
-			if len(physical) != len(prefix)+rowcodec.SourceIdentitySize || count == math.MaxUint64 {
+		for more && sourceErr == nil {
+			source := physical[len(sources):]
+			order := bytes.Compare(source[:min(len(source), len(edge))], edge)
+			if order == 0 {
+				rest := source[len(edge):]
+				order = bytes.Compare(rest[:min(len(rest), len(scope))], scope)
+			}
+			if order > 0 {
+				break
+			}
+			if order < 0 {
+				return fmt.Errorf("%w: hidden Source without a selected incarnation", ErrInvalidRow)
+			}
+			if len(source) != len(edge)+len(scope)+rowcodec.SourceIdentitySize || count == math.MaxUint64 {
 				return fmt.Errorf("%w: invalid hidden Source census row", ErrInvalidRow)
 			}
 			count++
@@ -333,9 +349,6 @@ func buildHiddenSourceCensus(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		}
 		if sourceErr != nil {
 			return sourceErr
-		}
-		if more && bytes.Compare(physical, prefix) < 0 {
-			return fmt.Errorf("%w: hidden Source without a selected incarnation", ErrInvalidRow)
 		}
 		if header.incarnation != 0 && count != header.sourcePairs {
 			header.sourcePairs = count

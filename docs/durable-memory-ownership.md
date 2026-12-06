@@ -55,6 +55,20 @@ ordinary pending page can still overlap the next row. Independent old pins
 and Tarp's own scan, Apply and cached backing are separate; dropping the
 writer's reference does not force GC or establish a heap or RSS bound.
 
+**Hidden Source census.** On one pinned native Snapshot generation,
+the [census](../core/graphstore/source_census.go) compares the validated
+ordered Edge tuple and at most eight incarnation bytes directly against
+the Source key. For a correction applied within the scan, charge
+`cap(Edge key) + cap(Source lookahead) + fixed headers and scope + cap(batch arena)`.
+An ordinary arena may overlap its replacement during growth. A legal wide
+correction applies alone and drops its arena before the Edge scan advances.
+In the four-Edge native probe, the first private Apply held 4,194,332 B
+of Edge key, 4,194,365 B of next Source key, two 60 B headers, an 8 B
+scope and a 4,202,496 B arena. It no longer decodes the endpoint strings
+or builds a second wide prefix. Partial corrections do not select the
+generation or advance the committed revision. Old pins, Tarp iterator and
+Apply backing, and GC retention are tracked separately.
+
 `LANTERN_STORAGE_VOLUME_BUDGET_BYTES` gives the serving workflow one optional limit per actual filesystem. Cooperating owners reserve before writing GraphOnly and Receipt Snapshot receive spools and the encoded native Graph Backup image. Fresh prepared Graph and Receipt publication also reserves GraphStore sort runs, Tarp staged input and candidate DATA. When a native writer rotates its independent Origin image for a new local or peer operation, it charges the extra image until the prior file is cleaned up. A fresh operation that can proceed while another Original awaits repair uses the same admission. Fresh native Snapshot selection uses the same volume owner when it builds an independent replacement image. Startup and accepted Original repair, including a Snapshot proved to supersede an accepted Add, use the separate Origin recovery accounting. A definite capacity refusal leaves the selected cut and any previously accepted Original intact. If staged DATA publication or cleanup remains unresolved, the owner retains the charge across Close until Tarp recovers and GraphStore verifies the same actual directory and NodeID. Normal serving reopens made with the same configuration share this process-local owner. The `lantern_tarp_graph_scratch_volume_accounted_bytes` and `lantern_tarp_graph_scratch_volume_refusals_total` metrics cover these reservations. Retained database and index growth, archives and the capacity needed to repair an already accepted Original still require their own admission and recovery evidence.
 
 A Snapshot with the same authenticated Origin count and root can reuse the certified independent image if the selected prior cut still matches at publication. The owner retains the image and its existing bounded delta through the selector and old-reader pins. A different frontier follows the independent image build path.

@@ -1,6 +1,7 @@
 package rowcodec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -126,6 +127,31 @@ const edgeKeyFramingBytes = 1 + 8 + 1 + 2 + 2
 func EdgeKeyBytes(tuple EdgeTuple) int {
 	return edgeKeyFramingBytes + len(tuple.Tail) + len(tuple.Head) +
 		strings.Count(tuple.Tail, "\x00") + strings.Count(tuple.Head, "\x00")
+}
+
+// ValidateEdgeKeyFields checks the two ordered endpoint fields after the
+// fixed row header without allocating their decoded strings.
+func ValidateEdgeKeyFields(fields []byte) error {
+	for range 2 {
+		for {
+			at := bytes.IndexByte(fields, 0)
+			if at < 0 || at+1 == len(fields) {
+				return ErrInvalidRow
+			}
+			tag := fields[at+1]
+			fields = fields[at+2:]
+			if tag == 0 {
+				break
+			}
+			if tag != 0xff {
+				return ErrInvalidRow
+			}
+		}
+	}
+	if len(fields) != 0 {
+		return ErrInvalidRow
+	}
+	return nil
 }
 
 func AppendHeader(dst []byte, header Header) []byte {
