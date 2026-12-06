@@ -109,6 +109,18 @@ retired spool files and the canonical archive separately. A Tarp row
 returned to the caller is a raw input; the engine's own iterator, cache
 and Apply backing and independent old pins are separate.
 
+In [native Graph staging](../server/backup/receipt_native_stage.go), the
+ordered Vertex D3/D4 joins pull only signals and release matched floor
+frames before the next body decode. Only unconsumed floor lookaheads
+remain; both floor windows still drain through digest verification. In a
+native provider probe, the next Vertex decode and the subsequent Edge
+each lost one independent 4,194,310 B floor key. The separately decoded
+body keys and the three reusable raw windows were unchanged. Count the
+writer's copied arena separately: the wide singleton had been applied and
+its arena released before the next body decode; an ordinary Source page
+can overlap the second Edge part. The old read pin and Tarp's own history
+are not these buffers, and releasing references does not bound RSS.
+
 **Hidden Source census.** On one pinned native Snapshot generation,
 the [census](../core/graphstore/source_census.go) compares the validated
 ordered Edge tuple and at most eight incarnation bytes directly against

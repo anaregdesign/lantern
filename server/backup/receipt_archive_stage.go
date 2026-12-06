@@ -209,11 +209,10 @@ func replayReceiptArchiveGraph(
 	body := archive.Graph[1 : len(archive.Graph)-1]
 	var streamedBarriers, streamedTombstones archiveVertexFloorStream
 	if archive.graphSource != nil {
-		readBarriers, stopBarriers := iter.Pull2(archive.graphSource.Floors(ctx, graphstore.VertexBarrier))
-		readTombstones, stopTombstones := iter.Pull2(archive.graphSource.Floors(ctx, graphstore.VertexTombstone))
+		stopBarriers := streamedBarriers.start(archive.graphSource.Floors(ctx, graphstore.VertexBarrier))
+		stopTombstones := streamedTombstones.start(archive.graphSource.Floors(ctx, graphstore.VertexTombstone))
 		defer stopBarriers()
 		defer stopTombstones()
-		streamedBarriers.next, streamedTombstones.next = readBarriers, readTombstones
 	}
 	i := -1
 	for frame, err := range archive.body(ctx) {
@@ -375,16 +374,30 @@ func (a wholeStateArchive) body(ctx context.Context) iter.Seq2[*pb.SnapshotRespo
 }
 
 type archiveVertexFloorStream struct {
-	next  func() (*pb.SnapshotResponse, error, bool)
+	next  func() (error, bool)
 	frame *pb.SnapshotResponse
 }
 
+func (s *archiveVertexFloorStream) start(source iter.Seq2[*pb.SnapshotResponse, error]) func() {
+	// Pull only a signal so the suspended iterator cannot keep a consumed key.
+	next, stop := iter.Pull(func(yield func(error) bool) {
+		for frame, err := range source {
+			s.frame = frame
+			if !yield(err) || err != nil {
+				return
+			}
+		}
+	})
+	s.next = next
+	return stop
+}
+
 func (s *archiveVertexFloorStream) advance() error {
-	frame, err, ok := s.next()
+	s.frame = nil
+	err, ok := s.next()
 	if !ok {
 		s.next = nil
 	}
-	s.frame = frame
 	return err
 }
 
@@ -393,7 +406,9 @@ func (s *archiveVertexFloorStream) get(key string) (*pb.SnapshotResponse, error)
 		if s.frame != nil {
 			cmp := strings.Compare(archiveVertexFloorKey(s.frame), key)
 			if cmp == 0 {
-				return s.frame, nil
+				frame := s.frame
+				s.frame = nil
+				return frame, nil
 			}
 			if cmp > 0 {
 				break

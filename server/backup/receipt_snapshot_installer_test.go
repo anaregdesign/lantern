@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1167,10 +1168,12 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	deletedID := graphcache.ContribID{0x45}
 	floors := []*pb.SnapshotResponse{
 		{Entry: &pb.SnapshotResponse_VertexCausalBarrier{VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: head.Key, Hlc: stamp}}},
+		{Entry: &pb.SnapshotResponse_VertexCausalBarrier{VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: "data:unmatched-d3", Hlc: stamp}}},
 		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: "data:barrier", Head: head.Key, Hlc: stamp}}},
 		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: &pb.SnapshotEdgeCausalBarrier{Tail: tail.Key, Head: head.Key, Hlc: resetStamp}}},
 		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: &pb.SnapshotVertexTombstone{Key: "data:dead", Hlc: stamp, Expiration: future}}},
 		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: &pb.SnapshotVertexTombstone{Key: "data:elapsed", Hlc: stamp, Expiration: past}}},
+		{Entry: &pb.SnapshotResponse_VertexTombstone{VertexTombstone: &pb.SnapshotVertexTombstone{Key: "data:unmatched-d4", Hlc: stamp, Expiration: future}}},
 		{Entry: &pb.SnapshotResponse_EdgeTombstone{EdgeTombstone: &pb.SnapshotEdgeTombstone{Tail: "data:deleted", Head: head.Key, Hlc: stamp, Expiration: future}}},
 		{Entry: &pb.SnapshotResponse_EdgeContributionTombstone{EdgeContributionTombstone: &pb.SnapshotEdgeContributionTombstone{Tail: tail.Key, Head: head.Key, ContribId: deletedID[:], Hlc: stamp, Expiration: future}}},
 	}
@@ -1187,8 +1190,8 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	frames = slices.Insert(frames, 2+len(floors), vertices...)
 	footer := frames[len(frames)-1].GetFooter()
 	footer.VertexCount += uint64(len(vertices))
-	footer.VertexCausalBarrierCount, footer.EdgeCausalBarrierCount = 1, 2
-	footer.VertexTombstoneCount, footer.EdgeTombstoneCount, footer.EdgeContributionTombstoneCount = 2, 1, 1
+	footer.VertexCausalBarrierCount, footer.EdgeCausalBarrierCount = 2, 2
+	footer.VertexTombstoneCount, footer.EdgeTombstoneCount, footer.EdgeContributionTombstoneCount = 3, 1, 1
 
 	limits := receiptSnapshotCollectorLimits()
 	limits.MaxGraphFrames = 1024
@@ -1250,6 +1253,23 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 		t.Fatalf("physical rows differ:\nreplayed %x\nstreamed %x", want, got)
 	}
 	t.Logf("matched %d physical rows", len(got))
+
+	t.Run("verifies unmatched floor tails", func(t *testing.T) {
+		source := *capture.GraphSource.(*sealedReceiptGraph)
+		source.floors = maps.Clone(source.floors)
+		// The body still has a valid seal. Each unmatched floor section
+		// must report its own verification failure during the final drain.
+		for _, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+			section := source.floors[kind]
+			section.digest[0] ^= 1
+			source.floors[kind] = section
+		}
+		_, target := newReceiptSnapshotTestGeneration(t)
+		err := stageNativeReceiptRows(t.Context(), &source, rows, target, now, false)
+		if err == nil || strings.Count(err.Error(), "canonical spool changed after validation") != 2 {
+			t.Fatalf("expected both floor seal errors, got %v", err)
+		}
+	})
 
 	// A truncated footer follows complete graph frames and already-flushed
 	// hidden batches. None of these rows may be published or retained.
