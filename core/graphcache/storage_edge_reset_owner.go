@@ -391,6 +391,16 @@ func (o *StoredEdgeResetOwner[S, T]) storeRows(
 // one WAL operation. It writes all members within the caller's one batch.
 type StoredEdgeResetBatch[S comparable, T any] []*StoredEdgeResetOwner[S, T]
 
+// IsDetachedTerminal reports whether this Original is a single retained
+// bucket retirement with no implicit Vertex write plan.
+func (owners StoredEdgeResetBatch[S, T]) IsDetachedTerminal() bool {
+	if len(owners) != 1 {
+		return false
+	}
+	owner := owners[0]
+	return owner != nil && owner.effect.removeHeader && owner.putEndpoints == nil
+}
+
 // TouchesEdges reports whether an accepted reset owns a matching Edge key.
 func (owners StoredEdgeResetBatch[S, T]) TouchesEdges(match func(EdgeKey[S]) bool) bool {
 	for _, owner := range owners {

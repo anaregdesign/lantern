@@ -320,6 +320,16 @@ Terminal and same-pair edits cannot use this proof. The earlier Original
 keeps its exact pair dependency; the new stage takes no repair ownership
 on definite refusal.
 
+The same staged floor-only path covers ordinary local and peer Contribution
+Delete on a certified GraphOnly cut beside a retained protected single-bucket
+terminal Edge Put on a different pair with a shared endpoint. The stage
+proves its target pair absent in both cuts and rechecks the selected OUT, IN
+and Source absence before publication. Its Contribution floor selects with
+its Origin and Relay evidence; the detached Reset still owns its Source,
+Edge floors and incidence. A definite refusal does not retain a new Original.
+This does not admit a Delete of the Reset's pair or a selected bucket by
+this scope, and does not change the Receipt pre-clock gate.
+
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The
 writer selects a retirement descriptor for the old incarnation and selects

@@ -257,10 +257,17 @@ func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContri
 		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
 			return true
 		}
-		// An exact Vertex Put is also independent of a C2 that cannot
-		// touch selected or applied topology.
 		put, ok := op.(*graphPutEffectEnvelope)
-		return scope == contributionDeleteFloorsOnly && ok && put != nil && put.ownedVertices != nil && put.ownedVertices.putRepair != nil
+		if scope != contributionDeleteFloorsOnly || !ok || put == nil {
+			return false
+		}
+		if put.ownedVertices != nil && put.ownedVertices.putRepair != nil {
+			return true
+		}
+		// The absent-pair stage rechecks its own rows without reading or
+		// editing the detached Reset's endpoint degree or incidence.
+		return certifiedGraphOnly && put.GraphMutation().GetOp().GetNoEndpointCreation() &&
+			put.ownedReset.IsDetachedTerminal() && !put.ownedReset.TouchesEdges(touchesPair)
 	})
 }
 
