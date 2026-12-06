@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -213,6 +214,115 @@ func TestEnsureIncomingEdgeIndexRetriesInterruptedBackfill(t *testing.T) {
 	if again.Snapshot.Sequence() != complete.Snapshot.Sequence() {
 		t.Fatal("completed backfill wrote new storage records")
 	}
+}
+
+func TestEnsureIncomingEdgeIndexFlushesWideRowBeforeCompletion(t *testing.T) {
+	ctx := t.Context()
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	const head = "data:head"
+	want := make([]EdgeKey[string], 0, 514)
+	for i := range 513 {
+		want = append(want, EdgeKey[string]{Tail: fmt.Sprintf("data:tail-%04d", i), Head: head})
+	}
+	wide := EdgeKey[string]{Tail: "data:" + strings.Repeat("w", 1<<20), Head: head}
+	want = append(want, wide)
+	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+		for _, edge := range want {
+			key, err := rows.edgeKey(gen, rowcodec.EdgeFamily, edge)
+			if err != nil {
+				return err
+			}
+			b.Put(key, encodeEdge(Edge{}))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	check := func(view *ReadView, marked bool, expected []EdgeKey[string]) {
+		t.Helper()
+		if view.Generation != old.Generation || view.Revision != old.Revision {
+			t.Fatalf("backfill changed application cut from %d/%d to %d/%d",
+				old.Generation, old.Revision, view.Generation, view.Revision)
+		}
+		if ready, err := rows.HasIncomingEdgeIndex(view.Snapshot, view.Generation); err != nil || ready != marked {
+			t.Fatalf("backfill marker = %t/%v, want %t", ready, err, marked)
+		}
+		readIncoming(t, rows, view, head, expected)
+	}
+	// Cancel after the two ordinary pages and the wide singleton, but before
+	// EOF can authorize the completion marker on this same candidate.
+	before := db.raw.Stats()
+	cancelled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := incomingIndexCancelAfterWrites{Context: cancelled, cancel: cancel, raw: db.raw, commits: before.WriteCommits + 3}
+	err = rows.EnsureIncomingEdgeIndex(stop, db)
+	after := db.raw.Stats()
+	commits, records := after.WriteCommits-before.WriteCommits, after.WrittenRecords-before.WrittenRecords
+	if !errors.Is(err, context.Canceled) || commits != 3 || records != uint64(len(want)) {
+		t.Fatalf("backfill before marker = %v, %d commits, %d records; want cancellation and 3 commits of %d rows",
+			err, commits, records, len(want))
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		check(view, false, want)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.EnsureIncomingEdgeIndex(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		check(view, true, want)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(old, false, nil)
+	if _, found, err := rows.GetEdge(old.Snapshot, old.Generation, wide); err != nil || !found {
+		t.Fatalf("independent old pin lost the primary Edge: %t/%v", found, err)
+	}
+	if err := errors.Join(old.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, hlc.NodeID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.WithReadView(func(view *ReadView) error {
+		check(view, true, want)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type incomingIndexCancelAfterWrites struct {
+	context.Context
+	cancel  context.CancelFunc
+	raw     *tarp.DB
+	commits uint64
+}
+
+func (ctx incomingIndexCancelAfterWrites) Err() error {
+	if ctx.raw.Stats().WriteCommits >= ctx.commits {
+		ctx.cancel()
+	}
+	return ctx.Context.Err()
 }
 
 func TestIncomingEdgeIndexRejectsNonemptyMarker(t *testing.T) {

@@ -21,6 +21,8 @@ import (
 const (
 	retiredBaselineSpoolSuffix = ".receipt-baseline-spool"
 	retiredBaselineSpoolOwner  = "LANTERN-RECEIPT-BASELINE"
+	retiredBaselineBatchRows   = 128
+	retiredBaselineBatchBytes  = 1 << 20
 )
 
 const (
@@ -378,55 +380,80 @@ func (w *retiredBaselineWriter) flush(ctx context.Context) error {
 	if err := w.spool.db.Apply(&w.batch); err != nil {
 		return err
 	}
-	w.batch.Reset()
+	// Reset retains Tarp's arena. Do not reuse an oversized receipt's arena
+	// for subsequent narrow pages.
+	if w.batchBytes > retiredBaselineBatchBytes {
+		w.batch = tarp.WriteBatch{}
+	} else {
+		w.batch.Reset()
+	}
 	clear(w.pending)
 	w.batchBytes = 0
 	return nil
 }
 
-func (w *retiredBaselineWriter) relationship(ctx context.Context, key []byte, value uint32) error {
+func (w *retiredBaselineWriter) reserve(ctx context.Context, rows, width int) error {
+	if w.batch.Len() != 0 && (w.batch.Len()+rows > retiredBaselineBatchRows || w.batchBytes+width > retiredBaselineBatchBytes) {
+		return w.flush(ctx)
+	}
+	return ctx.Err()
+}
+
+func (w *retiredBaselineWriter) put(key, raw []byte) {
+	w.batch.Put(key, raw)
+	w.batchBytes += len(key) + len(raw)
+}
+
+type retiredBaselineRelationship struct {
+	key   []byte
+	value uint32
+}
+
+// needsRelationship checks both the queued and durable prefix without copying
+// anything into the batch. A reserve-time flush can only move that prefix to disk.
+func (w *retiredBaselineWriter) needsRelationship(ctx context.Context, key []byte, value uint32) (bool, error) {
 	var previous uint32
 	if cached, ok := w.pending[string(key)]; ok {
 		previous = cached
 	} else {
 		raw, err := w.spool.db.GetContext(ctx, key)
 		if errors.Is(err, tarp.ErrNotFound) {
-			w.pending[string(key)] = value
-			w.batch.Put(key, binary.BigEndian.AppendUint32(nil, value))
-			w.batchBytes += len(key) + 4
-			return nil
+			return true, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if len(raw) != 4 {
-			return mutationreceipt.ErrInvalidRetiredCatalogSnapshot
+			return false, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
 		}
 		previous = binary.BigEndian.Uint32(raw)
 	}
 	// Group cardinality can repeat. A position or contribution can appear
 	// only once after exact operation-ID duplicates have been folded.
 	if key[0] != retiredSpoolGroup || previous != value {
-		return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, mutationreceipt.ErrInvalidSnapshot)
+		return false, errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, mutationreceipt.ErrInvalidSnapshot)
 	}
-	return nil
+	return false, nil
 }
 
-func (w *retiredBaselineWriter) finishEpoch() error {
+func (w *retiredBaselineWriter) finishEpoch(ctx context.Context) error {
 	if w.epochEntries == 0 {
 		return nil
 	}
 	config := mutationreceipt.Config{
 		Epoch: w.policy.Epoch, Retention: w.policy.Retention, MaxEntries: w.policy.MaxEntries, MaxBytes: w.policy.MaxBytes,
 	}
-	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(receiptSnapshotPolicy(config, w.fingerprint))
+	policy := receiptSnapshotPolicy(config, w.fingerprint)
+	key := append([]byte{retiredSpoolPolicy}, w.policy.Epoch[:]...)
+	if err := w.reserve(ctx, 1, len(key)+8+proto.Size(policy)); err != nil {
+		return err
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.MarshalAppend(binary.BigEndian.AppendUint64(nil, w.epochEntries), policy)
 	if err != nil {
 		return err
 	}
-	key := append([]byte{retiredSpoolPolicy}, w.policy.Epoch[:]...)
-	w.batch.Put(key, append(binary.BigEndian.AppendUint64(nil, w.epochEntries), raw...))
-	w.batchBytes += len(key) + 8 + len(raw)
-	w.spool.witness.addRetired(tarpRetiredPolicy, w.policy.Epoch[:], raw)
+	w.put(key, raw)
+	w.spool.witness.addRetired(tarpRetiredPolicy, w.policy.Epoch[:], raw[8:])
 	w.spool.epochs++
 	w.epochEntries, w.epochBytes = 0, 0
 	return nil
@@ -435,7 +462,7 @@ func (w *retiredBaselineWriter) finishEpoch() error {
 func (w *retiredBaselineWriter) add(ctx context.Context, record retiredBaselineRecord) error {
 	p, row := record.policy, record.receipt
 	if w.rawEntries == 0 || p.Epoch != w.policy.Epoch {
-		if err := w.finishEpoch(); err != nil {
+		if err := w.finishEpoch(ctx); err != nil {
 			return err
 		}
 		w.policy, w.fingerprint = p, record.fingerprint
@@ -448,37 +475,65 @@ func (w *retiredBaselineWriter) add(ctx context.Context, record retiredBaselineR
 	}
 	w.rawEntries++
 	w.rawBytes += cost
-	group := append(append([]byte{retiredSpoolGroup}, p.Epoch[:]...), row.Group[:]...)
-	if err := w.relationship(ctx, group, row.Count); err != nil {
-		return err
-	}
-	position := binary.BigEndian.AppendUint32(append(append([]byte{retiredSpoolPosition}, p.Epoch[:]...), row.Group[:]...), row.Index)
-	if err := w.relationship(ctx, position, 0); err != nil {
-		return err
+	relationships := [3]retiredBaselineRelationship{
+		{key: append(append([]byte{retiredSpoolGroup}, p.Epoch[:]...), row.Group[:]...), value: row.Count},
+		{key: binary.BigEndian.AppendUint32(append(append([]byte{retiredSpoolPosition}, p.Epoch[:]...), row.Group[:]...), row.Index)},
 	}
 	if row.HasContrib {
-		contribution := append(append([]byte{retiredSpoolContribution}, p.Epoch[:]...), row.ContribID[:]...)
-		if err := w.relationship(ctx, contribution, 0); err != nil {
+		relationships[2].key = append(append([]byte{retiredSpoolContribution}, p.Epoch[:]...), row.ContribID[:]...)
+	}
+	edits := relationships[:0]
+	width := 0
+	for _, rel := range relationships {
+		if rel.key == nil {
+			break
+		}
+		needed, err := w.needsRelationship(ctx, rel.key, rel.value)
+		if err != nil {
 			return err
 		}
+		if needed {
+			edits = append(edits, rel)
+			width += len(rel.key) + 4
+		}
 	}
+	var frame *pb.SnapshotReceipt
+	var key []byte
 	if row.DeadlineMillis > w.spool.highWater {
 		if w.epochEntries >= uint64(p.MaxEntries) || cost > p.MaxBytes-w.epochBytes {
 			return errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, mutationreceipt.ErrInvalidSnapshot)
 		}
-		raw, err := encodeTarpReceipt(row)
+		var err error
+		frame, err = borrowedReceiptSnapshotRow(row)
 		if err != nil {
 			return err
 		}
-		identity := append(append([]byte(nil), p.Epoch[:]...), row.ID[:]...)
-		w.batch.Put(append([]byte{retiredSpoolRow}, identity...), raw)
-		w.batchBytes += 1 + len(identity) + len(raw)
-		w.spool.witness.addRetired(tarpRetiredRow, identity, raw)
+		key = append(append([]byte{retiredSpoolRow}, p.Epoch[:]...), row.ID[:]...)
+		width += len(key) + proto.Size(frame)
+	}
+	rows := len(edits)
+	if frame != nil {
+		rows++
+	}
+	if err := w.reserve(ctx, rows, width); err != nil {
+		return err
+	}
+	for _, rel := range edits {
+		w.pending[string(rel.key)] = rel.value
+		w.put(rel.key, binary.BigEndian.AppendUint32(nil, rel.value))
+	}
+	if frame != nil {
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(frame)
+		if err != nil {
+			return err
+		}
+		w.put(key, raw)
+		w.spool.witness.addRetired(tarpRetiredRow, key[1:], raw)
 		w.spool.receipts++
 		w.epochEntries++
 		w.epochBytes += cost
 	}
-	if w.batch.Len() >= 128 || w.batchBytes >= 1<<20 {
+	if w.batch.Len() >= retiredBaselineBatchRows || w.batchBytes >= retiredBaselineBatchBytes {
 		return w.flush(ctx)
 	}
 	return ctx.Err()
@@ -554,7 +609,7 @@ func spoolRetiredBaselineUnion(
 			b, eb, hasB = nextSelected()
 		}
 	}
-	if err := writer.finishEpoch(); err != nil {
+	if err := writer.finishEpoch(ctx); err != nil {
 		return nil, err
 	}
 	if err := writer.flush(ctx); err != nil {

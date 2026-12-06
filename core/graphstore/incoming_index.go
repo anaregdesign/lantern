@@ -141,6 +141,7 @@ func (r *Rows[K, V]) EnsureIncomingEdgeIndex(ctx context.Context, db *DB) error 
 		return err
 	}
 	bounds := prefixBounds(primary)
+	const pageBytes = 1 << 20
 	var batch tarp.WriteBatch
 	var size uint64
 	for key, err := range snap.KeysRange(ctx, bounds.lower, bounds.upper) {
@@ -159,7 +160,7 @@ func (r *Rows[K, V]) EnsureIncomingEdgeIndex(ctx context.Context, db *DB) error 
 		if err != nil {
 			return err
 		}
-		if batch.Len() > 0 && (batch.Len() >= 512 || size+recordBytes > 1<<20) {
+		if batch.Len() > 0 && (batch.Len() >= 512 || size+recordBytes > pageBytes) {
 			if err := db.apply(&batch); err != nil {
 				return err
 			}
@@ -167,6 +168,17 @@ func (r *Rows[K, V]) EnsureIncomingEdgeIndex(ctx context.Context, db *DB) error 
 			size = 0
 		}
 		batch.Put(incoming, nil)
+		if recordBytes > pageBytes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := db.apply(&batch); err != nil {
+				return err
+			}
+			// Do not retain the wide arena while decoding the next primary key.
+			batch = tarp.WriteBatch{}
+			continue
+		}
 		size += recordBytes
 	}
 	if err := ctx.Err(); err != nil {

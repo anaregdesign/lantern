@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,102 @@ import (
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestRetiredBaselineWriterIsolatesWideReceipt(t *testing.T) {
+	ctx := t.Context()
+	at := time.UnixMilli(1_800_000_000_000)
+	active := mutationreceipt.Config{Epoch: mutationreceipt.Epoch{0xf0}, Retention: time.Hour, MaxEntries: 8, MaxBytes: 8 << 20}
+	retired := active
+	retired.Epoch = mutationreceipt.Epoch{0x11}
+	keys := []string{"narrow", strings.Repeat("w", 4<<20)}
+	decision := receiptVertexDeleteRecoveryEnvelope(t, retired, 0x11, 1, at.UnixNano(), at.Add(time.Hour), keys)
+	spool, err := newRetiredBaselineSpool(ctx, filepath.Join(t.TempDir(), "spool"), at.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = spool.close() })
+	writer := retiredBaselineWriter{spool: spool, active: active, pending: make(map[string]uint32)}
+	var widths [2]int
+	for i, row := range decision.Receipts {
+		row.Resource = mutationreceipt.ResourceIdentity{Key: keys[i]}
+		if err := mutationreceipt.ValidateActiveSnapshotRow(retired, at.UnixMilli(), row); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encodeTarpReceipt(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		widths[i] = len(raw)
+		if err := writer.add(ctx, retiredBaselineRecord{row, tarpRetiredEpochPolicy(retired), decision.PolicyFingerprint}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && (writer.batch.Len() != 3 || spool.db.Stats().WriteCommits != 0) {
+			t.Fatal("narrow receipt and its relationships did not stay pending before lookahead")
+		}
+	}
+	stats := spool.db.Stats()
+	if widths[0] >= 1<<20 || widths[1] <= 4<<20 || stats.WriteCommits != 2 || stats.WrittenRecords != 5 {
+		t.Fatalf("narrow/wide encodes=%v bytes, commits=%d records=%d; want distinct commits with one shared group",
+			widths, stats.WriteCommits, stats.WrittenRecords)
+	}
+}
+
+func TestRetiredBaselineWriterReservesRelationshipAndPolicyCapacity(t *testing.T) {
+	at := time.UnixMilli(1_800_000_000_000)
+	active := mutationreceipt.Config{Epoch: mutationreceipt.Epoch{0xf0}, Retention: time.Hour, MaxEntries: 64, MaxBytes: 2 << 20}
+	newWriter := func(t *testing.T) (*retiredBaselineWriter, retiredBaselineRecord) {
+		t.Helper()
+		state, _ := mustRetiredCatalogSnapshot(t, active, at.UnixMilli(), 0x11)
+		member := state.Epochs[0]
+		spool, err := newRetiredBaselineSpool(t.Context(), filepath.Join(t.TempDir(), "spool"), at.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = spool.close() })
+		return &retiredBaselineWriter{spool: spool, active: active, pending: make(map[string]uint32)},
+			retiredBaselineRecord{member.State.Receipts[0], member.Policy, member.State.PolicyFingerprint}
+	}
+	t.Run("relationship slots", func(t *testing.T) {
+		writer, record := newWriter(t)
+		for i := range 43 {
+			id, err := mutationreceipt.NewID(record.policy.Epoch, at, [24]byte{byte(i + 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			record.receipt.ID, record.receipt.Group = id, mutationreceipt.GroupID{byte(i + 1)}
+			if i == 42 {
+				record.receipt.Kind = mutationreceipt.AddEdge
+				record.receipt.HasContrib, record.receipt.ContribID = true, mutationreceipt.ContribID{1}
+			}
+			if err := writer.add(t.Context(), record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stats := writer.spool.db.Stats()
+		if stats.WriteCommits != 1 || stats.WrittenRecords != 126 || writer.batch.Len() != 4 {
+			t.Fatalf("committed %d records in %d writes, pending %d; want a 126-slot page before the four-edit receipt",
+				stats.WrittenRecords, stats.WriteCommits, writer.batch.Len())
+		}
+	})
+	t.Run("epoch policy bytes", func(t *testing.T) {
+		writer, record := newWriter(t)
+		record.receipt.Resource.Key = strings.Repeat("x", (1<<20)-304)
+		if err := writer.add(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
+		if writer.batchBytes < (1<<20)-64 || writer.batchBytes >= 1<<20 || writer.batch.Len() != 3 {
+			t.Fatalf("fixture did not leave a nearly full page: %d bytes, %d entries", writer.batchBytes, writer.batch.Len())
+		}
+		if err := writer.finishEpoch(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		stats := writer.spool.db.Stats()
+		if stats.WriteCommits != 1 || stats.WrittenRecords != 3 || writer.batch.Len() != 1 {
+			t.Fatalf("committed %d records in %d writes, pending %d; want the receipt flushed before adding its policy",
+				stats.WrittenRecords, stats.WriteCommits, writer.batch.Len())
+		}
+	})
+}
 
 func TestRetiredBaselineSpoolMatchesCanonicalUnion(t *testing.T) {
 	selectedAt := time.UnixMilli(1_800_000_000_000)
