@@ -159,6 +159,97 @@ func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 	})
 }
 
+func TestContributionTombstoneMinimumRejectsInvalidSuccessor(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := FloorKey[string]{Kind: ContributionTombstone, Tail: "data:tail", Head: "data:head", ContribID: [24]byte{1}}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Unix(1000, 0).UTC()}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.PutFloor(w, gen, key, floor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+	earlier := floor.Expiration.Add(-time.Second)
+	t.Run("key width before DATA", func(t *testing.T) {
+		short := appendDeadlineTime(deadlineRowPrefix(old.Generation, index.family), earlier)
+		if err := db.raw.Put(short, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.raw.Delete(short); err != nil {
+				t.Error(err)
+			}
+		})
+		// An attempt to verify DATA for this short key sees Tarp corruption.
+		restore := corruptDATAValue(t, dir, short)
+		defer restore()
+		if err := db.WithReadView(func(view *ReadView) error {
+			got, certified, err := rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), nil)
+			if !errors.Is(err, ErrInvalidRow) || !certified || !got.IsZero() {
+				t.Fatalf("short deadline reached DATA or became an exact minimum: %v/%t/%v", got, certified, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("masked companion mismatch", func(t *testing.T) {
+		primary, err := rows.floorKey(old.Generation, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mismatched := index.key(old.Generation, primary, earlier)
+		if err := db.raw.Put(mismatched, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.raw.Delete(mismatched); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := db.WithReadView(func(view *ReadView) error {
+			called := false
+			got, certified, err := rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), func(k FloorKey[string]) bool {
+				called = true
+				return k == key
+			})
+			if !errors.Is(err, ErrInvalidRow) || !certified || !got.IsZero() || called {
+				t.Fatalf("inexact companion was masked or selected: %v/%t/%v, called=%t", got, certified, err, called)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	checkMinimum := func(view *ReadView) error {
+		got, certified, err := rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), nil)
+		if err != nil || !certified || !got.Equal(floor.Expiration) {
+			t.Fatalf("expected the prior exact minimum: %v/%t/%v", got, certified, err)
+		}
+		return nil
+	}
+	if err := errors.Join(checkMinimum(old), db.WithReadView(checkMinimum)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
 	t.Run("encoded bytes", func(t *testing.T) {
 		testTombstoneDeadlineDiscoveryBudget(t, time.Time{})

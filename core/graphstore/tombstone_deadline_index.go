@@ -66,7 +66,8 @@ func appendDeadlineTime(dst []byte, deadline time.Time) []byte {
 
 func (i tombstoneDeadlineIndex) key(gen uint64, primary []byte, deadline time.Time) []byte {
 	prefix := deadlineRowPrefix(gen, i.family)
-	return append(appendDeadlineTime(prefix, deadline), primary[len(prefix):]...)
+	key := append(make([]byte, 0, len(primary)+vertexDeadlineTimeBytes), prefix...)
+	return append(appendDeadlineTime(key, deadline), primary[len(prefix):]...)
 }
 
 func (i tombstoneDeadlineIndex) checkProjectedWidth(width int64) error {
@@ -77,8 +78,15 @@ func (i tombstoneDeadlineIndex) checkProjectedWidth(width int64) error {
 }
 
 func (i tombstoneDeadlineIndex) scanDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[tarp.Entry, error] {
-	lower, upper := tarp.PrefixRange(deadlineRowPrefix(gen, i.family))
-	return rowcodec.ScanSized(ctx, snap, snap.KeysRange(ctx, append(lower, 0), upper), i.checkProjectedWidth)
+	prefix := deadlineRowPrefix(gen, i.family)
+	lower, upper := tarp.PrefixRange(prefix)
+	keys := snap.KeysRangeWithAdmission(ctx, append(lower, 0), upper, func(width int) error {
+		if width <= len(prefix)+vertexDeadlineTimeBytes || width > maxRecordBytes {
+			return fmt.Errorf("%w: invalid %s tombstone deadline key width", ErrInvalidRow, i.name())
+		}
+		return nil
+	})
+	return rowcodec.ScanSized(ctx, snap, keys, i.checkProjectedWidth)
 }
 
 // oldestWithScratch merges the leading deadlines of a selected family and
@@ -216,7 +224,9 @@ func (i tombstoneDeadlineIndex) readPrimary(ctx context.Context, read func(conte
 		return row, time.Time{}, fmt.Errorf("%w: malformed %s tombstone deadline time", ErrInvalidRow, i.name())
 	}
 	deadline := time.Unix(seconds, int64(nanos)).UTC()
-	row.Key = append(deadlineRowPrefix(gen, byte(i.kind)), encodedTime[vertexDeadlineTimeBytes:]...)
+	primary := rowcodec.AppendHeader(make([]byte, 0, len(projected.Key)-vertexDeadlineTimeBytes),
+		rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: gen, Family: byte(i.kind)})
+	row.Key = append(primary, encodedTime[vertexDeadlineTimeBytes:]...)
 	if err := i.checkIdentity(row.Key); err != nil {
 		return row, deadline, fmt.Errorf("%w: invalid %s tombstone deadline identity: %w", ErrInvalidRow, i.name(), err)
 	}

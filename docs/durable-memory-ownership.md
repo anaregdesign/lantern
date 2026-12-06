@@ -93,6 +93,43 @@ generation restarts discovery, and renewed rows do not become effects. This
 does not qualify Source or D4 expiry workspaces, restart capacity, heap peaks
 or RSS.
 
+**Certified Contribution D4 expiry workspace.** Let `P` be the sum of
+primary key widths in one Contribution D4 page and `N` its row count.
+Discovery already charges the primary and projected keys together: the
+page holds at most 128 rows and 1 MiB of charged input or one legal wide
+row. Thus `P <= R` (`R = 33 MiB`). The page retains the primary keys and
+one new projected cursor. Identity decoding for its exact effects keeps
+at most another `P` bytes with the serving identity codec. This gives
+`2P + R` plus fixed metadata, separate from inherited sweep cursors.
+
+The writer rereads the fixed-width HLC and deadline, then checks the
+derived empty companion before staging its removal. A renewed primary
+does not produce an expiry effect. The companion key adds exactly 12
+bytes to the primary, with capacity sized once rather than grown from
+the header. The page writes at most `Q = 2P + 12N` bytes of delete keys,
+plus fixed revision and manifest rows.
+
+| Phase | Backing beyond the retained page and effects |
+| --- | --- |
+| Ordinary writer | The deadline edit map copies at most `P` key bytes. The copying batch arena grows through up to `2.25Q` plus fixed rows and rounding. One proof at a time adds up to `4R` for the input key, derived companion and point lookup copies, not a second decoded page. |
+| Re-preparation and staging | Release the ordinary batch and edit map before preparing again on the same `DB.mu` cut. The primary and deadline-delta sorters each hold up to 4 MiB pending or one wide edit within `R`. One paused run row adds up to `2R` for raw bytes and its string, with the same `4R` proof allowance and up to `7R` of overlapping scratch for one active merge. After sealing, the coalesced attempt can hold a new `2.25Q` arena and up to `10R` for one exact delete-existence probe and its bounds and copies, alongside the sealed sorter and its current row, not merge scratch. Staging streams one edit at a time and cannot fall back to whole-generation replacement. |
+| Selected minimum refresh | The writer has released its preimage and staging. With the expiry mutex, Graph lock and serving publication gate still held, borrow one selected pin and check the new witness. Admit one projected key within `R` before reconstructing it, check its zero-width DATA, and derive the primary in exactly the projected width minus 12 bytes. The fixed-width primary must match the projected deadline before testing an exclusion. The two keys plus point lookup copies or one tuple decode (endpoint strings and unescape scratch) fit `4R` plus fixed rows. Each candidate is released before the next. |
+
+Allow `22R + 1 MiB` for these application phases of one page, including
+fixed rows, slots and rounding. This is a static allowance, not an
+allocation or a new refusal after selection. The refresh borrows the
+existing pending-identity index and heap minimum, without copying its
+map or allocating per skipped row beyond the one active decode. A
+certified projection permits at most one skipped row per masked
+identity, followed by at most one unmasked successor. Retained settled
+membership does not determine workspace. A bad width, missing primary
+or mismatched deadline fails the proof rather than returning a minimum.
+The shared deadline iterator also serves Vertex/Edge and offline
+verification; it does not shorten the bidirectional verification or
+scratch replay. Other pins, concurrent work not serialized by these
+owners, Source/other expiry writers, Tarp internals, physical recovery
+capacity, heap peaks and RSS are separate.
+
 For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in separate pages. Each page has its own allowance of up to 128 ordered pairs or primary keys and 1 MiB of their encoded bytes, with progress for one valid wide item. It checks for a continuation without reconstructing the next key. The synchronous one-bucket shortcut still limits the fold to what its writer can check with primary coverage. Between turns the paged proof retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change.
 
 Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. This is a scan limit, not the reclaim workspace allowance. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
