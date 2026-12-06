@@ -31,14 +31,27 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 	vertexFrame.Vertex.Expiration = timestamppb.New(deadline.Add(time.Hour))
 	edge := frames[2].GetEdge()
 	edge.Hlc = frames[0].GetHeader().GetCutoffHlc()
+	edge.NoEndpointCreation = true
+	edge.SourcePart = 1
 	laterID, earlierID := graphcache.ContribID{2}, graphcache.ContribID{1}
 	edge.Contributions = []*pb.SnapshotEdgeContribution{
-		{Weight: 3, ContribId: laterID[:], Hlc: &pb.HLCTimestamp{WallNs: 32, NodeId: edge.Hlc.NodeId}},
+		{Weight: math.Float32frombits(1 << 31), ContribId: laterID[:], Hlc: &pb.HLCTimestamp{WallNs: 32, NodeId: edge.Hlc.NodeId}},
 		{Weight: 1, Hlc: edge.Hlc},
-		{Weight: 2, ContribId: earlierID[:], Hlc: &pb.HLCTimestamp{WallNs: 31, NodeId: edge.Hlc.NodeId}, Expiration: timestamppb.New(deadline)},
 	}
 	footer := frames[3].GetFooter()
 	footer.VertexCausalBarrierCount, footer.EdgeCausalBarrierCount = 1, 1
+	footer.EdgeCount = 2
+	frames = slices.Insert(frames, 3, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Edge{Edge: &pb.SnapshotEdge{
+		Tail: edge.Tail, Head: edge.Head, Hlc: edge.Hlc, NoEndpointCreation: true, SourcePart: 2, LastSourcePart: true,
+		Contributions: []*pb.SnapshotEdgeContribution{
+			{Weight: 2, ContribId: earlierID[:], Hlc: &pb.HLCTimestamp{WallNs: 31, NodeId: edge.Hlc.NodeId}, Expiration: timestamppb.New(deadline)},
+		},
+	}}}, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Edge{Edge: &pb.SnapshotEdge{
+		Tail: edge.Head, Head: edge.Tail,
+		Contributions: []*pb.SnapshotEdgeContribution{
+			{Weight: 3, ContribId: laterID[:], Hlc: edge.Contributions[0].GetHlc()},
+		},
+	}}})
 	frames = slices.Insert(frames, 1,
 		&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_VertexCausalBarrier{
 			VertexCausalBarrier: &pb.SnapshotVertexCausalBarrier{Key: "prior", Hlc: edge.Hlc},
@@ -60,7 +73,7 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 	}
 	var events []string
 	apply := &snapshotLifecycleMutationApplier{events: &events}
-	graph := &snapshotLifecycleGraph{events: &events}
+	graph := graphcache.NewGraphCache[string, *pb.Vertex](0)
 	config := testGraphSnapshotSpoolConfig(t)
 	indexWarning := errors.New("controlled index warning after staging")
 	var source *InitialGraphSnapshotSource
@@ -80,8 +93,31 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 			t.Fatalf("header reused transport data: %v", header)
 		}
 		header.CutoffSeqPerOrigin["origin-a"] = 42
+		var probed []graphcache.ContribID
+		found, err := source.ContainsProtectedSources(3, func(key graphcache.EdgeKey[string], row graphcache.SnapshotContribution) bool {
+			if key != (graphcache.EdgeKey[string]{Tail: "installed", Head: "other"}) || row.DerivedAggregate {
+				t.Fatalf("unexpected protected Source: %v %v", key, row)
+			}
+			probed = append(probed, row.ContribID)
+			switch row.ContribID {
+			case laterID:
+				if math.Float32bits(row.Weight) != 1<<31 || row.HLC.WallNs != 32 || !row.Expiration.IsZero() {
+					t.Fatalf("wrong permanent Source: %+v", row)
+				}
+			case earlierID:
+				if row.Weight != 2 || row.HLC.WallNs != 31 || !row.Expiration.Equal(deadline) {
+					t.Fatalf("wrong finite Source: %+v", row)
+				}
+			default:
+				t.Fatalf("probe offered an unidentified Source: %+v", row)
+			}
+			return true
+		})
+		if err != nil || found || !slices.Equal(probed, []graphcache.ContribID{laterID, earlierID}) {
+			t.Fatalf("missing third Source should fail without consuming replay: found=%t probed=%v err=%v", found, probed, err)
+		}
 		var seen []string
-		err := source.Replay(
+		err = source.Replay(
 			func(barrier graphcache.SnapshotVertexCausalBarrier[string]) error {
 				seen = append(seen, fmt.Sprint("vertex-barrier:", barrier.Key, "/", barrier.HLC.WallNs))
 				return nil
@@ -104,8 +140,8 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 			},
 			func(key graphcache.EdgeKey[string], protected bool, visit func(func(graphcache.SnapshotContribution) error) error) error {
 				seen = append(seen, key.Tail+"->"+key.Head)
-				if protected {
-					t.Fatal("unprotected Edge was marked protected")
+				if protected != (key.Tail == "installed") {
+					t.Fatal("Edge replay changed its endpoint rule")
 				}
 				return visit(func(row graphcache.SnapshotContribution) error {
 					seen = append(seen, fmt.Sprint(row.ContribID[0], "/", row.Weight, "/", row.HLC.WallNs))
@@ -116,7 +152,8 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 		if err != nil {
 			return false, nil, err
 		}
-		if !slices.Equal(seen, []string{"vertex-barrier:prior/30", "barrier:installed->other/30", "installed", "installed->other", "2/3/32", "0/1/30", "1/2/31"}) {
+		if !slices.Equal(seen, []string{"vertex-barrier:prior/30", "barrier:installed->other/30", "installed",
+			"installed->other", "2/-0/32", "0/1/30", "1/2/31", "other->installed", "2/3/32"}) {
 			t.Fatalf("staged replay changed wire order or Source fields: %v", seen)
 		}
 		assertSnapshotStageScratchReleased(t, owner, config)
@@ -129,7 +166,7 @@ func TestInitialGraphSnapshotSourceReplaysVerifiedCut(t *testing.T) {
 		return owner, err
 	}
 	result, err := installer.Install(t.Context(), stream)
-	wantCounts := SnapshotGraphCounts{Vertices: 1, Edges: 1, VertexCausalBarriers: 1, EdgeCausalBarriers: 1}
+	wantCounts := SnapshotGraphCounts{Vertices: 1, Edges: 2, VertexCausalBarriers: 1, EdgeCausalBarriers: 1}
 	if err != nil || source == nil || len(events) != 0 || result.Graph != wantCounts ||
 		result.Header.GetCutoffSeqPerOrigin()["origin-a"] != 7 || !errors.Is(result.searchIndexErr, indexWarning) {
 		t.Fatalf("sealed dispatch did not return the validated cut: result=%+v live=%v err=%v", result, events, err)

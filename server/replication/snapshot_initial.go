@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"maps"
 	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
-	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/proto"
@@ -93,28 +91,24 @@ func (s *InitialGraphSnapshotSource) Check() error {
 	return checkSnapshotContext(s.stage.ctx)
 }
 
-// ContainsProtectedSources checks owned Sources in one pass over the sealed
-// incoming bytes. A ReaderAt cursor leaves replay position and ownership intact.
-func (s *InitialGraphSnapshotSource) ContainsProtectedSources(wants map[graphcache.EdgeContributionKey[string]]graphstore.Source) (bool, error) {
+// ContainsProtectedSources reports whether matches accepts the required number
+// of identified protected Adds. The sealed body has already proved uniqueness
+// by (Edge, ContribID), including across parts, so no seen set is needed.
+// A ReaderAt cursor leaves replay position and ownership intact.
+func (s *InitialGraphSnapshotSource) ContainsProtectedSources(
+	remaining int, matches func(graphcache.EdgeKey[string], graphcache.SnapshotContribution) bool,
+) (bool, error) {
 	if err := s.Check(); err != nil {
 		return false, err
 	}
 	stage := s.stage
-	if s.started || stage.index != 0 || stage.file == nil || stage.bytes > math.MaxInt64 {
+	if s.started || stage.index != 0 || stage.file == nil || stage.bytes > math.MaxInt64 || remaining < 0 || matches == nil {
 		return false, snapshotProtocolError("invalid sealed Snapshot Source proof")
 	}
-	requiredEdges := make(map[graphstore.EdgeKey[string]]struct{})
-	for key := range wants {
-		if key.ContribID == (graphcache.ContribID{}) {
-			return false, snapshotProtocolError("invalid sealed Snapshot Source proof")
-		}
-		requiredEdges[graphstore.EdgeKey[string]{Tail: key.Tail, Head: key.Head}] = struct{}{}
-	}
-	remaining := maps.Clone(wants)
 	reader := io.NewSectionReader(stage.file, 0, int64(stage.bytes))
 	probe := graphSnapshotStage{ctx: stage.ctx, maxFrameBytes: stage.maxFrameBytes, bytes: stage.bytes, raw: stage.raw}
 	defer func() { stage.raw = probe.raw }()
-	for len(remaining) != 0 && probe.index < stage.frameCount {
+	for remaining > 0 && probe.index < stage.frameCount {
 		if err := s.Check(); err != nil {
 			return false, err
 		}
@@ -125,24 +119,27 @@ func (s *InitialGraphSnapshotSource) ContainsProtectedSources(wants map[graphcac
 		if edge == nil || !edge.GetNoEndpointCreation() {
 			continue
 		}
-		edgeKey := graphstore.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
-		if _, required := requiredEdges[edgeKey]; !required {
-			continue
-		}
+		key := graphcache.EdgeKey[string]{Tail: edge.GetTail(), Head: edge.GetHead()}
 		if err := walkSnapshotEdgeRows(edge, func(row snapshotEdgeRow) error {
-			key := graphcache.EdgeContributionKey[string]{Tail: edgeKey.Tail, Head: edgeKey.Head, ContribID: row.contribID}
-			if want, required := remaining[key]; required {
-				actual := graphstore.Source{HLC: row.hlc, Expiration: row.expiration, Weight: row.weight, DerivedAggregate: row.derivedAggregate}
-				if actual.Equal(want) {
-					delete(remaining, key)
-				}
+			if remaining > 0 && !row.contribID.IsZero() && matches(key, row.snapshotContribution()) {
+				remaining--
 			}
 			return nil
 		}); err != nil {
 			return false, err
 		}
 	}
-	return len(remaining) == 0, nil
+	if err := s.Check(); err != nil {
+		return false, err
+	}
+	return remaining == 0, nil
+}
+
+func (row snapshotEdgeRow) snapshotContribution() graphcache.SnapshotContribution {
+	return graphcache.SnapshotContribution{
+		Weight: row.weight, Expiration: row.expiration, ContribID: row.contribID,
+		HLC: row.hlc, DerivedAggregate: row.derivedAggregate,
+	}
 }
 
 // Replay visits one decoded frame at a time in its validated wire order.
@@ -235,10 +232,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 						if err := stage.ctx.Err(); err != nil {
 							return err
 						}
-						return visit(graphcache.SnapshotContribution{
-							Weight: row.weight, Expiration: row.expiration, ContribID: row.contribID,
-							HLC: row.hlc, DerivedAggregate: row.derivedAggregate,
-						})
+						return visit(row.snapshotContribution())
 					})
 					return sourceErr
 				},

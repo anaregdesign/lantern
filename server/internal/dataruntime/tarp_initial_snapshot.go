@@ -297,12 +297,16 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		if initial.coldBase == nil {
 			return false, nil, publicationGapError()
 		}
-		expected := make(map[graphcache.EdgeContributionKey[string]]graphstore.Source, len(initial.pendingAdds))
-		for key, owner := range initial.pendingAdds {
-			_, row, _ := owner.Source()
-			expected[key] = row.Source
-		}
-		found, err := source.ContainsProtectedSources(expected)
+		found, err := source.ContainsProtectedSources(len(initial.pendingAdds), func(edge graphcache.EdgeKey[string], actual graphcache.SnapshotContribution) bool {
+			owner, required := initial.pendingAdds[graphcache.EdgeContributionKey[string]{Tail: edge.Tail, Head: edge.Head, ContribID: actual.ContribID}]
+			if !required {
+				return false
+			}
+			_, want, _ := owner.Source()
+			return want.Source.Equal(graphstore.Source{
+				Weight: actual.Weight, Expiration: actual.Expiration, HLC: actual.HLC, DerivedAggregate: actual.DerivedAggregate,
+			})
+		})
 		if err != nil {
 			return false, nil, err
 		}
