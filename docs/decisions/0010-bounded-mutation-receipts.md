@@ -743,6 +743,16 @@ frames at 1,048,576, origin rows at 65,536, and active receipt rows, retired
 epochs, and retired receipt rows independently at the configured Store entry
 cap. Its total frame cap is derived exactly from those independent row and
 graph limits plus the header and footer.
+
+The certified native installer merges retired receipts in order from the
+sealed stream and a pinned selected Tarp table into an attempt-owned spool.
+It checks the 128-entry / 1 MiB key-and-value batch targets before encoding
+or copying the next retained receipt, including its relationship edits and
+each epoch's policy record. A legal oversized receipt and its own edits
+flush without other receipts; the writer drops that batch's arena afterward.
+These targets do not include decoded input lookahead, the current encoding,
+the spool's Tarp caches, or the subsequent digest and target-generation stages.
+
 The private [FileWAL cut manifest](../../server/backup/receipt_archive_wal_cut.go)
 binds complete archive bytes to both the original WAL frame bytes through the
 archive's local sequence and the exact complete valid FileWAL tip observed at

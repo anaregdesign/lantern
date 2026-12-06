@@ -253,6 +253,17 @@ func ValidateReceiptSnapshotGraphCapture(frames []*pb.SnapshotResponse, origins 
 }
 
 func receiptSnapshotRow(receipt mutationreceipt.Receipt) (*pb.SnapshotReceipt, error) {
+	row, err := borrowedReceiptSnapshotRow(receipt)
+	if err != nil {
+		return nil, err
+	}
+	row.OriginalResult = append([]byte(nil), row.OriginalResult...)
+	return row, nil
+}
+
+// borrowedReceiptSnapshotRow allows sizing and encoding without copying the
+// result. Only use it while receipt.Result is immutable and in scope.
+func borrowedReceiptSnapshotRow(receipt mutationreceipt.Receipt) (*pb.SnapshotReceipt, error) {
 	kind, err := receiptSnapshotKind(receipt.Kind)
 	if err != nil {
 		return nil, err
@@ -265,7 +276,7 @@ func receiptSnapshotRow(receipt mutationreceipt.Receipt) (*pb.SnapshotReceipt, e
 		Kind:             kind,
 		IntentSha256:     append([]byte(nil), receipt.Digest[:]...),
 		DeadlineUnixMs:   uint64(receipt.DeadlineMillis),
-		OriginalResult:   append([]byte(nil), receipt.Result...),
+		OriginalResult:   receipt.Result,
 		LifecycleReduced: receipt.LifecycleReduction,
 	}
 	if receipt.HasContrib {

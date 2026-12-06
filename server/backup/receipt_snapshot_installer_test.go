@@ -47,21 +47,7 @@ func newReceiptSnapshotInstallerWithCodec(
 	t.Helper()
 	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())
 	dir := t.TempDir()
-	configureGraph := func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
-		graphcache.EnablePrefixIndex(graph)
-		return nil
-	}
-	config := dataruntime.ReceiptDatabaseConfig{
-		Path:            filepath.Join(dir, "graph"),
-		Receipt:         policy,
-		NamespaceFormat: frames[0].GetHeader().GetNamespaceFormat(),
-		Log:             mutationlog.Options{Capacity: 8, SubscriberBuffer: 2},
-		DefaultTTL:      time.Hour,
-		ConfigureGraph:  configureGraph,
-		NodeID:          hlc.NodeID{0x71},
-		Now:             policy.ClockHighWater,
-		BaselineCodec:   codec,
-	}
+	config := receiptSnapshotInstallerTestConfig(dir, frames[0].GetHeader().GetNamespaceFormat(), policy, codec)
 	runtime, err := dataruntime.OpenReceiptDatabase(t.Context(), config, true)
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +62,7 @@ func newReceiptSnapshotInstallerWithCodec(
 		TempDir: dir, Limits: limits, ExpectedPolicy: policy,
 		ExpectedRetiredConfig: receiptSnapshotRetiredConfig(policy),
 		DefaultTTL:            time.Hour,
-		ConfigureGraph:        configureGraph,
+		ConfigureGraph:        config.ConfigureGraph,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +72,20 @@ func newReceiptSnapshotInstallerWithCodec(
 		t.Fatal(err)
 	}
 	return installer, runtime
+}
+
+func receiptSnapshotInstallerTestConfig(
+	dir, namespace string, policy mutationreceipt.Config, codec dataruntime.ReceiptBaselineArchiveCodec,
+) dataruntime.ReceiptDatabaseConfig {
+	return dataruntime.ReceiptDatabaseConfig{
+		Path: filepath.Join(dir, "graph"), Receipt: policy, NamespaceFormat: namespace,
+		Log: mutationlog.Options{Capacity: 8, SubscriberBuffer: 2}, DefaultTTL: time.Hour,
+		ConfigureGraph: func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graphcache.EnablePrefixIndex(graph)
+			return nil
+		},
+		NodeID: hlc.NodeID{0x71}, Now: policy.ClockHighWater, BaselineCodec: codec,
+	}
 }
 
 func receiptSnapshotPolicyFromHeader(t *testing.T, header *pb.SnapshotHeader) mutationreceipt.Config {
@@ -788,6 +788,216 @@ func TestReceiptSnapshotInstallerPreservesTargetRetiredEvidence(t *testing.T) {
 			afterEvicted,
 		)
 	}
+}
+
+func TestReceiptSnapshotInstallerPreservesWideRetiredEvidence(t *testing.T) {
+	ctx := t.Context()
+	frames, _ := receiptSnapshotCollectorFixture(t)
+	policy := receiptSnapshotPolicyFromHeader(t, frames[0].GetHeader())
+	capture, err := dataruntime.DecodeReceiptSnapshotFrames(frames, policy, receiptSnapshotRetiredConfig(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.MaxBytes = 8 << 20
+	retired := wideRetiredDeleteEpoch(t, policy)
+	policy.ClockHighWater = retired.State.ClockHighWater()
+	store, err := mutationreceipt.New(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture.Policy = policy
+	capture.Receipts.PolicyFingerprint = store.PolicyFingerprint()
+	capture.Receipts.ClockHighWaterMillis = retired.State.ClockHighWaterMillis
+	capture.Retired.ClockHighWaterMillis = retired.State.ClockHighWaterMillis
+	capture.Graph[0].GetHeader().NamespaceFormat = keyspace.Version
+	for _, frame := range capture.Graph {
+		if vertex := frame.GetVertex().GetVertex(); vertex != nil {
+			vertex.Key = "data:" + vertex.Key
+		}
+		if edge := frame.GetEdge(); edge != nil {
+			edge.Tail, edge.Head, edge.NoEndpointCreation = "data:"+edge.Tail, "data:"+edge.Head, true
+		}
+	}
+	makeFrames := func(rows []mutationreceipt.Receipt) []*pb.SnapshotResponse {
+		t.Helper()
+		member := retired
+		member.State.Receipts = rows
+		capture.Retired.Epochs = []mutationreceipt.RetiredEpochSnapshot{member}
+		prepared, err := dataruntime.PrepareReceiptSnapshotFrames(capture, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+	rows := retired.State.Receipts
+	selected := makeFrames([]mutationreceipt.Receipt{rows[0], rows[2]})
+	incoming := makeFrames(rows[:2])
+	if width := proto.Size(incoming[2].GetReceipt()); width <= 4<<20 {
+		t.Fatalf("native retired Delete row is only %d bytes", width)
+	}
+	capture.Retired.Epochs[0] = retired
+	wantDigest, _, err := (ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(ctx, capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failStage := errors.New("private stage stopped")
+	var reject bool
+	codec := receiptSnapshotSelectionCodec{afterGraph: func(context.Context, *graphstore.Generation, *graphcache.GraphCache[string, *pb.Vertex]) error {
+		if reject {
+			return failStage
+		}
+		return nil
+	}}
+	limits := receiptSnapshotCollectorLimits()
+	limits.MaxFrameBytes, limits.MaxTransportBytes, limits.MaxCanonicalSpoolBytes = 8<<20, 16<<20, 16<<20
+	installer, runtime := newReceiptSnapshotInstallerWithCodec(t, selected, limits, codec)
+	config := receiptSnapshotInstallerTestConfig(installer.collector.config.TempDir, keyspace.Version, policy, codec)
+	install := func(frames []*pb.SnapshotResponse) error {
+		result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
+		if (err == nil) != (result.Header != nil) {
+			t.Fatal("native receipt install returned a partial result")
+		}
+		return err
+	}
+	if err := install(selected); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	pinnedRows := func() []tarp.Entry {
+		t.Helper()
+		var rows []tarp.Entry
+		for row, err := range pin.Rows().Records(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, row)
+		}
+		return rows
+	}
+	oldRows := pinnedRows()
+	old := receiptSnapshotInstallerWitness(t, runtime, pin)
+	reject = true
+	if err := install(incoming); !errors.Is(err, failStage) {
+		t.Fatalf("wide native union did not reach private target staging: %v", err)
+	}
+	if failed := receiptSnapshotInstallerWitness(t, runtime, nil); failed != old {
+		t.Fatal("failed staging changed the selected Receipt cut")
+	}
+	reject = false
+	if err := install(incoming); err != nil {
+		t.Fatalf("retry of the same candidate: %v", err)
+	}
+	if got := receiptSnapshotInstallerWitness(t, runtime, pin); got != old || !reflect.DeepEqual(pinnedRows(), oldRows) {
+		t.Fatal("independent old pin no longer observes its retired evidence")
+	}
+	published := receiptSnapshotInstallerWitness(t, runtime, nil)
+	if published.Generation == old.Generation || published.ReceiptGeneration == old.ReceiptGeneration ||
+		published.ReceiptBaselineDigest != wantDigest || published.ReceiptRetiredCount != 4 {
+		t.Fatalf("selected Receipt witness = %+v, want a new generation and union digest %x", published, wantDigest)
+	}
+	if err := pin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkRows := func(r *dataruntime.ServingRuntime) {
+		t.Helper()
+		source, err := r.Executor().ReceiptWholeStateSource()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := source.Capture(ctx, policy)
+		if err != nil || !reflect.DeepEqual(got.Retired, capture.Retired) {
+			t.Fatalf("retired clock, policy, provenance or exact original results changed: %v", err)
+		}
+	}
+	checkRows(runtime)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := dataruntime.OpenReceiptDatabase(ctx, config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.CertifyInstallation(reopened.Executor().WithTombstoneTTL(time.Hour), reopened.Replication()); err != nil {
+		t.Fatal(err)
+	}
+	checkRows(reopened)
+	if got := receiptSnapshotInstallerWitness(t, reopened, nil); got != published {
+		t.Fatal("full reopen changed the selected Receipt witness")
+	}
+}
+
+func wideRetiredDeleteEpoch(t *testing.T, policy mutationreceipt.Config) mutationreceipt.RetiredEpochSnapshot {
+	t.Helper()
+	ctx := t.Context()
+	policy.Epoch = mutationreceipt.Epoch{0x11}
+	config := receiptSnapshotInstallerTestConfig(t.TempDir(), keyspace.Version, policy, ReceiptBaselineCodec{})
+	runtime, err := dataruntime.OpenReceiptDatabase(ctx, config, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	primary, replication := runtime.Executor().WithTombstoneTTL(time.Hour), runtime.Replication()
+	if err := runtime.CertifyInstallationWithReplicationSendLimit(primary, replication, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.CertifyReceiptBackup(primary, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.ActivatePublicReceipts(primary, replication); err != nil {
+		t.Fatal(err)
+	}
+	identity := receiptSnapshotInstallerWitness(t, runtime, nil)
+	group := mutationreceipt.GroupID{0x22}
+	call := &pb.MutationReceiptContext{
+		LogicalCallId: group[:],
+		Endpoint:      &pb.ReceiptEndpoint{NodeId: identity.NodeID[:], Generation: identity.ReceiptGeneration[:]},
+	}
+	keys := []string{"shared", strings.Repeat("w", 4<<20), "target-only"}
+	for i := range keys {
+		id, err := mutationreceipt.NewID(policy.Epoch, policy.ClockHighWater, [24]byte{byte(i + 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		call.OperationIds = append(call.OperationIds, id.Bytes())
+	}
+	result, err := primary.Public().DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: keys, ReceiptContext: call})
+	if err != nil || !slices.Equal(result.GetExisted(), []bool{false, false, false}) {
+		t.Fatalf("certified namespaced plural Delete = %v/%v", result, err)
+	}
+	source, err := primary.ReceiptWholeStateSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := source.Capture(ctx, policy)
+	if err != nil || len(capture.Receipts.Receipts) != len(keys) || capture.Receipts.Receipts[1].Resource.Key != keys[1] {
+		t.Fatalf("legal Delete original not retained: %v", err)
+	}
+	return mutationreceipt.RetiredEpochSnapshot{
+		Policy: mutationreceipt.RetiredEpochPolicy{Epoch: policy.Epoch, Retention: policy.Retention, MaxEntries: policy.MaxEntries, MaxBytes: policy.MaxBytes},
+		State:  capture.Receipts,
+	}
+}
+
+func receiptSnapshotInstallerWitness(t *testing.T, r *dataruntime.ServingRuntime, view *graphstore.ReadView) dataruntime.TarpBackupWitness {
+	t.Helper()
+	if view == nil {
+		var err error
+		view, err = r.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+	}
+	witness, err := r.TarpBackupWitness(view.Snapshot, view.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return witness
 }
 
 func TestReceiptSnapshotInstallerRejectsBeforePublication(t *testing.T) {
