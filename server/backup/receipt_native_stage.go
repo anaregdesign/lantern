@@ -271,5 +271,6 @@ func stageNativeReceiptEdge(
 	if !liveSource {
 		return nil
 	}
-	return rows.PutEdge(batch, gen, key, header)
+	batch.Check(rows.PutEdge(batch, gen, key, header))
+	return batch.Err()
 }

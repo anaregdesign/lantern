@@ -67,6 +67,9 @@ func (s *RetiredBaselineSpool) stage(ctx context.Context, target *graphstore.Gen
 		}
 		cut.addRetired(tarpRetiredPolicy, p.Epoch[:], raw)
 		batch.Put(append(tarpServiceKey(batch.ID(), tarpRetiredPolicy), p.Epoch[:]...), raw)
+		if err := batch.Err(); err != nil {
+			return err
+		}
 		for row, err := range member.Rows {
 			if err != nil {
 				return err
@@ -81,6 +84,9 @@ func (s *RetiredBaselineSpool) stage(ctx context.Context, target *graphstore.Gen
 			identity := append(append([]byte(nil), p.Epoch[:]...), row.ID[:]...)
 			cut.addRetired(tarpRetiredRow, identity, raw)
 			batch.Put(append(tarpServiceKey(batch.ID(), tarpRetiredRow), identity...), raw)
+			if err := batch.Err(); err != nil {
+				return err
+			}
 		}
 	}
 	return batch.Flush()

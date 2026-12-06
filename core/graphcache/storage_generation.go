@@ -122,9 +122,9 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 			return err
 		}
 		if t.expiration.After(now) {
-			return rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: k}, t.floor())
+			chunk.Check(rows.PutFloor(chunk, g, graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: k}, t.floor()))
 		}
-		return nil
+		return chunk.Err()
 	}); err != nil {
 		return err
 	}
@@ -133,7 +133,7 @@ func (c *GraphCache[S, T]) writeStorageGeneration(ctx context.Context, rows *gra
 	}
 	if err := c.visitContributionTombstonesLocked(ctx, source, func(key EdgeContributionKey[S], floor tombstoneEntry) error {
 		if floor.expiration.After(now) {
-			return rows.PutFloor(chunk, g, contributionDeleteFloor(key), floor.floor())
+			chunk.Check(rows.PutFloor(chunk, g, contributionDeleteFloor(key), floor.floor()))
 		}
 		return chunk.Err()
 	}); err != nil {
@@ -282,7 +282,8 @@ func (c *GraphCache[S, T]) writeStorageGenerationVertexBarriers(ctx context.Cont
 		if err := chunk.Err(); err != nil {
 			return err
 		}
-		return rows.PutFloor(chunk, chunk.ID(), graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}, graphstore.Floor{HLC: stamp})
+		chunk.Check(rows.PutFloor(chunk, chunk.ID(), graphstore.FloorKey[S]{Kind: graphstore.VertexBarrier, Key: key}, graphstore.Floor{HLC: stamp}))
+		return chunk.Err()
 	})
 }
 

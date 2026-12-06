@@ -147,23 +147,118 @@ func TestGenerationBatchStopsAfterWriteFailure(t *testing.T) {
 func TestGenerationBatchReleasesOversizeRowArena(t *testing.T) {
 	var committed []uint64
 	batch := newGenerationBatch(t.Context(), 1, 512, 512, func(writer *generationWriter) error {
+		if writer.batch.Len() != 1 {
+			t.Fatalf("submitted %d rows together", writer.batch.Len())
+		}
 		committed = append(committed, writer.bytes)
 		return nil
 	})
 	key := append(ServicePrefix(1), 1)
-	const large = 1024
-	batch.Put(key, make([]byte, large))
-	if err := batch.Flush(); err != nil {
-		t.Fatal(err)
+	over := make([]byte, 512-len(key)-48+1)
+	putWide := func(wantCommits int) {
+		t.Helper()
+		batch.Put(key, over)
+		if len(committed) != wantCommits || committed[wantCommits-1] != 513 {
+			t.Fatalf("oversize row not applied alone at Put return: %v", committed)
+		}
+		if !reflect.ValueOf(batch.rows.batch).IsZero() {
+			t.Fatal("oversize row retained a backing arena at Put return")
+		}
 	}
-	if !reflect.ValueOf(batch.rows.batch).IsZero() {
-		t.Fatal("oversize row retained a backing arena after the chunk was written")
+	putWide(1)
+	batch.Put(key, over[:len(over)-1])
+	if len(committed) != 1 || batch.rows.batch.Len() != 1 {
+		t.Fatalf("row at the byte target was not buffered: %v", committed)
+	}
+	putWide(3)
+	if committed[1] != 512 {
+		t.Fatalf("preceding row was not applied before the wide row: %v", committed)
 	}
 	batch.Put(key, []byte{1})
 	if err := batch.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if len(committed) != 2 || committed[0] != uint64(large+len(key)+48) || committed[1] != uint64(1+len(key)+48) {
+	if len(committed) != 4 || committed[3] != uint64(1+len(key)+48) {
 		t.Fatalf("wrong physical chunk sizes: %v", committed)
+	}
+	batch.Delete(append(key, make([]byte, len(over))...))
+	if len(committed) != 5 || committed[4] != 513 || !reflect.ValueOf(batch.rows.batch).IsZero() {
+		t.Fatalf("oversize Delete did not apply and release its arena before returning: %v", committed)
+	}
+}
+
+func TestGenerationBatchWideRowKeepsFirstError(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		want        error
+		wantApplies int
+	}{
+		{"apply refusal", syscall.ENOSPC, 1},
+		{"cancellation at apply", context.Canceled, 1},
+		{"foreign row", nil, 0},
+		{"base drift", ErrGenerationChanged, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			batch := target.NewBatch(request, 4, 512)
+			apply := batch.apply
+			var applies int
+			batch.apply = func(writer *generationWriter) error {
+				applies++
+				switch tc.want {
+				case syscall.ENOSPC:
+					return syscall.ENOSPC
+				case context.Canceled:
+					cancel()
+				}
+				return apply(writer)
+			}
+			key := append(ServicePrefix(target.ID()), 1)
+			switch tc.want {
+			case nil:
+				key = append(ServicePrefix(target.ID()+1), 1)
+			case ErrGenerationChanged:
+				if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+					w.Put(append(ServicePrefix(gen), 1), []byte("advanced"))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			batch.Put(key, make([]byte, 1024))
+			first := batch.Err()
+			if first == nil || tc.want != nil && !errors.Is(first, tc.want) {
+				t.Fatalf("wide Put error = %v, want %v (non-nil)", first, tc.want)
+			}
+			if !reflect.ValueOf(batch.rows.batch).IsZero() {
+				t.Fatal("rejected wide row retained its backing arena")
+			}
+			cancel()
+			batch.Check(errors.New("later input error"))
+			batch.Put(append(ServicePrefix(target.ID()), 1), []byte("later row"))
+			if err := batch.Flush(); err != first || applies != tc.wantApplies {
+				t.Fatalf("flush after refusal = %v, applies = %d; want %v, %d", err, applies, first, tc.wantApplies)
+			}
+			if err := target.Inspect(ctx, func(_, staged GenerationRows) error {
+				if _, err := staged.ServiceRecord(1); !errors.Is(err, tarp.ErrNotFound) {
+					t.Fatalf("rejected row reached the hidden generation: %v", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
