@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math"
@@ -55,13 +56,20 @@ func (s *initialSnapshotTestStream) Err() error                { return nil }
 
 type initialSnapshotTargetProbe struct {
 	*Executor
-	installed bool
+	installed      bool
+	searchIndexErr error
 }
 
 func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (bool, error, error) {
 	installed, searchErr, err := p.Executor.InstallInitialGraphSnapshot(ctx, source)
 	p.installed = installed
 	return installed, searchErr, err
+}
+
+func (p *initialSnapshotTargetProbe) InstallLiveGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (error, error) {
+	searchErr, err := p.Executor.InstallLiveGraphSnapshot(ctx, source)
+	p.searchIndexErr = searchErr
+	return searchErr, err
 }
 
 func TestTarpGraphSnapshotReusesEquivalentOrReplacedVertexDescriptors(t *testing.T) {
@@ -596,8 +604,8 @@ func TestTarpDerivedAggregateSnapshotRetainsExactWireAndRows(t *testing.T) {
 	if err := snapshotgraph.SendDetached(ctx, cut, format, seed.Send); err != nil {
 		t.Fatal(err)
 	}
-	legacy := replication.NewGraphOnlySnapshotInstaller(producer, source.graph, spool)
-	if _, err := legacy.Install(ctx, &initialSnapshotTestStream{frames: seed.frames}); err != nil {
+	live := replication.NewCertifiedGraphOnlySnapshotInstaller(producer, spool, nil)
+	if _, err := live.Install(ctx, &initialSnapshotTestStream{frames: seed.frames}); err != nil {
 		t.Fatal(err)
 	}
 	target, receiver := openTarget()
@@ -760,7 +768,7 @@ func TestTarpContributionTombstoneSnapshotMergesAndReopens(t *testing.T) {
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
 	install := func() (replication.SnapshotInstallResult, bool, error) {
 		probe := &initialSnapshotTargetProbe{Executor: receiver}
-		installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, target.graph, probe, spool)
+		installer := replication.NewCertifiedGraphOnlySnapshotInstaller(probe, spool, nil)
 		result, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames})
 		return result, probe.installed, err
 	}
@@ -5499,13 +5507,23 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 
 type selectedGraphOnlySnapshotTestHandler struct {
 	slog.Handler
+	began    func()
 	selected func()
 }
 
 func (h selectedGraphOnlySnapshotTestHandler) Handle(ctx context.Context, record slog.Record) error {
 	record.Attrs(func(attr slog.Attr) bool {
-		if attr.Key == "event" && attr.Value.String() == "snapshot_selected_projection_rebuild_start" {
-			h.selected()
+		if attr.Key == "event" {
+			switch attr.Value.String() {
+			case "snapshot_install_begin":
+				if h.began != nil {
+					h.began()
+				}
+			case "snapshot_selected_projection_rebuild_start":
+				if h.selected != nil {
+					h.selected()
+				}
+			}
 			return false
 		}
 		return true
@@ -5708,6 +5726,7 @@ func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T)
 	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
 		t.Fatal(err)
 	}
+	sink.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		t.Fatal(err)
@@ -5730,7 +5749,7 @@ func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T)
 		t.Fatal(err)
 	}
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
-	installer := replication.NewGraphOnlySnapshotInstaller(receiver, target.graph, spool)
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(receiver, spool, nil)
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("fallback install error = %v, want unreadable cold preimage", err)
 	}
@@ -5746,6 +5765,49 @@ func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTarpLiveGraphSnapshotSeparatesSearchRebuildFailure(t *testing.T) {
+	ctx := t.Context()
+	donorID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	donor, producer := openTarpTestRuntime(t, t.TempDir(), 8)
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	graph.EnableSearchIndex(func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
+		strings.Compare, graphcache.WithSearchAnalysisLimits(search.SearchAnalysisLimits{MaxDocumentBytes: 4}))
+	target, receiver := openTarpTestGraph(t, t.TempDir(), 8, targetID, graph)
+	v := &pb.Vertex{Key: "imported", Value: &pb.Vertex_String_{String_: "oversized"}}
+	if _, err := producer.PutVertex(ctx, &pb.PutVertexRequest{Vertex: v}); err != nil {
+		t.Fatal(err)
+	}
+	sink := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
+		t.Fatal(err)
+	}
+	sink.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	probe := &initialSnapshotTargetProbe{Executor: receiver}
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(probe, replication.GraphSnapshotSpoolConfig{
+		Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20,
+	}, nil)
+	before := target.GraphStore().CommittedRevision()
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+		t.Fatalf("Search failure prevented live GraphOnly selection: %v", err)
+	}
+	var limit *search.AnalysisLimitError
+	if !errors.As(probe.searchIndexErr, &limit) || limit.Kind != search.LimitDocumentBytes ||
+		target.GraphStore().CommittedRevision() != before+1 || receiver.LocalSeq(donorID) != 1 || receiver.SnapshotRepairRequired() {
+		t.Fatalf("selected cut did not preserve separate Search failure: warning=%v revision=%d donor=%d repair=%t",
+			probe.searchIndexErr, target.GraphStore().CommittedRevision(), receiver.LocalSeq(donorID), receiver.SnapshotRepairRequired())
+	}
+	if result, err := receiver.GetVertex(ctx, &pb.GetVertexRequest{Key: v.Key}); err != nil || !proto.Equal(result.GetVertex(), v) {
+		t.Fatalf("live replay did not preserve imported Graph payload: %v/%v", result, err)
 	}
 }
 
@@ -5790,6 +5852,12 @@ func openSparseTarpGraphOnlyTestRuntime(t *testing.T, path string, node byte, na
 }
 
 func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
+	t.Run("explicit compatibility", func(t *testing.T) { testTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t, false) })
+	t.Run("certified owner", func(t *testing.T) { testTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t, true) })
+}
+
+func testTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T, certified bool) {
+	t.Helper()
 	ctx := t.Context()
 	open := func(path string, node byte) *ServingRuntime {
 		return openSparseTarpGraphOnlyTestRuntime(t, path, node, "")
@@ -5851,7 +5919,13 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	}
 	applier := &sparseLegacySnapshotReceiver{Executor: target.Executor()}
 	probe := &initialSnapshotTargetProbe{Executor: target.Executor()}
-	installer := replication.NewStoredGraphOnlySnapshotInstaller(applier, target.graph, probe, replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
+	var installer replication.SnapshotInstaller
+	if certified {
+		installer = replication.NewCertifiedGraphOnlySnapshotInstaller(probe, spool, nil)
+	} else {
+		installer = replication.NewStoredGraphOnlySnapshotInstaller(applier, target.graph, probe, spool)
+	}
 	leaveAbandonedManagedSnapshot(t, target.GraphStore())
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) ||
 		probe.installed || target.Executor().SnapshotRepairRequired() || target.GraphStore().CommittedRevision() != old.Revision {
@@ -5859,7 +5933,11 @@ func TestTarpSparseGraphOnlyLegacySnapshotRetriesBeforeReplay(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	defer cancel()
-	applier.onBegin = cancel
+	if certified {
+		target.Executor().WithLogger(slog.New(selectedGraphOnlySnapshotTestHandler{Handler: slog.NewTextHandler(io.Discard, nil), began: cancel}))
+	} else {
+		applier.onBegin = cancel
+	}
 	if _, err := installer.Install(canceled, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, context.Canceled) || !target.Executor().SnapshotRepairRequired() {
 		t.Fatalf("pre-replay cancellation = %v repair=%t", err, target.Executor().SnapshotRepairRequired())
 	}

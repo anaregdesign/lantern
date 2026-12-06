@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -115,6 +118,164 @@ func TestSnapshotInstallerSelectionMatchesRuntime(t *testing.T) {
 
 		})
 	}
+}
+
+type snapshotSeedCheckContext struct {
+	context.Context
+	check func()
+}
+
+func (c snapshotSeedCheckContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
+	ctx := t.Context()
+	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
+	donorID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	donor := openCountedPumpTestNode(t, t.TempDir(), donorID, false, true, limits)
+	targetPath := t.TempDir()
+	target := openCountedPumpTestNode(t, targetPath, targetID, false, true, limits)
+	putEdge := func(node countedPumpTestNode, edge *pb.Edge, want pb.PutOutcome) {
+		t.Helper()
+		resp, err := node.primary.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
+		if err != nil || resp.GetOutcome() != want {
+			t.Fatalf("PutEdge %v = %v/%v, want %v", edge, resp, err, want)
+		}
+	}
+	putEdge(target, &pb.Edge{Tail: "keep", Head: "edge", Weight: 3.5}, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
+	putEdge(donor, &pb.Edge{Tail: "floor", Head: "only", Weight: 5, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+		pb.PutOutcome_PUT_OUTCOME_EXPIRED)
+	target.close()
+	target = openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)
+	if !target.data.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("receiver did not reopen with certified settled Edge headers")
+	}
+	db := target.data.GraphStore()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	pins := db.StorageObservation().GraphReadViews
+	prior, err := target.data.TarpBackupWitness(old.Snapshot, old.Generation)
+	if err != nil || prior.LocalSeq != 1 {
+		t.Fatalf("old Relay tip = %d/%v", prior.LocalSeq, err)
+	}
+
+	source := new(providerReceiptSnapshotStream)
+	if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, source); err != nil {
+		t.Fatal(err)
+	}
+	if len(source.frames) != 3 || source.frames[1].GetEdgeCausalBarrier() == nil {
+		t.Fatalf("donor did not produce a floor-only image: %v", source.frames)
+	}
+	source.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+	floor := source.frames[1].GetEdgeCausalBarrier()
+	key := graphstore.EdgeKey[string]{Tail: floor.GetTail(), Head: floor.GetHead()}
+	stamp := hlc.Timestamp{WallNs: floor.GetHlc().GetWallNs(), Logical: floor.GetHlc().GetLogical(), NodeID: donorID}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var history bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&history, nil))
+	target.primary.WithLogger(logger)
+	selection, err := NewSnapshotInstallerSelection(target.config.Receipts,
+		GraphSnapshotSpoolConfig{Directory: dir, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}, PeerPlaneConfig{},
+		target.config.Cache, target.config.Search, target.data, target.primary, logger, target.certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkScratch := func() {
+		t.Helper()
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != ".lantern-snapshot-owner" {
+			t.Fatalf("unexpected Snapshot scratch after return: %v/%v", files, err)
+		}
+	}
+	badFooter := proto.CloneOf(source.frames[2])
+	badFooter.GetFooter().EdgeCausalBarrierCount++
+	if _, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{
+		frames: []*pb.SnapshotResponse{source.frames[0], source.frames[1], badFooter},
+	}); err == nil || !strings.Contains(err.Error(), "footer count mismatch") || history.Len() != 0 ||
+		db.CommittedRevision() != old.Revision || target.primary.SnapshotRepairRequired() {
+		t.Fatalf("invalid sealed input reached live admission: %v; %s", err, history.String())
+	}
+	checkScratch()
+
+	var advanced uint64
+	installCtx := snapshotSeedCheckContext{Context: ctx, check: func() {
+		if advanced == 0 && db.StorageObservation().GraphReadViews > pins {
+			// Invalidate the preliminary seed with a real public publication.
+			resp, err := target.primary.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "advance"}})
+			if err != nil || resp.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("independent publication: %v/%v", resp, err)
+			}
+			advanced = db.CommittedRevision()
+		}
+	}}
+	result, err := selection.selected().Install(installCtx, source)
+	if err != nil || result.Graph.EdgeCausalBarriers != 1 || advanced != old.Revision+1 ||
+		db.CommittedRevision() != advanced+1 || target.primary.SnapshotRepairRequired() ||
+		strings.Count(history.String(), "result=verified_clear") != 1 || strings.Contains(history.String(), "graph_descriptors_reused=") {
+		t.Fatalf("live floor replay did not select once: result=%+v/%v, old=%d drift=%d current=%d; %s",
+			result, err, old.Revision, advanced, db.CommittedRevision(), history.String())
+	}
+	checkScratch()
+	if got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key); err != nil || got != (graphstore.EdgeCausalFloors{}) {
+		t.Fatalf("prior pin observed the new floor: %+v/%v", got, err)
+	}
+	if got, err := target.data.TarpBackupWitness(old.Snapshot, old.Generation); err != nil || got != prior ||
+		db.StorageObservation().GraphReadViews != pins {
+		t.Fatalf("old Relay or pin ownership changed: %+v/%v", got, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(node countedPumpTestNode) dataruntime.TarpBackupWitness {
+		t.Helper()
+		for origin, want := range map[hlc.NodeID]uint64{donorID: 1, targetID: 2} {
+			if seq, err := node.primary.CommittedOriginSequence(ctx, origin); err != nil || seq != want {
+				t.Fatalf("selected Origin %x = %d/%v, want %d", origin, seq, err, want)
+			}
+		}
+		if got, err := node.primary.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "keep", Head: "edge"}); err != nil || got.GetEdge().GetWeight() != 3.5 {
+			t.Fatalf("retained Edge: %v/%v", got, err)
+		}
+		if _, err := node.primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "advance"}); err != nil {
+			t.Fatalf("independent publication lost: %v", err)
+		}
+		var witness dataruntime.TarpBackupWitness
+		if err := node.data.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+			if err != nil || got != (graphstore.EdgeCausalFloors{Barrier: stamp}) || view.Generation == old.Generation {
+				return fmt.Errorf("wrong generation or selected floor: %d %+v/%v", view.Generation, got, err)
+			}
+			witness, err = node.data.TarpBackupWitness(view.Snapshot, view.Generation)
+			return err
+		}); err != nil || witness.LocalSeq != 3 {
+			t.Fatalf("selected Relay tip = %d/%v, want 3", witness.LocalSeq, err)
+		}
+		return witness
+	}
+	selected := check(target)
+	target.close()
+	if got := check(openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)); got != selected {
+		t.Fatal("Full reopen changed the selected Relay witness")
+	}
+	t.Logf("preflight rejected before custody; live floor selected at %d after seed drift %d -> %d; donor/local Origin=1/2, Relay tip=%d, old pin and Full reopen exact",
+		advanced+1, old.Revision, advanced, selected.LocalSeq)
 }
 
 func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T) {

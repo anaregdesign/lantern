@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -21,9 +22,17 @@ type InitialGraphSnapshotTarget interface {
 	InstallInitialGraphSnapshot(context.Context, *InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error)
 }
 
+// GraphSnapshotTarget owns a certified runtime's checked live replay when
+// the sealed image cannot take the initial install. A live attempt cannot
+// decline or publish without completing replay on the original authority.
+type GraphSnapshotTarget interface {
+	InitialGraphSnapshotTarget
+	InstallLiveGraphSnapshot(context.Context, *InitialGraphSnapshotSource) (searchIndexErr, err error)
+}
+
 // InitialGraphSnapshotSource is the one-use replay of a sealed, validated
-// GraphOnly V1 image. Its target can decline before replay if the active cut
-// cannot take the initial install, or consume it into an unpublished graph.
+// GraphOnly image. A hidden target may decline before replay; a certified
+// live target then borrows the same spool via a new cursor.
 type InitialGraphSnapshotSource struct {
 	stage              *graphSnapshotStage
 	header             *pb.SnapshotHeader
@@ -35,6 +44,35 @@ type InitialGraphSnapshotSource struct {
 	wireOrderMerge     bool
 	started            bool
 	complete           bool
+	liveEffects        *atomic.Bool
+}
+
+// LiveGraphSnapshotPhase names local diagnostic boundaries in checked replay.
+type LiveGraphSnapshotPhase string
+
+const (
+	LiveGraphSnapshotReplay        LiveGraphSnapshotPhase = "live_replay"
+	LiveGraphSnapshotSearchRebuild LiveGraphSnapshotPhase = "index_rebuild"
+	LiveGraphSnapshotWatermarks    LiveGraphSnapshotPhase = "watermarks"
+	LiveGraphSnapshotFinish        LiveGraphSnapshotPhase = "verified_finish"
+)
+
+// RecordLivePhase keeps receiver diagnostics on the borrowed source. Visiting
+// a Graph effect or attempting the Origin handoff makes a failed attempt
+// ineligible for the no-write retry; diagnostic admission alone does not.
+func (s *InitialGraphSnapshotSource) RecordLivePhase(phase LiveGraphSnapshotPhase) {
+	if s == nil || s.stage == nil || s.liveEffects == nil {
+		return
+	}
+	if phase == LiveGraphSnapshotWatermarks {
+		s.liveEffects.Store(true)
+	}
+	if diagnostic := s.stage.diagnostic; diagnostic != nil {
+		if phase == LiveGraphSnapshotReplay {
+			diagnostic.liveStarted = true
+		}
+		diagnostic.enter(string(phase))
+	}
 }
 
 // Header returns a detached copy of the validated publication cutoffs.
@@ -91,6 +129,16 @@ func (s *InitialGraphSnapshotSource) Check() error {
 	return checkSnapshotContext(s.stage.ctx)
 }
 
+// CheckLive binds the sealed cursor to the checked install's scope and
+// first-effect witness; a hidden cursor cannot be used for live publication.
+func (s *InitialGraphSnapshotSource) CheckLive(ctx context.Context) error {
+	if s == nil || s.liveEffects == nil || ctx.Value(snapshotReplayKey{}) != s.liveEffects ||
+		SnapshotReplayEdgeFloorsOnly(ctx) != s.graph.edgesOnlyFloors() {
+		return snapshotProtocolError("live graph source does not match the install attempt")
+	}
+	return s.Check()
+}
+
 // ContainsProtectedSources reports whether matches accepts the required number
 // of identified protected Adds. The sealed body has already proved uniqueness
 // by (Edge, ContribID), including across parts, so no seen set is needed.
@@ -144,7 +192,8 @@ func (row snapshotEdgeRow) snapshotContribution() graphcache.SnapshotContributio
 
 // Replay visits one decoded frame at a time in its validated wire order.
 // Edge must invoke the Source visitor synchronously and exactly once.
-// Success includes consuming EOF and closing all spool scratch.
+// Success consumes EOF and closes graph scratch. The publisher still owns
+// completion of the counted Origin section, if present.
 func (s *InitialGraphSnapshotSource) Replay(
 	vertexBarrier func(graphcache.SnapshotVertexCausalBarrier[string]) error,
 	edgeBarrier func(graphcache.SnapshotEdgeCausalBarrier[string]) error,
@@ -157,7 +206,11 @@ func (s *InitialGraphSnapshotSource) Replay(
 	if err := s.Check(); err != nil {
 		return err
 	}
-	if s.started || s.stage.index != 0 || s.stage.file == nil ||
+	var first uint64
+	if s.liveEffects != nil {
+		first = 1 // The sealed header was read before live admission.
+	}
+	if s.started || s.stage.index != first || s.stage.file == nil ||
 		vertexBarrier == nil || edgeBarrier == nil || vertexTombstone == nil || edgeTombstone == nil ||
 		contributionTombstone == nil || vertex == nil || edge == nil {
 		return snapshotProtocolError("invalid initial graph replay")
@@ -167,6 +220,16 @@ func (s *InitialGraphSnapshotSource) Replay(
 	for stage.Receive() {
 		if stage.diagnostic != nil {
 			stage.diagnostic.liveFramesRead++
+		}
+		if s.liveEffects != nil {
+			if err := s.Check(); err != nil {
+				return err
+			}
+			switch stage.Msg().GetEntry().(type) {
+			case *pb.SnapshotResponse_Header, *pb.SnapshotResponse_Footer:
+			default:
+				s.liveEffects.Store(true)
+			}
 		}
 		switch e := stage.Msg().GetEntry().(type) {
 		case *pb.SnapshotResponse_Header, *pb.SnapshotResponse_Footer:
@@ -228,7 +291,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 						return sourceErr
 					}
 					visited = true
-					sourceErr = stage.walkEdgeParts(se, func(row snapshotEdgeRow) error {
+					sourceErr = s.walkEdgeParts(se, func(row snapshotEdgeRow) error {
 						if err := stage.ctx.Err(); err != nil {
 							return err
 						}
@@ -265,7 +328,8 @@ func (s *InitialGraphSnapshotSource) Replay(
 
 // walkEdgeParts visits the already validated consecutive parts without holding
 // the Sources of the full Edge or advancing beyond its terminating frame.
-func (s *graphSnapshotStage) walkEdgeParts(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) error) error {
+func (s *InitialGraphSnapshotSource) walkEdgeParts(edge *pb.SnapshotEdge, visit func(snapshotEdgeRow) error) error {
+	stage := s.stage
 	for {
 		if err := walkSnapshotEdgeRows(edge, visit); err != nil {
 			return err
@@ -273,16 +337,21 @@ func (s *graphSnapshotStage) walkEdgeParts(edge *pb.SnapshotEdge, visit func(sna
 		if edge.GetSourcePart() == 0 || edge.GetLastSourcePart() {
 			return nil
 		}
-		if !s.Receive() {
-			if err := s.Err(); err != nil {
+		if !stage.Receive() {
+			if err := stage.Err(); err != nil {
 				return err
 			}
 			return snapshotProtocolError("incomplete staged Snapshot Edge Source sequence")
 		}
-		if s.diagnostic != nil {
-			s.diagnostic.liveFramesRead++
+		if stage.diagnostic != nil {
+			stage.diagnostic.liveFramesRead++
 		}
-		edge = s.Msg().GetEdge()
+		if s.liveEffects != nil {
+			if err := s.Check(); err != nil {
+				return err
+			}
+		}
+		edge = stage.Msg().GetEdge()
 	}
 }
 

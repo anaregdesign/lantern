@@ -50,7 +50,7 @@ func NewSnapshotInstallerSelection(
 		if runtime.ReceiptsEnabled() {
 			return nil, errors.New("graph-only Snapshot installer selection received a durable runtime")
 		}
-		installer := replication.NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(primary, runtime.GraphCache(), primary,
+		installer := replication.NewCertifiedGraphOnlySnapshotInstaller(primary,
 			graphSpool, runtime.GraphStore().VolumeBudget())
 		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
 	case ReceiptModeFresh, ReceiptModeRestart:

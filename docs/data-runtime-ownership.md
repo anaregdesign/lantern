@@ -412,6 +412,14 @@ Snapshot-read latch -> checked publication gate. Recheck original authority and
 context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
+The certified GraphOnly receiver gives the data runtime a one-use cursor over
+its sealed spool, not a writable graph. Replication owns the wire checks,
+scratch and tail; the Executor owns hidden selection or checked live replay.
+An ineligible image or a decline before hidden replay can pass the same spool
+to the live attempt. That attempt owns Graph effects, Search recovery, Origin
+watermarks and verified finish together. Explicit embedded installers retain
+the writable-applier compatibility path.
+
 GraphOnly Snapshot stages its origin union by merging the incoming cutoffs
 with ordered origin rows from the reserved active Tarp cut. Two fixed-size
 row buffers bound its row workspace, and only actual frontier advances retain
