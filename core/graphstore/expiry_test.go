@@ -528,6 +528,227 @@ func TestDiscoverSourceExpiryDefersRetirementEdgeCheck(t *testing.T) {
 	}
 }
 
+func TestReclaimCertifiedSourceExpirySelectsExactPair(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tailBytes   int
+		prepareRuns int
+		damageOrder string
+		retire      bool
+	}{
+		{name: "ordinary", tailBytes: 512 << 10, prepareRuns: 1},
+		{name: "staged wide first row", tailBytes: 1536 << 10, prepareRuns: 2},
+		{name: "missing companion", prepareRuns: 1, damageOrder: "missing"},
+		{name: "nonempty companion", prepareRuns: 1, damageOrder: "nonempty"},
+		{name: "scope detached on the writer cut", retire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+			raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 2 << 20, TargetSegmentBytes: 3 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := openDB(ctx, raw, dir, node, 0, true)
+			if err != nil {
+				_ = raw.Close()
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cutoff := time.Unix(7100, 0).UTC()
+			key := EdgeKey[string]{Tail: "data:tail" + strings.Repeat("x", tc.tailBytes), Head: "data:head\x00"}
+			id := SourceID{ContribID: [24]byte{1}}
+			edge := Edge{HLC: hlc.Timestamp{WallNs: 1, NodeID: node}}
+			if tc.retire {
+				edge.LastOrdinal = expiryChunkRows - 1
+			}
+			live := Source{Weight: 3, HLC: edge.HLC}
+			due := Source{Weight: 7, HLC: hlc.Timestamp{WallNs: 2, NodeID: node}, Expiration: cutoff}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				for _, endpoint := range [...]string{key.Tail, key.Head} {
+					if err := rows.PutVertex(w, gen, endpoint, Vertex[string]{Value: "live"}); err != nil {
+						return err
+					}
+				}
+				if err := rows.StageEdgeSources(ctx, w, key, nil, &edge, func(edits *EdgeSourceEdits) error {
+					for ordinal := uint64(1); ordinal <= edge.LastOrdinal; ordinal++ {
+						if err := edits.Replace(SourceID{Ordinal: ordinal}, nil, &live); err != nil {
+							return err
+						}
+					}
+					return errors.Join(edits.Replace(SourceID{}, nil, &live), edits.Replace(id, nil, &due))
+				}); err != nil {
+					return err
+				}
+				return errors.Join(rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.EnsureTopologyStats(ctx); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			selected, err := rows.SelectedEdgeSources(ctx, old, key)
+			if err != nil || !selected.found || selected.header.sourcePairs != edge.LastOrdinal+2 {
+				t.Fatalf("original Source scope = %+v/%v", selected.header, err)
+			}
+			tuple, err := selected.sourceTuple(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			order, err := tuple.OrderKey(due.HLC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vertices, err := rows.DiscoverExpiryChunk(ctx, db, cutoff, ExpiryCursor{})
+			if err != nil || vertices.Pending() {
+				t.Fatalf("unexpected Vertex work: %t/%v", vertices.Pending(), err)
+			}
+			plan, err := rows.DiscoverExpiryChunk(ctx, db, cutoff, vertices.Next())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for !plan.Pending() && !plan.Next().Done() {
+				plan, err = rows.DiscoverExpiryChunk(ctx, db, cutoff, plan.Next())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if plan.family != rowcodec.SourceFamily || len(plan.rows) != 1 {
+				t.Fatalf("Source page = family %d, %d candidates", plan.family, len(plan.rows))
+			}
+			if tc.retire {
+				before := EdgeEntry[string]{Key: key, Edge: edge}
+				proof, err := rows.prepareWholeEdgeSourceRetirement(ctx, old, before, cutoff)
+				if err != nil || proof == nil {
+					t.Fatalf("retire the selected Source scope: %v", err)
+				}
+				if err := db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w Writer) error {
+					return rows.StageMaskedEdgeSourceRetirement(ctx, w, before, proof, nil, nil)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				retired := db.head
+				_, effects, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, cutoff, plan, TombstoneWitnesses{}, nil)
+				if err != nil || len(effects.Sources) != 0 || db.head != retired || retired.sourceRetirement != old.Generation {
+					t.Fatalf("expiry of a detached Source published an effect: %d effects, %v", len(effects.Sources), err)
+				}
+				if err := db.WithReadView(func(view *ReadView) error {
+					raw, err := view.Snapshot.GetContextWithAdmission(ctx, plan.rows[0].Key, checkSourceValueWidth)
+					if err != nil || !bytes.Equal(raw, plan.rows[0].Value) {
+						t.Fatalf("detached primary changed: %v", err)
+					}
+					present, err := rowcodec.ReadEmpty(ctx, view.Snapshot, order, "retired Source order row")
+					if err != nil || !present {
+						t.Fatalf("detached companion changed: %t/%v", present, err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			want := SourceExpiry[string]{Key: key, Source: SourceEntry{ID: id, Source: due}}
+			refusal := &tarp.OpError{Operation: "test Source expiry", Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+			wantRefusal := error(refusal)
+			switch tc.damageOrder {
+			case "missing":
+				err = raw.Delete(order)
+				wantRefusal = ErrInvalidRow
+			case "nonempty":
+				err = raw.Put(order, []byte("corrupt order DATA"))
+				wantRefusal = ErrInvalidRow
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepareRuns := 0
+			apply := func(reject bool) (ExpiryCursor, ExpiryEffects[string], error) {
+				next, effects, _, err := rows.ReclaimExpiredChunkChecked(ctx, db, cutoff, plan, TombstoneWitnesses{},
+					func(_ uint64, _ *tarp.Snapshot, effects ExpiryEffects[string]) error {
+						prepareRuns++
+						if len(effects.Sources) != 1 || effects.Sources[0] != want {
+							t.Fatalf("preparation %d returned %d effects or the wrong Source", prepareRuns, len(effects.Sources))
+						}
+						if reject && prepareRuns == tc.prepareRuns && tc.damageOrder == "" {
+							return refusal
+						}
+						return nil
+					})
+				return next, effects, err
+			}
+			retry, effects, err := apply(true)
+			wantRuns := tc.prepareRuns
+			if tc.damageOrder != "" {
+				wantRuns = 0
+			}
+			if !errors.Is(err, wantRefusal) || prepareRuns != wantRuns || len(effects.Sources) != 0 || db.CommittedRevision() != old.Revision ||
+				retry.generation != plan.start.generation || retry.family != plan.start.family || !bytes.Equal(retry.after, plan.start.after) {
+				t.Fatalf("refused Source page: preparations=%d, effects=%d, rev=%d, err=%v", prepareRuns, len(effects.Sources), db.CommittedRevision(), err)
+			}
+			if tc.damageOrder != "" {
+				if err := raw.Put(order, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			inputBefore := db.graphInput
+			prepareRuns = 0
+			_, effects, err = apply(false)
+			if err != nil || prepareRuns != tc.prepareRuns || len(effects.Sources) != 1 || effects.Sources[0] != want ||
+				db.CommittedRevision() != old.Revision+1 {
+				t.Fatalf("retried Source page: preparations=%d, effects=%d, rev=%d, err=%v", prepareRuns, len(effects.Sources), db.CommittedRevision(), err)
+			}
+			if tc.tailBytes != 0 && db.graphInput-inputBefore > 3*uint64(len(plan.rows[0].Key))+512 {
+				t.Fatalf("Source expiry wrote more than the primary, order and census: %d bytes", db.graphInput-inputBefore)
+			}
+			check := func(view *ReadView, present bool) error {
+				t.Helper()
+				before := selected.header
+				if !present {
+					before.revision, before.sourcePairs = old.Revision+1, 1
+				}
+				actual, err := rows.SelectedEdgeSources(ctx, view, key)
+				if err != nil || !actual.found || actual.header != before {
+					t.Fatalf("Source census with original=%t: %+v/%v", present, actual.header, err)
+				}
+				got, found, err := rows.GetSelectedSource(ctx, view, key, id)
+				if err != nil || found != present || found && got != due {
+					t.Fatalf("Source primary with original=%t: %+v/%t/%v", present, got, found, err)
+				}
+				companion, err := rowcodec.ReadEmpty(ctx, view.Snapshot, order, "Source order row")
+				if err != nil || companion != present {
+					t.Fatalf("Source order with original=%t: %t/%v", present, companion, err)
+				}
+				return rows.CheckIncomingEdge(view.Snapshot, view.Generation, key)
+			}
+			if err := check(old, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error { return check(view, false) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(old.Close(), db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			if err := reopened.WithReadView(func(view *ReadView) error { return check(view, false) }); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestReclaimExpiredChunkSharesStagedVolumeAfterPriorProgress(t *testing.T) {
 	ctx, directory := t.Context(), t.TempDir()
 	node := hlc.NodeID{1}
@@ -1017,6 +1238,7 @@ func TestReclaimExpiredChunkRevalidatesSelectedRows(t *testing.T) {
 			rows.ReplaceSource(b, gen, mixed, replaceID, nil, &source),
 			rows.PutFloor(b, gen, floor, Floor{HLC: old, Expiration: now}),
 			rows.PutFloor(b, gen, renewFloor, Floor{HLC: old, Expiration: now}),
+			rows.MarkIncomingEdgeIndex(b, gen),
 			rows.MarkSourceOrder(b, gen),
 		)
 	})

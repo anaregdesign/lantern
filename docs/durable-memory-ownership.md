@@ -130,6 +130,42 @@ scratch replay. Other pins, concurrent work not serialized by these
 owners, Source/other expiry writers, Tarp internals, physical recovery
 capacity, heap peaks and RSS are separate.
 
+**Online finite Source expiry writer workspace.** The serving sweep owns one
+page from discovery through effect installation. Let `P` be its captured
+primary keys, fixed DATA and new continuation key if distinct. The existing
+128-visit/1 MiB discovery target bounds ordinary pages; one legal wide first
+row can progress up to `R = 33 MiB`. Earlier cursor positions belong to the
+sweep. On the writer cut, check generation, width and the exact Source bytes
+before using the captured identity. An incarnation mismatch checks the
+manifest and at most one retirement descriptor, not a catalog of retained
+scopes. Only ledger-owned debt is skipped; a renewed preimage is not an
+expiry effect.
+
+On a scoped cut with complete Source order and incoming projections, the
+writer deletes the borrowed primary key and its exact, empty order companion.
+The companion is derived at primary width plus the fixed HLC width before its
+DATA check. A missing or nonempty companion refuses the page. The existing
+Source census co-publishes the new count and revision once per affected Edge;
+there is no unchanged incoming edit or second header edit. The payload `Q`
+is at most `3P` plus fixed bytes per admitted row and the manifest. There
+are at most two deletes per Source and one corrected header per affected
+Edge, with no topology or floor delta rows.
+
+| Phase | Live backing in addition to the active plan and exact effects (`2P`) |
+| --- | --- |
+| Ordinary writer | Up to `3Q` for the copying batch arena during growth and `P` for the census map's single owned copy of each primary key. Allow up to `16R` for one sequential tuple/point proof: decoded endpoints and encoding scratch, the retained header or retirement descriptor and its fixed DATA, or the census iterator's current and next identities and the exact existence probe (up to `10R` for one key's bounds, reconstruction and point copies). These probes do not accumulate across rows. |
+| Re-preparation and staging | Drop the ordinary arena and census map before the second preparation on the same `DB.mu` cut. The first GraphCache proof can still own up to `P` of decoded endpoints until the second proof replaces it. The sorter owns up to 4 MiB pending or one record within `R`; up to two paused run rows add `4R` for bytes and strings. Use the same `16R` proof allowance, or up to `7R` for one active merge and `R` for an emitted correction. A nonspilled correction list owns at most `P` of keys. After sealing, a coalesced attempt can hold `3Q` and one `10R` exact delete probe alongside the sorter and its current `2R` run row, not merge scratch. Staged publication streams the distinct rows without a second batch arena or whole-generation fallback. |
+| Selected handoff | The writer releases its snapshot, arena and runs before returning. GraphCache's per-Edge proof and exact effects share the decoded endpoints; the grouping map is gone. Installation only updates the admitted owners' counts and invalidates their folds under the serving gates. It does not reread Source rows, refresh a D4 minimum or add a load-dependent refusal. The same counts/cursor are unchanged after definite refusal; retry keeps the sweep's frozen cutoff. |
+
+Reserve at most `30R + 1 MiB` for these application phases, including fixed
+rows, slots and allocation rounding. This is a static allowance, not a new
+setting. Take the maximum with other work **inside** `DB.mu` only; add the
+waiting plan (`P`) or selected handoff (`2P` plus fixed descriptors) where
+they can coexist with a different GraphStore owner outside that mutex.
+Old pins and inherited cursors are separate. This does not qualify
+unscoped or uncertified writers, Tarp internals, physical restart capacity,
+heap peaks or RSS.
+
 For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in separate pages. Each page has its own allowance of up to 128 ordered pairs or primary keys and 1 MiB of their encoded bytes, with progress for one valid wide item. It checks for a continuation without reconstructing the next key. The synchronous one-bucket shortcut still limits the fold to what its writer can check with primary coverage. Between turns the paged proof retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change.
 
 Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. This is a scan limit, not the reclaim workspace allowance. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.

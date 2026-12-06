@@ -190,7 +190,8 @@ func (b *boundedUpdate) noteSourceCensus(key, value []byte, deleted bool) {
 	if b.sourceCensus == nil {
 		b.sourceCensus = make(map[string]rowrun.Edit)
 	}
-	b.sourceCensus[string(key)] = rowrun.Edit{Key: string(key), Value: value, Deleted: deleted}
+	encoded := string(key)
+	b.sourceCensus[encoded] = rowrun.Edit{Key: encoded, Value: value, Deleted: deleted}
 }
 
 func (b *boundedUpdate) finishSourceCensus(nextRevision uint64) error {
