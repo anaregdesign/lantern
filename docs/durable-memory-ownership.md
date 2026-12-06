@@ -440,17 +440,27 @@ the application revision.
 Independent pins, Tarp internals, GC retention, and later recovery
 verification have separate lifetimes.
 
-**Startup Edge D4 deadline projection.** For a primary of width `P`, the
+**Startup D4 deadline projections.** For a primary of width `P`, the
 [builder](../core/graphstore/tombstone_deadline_index.go) admits the fixed
-41 B floor value, validates the two encoded endpoint fields and derives one
-`P + 12` B deadline key. Apply borrows the copied batch arena. The native
-GraphOnly probe observed a 1,048,602 B primary, a 1,048,614 B projected key
-and a 1,056,768 B singleton arena released before reading the next primary.
-The reverse check on a marked cut holds the projected key and one reconstructed
-`P` B primary. Neither identity check decodes the endpoints; previously each
-decoded 1,048,586 B of strings for this row, after unescape scratch. The
-marker, revision and census still follow the exact data rows. Independent
-pins, Tarp backing, other recovery phases and allocator retention are separate.
+41 B floor value, validates the encoded identity and derives one `P + 12` B
+deadline key. Apply borrows the copied batch arena. A legal wide companion
+applies alone and drops that arena before the next primary read; the Edge
+probe observed a 1,056,768 B singleton arena. The marked reverse check holds
+the projected key and one reconstructed `P` B primary, then reads the fixed
+floor value after validating the identity. Native namespaced GraphOnly
+reopen probes observed these widths:
+
+| D4 floor | Primary `P` | Deadline key `P + 12` | Strings previously decoded during each identity check |
+| --- | ---: | ---: | ---: |
+| Vertex | 1,048,594 B | 1,048,606 B | 1,048,581 B |
+| Contribution | 1,048,627 B | 1,048,639 B | 1,048,586 B |
+| Edge | 1,048,602 B | 1,048,614 B | 1,048,586 B |
+
+Identity validation now borrows the encoded fields and produces no decoded
+strings or unescape scratch. Previously those allocations occurred before
+derivation in build, not during Apply. The marker and revision, plus the
+Edge census, still follow the exact data rows. Independent pins, Tarp
+backing, other recovery phases and allocator retention are separate.
 
 Native Graph Backup, restore and Snapshot image reads match each Vertex
 attachment to its ordered header and admit its exact indexed width before

@@ -129,6 +129,15 @@ func EdgeKeyBytes(tuple EdgeTuple) int {
 		strings.Count(tuple.Tail, "\x00") + strings.Count(tuple.Head, "\x00")
 }
 
+// ValidateVertexKeyField checks the single ordered key field after the row
+// header without allocating its decoded string.
+func ValidateVertexKeyField(field []byte) error {
+	if n, ok := orderedStringFieldWidth(field); !ok || n != len(field) {
+		return ErrInvalidRow
+	}
+	return nil
+}
+
 // ValidateEdgeKeyFields checks the two ordered endpoint fields after the
 // fixed row header without allocating their decoded strings.
 func ValidateEdgeKeyFields(fields []byte) error {

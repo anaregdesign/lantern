@@ -61,6 +61,75 @@ func TestEdgeTombstoneDeadlineIdentityValidatesWithoutDecoding(t *testing.T) {
 	}
 }
 
+func TestVertexAndContributionTombstoneDeadlineIdentitiesValidateWithoutDecoding(t *testing.T) {
+	const gen = 1
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide := "key\x00" + strings.Repeat("a", 1<<19)
+	id := [24]byte{23: 1}
+	suffix := string(append([]byte{rowcodec.ExplicitSource}, id[:]...))
+	endpoints := "tail\x00\x00head\x00\x00"
+	type badBody struct{ name, body string }
+	for _, tc := range []struct {
+		index int
+		wide  FloorKey[string]
+		valid string
+		bad   []badBody
+	}{
+		{
+			index: vertexDeadlineIndex,
+			wide:  FloorKey[string]{Kind: VertexTombstone, Key: wide},
+			valid: "\x00\x00",
+			bad: []badBody{
+				{"invalid escape", "key\x00\x01\x00\x00"},
+				{"truncated terminator", "key\x00"},
+				{"extra field", "key\x00\x00\x00\x00"},
+			},
+		},
+		{
+			index: contributionDeadlineIndex,
+			wide:  FloorKey[string]{Kind: ContributionTombstone, Tail: wide, Head: wide, ContribID: id},
+			valid: "\x00\x00\xff\x00\x00" + suffix,
+			bad: []badBody{
+				{"invalid escape", "tail\x00\x00head\x00\x01\x00\x00" + suffix},
+				{"missing endpoint", "tail\x00\x00" + suffix},
+				{"scoped identity", endpoints + "\x00\x00\x00\x00\x00\x00\x00\x01" + suffix},
+				{"local identity", endpoints + string([]byte{rowcodec.LocalSource}) + suffix[1:]},
+				{"zero identity", endpoints + suffix[:1] + strings.Repeat("\x00", 24)},
+				{"truncated identity", endpoints + suffix[:len(suffix)-1]},
+				{"trailing data", endpoints + suffix + "\x00"},
+			},
+		},
+	} {
+		index := tombstoneDeadlineIndexes[tc.index]
+		t.Run(index.name(), func(t *testing.T) {
+			primary, err := rows.floorKey(gen, tc.wide)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if allocs := testing.AllocsPerRun(3, func() { err = index.checkIdentity(primary) }); err != nil || allocs != 0 {
+				t.Errorf("wide escaped identity allocated %g times: %v", allocs, err)
+			}
+			header := deadlineRowPrefix(gen, byte(index.kind))
+			if err := index.checkIdentity(append(bytes.Clone(header), tc.valid...)); err != nil {
+				t.Errorf("rejected canonical byte fields: %v", err)
+			}
+			if err := index.checkIdentity(header[:len(header)-1]); err == nil {
+				t.Error("accepted short header")
+			}
+			for _, bad := range tc.bad {
+				t.Run(bad.name, func(t *testing.T) {
+					if err := index.checkIdentity(append(bytes.Clone(header), bad.body...)); err == nil {
+						t.Fatal("accepted malformed D4 identity")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestTombstoneDeadlineKeyEnforcesRecordEnvelope(t *testing.T) {
 	const gen = 1
 	const maxPrimaryWidth = maxRecordBytes - stagedInputRecordHeaderBytes - vertexDeadlineTimeBytes
