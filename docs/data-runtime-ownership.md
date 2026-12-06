@@ -173,6 +173,15 @@ retirement. It does not acquire a second repair owner. The Append can repair
 before or after the Delete's next successful attempt, with its Original
 unchanged in either order.
 
+On a certified namespaced GraphOnly cut, the same stage can delete selected
+Sources from one pending Append's unchanged cold bucket and write a floor
+on one absent pair sharing an endpoint. It excludes the Append's accepted
+Source IDs. One pin proves the exact Source preimages, a live selected
+survivor and the other pair's applied and OUT/IN/Source absence. Only the
+scalar fold changes in memory; the Append keeps its bucket and Original.
+The writer rechecks the row preimages and refuses retirement. A journaled
+bucket, another live pair or a terminal edit does not qualify.
+
 A GraphOnly Contribution Delete can stage a floor-only edit alongside exact
 applied Vertex Puts or a pending protected Add that owns an unpublished
 header on a different pair. Admission proves the accepted pairs absent from

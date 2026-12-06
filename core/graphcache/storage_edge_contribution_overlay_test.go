@@ -121,7 +121,7 @@ func TestOrdinaryPendingAddContributionDeleteKeepsBoundedSources(t *testing.T) {
 				owners := map[EdgeKey[string]]AppliedEdgeRemovals[string]{key: effects.Floors}
 				prepare := func() *EdgeContributionDeleteTransaction[string, string] {
 					t.Helper()
-					tx, err := c.PrepareStoredEdgeContributionDeleteOverPending(ctx, deletes, stamp(4), now.Add(time.Hour), false, owners)
+					tx, err := c.PrepareStoredEdgeContributionDeleteOverPending(ctx, deletes, stamp(4), now.Add(time.Hour), false, owners, false)
 					if err != nil || tx == nil {
 						t.Fatalf("expired Source did not qualify the staged C2: %v", err)
 					}

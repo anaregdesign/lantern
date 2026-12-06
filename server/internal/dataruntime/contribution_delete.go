@@ -44,11 +44,11 @@ func (s *Executor) storedContributionDeleteGraphLocked(keys []graphcache.EdgeCon
 // overlapping effect must identify its original ordinary Append on the exact
 // affected buckets. Core checks those tokens against its selected preimages.
 func (s *Executor) pendingContributionAppendOwners(keys []graphcache.EdgeContributionKey[string]) (
-	*graphcache.GraphCache[string, *pb.Vertex], map[graphcache.EdgeKey[string]]graphcache.AppliedEdgeRemovals[string],
+	*graphcache.GraphCache[string, *pb.Vertex], map[graphcache.EdgeKey[string]]graphcache.AppliedEdgeRemovals[string], bool,
 ) {
 	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
 	if graph == nil || !graph.StorageBoundTo(s.runtime.GraphStore()) || !graph.UsesSettledUnprojectedEdgeHeaders() {
-		return nil, nil
+		return nil, nil, false
 	}
 	touched := make(map[graphcache.EdgeKey[string]]struct{}, len(keys))
 	endpoints := make(map[string]struct{}, 2*len(keys))
@@ -57,6 +57,8 @@ func (s *Executor) pendingContributionAppendOwners(keys []graphcache.EdgeContrib
 		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
 	}
 	owners := make(map[graphcache.EdgeKey[string]]graphcache.AppliedEdgeRemovals[string], len(touched))
+	var matchingAppend *graphAddEffectEnvelope
+	var matchingAppends int
 	if !s.allTrackedGraphWALOwnersMatchLocked(func(op mutationlog.MutationOp) bool {
 		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
 			return true
@@ -84,12 +86,16 @@ func (s *Executor) pendingContributionAppendOwners(keys []graphcache.EdgeContrib
 			owners[key] = append.addStorage.Floors
 			match = true
 		}
+		if match {
+			matchingAppend = append
+			matchingAppends++
+		}
 		return match
 	}) || len(owners) == 0 {
-		return nil, nil
+		return nil, nil, false
 	}
-	// A settled victim may share the publication with proved Append
-	// targets only when it has no endpoint in their pending scope.
+	// Sharing an endpoint requires the topology-free mixed proof, not
+	// the settled-bucket path that can change incidence.
 	if len(owners) != len(touched) {
 		pendingEndpoints := make(map[string]struct{}, 2*len(owners))
 		for key := range owners {
@@ -102,18 +108,41 @@ func (s *Executor) pendingContributionAppendOwners(keys []graphcache.EdgeContrib
 			_, tail := pendingEndpoints[key.Tail]
 			_, head := pendingEndpoints[key.Head]
 			if tail || head {
-				return nil, nil
+				if s.runtime.namespaceFormat == keyspace.Version && len(touched) == 2 && len(owners) == 1 &&
+					matchingAppends == 1 && !targetsAcceptedAppendSource(matchingAppend, keys) {
+					return graph, owners, true
+				}
+				return nil, nil, false
 			}
 		}
 	}
-	return graph, owners
+	return graph, owners, false
+}
+
+func targetsAcceptedAppendSource(append *graphAddEffectEnvelope, keys []graphcache.EdgeContributionKey[string]) bool {
+	targets := make(map[graphcache.EdgeContributionKey[string]]struct{}, len(keys))
+	for _, key := range keys {
+		targets[key] = struct{}{}
+	}
+	m := append.GraphMutation()
+	_, edges, ids := graphOnlyAddWireSlots(m.GetOp())
+	for _, index := range append.AcceptedIndexes {
+		edge := edges[index]
+		key := graphcache.EdgeContributionKey[string]{
+			Tail: edge.GetTail(), Head: edge.GetHead(), ContribID: graphOnlyAddSlotID(m, ids, int(index)),
+		}
+		if _, found := targets[key]; found {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Executor) preparePendingContributionDelete(
 	ctx context.Context, keys []graphcache.EdgeContributionKey[string], ts hlc.Timestamp, expiration time.Time, local bool,
 ) (*graphcache.EdgeContributionDeleteTransaction[string, *pb.Vertex], error) {
-	if graph, owners := s.pendingContributionAppendOwners(keys); graph != nil {
-		return graph.PrepareStoredEdgeContributionDeleteOverPending(ctx, keys, ts, expiration, local, owners)
+	if graph, owners, sharedAbsences := s.pendingContributionAppendOwners(keys); graph != nil {
+		return graph.PrepareStoredEdgeContributionDeleteOverPending(ctx, keys, ts, expiration, local, owners, sharedAbsences)
 	}
 	graph := s.dirtyGraphOnlyStoredEdgeGraphLocked()
 	if !s.hasCertifiedGraphOnlyVertexOwner(graph) {

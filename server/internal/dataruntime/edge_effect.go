@@ -1437,19 +1437,8 @@ func replicatedEdgePutItems(op *pb.MutationOp) (string, []graphcache.EdgeItem[st
 
 func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {
 	op := m.GetOp()
-	var name string
-	var edges []*pb.Edge
-	var ids [][]byte
-	switch arm := op.GetOp().(type) {
-	case *pb.MutationOp_AddEdge:
-		edge := arm.AddEdge.GetEdge()
-		if edge == nil {
-			return "", nil
-		}
-		name, edges, ids = "AddEdge", []*pb.Edge{edge}, [][]byte{arm.AddEdge.GetContribId()}
-	case *pb.MutationOp_AddEdges:
-		name, edges, ids = "AddEdges", arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
-	default:
+	name, edges, ids := graphOnlyAddWireSlots(op)
+	if name == "" {
 		return "", nil
 	}
 	items := make([]graphcache.EdgeItem[string], 0, len(edges))
@@ -1457,21 +1446,35 @@ func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[strin
 		if edge == nil {
 			continue
 		}
-		var id graphcache.ContribID
-		if index < len(ids) {
-			id = graphcache.ContribIDFromBytes(ids[index])
-		}
-		if id.IsZero() {
-			// Use the original wire index even when nil slots were skipped.
-			id = contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
-		}
 		items = append(items, graphcache.EdgeItem[string]{
 			NoEndpointCreation: op.GetNoEndpointCreation(),
 			Tail:               edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(),
-			Expiration: prototime.Expiration(edge.GetExpiration()), ContribID: id,
+			Expiration: prototime.Expiration(edge.GetExpiration()), ContribID: graphOnlyAddSlotID(m, ids, index),
 		})
 	}
 	return name, items
+}
+
+func graphOnlyAddWireSlots(op *pb.MutationOp) (string, []*pb.Edge, [][]byte) {
+	switch arm := op.GetOp().(type) {
+	case *pb.MutationOp_AddEdge:
+		if edge := arm.AddEdge.GetEdge(); edge != nil {
+			return "AddEdge", []*pb.Edge{edge}, [][]byte{arm.AddEdge.GetContribId()}
+		}
+	case *pb.MutationOp_AddEdges:
+		return "AddEdges", arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
+	}
+	return "", nil, nil
+}
+
+func graphOnlyAddSlotID(m *pb.Mutation, ids [][]byte, index int) graphcache.ContribID {
+	if index < len(ids) {
+		if id := graphcache.ContribIDFromBytes(ids[index]); !id.IsZero() {
+			return id
+		}
+	}
+	// Use the original wire index even when nil slots were skipped.
+	return contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
 }
 
 func edgeEffectMayCreateEndpoints(op *pb.MutationOp) bool {
