@@ -7,14 +7,46 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestRetiredBaselinePullReleasesConsumedOriginal(t *testing.T) {
+	var slot retiredBaselineRecord
+	var original weak.Pointer[byte]
+	emit := func(yield func(retiredBaselineRecord, error) bool) bool {
+		row := retiredBaselineRecord{}
+		row.receipt.Result = make([]byte, 1<<20)
+		original = weak.Make(&row.receipt.Result[0])
+		return yield(row, nil)
+	}
+	terminal := errors.New("retired spool terminal verification failed")
+	next, stop := pullRetiredBaselineRows(func(yield func(retiredBaselineRecord, error) bool) {
+		if !emit(yield) {
+			return
+		}
+		runtime.GC()
+		if original.Value() != nil {
+			t.Error("pull retained the consumed Original during producer advance")
+		}
+		yield(retiredBaselineRecord{}, terminal)
+	}, &slot)
+	defer stop()
+	if err, ok := next(); !ok || err != nil || len(slot.receipt.Result) != 1<<20 {
+		t.Fatalf("first lookahead: present=%t, result bytes=%d, err=%v", ok, len(slot.receipt.Result), err)
+	}
+	slot = retiredBaselineRecord{}
+	if err, ok := next(); !ok || !errors.Is(err, terminal) {
+		t.Fatalf("terminal seal error: present=%t, err=%v", ok, err)
+	}
+}
 
 func TestRetiredBaselineWriterIsolatesWideReceipt(t *testing.T) {
 	ctx := t.Context()

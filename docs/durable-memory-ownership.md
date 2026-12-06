@@ -90,13 +90,18 @@ The witness pass that follows has its own raw, decoded and re-encoded
 current row. A Receipt's resource strings alias the decoded protobuf;
 its copied result bytes do not.
 
-The retired union adds up to two input lookaheads, the current re-encoding
-and a copied page, not a collection of Originals. Ordinary pages target
-128 edits and 1 MiB and clear their pending relationships at Apply. A
-legal wide Original can carry its own relationship edits; that arena
-drops before the next input. Active staging can overlap two such bounded
-generation arenas (primary/bindings and deadline projection) with one
-current row and the fixed-depth deadline builder. Group staging and the
+The retired union pulls only error signals and clears consumed lookaheads
+before either producer advances, including both slots for an exact duplicate.
+Count the next decoded row and the opposite unconsumed row, if any. The native
+probe saw three distinct 4 MiB keys during decode before the change and two
+after it. Neither duplicate key survives into the incoming terminal check.
+The receive spool still reuses its peak raw frame capacity separately.
+Writing adds the current re-encoding and a copied page, not a collection of
+Originals. Ordinary pages target 128 edits and 1 MiB and clear their pending
+relationships at Apply. A legal wide Original can carry its own relationship
+edits; that arena drops before the next input. Active staging can overlap
+two such bounded generation arenas (primary/bindings and deadline projection)
+with one current row and the fixed-depth deadline builder. Group staging and the
 later retired generation writer are separate. Relationship verification
 sorts bounded fixed-width postings, not decoded Receipts. Retired policy
 and count metadata are per epoch, not per Original. Count the receive and

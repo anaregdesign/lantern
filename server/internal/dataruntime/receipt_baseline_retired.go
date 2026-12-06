@@ -545,6 +545,19 @@ func (w *retiredBaselineWriter) add(ctx context.Context, record retiredBaselineR
 	return ctx.Err()
 }
 
+func pullRetiredBaselineRows(rows iter.Seq2[retiredBaselineRecord, error], slot *retiredBaselineRecord) (next func() (error, bool), stop func()) {
+	// Pull retains its last yield while decoding the next row. Yield only
+	// the error signal so the merge can release the record before advancing.
+	return iter.Pull(func(yield func(error) bool) {
+		for row, err := range rows {
+			*slot = row
+			if !yield(err) || err != nil {
+				return
+			}
+		}
+	})
+}
+
 func spoolRetiredBaselineUnion(
 	ctx context.Context, dir string, policy mutationreceipt.Config, highWater int64,
 	incoming mutationreceipt.RetiredCatalogSnapshot, source *SealedRetiredReceiptSource, selected *tarpReceiptTable,
@@ -572,13 +585,14 @@ func spoolRetiredBaselineUnion(
 			err = errors.Join(err, spool.close())
 		}
 	}()
-	nextIncoming, stopIncoming := iter.Pull2(inputRows)
+	var a, b retiredBaselineRecord
+	nextIncoming, stopIncoming := pullRetiredBaselineRows(inputRows, &a)
 	defer stopIncoming()
-	nextSelected, stopSelected := iter.Pull2(selected.retiredBaselineRows(ctx))
+	nextSelected, stopSelected := pullRetiredBaselineRows(selected.retiredBaselineRows(ctx), &b)
 	defer stopSelected()
 
-	a, ea, hasA := nextIncoming()
-	b, eb, hasB := nextSelected()
+	ea, hasA := nextIncoming()
+	eb, hasB := nextSelected()
 	inputA := retiredBaselineInput{active: policy, highWater: incoming.ClockHighWaterMillis}
 	inputB := retiredBaselineInput{active: policy, highWater: selected.cut.highWater}
 	writer := retiredBaselineWriter{spool: spool, active: policy, pending: make(map[string]uint32)}
@@ -601,18 +615,25 @@ func spoolRetiredBaselineUnion(
 		if useA && useB && (a.policy != b.policy || a.fingerprint != b.fingerprint || !sameReceiptWALDecision(a.receipt, b.receipt)) {
 			return nil, mutationreceipt.ErrInvalidRetiredCatalogSnapshot
 		}
-		row := b
+		row := &b
 		if useA {
-			row = a
+			row = &a
 		}
-		if err := writer.add(ctx, row); err != nil {
+		if err := writer.add(ctx, *row); err != nil {
 			return nil, err
 		}
+		// An exact duplicate consumes both lookaheads before either pull.
 		if useA {
-			a, ea, hasA = nextIncoming()
+			a = retiredBaselineRecord{}
 		}
 		if useB {
-			b, eb, hasB = nextSelected()
+			b = retiredBaselineRecord{}
+		}
+		if useA {
+			ea, hasA = nextIncoming()
+		}
+		if useB {
+			eb, hasB = nextSelected()
 		}
 	}
 	if err := writer.finishEpoch(ctx); err != nil {
