@@ -117,7 +117,7 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppendWithScopedRepair(ctx context.Conte
 // TryStoredEdgeAppendOnNewBuckets stages an implicit Append to new buckets
 // when their endpoints are live or absent on the same selected cut. The
 // caller proves the scope is independent of pending publication owners.
-// A Receipt cut qualifies only absent endpoints beside a detached Reset.
+// A Receipt cut with a detached Reset also requires cold slots for live rows.
 func (c *GraphCache[S, T]) TryStoredEdgeAppendOnNewBuckets(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -464,8 +464,9 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		if err != nil {
 			return store.fence(err)
 		}
-		if present && (store.receiptVertexHeaders || !cache.IsLiveAt(meta.Expiration, at)) ||
-			!present && s.cache.appliedVertexSlotLocked(endpoint).kind != appliedVertexMissing {
+		kind := s.cache.appliedVertexSlotLocked(endpoint).kind
+		if present && (!cache.IsLiveAt(meta.Expiration, at) || store.receiptVertexHeaders && kind != appliedVertexCold) ||
+			!present && kind != appliedVertexMissing {
 			return nil
 		}
 		if detached {

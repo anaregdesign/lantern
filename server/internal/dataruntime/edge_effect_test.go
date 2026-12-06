@@ -4009,13 +4009,17 @@ func TestCertifiedReceiptDirtyOrdinaryAddRollsBackOnDefiniteRefusal(t *testing.T
 
 func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		peer, resetFirst bool
+		name                   string
+		peer, resetFirst, cold bool
 	}{
 		{name: "local Add first"},
 		{name: "local Reset first", resetFirst: true},
 		{name: "peer Add first", peer: true},
 		{name: "peer Reset first", peer: true, resetFirst: true},
+		{name: "local cold endpoints Add first", cold: true},
+		{name: "local cold endpoints Reset first", cold: true, resetFirst: true},
+		{name: "peer cold endpoints Add first", cold: true, peer: true},
+		{name: "peer cold endpoints Reset first", cold: true, peer: true, resetFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -4051,13 +4055,34 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				expiry := time.Now().Add(10 * time.Minute)
+				pair := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
+				reverse := graphstore.EdgeKey[string]{Tail: pair.Head, Head: pair.Tail}
+				seedFirst, seedLast := graphcache.ContribID{0xf2}, graphcache.ContribID{0xf3}
+				wantEdges := 1
+				if tc.cold {
+					// A disjoint Add selects the reverse bucket and its implicit
+					// finite endpoints. The detached Reset prevents cold slot elision.
+					reply, err := svc.Public().AddEdges(ctx, &pb.AddEdgesRequest{
+						Edges: []*pb.Edge{
+							{Tail: "new-head", Head: "new-tail", Weight: 3, Expiration: timestamppb.New(expiry.Add(-time.Minute))},
+							{Tail: "new-head", Head: "new-tail", Weight: 5, Expiration: timestamppb.New(expiry.Add(-time.Minute))},
+						},
+						ContribIds: [][]byte{seedLast[:], seedFirst[:]},
+					})
+					wantEdges++
+					if err != nil || !slices.Equal(reply.GetEffectiveWeights(), []float32{3, 8}) ||
+						rt.graph.EdgeCount() != wantEdges || rt.graph.ResidentEdgeCount() != 0 ||
+						svc.provedPeerGraphOwner(resetOrigin) != held {
+						t.Fatalf("cold endpoint fixture did not select the reverse bucket beside the Reset: %v/%v", reply, err)
+					}
+				}
 				old, err := rt.GraphStore().Read()
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer func() { _ = old.Close() }()
 
-				expiry := time.Now().Add(10 * time.Minute)
 				id := graphcache.ContribID{0xf1}
 				request := &pb.AddEdgesRequest{
 					Edges: []*pb.Edge{
@@ -4066,7 +4091,6 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 					},
 					ContribIds: [][]byte{id[:], id[:]},
 				}
-				pair := graphstore.EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
 				physical := proto.CloneOf(request)
 				for _, edge := range physical.Edges {
 					edge.Tail, edge.Head = pair.Tail, pair.Head
@@ -4094,6 +4118,39 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				vertexHeader := func(view *graphstore.ReadView, key string) graphstore.VertexHeader {
+					t.Helper()
+					header, found, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, key)
+					if err != nil || !found || !header.Metadata.Expiration.Equal(expiry.Add(-time.Minute)) {
+						t.Fatalf("cold endpoint %q has no exact selected header: %+v/%t/%v", key, header, found, err)
+					}
+					return header
+				}
+				orderedSeed := func(view *graphstore.ReadView) []graphstore.SourceEntry {
+					t.Helper()
+					recovery := rows.Recovery(view.Rows())
+					header, found, err := recovery.GetEdge(reverse)
+					if err != nil || !found {
+						t.Fatalf("missing reverse bucket: %t/%v", found, err)
+					}
+					var sources []graphstore.SourceEntry
+					for source, err := range recovery.OrderedSources(ctx, reverse, header) {
+						if err != nil {
+							t.Fatal(err)
+						}
+						sources = append(sources, source)
+					}
+					return sources
+				}
+				var priorHeaders [2]graphstore.VertexHeader
+				var priorSources []graphstore.SourceEntry
+				if tc.cold {
+					priorHeaders = [2]graphstore.VertexHeader{vertexHeader(old, pair.Tail), vertexHeader(old, pair.Head)}
+					priorSources = orderedSeed(old)
+					if len(priorSources) != 2 || priorSources[0].ID.ContribID != seedFirst || priorSources[1].ID.ContribID != seedLast {
+						t.Fatalf("fixture did not select both reverse Sources in canonical order: %+v", priorSources)
+					}
+				}
 				checkCut := func(view *graphstore.ReadView, addStamp hlc.Timestamp, resetSelected bool) error {
 					t.Helper()
 					selected := addStamp != (hlc.Timestamp{})
@@ -4119,12 +4176,29 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 						found != selected || found && !source.Equal(wantSource) {
 						t.Fatalf("Add Source = %+v/%t/%v, want %+v/%t", source, found, err, wantSource, selected)
 					}
-					for _, key := range []string{pair.Tail, pair.Head} {
-						vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
-						if err != nil || found != selected || found && (vertex.Value != nil || !vertex.Expiration.Equal(expiry)) {
+					if tc.cold && !slices.Equal(orderedSeed(view), priorSources) {
+						t.Fatal("Add changed the reverse bucket's existing Sources or order")
+					}
+					for i, key := range []string{pair.Tail, pair.Head} {
+						want := graphstore.TopologyDegree{}
+						if tc.cold {
+							if got := vertexHeader(view, key); got != priorHeaders[i] {
+								t.Fatalf("Add changed the selected Vertex %q: %+v, want %+v", key, got, priorHeaders[i])
+							}
+							if i == 0 {
+								want.In = 1
+							} else {
+								want.Out = 1
+							}
+						} else if vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil ||
+							found != selected || found && (vertex.Value != nil || !vertex.Expiration.Equal(expiry)) {
 							t.Fatalf("implicit Vertex %q = %+v/%t/%v", key, vertex, found, err)
 						}
-						want := graphstore.TopologyDegree{}
+						for _, kind := range []graphstore.FloorKind{graphstore.VertexBarrier, graphstore.VertexTombstone} {
+							if floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: kind, Key: key}); err != nil || found {
+								t.Fatalf("Add unexpectedly wrote Vertex floor %d for %q: %+v/%t/%v", kind, key, floor, found, err)
+							}
+						}
 						if selected && key == pair.Tail {
 							want.Out = 1
 						} else if selected {
@@ -4150,7 +4224,7 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				if tip, _ := rt.log.LastSeq(); tip != beforeTip || rt.GraphStore().CommittedRevision() != wantRevision ||
 					rt.ReceiptStats().HighWaterMillis != wantClock || requireCommittedOriginSequence(t, svc, addOrigin) != beforeOrigin ||
 					svc.publicationFaultCount != 1 || svc.pendingLocalMutation != nil || svc.receiptCommitFaulted ||
-					svc.provedPeerGraphOwner(resetOrigin) != held || rt.graph.StorageError() != nil || rt.graph.EdgeCount() != 1 {
+					svc.provedPeerGraphOwner(resetOrigin) != held || rt.graph.StorageError() != nil || rt.graph.EdgeCount() != wantEdges {
 					t.Fatal("refused Add changed the selected cut beyond its separate peer clock write or took custody")
 				}
 				if tc.peer {
@@ -4223,7 +4297,7 @@ func TestCertifiedReceiptOrdinaryAddDuringDetachedReset(t *testing.T) {
 				if err := errors.Join(old.Close(), rt.Close()); err != nil {
 					t.Fatal(err)
 				}
-				rt, svc = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
+				rt, svc = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, wantEdges+1)
 				if err := svc.ApplyMutation(ctx, reset); err != nil {
 					t.Fatal(err)
 				}

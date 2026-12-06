@@ -231,13 +231,15 @@ drops the Add projection and leaves only its sender delivery. The Reset
 retains its Original and both operations can select independently.
 
 On a certified namespaced Receipt cut with a detached Reset, an ordinary
-implicit Add can stage when every target bucket is new and both endpoints of
-every pair are absent. The complete pending-owner census must exclude edits to
-those endpoints. The writer rechecks the paired Vertex absence, causal floors
-and selected incidence before publishing the new Sources and implicit
-Vertices with Origin and Relay. A definite refusal leaves the Reset's Original
-unchanged, and either operation can select first. Neither a selected bucket
-nor a selected Vertex row (even an elapsed one) qualifies for this route.
+implicit Add can stage when every target bucket is new and each endpoint is
+absent or live with a matching cold descriptor. The complete pending-owner
+census must exclude edits to those endpoints. The writer rechecks paired
+absence or the selected Vertex header and payload identity, causal floors,
+and selected incidence. New Sources and any new implicit Vertices select
+with Origin and Relay; live Vertex values and deadlines are not rewritten.
+A definite refusal leaves the Reset's Original unchanged, and either
+operation can select first. Selected buckets, omitted live descriptors,
+and elapsed endpoints do not qualify for this route.
 The peer's separate retention clock write still precedes the Add stage.
 
 For Edge Put on a certified cut, Core decides each slot in request order and
