@@ -758,6 +758,14 @@ func (s *Executor) newLocalMutationLocked(op *pb.MutationOp, ts hlc.Timestamp) *
 	}
 }
 
+func (s *Executor) newLocalDeleteMutationLocked(op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time) *pb.Mutation {
+	mutation := s.newLocalMutationLocked(op, ts)
+	if !expiration.IsZero() {
+		mutation.TombstoneExpiration = timestamppb.New(expiration)
+	}
+	return mutation
+}
+
 // appendPreparedLocalMutationLocked never reapplies graph effects. Its owned
 // effect envelope is reused verbatim after a graph-first WAL failure.
 func (s *Executor) appendPreparedLocalMutationLocked(effect mutationlog.MutationOp) error {
@@ -1086,10 +1094,7 @@ func (s *Executor) preflightLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Tim
 }
 
 func (s *Executor) preflightLocalDeleteLocked(op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, exactVertex bool) (*pendingVertexPutCut, error) {
-	mutation := s.newLocalMutationLocked(op, ts)
-	if !expiration.IsZero() {
-		mutation.TombstoneExpiration = timestamppb.New(expiration)
-	}
+	mutation := s.newLocalDeleteMutationLocked(op, ts, expiration)
 	var cut *pendingVertexPutCut
 	var err error
 	if exactVertex {

@@ -832,10 +832,7 @@ func (s *Executor) publishLocalGraphDeleteLocked(op *pb.MutationOp, ts hlc.Times
 }
 
 func (s *Executor) newLocalGraphDeleteEffectLocked(op *pb.MutationOp, ts hlc.Timestamp, expiration time.Time, acceptedIndexes []int) (*graphDeleteEffectEnvelope, error) {
-	mutation := s.newLocalMutationLocked(op, ts)
-	if !expiration.IsZero() {
-		mutation.TombstoneExpiration = timestamppb.New(expiration)
-	}
+	mutation := s.newLocalDeleteMutationLocked(op, ts, expiration)
 	effect, err := newGraphDeleteEffectEnvelope(mutation, acceptedIndexes)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("local Delete publication evidence: %w", err))

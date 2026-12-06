@@ -328,7 +328,7 @@ func testOwnedStoredPrefixDeleteIncludesOmittedVictims(t *testing.T, finite bool
 					want string
 				}{{elapsedBefore.Expiration.Add(-time.Nanosecond), elapsed}, {elapsedBefore.Expiration, firstLive}} {
 					graph.mu.Lock()
-					plan, err := graph.storedPrefixDeleteVictimsOnCutLocked(ctx, old, "target:", 1, nil, sample.at, nil)
+					plan, err := graph.storedPrefixDeleteVictimsOnCutLocked(ctx, old, "target:", 1, nil, sample.at, nil, nil)
 					graph.mu.Unlock()
 					if err != nil || !slices.Equal(plan.keys, []string{sample.want}) {
 						t.Fatalf("oldest cutoff at %v = %q/%v, want %q", sample.at, plan.keys, err, sample.want)
@@ -507,26 +507,30 @@ func TestStagedGraphOnlyVertexPrefixDeletePublication(t *testing.T) {
 				t.Fatalf("preflight called for unaccepted victims %q", got)
 				return nil
 			}
-			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 0, floor.HLC, floor.Expiration, unexpected); err == nil || stage != nil || len(victims) != 0 {
+			noAdmission := func(key string) error {
+				t.Fatalf("admission called for unaccepted key %q", key)
+				return nil
+			}
+			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 0, floor.HLC, floor.Expiration, noAdmission, unexpected); err == nil || stage != nil || len(victims) != 0 {
 				stage.Abort()
 				t.Fatalf("zero limit admitted %q, %v", victims, err)
 			}
-			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "missing:", 1, floor.HLC, floor.Expiration, unexpected); err != nil || stage != nil || len(victims) != 0 {
+			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "missing:", 1, floor.HLC, floor.Expiration, noAdmission, unexpected); err != nil || stage != nil || len(victims) != 0 {
 				stage.Abort()
 				t.Fatalf("empty prefix selection = %q, %v", victims, err)
 			}
 			if causal {
-				if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, floor.Expiration, unexpected); err == nil || stage != nil || len(victims) != 0 {
+				if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, floor.Expiration, noAdmission, unexpected); err == nil || stage != nil || len(victims) != 0 {
 					stage.Abort()
 					t.Fatalf("missing causal stamp admitted %q, %v", victims, err)
 				}
-				if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{Logical: 1}, floor.Expiration, unexpected); err != nil || stage != nil || len(victims) != 0 {
+				if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{Logical: 1}, floor.Expiration, noAdmission, unexpected); err != nil || stage != nil || len(victims) != 0 {
 					stage.Abort()
 					t.Fatalf("superseded candidate selected %q, %v", victims, err)
 				}
 			}
 			refused := errors.New("prefix authorization refused")
-			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, func(got []string) error {
+			if victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, nil, func(got []string) error {
 				_ = preflight(got)
 				return refused
 			}); !errors.Is(err, refused) || stage != nil || len(victims) != 0 {
@@ -545,7 +549,7 @@ func TestStagedGraphOnlyVertexPrefixDeletePublication(t *testing.T) {
 			}
 			begin := func() *VertexDeleteTransaction[string, string] {
 				t.Helper()
-				victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, preflight)
+				victims, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, floor.HLC, floor.Expiration, nil, preflight)
 				if err != nil || stage == nil || !slices.Equal(victims, keys.Vertices) || !slices.Equal(stage.Result(), DeleteOutcomes{{Accepted: true, Existed: true}}) {
 					stage.Abort()
 					t.Fatalf("staged selection = %q, %v", victims, err)
@@ -583,7 +587,7 @@ func TestStagedVertexPrefixOverPendingKeepsOriginalAbsence(t *testing.T) {
 			return nil
 		}
 	}
-	victims, original, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, time.Time{}, check(f.key))
+	victims, original, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, time.Time{}, nil, check(f.key))
 	if err != nil || original == nil || !slices.Equal(victims, []string{f.key}) {
 		original.Abort()
 		t.Fatalf("original staged prefix = %q, %v", victims, err)
@@ -606,11 +610,12 @@ func TestStagedVertexPrefixOverPendingKeepsOriginalAbsence(t *testing.T) {
 	if masked, err := f.graph.StoredEdgePrefixEndpointAbsent(ctx, f.old, f.key); err != nil || !masked {
 		t.Fatalf("earlier selected endpoint was not masked on its pinned cut: %t, %v", masked, err)
 	}
-	if _, stage, err := f.graph.BeginStoredVertexPrefixDelete(ctx, "", 1, hlc.Timestamp{}, time.Time{}, check(f.key)); !errors.Is(err, ErrStoredVertexAbsencePending) || stage != nil {
+	if _, stage, err := f.graph.BeginStoredVertexPrefixDelete(ctx, "", 1, hlc.Timestamp{}, time.Time{}, nil, check(f.key)); !errors.Is(err, ErrStoredVertexAbsencePending) || stage != nil {
 		stage.Abort()
 		t.Fatalf("strict prefix allowed an unresolved prior owner: %v", err)
 	}
-	selected, next, err := f.graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, "", 1, hlc.Timestamp{}, time.Time{}, check(f.other), true)
+	admit := func(key string) error { return check(f.other)([]string{key}) }
+	selected, next, err := f.graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, "", 1, hlc.Timestamp{}, time.Time{}, admit, check(f.other), true)
 	if err != nil || next == nil || !slices.Equal(selected, []string{f.other}) {
 		next.Abort()
 		t.Fatalf("allowed bounded prefix over pending = %q, %v", selected, err)
@@ -676,7 +681,7 @@ func TestStagedStoredVertexPrefixDeleteUsesExactMixedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	selected := []string{a, zeroSuffix}
-	keys, stage, err := graph.BeginStoredVertexPrefixDelete(WithQueryView(ctx, view), "p:", 2, hlc.Timestamp{}, time.Time{}, func(keys []string) error {
+	keys, stage, err := graph.BeginStoredVertexPrefixDelete(WithQueryView(ctx, view), "p:", 2, hlc.Timestamp{}, time.Time{}, nil, func(keys []string) error {
 		if !slices.Equal(keys, selected) {
 			t.Fatalf("scoped ordered prefix = %q, want %q", keys, selected)
 		}
@@ -723,7 +728,7 @@ func TestStagedStoredVertexPrefixDeleteUsesExactMixedKeys(t *testing.T) {
 func TestStagedGraphOnlyVertexPrefixRejectsChangedPayload(t *testing.T) {
 	f := newGraphOnlyVertexFixture(t)
 	ctx := t.Context()
-	keys, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, time.Time{}, func([]string) error { return nil })
+	keys, stage, err := f.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "target:", 1, hlc.Timestamp{}, time.Time{}, nil, func([]string) error { return nil })
 	if err != nil || stage == nil || !slices.Equal(keys, []string{f.key}) {
 		stage.Abort()
 		t.Fatalf("staged prefix = %q, %v", keys, err)

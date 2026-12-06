@@ -157,6 +157,23 @@ and Tarp buffers have separate lifetimes.
 | Native Snapshot and Backup | The [Snapshot tail manager](../server/internal/dataruntime/snapshot_tail.go) caps active tails, observed origins and queued plus borrowed entries and bytes. [Logical Backup](../server/internal/dataruntime/backup.go) has a pinned streaming path. [Physical Backup](../server/backup/graph_store.go) and [Receipt baseline archives](../server/backup/whole_state_archive.go) are distinct. | Each workflow owns network/IO wait, pin, spool and retained-read lifetime through its completion/cancellation path. Trace full Receipt and origin materialization through supported capture and restore. Keep active and candidate generations and old-reader debt in the same aggregate accounting. |
 | Security control state | [Security materialization](../server/internal/security/control_materialization.go) owns the verified local application of control state. Current policy images, lineage, outcome evidence, consensus and custody include durable inputs and simultaneously live candidates. | Account for current limits, trusted-time and capability lifetime and recovery peaks. The separate persistence design owns any change to authoritative state, trusted retirement or custody. |
 
+**Native staged Vertex prefix Delete.** The [publisher](../server/internal/dataruntime/prefix.go)
+checks the growing exact Delete against the certified Subscribe send limit
+and the fixed 32 MiB relay-record envelope, including the accepted-index
+sidecar. The [GraphCache selector](../core/graphcache/storage_prefix.go)
+does this after scope, liveness, applied-absence and causal filtering, before
+keeping each victim and its per-key evidence. The count cap still applies to
+live candidates before causal filtering. Discovery uses one current encoded
+key, fixed metadata and one row's reconstruction and decode scratch under the
+existing Graph record envelope, in addition to the retained selection and
+range bounds. An encoded identity of length `K` takes at most `12 + 2K` bytes
+in the ordered tuple. The serving identity codec retains the decoded string,
+not that tuple or its unescape scratch. The scan iterator unwinds before
+compact preimage verification and staging. One mutation publisher holds the
+selection per runtime. Capacity refusal leaves without staging a writer or
+taking Original custody. This bounds retained victim identities, not total
+scan work, writer or Tarp buffers, request-owned bounds, old pins, or RSS.
+
 The application LRU can share typed eviction, cost accounting and metrics. Each consumer owns its key's store and revision provenance, its observation-time validity and authorization checks, plus any pending load reservations. Compare reuse of decoded values, ordered adjacency pages, exact folds and Receipt results under comparable total budgets. An eviction releases optional reuse; authoritative existence and accepted-operation repair remain defined by their owners.
 
 GraphStore admits one managed Snapshot generation at a time, including an abandoned candidate recovered after reopen. Its existing generation marker owns reclamation in bounded row-deletion batches. A retry can advance one batch before deferring admission. The selected Graph, replay scratch, foreground repair and pinned retired generations follow their own lifetimes. The managed Snapshot limit counts indexed candidates. Physical file size and time to reuse depend on Tarp reclamation, compaction and the release of reader pins.

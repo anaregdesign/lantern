@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -15,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
@@ -294,6 +297,7 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 			(!overPending || s.hasCertifiedGraphOnlyVertexOwner(graph)),
 	}
 	defer publication.leave()
+	admit := s.storedVertexPrefixDeleteAdmission(ts, expiration)
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {
 		op = vertexPrefixDeleteOp(keys)
@@ -307,11 +311,11 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 		if err := publication.enterOrigin(ctx); err != nil {
 			return 0, err
 		}
-		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, admit, preflight)
 	case overPending:
-		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, preflight, exactIncidence)
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, admit, preflight, exactIncidence)
 	default:
-		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, admit, preflight)
 	}
 	if err != nil {
 		return 0, prefixDeleteError(err)
@@ -337,6 +341,32 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 		return 0, err
 	}
 	return len(keys), nil
+}
+
+// Each selected key is one repeated string and one accepted index. Size the
+// exact Delete before retaining the key, including the growing length prefixes.
+// The complete mutation still goes through ordinary publication preflight.
+func (s *Executor) storedVertexPrefixDeleteAdmission(ts hlc.Timestamp, expiration time.Time) func(string) error {
+	mutationHeader := proto.Size(s.newLocalDeleteMutationLocked(nil, ts, expiration))
+	limit := 0
+	if s.frames != nil {
+		limit = s.frames.maxBytes
+	}
+	var keysBytes, count int
+	return func(key string) error {
+		requestBytes := keysBytes + protowire.SizeTag(1) + protowire.SizeBytes(len(key)) // DeleteVerticesRequest.keys
+		opBytes := protowire.SizeTag(4) + protowire.SizeBytes(requestBytes)              // MutationOp.delete_vertices
+		mutationBytes := mutationHeader + protowire.SizeTag(4) + protowire.SizeBytes(opBytes)
+		if _, err := graphEffectBodySize("Delete", walwire.GraphHeaderSize+mutationBytes, graphDeleteEffectWALHeaderSize, graphEffectIndexBytes, count+1); err != nil {
+			return publicationShapeError("Delete", err)
+		}
+		frameBytes := protowire.SizeTag(1) + protowire.SizeBytes(mutationBytes)
+		if err := checkReplicationFrameSize(frameBytes, limit); err != nil {
+			return publicationShapeError("Delete", s.replicationFrameCapacityError(err))
+		}
+		keysBytes, count = requestBytes, count+1
+		return nil
+	}
 }
 
 func vertexPrefixDeleteOp(keys []string) *pb.MutationOp {
