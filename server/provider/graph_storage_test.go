@@ -1,7 +1,12 @@
 package provider
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,11 +21,13 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/service"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -225,6 +232,146 @@ func TestGraphStoreReopensNodeAndNamespacedValues(t *testing.T) {
 	}
 	if pinned, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || pinned != before {
 		t.Fatalf("later Edge Put changed the old pinned D3 = %+v/%v", pinned, err)
+	}
+}
+
+func TestGraphStoreGraphOnlyBackfillsWideIncomingEdgeOnReopen(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "graph")
+	config, err := NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=true", "LANTERN_DATA_DIR=" + dir,
+		"LANTERN_MAX_KEY_LEN=1048576", "LANTERN_SEARCH_ENABLED=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() (*dataruntime.ServingRuntime, func()) {
+		t.Helper()
+		rt, closeRuntime, err := NewServingRuntime(config.Receipts, config.Cache, config.Search,
+			config.MutationLog, config.Replication, config.Backup, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeRuntime)
+		return rt, closeRuntime
+	}
+	wire := func(rt *dataruntime.ServingRuntime) (graphv1connect.LanternServiceClient, func()) {
+		t.Helper()
+		primary := rt.Executor()
+		if _, err := NewRuntimeCertified(rt, primary, rt.Replication(), config.Net); err != nil {
+			t.Fatal(err)
+		}
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		options := authenticatedHandlerOptions(config.Net, NewValidationInterceptor(config.Validation), nil, nil, nil, nil, nil, logger)
+		handler := newPublicDataAdmission(config.Net.MaxRecvMsgBytes).handler(service.NewLanternServiceConnectHandler(primary), options...)
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		return graphv1connect.NewLanternServiceClient(server.Client(), server.URL), server.Close
+	}
+	rt, closeRuntime := open()
+	client, closeWire := wire(rt)
+	const head = "head"
+	wide := strings.Repeat("b", 1<<20)
+	if _, err := client.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{Edge: &pb.Edge{Tail: wide + "b", Head: head, Weight: 7}})); connect.CodeOf(err) != connect.CodeInvalidArgument ||
+		!strings.Contains(err.Error(), "length 1048577 exceeds max 1048576") {
+		t.Fatalf("configured endpoint limit not enforced: %v", err)
+	}
+	tails := []string{"z", wide, "a"}
+	vertices := []*pb.Vertex{{Key: head}}
+	var edges []*pb.Edge
+	for _, tail := range tails {
+		vertices = append(vertices, &pb.Vertex{Key: tail})
+		edges = append(edges, &pb.Edge{Tail: tail, Head: head, Weight: 7})
+	}
+	if _, err := client.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: vertices})); err != nil {
+		t.Fatal(err)
+	}
+	put, err := client.PutEdges(ctx, connect.NewRequest(&pb.PutEdgesRequest{Edges: edges}))
+	if err != nil || len(put.Msg.GetOutcomes()) != len(edges) {
+		t.Fatalf("public Edge writes were not admitted: %v/%v", put, err)
+	}
+	for i, result := range put.Msg.GetOutcomes() {
+		if result != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("Edge %d outcome = %v", i, result)
+		}
+	}
+	var gen, revision uint64
+	if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		gen, revision = view.Generation, view.Revision
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	closeWire()
+	closeRuntime()
+	if revision == 0 {
+		t.Fatal("fixture is not an existing application cut")
+	}
+
+	// Model a pre-IN cut by dropping only the derived family from the closed
+	// fixture; preserve the manifest and all rows produced by the public Put.
+	const incomingFamily = 10
+	prefix := append(binary.BigEndian.AppendUint64([]byte{'G'}, gen), incomingFamily)
+	options, err := config.Cache.TarpBudgets.GraphOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := tarp.OpenExisting(ctx, dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	var remove tarp.WriteBatch
+	var want [][]byte
+	for key, err := range raw.KeysPrefix(ctx, prefix) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, key)
+		remove.Delete(key)
+	}
+	if len(want) != 4 || !bytes.Equal(want[0], prefix) || len(want[2]) <= 1<<20 {
+		t.Fatal("public writes did not persist the marker and a wide projected key between the narrow keys")
+	}
+	t.Logf("admitted %d-byte logical endpoint, retained %d-byte encoded IN key", len(wide), len(want[2]))
+	if err := raw.Apply(&remove); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range raw.KeysPrefix(ctx, prefix) {
+		t.Fatalf("fixture IN family was not removed: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, _ := open()
+	if !reopened.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("reopen did not certify durable topology")
+	}
+	if err := reopened.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		stats, err := view.Rows().VerifyTopology(ctx)
+		if err != nil || stats.Edges != uint64(len(edges)) || view.Generation != gen || view.Revision != revision {
+			t.Fatalf("reopen topology or cut = %+v/%v, %d/%d; want %d Edges, %d/%d",
+				stats, err, view.Generation, view.Revision, len(edges), gen, revision)
+		}
+		i := 0
+		for key, err := range view.Snapshot.KeysPrefix(ctx, prefix) {
+			if err != nil || i >= len(want) || !bytes.Equal(key, want[i]) {
+				t.Fatalf("rebuilt IN key at %d has wrong bytes/order: %v", i, err)
+			}
+			i++
+		}
+		if i != len(want) {
+			t.Fatalf("reopen rebuilt %d IN keys, want %d", i, len(want))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, _ = wire(reopened)
+	got, err := client.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: wide, Head: head}))
+	if err != nil || got.Msg.GetEdge().GetTail() != wide || got.Msg.GetEdge().GetHead() != head || got.Msg.GetEdge().GetWeight() != 7 {
+		t.Fatalf("public wide Edge was not retained across reopen: %v", err)
 	}
 }
 

@@ -27,6 +27,24 @@ Finite native mutation Subscribe routes share wire and decoded-work owners acros
 
 Expiry and compaction use the physical store, with [expiry discovery and writer-side revalidation](../core/graphstore/expiry.go) on separate cuts. During Full reopen, every selected page with effective expiry stores its cutoff at the same application revision. If the process stops between pages and the wall moves backward, the next startup reuses the cutoff on that same selected revision before examining Graph state. A subsequent application revision invalidates the cutoff. Recovery may use disk-backed, rewindable staging. The [bounded row sorter](../core/graphstore/internal/rowrun/sorter.go) caps one in-memory run by count and bytes, with progress for a valid large row. The optional mixed mutation scratch limit covers overlapping sorted runs on the selected writer preimage. Tarp's private input spool and replacement DATA have separate physical lifetimes. Use the selected physical generation and a verified cut as the common authority through cleanup.
 
+**Startup incoming Edge backfill.** A namespaced GraphOnly or Receipt startup
+with a nonzero revision and no IN completion marker
+[builds the projection](../core/graphstore/incoming_index.go) under `DB.mu`
+on one pinned primary-key range. Tarp returns one owned raw key at a time,
+without reading Edge DATA. The decoded endpoint strings (including unescape
+scratch) and the reversed key encoding are separate from that raw key and
+from the key copy owned by `WriteBatch`. An ordinary batch may coexist with
+the next key and its encoding while testing the 512-entry/1 MiB page targets
+(charged row bytes include 48 bytes of record framing). The writer applies
+that batch before copying a row that does not fit. A legal row over the byte
+target is applied alone and its arena dropped before advancing the scan.
+Ordinary pages reuse their arena; the fixed 10-byte marker can join the last
+ordinary batch, but not a wide singleton. Only the completed projection earns
+the marker. An interruption can leave derived rows to retry on the same
+generation and revision. An independent old pin keeps its original cut.
+These are application backing lifetimes, not bounds on Tarp's scan or Apply
+internals, B+tree and value caches, pinned DATA files, reclaimed space, or RSS.
+
 `LANTERN_STORAGE_VOLUME_BUDGET_BYTES` gives the serving workflow one optional limit per actual filesystem. Cooperating owners reserve before writing GraphOnly and Receipt Snapshot receive spools and the encoded native Graph Backup image. Fresh prepared Graph and Receipt publication also reserves GraphStore sort runs, Tarp staged input and candidate DATA. When a native writer rotates its independent Origin image for a new local or peer operation, it charges the extra image until the prior file is cleaned up. A fresh operation that can proceed while another Original awaits repair uses the same admission. Fresh native Snapshot selection uses the same volume owner when it builds an independent replacement image. Startup and accepted Original repair, including a Snapshot proved to supersede an accepted Add, use the separate Origin recovery accounting. A definite capacity refusal leaves the selected cut and any previously accepted Original intact. If staged DATA publication or cleanup remains unresolved, the owner retains the charge across Close until Tarp recovers and GraphStore verifies the same actual directory and NodeID. Normal serving reopens made with the same configuration share this process-local owner. The `lantern_tarp_graph_scratch_volume_accounted_bytes` and `lantern_tarp_graph_scratch_volume_refusals_total` metrics cover these reservations. Retained database and index growth, archives and the capacity needed to repair an already accepted Original still require their own admission and recovery evidence.
 
 A Snapshot with the same authenticated Origin count and root can reuse the certified independent image if the selected prior cut still matches at publication. The owner retains the image and its existing bounded delta through the selector and old-reader pins. A different frontier follows the independent image build path.
