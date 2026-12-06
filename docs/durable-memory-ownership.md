@@ -400,6 +400,22 @@ publication or recovery.
 
 Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
 
+**Startup Source-order backfill.** When Full reopen finds no completion
+marker, [the build and its verification](../core/graphstore/source_order_build.go)
+derive scoped order keys from validated primary bytes. For a primary key
+with length `P`, charge its owned capacity, the fixed 46 B Source value,
+one `P + 28` B order key, and the copied batch arena capacity at Apply.
+An ordinary arena can overlap its replacement during growth. A legal wide
+order row applies alone and drops its arena before the next Source read.
+The native GraphOnly probe held a 1,048,643 B primary, a 1,048,671 B order
+key and a 1,056,768 B arena at the first Apply. The old walk decoded
+1,048,594 B of endpoint strings and grew the order key to 1,318,912 B
+capacity. The new path avoids the decoded copies and buffer growth.
+The marker follows all writes and exact verification, without advancing
+the application revision.
+Independent pins, Tarp internals, GC retention, and later recovery
+verification have separate lifetimes.
+
 Native Graph Backup, restore and Snapshot image reads match each Vertex
 attachment to its ordered header and admit its exact indexed width before
 reading DATA. Complete Vertex pair scans use the same width proof, including
