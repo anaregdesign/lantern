@@ -336,8 +336,8 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			bucket.identities[id] = struct{}{}
 		}
 	}
-	captureEndpointOnly := ownsCut && s.canWriteDormantEndpoints && !c.storage.receiptVertexHeaders &&
-		c.releasesFiniteConnectedVerticesLocked()
+	captureEndpointOnly := ownsCut && s.canWriteDormantEndpoints && c.releasesFiniteConnectedVerticesLocked() &&
+		(!c.storage.receiptVertexHeaders || s.canComposeDormantEndpoints)
 	if captureEndpointOnly && len(buckets) > 1 {
 		// New headers need their own incidence and endpoint-promotion proof.
 		captureEndpointOnly = s.canComposeDormantEndpoints &&
@@ -534,7 +534,9 @@ func (c *GraphCache[S, T]) captureBornExpiredAppendEndpoints(ctx context.Context
 	checked := false
 	for _, key := range endpoints {
 		before := preimages[key]
-		if live[key] || before.omittedBefore != nil {
+		// A Receipt live-Source bucket may have checked this endpoint first
+		// without binding its header to the Vertex writer.
+		if live[key] || before.omittedBefore != nil && (!c.storage.receiptVertexHeaders || before.omittedBefore.receiptHeader != nil) {
 			continue
 		}
 		prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, key, before.meta, true)
@@ -543,6 +545,12 @@ func (c *GraphCache[S, T]) captureBornExpiredAppendEndpoints(ctx context.Context
 		}
 		if prior.connected == nil {
 			return false, ErrStoredVertexPutPreimage
+		}
+		if c.storage.receiptVertexHeaders {
+			if before.receiptHeader == nil {
+				return false, ErrStoredVertexPutPreimage
+			}
+			prior.receiptHeader = before.receiptHeader
 		}
 		before.omittedBefore = &prior
 		preimages[key] = before
@@ -794,6 +802,18 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
 		}
 		before := s.storedAppend.endpointPreimages[key]
 		if before.receiptHeader != nil {
+			if prior := before.omittedBefore; prior != nil && prior.receiptHeader != nil {
+				// The Vertex stage already matched this exact header, floors and
+				// degree on the same writer cut. Check the actual attachment, too.
+				_, found, err := rows.GetVertexBytesWithReadCharge(ctx, snap, gen, key, nil)
+				if err != nil {
+					return errors.Join(ErrStoredVertexWriterPreimage, err)
+				}
+				if !found {
+					return errors.Join(ErrStoredVertexWriterPreimage, graphstore.ErrInvalidRow)
+				}
+				continue
+			}
 			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
 				return s.cache.storage.fence(err)
 			}

@@ -1866,12 +1866,20 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 }
 
 func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
-	t.Run("one bucket", func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, false, false) })
-	t.Run("endpoint only first", func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, true, false) })
-	t.Run("live append first", func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, true, true) })
+	for _, tc := range []struct {
+		name                       string
+		shared, liveFirst, receipt bool
+	}{
+		{name: "one bucket"},
+		{name: "endpoint only first", shared: true},
+		{name: "live append first", shared: true, liveFirst: true},
+		{name: "Receipt attachment only drift after live append", shared: true, liveFirst: true, receipt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkStoredBornExpiredAppendPayloadDrift(t, tc.shared, tc.liveFirst, tc.receipt) })
+	}
 }
 
-func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst bool) {
+func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst, receipt bool) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -1891,9 +1899,11 @@ func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst bo
 	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
-	}); err != nil {
+	restore := graph.RestoreGraphOnlyStorageWithConnectedOmission
+	if receipt {
+		restore = graph.RestoreReceiptStorageWithConnectedOmission
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return restore(ctx, rows, view) }); err != nil {
 		t.Fatal(err)
 	}
 	if err := graph.CompleteStorageRecovery(ctx); err != nil {
@@ -1917,11 +1927,13 @@ func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst bo
 		if liveFirst {
 			items[0], items[1] = items[1], items[0]
 		}
-		if tx, err := graph.TryStoredEdgeAppendBesidePending(ctx, items, stamp, nil); err != nil || tx != nil {
-			if tx != nil {
-				tx.Abort()
+		if !receipt {
+			if tx, err := graph.TryStoredEdgeAppendBesidePending(ctx, items, stamp, nil); err != nil || tx != nil {
+				if tx != nil {
+					tx.Abort()
+				}
+				t.Fatalf("scoped cut borrowed clean batch admission: %v/%v", tx, err)
 			}
-			t.Fatalf("scoped cut borrowed clean batch admission: %v/%v", tx, err)
 		}
 	} else {
 		withNewHeader := []EdgeItem[string]{item, {Tail: "c", Head: "d", ContribID: ContribID{2}, Weight: 3}}
@@ -1937,18 +1949,57 @@ func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst bo
 		t.Fatalf("stage born-expired Source: %v/%v", tx, err)
 	}
 	defer tx.Abort()
+	checkWriter := func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+	}
+	readHeader := func() graphstore.VertexHeader {
+		t.Helper()
+		var result graphstore.VertexHeader
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			header, present, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, item.Tail)
+			if err != nil || !present {
+				t.Fatalf("selected endpoint header = %+v/%t/%v", header, present, err)
+			}
+			result = header
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	var header graphstore.VertexHeader
+	if receipt {
+		header = readHeader()
+		want := EdgeAddOutcomes{{Accepted: true, Effective: 5}, {Accepted: true, Effective: 1 << 24}}
+		if got := tx.Result(); !slices.Equal(got, want) {
+			t.Fatalf("mixed Receipt outcomes = %+v, want %+v", got, want)
+		}
+		withheld := errors.New("withhold validated Receipt batch")
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := checkWriter(gen, snap, w); err != nil {
+				return err
+			}
+			return withheld
+		}); !errors.Is(err, withheld) {
+			t.Fatalf("valid shared endpoint did not reach the end of the row writer: %v", err)
+		}
+	}
 	changed := before
 	changed.Value = "modified"
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if receipt {
+			return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 1, sameWidth: true}, gen, item.Tail, before)
+		}
 		return rows.PutVertex(w, gen, item.Tail, changed)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if receipt && readHeader() != header {
+		t.Fatal("attachment-only drift changed its header")
+	}
 	revision := db.CommittedRevision()
-	err = db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
-	})
-	if !errors.Is(err, ErrStoredVertexWriterPreimage) || db.CommittedRevision() != revision {
+	err = db.UpdateRows(ctx, checkWriter)
+	if !errors.Is(err, ErrStoredVertexWriterPreimage) || !errors.Is(err, graphstore.ErrInvalidRow) || db.CommittedRevision() != revision {
 		t.Fatalf("payload-only drift authorized endpoint replacement: %v", err)
 	}
 }

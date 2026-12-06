@@ -156,10 +156,15 @@ transaction; new headers and pending Originals do not qualify for this
 composition. The Vertex stage checks the predecessor's payload, deadline,
 HLC, floors and selected degree on one pin, once per shared endpoint, then
 rechecks them before writing. Only the payload identity is retained across
-those checks.
-A definite refusal leaves the peer delivery unapplied, not an applied
-Original for later repair. Full reopen can reclaim the elapsed endpoint
-while preserving its HLC in the Vertex barrier.
+those checks. The clean namespaced Receipt profile uses the same stage
+and carries the exact Vertex header, including the attachment digest and
+length, rather than loading the payload in the planner. Its writer rechecks
+the header, floors and degree, then verifies one raw attachment at a time
+against the header before writing any Graph rows; no predecessor payload
+is decoded or retained in the plan. A definite refusal leaves the peer
+delivery unapplied, not an applied Original for later repair. Only the
+separate Receipt clock may advance. Full reopen can reclaim the elapsed
+endpoint while preserving its HLC in the Vertex barrier.
 
 For a staged ordinary Add, cancellation before the WAL attempt releases the
 stage without selecting Graph, Origin or relay. It does not discard an
