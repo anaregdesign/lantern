@@ -230,20 +230,89 @@ at the first excess; it does not load adjacency DATA or retain the keys.
 | --- | --- |
 | Ordinary preparation and derived rows | Allow up to `3Q` for copying batch growth and `4P` for copied map keys. Drop the Source census map before folding the incoming transitions into grouped degrees; the D3 edits remain live. Allow `12R` for one active point/encoding proof, including the derived companion or the exact delete seek and its copies, or one adjacency direction, not their sum. |
 | Re-preparation and row runs | Drop the ordinary batch and maps before preparing again on the same `DB.mu` cut. The preceding GraphCache projection can hold `P` until the new proof replaces it. Each pending sorter holds at most 4 MiB or one record within `R`. The primary sorter can overlap with one derived sorter at a time. Allow `4R` for two paused run rows' byte and string backing, `2R` for the current degree key and emitted edit, and up to `7R` for one active merge, in addition to the `12R` sequential probe allowance. A nonspilled topology fold can retain `3P` of incoming and grouped degree keys instead of the derived sorter and paused rows. Once sealed, the coalesced attempt may hold `3Q` and a `10R` exact delete probe with the primary sorter and its current row, not merge scratch. Staging streams the edits without a second batch or whole-generation replacement. |
-| Selected handoff | The writer releases its arena, sort runs and preimage before returning. Under the expiry mutex and serving gates, installation consumes the exact retirement and releases only proved cold descriptors. An acknowledged C2 still participates in the physical degree delta but does not retire its logical bucket or release its endpoints again. D3 is acknowledged on the selected cut; this page does not refresh D4 minima. |
+| Selected handoff | The writer releases its arena, sort runs and preimage before returning. Under the expiry mutex and serving gates, installation consumes the exact retirement and releases only proved cold descriptors. An acknowledged C2 still participates in the physical degree delta but does not retire its logical bucket or release its endpoints again. A changed D3 witness uses the bounded selected D4 minimum read described below; the page does not edit D4. |
 
 The first two phases each account for at most `30R` of width-dependent
 backing. Allow `32R + 1 MiB` including fixed rows, descriptor slots and
 allocation rounding. This is a static allowance, not a new admission
 setting. Take the maximum with other work serialized
 under `DB.mu` only. Add the waiting plan (`P`) or the selected plan and
-handoff (`2P` plus fixed descriptors) where either can coexist with a
-different GraphStore writer. Certain refusal leaves the page cursor and
-frozen cutoff unchanged. Discovery read scratch, other pins and inherited
-cursors, independent Edge D4 expiry, structural Source retirement, Tarp
-internals, restart capacity and heap/RSS peaks have separate owners.
+handoff (`2P`, fixed descriptors and up to `4R` for the minimum read)
+where either can coexist with a different GraphStore writer. Certain refusal
+leaves the page cursor and frozen cutoff unchanged. Discovery read scratch,
+other pins and inherited cursors, independent Edge D4 expiry, structural
+Source retirement, Tarp internals, restart capacity and heap/RSS peaks have
+separate owners.
 
-For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in separate pages. Each page has its own allowance of up to 128 ordered pairs or primary keys and 1 MiB of their encoded bytes, with progress for one valid wide item. It checks for a continuation without reconstructing the next key. The synchronous one-bucket shortcut still limits the fold to what its writer can check with primary coverage. Between turns the paged proof retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change.
+**Online structural Edge Source retirement workspace.** In certified
+namespaced GraphOnly and Receipt serving, the [structural sweep](../core/graphcache/storage_gc.go)
+owns at most one candidate under `onlineExpiryMu`. It closes the discovery
+pin before entering the serving maintenance gate and `DB.mu`. Between turns
+it keeps only scan/rotation positions and one [paged proof](../core/graphstore/source_retirement.go):
+the same nominated Edge identity, fixed selection fields, fold, counts and
+last suffix. The proof owns no pin, encoded key range or Source vector.
+Smaller buckets continue while an oversized bucket rotates across sweeps.
+The saved cursor, working cursor and rollback copy each reference at most
+two endpoint pairs (last position and nomination); the tail counter and a
+current candidate can each retain another identity. Allow up to `8R` for
+that identity backing during a turn, or `2R` for a dormant structural
+cursor, with `R = 33 MiB`.
+
+For an Edge key of `E` bytes and scoped Source prefix of `K = E + 8`,
+the synchronous writer charges `3K + 149` bytes per pair for the order
+key, primary and fixed DATA read, and primary coverage. It admits at most
+128 pairs within 1 MiB or one legal wide pair, even if the bucket grew
+between discovery and the writer. The width/count gate refuses continuation
+before reconstructing another key. The fold reuses a primary key buffer and
+checks the exact primary's HLC. Only the writer accumulates `SourceEntry`
+slots, not encoded keys or value backing. After coverage, it emits one
+primary delete and one exact order delete for each entry. Their combined
+key payload is `p(2K + 78) <= 2R` for `p` admitted pairs. An incomplete
+writer proof emits no deletes. The dangling path also checks endpoint
+headers and attachment presence, not Vertex payloads.
+
+The large-bucket path has separate ordered and primary-coverage pages,
+each with the 128-item/1 MiB target and legal wide-first progress. On the
+writer cut it checks the generation, exact header and Source scope/revision,
+unchanged raw-edit epoch and, for a dangling candidate, endpoint liveness
+again. The new application sample must still be at or after the last elapsed
+deadline and strictly before the next live deadline. A stale proof or busy
+debt slot defers rather than rescanning the bucket in the writer. This path
+stages one scoped descriptor of `K` key bytes plus fixed DATA and a ledger
+update, instead of retaining the synchronous vector or writing per-Source
+deletes. The manifest locates the selected ledger even across a generation
+change.
+
+Both writers remove the Edge header and incoming member and maintain the
+exact D3, D4 witness and degree proof. The variable part beyond the Source
+edits is at most `4E` plus fixed framing: header and incoming deletes, one
+D3 key and at most two degree keys whose endpoint widths sum to the Edge
+tuple width. D4 is checked, not edited. The Source census checks removals
+but emits no replacement header. Including the fixed control rows and
+manifest, at most `2p + 12 <= 268` edits and at most `6R` plus fixed
+framing fit the pinned Tarp ordinary limits (65,535 inputs and a 256 MiB
+segment less its header). Thus this one-Edge writer cannot trigger the
+aggregate oversize fallback in the current serving configuration.
+
+| Phase | Live backing beyond the cursor and candidate identities |
+| --- | --- |
+| Discovery and writer proof | Allow `16R` for one scope/point proof, including encoded prefixes and both copied seek bounds, one admitted order or coverage key, a reusable canonical key and the active read/encode copies. During synchronous discovery add up to `10R` for the suspended Edge header range, its key and decoder. Writer coverage follows the ordered fold rather than nesting both. Exact floor/incoming/degree reads and the admitted OUT/IN count checks reuse the writer proof allowance sequentially. |
+| Ordinary writer | In addition to that `16R`, allow `5R` for the retained census, D3 and topology key backing. The Source census drops its map before the grouped degree fold. With framed input width `Q`, the copying batch can retain up to `2.25Q` during arena growth, including the old backing. The Source slots or the one descriptor/digest add fixed metadata, never a second collection of Source keys. |
+| Shared row-run fallback | The generic writer drops the ordinary arena and maps before re-preparing on the same pin; the paged proof's writer-time sample is reused. The primary and one derived sorter can each retain up to 4 MiB pending or one wide edit within `R`. Two paused rows can add `4R`, the active output and degree keys `2R`, and one merge `7R`, in addition to the sequential proof above. The sealed coalesced attempt can instead hold `2.25Q` plus one exact delete probe (within `10R`) and its current run row. Staging streams the rows without a second batch. None of these generic fallback phases, including whole-generation replacement, is needed for the fixed serving shape above. This is not a volume lease for staged or restart I/O. |
+| Selected handoff | The writer releases its pin and edit backing first. Under the serving and Graph locks, the exact retirement and at most two release entries borrow the candidate's keys. An acknowledged C2 still changes physical incidence without repeating logical retirement. If D3 advances the witness, the selected read checks the Edge census and its committed D4 minimum, then tests the applied minimum under `edgeDeadlineMu`. The optional masked successor uses the same bounded read sequentially, not a second map or simultaneous iterator. Allow up to `4R` plus fixed rows for this selected read, as in the D4 ledger. |
+
+The ordinary phase takes at most `8R + 16R + 5R + 2.25Q` before fixed
+slack. Allow `44R + 1 MiB` for one active structural turn, including fixed
+rows, slots and rounding. This is a static allowance, not a quota.
+Take the maximum with other work **inside** `DB.mu` only. Discovery (including
+its suspended range), a waiting candidate, a retained cursor and the
+selected handoff can overlap another DB owner; add the live outside phase
+rather than charging those phases to the writer lock. On definite refusal
+the selected rows and debt are unchanged, and the sweep keeps its cutoff
+and resumes at the unselected candidate. Old pins keep their original
+Source/order rows under separate ownership, as does the preceding ordinary
+expiry cursor. This does not qualify detached reclaim, other writer
+profiles, Tarp internals, restart capacity, heap or RSS.
 
 Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. This is a scan limit, not the reclaim workspace allowance. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
 
