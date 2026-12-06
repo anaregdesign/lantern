@@ -1883,7 +1883,8 @@ func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
 		{name: "new Edge uses live finite head", second: newOnSharedHead, sharedHeadTTL: 2 * time.Minute},
 		{name: "Receipt new Edge first uses live finite head", second: newOnSharedHead, liveFirst: true, receipt: true, sharedHeadTTL: 2 * time.Minute},
 		{name: "new Source outlives finite head", second: newOnSharedHead, sharedHeadTTL: time.Second, declinesSharedHead: true},
-		{name: "shared finite head is elapsed", second: newOnSharedHead, sharedHeadTTL: -time.Second, declinesSharedHead: true},
+		{name: "new Edge revives elapsed head", second: newOnSharedHead, sharedHeadTTL: -time.Second},
+		{name: "Receipt new Edge first revives elapsed head", second: newOnSharedHead, liveFirst: true, receipt: true, sharedHeadTTL: -time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkStoredBornExpiredAppendPayloadDrift(t, tc.second, tc.liveFirst, tc.receipt, tc.sharedHeadTTL, tc.declinesSharedHead)

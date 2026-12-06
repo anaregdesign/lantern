@@ -157,9 +157,13 @@ unchanged, live omitted endpoint with certified selected incidence. For a
 finite shared endpoint, every new Source on the new header must expire no
 later than the endpoint. The stage retains one exact predecessor for that
 shared endpoint, leaves its Vertex row unchanged, and rechecks the original
-degree before the new incidence is selected. Absence and first-incidence
-proofs still use the same cut. Changing or elapsed shared endpoints and
-pending Originals do not qualify.
+degree before the new incidence is selected. A new header with a live
+implicit Source can also share an elapsed endpoint when the endpoint-only
+stage already proves its selected row and degree. The Vertex stage owns
+one replacement for that key in request order. The new incidence does not
+prove the old degree or require another promotion. Absence and first-incidence
+proofs still use the same cut. This composition does not admit a missing
+predecessor or borrow from a pending Original.
 The Vertex stage checks the predecessor's payload, deadline,
 HLC, floors and selected degree on one pin, once per shared endpoint, then
 rechecks them before writing. Only the payload identity is retained across
@@ -171,7 +175,8 @@ against the header before writing any Graph rows; no predecessor payload
 is decoded or retained in the plan. A definite refusal leaves the peer
 delivery unapplied, not an applied Original for later repair. Only the
 separate Receipt clock may advance. Full reopen can reclaim the elapsed
-endpoint while preserving its HLC in the Vertex barrier.
+endpoint while preserving its HLC in the Vertex barrier; a shared endpoint
+revived by a live Source keeps its new lifetime and the predecessor HLC.
 
 For a staged ordinary Add, cancellation before the WAL attempt releases the
 stage without selecting Graph, Origin or relay. It does not discard an

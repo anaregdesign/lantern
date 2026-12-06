@@ -342,26 +342,33 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	if captureEndpointOnly && len(buckets) > 1 {
 		captureEndpointOnly = s.canComposeDormantEndpoints
 		if captureEndpointOnly {
-			sharedEndpoints, captureEndpointOnly = storedAppendSharedUnchangedEndpoints(buckets, endpoints, endpointPreimages)
+			sharedEndpoints, captureEndpointOnly = storedAppendSharedEndpoints(buckets, endpoints, endpointPreimages)
+		}
+	}
+	writeDormantEndpoints := false
+	if captureEndpointOnly {
+		// Prove the elapsed rows before planning any new incidence that
+		// shares them. Request order still decides their final expiration.
+		for _, bucket := range buckets {
+			if bucket.writesRows() || !bucket.present || bucket.plan.before != nil || bucket.edgeOnly {
+				continue
+			}
+			checked, err := c.captureBornExpiredAppendEndpoints(ctx, view, bucket.plan.key, endpoints, endpointPreimages)
+			if errors.Is(err, ErrStoredVertexPutPreimage) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			writeDormantEndpoints = writeDormantEndpoints || checked
 		}
 	}
 	writeBuckets := buckets[:0]
 	var endpointPromotions map[S]storedEdgeEndpointBefore
 	var unprojectedEndpoints map[S]storedEdgeEndpointBefore
-	writeDormantEndpoints := false
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
 		if !bucket.writesRows() {
-			if captureEndpointOnly && bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
-				checked, err := c.captureBornExpiredAppendEndpoints(ctx, view, bucket.plan.key, endpoints, endpointPreimages)
-				if errors.Is(err, ErrStoredVertexPutPreimage) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				writeDormantEndpoints = writeDormantEndpoints || checked
-			}
 			continue
 		}
 		if key := bucket.plan.key; bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
@@ -406,7 +413,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					if endpointPreimages == nil {
 						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 					}
-					// A preceding endpoint-only bucket may already own the same physical row.
+					// The endpoint-only pass may already own the exact physical row.
 					preimage := before
 					if checked := endpointPreimages[endpoint].omittedBefore; checked != nil {
 						preimage.omittedBefore = checked
@@ -463,6 +470,14 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				}
 				settledTopology := c.usesSettledUnprojectedEdgeHeadersLocked()
 				if _, shared := sharedEndpoints[endpoint]; shared {
+					if !live {
+						if prior := before.omittedBefore; prior == nil || prior.connected == nil {
+							return nil
+						}
+						// The Vertex writer already owns the row and selected
+						// degree. The new header needs no second promotion.
+						continue
+					}
 					prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, endpoint, before.meta, before.present)
 					if errors.Is(err, ErrStoredVertexPutPreimage) {
 						return nil
@@ -537,9 +552,9 @@ func (b *storedEdgeAppendBucket[S]) writesRows() bool {
 	return len(b.sources) != 0 || b.pruneExpired || b.create
 }
 
-// An endpoint shared with a new header must already be live on the selected
-// cut. None of the new Sources may outlive a finite shared endpoint.
-func storedAppendSharedUnchangedEndpoints[S comparable](buckets []*storedEdgeAppendBucket[S], live map[S]bool,
+// A new header can share a live endpoint without changing it, or use an
+// elapsed row that the endpoint-only stage proves and replaces.
+func storedAppendSharedEndpoints[S comparable](buckets []*storedEdgeAppendBucket[S], live map[S]bool,
 	preimages map[S]storedEdgeEndpointBefore,
 ) (map[S]struct{}, bool) {
 	var endpointOnly map[S]bool
@@ -569,10 +584,10 @@ func storedAppendSharedUnchangedEndpoints[S comparable](buckets []*storedEdgeApp
 				continue
 			}
 			before := preimages[endpoint]
-			if !dormant || b.edgeOnly || len(b.sources) == 0 || !before.present || !live[endpoint] {
+			if !dormant || b.edgeOnly || len(b.sources) == 0 || !before.present {
 				return nil, false
 			}
-			if expiry := before.meta.Expiration; !expiry.IsZero() {
+			if expiry := before.meta.Expiration; live[endpoint] && !expiry.IsZero() {
 				for _, row := range b.sources {
 					if until := row.Source.Expiration; until.IsZero() || until.After(expiry) {
 						return nil, false
@@ -602,9 +617,7 @@ func (c *GraphCache[S, T]) captureBornExpiredAppendEndpoints(ctx context.Context
 	checked := false
 	for _, key := range endpoints {
 		before := preimages[key]
-		// A Receipt live-Source bucket may have checked this endpoint first
-		// without binding its header to the Vertex writer.
-		if live[key] || before.omittedBefore != nil && (!c.storage.receiptVertexHeaders || before.omittedBefore.receiptHeader != nil) {
+		if live[key] || before.omittedBefore != nil {
 			continue
 		}
 		prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, key, before.meta, true)
