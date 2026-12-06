@@ -548,6 +548,26 @@ cohort limit. The owner acquires its slot before decoding and releases it
 when the HTTP handler exits. The decoded request is limited to 1 KiB or the
 configured smaller read limit. The transport also bounds the unread body.
 
+The [signed caller](../server/replication/peer_transport.go) independently
+limits each unary response to `B = max(16 KiB, local certified mutation frame
+limit)` before protobuf decoding. The inline floor covers the 128-row
+diagnostic vector (at most 68 encoded bytes per row) plus status metadata.
+Older responders may ignore point scope and return a full vector within `B`;
+larger vectors require a point-capable peer or a sufficient local limit.
+Nonmatching legacy rows do not prove point absence. Unsigned/embedded callers
+retain their existing transport behavior.
+
+The response body allows at most `B+1` bytes through the workload read boundary,
+including Connect's oversize probe, and Connect limits the decompressed
+payload to `B`. Count the encoded and (for gzip) decompressed buffers
+separately, including growth slack. Even empty Origin rows require two
+bytes each, so the protobuf can allocate up to `floor(B/2)` row objects,
+not merely one. The decoded fields can coexist with both buffers during
+decode. This is a backing limit; Connect can still discard excess
+decompressed output from the already bounded compressed body. There is no
+new shared credit or change to the workload's cancellation or body-close
+checks. Count this workspace apart from mutation and Snapshot budgets.
+
 An ordinary peer mutation received ahead of its predecessor charges the
 encoded frame and a separate 32 MiB shared logical allowance for retained
 protobuf structure before cloning. Promotion to the frontier keeps that

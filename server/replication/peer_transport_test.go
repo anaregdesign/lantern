@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -115,6 +116,186 @@ func TestVerifiedPeerStatusCallersUseOwnedClientAndScope(t *testing.T) {
 	anti.tickPeer(ctx, server.URL)
 	if probes := peer.statusRequests(); len(probes) != len(want) {
 		t.Fatalf("retired peer was still probed: %v", probes)
+	}
+}
+
+func legacyPeerStatusRows(count int) []*pb.OriginState {
+	rows := make([]*pb.OriginState, 0, count)
+	for i := range count {
+		origin := binary.BigEndian.AppendUint64(make([]byte, 8), uint64(i+1))
+		rows = append(rows, &pb.OriginState{Origin: origin, LastSeq: 1, LastHlc: &pb.HLCTimestamp{
+			WallNs: 1_800_000_000_000_000_000, NodeId: origin,
+		}})
+	}
+	return rows
+}
+
+type peerStatusErrors struct {
+	nopAntiEntropyMetrics
+	reason string
+}
+
+func (m *peerStatusErrors) OnAntiEntropyError(_, reason string) { m.reason = reason }
+
+func TestVerifiedPeerStatusRejectsOversizeBeforeFollowup(t *testing.T) {
+	peer := &installerTestPeer{
+		namespaceFormat: keyspace.Version,
+		requiredFormat:  pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:      hlc.NodeID{0x46},
+		originSeq:       1,
+		extraOrigins:    legacyPeerStatusRows(400),
+	}
+	server, transport := startTailMetadataPeer(t, peer)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	installer := &scriptedSnapshotInstaller{required: peer.requiredFormat}
+	pump := NewPump(Config{PeerTransport: transport, NamespaceFormat: keyspace.Version, NodeID: hlc.NodeID{0x45}}, nil, installer)
+	metrics := &peerStatusErrors{}
+	anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version, Metrics: metrics}, fixedLocalState{}, nil, installer)
+	if err := pump.session(ctx, server.URL); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Errorf("Pump accepted oversized status: %v", err)
+	}
+	anti.tickPeer(ctx, server.URL)
+	if metrics.reason != "peerstatus_failed" {
+		t.Errorf("AntiEntropy did not refuse PeerStatus: %q", metrics.reason)
+	}
+	if subscriptions, snapshots := peer.requests(); len(subscriptions) != 0 || len(snapshots) != 0 {
+		t.Errorf("oversized status opened Subscribe/Snapshot: %d/%d", len(subscriptions), len(snapshots))
+	}
+}
+
+type peerStatusLag struct {
+	StaticSource
+	cleared bool
+}
+
+func (s *peerStatusLag) ObservePeer(string) PeerObservation {
+	return func(origin string, gap uint64, record func()) {
+		if origin != "" && gap == 0 {
+			s.cleared = true
+		}
+		record()
+	}
+}
+
+func TestVerifiedPeerStatusPreservesScopedAndLegacyReplies(t *testing.T) {
+	localID, peerID := hlc.NodeID{0x45}, hlc.NodeID{0x46}
+	duplicate := &pb.OriginState{Origin: localID[:], LastSeq: 1}
+	for _, tc := range []struct {
+		name      string
+		rows      []*pb.OriginState
+		duplicate bool
+		absent    bool
+	}{
+		{name: "legacy nonmatching vector", rows: legacyPeerStatusRows(400)},
+		{name: "point absence", absent: true},
+		{name: "duplicate local origin", rows: []*pb.OriginState{duplicate, duplicate}, duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &installerTestPeer{namespaceFormat: keyspace.Version, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				selfOrigin: peerID, extraOrigins: tc.rows}
+			server, signed := startTailMetadataPeer(t, peer)
+			transport, err := NewVerifiedPeerTransportWithMutationLimit(signed.client, signed.approvedOrigin, 32<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			installer := &scriptedSnapshotInstaller{required: peer.requiredFormat}
+			pump := NewPump(Config{PeerTransport: transport, NamespaceFormat: keyspace.Version, NodeID: localID},
+				&cursorTestState{cursor: map[string]uint64{}}, installer)
+			err = pump.session(ctx, server.URL)
+			subscriptions, snapshots := peer.requests()
+			if tc.duplicate {
+				if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "duplicate local-origin watermarks") || len(subscriptions) != 0 {
+					t.Fatalf("duplicate local Origin = %v; Subscribe=%d", err, len(subscriptions))
+				}
+			} else if err != nil || len(subscriptions) != 1 || len(snapshots) != 0 {
+				t.Fatalf("valid status did not continue with the same responder: %v; Subscribe/Snapshot=%d/%d", err, len(subscriptions), len(snapshots))
+			}
+			source := &peerStatusLag{}
+			anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version, Source: source}, fixedLocalState{}, nil, installer)
+			anti.tickPeer(ctx, server.URL)
+			if source.cleared != tc.absent {
+				t.Fatalf("AntiEntropy cleared lag = %t, want %t", source.cleared, tc.absent)
+			}
+		})
+	}
+}
+
+func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
+	const limit = 32 << 10
+	for _, tc := range []struct {
+		name     string
+		size     int
+		gzip     bool
+		keepOpen bool
+		cancel   bool
+		want     connect.Code
+	}{
+		{name: "exact limit reaches decoder", size: limit, want: connect.CodeInvalidArgument},
+		{name: "gzip checked before decode", size: limit + 1, gzip: true, want: connect.CodeResourceExhausted},
+		{name: "open oversized body is not drained", size: limit + 1, keepOpen: true, want: connect.CodeResourceExhausted},
+		{name: "cancellation closes response", size: 1, keepOpen: true, cancel: true, want: connect.CodeCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Repeat([]byte{0x80}, tc.size)
+			if tc.gzip {
+				var encoded bytes.Buffer
+				z := gzip.NewWriter(&encoded)
+				if _, err := z.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				if err := z.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data = encoded.Bytes()
+			}
+			sent, closed := make(chan struct{}), make(chan struct{})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				defer close(closed)
+				w.Header().Set("Content-Type", "application/proto")
+				if tc.gzip {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				_, _ = w.Write(data)
+				w.(http.Flusher).Flush()
+				close(sent)
+				if tc.keepOpen {
+					<-req.Context().Done()
+				}
+			}))
+			t.Cleanup(server.Close)
+			transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(addr string) bool { return addr == server.URL }, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline, stop := context.WithTimeout(t.Context(), 2*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancel(deadline)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, _, err := transport.peerStatus(ctx, server.URL, nil, keyspace.Version, peerStatusScope{responderOnly: true})
+				result <- err
+			}()
+			if tc.cancel {
+				select {
+				case <-sent:
+					cancel()
+				case <-deadline.Done():
+					t.Fatal("response did not start")
+				}
+			}
+			if err := <-result; connect.CodeOf(err) != tc.want {
+				t.Fatalf("PeerStatus = %v, want %v", err, tc.want)
+			}
+			select {
+			case <-closed:
+			case <-deadline.Done():
+				t.Fatal("PeerStatus did not release response")
+			}
+		})
 	}
 }
 

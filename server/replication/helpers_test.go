@@ -202,6 +202,7 @@ type installerTestPeer struct {
 	graphv1connect.UnimplementedLanternReplicationServiceHandler
 
 	mu                    sync.Mutex
+	namespaceFormat       string
 	requiredFormat        pb.SnapshotFormat
 	header                *pb.SnapshotHeader
 	frames                []*pb.SnapshotResponse
@@ -231,6 +232,7 @@ func (p *installerTestPeer) PeerStatus(
 	p.peerStatusRequests = append(p.peerStatusRequests, proto.CloneOf(req.Msg))
 	p.mu.Unlock()
 	response := &pb.PeerStatusResponse{
+		NamespaceFormat:        p.namespaceFormat,
 		RequiredSnapshotFormat: p.requiredFormat,
 	}
 	if p.selfOrigin != (hlc.NodeID{}) {

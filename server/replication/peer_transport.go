@@ -76,6 +76,25 @@ type peerStatusScope struct {
 	responderOnly bool
 }
 
+// Fits the durable inline diagnostic vector (128 rows of at most 68 bytes)
+// and its status metadata, independently of the configured mutation limit.
+const peerStatusInlineResponseLimit = 16 << 10
+
+type peerStatusClient struct {
+	client *http.Client
+	limit  int
+}
+
+func (c peerStatusClient) Do(request *http.Request) (*http.Response, error) {
+	response, err := c.client.Do(request)
+	if err == nil {
+		// Connect can drain past its message limit to find EOF. Bound that
+		// read as well, without taking Close away from the workload body.
+		response.Body = http.MaxBytesReader(nil, response.Body, int64(c.limit))
+	}
+	return response, err
+}
+
 // peerStatus probes the same origin the workflow can use for follow-up. The
 // owned workload client retains the original TLS admission through the unary
 // response. Only an unsigned peer uses the standalone client and URL policy.
@@ -84,9 +103,14 @@ func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone 
 	if err != nil {
 		return "", nil, err
 	}
-	client := standalone
+	var client connect.HTTPClient = standalone
+	var options []connect.ClientOption
 	if t != nil {
-		client = t.client
+		// Older responders can ignore the point scope and send their full
+		// vector. Allow it within the certified message envelope.
+		limit := max(peerStatusInlineResponseLimit, t.maxMutationResponseBytes)
+		client = peerStatusClient{client: t.client, limit: limit}
+		options = append(options, connect.WithReadMaxBytes(limit))
 	}
 	request := &pb.PeerStatusRequest{NamespaceFormat: namespace}
 	switch {
@@ -95,7 +119,7 @@ func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone 
 	case scope.origin != (hlc.NodeID{}):
 		request.OriginScope = &pb.PeerStatusRequest_Origin{Origin: scope.origin[:]}
 	}
-	response, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL).PeerStatus(ctx, connect.NewRequest(request))
+	response, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL, options...).PeerStatus(ctx, connect.NewRequest(request))
 	if err != nil {
 		return "", nil, err
 	}
