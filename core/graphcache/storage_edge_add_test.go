@@ -1936,12 +1936,15 @@ func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, shared, liveFirst, r
 			}
 		}
 	} else {
-		withNewHeader := []EdgeItem[string]{item, {Tail: "c", Head: "d", ContribID: ContribID{2}, Weight: 3}}
-		if tx, err := graph.TryStoredEdgeAppend(ctx, withNewHeader, stamp, nil); err != nil || tx != nil {
-			if tx != nil {
-				tx.Abort()
+		withSharedIncidence := []EdgeItem[string]{item, {Tail: item.Head, Head: "d", ContribID: ContribID{2}, Weight: 3}}
+		for range 2 {
+			if tx, err := graph.TryStoredEdgeAppend(ctx, withSharedIncidence, stamp, nil); err != nil || tx != nil {
+				if tx != nil {
+					tx.Abort()
+				}
+				t.Fatalf("overlapping new incidence borrowed endpoint-only proof: %v/%v", tx, err)
 			}
-			t.Fatalf("new header borrowed existing-bucket endpoint proof: %v/%v", tx, err)
+			slices.Reverse(withSharedIncidence)
 		}
 	}
 	tx, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil)

@@ -339,9 +339,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	captureEndpointOnly := ownsCut && s.canWriteDormantEndpoints && c.releasesFiniteConnectedVerticesLocked() &&
 		(!c.storage.receiptVertexHeaders || s.canComposeDormantEndpoints)
 	if captureEndpointOnly && len(buckets) > 1 {
-		// New headers need their own incidence and endpoint-promotion proof.
-		captureEndpointOnly = s.canComposeDormantEndpoints &&
-			!slices.ContainsFunc(buckets, func(b *storedEdgeAppendBucket[S]) bool { return b.create })
+		captureEndpointOnly = s.canComposeDormantEndpoints && storedAppendNewIncidenceDisjoint(buckets)
 	}
 	writeBuckets := buckets[:0]
 	var endpointPromotions map[S]storedEdgeEndpointBefore
@@ -349,7 +347,7 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	writeDormantEndpoints := false
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
-		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
+		if !bucket.writesRows() {
 			if captureEndpointOnly && bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
 				checked, err := c.captureBornExpiredAppendEndpoints(ctx, view, bucket.plan.key, endpoints, endpointPreimages)
 				if errors.Is(err, ErrStoredVertexPutPreimage) {
@@ -518,6 +516,40 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	s.results = results
 	return nil
+}
+
+func (b *storedEdgeAppendBucket[S]) writesRows() bool {
+	return len(b.sources) != 0 || b.pruneExpired || b.create
+}
+
+// Endpoint-only edits and new incidence must not borrow each other's Vertex proof.
+func storedAppendNewIncidenceDisjoint[S comparable](buckets []*storedEdgeAppendBucket[S]) bool {
+	var endpoints map[S]struct{}
+	for _, b := range buckets {
+		if b.writesRows() || !b.present || b.plan.before != nil || b.edgeOnly {
+			continue
+		}
+		if endpoints == nil {
+			endpoints = make(map[S]struct{})
+		}
+		key := b.plan.key
+		endpoints[key.Tail], endpoints[key.Head] = struct{}{}, struct{}{}
+	}
+	if len(endpoints) == 0 {
+		return true
+	}
+	for _, b := range buckets {
+		if !b.create {
+			continue
+		}
+		key := b.plan.key
+		_, tail := endpoints[key.Tail]
+		_, head := endpoints[key.Head]
+		if tail || head {
+			return false
+		}
+	}
+	return true
 }
 
 // A born-expired Source may still replace an elapsed endpoint's physical
