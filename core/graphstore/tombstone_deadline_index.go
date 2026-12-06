@@ -64,10 +64,16 @@ func appendDeadlineTime(dst []byte, deadline time.Time) []byte {
 	return binary.BigEndian.AppendUint32(dst, uint32(deadline.Nanosecond()))
 }
 
-func (i tombstoneDeadlineIndex) key(gen uint64, primary []byte, deadline time.Time) []byte {
+func (i tombstoneDeadlineIndex) key(gen uint64, primary []byte, deadline time.Time) ([]byte, error) {
 	prefix := deadlineRowPrefix(gen, i.family)
+	if len(primary) <= len(prefix) {
+		return nil, fmt.Errorf("%w: invalid %s tombstone deadline key width", ErrInvalidRow, i.name())
+	}
+	if len(primary) > maxRecordBytes-stagedInputRecordHeaderBytes-vertexDeadlineTimeBytes {
+		return nil, fmt.Errorf("graphstore: oversized %s tombstone deadline key: %w", i.name(), tarp.ErrTooLarge)
+	}
 	key := append(make([]byte, 0, len(primary)+vertexDeadlineTimeBytes), prefix...)
-	return append(appendDeadlineTime(key, deadline), primary[len(prefix):]...)
+	return append(appendDeadlineTime(key, deadline), primary[len(prefix):]...), nil
 }
 
 func (i tombstoneDeadlineIndex) checkProjectedWidth(width int64) error {
@@ -175,7 +181,11 @@ func (i tombstoneDeadlineIndex) stageNextRevision(writer Writer, gen, revision u
 }
 
 func (i tombstoneDeadlineIndex) checkCompanion(ctx context.Context, snap *tarp.Snapshot, gen uint64, primary []byte, deadline time.Time) error {
-	found, err := rowcodec.ReadEmpty(ctx, snap, i.key(gen, primary, deadline), "tombstone deadline")
+	key, err := i.key(gen, primary, deadline)
+	if err != nil {
+		return err
+	}
+	found, err := rowcodec.ReadEmpty(ctx, snap, key, "tombstone deadline")
 	if errors.Is(err, ErrInvalidRow) || err == nil && !found {
 		return fmt.Errorf("%w: %s tombstone has no exact deadline row", ErrInvalidRow, i.name())
 	}
@@ -395,7 +405,11 @@ func (i tombstoneDeadlineIndex) build(ctx context.Context, snap *tarp.Snapshot, 
 		if err != nil {
 			return err
 		}
-		batch.Put(i.key(gen, row.Key, floor.Expiration), nil)
+		key, err := i.key(gen, row.Key, floor.Expiration)
+		if err != nil {
+			return err
+		}
+		batch.Put(key, nil)
 		tombstones++
 		if err := batch.Err(); err != nil {
 			return err
@@ -454,10 +468,18 @@ func (i tombstoneDeadlineIndex) stage(ctx context.Context, snap *tarp.Snapshot, 
 		return old.HLC != next.HLC, delta, nil
 	}
 	if !old.Expiration.IsZero() {
-		writer.Delete(i.key(gen, key, old.Expiration))
+		prior, err := i.key(gen, key, old.Expiration)
+		if err != nil {
+			return false, 0, err
+		}
+		writer.Delete(prior)
 	}
 	if !next.Expiration.IsZero() {
-		writer.Put(i.key(gen, key, next.Expiration), nil)
+		projected, err := i.key(gen, key, next.Expiration)
+		if err != nil {
+			return false, 0, err
+		}
+		writer.Put(projected, nil)
 	}
 	return true, delta, nil
 }

@@ -149,7 +149,8 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.raw.Delete(tombstoneDeadlineIndexes[edgeDeadlineIndex].key(old.Generation, raw, floor.Expiration)); err != nil {
+	companion := requireTombstoneDeadlineKey(t, edgeDeadlineIndex, old.Generation, raw, floor.Expiration)
+	if err := db.raw.Delete(companion); err != nil {
 		t.Fatal(err)
 	}
 	if _, effects, err := rows.ReclaimExpiredChunk(ctx, db, floor.Expiration, plan); !errors.Is(err, ErrInvalidRow) || len(effects.Edges) != 0 {
@@ -195,7 +196,8 @@ func TestVerifiedEdgeTombstonesRejectMissingCompanionOnCurrentCut(t *testing.T) 
 	if count != 1 {
 		t.Fatalf("old stream emitted %d rows", count)
 	}
-	if err := db.raw.Put(tombstoneDeadlineIndexes[edgeDeadlineIndex].key(old.Generation, raw, floor.Expiration.Add(time.Second)), nil); err != nil {
+	companion = requireTombstoneDeadlineKey(t, edgeDeadlineIndex, old.Generation, raw, floor.Expiration.Add(time.Second))
+	if err := db.raw.Put(companion, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.WithReadView(func(view *ReadView) error {

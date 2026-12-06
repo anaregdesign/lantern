@@ -76,7 +76,7 @@ func TestCompareSnapshotEdgeRemoval(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return tombstoneDeadlineIndexes[edgeDeadlineIndex].key(gen, primary, deadline)
+		return requireTombstoneDeadlineKey(t, edgeDeadlineIndex, gen, primary, deadline)
 	}
 	for _, tc := range []struct {
 		name             string

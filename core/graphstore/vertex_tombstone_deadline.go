@@ -12,7 +12,7 @@ func vertexDeadlinePrefix(gen uint64, family byte) []byte {
 	return deadlineRowPrefix(gen, family)
 }
 
-func vertexDeadlineKey(gen uint64, primary []byte, deadline time.Time) []byte {
+func vertexDeadlineKey(gen uint64, primary []byte, deadline time.Time) ([]byte, error) {
 	return tombstoneDeadlineIndexes[vertexDeadlineIndex].key(gen, primary, deadline)
 }
 

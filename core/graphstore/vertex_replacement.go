@@ -369,7 +369,10 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 			if stagedDeadlines {
 				// The exact companion is eligible only after both cuts pass
 				// projection verification below.
-				projectionKey := vertexDeadlineKey(staged.generation, rawKey, tombstone.Expiration)
+				projectionKey, err := vertexDeadlineKey(staged.generation, rawKey, tombstone.Expiration)
+				if err != nil {
+					return false, err
+				}
 				removalFloors[string(projectionKey)] = struct{}{}
 			}
 		}

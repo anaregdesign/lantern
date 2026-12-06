@@ -199,11 +199,19 @@ func (o *VertexFloorReplayOverlay[K, V]) putFloor(ctx context.Context, key Floor
 			if err != nil {
 				return err
 			}
-			batch.Delete(vertexDeadlineKey(o.id, primary, old.Expiration))
+			projected, err := vertexDeadlineKey(o.id, primary, old.Expiration)
+			if err != nil {
+				return err
+			}
+			batch.Delete(projected)
 		}
 		batch.Put(primary, encoded)
 		if key.Kind == VertexTombstone && len(encoded) != 0 {
-			batch.Put(vertexDeadlineKey(o.id, primary, floor.Expiration), nil)
+			projected, err := vertexDeadlineKey(o.id, primary, floor.Expiration)
+			if err != nil {
+				return err
+			}
+			batch.Put(projected, nil)
 		}
 		if err := ctx.Err(); err != nil {
 			return err

@@ -201,11 +201,11 @@ func TestVertexTombstoneDeadlinesRejectCorruptGenerationOrReopen(t *testing.T) {
 				}
 				switch mode {
 				case "missing":
-					w.Delete(vertexDeadlineKey(gen, primary, floor.Expiration))
+					w.Delete(requireTombstoneDeadlineKey(t, vertexDeadlineIndex, gen, primary, floor.Expiration))
 				case "orphan":
 					w.Delete(primary)
 				case "wrong-expiration":
-					w.Put(vertexDeadlineKey(gen, primary, floor.Expiration.Add(time.Second)), nil)
+					w.Put(requireTombstoneDeadlineKey(t, vertexDeadlineIndex, gen, primary, floor.Expiration.Add(time.Second)), nil)
 				case "bad-marker":
 					w.Put(vertexDeadlinePrefix(gen, rowcodec.VertexTombstoneDeadlineFamily), []byte("not the certified layout"))
 				case "missing-revision":
@@ -533,7 +533,7 @@ func TestVertexTombstoneDeadlinesAllowActiveBuildRetryAndRejectPartialSelection(
 		if err != nil {
 			return nil, err
 		}
-		return vertexDeadlineKey(gen, primary, floor.Expiration.Add(-time.Second)), nil
+		return vertexDeadlineKey(gen, primary, floor.Expiration.Add(-time.Second))
 	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error { return write(gen, w) }); err != nil {
 		t.Fatal(err)
@@ -627,7 +627,7 @@ func testVertexTombstoneDeadlinesPhysicalReplacement(t *testing.T, certified boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale := vertexDeadlineKey(db.head.active, primary, floor.Expiration.Add(-time.Second))
+	stale := requireTombstoneDeadlineKey(t, vertexDeadlineIndex, db.head.active, primary, floor.Expiration.Add(-time.Second))
 	if certified {
 		if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
 			t.Fatal(err)

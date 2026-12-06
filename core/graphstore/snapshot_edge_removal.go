@@ -122,7 +122,11 @@ func (r *Rows[K, V]) compareSnapshotEdgeRemoval(
 	if indexed {
 		// A certified Delete also introduces exactly one empty deadline
 		// companion. All other projected rows still participate in equality.
-		after[string(index.key(staged.generation, floorRaw, tombstone.Expiration))] = nil
+		projected, err := index.key(staged.generation, floorRaw, tombstone.Expiration)
+		if err != nil {
+			return nil, err
+		}
+		after[string(projected)] = nil
 	}
 
 	source, err := r.edgeKey(active.generation, rowcodec.SourceFamily, key)

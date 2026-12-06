@@ -716,7 +716,8 @@ func TestCompareGraphVertexReplacementShapeWithDeadlineProjection(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := db.raw.Delete(vertexDeadlineKey(db.head.active, primary, floor.Expiration)); err != nil {
+				companion := requireTombstoneDeadlineKey(t, vertexDeadlineIndex, db.head.active, primary, floor.Expiration)
+				if err := db.raw.Delete(companion); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -745,7 +746,7 @@ func TestCompareGraphVertexReplacementShapeWithDeadlineProjection(t *testing.T) 
 					if err != nil {
 						return err
 					}
-					w.Delete(vertexDeadlineKey(gen, primary, floor.Expiration))
+					w.Delete(requireTombstoneDeadlineKey(t, vertexDeadlineIndex, gen, primary, floor.Expiration))
 					return nil
 				}); err != nil {
 					t.Fatal(err)
