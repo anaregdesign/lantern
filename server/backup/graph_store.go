@@ -30,6 +30,7 @@ import (
 const privateGraphBackupFormat = "lantern-graph-store-2"
 const cutFile = "cut.json"
 const nativeImage = "image"
+const maxGraphCutBytes = 8192
 
 // ErrPublicationUncertain means a point was renamed into place but syncing
 // the parent directory failed. Inspect the returned point ID before retrying.
@@ -201,6 +202,9 @@ func (b *Backupper) backupGraphStore(ctx context.Context, source string, policy 
 		}
 	}()
 	start := b.now()
+	if err = b.reclaimGraphStage(); err != nil {
+		return stats, err
+	}
 	if err = b.ensureReceiptBackupDirectory(); err != nil {
 		return stats, err
 	}
@@ -252,17 +256,24 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	cut := graphStoreCut{Format: privateGraphBackupFormat, ID: id, Instance: b.cfg.InstanceID, Namespace: b.cfg.NamespaceFormat}
 	// Own the complete staging directory. No invalid point or half-written
 	// witness can be discovered by another node or a restarting operator.
-	stage, err := os.MkdirTemp(b.cfg.Dir, ".graph-backup-")
+	path, err := os.MkdirTemp(b.cfg.Dir, ".graph-backup-")
 	if err != nil {
 		return stats, err
 	}
+	stage := &graphBackupStage{path: path, budget: b.graphStore.VolumeBudget()}
+	b.stage = stage
 	var renamed bool
 	defer func() {
-		if !renamed {
-			err = b.fs.cleanupGraphStage(stage, err)
+		if renamed {
+			b.releaseGraphStage()
+		} else if cleanup := b.reclaimGraphStage(); cleanup != nil {
+			err = errors.Join(err, cleanup)
 		}
 	}()
-	image := filepath.Join(stage, nativeImage)
+	if err = stage.pin(); err != nil {
+		return stats, err
+	}
+	image := filepath.Join(path, nativeImage)
 	bind := func(gen, rev uint64, s *tarp.Snapshot) error {
 		app, err := dataruntime.ReadTarpBackupWitness(b.graphStore.NodeID(), gen, s, cut.Namespace)
 		if err != nil {
@@ -275,7 +286,7 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 		cut.Revision, cut.Application, cut.Rows = rev, app, checksum
 		return nil
 	}
-	info, err := b.graphStore.Backup(ctx, image, bind)
+	info, err := b.graphStore.BackupWithDestinationLease(ctx, image, bind, stage.acquireImage)
 	if err != nil {
 		return stats, err
 	}
@@ -284,18 +295,29 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	if err != nil {
 		return stats, err
 	}
-	f, err := privatefile.Create(filepath.Join(stage, cutFile), os.O_WRONLY)
+	if len(raw) > maxGraphCutBytes {
+		return stats, errors.New("backup: oversized private cut")
+	}
+	if err := stage.checkName(); err != nil {
+		return stats, err
+	}
+	f, err := privatefile.Create(filepath.Join(path, cutFile), os.O_WRONLY)
 	if err != nil {
 		return stats, err
+	}
+	if stage.lease != nil {
+		if err := stage.lease.CheckFile(f); err != nil {
+			return stats, errors.Join(err, f.Close())
+		}
 	}
 	_, writeErr := f.Write(raw)
 	if err = errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
 		return stats, err
 	}
-	if err = b.fs.syncPointDir(stage); err != nil {
+	if err = b.fs.syncPointDir(path); err != nil {
 		return stats, err
 	}
-	size, err := graphPointBytes(ctx, stage)
+	size, err := graphPointBytes(ctx, path)
 	if err != nil {
 		return stats, err
 	}
@@ -303,7 +325,10 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	if renamed, err = renameReceiptBackupExclusive(stage, final); err != nil {
+	if err = stage.checkName(); err != nil {
+		return stats, err
+	}
+	if renamed, err = renameReceiptBackupExclusive(path, final); err != nil {
 		return stats, err
 	}
 	stats.PointID = id
@@ -469,9 +494,9 @@ func loadGraphPoint(ctx context.Context, dir, instance string, id uint64, namesp
 	if err != nil {
 		return cut, nil, empty, err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, 8193))
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxGraphCutBytes+1))
 	err = errors.Join(readErr, f.Close())
-	if len(raw) > 8192 {
+	if len(raw) > maxGraphCutBytes {
 		return cut, nil, empty, errors.New("backup: oversized private cut")
 	}
 	if err != nil {

@@ -10,6 +10,14 @@ import (
 	"testing"
 )
 
+func identifyVolume(file *os.File) (volumeIdentity, uint64, error) {
+	raw, err := file.SyscallConn()
+	if err != nil {
+		return volumeIdentity{}, 0, err
+	}
+	return identifyVolumeConnection(raw)
+}
+
 func TestVolumeBudgetSharesCapacityAcrossDirectories(t *testing.T) {
 	directory := t.TempDir()
 	alias := filepath.Join(t.TempDir(), "alias")

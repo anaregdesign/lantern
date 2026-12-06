@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -200,12 +201,13 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		failure      string
 		cleanupFails bool
+		budgeted     bool
 	}{
 		{failure: "stage sync"},
-		{failure: "stage sync", cleanupFails: true},
-		{failure: "stage cancellation"},
+		{failure: "stage sync", cleanupFails: true, budgeted: true},
+		{failure: "stage cancellation", budgeted: true},
 		{failure: "stage cancellation", cleanupFails: true},
-		{failure: "publication sync"},
+		{failure: "publication sync", budgeted: true},
 		{failure: "prune"},
 		{failure: "prune sync"},
 		{failure: "retention cancellation"},
@@ -219,8 +221,15 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 			cfg := testConfig(t.TempDir())
 			cfg.Retain = 1
 			b := testBackupper(t, cfg)
+			var budget *scratch.VolumeBudget
+			if tc.budgeted {
+				budget = scratch.NewVolumeBudget(1 << 20)
+				if err := b.graphStore.SetVolumeBudget(budget); err != nil {
+					t.Fatal(err)
+				}
+			}
 			old, err := b.BackupNow(ctx)
-			if err != nil || old.PointID == 0 {
+			if err != nil || old.PointID == 0 || budget.Observe().AccountedBytes != 0 {
 				t.Fatalf("prepare recovery point: %+v, %v", old, err)
 			}
 
@@ -231,9 +240,14 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 			realFS := b.fs
 			newDirectorySyncs := 0
 			var stage string
+			var charge uint64
 			b.fs.syncPointDir = func(path string) error {
 				if path != cfg.Dir {
 					stage = path
+					charge = budget.Observe().AccountedBytes
+					if tc.budgeted && charge == 0 {
+						t.Error("private image lost its volume reservation before publication")
+					}
 					switch tc.failure {
 					case "stage sync":
 						return injected
@@ -263,6 +277,9 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				if stage == "" || path != stage || len(b.attempt) != 1 {
 					t.Fatalf("cleanup of %q did not hold the exact stage %q under its attempt guard", path, stage)
 				}
+				if got := budget.Observe().AccountedBytes; got != charge {
+					t.Errorf("cleanup released the charge before removal: got %d, want %d", got, charge)
+				}
 				if tc.cleanupFails {
 					return cleanupErr
 				}
@@ -274,6 +291,13 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 
 			result, err := b.BackupNow(backupCtx)
 			b.fs = realFS
+			wantCharge := uint64(0)
+			if tc.cleanupFails {
+				wantCharge = charge
+			}
+			if got := budget.Observe().AccountedBytes; got != wantCharge {
+				t.Fatalf("attempt ended with charge=%d, want %d", got, wantCharge)
+			}
 			points, listErr := b.graphPoints(ctx)
 			if listErr != nil {
 				t.Fatal(listErr)
@@ -295,6 +319,9 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				}
 				if _, _, _, err := loadGraphPoint(ctx, filepath.Join(cfg.Dir, points[0].name), cfg.InstanceID, old.PointID, cfg.NamespaceFormat); err != nil {
 					t.Fatalf("rejected backup damaged the prior point: %v", err)
+				}
+				if tc.cleanupFails {
+					checkGraphStageRetry(t, b, stage, old.PointID, cleanupErr, budget, charge)
 				}
 				return
 			case "publication sync":
@@ -335,6 +362,63 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 				t.Fatal("retained point cannot be verified", err)
 			}
 		})
+	}
+}
+
+func checkGraphStageRetry(t *testing.T, b *Backupper, path string, previous uint64, failure error, budget *scratch.VolumeBudget, charge uint64) {
+	t.Helper()
+	realFS := b.fs
+	removals := 0
+	b.fs.removeStage = func(candidate string) error {
+		if candidate != path {
+			t.Fatalf("retry did not target the original stage: %q", candidate)
+		}
+		removals++
+		return failure
+	}
+	refused := func(cause error) {
+		t.Helper()
+		got, err := b.BackupNow(t.Context())
+		if got != (Stats{}) || !errors.Is(err, ErrStagingCleanup) ||
+			(cause != nil && !errors.Is(err, cause)) || budget.Observe().AccountedBytes != charge {
+			t.Fatalf("unresolved stage did not block new work: %+v/%v, reservation=%+v", got, err, budget.Observe())
+		}
+		points, err := b.graphPoints(t.Context())
+		if err != nil || len(points) != 1 || points[0].id != previous {
+			t.Fatalf("unresolved stage changed published points: %v/%v", points, err)
+		}
+	}
+	refused(failure)
+	if budget == nil {
+		// Neither loss of the name nor a replacement directory authorizes
+		// releasing or removing the still-owned original image.
+		moved := filepath.Join(b.cfg.Dir, "test-moved-stage")
+		if err := os.Rename(path, moved); err != nil {
+			t.Fatal(err)
+		}
+		refused(nil)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		refused(nil)
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("retry removed the replacement directory: %v", err)
+		}
+		if err := os.Rename(moved, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removals != 1 {
+		t.Fatalf("cleanup attempts against the original stage = %d, want 1", removals)
+	}
+	b.fs = realFS
+	retry, err := b.BackupNow(t.Context())
+	if err != nil || retry.PointID <= previous || retry.Members != 2 || budget.Observe().AccountedBytes != 0 {
+		t.Fatalf("retry after original cleanup: %+v/%v, reservation=%+v", retry, err, budget.Observe())
+	}
+	entries, err := os.ReadDir(b.cfg.Dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != graphPointPrefix(b.cfg.InstanceID)+graphPointID(retry.PointID) {
+		t.Fatalf("retry left unpublished output: %v/%v", entries, err)
 	}
 }
 

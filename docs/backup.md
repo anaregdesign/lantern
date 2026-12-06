@@ -99,17 +99,21 @@ a native Tarp backup. Its `cut.json` binds that image to the node, namespace,
 active generation, application revision, local relay sequence and history
 digest. A separate SHA-256 covers the ordered active graph and service records,
 including contribution identities, absolute expiration and causal metadata.
-The producer obtains those witnesses from a pinned live read. It verifies
-the native backup's storage sequence before publishing both members together.
-If a foreground commit lands between the two captures, the producer retries
-once with writes held during the native copy. Size the volume for the staged
-copy and the recovery points selected by the retention policy.
+The producer obtains those witnesses from the pinned cut used by the native
+copy. It verifies the backup's storage sequence before publishing both members
+together. With the storage volume budget enabled, the attempt reserves the
+encoded image plus 8 KiB and one file allowance for `cut.json` on the
+destination filesystem. It holds that charge through verification and
+publication. Size the volume separately for retained points and filesystem
+overhead outside this allowance.
 
-Before publishing a private GraphOnly point or restore target, a failed attempt
-removes only its own staging directory. If removal also fails, the error reports
-both the original failure and the cleanup failure. A parent-directory sync
-failure after rename is different: inspect the returned backup point ID or the
-restore target before retrying. The attempt does not remove the renamed data.
+Before publishing a private point, a failed attempt removes only its own
+staging directory. If removal also fails, the error reports both failures.
+The producer retains that stage and any reservation, and retries its cleanup
+before a later backup can create another stage, even with volume admission
+disabled. This ownership is process-local. A parent-directory sync failure
+after rename is different: inspect the returned backup point ID or restore
+target before retrying. The attempt does not remove the renamed data.
 
 One physical backup or retention operation runs at a time. Manual production,
 retention cleanup retries and retention previews can share one waiting slot.

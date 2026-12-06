@@ -69,6 +69,7 @@ type Backupper struct {
 	attempt chan struct{} // protects the recovery point catalog and native copy
 	waiter  chan struct{} // bounds waiting callers independently of Run
 	fs      receiptBackupFS
+	stage   *graphBackupStage // attempt-owned; retained across failed cleanup
 
 	productionMu      sync.Mutex
 	production        ProductionSnapshot
