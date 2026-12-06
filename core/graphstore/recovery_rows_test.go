@@ -70,6 +70,125 @@ func TestRecoveryRowsMergeVertexAndPermanentFloorOrder(t *testing.T) {
 	}
 }
 
+type recoveryAliasedByteCodec struct{ tarp.Uint8Codec }
+
+func (c recoveryAliasedByteCodec) Decode(data []byte) (uint8, error) {
+	if len(data) == 2 && data[0] == 0xff {
+		data = data[1:]
+	}
+	return c.Uint8Codec.Decode(data)
+}
+
+func TestRecoveryRowsMergeKeepsGenericKeyProjection(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows(recoveryAliasedByteCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 3}
+	const key byte = 'm'
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		prefix, err := rowcodec.FamilyPrefix(gen, byte(VertexBarrier))
+		if err != nil {
+			return err
+		}
+		// The alternate bytes sort after the Vertex, but their projection matches it.
+		w.Put(rowcodec.AppendKeyString(prefix, "\xffm"), rowcodec.AppendMetadata(nil, time.Time{}, stamp))
+		return rows.PutVertex(w, gen, key, Vertex[string]{Value: "present", HLC: stamp})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		floors, vertices := 0, 0
+		err := rows.Recovery(view.Rows()).VisitVerticesWithBarriers(ctx, func(entry VertexEntry[uint8, string], matched bool) error {
+			vertices++
+			if floors != 1 || !matched || entry.Key != key || entry.Vertex.Value != "present" {
+				t.Fatalf("Vertex = %+v, matched = %t, prior floors = %d", entry, matched, floors)
+			}
+			return nil
+		}, func(entry FloorEntry[uint8]) error {
+			floors++
+			if entry.Key.Kind != VertexBarrier || entry.Key.Key != key || entry.Floor.HLC != stamp {
+				t.Fatalf("generic D3 = %+v", entry)
+			}
+			return nil
+		})
+		if err == nil && (floors != 1 || vertices != 1) {
+			t.Fatalf("merge visited %d floors and %d vertices", floors, vertices)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryRowsMergeVerifiesLookaheadAndVertex(t *testing.T) {
+	stamp := hlc.Timestamp{WallNs: 3}
+	metadata := rowcodec.AppendMetadata(nil, time.Time{}, stamp)
+	invalidVertex := errors.New("embedded key does not match")
+	physical, err := NewRows(tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := NewValidatedRows(tarp.StringCodec{}, tarp.StringCodec{}, func(key, value string, _ time.Time) error {
+		if key != value {
+			return invalidVertex
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, field, value string
+		data               []byte
+		want               error
+	}{
+		{"escape", "z\x00\x02\x00\x00", "a", metadata, ErrInvalidRow},
+		{"trailing", "z\x00\x00x", "a", metadata, ErrInvalidRow},
+		{"width", "z\x00\xff\x00\x00", "a", metadata[:len(metadata)-1], ErrInvalidRow},
+		{"deadline", "z\x00\xff\x00\x00", "a", rowcodec.AppendMetadata(nil, time.Unix(2, 0).UTC(), stamp), ErrInvalidRow},
+		{"zero_hlc", "z\x00\xff\x00\x00", "a", rowcodec.AppendMetadata(nil, time.Time{}, hlc.Timestamp{}), ErrInvalidRow},
+		{"vertex_semantics", "z\x00\xff\x00\x00", "wrong-key", metadata, invalidVertex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				prefix, err := rowcodec.FamilyPrefix(gen, byte(VertexBarrier))
+				if err != nil {
+					return err
+				}
+				w.Put(append(prefix, tc.field...), tc.data)
+				return physical.PutVertex(w, gen, "a", Vertex[string]{Value: tc.value, HLC: stamp})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err = db.WithReadView(func(view *ReadView) error {
+				return rows.Recovery(view.Rows()).VisitVerticesWithBarriers(ctx, func(VertexEntry[string, string], bool) error {
+					t.Fatal("unverified merge reached the Vertex visitor")
+					return nil
+				}, func(FloorEntry[string]) error {
+					t.Fatal("unverified merge reached the D3 visitor")
+					return nil
+				})
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("merge error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRecoveryRowsSelectHiddenGraph(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})

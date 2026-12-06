@@ -105,6 +105,19 @@ Vertex header, attachment and payload validation still run in full. The
 descriptor recovery join, independent pins, Tarp internals and GC retention
 are separate.
 
+**Vertex/D3 recovery join.** Descriptor recovery still needs the ordered
+union so a live Vertex HLC and matching D3 count only once. With the native
+identity codec, [the join](../core/graphstore/recovery_rows.go) compares the
+validated D3 ordered field with the existing Vertex pair key. While the
+next D3 is unconsumed, charge `cap(raw D3 key) + 41 B of D3 DATA + fixed
+metadata + current Vertex workspace`. In the same-width native GraphOnly
+probe after selection, the 131,088 B D3 key still overlapped the fully
+decoded Vertex, but the separate 65,541 B decoded D3 identity did not.
+Charge the D3 decode workspace when the visitor consumes the row; the
+Vertex pair, digest and payload checks still run in full. Generic key
+codecs keep their decode/re-encode comparison. This does not count Tarp's
+own backing, independent pins or GC retention.
+
 **Selected Receipt Graph rebuild.** When the exact selection pin carries a
 successful normalized seal at the rebuild's application sample, it also
 proves no elapsed Vertex needs a new D3. The rebuild skips the separate
@@ -622,7 +635,7 @@ backing bounds and reservation limits, not measured heap or RSS.
 | Peer receive and relay | Count the finite-frame wire and decoded receive budgets above once across Pump and anti-entropy, including both Snapshot tails. An owned pending clone can coexist with its receive frame until Apply returns. The pending input and structure credits follow the Original through promotion and repair. The relay ring holds compact references; besides the writer, one queued and one dispatching full Original can be live. Count them only if they do not alias an already-owned Original. Count the ticketed replay/live-queue credits and [relay delivery pool](../server/internal/dataruntime/relay_delivery_budget.go) once: up to two raw workspaces of `3R + 8 KiB`, the checked decoded pool and one complex/dense fallback slot. Decode/send credit can outlive a resolved ticket's Graph pin. The sender's projected Snapshot tails are separate (up to 64 MiB and 4,096 entries across eight tails). |
 | Receipt rows and clock | The active and retired catalog is durable, not a resident copy. Status uses public credit for one reusable `4R` row workspace, request-indexed observations, and only the retired-policy epochs looked up for that request (at most 10,000 IDs). Clock-only persistence is a fixed control write. A foreground reservation holds input and reserved results across pressure turns before taking the Graph stage. Within the writer, a prune turn retains up to 256 fixed-width effects and their group, reverse and deadline index edits. Only the current admitted primary owns raw (up to `R`) and decoded backing. The next ID and indexed width come from the same pin; a value that does not fit the 4 MiB cumulative target is not fetched or copied. It is reconsidered next turn, when the first expired row can exceed that target. Background and foreground pruning share the Store and GraphStore writer, not separate prune workspaces. Independent old pins retain their own engine history. |
 | Logical and physical exports | For logical Backup and native Snapshot senders, let `B` and `S` be the respective [export work charges](../server/internal/dataruntime/export_work.go). Their joint bound is `2*max(B,S)+min(B,S)`; do not add it again for a Backup HTTP request that holds the same credit through output cleanup. Pins can remain during a blocked send. Tail, wire and pinned engine history have separate owners. The physical Backupper has one separate attempt, including the opaque service digest phase above. |
-| Cold selected Snapshot receiver | The staged Source correction batch is flushed before streamed frozen verification. Selected rebuild releases the old serving projection and streams a stored Vertex plus fixed causal lookahead from the selected pin. Count one raw record, its decoded backing and codec scratch, not a copy per stored Vertex. GraphOnly clears descriptor reuse eligibility when there is a durable Edge partition, and Receipt bypasses `reusableReceiptGraph` when selected rebuild is required. Do not add the descriptor comparison planner to this path. The receive candidate and any independently surviving export/read pin still have separate lifetimes. |
+| Cold selected Snapshot receiver | The staged Source correction batch is flushed before streamed frozen verification. Selected rebuild releases the old serving projection and streams a verified Vertex pair, its decoded backing and codec scratch from the selected pin. Include the raw D3 lookahead as described above, not a decoded copy of an unconsumed key. GraphOnly clears descriptor reuse eligibility when there is a durable Edge partition, and Receipt bypasses `reusableReceiptGraph` when selected rebuild is required. Do not add the descriptor comparison planner to this path. The receive candidate and any independently surviving export/read pin still have separate lifetimes. |
 
 For foreground mutation and maintenance, split work at the two gates:
 
