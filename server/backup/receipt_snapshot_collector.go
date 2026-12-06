@@ -79,8 +79,8 @@ type ReceiptSnapshotCollectorConfig struct {
 	DefaultTTL            time.Duration
 	ConfigureGraph        func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	// CanonicalSpoolVolumeBudget optionally shares native canonical spool
-	// capacity with other scratch producers. Other collector files have
-	// their existing individual limits.
+	// capacity with other scratch producers. It covers the combined
+	// canonical and counted Origin payload with an allowance for each file.
 	CanonicalSpoolVolumeBudget *scratch.VolumeBudget
 }
 
@@ -213,7 +213,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	ctx context.Context,
 	stream ReceiptSnapshotStream,
 	nativeInstall bool,
-) (*ReceiptSnapshotCandidate, error) {
+) (_ *ReceiptSnapshotCandidate, collectErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -232,15 +232,20 @@ func (c *ReceiptSnapshotCollector) collect(
 	var state receiptSnapshotCollectState
 	defer func() {
 		if !keepSpool {
+			var cleanupErr error
 			if state.originSpool != nil {
-				_ = state.originSpool.Close()
+				cleanupErr = state.originSpool.Close()
 			}
-			_ = vertexIndex.close()
-			_ = spool.Close()
+			cleanupErr = errors.Join(cleanupErr, vertexIndex.close(), spool.Close())
 			if spoolPath != "" {
-				_ = os.Remove(spoolPath)
+				if err := os.Remove(spoolPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					cleanupErr = errors.Join(cleanupErr, err)
+				}
 			}
 			volume.Release()
+			if cleanupErr != nil {
+				collectErr = errors.Join(collectErr, fmt.Errorf("backup: discard receipt Snapshot spools: %w", cleanupErr))
+			}
 		}
 	}()
 	if budget := c.config.CanonicalSpoolVolumeBudget; nativeInstall && budget != nil {
@@ -300,7 +305,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		if recordBytes > available {
 			return nil, receiptSnapshotCollectError("stream exceeds canonical spool byte limit")
 		}
-		if err := c.acceptReceiptSnapshotFrame(ctx, frame, frameCount, nativeInstall, available-recordBytes, &state); err != nil {
+		if err := c.acceptReceiptSnapshotFrame(ctx, frame, frameCount, nativeInstall, available-recordBytes, spool, &state); err != nil {
 			return nil, err
 		}
 		if nativeInstall && (frame.GetHeader() != nil || frame.GetFooter() != nil) {
@@ -547,6 +552,7 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 	frameIndex uint64,
 	nativeInstall bool,
 	spoolRemaining uint64,
+	canonical *os.File,
 	state *receiptSnapshotCollectState,
 ) error {
 	if state.sawFooter {
@@ -567,7 +573,7 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 			return receiptSnapshotCollectError("receipt metadata is missing")
 		}
 		if section := metadata.GetOriginSection(); section != nil {
-			if err := c.openReceiptSnapshotOrigins(ctx, header, section, nativeInstall, spoolRemaining, state); err != nil {
+			if err := c.openReceiptSnapshotOrigins(ctx, header, section, nativeInstall, spoolRemaining, canonical, state); err != nil {
 				return err
 			}
 		} else if uint64(len(metadata.GetOriginCutoffs())) > c.config.Limits.MaxOrigins {
@@ -662,6 +668,7 @@ func (c *ReceiptSnapshotCollector) openReceiptSnapshotOrigins(
 	section *pb.SnapshotOriginSection,
 	nativeInstall bool,
 	spoolRemaining uint64,
+	canonical *os.File,
 	state *receiptSnapshotCollectState,
 ) error {
 	if !nativeInstall || header.GetNamespaceFormat() == "" {
@@ -682,9 +689,11 @@ func (c *ReceiptSnapshotCollector) openReceiptSnapshotOrigins(
 	if !ok {
 		return receiptSnapshotCollectError("invalid counted Origin cutoff HLC")
 	}
-	spool, err := snapshotorigin.NewSpool(c.config.TempDir, count, section.GetSha256(), cutoff)
+	spool, err := snapshotorigin.NewEphemeralReceiptSpool(
+		ctx, c.config.TempDir, count, section.GetSha256(), cutoff, c.config.CanonicalSpoolVolumeBudget, canonical,
+	)
 	if err != nil {
-		return fmt.Errorf("%w: create Origin spool: %w", errReceiptSnapshotCollect, err)
+		return fmt.Errorf("%w: open Origin spool: %w", errReceiptSnapshotCollect, err)
 	}
 	state.originSpool = spool
 	state.originScratch = scratch

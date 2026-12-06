@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"iter"
@@ -79,6 +80,30 @@ func NewSpool(dir string, count uint64, digest []byte, cutoff hlc.Timestamp) (*S
 	return s, nil
 }
 
+// NewEphemeralReceiptSpool keeps the counted Origin file unlinked before any
+// rows are written. The canonical stream already reserves the combined payload;
+// this spool owns only a second file allowance on the same filesystem.
+func NewEphemeralReceiptSpool(ctx context.Context, dir string, count uint64, digest []byte, cutoff hlc.Timestamp, budget *scratch.VolumeBudget, canonical *os.File) (*Spool, error) {
+	s, err := prepareSpool(count, digest, NewProof(cutoff))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openEphemeral(dir, "lantern-snapshot-origins-", true); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	if budget != nil {
+		s.volume, err = budget.Reserve(ctx, canonical, 0, 1)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("reserve Receipt Origin scratch file: %w", err), s.Close())
+		}
+		if err := s.volume.CheckFile(s.owned); err != nil {
+			return nil, errors.Join(err, s.Close())
+		}
+	}
+	s.syncOnSeal = true
+	return s, nil
+}
+
 // CaptureGraphOrigins stages an ordered sequence frontier from a checked
 // local source. Capture must finish its source proof before returning success.
 // A retry can discard the entire first source with reset. The result owns its
@@ -98,7 +123,7 @@ func CaptureGraphOrigins(ctx context.Context, dir, prefix string, maxBytes uint6
 		if err != nil {
 			return err
 		}
-		if err := next.openEphemeral(dir, prefix); err != nil {
+		if err := next.openEphemeral(dir, prefix, false); err != nil {
 			return err
 		}
 		s = next
@@ -153,11 +178,8 @@ func NewEphemeralGraphSpool(ctx context.Context, dir, prefix string, count uint6
 	if err != nil {
 		return nil, err
 	}
-	if err := s.openEphemeral(dir, prefix); err != nil {
-		return nil, err
-	}
-	if s.ownedPath != "" {
-		return nil, errors.Join(errors.New("could not unlink ephemeral Origin scratch"), s.Close())
+	if err := s.openEphemeral(dir, prefix, true); err != nil {
+		return nil, errors.Join(err, s.Close())
 	}
 	if budget != nil {
 		size, _ := GraphStorageBytes(count)
@@ -169,17 +191,20 @@ func NewEphemeralGraphSpool(ctx context.Context, dir, prefix string, count uint6
 	return s, nil
 }
 
-func (s *Spool) openEphemeral(dir, prefix string) error {
+func (s *Spool) openEphemeral(dir, prefix string, requireUnlink bool) error {
 	file, err := privatefile.CreateTemp(dir, prefix)
 	if err != nil {
 		return err
 	}
-	s.bindFile(file)
 	s.owned = file
 	// The complete image has no authority after process exit.
 	if err := os.Remove(file.Name()); err != nil {
 		s.ownedPath = file.Name()
+		if requireUnlink {
+			return fmt.Errorf("unlink ephemeral Origin scratch: %w", err)
+		}
 	}
+	s.bindFile(file)
 	return nil
 }
 
