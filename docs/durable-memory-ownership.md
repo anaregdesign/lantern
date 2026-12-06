@@ -55,7 +55,44 @@ Ordinary expiry checks each candidate's value width on the writer cut before com
 
 For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in separate pages. Each page has its own allowance of up to 128 ordered pairs or primary keys and 1 MiB of their encoded bytes, with progress for one valid wide item. It checks for a continuation without reconstructing the next key. The synchronous one-bucket shortcut still limits the fold to what its writer can check with primary coverage. Between turns the paged proof retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change.
 
-Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. These limits do not include retirement metadata, writer preparation or Tarp internals. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
+Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. This is a scan limit, not the reclaim workspace allowance. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
+
+**Retired Source reclaim workspace.** Budget `12R + 1 MiB` of live backing per
+GraphStore, where `R` is its existing 33 MiB record envelope. This is a static
+allowance, not an allocation or a new admission setting. The
+[reclaim page](../core/graphstore/source_retirement_reclaim.go) holds `DB.mu`
+from descriptor discovery through publication; take the maximum with other
+GraphStore preparation under that mutex, not the sum. Reclaim skips an active
+Source candidate. Add independently owned work that can overlap, including
+preparation outside the mutex, caller backing and old readers or pins.
+
+For a descriptor key of `K = EdgeKeyBytes + 8` bytes and `p` admitted pairs,
+the edits occupy at most `2p + 3 <= 259` slots. Their logical key/value payload
+including the descriptor, ledger and manifest is at most
+`P = p(2K + 78) + K + 111`. Multi-pair pages fit the `p(2K + 124)` scan charge
+within 1 MiB. A valid one-pair page has `K <= R - 119` from the primary record
+envelope, so `P <= 3R - 168`. The descriptor key is capped before copying,
+the descriptor and ledger values have fixed widths, and Source reads admit
+the derived exact widths. This also bounds failed preparations: a descriptor
+no wider than `R` can derive a key with a fixed suffix beyond `R`, but it
+cannot grow the page or the number of buffers.
+
+| Phase | Backing charged to the page |
+| --- | --- |
+| Discovery and proof | Allow `2R` for the raw descriptor and decoded endpoint strings. Before scanning pairs, allow another `R` for unescape scratch or `2.25R` for re-encoding the Edge lookup, including growth overlap. During a scan, the two encoded scope prefixes use up to `2.5R`, the one live range's two seek buffers and their iterator copies up to `4R`, the retained edit keys for pairs up to `2R`, and final ordered-coverage lookahead up to `R`. The extra-descriptor check runs after the Source scans and adds at most `3R` for one key and its decoding, even on corruption. |
+| Ordinary writer | Keep up to `2R` for descriptor state held by the pull iterator and `3.25R` for the edit key/value backing (including a grown replacement descriptor key). Add the copying `WriteBatch` arena, including old and new backing during growth: up to `2.25P` plus fixed slack. Do not add discovery seek buffers after their iterators exit. |
+| Staged writer | Keep the descriptor state and the edit backing. Append the manifest in the reserved edit slice and sort it in place. Sizing and staging borrow that slice; there is no second full edit vector. The framed staged input, at most `3R + 72` bytes including record headers, is a separate volume charge. |
+
+The terms are before fixed slack. On the pinned toolchain the capacity of a
+grown wide byte slice is bounded by `1.25` times the requested size plus
+rounding and fixed growth slack. The replaced buffer can overlap the new
+one. The extra 1 MiB covers rounding for the limited number of wide buffers,
+fixed rows and suffixes, and edit and batch slot backing. For multi-pair
+pages, the 1 MiB input bound leaves room within the `R`-based terms for
+per-key rounding even at 128 pairs. Tarp's internal read, commit and cache
+workspace, allocator retention, heap peaks and RSS remain separate. Neither
+this allowance nor the framed input charge proves physical capacity for
+publication or recovery.
 
 Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
 
