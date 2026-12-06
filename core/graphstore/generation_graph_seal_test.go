@@ -168,7 +168,15 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 	at := time.Unix(100, 10).UTC()
 	edge := EdgeKey[string]{Tail: "a\x00", Head: "b"}
 	other := EdgeKey[string]{Tail: "c", Head: "d"}
+	unvalidated := *rows
+	rows.validate = func(key, value string, _ time.Time) error {
+		if value == "permanent" && key != edge.Head {
+			return errors.New("payload belongs to a different Vertex")
+		}
+		return nil
+	}
 	stamp := hlc.Timestamp{WallNs: 5, Logical: 1, NodeID: hlc.NodeID{1}}
+	barrier := FloorKey[string]{Kind: VertexBarrier, Key: edge.Tail}
 	floor := FloorKey[string]{Kind: VertexTombstone, Key: "deleted"}
 	id := SourceID{ContribID: [24]byte{1}}
 	value := Source{HLC: stamp, Weight: 7, Expiration: at}
@@ -275,6 +283,23 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 			w.Put(key, data)
 			return nil
 		}},
+		{name: "paired Vertex attachment with invalid payload identity", tamper: func(gen uint64, w Writer) error {
+			return unvalidated.PutVertex(w, gen, edge.Tail, Vertex[string]{Value: "permanent", Expiration: at, HLC: stamp})
+		}},
+		{name: "noncanonical Vertex D3 tuple", tamper: func(gen uint64, w Writer) error {
+			key, err := rows.floorKey(gen, barrier)
+			if err == nil {
+				w.Put(append(key, 1), rowcodec.AppendMetadata(nil, time.Time{}, stamp))
+			}
+			return err
+		}},
+		{name: "timed Vertex D3", tamper: func(gen uint64, w Writer) error {
+			key, err := rows.floorKey(gen, barrier)
+			if err == nil {
+				w.Put(key, rowcodec.AppendMetadata(nil, at, stamp))
+			}
+			return err
+		}},
 		{name: "untimed D4", tamper: func(gen uint64, w Writer) error {
 			key, err := rows.floorKey(gen, floor)
 			if err == nil {
@@ -297,7 +322,7 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 					rows.PutEdge(w, gen, edge, Edge{}), rows.PutEdge(w, gen, other, Edge{}),
 					rows.ReplaceSource(w, gen, edge, id, nil, &value),
 					rows.PutFloor(w, gen, floor, Floor{HLC: stamp, Expiration: at.Add(time.Second)}),
-					rows.PutFloor(w, gen, FloorKey[string]{Kind: VertexBarrier, Key: edge.Tail}, Floor{HLC: stamp}),
+					rows.PutFloor(w, gen, barrier, Floor{HLC: stamp}),
 					rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
 				)
 			}); err != nil {
@@ -338,6 +363,81 @@ func TestSealStagedGraphVerifiesExactRecoveryRows(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+	t.Run("wide disjoint Vertex and D3 need no comparison encodings", checkSealWideVertexAndBarrier)
+}
+
+type sealObservedKeyCodec struct {
+	tarp.StringCodec
+	encoding, decoding func(int)
+}
+
+func (c sealObservedKeyCodec) Encode(key string) ([]byte, error) {
+	c.encoding(len(key))
+	return c.StringCodec.Encode(key)
+}
+
+func (c sealObservedKeyCodec) Decode(data []byte) (string, error) {
+	c.decoding(len(data))
+	return c.StringCodec.Decode(data)
+}
+
+func checkSealWideVertexAndBarrier(t *testing.T) {
+	ctx := t.Context()
+	db, _ := openGraphSealTestStore(t)
+	at := time.Unix(100, 0).UTC()
+	key := "data:a" + strings.Repeat("v\x00", 24<<10)
+	barrier := FloorKey[string]{Kind: VertexBarrier, Key: "data:z" + strings.Repeat("\x00", 32<<10)}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 5, NodeID: db.NodeID()}}
+	vertex := Vertex[string]{Value: strings.Repeat("p", 96<<10), HLC: floor.HLC, Expiration: at.Add(time.Second)}
+	var sealing bool
+	var encoded []int
+	var barrierDecodes, payloadChecks int
+	keys := sealObservedKeyCodec{
+		encoding: func(width int) {
+			if sealing {
+				encoded = append(encoded, width)
+			}
+		},
+		decoding: func(width int) {
+			if sealing && width == len(barrier.Key) {
+				barrierDecodes++
+			}
+		},
+	}
+	rows, err := NewValidatedRows(keys, tarp.StringCodec{}, func(k, v string, expires time.Time) error {
+		if sealing {
+			payloadChecks++
+		}
+		if k != key || v != vertex.Value || !expires.Equal(vertex.Expiration) {
+			return errors.New("wrong Vertex semantics")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	if err := target.Apply(func(gen uint64, w Writer) error {
+		return errors.Join(rows.PutVertex(w, gen, key, vertex), rows.PutFloor(w, gen, barrier, floor),
+			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(target.BuildTopologyStats(ctx), target.BuildTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	sealing = true
+	if err := rows.SealNormalizedStagedGraph(ctx, target, at); err != nil {
+		t.Fatal(err)
+	}
+	sealing = false
+	if len(encoded) != 0 || barrierDecodes != 1 || payloadChecks != 1 {
+		t.Fatalf("seal comparison encodes (bytes) = %v, D3 decodes = %d, Vertex semantic checks = %d", encoded, barrierDecodes, payloadChecks)
 	}
 }
 

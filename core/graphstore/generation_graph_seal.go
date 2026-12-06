@@ -185,23 +185,24 @@ func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time, norma
 			return fmt.Errorf("%w: normalized staged Graph contains an elapsed Source", ErrInvalidRow)
 		}
 	}
-	for kind := EdgeBarrier; kind <= ContributionTombstone; kind++ {
-		for floor, err := range r.FloorsOfKind(ctx, kind) {
-			if err != nil {
-				return err
-			}
-			if normalized && !cache.IsLiveAt(floor.Floor.Expiration, at) {
-				return fmt.Errorf("%w: normalized staged Graph contains an elapsed floor", ErrInvalidRow)
-			}
+	// The seal verifies both streams without joining their identities.
+	for floor, err := range r.Floors(ctx) {
+		if err != nil {
+			return err
+		}
+		if normalized && !cache.IsLiveAt(floor.Floor.Expiration, at) {
+			return fmt.Errorf("%w: normalized staged Graph contains an elapsed floor", ErrInvalidRow)
 		}
 	}
-	vertex := func(entry VertexEntry[K, V], _ bool) error {
+	for entry, err := range r.Vertices(ctx) {
+		if err != nil {
+			return err
+		}
 		if normalized && !cache.IsLiveAt(entry.Vertex.Expiration, at) {
 			return fmt.Errorf("%w: normalized staged Graph contains an elapsed Vertex", ErrInvalidRow)
 		}
-		return nil
 	}
-	if err := r.VisitVerticesWithBarriers(ctx, vertex, func(FloorEntry[K]) error { return nil }); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	_, err := r.cut.VerifyTopology(ctx)
