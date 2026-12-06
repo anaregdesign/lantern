@@ -132,26 +132,42 @@ func EdgeKeyBytes(tuple EdgeTuple) int {
 // ValidateEdgeKeyFields checks the two ordered endpoint fields after the
 // fixed row header without allocating their decoded strings.
 func ValidateEdgeKeyFields(fields []byte) error {
-	for range 2 {
-		for {
-			at := bytes.IndexByte(fields, 0)
-			if at < 0 || at+1 == len(fields) {
-				return ErrInvalidRow
-			}
-			tag := fields[at+1]
-			fields = fields[at+2:]
-			if tag == 0 {
-				break
-			}
-			if tag != 0xff {
-				return ErrInvalidRow
-			}
+	_, _, err := SplitEdgeKeyFields(fields)
+	return err
+}
+
+// SplitEdgeKeyFields validates an Edge body and borrows its two complete
+// ordered fields from fields. The terminators preserve logical byte order
+// when a key is a prefix of another.
+func SplitEdgeKeyFields(fields []byte) (first, second []byte, err error) {
+	n, ok := orderedStringFieldWidth(fields)
+	if !ok {
+		return nil, nil, ErrInvalidRow
+	}
+	m, ok := orderedStringFieldWidth(fields[n:])
+	if !ok || m != len(fields)-n {
+		return nil, nil, ErrInvalidRow
+	}
+	return fields[:n:n], fields[n:], nil
+}
+
+func orderedStringFieldWidth(field []byte) (int, bool) {
+	rest := field
+	for {
+		at := bytes.IndexByte(rest, 0)
+		if at < 0 || at+1 == len(rest) {
+			return 0, false
+		}
+		tag := rest[at+1]
+		rest = rest[at+2:]
+		switch tag {
+		case 0:
+			return len(field) - len(rest), true
+		case 0xff:
+		default:
+			return 0, false
 		}
 	}
-	if len(fields) != 0 {
-		return ErrInvalidRow
-	}
-	return nil
 }
 
 func AppendHeader(dst []byte, header Header) []byte {

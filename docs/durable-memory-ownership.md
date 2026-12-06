@@ -45,6 +45,30 @@ generation and revision. An independent old pin keeps its original cut.
 These are application backing lifetimes, not bounds on Tarp's scan or Apply
 internals, B+tree and value caches, pinned DATA files, reclaimed space, or RSS.
 
+**Startup topology degree certification.** On a marked namespaced Full
+reopen, the [degree fold](../core/graphstore/internal/topology/build.go) uses
+two ordered Edge pulls on the same pin. It validates and borrows both
+terminated fields of the current raw key. Each group copies only its first
+field into an independently owned degree key, which can survive advancing
+the pull. The exact reversed IN lookup has one buffer of the primary key's
+width and still checks empty DATA. The selected degree key is reused for
+comparison with the separate physical degree cursor.
+
+In the GraphOnly probe with a 1 MiB escaped endpoint, the paused IN and
+current OUT raw keys at the wide self-loop check had capacities of 1,048,602 B
+and 2,097,178 B. The fold no longer owns their decoded endpoints (previously
+1,048,587 B and 2,097,162 B); the IN lookup capacity dropped from 2,629,632 B
+to 2,097,178 B. At the wide degree check the owned key was 1,048,594 B,
+reused from its group instead of assembled into a new 1,114,112 B buffer.
+The independently read degree key was another 1,048,594 B.
+
+Count the yielded IN, OUT and physical degree keys that are live, the
+distinct owned group/selected degree keys and the exact IN lookup buffer
+when it is live, plus fixed framing. A missing-totals build instead adds its
+copying batch; partially applied rows remain uncertified until the final
+marker. Old pins, Tarp's own scan, lookup and Apply backing, allocation
+rounding and GC retention are separate.
+
 **Generation staging.** In a streamed [retired Receipt baseline stage](../server/internal/dataruntime/receipt_baseline_retired.go),
 the spool's raw row, decoded Receipt and re-encoded row are producer backing
 separate from the [generation batch](../core/graphstore/generation_batch.go)'s
