@@ -322,8 +322,11 @@ allowance, not an allocation or a new admission setting. The
 [reclaim page](../core/graphstore/source_retirement_reclaim.go) holds `DB.mu`
 from descriptor discovery through publication; take the maximum with other
 GraphStore preparation under that mutex, not the sum. Reclaim skips an active
-Source candidate. Add independently owned work that can overlap, including
-preparation outside the mutex, caller backing and old readers or pins.
+Source candidate. Certified Edge Create defers these pages from its planning
+pin through commit or abort: cleanup advances the physical revision even
+though it leaves the selected logical Edge rows unchanged. Releasing Create
+reschedules any remaining debt. Other preparation outside the mutex, caller
+backing and old readers or pins can still overlap reclaim.
 
 For a descriptor key of `K = EdgeKeyBytes + 8` bytes and `p` admitted pairs,
 the edits occupy at most `2p + 3 <= 259` slots. Their logical key/value payload

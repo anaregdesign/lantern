@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -600,6 +601,181 @@ func TestEdgeCreateUsesCertifiedAbsenceAndCausalFloors(t *testing.T) {
 	}
 	if got, found, err := rows.GetSource(old.Snapshot, old.Generation, retained, graphstore.SourceID{}); err != nil || !found || got != oldSource {
 		t.Fatalf("Create changed the original pinned Source: %+v/%t/%v", got, found, err)
+	}
+}
+
+func TestStoredEdgeCreateDefersDetachedSourceReclaim(t *testing.T) {
+	for _, refuse := range []bool{true, false} {
+		name := "after selection"
+		if refuse {
+			name = "before writer refusal"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkStoredEdgeCreateAgainstDetachedSourceReclaim(t, refuse)
+			})
+		})
+	}
+}
+
+func checkStoredEdgeCreateAgainstDetachedSourceReclaim(t *testing.T, refuse bool) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	creating := EdgeKey[string]{Tail: "data:new-tail", Head: "data:new-head"}
+	retiring := EdgeKey[string]{Tail: "data:retiring-tail", Head: "data:retiring-head"}
+	const pairs = 130
+	source := graphstore.Source{Weight: 2, HLC: hlc.Timestamp{WallNs: 1}}
+	header := graphstore.Edge{HLC: source.HLC, LastOrdinal: pairs}
+	at := time.Unix(200, 0)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range [...]string{creating.Tail, creating.Head, retiring.Tail, retiring.Head} {
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		if err := rows.StageEdgeSources(ctx, w, graphstore.EdgeKey[string](retiring), nil, &header, func(edit *graphstore.EdgeSourceEdits) error {
+			for i := uint64(1); i <= pairs; i++ {
+				if err := edit.Replace(graphstore.SourceID{Ordinal: i}, nil, &source); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return at })
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	remove, err := graph.PrepareStoredEdgeDelete(ctx, []EdgeKey[string]{retiring}, hlc.Timestamp{WallNs: 2}, at.Add(time.Hour), false)
+	if err != nil || remove == nil {
+		t.Fatalf("prepare stored Delete: %v/%v", remove, err)
+	}
+	func() {
+		defer remove.Abort()
+		remove.Apply()
+		expected := graph.AppliedTombstoneWitnesses()
+		witness, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			return remove.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{retiring}, SkipImplicitVertices: true})
+		}, nil, expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remove.StorageEdgesPublished()
+		if err := graph.StorageEdgeTombstonesPublished(expected.Edge, witness.Edge); err != nil {
+			t.Fatal(err)
+		}
+		remove.Commit()
+	}()
+	pending := func() uint64 { return db.StorageObservation().GraphSourceRetirementPendingPairs }
+	if got := pending(); got != pairs {
+		t.Fatalf("selected Delete left %d detached Source pairs, want %d", got, pairs)
+	}
+	before := db.CommittedRevision()
+	startReclaim := func() {
+		db.StartMaintenance()
+		synctest.Wait()
+	}
+	stamp := hlc.Timestamp{WallNs: 3}
+	begin := func() *EdgeCreateTransaction[string, string] {
+		t.Helper()
+		tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{{Tail: creating.Tail, Head: creating.Head, Weight: 3}}, stamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tx.Abort)
+		if !slices.Equal(tx.Result(), []CreateOutcome{CreateOutcomeCreatedAndLive}) {
+			t.Fatalf("Create outcome: %v", tx.Result())
+		}
+		return tx
+	}
+	tx := begin()
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{creating}, SkipImplicitVertices: true}
+	refusal := errors.New("definite refusal after preparing Create rows")
+	write := func(tx *EdgeCreateTransaction[string, string], refuse bool) (graphstore.TombstoneWitnesses, graphstore.TombstoneWitnesses, error) {
+		expected := graph.AppliedTombstoneWitnesses()
+		selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			if refuse {
+				return refusal
+			}
+			return nil
+		}, nil, expected)
+		return expected, selected, err
+	}
+	if refuse {
+		startReclaim()
+		if _, _, err := write(tx, true); !errors.Is(err, refusal) {
+			t.Fatalf("after a reclaim turn, wanted the refusal from the real writer; revision %d -> %d, pending %d: %v", before, db.CommittedRevision(), pending(), err)
+		}
+		if db.CommittedRevision() != before || pending() != pairs {
+			t.Fatal("definite refusal changed the selected cut or selected Source cleanup")
+		}
+		tx.Abort()
+		synctest.Wait()
+		if pending() != 0 || db.CommittedRevision() <= before {
+			t.Fatal("aborted Create did not release detached Source reclaim")
+		}
+		before = db.CommittedRevision()
+		tx = begin()
+	}
+	expected, selected, err := write(tx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refuse {
+		startReclaim()
+	}
+	graph.StoragePublished(keys)
+	if err := graph.StorageEdgeWritePublished(expected.Edge, selected.Edge, keys); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.StorageCreateEdgesSettled(ctx); err != nil {
+		t.Fatalf("reclaim turn between selection and settlement: revision %d -> %d, pending %d: %v", before, db.CommittedRevision(), pending(), err)
+	}
+	if db.CommittedRevision() != before+1 || !refuse && pending() != pairs {
+		t.Fatal("detached reclaim changed the selected Create cut before settlement")
+	}
+	tx.Commit()
+	synctest.Wait()
+	if pending() != 0 || !refuse && db.CommittedRevision() <= before+1 {
+		t.Fatal("committed Create did not release detached Source reclaim")
+	}
+	if got, found, err := rows.GetSelectedSource(ctx, old, graphstore.EdgeKey[string](retiring), graphstore.SourceID{Ordinal: pairs}); err != nil || !found || !got.Equal(source) {
+		t.Fatalf("retired Source changed on old pin: %+v/%t/%v", got, found, err)
+	}
+	if _, present, err := rows.GetEdge(old.Snapshot, old.Generation, graphstore.EdgeKey[string](creating)); err != nil || present {
+		t.Fatalf("old pin acquired Create: %t/%v", present, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		got, found, err := rows.GetSelectedSource(ctx, view, graphstore.EdgeKey[string](creating), graphstore.SourceID{})
+		if err != nil || !found || !got.Equal(graphstore.Source{Weight: 3, HLC: stamp}) {
+			t.Fatalf("selected Create Source: %+v/%t/%v", got, found, err)
+		}
+		return view.Rows().VerifyGraphMetadata(ctx)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

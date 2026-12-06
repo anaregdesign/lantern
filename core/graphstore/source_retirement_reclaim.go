@@ -16,6 +16,23 @@ const (
 	sourceRetirementPageBytes = 1 << 20
 )
 
+// DeferSourceReclaim keeps detached Source cleanup from advancing the revision
+// during an exact-cut operation. The caller still owns its other writer gates
+// and must call the returned release exactly once.
+func (db *DB) DeferSourceReclaim() func() {
+	db.mu.Lock()
+	db.sourceReclaimHolds++
+	db.mu.Unlock()
+	return func() {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		db.sourceReclaimHolds--
+		if db.sourceReclaimHolds == 0 && db.head.sourceRetirement != 0 {
+			db.requestReclamation()
+		}
+	}
+}
+
 func (s retiredSourceRows) reclaimPagePairs() uint64 {
 	pairBytes := s.pairBytes()
 	pairs := min(s.debt.pairs, sourceRetirementPagePairs, max(1, sourceRetirementPageBytes/pairBytes))
@@ -40,7 +57,7 @@ func (db *DB) reclaimSourceRetirementPage(ctx context.Context) (applied, more bo
 		return false, false, err
 	}
 	head := db.head
-	if head.sourceRetirement == 0 || db.sourceCandidate != nil {
+	if head.sourceRetirement == 0 || db.sourceCandidate != nil || db.sourceReclaimHolds != 0 {
 		return false, false, nil
 	}
 	snap, err := db.raw.Snapshot()
