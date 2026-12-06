@@ -11,7 +11,6 @@ import (
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
-	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -617,19 +616,10 @@ func (c *GraphCache[S, T]) committedEndpointIncidenceLocked(ctx context.Context,
 
 func (c *GraphCache[S, T]) checkCommittedEndpointAdjacencyLocked(ctx context.Context, view *graphstore.ReadView, key S, degree graphstore.TopologyDegree) error {
 	rows := c.storage.rows
-	// Each direction needs just one key. Admit its separate record envelope
-	// before reconstruction so the B+tree yields one owned key without an
-	// intermediate full key copy, even for a wide neighbor.
-	admit := func(width int) error {
-		if width > tarpstorage.GraphMaxRecordBytes {
-			return fmt.Errorf("%w: Edge adjacency key width %d exceeds the Graph record envelope", graphstore.ErrInvalidRow, width)
-		}
-		return nil
-	}
-	if err := checkStoredIncidencePresence(rows.EdgeHeadsRangeWithReadAdmission(ctx, view.Rows(), key, "", "", nil, admit), degree.Out); err != nil {
+	if err := checkStoredIncidencePresence(rows.EdgeHeadsRangeWithReadAdmission(ctx, view.Rows(), key, "", "", nil, admitStoredAdjacencyKey), degree.Out); err != nil {
 		return err
 	}
-	return checkStoredIncidencePresence(rows.IncomingEdgesWithReadAdmission(ctx, view.Snapshot, view.Generation, key, admit), degree.In)
+	return checkStoredIncidencePresence(rows.IncomingEdgesWithReadAdmission(ctx, view.Snapshot, view.Generation, key, admitStoredAdjacencyKey), degree.In)
 }
 
 // A zero degree can represent a missing derived row. Check the first
