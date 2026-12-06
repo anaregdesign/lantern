@@ -447,6 +447,92 @@ Search startup and rebuild release their Graph view once the document stream
 unwinds. Posting construction and verification read the derived index rows.
 The selector checks the captured source witness against a fresh Graph writer cut.
 
+## Composing serving workspaces
+
+For one certified namespaced GraphOnly or Receipt runtime, fix the configured
+limits and count only acquired admission slots. Let `R = 33 MiB`, the Graph
+record envelope. Sum the base handles, independently live reservations and
+retained state, and the foreground and maintenance phases below. Take a
+maximum only for work excluded by the same gate. A borrower extends the
+backing's lifetime; it does not introduce another copy. These are application
+backing bounds and reservation limits, not measured heap or RSS.
+
+| Owner | What to count once, and what can overlap it |
+| --- | --- |
+| Graph and derived Search handles | One Graph and, when enabled, one Search handle, each with its own B+tree and value-cache budgets (128 MiB each by default). Each live ReadView owns a pin; the registry counts them by physical generation. A pin can keep an old version after selection without allocating a second handle or resident Graph projection. The request, exporter, or worker owns the pin until release. Engine history and reclamation attributed to active and retired pins are separate. |
+| Public Data and Search | Count the shared 2 GiB OFF reservation (Data and WatchChanges) or the shared 2 GiB OIDC CurrentOutput reservation (at most eight admitted requests), not both. Browser and API share the chosen pool for admitted input, Graph assembly and detached output through encoding. Search also has separate limits for ranking, retained cursor suffixes and in-flight publications. A detached page uses public credit; a continuation does not open another Graph or Search pin. Point, scan, traversal and Search's final Vertex projection already cover the storage decoder. For the other Search reads and status, add at most `2 GiB/3` in OFF or `8R` in OIDC for the concurrent codec backing in the [decoder ledger](data-runtime-ownership.md#stored-vertex-decode-workspace). Outside that pool add up to `3R` for one metrics owner, one refresh and one local validator. Advance excludes Search readers and the local validator during its decode, so use the maximum in that interval. Rebuild can decode before selector admission while those owners are active. |
+| Peer receive and relay | Count the finite-frame wire and decoded receive budgets above once across Pump and anti-entropy, including both Snapshot tails. An owned pending clone can coexist with its receive frame until Apply returns. The pending input and structure credits follow the Original through promotion and repair. The relay ring holds compact references; besides the writer, one queued and one dispatching full Original can be live. Count them only if they do not alias an already-owned Original. Count the ticketed replay/live-queue credits and [relay delivery pool](../server/internal/dataruntime/relay_delivery_budget.go) once: up to two raw workspaces of `3R + 8 KiB`, the checked decoded pool and one complex/dense fallback slot. Decode/send credit can outlive a resolved ticket's Graph pin. The sender's projected Snapshot tails are separate (up to 64 MiB and 4,096 entries across eight tails). |
+| Receipt rows and clock | The active and retired catalog is durable, not a resident copy. Status uses public credit for one reusable `4R` row workspace, request-indexed observations, and only the retired-policy epochs looked up for that request (at most 10,000 IDs). Clock-only persistence is a fixed control write. A foreground reservation can hold input and reserved results through pressure pruning before taking the Graph stage. Each prune turn keeps up to 256 effects and their index edits plus one row's raw and decoded backing. The raw input fits `R`; the 4 MiB soft target is tested after the read and does not cap even the first row. The background and foreground turns share the Store and GraphStore writer. |
+| Logical and physical exports | For logical Backup and native Snapshot senders, let `B` and `S` be the respective [export work charges](../server/internal/dataruntime/export_work.go). Their joint bound is `2*max(B,S)+min(B,S)`; do not add it again for a Backup HTTP request that holds the same credit through output cleanup. Pins can remain during a blocked send. Tail, wire and pinned engine history have separate owners. The physical Backupper has one separate attempt, including the opaque service digest phase above. |
+| Cold selected Snapshot receiver | The staged Source correction batch is flushed before streamed frozen verification. Selected rebuild releases the old serving projection and streams a stored Vertex plus fixed causal lookahead from the selected pin. Count one raw record, its decoded backing and codec scratch, not a copy per stored Vertex. GraphOnly clears descriptor reuse eligibility when there is a durable Edge partition, and Receipt bypasses `reusableReceiptGraph` when selected rebuild is required. Do not add the descriptor comparison planner to this path. The receive candidate and any independently surviving export/read pin still have separate lifetimes. |
+
+For foreground mutation and maintenance, split work at the two gates:
+
+- **Serving publication gate.** Only one foreground publication or online
+  expiry writer can own the Graph stage, Relay encoding and selected
+  handoff at once. Requests waiting for the gate can already hold admitted
+  input and request-side preparation. A foreground stage keeps its owned
+  effects and preimages until publication or abort, including while the
+  writer prepares again. One local Original can remain in repair while a
+  separate eligible peer write proceeds. Input credits do not price a
+  repair's additional retained projection. Count the Search validator's
+  captured proposal and current projection with its actual attempt, not
+  again as another refresh. The joined worker's Search journal, relay and
+  Receipt service turns run sequentially, each under the shared publication
+  gate. They do not overlap the exclusive Graph writer or its selected
+  handoff.
+- **GraphStore writer mutex.** Add live work *outside* `DB.mu` to the
+  maximum of the eligible writers *inside* it: foreground row preparation,
+  online expiry apply, service maintenance, and detached Source or generation
+  reclaim. In an ordinary-to-staged attempt the ordinary arena and edit maps
+  are released before the bounded run preparation on the same preimage. Take
+  the maximum of those writer phases, retaining the caller's stage, not the
+  sum of two arenas. The mixed mutation scratch limit is specific to that
+  operation, not an overall writer limit. The joined worker can run detached
+  Source reclaim without the publication gate. Its `12R + 1 MiB` allowance
+  can overlap a foreground stage outside `DB.mu`, a waiting expiry plan, or
+  selected handoff, but not another writer inside that mutex. Detached
+  Source reclaim skips an active Source candidate.
+- **Expiry outside the writer.** `onlineExpiryMu` owns one discovery or
+  structural turn. Keep up to six inherited ordinary key positions and,
+  during an ordinary page, the dormant structural cursor (up to `2R`).
+  A newly captured key belongs to the active plan; unchanged cursor copies
+  share backing. Discovery and the waiting plan can overlap the foreground
+  writer. The selected plan/effects and sequential minimum read still own
+  the serving gate after releasing `DB.mu`. Add that handoff only to work
+  that can then run, not to another foreground publication or the expired
+  writer arena. The per-page allowances above already include that page's
+  plan/effects where live; do not add a second full page to those phases.
+
+For the covered settled Graph, causal floors, durable Receipt and relay
+suffix, growing the durable row counts does not add a matching application
+collection. The cold selected Snapshot evidence compares 1 and 129 Edges
+with their Sources and causal rows, with the original pin unchanged through
+selection. It covers the recorded GraphOnly and Receipt rebuild profiles,
+not other repair or compatibility projections.
+
+**Remaining foreground term: clean Edge Prefix Delete.**
+[`commitStoredEdgePrefixDelete`](../server/internal/dataruntime/prefix.go)
+collects up to the effective live-candidate count before the staged causal
+decision and publisher preflight. For `N` live candidates, the stage forms
+while the `O(N)` candidate slots and their decoded endpoint backing are
+still live, even if the exact operation accepts fewer or none. A tail can
+share backing within its scan. The count and per-record envelopes are
+finite, but neither the incoming prefix width nor the exact relay limit
+bounds this retained key work as staged Vertex Prefix Delete does.
+A native GraphOnly example with a 512-byte frame limit rejected all three
+candidates at 819 bytes even though the first two already required 574 bytes.
+The definite refusal left the selected cut and Original custody unchanged;
+a one-victim retry selected while an admitted Backup retained and streamed
+the old cut. Changing admission requires preserving the count of live
+candidates before causal skips while charging accepted identities, not
+rejecting a batch solely because its skipped candidates would overflow.
+
+This is a scoped serving ledger, not a total memory cap. It does not qualify
+other Snapshot/repair projection profiles, the independent Origin witness,
+live OIDC authority, Tarp internal allocation or retained DATA/INDEX, recovery
+capacity across restart, or comparative performance.
+
 ## Responsibility and dependency map
 
 | Module and normal entry point | Current dependency and owner | Migration boundary |
