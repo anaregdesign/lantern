@@ -200,8 +200,12 @@ func (i tombstoneDeadlineIndex) checkIdentity(key []byte) error {
 		_, err := rowcodec.VertexTupleCodec.Decode(key)
 		return err
 	case EdgeTombstone:
-		_, err := rowcodec.EdgeTupleCodec.Decode(key)
-		return err
+		const headerBytes = 1 + 8 + 1
+		if len(key) < headerBytes {
+			return ErrInvalidRow
+		}
+		// The scan or reconstruction already fixes the domain, generation and family.
+		return rowcodec.ValidateEdgeKeyFields(key[headerBytes:])
 	}
 	row, err := rowcodec.SourceTupleCodec.Decode(key)
 	if err != nil {

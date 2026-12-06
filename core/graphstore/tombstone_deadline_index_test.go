@@ -24,6 +24,43 @@ func requireTombstoneDeadlineKey(t *testing.T, id int, gen uint64, primary []byt
 	return key
 }
 
+func TestEdgeTombstoneDeadlineIdentityValidatesWithoutDecoding(t *testing.T) {
+	const gen = 1
+	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
+	header, err := rowcodec.NewHeader(gen, byte(index.kind))
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := rowcodec.EncodeEdgeKey(rowcodec.EdgeTuple{
+		Header: header,
+		Tail:   "tail\x00" + strings.Repeat("a", 1<<19),
+		Head:   "head\x00" + strings.Repeat("b", 1<<19),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocs := testing.AllocsPerRun(3, func() { err = index.checkIdentity(primary) }); err != nil || allocs != 0 {
+		t.Fatalf("wide escaped Edge identity allocated %g times: %v", allocs, err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		key  []byte
+	}{
+		{"short header", deadlineRowPrefix(gen, byte(index.kind))[:9]},
+		{"missing head", rowcodec.AppendKeyString(rowcodec.AppendHeader(nil, header), "tail")},
+		{"invalid escape", append(rowcodec.AppendKeyString(rowcodec.AppendHeader(nil, header), "tail"), 0, 1, 0, 0)},
+		{"truncated terminator", primary[:len(primary)-1]},
+		{"trailing data", append(bytes.Clone(primary), 0)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := index.checkIdentity(tt.key); err == nil {
+				t.Fatal("accepted malformed Edge D4 identity")
+			}
+		})
+	}
+}
+
 func TestTombstoneDeadlineKeyEnforcesRecordEnvelope(t *testing.T) {
 	const gen = 1
 	const maxPrimaryWidth = maxRecordBytes - stagedInputRecordHeaderBytes - vertexDeadlineTimeBytes

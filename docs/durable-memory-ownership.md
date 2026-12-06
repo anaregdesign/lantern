@@ -440,6 +440,18 @@ the application revision.
 Independent pins, Tarp internals, GC retention, and later recovery
 verification have separate lifetimes.
 
+**Startup Edge D4 deadline projection.** For a primary of width `P`, the
+[builder](../core/graphstore/tombstone_deadline_index.go) admits the fixed
+41 B floor value, validates the two encoded endpoint fields and derives one
+`P + 12` B deadline key. Apply borrows the copied batch arena. The native
+GraphOnly probe observed a 1,048,602 B primary, a 1,048,614 B projected key
+and a 1,056,768 B singleton arena released before reading the next primary.
+The reverse check on a marked cut holds the projected key and one reconstructed
+`P` B primary. Neither identity check decodes the endpoints; previously each
+decoded 1,048,586 B of strings for this row, after unescape scratch. The
+marker, revision and census still follow the exact data rows. Independent
+pins, Tarp backing, other recovery phases and allocator retention are separate.
+
 Native Graph Backup, restore and Snapshot image reads match each Vertex
 attachment to its ordered header and admit its exact indexed width before
 reading DATA. Complete Vertex pair scans use the same width proof, including
