@@ -182,6 +182,14 @@ Relay without borrowing endpoint rows or degree. A definite refusal leaves
 the earlier Originals unchanged. A present bucket alongside an applied
 Vertex Put does not qualify for this path.
 
+The floor-only path also serves ordinary local and peer Contribution Deletes
+beside an ordinary Append awaiting WAL repair on a different pair with a
+shared endpoint. The complete owner census compares the Append's accepted
+Edge pairs, not its endpoint set. Both cuts must prove the requested pair
+absent; the staged writer rechecks OUT, IN and Source absence. The fresh
+floor no longer uses graph-first capture. The earlier Append keeps its
+Original, and a present or overlapping pair does not gain this proof.
+
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
 every touching owner and borrows its incidence on the admitted cut. It keeps

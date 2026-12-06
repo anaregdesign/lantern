@@ -253,6 +253,12 @@ func (s *Executor) canStageContributionDeleteLocked(keys []graphcache.EdgeContri
 				scope != contributionDeleteAny && owner.RequiresIsolatedStorage() && owner.PreservesEndpoints() {
 				return !owner.TouchesEdges(touchesPair)
 			}
+			// The absent-pair writer needs neither the Append's endpoint
+			// rows nor its incidence, only disjoint accepted Edge keys.
+			if scope == contributionDeleteFloorsOnly && owner == nil && !add.receiptBearing() && add.addStorage.Floors.HasWriteScope() {
+				keys, err := tarpMutationKeys(add.GraphMutation())
+				return err == nil && !slices.ContainsFunc(graphOnlyAddStorageKeys(keys, add).Edges, touchesPair)
+			}
 		}
 		if !pendingGraphEffectTouchesEdgeEndpoints(op, endpoints) {
 			return true
