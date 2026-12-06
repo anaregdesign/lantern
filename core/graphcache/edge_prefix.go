@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"sort"
 	"strings"
@@ -495,11 +496,70 @@ func (c *GraphCache[S, T]) PrepareStoredEdgePrefixDelete(
 	if wholeBucket {
 		mode = storedCausalPrefixDelete
 	}
-	tx, err := c.prepareEdgeDelete(ctx, candidates, ts, expiration, true, mode)
+	tx, err := c.prepareEdgeDelete(ctx, candidates, ts, expiration, true, mode, nil)
 	if errors.Is(err, errStoredEdgeAddNeedsOwner) {
 		return nil, ErrStoredEdgePrefixPreimage
 	}
 	return tx, err
+}
+
+type storedEdgePrefixSelection[S comparable] struct {
+	limit uint32
+	scan  func(*graphstore.ReadView, time.Time) iter.Seq2[graphstore.FoldedEdge[S], error]
+	admit func(EdgeKey[S]) error
+	keys  []EdgeKey[S]
+}
+
+// PrepareAdmittedStoredEdgePrefixDelete selects and stages a clean prefix
+// Delete on one pinned cut at one application time. scan supplies distinct,
+// ordered live candidates within the admitted scope. admit runs before keeping
+// an accepted key. Neither callback may call back into GraphCache. An empty
+// selection returns no transaction.
+func (c *GraphCache[S, T]) PrepareAdmittedStoredEdgePrefixDelete(
+	ctx context.Context, limit uint32, ts hlc.Timestamp, expiration time.Time,
+	scan func(*graphstore.ReadView, time.Time) iter.Seq2[graphstore.FoldedEdge[S], error],
+	admit func(EdgeKey[S]) error,
+) ([]EdgeKey[S], *EdgeDeleteTransaction[S, T], error) {
+	if limit == 0 || scan == nil || admit == nil {
+		return nil, nil, errors.New("graphcache: admitted Edge prefix Delete requires a limit, scan and admission")
+	}
+	prefix := storedEdgePrefixSelection[S]{limit: limit, scan: scan, admit: admit}
+	tx, err := c.prepareEdgeDelete(ctx, nil, ts, expiration, true, storedEdgeDelete, &prefix)
+	if errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		err = ErrStoredEdgePrefixPreimage
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return prefix.keys, tx, nil
+}
+
+func (s *stagedEdgeDelete[S, T]) selectStoredEdgePrefixKeys(
+	ctx context.Context, view *graphstore.ReadView, now time.Time, prefix *storedEdgePrefixSelection[S],
+) ([]EdgeKey[S], error) {
+	var selected []EdgeKey[S]
+	var candidates uint32
+	for edge, err := range prefix.scan(view, now) {
+		if err != nil {
+			return nil, err
+		}
+		candidates++
+		key := EdgeKey[S](edge.Key)
+		_, accepted, err := s.storedDeletePreimage(ctx, view, key, now)
+		if err != nil {
+			return nil, s.storedDeletePlanError(ctx, err)
+		}
+		if accepted {
+			if err := prefix.admit(key); err != nil {
+				return nil, err
+			}
+			selected = append(selected, key)
+		}
+		if candidates == prefix.limit {
+			break
+		}
+	}
+	return selected, ctx.Err()
 }
 
 func (c *GraphCache[S, T]) deleteEdgesByPrefixHLC(ctx context.Context, tailPrefix, headPrefix string, limit int, ts hlc.Timestamp, expiration time.Time, strict bool, preflight func([]EdgeKey[S]) error, removals *AppliedEdgeRemovals[S]) ([]EdgeKey[S], error) {

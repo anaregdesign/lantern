@@ -112,13 +112,18 @@ func (s *stagedEdgeDelete[S, T]) retireStoredEndpointLocked(endpoint S) {
 	}
 }
 
-func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []EdgeKey[S], now time.Time, wholeBucket bool) (err error) {
+func (s *stagedEdgeDelete[S, T]) planStoredDeletes(
+	ctx context.Context, keys []EdgeKey[S], now time.Time, wholeBucket bool, prefix *storedEdgePrefixSelection[S],
+) (err error) {
 	c := s.cache
 	if c.storage == nil {
 		return errors.New("graphcache: committed Edge Delete requires bound storage")
 	}
 	if err := c.StorageError(); err != nil {
 		return err
+	}
+	if prefix != nil && !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return ErrStoredEdgePrefixPreimage
 	}
 	view, err := c.storage.read()
 	if err != nil {
@@ -128,22 +133,44 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 		if closeErr := view.Close(); closeErr != nil {
 			err = errors.Join(err, c.storage.fence(closeErr))
 		}
-		if err != nil && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
-			err = c.onlineStorageError(ctx, err)
-		}
 	}()
 	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
-		return err
+		return s.storedDeletePlanError(ctx, err)
 	}
+	if prefix != nil {
+		keys, err = s.selectStoredEdgePrefixKeys(ctx, view, now, prefix)
+		if err != nil || len(keys) == 0 {
+			return err
+		}
+		prefix.keys = keys
+	}
+	s.allocateOutcomes(len(keys))
+	err = s.planStoredDeletesWithBudget(ctx, view, keys, now, wholeBucket)
+	if err == nil && prefix != nil && len(s.accepted) != len(keys) {
+		err = fmt.Errorf("%w: admitted Edge prefix changed on its pinned cut", graphstore.ErrInvalidRow)
+	}
+	return s.storedDeletePlanError(ctx, err)
+}
+
+func (s *stagedEdgeDelete[S, T]) storedDeletePlanError(ctx context.Context, err error) error {
+	if err != nil && !errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		return s.cache.onlineStorageError(ctx, err)
+	}
+	return err
+}
+
+func (s *stagedEdgeDelete[S, T]) planStoredDeletesWithBudget(
+	ctx context.Context, view *graphstore.ReadView, keys []EdgeKey[S], now time.Time, wholeBucket bool,
+) error {
 	budget := graphstore.NewEdgeSourceRetirementBudget()
-	err = s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
+	err := s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
 	if !errors.Is(err, graphstore.ErrSourceRetirementStagedLimit) {
 		return err
 	}
 	if err := budget.Close(); err != nil {
 		return err
 	}
-	budget, err = c.storage.db.BeginEdgeSourceCandidate(ctx)
+	budget, err = s.cache.storage.db.BeginEdgeSourceCandidate(ctx)
 	if err != nil {
 		return err
 	}
@@ -151,6 +178,13 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletes(ctx context.Context, keys []E
 	s.accepted = s.accepted[:0]
 	s.plans = s.plans[:0]
 	return s.planStoredDeletesAt(ctx, view, keys, now, wholeBucket, budget)
+}
+
+func (s *stagedEdgeDelete[S, T]) storedDeletePreimage(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], now time.Time,
+) (edgeCausalPreimage, bool, error) {
+	before, err := s.cache.readSettledEdgeWritePreimageLocked(ctx, view, key)
+	return before, err == nil && (s.expireAt.IsZero() || before.state().transition(deleteWrite, s.ts, now) == installDelete), err
 }
 
 func (s *stagedEdgeDelete[S, T]) planStoredDeletesAt(ctx context.Context, view *graphstore.ReadView,
@@ -176,11 +210,11 @@ func (s *stagedEdgeDelete[S, T]) planStoredDeletesAt(ctx context.Context, view *
 			s.outcomes[i].Existed = remains
 		} else {
 			physical := graphstore.EdgeKey[S](key)
-			before, err := c.readSettledEdgeWritePreimageLocked(ctx, view, key)
+			before, allowed, err := s.storedDeletePreimage(ctx, view, key, now)
 			if err != nil {
 				return err
 			}
-			if !floorFree && before.state().transition(deleteWrite, s.ts, now) != installDelete {
+			if !allowed {
 				continue
 			}
 			var committed *edgeCausalPreimage

@@ -511,22 +511,35 @@ with their Sources and causal rows, with the original pin unchanged through
 selection. It covers the recorded GraphOnly and Receipt rebuild profiles,
 not other repair or compatibility projections.
 
-**Remaining foreground term: clean Edge Prefix Delete.**
-[`commitStoredEdgePrefixDelete`](../server/internal/dataruntime/prefix.go)
-collects up to the effective live-candidate count before the staged causal
-decision and publisher preflight. For `N` live candidates, the stage forms
-while the `O(N)` candidate slots and their decoded endpoint backing are
-still live, even if the exact operation accepts fewer or none. A tail can
-share backing within its scan. The count and per-record envelopes are
-finite, but neither the incoming prefix width nor the exact relay limit
-bounds this retained key work as staged Vertex Prefix Delete does.
-A native GraphOnly example with a 512-byte frame limit rejected all three
-candidates at 819 bytes even though the first two already required 574 bytes.
-The definite refusal left the selected cut and Original custody unchanged;
-a one-victim retry selected while an admitted Backup retained and streamed
-the old cut. Changing admission requires preserving the count of live
-candidates before causal skips while charging accepted identities, not
-rejecting a batch solely because its skipped candidates would overflow.
+**Clean Edge Prefix Delete.**
+[`commitAdmittedStoredEdgePrefixDelete`](../server/internal/dataruntime/prefix.go)
+uses one pinned reader and application sample under the serving and Graph
+stage locks. The scoped Source-order scan counts live candidates before causal
+filtering. It checks the same header/D3/D4 decision used by the stage, then
+charges only accepted identities before retaining them. The exact Delete
+relay frame (if limited) and 32 MiB WAL record, including accepted indexes,
+both bound the retained endpoint bytes. The effective candidate limit and
+the per-item framing bound the accepted slots. Retained strings own decoded
+endpoints, not composite keys; repeated tails can share backing.
+
+Add one stopped tail iterator and one stopped head iterator to the accepted
+set during the scan, including their seek bounds and the current raw and
+decoded keys. The one-candidate Source fold and the subsequent causal point
+probes are sequential, not two concurrent per-candidate workspaces. Both use
+bounded rows under `R` and do not retain an entry for a skipped candidate.
+The scan unwinds before the stage builds Source edits on the same reader and
+time. The accepted vector, stage slots and final protobuf fields share the
+endpoint strings; account for their separate descriptors and the writer
+preparation and encoding, not another decoded candidate collection. The
+selection pin closes before the writer. An already-pinned Backup still owns
+its old engine version independently through selection and streaming.
+
+In certified GraphOnly and Receipt tests, a 512-byte frame limit stops at
+the second candidate (574 bytes), not the third (819 bytes). No selected
+revision, Origin, relay or repair custody changes; the one-victim retry
+selects while the Backup still holds the prior pin. This covers ordinary
+clean stored publication, not dirty candidate ordering, an applied Reset,
+Original repair, or an embedded compatibility projection.
 
 This is a scoped serving ledger, not a total memory cap. It does not qualify
 other Snapshot/repair projection profiles, the independent Origin witness,
