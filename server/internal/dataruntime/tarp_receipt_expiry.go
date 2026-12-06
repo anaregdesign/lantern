@@ -19,6 +19,8 @@ const (
 	tarpReceiptPruneBytes = 4 << 20
 )
 
+var errTarpReceiptPrunePageFull = errors.New("tarp receipt prune page full")
+
 // advanceReceiptClock linearizes time observation independently of reclaim.
 // It also serves read-only status and capability requests.
 func (r *tarpRelay) advanceReceiptClock(ms int64) error {
@@ -141,15 +143,19 @@ func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receip
 				more = true
 				break
 			}
-			raw, err := snap.GetContext(ctx, key)
-			if err != nil {
-				return err
-			}
-			// A single legal row may exceed the soft budget; always make
-			// progress on that row without buffering the rest of the wave.
-			if len(effects) > 0 && len(raw) > tarpReceiptPruneBytes-bytesRead {
+			raw, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+				// The first expired row may exceed the soft page budget.
+				if len(effects) > 0 && width > int64(tarpReceiptPruneBytes-bytesRead) {
+					return errTarpReceiptPrunePageFull
+				}
+				return nil
+			})
+			if err == errTarpReceiptPrunePageFull {
 				more = true
 				break
+			}
+			if err != nil {
+				return err
 			}
 			row, err := decodeTarpReceipt(raw, id[:])
 			if err != nil {
