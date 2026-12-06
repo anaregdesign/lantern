@@ -248,7 +248,7 @@ func (u *stagedIndexedDeadlineUndo[K, V]) restore(h *indexedCausalDeadlineHeap[K
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLocked(
 	keys []EdgeKey[S], ts hlc.Timestamp, expiration, now time.Time,
 ) (*stagedEdgeDelete[S, T], error) {
-	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, appliedEdgeDelete)
+	return c.prepareStagedEdgeDeleteLockedWithCapacity(context.Background(), keys, ts, expiration, now, true, appliedEdgeDelete, nil)
 }
 
 func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
@@ -257,6 +257,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	ts hlc.Timestamp,
 	expiration, now time.Time,
 	strict bool, mode edgeDeleteMode,
+	prefix *storedEdgePrefixSelection[S],
 ) (_ *stagedEdgeDelete[S, T], err error) {
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Delete requires a publication gate")
@@ -268,10 +269,7 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		(!c.storage.readsSettledEdgeBarrierPoints || !c.readsCertifiedServingEdgeFloorsLocked()) {
 		return nil, graphstore.ErrGenerationChanged
 	}
-	stage := &stagedEdgeDelete[S, T]{
-		cache: c, outcomes: make(DeleteOutcomes, len(keys)),
-		accepted: make([]IndexedEdgeDelete[S], 0, len(keys)), ts: ts, expireAt: expiration,
-	}
+	stage := &stagedEdgeDelete[S, T]{cache: c, ts: ts, expireAt: expiration}
 	defer func() {
 		if err != nil {
 			stage.releaseEdit()
@@ -279,8 +277,12 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 	}()
 	stored := mode != appliedEdgeDelete
 	if stored {
-		err = stage.planStoredDeletes(ctx, keys, now, mode == storedCausalPrefixDelete)
+		err = stage.planStoredDeletes(ctx, keys, now, mode == storedCausalPrefixDelete, prefix)
+		if prefix != nil && len(prefix.keys) == 0 {
+			return nil, err
+		}
 	} else {
+		stage.allocateOutcomes(len(keys))
 		err = stage.prepareFallbackCausalEditsLocked(ctx, keys)
 		if err == nil {
 			err = stage.planCacheDeletes(keys, now)
@@ -298,6 +300,11 @@ func (c *GraphCache[S, T]) prepareStagedEdgeDeleteLockedWithCapacity(
 		return nil, err
 	}
 	return stage, nil
+}
+
+func (s *stagedEdgeDelete[S, T]) allocateOutcomes(count int) {
+	s.outcomes = make(DeleteOutcomes, count)
+	s.accepted = make([]IndexedEdgeDelete[S], 0, count)
 }
 
 func (s *stagedEdgeDelete[S, T]) captureBucketUndoLocked() error {

@@ -54,16 +54,16 @@ func (r *Rows[K, V]) CertifiedContributionTombstone(ctx context.Context, cut Gen
 }
 
 // OldestContributionTombstoneDeadlineExcluding uses one checked ordered
-// successor per masked key and at most one additional candidate.
-func (r *Rows[K, V]) OldestContributionTombstoneDeadlineExcluding(ctx context.Context, cut GenerationRows, excluded map[FloorKey[K]]struct{}) (time.Time, bool, error) {
+// successor per masked key and at most one additional candidate. The optional
+// predicate borrows each identity and must not retain it.
+func (r *Rows[K, V]) OldestContributionTombstoneDeadlineExcluding(ctx context.Context, cut GenerationRows, excluded func(FloorKey[K]) bool) (time.Time, bool, error) {
 	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
-	if len(excluded) == 0 {
+	if excluded == nil {
 		return index.oldest(ctx, cut, nil)
 	}
 	return index.oldest(ctx, cut, func(row tarp.Entry) (bool, error) {
 		key, err := r.decodeFloorKey(ContributionTombstone, row.Key)
-		_, masked := excluded[key]
-		return masked, err
+		return err == nil && excluded(key), err
 	})
 }
 

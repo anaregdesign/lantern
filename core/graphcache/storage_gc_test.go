@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -510,6 +511,88 @@ func TestOnlineStorageExpiryReclaimsFiniteVertexConnectedByPendingAdd(t *testing
 		t.Run(trial.name, func(t *testing.T) {
 			testExpiryOfOmittedConnectedFiniteVertex(t, trial.profile, trial.retireContribution, trial.corruptDegree, trial.writePoints)
 		})
+	}
+}
+
+func TestOnlineStorageExpiryAdmitsWideSettledIncidence(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(7000, 0).UTC()
+	cutoff := now.Add(time.Minute)
+	later := cutoff.Add(time.Second)
+	const due, future = "data:due", "data:future"
+	// Escaping makes both first adjacency keys wider than the Vertex discovery page.
+	neighbor := "data:wide-" + strings.Repeat("\x00", 1<<19)
+	expired := graphstore.Vertex[string]{Value: "original", Expiration: cutoff, HLC: hlc.Timestamp{WallNs: 2}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, due, expired),
+			rows.PutVertex(w, gen, future, graphstore.Vertex[string]{Expiration: later}),
+			rows.PutVertex(w, gen, neighbor, graphstore.Vertex[string]{}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: due, Head: neighbor}, graphstore.Edge{}, graphstore.Source{Weight: 1}),
+			putTestResetEdge(rows, w, gen, graphstore.EdgeKey[string]{Tail: neighbor, Head: due}, graphstore.Edge{}, graphstore.Source{Weight: 1}),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db),
+		db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	if _, _, resident, _ := graph.vertices.PeekResident(due); resident || graph.VertexCount() != 3 {
+		t.Fatal("connected finite Vertex was not omitted on the certified cut")
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	now = cutoff
+	refused := &tarp.OpError{Operation: "expiry", Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+	maintenance := storageMaintenance{ownsSettledGraph: true, run: func(func() error) error { return refused }}
+	_, err = graph.reclaimOnlineStorageTurn(ctx, maintenance, now, 1)
+	sweep := graph.storage.onlineExpiry
+	if !errors.Is(err, refused) || db.CommittedRevision() != old.Revision || graph.VertexCount() != 3 ||
+		graph.StorageError() != nil || sweep == nil || !sweep.at.Equal(cutoff) || sweep.cursor.Generation() != 0 {
+		t.Fatalf("definite refusal advanced or fenced the Vertex page: %v", err)
+	}
+
+	now = later
+	maintenance.run = func(commit func() error) error { return commit() }
+	if turn, err := graph.reclaimOnlineStorageTurn(ctx, maintenance, now, 1); err != nil || !turn.more ||
+		graph.storage.onlineExpiry != sweep || !sweep.at.Equal(cutoff) ||
+		db.CommittedRevision() != old.Revision+1 || graph.VertexCount() != 2 || graph.EdgeCount() != 2 {
+		t.Fatalf("retry with wide settled incidence = %+v/%v", turn, err)
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		snap, gen := view.Snapshot, view.Generation
+		if _, found, err := rows.GetVertexHeader(ctx, snap, gen, due); err != nil || found {
+			t.Fatalf("selected expired Vertex = %t/%v", found, err)
+		}
+		if _, found, err := rows.GetVertexHeader(ctx, snap, gen, future); err != nil || !found {
+			t.Fatalf("retry moved the frozen cutoff: %t/%v", found, err)
+		}
+		if floor, found, err := rows.GetFloor(snap, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexBarrier, Key: due}); err != nil || !found || floor.HLC != expired.HLC {
+			t.Fatalf("selected expiry barrier = %+v/%t/%v", floor, found, err)
+		}
+		if degree, err := rows.GetTopologyDegree(snap, gen, due); err != nil || degree != (graphstore.TopologyDegree{In: 1, Out: 1}) {
+			t.Fatalf("expiry changed the incident Edge ownership: %+v/%v", degree, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, due); err != nil || !found || row != expired {
+		t.Fatalf("old pinned Vertex = %+v/%t/%v", row, found, err)
 	}
 }
 
@@ -2606,13 +2689,14 @@ func TestCertifiedEdgeDeadlineExpiryRejectsZeroClockHeaderDrift(t *testing.T) {
 
 func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		overlap     bool
-		unprojected bool
+		name          string
+		overlap       bool
+		unprojected   bool
+		wideSuccessor bool
 	}{
 		{name: "pending renewal masks the new committed minimum"},
 		{name: "due floor has its own pending renewal", overlap: true},
-		{name: "unprojected header with a disjoint pending renewal", unprojected: true},
+		{name: "unprojected header with a disjoint renewal and wide successor", unprojected: true, wideSuccessor: true},
 		{name: "unprojected header with an overlapping pending renewal", unprojected: true, overlap: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2622,7 +2706,8 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
-			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			codec := new(expiryRetryKeyCodec)
+			rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2630,6 +2715,9 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			due, soon, later, renewed := now.Add(time.Minute), now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
 			key := func(head string) EdgeKey[string] { return EdgeKey[string]{Tail: "tail", Head: head} }
 			floorOnly, retained, masked, future := key("floor-only"), key("earlier-retained"), key("masked"), key("future")
+			if tc.wideSuccessor {
+				future.Head += strings.Repeat("\x00", 1<<19)
+			}
 			floorKey := func(kind graphstore.FloorKind, edge EdgeKey[string]) graphstore.FloorKey[string] {
 				return graphstore.FloorKey[string]{Kind: kind, Tail: edge.Tail, Head: edge.Head}
 			}
@@ -2692,6 +2780,22 @@ func TestHeapFreeOnlineEdgeDeadlineExpiryKeepsExactPendingOwners(t *testing.T) {
 			pending := graph.storage.pendingEdgeFloors[ownerKey]
 			before := graph.CausalMetadataStats()
 			beforeWitness := graph.appliedEdgeTombstoneWitness()
+			if tc.wideSuccessor {
+				refused := &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+				var beforeCursor graphstore.ExpiryCursor
+				_, _, _, err := graph.reclaimOnlineStorage(ctx, func(work func() error) error {
+					beforeCursor = graph.storage.onlineExpiry.cursor
+					codec.encodeErr = refused
+					defer func() { codec.encodeErr = nil }()
+					return work()
+				}, due)
+				sweep := graph.storage.onlineExpiry
+				if !errors.Is(err, refused) || graph.StorageError() != nil || db.CommittedRevision() != old.Revision ||
+					graph.appliedEdgeTombstoneWitness() != beforeWitness || graph.CausalMetadataStats() != before ||
+					sweep == nil || !sweep.at.Equal(due) || !reflect.DeepEqual(sweep.cursor, beforeCursor) {
+					t.Fatalf("refused D4 page changed its selected cut or cursor: %v", err)
+				}
+			}
 			_, _, _, err = graph.reclaimOnlineStorage(ctx, func(work func() error) error { return work() }, due)
 			heap := graph.edgeTombstoneDeadlines
 			if !graph.storage.omitsSettledEdgeTombstoneDeadlines || heap.entries != nil || heap.positions != nil || heap.peak != 0 {

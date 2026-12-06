@@ -345,10 +345,18 @@ func (o *EdgeFloorReplayOverlay[K, V]) putFloor(ctx context.Context, snap *tarp.
 			if err := index.checkCompanion(ctx, snap, o.id, key, old.Expiration); err != nil {
 				return err
 			}
-			batch.Delete(index.key(o.id, key, old.Expiration))
+			projected, err := index.key(o.id, key, old.Expiration)
+			if err != nil {
+				return err
+			}
+			batch.Delete(projected)
 		}
 		if len(row) != 0 {
-			batch.Put(index.key(o.id, key, floor.Expiration), nil)
+			projected, err := index.key(o.id, key, floor.Expiration)
+			if err != nil {
+				return err
+			}
+			batch.Put(projected, nil)
 		}
 	}
 	batch.Put(key, row)

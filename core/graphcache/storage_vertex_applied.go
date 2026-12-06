@@ -616,10 +616,10 @@ func (c *GraphCache[S, T]) committedEndpointIncidenceLocked(ctx context.Context,
 
 func (c *GraphCache[S, T]) checkCommittedEndpointAdjacencyLocked(ctx context.Context, view *graphstore.ReadView, key S, degree graphstore.TopologyDegree) error {
 	rows := c.storage.rows
-	if err := checkStoredIncidencePresence(rows.EdgeHeadsRange(ctx, view.Rows(), key, "", "", nil), degree.Out); err != nil {
+	if err := checkStoredIncidencePresence(rows.EdgeHeadsRangeWithReadAdmission(ctx, view.Rows(), key, "", "", nil, admitStoredAdjacencyKey), degree.Out); err != nil {
 		return err
 	}
-	return checkStoredIncidencePresence(rows.IncomingEdges(ctx, view.Snapshot, view.Generation, key), degree.In)
+	return checkStoredIncidencePresence(rows.IncomingEdgesWithReadAdmission(ctx, view.Snapshot, view.Generation, key, admitStoredAdjacencyKey), degree.In)
 }
 
 // A zero degree can represent a missing derived row. Check the first

@@ -2,13 +2,20 @@ package integration_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/service"
@@ -308,4 +315,63 @@ func TestTarpEdgePrefixDeleteAfterReopen(t *testing.T) {
 			t.Fatalf("reopened edges = %q", got)
 		}
 	})
+}
+
+func TestGraphOnlyEdgePrefixDeleteFrameAdmissionOverRealConnect(t *testing.T) {
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	t.Setenv("LANTERN_MAX_SEND_MSG_BYTES", "512")
+	cfg, err := provider.NewConfig(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.Enabled = false
+	rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRT)
+	executor := rt.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := provider.NewRuntimeCertified(rt, executor, rt.Replication(), cfg.Net); err != nil {
+		t.Fatal(err)
+	}
+	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("provider did not select native GraphOnly staging")
+	}
+	server := newConnectTestServerWithOptions(t, executor, nil, connect.WithSendMaxBytes(cfg.Net.MaxSendMsgBytes))
+	rpc := graphv1connect.NewLanternServiceClient(h2cClient(), server.url)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	heads := []string{"p:a", "p:b", "p:c"}
+	for i := range heads {
+		heads[i] += strings.Repeat("x", 220)
+		if result, err := rpc.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{
+			Edge: &pb.Edge{Tail: "tail", Head: heads[i], Weight: 1},
+		})); err != nil || result.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("PutEdge to %q = %v/%v", heads[i], result, err)
+		}
+	}
+	before := executor.LocalSeq(rt.NodeID())
+	req := &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail", HeadPrefix: "p:", Limit: uint32(len(heads))}
+	if reply, err := rpc.DeleteEdgesByPrefix(ctx, connect.NewRequest(req)); reply != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		executor.LocalSeq(rt.NodeID()) != before {
+		t.Fatalf("oversized prefix changed the committed Origin: %v/%v", reply, err)
+	}
+	for _, head := range heads {
+		if _, err := rpc.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: head})); err != nil {
+			t.Fatalf("oversized prefix changed Edge to %q: %v", head, err)
+		}
+	}
+	req.Limit = 1
+	if reply, err := rpc.DeleteEdgesByPrefix(ctx, connect.NewRequest(req)); err != nil || reply.Msg.GetDeleted() != 1 ||
+		executor.LocalSeq(rt.NodeID()) != before+1 {
+		t.Fatalf("bounded retry did not commit one exact Delete: %v/%v", reply, err)
+	}
+	for i, head := range heads {
+		_, err := rpc.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: head}))
+		if i == 0 && connect.CodeOf(err) != connect.CodeNotFound || i != 0 && err != nil {
+			t.Fatalf("selected Edge to %q: %v", head, err)
+		}
+	}
 }

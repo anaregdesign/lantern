@@ -81,6 +81,10 @@ func TestLanternModuleBoundaries(t *testing.T) {
 						(inPath(imported, "go.opentelemetry.io/otel") || inPath(imported, "github.com/prometheus/client_golang")) {
 						t.Errorf("%s imports observability implementation %q from the data runtime", source, imported)
 					}
+					if module.path == "server" && inPath(source, "replication") && !strings.HasSuffix(source, "_test.go") &&
+						inPath(imported, lantern+"/core/graphstore") {
+						t.Errorf("%s imports GraphStore implementation %q from replication", source, imported)
+					}
 					if module.path == "server" && inPath(source, "internal/rpcwire") && !strings.HasSuffix(source, "_test.go") &&
 						(inPath(imported, tarp) || inPath(imported, lantern) && !inPath(imported, lantern+"/pb") &&
 							imported != protoSchemaPackage && imported != requestBudgetPackage) {

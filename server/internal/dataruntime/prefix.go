@@ -3,11 +3,14 @@ package dataruntime
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -15,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
@@ -294,6 +298,7 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 			(!overPending || s.hasCertifiedGraphOnlyVertexOwner(graph)),
 	}
 	defer publication.leave()
+	admit := s.storedVertexPrefixDeleteAdmission(ts, expiration)
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {
 		op = vertexPrefixDeleteOp(keys)
@@ -307,11 +312,11 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 		if err := publication.enterOrigin(ctx); err != nil {
 			return 0, err
 		}
-		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, admit, preflight)
 	case overPending:
-		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, preflight, exactIncidence)
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, admit, preflight, exactIncidence)
 	default:
-		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, preflight)
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, admit, preflight)
 	}
 	if err != nil {
 		return 0, prefixDeleteError(err)
@@ -337,6 +342,47 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 		return 0, err
 	}
 	return len(keys), nil
+}
+
+func (s *Executor) storedVertexPrefixDeleteAdmission(ts hlc.Timestamp, expiration time.Time) func(string) error {
+	charge := s.storedPrefixDeleteAdmission(ts, expiration, 4) // MutationOp.delete_vertices
+	return func(key string) error {
+		return charge(protowire.SizeTag(1) + protowire.SizeBytes(len(key))) // DeleteVerticesRequest.keys
+	}
+}
+
+func (s *Executor) storedEdgePrefixDeleteAdmission(ts hlc.Timestamp, expiration time.Time) func(graphcache.EdgeKey[string]) error {
+	charge := s.storedPrefixDeleteAdmission(ts, expiration, 11) // MutationOp.delete_edges
+	return func(key graphcache.EdgeKey[string]) error {
+		width := proto.Size(&pb.EdgeKey{Tail: key.Tail, Head: key.Head})
+		return charge(protowire.SizeTag(1) + protowire.SizeBytes(width)) // DeleteEdgesRequest.edges
+	}
+}
+
+// Charge each selected key and its accepted index before retaining it,
+// including the growing length prefixes. Final preflight still validates the
+// complete mutation.
+func (s *Executor) storedPrefixDeleteAdmission(ts hlc.Timestamp, expiration time.Time, arm protowire.Number) func(int) error {
+	mutationHeader := proto.Size(s.newLocalDeleteMutationLocked(nil, ts, expiration))
+	limit := 0
+	if s.frames != nil {
+		limit = s.frames.maxBytes
+	}
+	var retainedBytes, count int
+	return func(itemBytes int) error {
+		requestBytes := retainedBytes + itemBytes
+		opBytes := protowire.SizeTag(arm) + protowire.SizeBytes(requestBytes)
+		mutationBytes := mutationHeader + protowire.SizeTag(4) + protowire.SizeBytes(opBytes)
+		if _, err := graphEffectBodySize("Delete", walwire.GraphHeaderSize+mutationBytes, graphDeleteEffectWALHeaderSize, graphEffectIndexBytes, count+1); err != nil {
+			return publicationShapeError("Delete", err)
+		}
+		frameBytes := protowire.SizeTag(1) + protowire.SizeBytes(mutationBytes)
+		if err := checkReplicationFrameSize(frameBytes, limit); err != nil {
+			return publicationShapeError("Delete", s.replicationFrameCapacityError(err))
+		}
+		retainedBytes, count = requestBytes, count+1
+		return nil
+	}
 }
 
 func vertexPrefixDeleteOp(keys []string) *pb.MutationOp {
@@ -577,6 +623,10 @@ func edgePrefixOwnsVertexAbsences(effect mutationlog.MutationOp) bool {
 // The caller owns the publication write gate. Mutations, generation switches
 // and storage GC cannot advance the selected cut between discovery and staging.
 func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], in *pb.DeleteEdgesByPrefixRequest, limit uint32, ts hlc.Timestamp, expiration time.Time, pending edgePrefixPendingOrder) (int, error) {
+	if s.namespaceFormat == keyspace.Version && s.publicationFaultCount == 0 && pending == (edgePrefixPendingOrder{}) &&
+		graph.UsesSettledUnprojectedEdgeHeaders() {
+		return s.commitAdmittedStoredEdgePrefixDelete(ctx, graph, in, limit, ts, expiration)
+	}
 	var candidates []graphcache.EdgeKey[string]
 	err := s.captureGraphRows(ctx, func(read graphRead) error {
 		var mask func(string) (bool, error)
@@ -632,14 +682,49 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 			accepted = append(accepted, candidates[i])
 		}
 	}
+	return publication.commitStoredEdgePrefixDelete(ctx, stage, accepted, ts, expiration)
+}
+
+func (s *Executor) commitAdmittedStoredEdgePrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], in *pb.DeleteEdgesByPrefixRequest, limit uint32, ts hlc.Timestamp, expiration time.Time) (int, error) {
+	rows, err := diskRows()
+	if err != nil {
+		return 0, graphReadError(err)
+	}
+	scope := graphcache.AdmittedQueryView(ctx)
+	scan := func(view *graphstore.ReadView, now time.Time) iter.Seq2[graphstore.FoldedEdge[string], error] {
+		read := graphRead{cut: view, rows: rows, now: now, scope: scope}
+		return func(yield func(graphstore.FoldedEdge[string], error) bool) {
+			for edge, err := range read.scopedEdges(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), "", "") {
+				if !yield(edge, graphReadError(err)) {
+					return
+				}
+			}
+		}
+	}
+	s.receiptOriginCutMu.Lock()
+	defer s.receiptOriginCutMu.Unlock()
+	publication := stagedPublication{service: s}
+	defer publication.failClosedOnPanic()
+	accepted, stage, err := graph.PrepareAdmittedStoredEdgePrefixDelete(ctx, limit, ts, expiration, scan, s.storedEdgePrefixDeleteAdmission(ts, expiration))
+	if err != nil {
+		return 0, prefixDeleteError(err)
+	}
+	if stage == nil {
+		return 0, rpcwire.ContextError(ctx.Err())
+	}
+	defer stage.Abort()
+	return publication.commitStoredEdgePrefixDelete(ctx, stage, accepted, ts, expiration)
+}
+
+func (p *stagedPublication) commitStoredEdgePrefixDelete(ctx context.Context, stage *graphcache.EdgeDeleteTransaction[string, *pb.Vertex], accepted []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (int, error) {
 	if len(accepted) == 0 {
 		return 0, rpcwire.ContextError(ctx.Err())
 	}
 	op := edgePrefixDeleteOp(accepted)
-	if err := s.preflightLocalGraphDeleteLocked(op, ts, expiration); err != nil {
+	if err := p.service.preflightLocalGraphDeleteLocked(op, ts, expiration); err != nil {
 		return 0, err
 	}
-	if err := publication.commitLocalStoredDelete(ctx, stage, op, ts, expiration, allAcceptedIndexes(len(accepted))); err != nil {
+	if err := p.commitLocalStoredDelete(ctx, stage, op, ts, expiration, allAcceptedIndexes(len(accepted))); err != nil {
 		return 0, err
 	}
 	return len(accepted), nil

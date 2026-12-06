@@ -12,7 +12,7 @@ func vertexDeadlinePrefix(gen uint64, family byte) []byte {
 	return deadlineRowPrefix(gen, family)
 }
 
-func vertexDeadlineKey(gen uint64, primary []byte, deadline time.Time) []byte {
+func vertexDeadlineKey(gen uint64, primary []byte, deadline time.Time) ([]byte, error) {
 	return tombstoneDeadlineIndexes[vertexDeadlineIndex].key(gen, primary, deadline)
 }
 
@@ -92,7 +92,7 @@ func (r *Rows[K, V]) CertifiedVertexTombstone(ctx context.Context, cut Generatio
 // this exact generation. The second result reports projection certification;
 // a certified empty table returns a zero deadline.
 func (v GenerationRows) OldestVertexTombstoneDeadline(ctx context.Context) (time.Time, bool, error) {
-	return v.oldestVertexTombstoneDeadline(ctx, nil)
+	return tombstoneDeadlineIndexes[vertexDeadlineIndex].oldest(ctx, v, nil)
 }
 
 // VerifyVertexTombstoneAdmission proves that the certified hidden graph was
@@ -113,22 +113,18 @@ func VerifyVertexTombstoneAdmission(ctx context.Context, snap *tarp.Snapshot, ge
 	return nil
 }
 
-// OldestVertexTombstoneDeadlineExcluding uses the exact generation cut and
-// skips only identities replaced by the caller's pending overlay. It checks
-// at most len(excluded)+1 distinct entries of a certified projection.
-func (r *Rows[K, V]) OldestVertexTombstoneDeadlineExcluding(ctx context.Context, v GenerationRows, excluded map[K]struct{}) (time.Time, bool, error) {
-	if len(excluded) == 0 {
-		return v.OldestVertexTombstoneDeadline(ctx)
+// OldestVertexTombstoneDeadlineExcluding checks one ordered successor per
+// masked Vertex and at most one survivor. The optional predicate borrows
+// each checked identity and must not retain it.
+func (r *Rows[K, V]) OldestVertexTombstoneDeadlineExcluding(ctx context.Context, cut GenerationRows, excluded func(K) bool) (time.Time, bool, error) {
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
+	if excluded == nil {
+		return index.oldest(ctx, cut, nil)
 	}
-	return v.oldestVertexTombstoneDeadline(ctx, func(row tarp.Entry) (bool, error) {
+	return index.oldest(ctx, cut, func(row tarp.Entry) (bool, error) {
 		key, err := r.decodeFloorKey(VertexTombstone, row.Key)
-		_, found := excluded[key.Key]
-		return found, err
+		return err == nil && excluded(key.Key), err
 	})
-}
-
-func (v GenerationRows) oldestVertexTombstoneDeadline(ctx context.Context, skip func(tarp.Entry) (bool, error)) (time.Time, bool, error) {
-	return tombstoneDeadlineIndexes[vertexDeadlineIndex].oldest(ctx, v, skip)
 }
 
 func verifyVertexDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64, hidden bool) error {

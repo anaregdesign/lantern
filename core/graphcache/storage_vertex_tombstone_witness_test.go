@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,11 +24,12 @@ func TestDurableVertexTombstoneMinimumAndCapacityFollowAppliedOverlay(t *testing
 	}
 	now := time.Unix(1000, 0).UTC()
 	first, second := now.Add(time.Minute), now.Add(2*time.Minute)
+	successor := "second-" + strings.Repeat("\x00", 1<<19)
 	stamp := hlc.Timestamp{WallNs: 1}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(
 			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "first"}, graphstore.Floor{HLC: stamp, Expiration: first}),
-			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "second"}, graphstore.Floor{HLC: stamp, Expiration: second}),
+			rows.PutFloor(w, gen, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: successor}, graphstore.Floor{HLC: stamp, Expiration: second}),
 		)
 	}); err != nil {
 		t.Fatal(err)
@@ -59,6 +61,11 @@ func TestDurableVertexTombstoneMinimumAndCapacityFollowAppliedOverlay(t *testing
 	}
 
 	initial := c.CausalMetadataStats()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
 	var nextStamp = hlc.Timestamp{WallNs: 3}
 	items := []VertexItem[string, string]{{Key: "first", Value: "restored"}}
 	stage := func() *VertexPutTransaction[string, string] {
@@ -74,18 +81,27 @@ func TestDurableVertexTombstoneMinimumAndCapacityFollowAppliedOverlay(t *testing
 		}
 		return tx
 	}
+	keys := StorageKeys[string]{Vertices: []string{"first"}}
+	expected := c.AppliedVertexTombstoneWitness()
+	write := func(tx *VertexPutTransaction[string, string], reject error) (graphstore.VertexTombstoneWitness, error) {
+		return db.UpdateRowsWithVertexTombstoneWitness(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, rows, snap, w, g, keys); err != nil {
+				return err
+			}
+			return reject
+		}, nil, expected)
+	}
 	tx := stage()
+	refused := &tarp.OpError{Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+	_, err = write(tx, refused)
 	tx.Abort()
-	if got := c.CausalMetadataStats(); got != initial || !got.OldestVertexRetentionDeadline.Equal(first) {
-		t.Fatalf("abort changed applied Stats: %+v -> %+v", initial, got)
+	if got := c.CausalMetadataStats(); !errors.Is(err, refused) || got != initial || !got.OldestVertexRetentionDeadline.Equal(first) ||
+		db.CommittedRevision() != old.Revision || c.AppliedVertexTombstoneWitness() != expected || c.StorageError() != nil {
+		t.Fatalf("refused write changed the applied cut: %+v -> %+v, %v", initial, got, err)
 	}
 	tx = stage()
 	defer tx.Abort()
-	keys := StorageKeys[string]{Vertices: []string{"first"}}
-	expected := c.AppliedVertexTombstoneWitness()
-	published, err := db.UpdateRowsWithVertexTombstoneWitness(ctx, func(g uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-		return tx.StoreRows(ctx, rows, snap, w, g, keys)
-	}, nil, expected)
+	published, err := write(tx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +114,10 @@ func TestDurableVertexTombstoneMinimumAndCapacityFollowAppliedOverlay(t *testing
 	if stats.VertexEntries != 2 || !stats.OldestVertexRetentionDeadline.Equal(second) || len(c.vertexTombstoneEdits) != 0 {
 		t.Fatalf("committed Put changed the D4 overlay accounting: %+v", stats)
 	}
-	if err := db.Close(); err != nil {
+	if oldest, certified, err := old.Rows().OldestVertexTombstoneDeadline(ctx); err != nil || !certified || !oldest.Equal(first) {
+		t.Fatalf("old cut lost its unmasked minimum: %v/%t/%v", oldest, certified, err)
+	}
+	if err := errors.Join(old.Close(), db.Close()); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.CausalMetadataStats(); got != stats {

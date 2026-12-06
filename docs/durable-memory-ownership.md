@@ -53,7 +53,266 @@ Structural expiry discovery admits up to 128 Edge headers per turn. Its 1 MiB an
 
 Ordinary expiry checks each candidate's value width on the writer cut before comparing its captured bytes. A malformed replacement refuses the page; a valid changed preimage is skipped. Startup checks the 20-byte cutoff before reading its DATA.
 
-For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in separate pages. Each page has its own allowance of up to 128 ordered pairs or primary keys and 1 MiB of their encoded bytes, with progress for one valid wide item. It checks for a continuation without reconstructing the next key. The synchronous one-bucket shortcut still limits the fold to what its writer can check with primary coverage. Between turns the paged proof retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change.
+**Online finite Vertex expiry writer workspace.** In certified namespaced
+GraphOnly and Receipt serving, the [online sweep](../core/graphcache/storage_gc.go)
+holds one discovery plan under its expiry mutex. Let `P` be the encoded keys
+and fixed headers retained from the page, including its new continuation key
+if distinct: at most 1 MiB and 128 visits, or one valid wide first record
+within `R = 33 MiB`. The plan survives until the writer returns. The writer
+rechecks the generation and exact header before decoding a surviving identity.
+Its effects add up to `P` in decoded string bytes; the omission check's slice
+copies effect descriptors, not key backing. Prior cursor positions are shared
+with the sweep, not recopied into each plan.
+
+Let `K` be the widest encoded Vertex key in the page, and `Q` the staged
+key/value payload. Each effect emits at most two deletes and one D3 upsert,
+so `Q <= 3P` plus the fixed watermark and manifest. Header, degree (16 bytes)
+and witness reads check their fixed widths. The attachment point proof checks
+only key presence. The OUT and IN checks admit one key at a time against `R`
+before the B+tree reconstructs it. Neither direction loads Edge DATA or keeps
+the result after checking presence against the degree. One active direction
+needs up to `6K` for prefix construction, seek bounds and their copies, and up
+to `3R` for the owned key, decoded endpoint strings and unescape scratch.
+This is a separate allowance, not a debit against the 1 MiB discovery target.
+
+Allow `20R + 1 MiB` of live backing for one page and its writer phases, before
+the inherited sweep cursors and other pins. This is a static allowance, not an
+allocation or an admission setting. The following terms include copies at the
+storage API boundary but not Tarp's internal I/O or caches:
+
+| Phase | Backing beyond the plan and effects (`2P`) |
+| --- | --- |
+| Ordinary preparation | Up to `2.25Q` for the copying batch arena during growth and `3.5K` for transient encoded edit keys, including growth overlap. During proof, keep the settled batch (up to `1.25Q`) and the larger of one exact attachment point probe (`10K`) or one adjacency check (`6K + 3R`), not both directions. |
+| Re-preparation and staging | Drop the ordinary arena and reset the effects before the second preparation on the same `DB.mu` cut. The sorter keeps at most 4 MiB of pending input or one wide edit (at most `R`). The same probes run against that sorter instead of a batch. A merge can add up to `7K` for two input rows, one advancing row and a checksum input copy while the producer holds up to `3.5K` of encoded keys. After sealing, an ordinary coalesced attempt adds at most `2.25Q` plus one exact-row probe and its copies (`10K`), not merge scratch. Staged publication streams one edit at a time without an additional edit vector or whole-generation replacement. The row-run lease and staged input are separate volume charges. |
+
+The extra 1 MiB covers fixed rows, effect slots and allocation rounding.
+Take the maximum only with other writer work serialized by `DB.mu`; the
+discovery plan can already be held while waiting for that lock. Definite
+refusal releases the plan without advancing the cursor or cutoff. A changed
+generation restarts discovery, and renewed rows do not become effects. This
+does not qualify Source or D4 expiry workspaces, restart capacity, heap peaks
+or RSS.
+
+**Certified D4 expiry page and minimum refresh.** Let `P` be the sum of
+primary key widths in one Vertex, Edge or Contribution D4 page and `N`
+its row count. Discovery charges the primary and projected keys together:
+the page holds at most 128 rows and 1 MiB of charged input or one legal
+wide row. Thus `P <= R` (`R = 33 MiB`). The page retains the primary keys
+and one new projected cursor. Identity decoding for its exact effects
+keeps at most another `P` bytes with the serving identity codec. This
+gives `2P + R` plus fixed metadata, separate from inherited sweep cursors.
+
+Discovery checks each empty projection against its primary. The writer
+rereads the fixed-width HLC and deadline; a renewed primary produces no
+expiry effect. Edge and Contribution also recheck the exact empty
+companion when deriving the deletes on the writer cut. The companion
+key adds exactly 12 bytes to the primary, with capacity sized once. The
+page writes at most `Q = 2P + 12N` bytes of delete keys plus fixed
+revision, Edge census and manifest rows.
+
+| Phase | Backing beyond the retained page and effects |
+| --- | --- |
+| Ordinary writer | The deadline edit map copies at most `P` key bytes. The copying batch arena grows through up to `2.25Q` plus fixed rows and rounding. One proof at a time adds up to `4R` for the input key, derived companion and point lookup copies, not a second decoded page. |
+| Re-preparation and staging | Release the ordinary batch and edit map before preparing again on the same `DB.mu` cut. The primary and deadline-delta sorters each hold up to 4 MiB pending or one wide edit within `R`. One paused run row adds up to `2R` for raw bytes and its string, with the same `4R` proof allowance and up to `7R` of overlapping scratch for one active merge. After sealing, the coalesced attempt can hold a new `2.25Q` arena and up to `10R` for one exact delete-existence probe and its bounds and copies, alongside the sealed sorter and its current row, not merge scratch. Staging streams one edit at a time and cannot fall back to whole-generation replacement. |
+| Selected minimum refresh | The writer has released its preimage and staging. With the expiry mutex, Graph lock and serving publication gate still held, borrow one selected pin and check the new witness. Admit one projected key within `R` before reconstructing it, check its zero-width DATA, and derive the primary in exactly the projected width minus 12 bytes. The fixed-width primary must match the projected deadline before testing an exclusion. The two keys plus point lookup copies or one tuple decode (endpoint strings and unescape scratch) fit `4R` plus fixed rows. Each candidate is released before the next. |
+
+Allow `22R + 1 MiB` for the common application phases of one page,
+including fixed rows, slots and rounding. This is a static allowance,
+not an allocation or a new refusal after selection. The one active
+family proof and mask ownership differ:
+
+- **Contribution:** No extra writer row proof. Refresh uses the existing
+  pending-identity index and heap minimum under the Graph lock.
+- **Vertex:** The writer probes the fixed Vertex header and, only when
+  no retained clock owns the identity, the D3 barrier. It reads neither
+  the attachment nor a collection of keys. These are sequential point
+  proofs within the common `4R` probe allowance before the exact
+  effect's flags cross selection. Under the Graph lock, refresh checks
+  the applied D4 witness, folds pending deadlines and borrows
+  `vertexTombstoneEdits` membership, including clears.
+- **Edge:** The writer checks the retained fixed Edge header and D3.
+  GraphCache borrows that cut to check the applied owner and, for a
+  settled unprojected header, the exact empty incoming membership or
+  bucket absence. The absence proof additionally has one active Source
+  range: allow up to `16R` instead of the sequential `4R` probe, for
+  the bucket and descriptor seek bounds (`6R`), the previous lower bound,
+  current descriptor and translated scope (`5R`), and either its decoded
+  point proof or one nested Source key seek (`5R`). It stops at the first
+  uncovered Source key and retains no Source rows. This is not structural
+  retirement paging. The checked Edge effects share the decoded endpoints;
+  on re-preparation the preceding proof can hold `P` until replaced.
+  After selection, `acknowledgeEdgeFloorCut` holds `edgeDeadlineMu` while
+  checking the witness and census, verifying one selected header/floor
+  postimage at a time (including an acknowledged C2's physical header),
+  and resolving the scalar or masked minimum. These checks are
+  consecutive on the same pin, not additive. The scalar fast path and
+  pending deadline minimum are unchanged; only the masked scan borrows
+  `pendingEdgeDeadlines` membership.
+
+An expiry refresh keeps no copied mask map or per-candidate state beyond
+one active decode. A certified projection permits at most one skipped
+row per masked identity before a survivor or a certified empty result.
+Nonzero pending deadlines compete with that survivor; deletion masks do
+not contribute a deadline. A bad width, missing primary or mismatched
+deadline fails the proof before masking. Vertex and Edge foreground
+edits can also refresh a minimum with the same mask lock and a pin,
+outside `DB.mu`. A waiting plan (`P + R`) or selected handoff (`2P + R`
+and the active read, plus fixed metadata) can overlap an independent
+writer, so neither is covered by taking a maximum under `DB.mu`. Other
+pins and inherited sweep cursors remain separate.
+The shared deadline iterator does not shorten offline bidirectional
+verification or scratch replay. Structural Source paging, Tarp internals,
+physical recovery capacity, heap peaks and RSS are outside these allowances.
+
+**Online finite Source expiry writer workspace.** The serving sweep owns one
+page from discovery through effect installation. Let `P` be its captured
+primary keys, fixed DATA and new continuation key if distinct. The existing
+128-visit/1 MiB discovery target bounds ordinary pages; one legal wide first
+row can progress up to `R = 33 MiB`. Earlier cursor positions belong to the
+sweep. On the writer cut, check generation, width and the exact Source bytes
+before using the captured identity. An incarnation mismatch checks the
+manifest and at most one retirement descriptor, not a catalog of retained
+scopes. Only ledger-owned debt is skipped; a renewed preimage is not an
+expiry effect.
+
+On a scoped cut with complete Source order and incoming projections, the
+writer deletes the borrowed primary key and its exact, empty order companion.
+The companion is derived at primary width plus the fixed HLC width before its
+DATA check. A missing or nonempty companion refuses the page. The existing
+Source census co-publishes the new count and revision once per affected Edge;
+there is no unchanged incoming edit or second header edit. The payload `Q`
+is at most `3P` plus fixed bytes per admitted row and the manifest. There
+are at most two deletes per Source and one corrected header per affected
+Edge, with no topology or floor delta rows.
+
+| Phase | Live backing in addition to the active plan and exact effects (`2P`) |
+| --- | --- |
+| Ordinary writer | Up to `3Q` for the copying batch arena during growth and `P` for the census map's single owned copy of each primary key. Allow up to `16R` for one sequential tuple/point proof: decoded endpoints and encoding scratch, the retained header or retirement descriptor and its fixed DATA, or the census iterator's current and next identities and the exact existence probe (up to `10R` for one key's bounds, reconstruction and point copies). These probes do not accumulate across rows. |
+| Re-preparation and staging | Drop the ordinary arena and census map before the second preparation on the same `DB.mu` cut. The first GraphCache proof can still own up to `P` of decoded endpoints until the second proof replaces it. The sorter owns up to 4 MiB pending or one record within `R`; up to two paused run rows add `4R` for bytes and strings. Use the same `16R` proof allowance, or up to `7R` for one active merge and `R` for an emitted correction. A nonspilled correction list owns at most `P` of keys. After sealing, a coalesced attempt can hold `3Q` and one `10R` exact delete probe alongside the sorter and its current `2R` run row, not merge scratch. Staged publication streams the distinct rows without a second batch arena or whole-generation fallback. |
+| Selected handoff | The writer releases its snapshot, arena and runs before returning. GraphCache's per-Edge proof and exact effects share the decoded endpoints; the grouping map is gone. Installation only updates the admitted owners' counts and invalidates their folds under the serving gates. It does not reread Source rows, refresh a D4 minimum or add a load-dependent refusal. The same counts/cursor are unchanged after definite refusal; retry keeps the sweep's frozen cutoff. |
+
+Reserve at most `30R + 1 MiB` for these application phases, including fixed
+rows, slots and allocation rounding. This is a static allowance, not a new
+setting. Take the maximum with other work **inside** `DB.mu` only; add the
+waiting plan (`P`) or selected handoff (`2P` plus fixed descriptors) where
+they can coexist with a different GraphStore owner outside that mutex.
+Old pins and inherited cursors are separate. This does not qualify
+unscoped or uncertified writers, Tarp internals, physical restart capacity,
+heap peaks or RSS.
+
+**Online terminal Edge expiry writer workspace.** The certified namespaced
+GraphOnly and Receipt sweep holds one ordinary Edge page. Let `P` be the
+captured primary keys, fixed headers and new continuation key if distinct,
+and `K` the widest selected Edge key in the page. Discovery admits up to
+128 visits and 1 MiB of charged input, with progress for one legal wide
+first record, so `K <= P <= R` (`R = 33 MiB`). The exact effects add at
+most `P` of decoded endpoint strings. Retirements, degree maps, the checked
+set and the release list share these strings and hold at most two endpoint
+slots per effect in each collection.
+
+The writer rechecks the fixed Edge header and tests Source presence on the
+selected incarnation without reconstructing a Source key. An empty bucket
+can emit two deletes and one D3 upsert; D4 is verified, including its empty
+companion, not rewritten. Degree rows add at most one encoded key per
+distinct affected endpoint. Their summed widths are at most `P` plus
+fixed framing per Edge, so the final key/value payload `Q` is at most
+`4P` plus fixed rows and metadata per effect. Source census and the
+deadline writer read the same preimage; they do not enumerate Sources or
+add a D4 delta. Topology totals and degrees are fixed 16-byte values;
+incoming membership is an exact zero-width DATA proof. The terminal
+endpoint check runs OUT and IN sequentially, admitting one indexed key
+within `R` before reconstructing it. One direction needs up to `6K` for
+prefix encoding and seek bounds and `3R` for the owned key, unescape
+scratch and decoded strings. It checks the full retiring count and stops
+at the first excess; it does not load adjacency DATA or retain the keys.
+
+| Phase | Live backing beyond the plan and effects (`2P`) |
+| --- | --- |
+| Ordinary preparation and derived rows | Allow up to `3Q` for copying batch growth and `4P` for copied map keys. Drop the Source census map before folding the incoming transitions into grouped degrees; the D3 edits remain live. Allow `12R` for one active point/encoding proof, including the derived companion or the exact delete seek and its copies, or one adjacency direction, not their sum. |
+| Re-preparation and row runs | Drop the ordinary batch and maps before preparing again on the same `DB.mu` cut. The preceding GraphCache projection can hold `P` until the new proof replaces it. Each pending sorter holds at most 4 MiB or one record within `R`. The primary sorter can overlap with one derived sorter at a time. Allow `4R` for two paused run rows' byte and string backing, `2R` for the current degree key and emitted edit, and up to `7R` for one active merge, in addition to the `12R` sequential probe allowance. A nonspilled topology fold can retain `3P` of incoming and grouped degree keys instead of the derived sorter and paused rows. Once sealed, the coalesced attempt may hold `3Q` and a `10R` exact delete probe with the primary sorter and its current row, not merge scratch. Staging streams the edits without a second batch or whole-generation replacement. |
+| Selected handoff | The writer releases its arena, sort runs and preimage before returning. Under the expiry mutex and serving gates, installation consumes the exact retirement and releases only proved cold descriptors. An acknowledged C2 still participates in the physical degree delta but does not retire its logical bucket or release its endpoints again. A changed D3 witness uses the bounded selected D4 minimum read described below; the page does not edit D4. |
+
+The first two phases each account for at most `30R` of width-dependent
+backing. Allow `32R + 1 MiB` including fixed rows, descriptor slots and
+allocation rounding. This is a static allowance, not a new admission
+setting. Take the maximum with other work serialized
+under `DB.mu` only. Add the waiting plan (`P`) or the selected plan and
+handoff (`2P`, fixed descriptors and up to `4R` for the minimum read)
+where either can coexist with a different GraphStore writer. Certain refusal
+leaves the page cursor and frozen cutoff unchanged. Discovery read scratch,
+other pins and inherited cursors, independent Edge D4 expiry, structural
+Source retirement, Tarp internals, restart capacity and heap/RSS peaks have
+separate owners.
+
+**Online structural Edge Source retirement workspace.** In certified
+namespaced GraphOnly and Receipt serving, the [structural sweep](../core/graphcache/storage_gc.go)
+owns at most one candidate under `onlineExpiryMu`. It closes the discovery
+pin before entering the serving maintenance gate and `DB.mu`. Between turns
+it keeps only scan/rotation positions and one [paged proof](../core/graphstore/source_retirement.go):
+the same nominated Edge identity, fixed selection fields, fold, counts and
+last suffix. The proof owns no pin, encoded key range or Source vector.
+Smaller buckets continue while an oversized bucket rotates across sweeps.
+The saved cursor, working cursor and rollback copy each reference at most
+two endpoint pairs (last position and nomination); the tail counter and a
+current candidate can each retain another identity. Allow up to `8R` for
+that identity backing during a turn, or `2R` for a dormant structural
+cursor, with `R = 33 MiB`.
+
+For an Edge key of `E` bytes and scoped Source prefix of `K = E + 8`,
+the synchronous writer charges `3K + 149` bytes per pair for the order
+key, primary and fixed DATA read, and primary coverage. It admits at most
+128 pairs within 1 MiB or one legal wide pair, even if the bucket grew
+between discovery and the writer. The width/count gate refuses continuation
+before reconstructing another key. The fold reuses a primary key buffer and
+checks the exact primary's HLC. Only the writer accumulates `SourceEntry`
+slots, not encoded keys or value backing. After coverage, it emits one
+primary delete and one exact order delete for each entry. Their combined
+key payload is `p(2K + 78) <= 2R` for `p` admitted pairs. An incomplete
+writer proof emits no deletes. The dangling path also checks endpoint
+headers and attachment presence, not Vertex payloads.
+
+The large-bucket path has separate ordered and primary-coverage pages,
+each with the 128-item/1 MiB target and legal wide-first progress. On the
+writer cut it checks the generation, exact header and Source scope/revision,
+unchanged raw-edit epoch and, for a dangling candidate, endpoint liveness
+again. The new application sample must still be at or after the last elapsed
+deadline and strictly before the next live deadline. A stale proof or busy
+debt slot defers rather than rescanning the bucket in the writer. This path
+stages one scoped descriptor of `K` key bytes plus fixed DATA and a ledger
+update, instead of retaining the synchronous vector or writing per-Source
+deletes. The manifest locates the selected ledger even across a generation
+change.
+
+Both writers remove the Edge header and incoming member and maintain the
+exact D3, D4 witness and degree proof. The variable part beyond the Source
+edits is at most `4E` plus fixed framing: header and incoming deletes, one
+D3 key and at most two degree keys whose endpoint widths sum to the Edge
+tuple width. D4 is checked, not edited. The Source census checks removals
+but emits no replacement header. Including the fixed control rows and
+manifest, at most `2p + 12 <= 268` edits and at most `6R` plus fixed
+framing fit the pinned Tarp ordinary limits (65,535 inputs and a 256 MiB
+segment less its header). Thus this one-Edge writer cannot trigger the
+aggregate oversize fallback in the current serving configuration.
+
+| Phase | Live backing beyond the cursor and candidate identities |
+| --- | --- |
+| Discovery and writer proof | Allow `16R` for one scope/point proof, including encoded prefixes and both copied seek bounds, one admitted order or coverage key, a reusable canonical key and the active read/encode copies. During synchronous discovery add up to `10R` for the suspended Edge header range, its key and decoder. Writer coverage follows the ordered fold rather than nesting both. Exact floor/incoming/degree reads and the admitted OUT/IN count checks reuse the writer proof allowance sequentially. |
+| Ordinary writer | In addition to that `16R`, allow `5R` for the retained census, D3 and topology key backing. The Source census drops its map before the grouped degree fold. With framed input width `Q`, the copying batch can retain up to `2.25Q` during arena growth, including the old backing. The Source slots or the one descriptor/digest add fixed metadata, never a second collection of Source keys. |
+| Shared row-run fallback | The generic writer drops the ordinary arena and maps before re-preparing on the same pin; the paged proof's writer-time sample is reused. The primary and one derived sorter can each retain up to 4 MiB pending or one wide edit within `R`. Two paused rows can add `4R`, the active output and degree keys `2R`, and one merge `7R`, in addition to the sequential proof above. The sealed coalesced attempt can instead hold `2.25Q` plus one exact delete probe (within `10R`) and its current run row. Staging streams the rows without a second batch. None of these generic fallback phases, including whole-generation replacement, is needed for the fixed serving shape above. This is not a volume lease for staged or restart I/O. |
+| Selected handoff | The writer releases its pin and edit backing first. Under the serving and Graph locks, the exact retirement and at most two release entries borrow the candidate's keys. An acknowledged C2 still changes physical incidence without repeating logical retirement. If D3 advances the witness, the selected read checks the Edge census and its committed D4 minimum, then tests the applied minimum under `edgeDeadlineMu`. The optional masked successor uses the same bounded read sequentially, not a second map or simultaneous iterator. Allow up to `4R` plus fixed rows for this selected read, as in the D4 ledger. |
+
+The ordinary phase takes at most `8R + 16R + 5R + 2.25Q` before fixed
+slack. Allow `44R + 1 MiB` for one active structural turn, including fixed
+rows, slots and rounding. This is a static allowance, not a quota.
+Take the maximum with other work **inside** `DB.mu` only. Discovery (including
+its suspended range), a waiting candidate, a retained cursor and the
+selected handoff can overlap another DB owner; add the live outside phase
+rather than charging those phases to the writer lock. On definite refusal
+the selected rows and debt are unchanged, and the sweep keeps its cutoff
+and resumes at the unselected candidate. Old pins keep their original
+Source/order rows under separate ownership, as does the preceding ordinary
+expiry cursor. This does not qualify detached reclaim, other writer
+profiles, Tarp internals, restart capacity, heap or RSS.
 
 Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. This is a scan limit, not the reclaim workspace allowance. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
 
@@ -63,8 +322,11 @@ allowance, not an allocation or a new admission setting. The
 [reclaim page](../core/graphstore/source_retirement_reclaim.go) holds `DB.mu`
 from descriptor discovery through publication; take the maximum with other
 GraphStore preparation under that mutex, not the sum. Reclaim skips an active
-Source candidate. Add independently owned work that can overlap, including
-preparation outside the mutex, caller backing and old readers or pins.
+Source candidate. Certified Edge Create defers these pages from its planning
+pin through commit or abort: cleanup advances the physical revision even
+though it leaves the selected logical Edge rows unchanged. Releasing Create
+reschedules any remaining debt. Other preparation outside the mutex, caller
+backing and old readers or pins can still overlap reclaim.
 
 For a descriptor key of `K = EdgeKeyBytes + 8` bytes and `p` admitted pairs,
 the edits occupy at most `2p + 3 <= 259` slots. Their logical key/value payload
@@ -111,9 +373,31 @@ records retain their existing scan. Backup requires scoped Edge headers for
 its selected Source census; Snapshot can compare both supported header forms.
 The physical hash still receives exact ordered records, including owned
 retirement debt, while logical comparison skips retired Source ranges. This
-bounds individual Graph reads, not the aggregate of reconstructed keys, both
-sides of a comparison, opaque service rows and concurrent pins. It does not
-account for native copy or reopen work.
+bounds individual Graph reads, not the aggregate of reconstructed keys on
+both sides of a comparison or concurrent pins.
+
+**Native Backup opaque service pass.** [`StateDigest`](../core/graphstore/backup.go)
+hashes one owned key and DATA value at a time, without decoding service values
+or keeping a list of rows. The Graph scan has already returned: its Vertex
+iterator is closed and the retirement filter's last scope is no longer
+referenced. The suspended Edge census can still hold one Edge row and its
+encoded Source scope on the same pin. It resumes after hashing the service
+rows, or stops on error. Allow `4R` per active digest for this phase, where
+`R` is the 33 MiB record envelope: one service row and one Edge row each
+fit one record; the Source scope is derived from the Edge key plus eight
+bytes and fits within `R` before slice growth. On the pinned toolchain the
+prefix can grow to `1.25R` plus fixed slack and rounding. The rest of the
+allowance covers rounding, small key-copy buffers, framing and SHA-256 state,
+independently of the number of retained service rows.
+
+One [Backupper attempt](../server/backup/backup.go) covers the digest for
+periodic, manual and shutdown Backup. The digest runs outside the GraphStore
+writer lock. The application witness is read first on that same cut and
+retains only summary fields. [Restore](../server/backup/graph_store_restore.go)
+runs the same digest once on the new staged target before selection, whether
+GraphOnly startup or an explicit witnessed restore. Restore does not take the
+serving Backupper's slot. Other callers, older reader pins, other digest
+phases, and Tarp's internal scan, copy and reopen workspace are separate.
 
 The Snapshot Vertex descriptor planner joins ordered keys and fixed headers
 before reading either attachment. It reads one payload for an eligible
@@ -130,14 +414,62 @@ and Tarp buffers have separate lifetimes.
 | --- | --- | --- |
 | Storage caching | [Graph and Search Tarp budgets](../server/README.md#tarp-storage-budgets) apply per handle. Graph uses Full reopen and a 33 MiB record limit. Search is derived, uses indexed reopen and has a 4 MiB record limit. | The handle owns its Value LRU, B+tree cache/workspace, maintenance capacity and file handles. Effective options also affect row admission. Count both stores, record bytes outside these logical budgets and keep each configured bound consistent across open, restore and maintenance commands. |
 | Graph queries | Public [read capture](../server/internal/dataruntime/graph_read.go) and [publication retry](../server/internal/dataruntime/committed_view.go) own admitted reads. GraphStore attributes ordinary query views and the retired generation subset to the same pin registry. | Point reads may borrow a separately certified prior cut during eligible publication. Scan uses the normal certified path. OFF and OIDC admit stored Vertex attachments, Edge point plans, projected key and Edge pages, and stored traversal work through the request pool. Stored Vertex reads return fetch and decode workspace after the cut closes and the response is assembled. Detached results and cursors stay charged through encoding. Each retry owns its attempt results. Charged point reads and full Vertex scans check encoded value width before allocation. Scans verify the captured DATA directly and admit both physical keys before reconstruction. Ordered Source iteration and Vertex key-only scans also admit raw key reconstruction. Unrestricted ScanEdges admits the actual encoded Tail and Head keys before reconstructing them. Scoped scans reserve fixed workspace for the Tail seek and Head candidates before the full pair check. Authorized Source folds admit their encoded work before loading it. The response owner returns the transient reservation after the cut closes. Traversal and degree check the remaining raw adjacency allowance before reconstructing a key, then charge its exact logical width once, including denied candidates. |
-| Search query and cursor state | [Search limits](../server/internal/query/config.go) cover query/work/concurrency and session TTL, entries, hits and bytes. [Search session storage](../server/internal/query/search_session.go) takes ownership of the detached continuation suffix without copying its payloads. | Charge the admitted ranked window, page clones, in-flight holders and old Search-policy instances. A key-and-score Search reserves the ranked projection without reserving or loading a Vertex attachment. The first page and previously cloned continuation pages pass across the namespace boundary as owned responses. Preserve scoped, endpoint-bound cursor semantics and expiry. Treat any derived shared cache as evictable based on the consumer's certified index revision and time. |
+| Search query and cursor state | [Search limits](../server/internal/query/config.go) cover query/work/concurrency and session TTL, entries, hits and bytes. [Search session storage](../server/internal/query/search_session.go) takes ownership of the detached continuation suffix without copying its payloads. | Charge the admitted ranked window, page clones, in-flight holders and old Search-policy instances. Add the [stored Vertex decode allowance](data-runtime-ownership.md#stored-vertex-decode-workspace) once across public queries, status and the native Search owners. A key-and-score Search reserves the ranked projection without reserving or loading a Vertex attachment. The first page and previously cloned continuation pages pass across the namespace boundary as owned responses. Preserve scoped, endpoint-bound cursor semantics and expiry. Treat any derived shared cache as evictable based on the consumer's certified index revision and time. |
 | Authorization and OIDC | A [scope cache](../server/internal/authz/scope_cache.go) belongs to one immutable compiled policy. [OIDC key caching](../server/internal/oidc/key_cache.go) limits retained trust configurations and concurrent refreshes and uses trust revision and expiry. Login, registration and rate-control have their own owners. | Account for retained and borrowed scopes, concurrently live policies, fresh and pending identity work and their failures. An identity cache's refresh and verified lifetime remain consumer-owned if it shares eviction mechanics. |
 | Native Snapshot and Backup | The [Snapshot tail manager](../server/internal/dataruntime/snapshot_tail.go) caps active tails, observed origins and queued plus borrowed entries and bytes. [Logical Backup](../server/internal/dataruntime/backup.go) has a pinned streaming path. [Physical Backup](../server/backup/graph_store.go) and [Receipt baseline archives](../server/backup/whole_state_archive.go) are distinct. | Each workflow owns network/IO wait, pin, spool and retained-read lifetime through its completion/cancellation path. Trace full Receipt and origin materialization through supported capture and restore. Keep active and candidate generations and old-reader debt in the same aggregate accounting. |
 | Security control state | [Security materialization](../server/internal/security/control_materialization.go) owns the verified local application of control state. Current policy images, lineage, outcome evidence, consensus and custody include durable inputs and simultaneously live candidates. | Account for current limits, trusted-time and capability lifetime and recovery peaks. The separate persistence design owns any change to authoritative state, trusted retirement or custody. |
 
+**Native staged Vertex prefix Delete.** The [publisher](../server/internal/dataruntime/prefix.go)
+checks the growing exact Delete against the certified Subscribe send limit
+and the fixed 32 MiB relay-record envelope, including the accepted-index
+sidecar. The [GraphCache selector](../core/graphcache/storage_prefix.go)
+does this after scope, liveness, applied-absence and causal filtering, before
+keeping each victim and its per-key evidence. The count cap still applies to
+live candidates before causal filtering. Discovery uses one current encoded
+key, fixed metadata and one row's reconstruction and decode scratch under the
+existing Graph record envelope, in addition to the retained selection and
+range bounds. An encoded identity of length `K` takes at most `12 + 2K` bytes
+in the ordered tuple. The serving identity codec retains the decoded string,
+not that tuple or its unescape scratch. The scan iterator unwinds before
+compact preimage verification and staging. One mutation publisher holds the
+selection per runtime. Capacity refusal leaves without staging a writer or
+taking Original custody. This bounds retained victim identities, not total
+scan work, writer or Tarp buffers, request-owned bounds, old pins, or RSS.
+
 The application LRU can share typed eviction, cost accounting and metrics. Each consumer owns its key's store and revision provenance, its observation-time validity and authorization checks, plus any pending load reservations. Compare reuse of decoded values, ordered adjacency pages, exact folds and Receipt results under comparable total budgets. An eviction releases optional reuse; authoritative existence and accepted-operation repair remain defined by their owners.
 
 GraphStore admits one managed Snapshot generation at a time, including an abandoned candidate recovered after reopen. Its existing generation marker owns reclamation in bounded row-deletion batches. A retry can advance one batch before deferring admission. The selected Graph, replay scratch, foreground repair and pinned retired generations follow their own lifetimes. The managed Snapshot limit counts indexed candidates. Physical file size and time to reuse depend on Tarp reclamation, compaction and the release of reader pins.
+
+**Ordinary retired-generation reclaim.** The [worker and managed Snapshot
+retry](../core/graphstore/generation.go) share one `DB.mu` chunk. Both Graph
+and opaque Service keys at public GraphStore opens and restores fit
+`K <= R - 48` (`R = 33 MiB`): Tarp admits and Full recovery checks the
+encoded record, including its 48-byte header and any value. The hidden
+generation writer enforces the same per-record limit. Internal handles
+can have different Tarp limits; reclaim imposes no new record cap.
+
+One Tarp snapshot supplies the sequential Graph and Service key ranges.
+The iterator admits the encoded width before reconstructing a key. The
+shared budget is 256 rows and a 1 MiB target (`K + 48` per delete).
+A legal wide first key occupies a page by itself; the next position can
+prove that more work remains without copying its key. There are no DATA
+values or decoded rows. The copying `WriteBatch` keeps at most 257 slots,
+including the marker delete on a completed page. For ordinary pages,
+count one yielded key (at most 1 MiB) plus up to `2.25Q` for old and new
+arena backing during growth, with `Q = 1 MiB + 9` and fixed rounding
+slack. A wide page copies its only yielded key into an empty arena.
+Marker append can grow that arena with `Q = K + 9`, but the yielded key
+is no longer live. Apply borrows the settled batch; Tarp's own index,
+DATA segment set and commit backing are separate.
+
+Both iterators and their short engine snapshot release before Apply.
+No row key or new pin spans pages. The worker keeps at most 64 marker
+IDs and the pass bound outside the chunk. Active, staged, replay-owned,
+pinned retired and Source-debt-owned generations remain protected.
+The marker and managed reservation stay until the final deletes apply.
+Take the maximum with the other `DB.mu` phases, not a second writer
+budget. Those phases can still overlap caller work outside the mutex and
+independent old pins, which are charged to their owners.
 
 Graph Backup discovery keeps one candidate when it needs the newest point.
 Finite retention seals the canonical IDs from one directory scan in fixed-size
@@ -148,6 +480,105 @@ the destination directory before advancing in descending ID order.
 Search startup and rebuild release their Graph view once the document stream
 unwinds. Posting construction and verification read the derived index rows.
 The selector checks the captured source witness against a fresh Graph writer cut.
+
+## Composing serving workspaces
+
+For one certified namespaced GraphOnly or Receipt runtime, fix the configured
+limits and count only acquired admission slots. Let `R = 33 MiB`, the Graph
+record envelope. Sum the base handles, independently live reservations and
+retained state, and the foreground and maintenance phases below. Take a
+maximum only for work excluded by the same gate. A borrower extends the
+backing's lifetime; it does not introduce another copy. These are application
+backing bounds and reservation limits, not measured heap or RSS.
+
+| Owner | What to count once, and what can overlap it |
+| --- | --- |
+| Graph and derived Search handles | One Graph and, when enabled, one Search handle, each with its own B+tree and value-cache budgets (128 MiB each by default). Each live ReadView owns a pin; the registry counts them by physical generation. A pin can keep an old version after selection without allocating a second handle or resident Graph projection. The request, exporter, or worker owns the pin until release. Engine history and reclamation attributed to active and retired pins are separate. |
+| Public Data and Search | Count the shared 2 GiB OFF reservation (Data and WatchChanges) or the shared 2 GiB OIDC CurrentOutput reservation (at most eight admitted requests), not both. Browser and API share the chosen pool for admitted input, Graph assembly and detached output through encoding. Search also has separate limits for ranking, retained cursor suffixes and in-flight publications. A detached page uses public credit; a continuation does not open another Graph or Search pin. Point, scan, traversal and Search's final Vertex projection already cover the storage decoder. For the other Search reads and status, add at most `2 GiB/3` in OFF or `8R` in OIDC for the concurrent codec backing in the [decoder ledger](data-runtime-ownership.md#stored-vertex-decode-workspace). Outside that pool add up to `3R` for one metrics owner, one refresh and one local validator. Advance excludes Search readers and the local validator during its decode, so use the maximum in that interval. Rebuild can decode before selector admission while those owners are active. |
+| Peer receive and relay | Count the finite-frame wire and decoded receive budgets above once across Pump and anti-entropy, including both Snapshot tails. An owned pending clone can coexist with its receive frame until Apply returns. The pending input and structure credits follow the Original through promotion and repair. The relay ring holds compact references; besides the writer, one queued and one dispatching full Original can be live. Count them only if they do not alias an already-owned Original. Count the ticketed replay/live-queue credits and [relay delivery pool](../server/internal/dataruntime/relay_delivery_budget.go) once: up to two raw workspaces of `3R + 8 KiB`, the checked decoded pool and one complex/dense fallback slot. Decode/send credit can outlive a resolved ticket's Graph pin. The sender's projected Snapshot tails are separate (up to 64 MiB and 4,096 entries across eight tails). |
+| Receipt rows and clock | The active and retired catalog is durable, not a resident copy. Status uses public credit for one reusable `4R` row workspace, request-indexed observations, and only the retired-policy epochs looked up for that request (at most 10,000 IDs). Clock-only persistence is a fixed control write. A foreground reservation holds input and reserved results across pressure turns before taking the Graph stage. Within the writer, a prune turn retains up to 256 fixed-width effects and their group, reverse and deadline index edits. Only the current admitted primary owns raw (up to `R`) and decoded backing. The next ID and indexed width come from the same pin; a value that does not fit the 4 MiB cumulative target is not fetched or copied. It is reconsidered next turn, when the first expired row can exceed that target. Background and foreground pruning share the Store and GraphStore writer, not separate prune workspaces. Independent old pins retain their own engine history. |
+| Logical and physical exports | For logical Backup and native Snapshot senders, let `B` and `S` be the respective [export work charges](../server/internal/dataruntime/export_work.go). Their joint bound is `2*max(B,S)+min(B,S)`; do not add it again for a Backup HTTP request that holds the same credit through output cleanup. Pins can remain during a blocked send. Tail, wire and pinned engine history have separate owners. The physical Backupper has one separate attempt, including the opaque service digest phase above. |
+| Cold selected Snapshot receiver | The staged Source correction batch is flushed before streamed frozen verification. Selected rebuild releases the old serving projection and streams a stored Vertex plus fixed causal lookahead from the selected pin. Count one raw record, its decoded backing and codec scratch, not a copy per stored Vertex. GraphOnly clears descriptor reuse eligibility when there is a durable Edge partition, and Receipt bypasses `reusableReceiptGraph` when selected rebuild is required. Do not add the descriptor comparison planner to this path. The receive candidate and any independently surviving export/read pin still have separate lifetimes. |
+
+For foreground mutation and maintenance, split work at the two gates:
+
+- **Serving publication gate.** Only one foreground publication or online
+  expiry writer can own the Graph stage, Relay encoding and selected
+  handoff at once. Requests waiting for the gate can already hold admitted
+  input and request-side preparation. A foreground stage keeps its owned
+  effects and preimages until publication or abort, including while the
+  writer prepares again. One local Original can remain in repair while a
+  separate eligible peer write proceeds. Input credits do not price a
+  repair's additional retained projection. Count the Search validator's
+  captured proposal and current projection with its actual attempt, not
+  again as another refresh. The joined worker's Search journal, relay and
+  Receipt service turns run sequentially, each under the shared publication
+  gate. They do not overlap the exclusive Graph writer or its selected
+  handoff.
+- **GraphStore writer mutex.** Add live work *outside* `DB.mu` to the
+  maximum of the eligible writers *inside* it: foreground row preparation,
+  online expiry apply, service maintenance, and detached Source or generation
+  reclaim. In an ordinary-to-staged attempt the ordinary arena and edit maps
+  are released before the bounded run preparation on the same preimage. Take
+  the maximum of those writer phases, retaining the caller's stage, not the
+  sum of two arenas. The mixed mutation scratch limit is specific to that
+  operation, not an overall writer limit. The joined worker can run detached
+  Source reclaim without the publication gate. Its `12R + 1 MiB` allowance
+  can overlap a foreground stage outside `DB.mu`, a waiting expiry plan, or
+  selected handoff, but not another writer inside that mutex. Detached
+  Source reclaim skips an active Source candidate.
+- **Expiry outside the writer.** `onlineExpiryMu` owns one discovery or
+  structural turn. Keep up to six inherited ordinary key positions and,
+  during an ordinary page, the dormant structural cursor (up to `2R`).
+  A newly captured key belongs to the active plan; unchanged cursor copies
+  share backing. Discovery and the waiting plan can overlap the foreground
+  writer. The selected plan/effects and sequential minimum read still own
+  the serving gate after releasing `DB.mu`. Add that handoff only to work
+  that can then run, not to another foreground publication or the expired
+  writer arena. The per-page allowances above already include that page's
+  plan/effects where live; do not add a second full page to those phases.
+
+For the covered settled Graph, causal floors, durable Receipt and relay
+suffix, growing the durable row counts does not add a matching application
+collection. The cold selected Snapshot evidence compares 1 and 129 Edges
+with their Sources and causal rows, with the original pin unchanged through
+selection. It covers the recorded GraphOnly and Receipt rebuild profiles,
+not other repair or compatibility projections.
+
+**Clean Edge Prefix Delete.**
+[`commitAdmittedStoredEdgePrefixDelete`](../server/internal/dataruntime/prefix.go)
+uses one pinned reader and application sample under the serving and Graph
+stage locks. The scoped Source-order scan counts live candidates before causal
+filtering. It checks the same header/D3/D4 decision used by the stage, then
+charges only accepted identities before retaining them. The exact Delete
+relay frame (if limited) and 32 MiB WAL record, including accepted indexes,
+both bound the retained endpoint bytes. The effective candidate limit and
+the per-item framing bound the accepted slots. Retained strings own decoded
+endpoints, not composite keys; repeated tails can share backing.
+
+Add one stopped tail iterator and one stopped head iterator to the accepted
+set during the scan, including their seek bounds and the current raw and
+decoded keys. The one-candidate Source fold and the subsequent causal point
+probes are sequential, not two concurrent per-candidate workspaces. Both use
+bounded rows under `R` and do not retain an entry for a skipped candidate.
+The scan unwinds before the stage builds Source edits on the same reader and
+time. The accepted vector, stage slots and final protobuf fields share the
+endpoint strings; account for their separate descriptors and the writer
+preparation and encoding, not another decoded candidate collection. The
+selection pin closes before the writer. An already-pinned Backup still owns
+its old engine version independently through selection and streaming.
+
+In certified GraphOnly and Receipt tests, a 512-byte frame limit stops at
+the second candidate (574 bytes), not the third (819 bytes). No selected
+revision, Origin, relay or repair custody changes; the one-victim retry
+selects while the Backup still holds the prior pin. This covers ordinary
+clean stored publication, not dirty candidate ordering, an applied Reset,
+Original repair, or an embedded compatibility projection.
+
+This is a scoped serving ledger, not a total memory cap. It does not qualify
+other Snapshot/repair projection profiles, the independent Origin witness,
+live OIDC authority, Tarp internal allocation or retained DATA/INDEX, recovery
+capacity across restart, or comparative performance.
 
 ## Responsibility and dependency map
 

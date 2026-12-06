@@ -152,17 +152,29 @@ func earlierContributionDeadline(a, b time.Time) time.Time {
 }
 
 func (c *GraphCache[S, T]) minimumContributionFloorOnCutLocked(ctx context.Context, view *graphstore.ReadView, changes []contributionTombstoneChange[S]) (time.Time, error) {
-	excluded := make(map[graphstore.FloorKey[S]]struct{}, len(changes)+c.edgeContributionTombstones.Len())
 	var pending time.Time
-	for _, change := range changes {
-		excluded[contributionDeleteFloor(change.key)] = struct{}{}
-		pending = earlierContributionDeadline(pending, change.after.expiration)
+	var replaced map[EdgeContributionKey[S]]struct{}
+	if len(changes) != 0 {
+		replaced = make(map[EdgeContributionKey[S]]struct{}, len(changes))
+		for _, change := range changes {
+			replaced[change.key] = struct{}{}
+			pending = earlierContributionDeadline(pending, change.after.expiration)
+		}
+		for _, edit := range c.edgeContributionTombstones.entries {
+			if _, changed := replaced[edit.key]; !changed {
+				pending = earlierContributionDeadline(pending, edit.deadline)
+			}
+		}
+	} else if c.edgeContributionTombstones.Len() != 0 {
+		pending = c.edgeContributionTombstones.entries[0].deadline
 	}
-	for _, edit := range c.edgeContributionTombstones.entries {
-		key := contributionDeleteFloor(edit.key)
-		if _, replaced := excluded[key]; !replaced {
-			excluded[key] = struct{}{}
-			pending = earlierContributionDeadline(pending, edit.deadline)
+	var excluded func(graphstore.FloorKey[S]) bool
+	if len(replaced) != 0 || c.edgeContributionTombstones.Len() != 0 {
+		excluded = func(floor graphstore.FloorKey[S]) bool {
+			key := EdgeContributionKey[S]{Tail: floor.Tail, Head: floor.Head, ContribID: floor.ContribID}
+			_, changed := replaced[key]
+			_, editing := c.edgeContributionTombstones.lookup(key)
+			return changed || editing
 		}
 	}
 	minimum, certified, err := c.storage.rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), excluded)

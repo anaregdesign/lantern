@@ -158,7 +158,7 @@ func TestEdgeFloorReplayOwnsOnlyItsCertifiedCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	companion := tombstoneDeadlineIndexes[edgeDeadlineIndex].key(pin.Generation, primary, marker.Expiration)
+	companion := requireTombstoneDeadlineKey(t, edgeDeadlineIndex, pin.Generation, primary, marker.Expiration)
 	if err := db.raw.Delete(companion); err != nil {
 		t.Fatal(err)
 	}

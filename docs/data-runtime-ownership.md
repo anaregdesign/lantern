@@ -675,8 +675,9 @@ charged even after a stream ends. The local ceiling adds source allowances
 and retained proposal bytes to the derived maintenance ceiling; an external
 reservation quotes live work, not that full ceiling. The Graph journal
 has its own retained limit and integrity proof. Graph-owned certification
-is separate, as are storage Protobuf decode transients, Graph staging
-outside the captured proposal, and Tarp engine or physical capacity.
+and Graph staging outside the captured proposal are separate, as are
+Tarp engine and physical capacity. The [stored Vertex decode allowance](#stored-vertex-decode-workspace)
+covers temporary backing not included in the live quote.
 
 The Graph input admits encoded key work, verified postimage DATA and
 overlapping retained decoded Vertex fields before projection. Foreground
@@ -743,8 +744,8 @@ and existing-row probes as the ordered write batch grows. Advance drops the
 overlay and plan before reserving footer encoding alongside the staged
 writes. A refusal keeps the current footer and selector and leaves the
 accepted Graph suffix available for retry. This Search scope excludes
-Graph certification and writer preparation, transient allocations inside
-storage Protobuf decoding, Tarp internals, and overlapping physical generations.
+Graph certification and writer preparation, Tarp internals, and overlapping
+physical generations. Decoder scratch has the separate allowance below.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
@@ -761,6 +762,76 @@ Publication observers run after gate release and cannot re-enter the owner.
 Scrapes read atomic waiter counters without acquiring the publication gate.
 Capture callbacks cannot re-enter the owner or retain mutable state. Preserve
 existing callback ordering and resource shutdown joins.
+
+### Stored Vertex decode workspace
+
+The [storage codec](../server/internal/graphstorage/vertex.go) decodes one
+presence-tagged payload of `n <= R`, where `R = 33 MiB` is the Graph record
+envelope. The implicit-nil tag needs no Protobuf decode. The explicit tag
+uses the eager decoder for [Vertex](../proto/graph/v1/graph.proto) and its
+Timestamp and Duration children. It has no repeated fields, maps, or
+recursive known messages. A duplicate key or oneof field may overlap its
+replacement, and repeated singular messages merge into the current child.
+Each live field copy draws from distinct wire bytes, including an old
+oneof and its candidate. Unknown fields append a tag no wider than the
+input tag and copy the field bytes; `protowire` scans unknown groups with
+bounded recursion, not a separate object tree. This also bounds the
+decoded prefix of an input rejected later.
+
+On the pinned Go toolchain, byte-slice growth and size-class rounding
+need at most `2l + 64` bytes for each live backing of logical length `l`.
+An append grows directly to the requested length, doubles a capacity
+below 256, or takes `1.25*capacity + 192` steps from a capacity below
+the requested length. The small size classes fit the 64-byte slack;
+above 32 KiB, 8 KiB page rounding fits within `2l`.
+There is at most one extra old array during a growing append: its
+capacity is less than the new length, which is at most `n`. The existing
+`vertexPositionBytes` shell covers the fixed messages, oneof wrappers,
+projection/version, and small rounding slack. Thus the decoded variable
+backing is bounded by `3n` at peak with that shell, of which `2n` is
+already charged by `searchVertexWorkspace`. Add only `n` during the
+synchronous codec call, never across a yield. This is live application
+backing, not cumulative allocations, Go stack or allocator retention,
+or a heap/RSS measurement. The raw DATA backing is separately charged.
+
+In [rebuild](../server/internal/dataruntime/tarp_search_disk.go), the ordered
+scan can keep the raw row, paired keys and previous logical key across
+the yield; the projection and the derived builder's existing work also
+stay charged. A changed-document read instead drops its raw DATA quote
+before yielding, leaving the projected Vertex and version alongside
+the verified suffix keys. In [write admission](../server/internal/dataruntime/tarp_search_admission.go),
+the captured proposal caps the sum of encoded postimage lengths at
+32 MiB and charges actual retained slice capacities and keys. Decoding
+borrows that proposal's input. The current and proposed streams can
+retain a projection each, but `mergeDiskPostimages` resumes one producer
+at a time and clears its old projection slot before pulling the next
+row. Add the decoder allowance once, to the active stream, not to both
+paused projections or to both preparations of the writer cut.
+
+For one certified namespaced GraphOnly or Receipt runtime, add the
+following to the existing workspace totals, not to request quotes:
+
+- **Public Search and status:** the OFF Data pool and OIDC `CurrentOutput`
+  each already reserve at least `3n` during a changed-document decode
+  (`cap(raw) + 2n`). Both routes share their mode's 2 GiB pool across
+  browser and API. OFF therefore needs at most one third of that pool
+  as additional decoder backing. OIDC also caps all admitted requests
+  at eight, so its smaller additional bound is `8R`. The fresh Search
+  engine gate does not cover status.
+- **Other Search owners:** add `3R` for at most one serialized metrics
+  inspection, one refresh worker and one local writer validation.
+  Inline startup precedes serving and does not add another worker.
+  Advance takes the writer admission slot and excludes Search readers
+  during decode. Rebuild decodes before taking that slot, so budget it
+  alongside already admitted readers and writer work.
+
+Public native [Vertex point and scan](../server/internal/dataruntime/vertex_materialization.go)
+and [traversal](../server/internal/dataruntime/illuminate_materialization.go)
+already charge an `8n` fetch factor for raw input and transient backing.
+Do not add the Search allowance to those reads or to Search's final full-Vertex
+projection, which uses the same fetch allowance. Old pins, Graph staging
+and other storage consumers retain their own lifetimes. No new admission
+condition applies to a legal wide stored value or an accepted Original.
 
 ## Public graph read contract
 

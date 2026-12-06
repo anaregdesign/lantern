@@ -2,13 +2,17 @@ package dataruntime
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -563,6 +567,151 @@ func TestTarpReceiptWriterAcceptsConfiguredMaximumAcrossPruneTurns(t *testing.T)
 	if tip, _ := runtime.log.LastSeq(); tip != 2 {
 		t.Fatalf("maximal replacement did not publish as one WAL operation: %d", tip)
 	}
+}
+
+func TestTarpReceiptPruneDefersWideLookaheadBeforeReadingValue(t *testing.T) {
+	ctx := t.Context()
+	cfg := certifiedReceiptOrdinaryAddConfig(t.TempDir())
+	cfg.Receipt.MaxBytes = 8 << 20
+	wide := strings.Repeat("w", tarpReceiptPruneBytes)
+
+	seedDB, err := graphstore.Open(ctx, cfg.Path, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = seedDB.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := RestoreNamespacedReceiptStorage(ctx, graph, seedDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := NewTarpReceiptServingRuntime(ctx, graph, seedDB, stage, cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = seed.Close() })
+	executor, replication := seed.Executor().WithTombstoneTTL(time.Hour), seed.Replication()
+	if _, err := executor.BootstrapRequestPolicy(RequestValidationLimits{MaxKeyLen: len(wide)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.CertifyInstallationWithReplicationSendLimit(executor, replication, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.CertifyReceiptBackup(executor, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.ActivatePublicReceipts(executor, replication); err != nil {
+		t.Fatal(err)
+	}
+	issued := cfg.Now.Add(-time.Minute).Truncate(time.Millisecond)
+	expires := issued.Add(cfg.Receipt.Retention)
+	receiptContext := publicReceiptContext(t, seed, 1, 3)
+	for i := range receiptContext.OperationIds {
+		receiptContext.OperationIds[i] = receiptOperationID(t, seed.receipt.epoch, issued, byte(i+1)).Bytes()
+	}
+	request := &pb.DeleteVerticesRequest{Keys: []string{"control", "narrow", wide}, ReceiptContext: receiptContext}
+	if result, err := executor.Public().DeleteVertices(ctx, request); err != nil ||
+		!slices.Equal(result.GetExisted(), []bool{false, false, false}) {
+		t.Fatalf("write legal namespaced receipts: %v/%v", result, err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime, _ := reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 0)
+	db := runtime.GraphStore()
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	key := func(gen uint64, i int) []byte {
+		return append(tarpServiceKey(gen, tarpReceiptRow), request.GetReceiptContext().GetOperationIds()[i]...)
+	}
+	var original [3][]byte
+	for i := range original {
+		original[i], err = pin.Snapshot.Get(key(pin.Generation, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	narrow, wideRaw := original[1], original[2]
+	if len(narrow) == 0 || len(narrow) > tarpReceiptPruneBytes || len(wideRaw) <= tarpReceiptPruneBytes {
+		t.Fatalf("stored rows do not exercise the soft boundary: narrow=%d wide=%d", len(narrow), len(wideRaw))
+	}
+	wideHash := sha256.Sum256(wideRaw)
+	row, err := decodeTarpReceipt(wideRaw, request.GetReceiptContext().GetOperationIds()[2])
+	if err != nil || row.Resource.Key != wide || row.DeadlineMillis != expires.UnixMilli() {
+		t.Fatalf("wide row does not bind the original legal resource and deadline: %v", err)
+	}
+	wideCost := row.LogicalBytes()
+	if _, _, err := runtime.receipt.store.ObserveMany(nil, expires); err != nil {
+		t.Fatal(err)
+	}
+	valueLookups := func() uint64 {
+		cache := db.StorageObservation().Engine.ValueCache
+		return cache.Hits + cache.Misses
+	}
+	prune := func(limit *receiptPhysicalLimit, wantMore bool) uint64 {
+		t.Helper()
+		before := valueLookups()
+		if more, err := runtime.tarp.pruneExpiredReceiptTurn(ctx, runtime.receipt, expires.UnixMilli(), limit); err != nil || more != wantMore {
+			t.Fatalf("prune more=%t, err=%v, want more=%t", more, err, wantMore)
+		}
+		return valueLookups() - before
+	}
+	// Both turns delete one member of the same group and deadline. The first
+	// stops at the exact deficit; the second must not fetch or copy the wide row.
+	controlLookups := prune(&receiptPhysicalLimit{entries: 2, bytes: cfg.Receipt.MaxBytes}, false)
+	if got := prune(nil, true); got != controlLookups {
+		t.Errorf("prune with wide lookahead did %d value lookups, exact-stop control did %d", got, controlLookups)
+	}
+	checkCut := func(wantCount, wantCost uint64, wantDigest [sha256.Size]byte, widePresent bool) {
+		t.Helper()
+		err := db.WithReadView(func(view *graphstore.ReadView) error {
+			cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			if cut.count != wantCount || cut.bytes != wantCost || cut.digest != wantDigest {
+				t.Fatalf("physical Receipt witness = (%d, %d, %x), want (%d, %d, %x)",
+					cut.count, cut.bytes, cut.digest, wantCount, wantCost, wantDigest)
+			}
+			for i := 0; i < 2; i++ {
+				if _, err := view.Snapshot.Get(key(view.Generation, i)); !errors.Is(err, tarp.ErrNotFound) {
+					t.Fatalf("narrow Receipt %d was not pruned: %v", i, err)
+				}
+			}
+			raw, err := view.Snapshot.Get(key(view.Generation, 2))
+			if widePresent {
+				if err != nil || sha256.Sum256(raw) != wideHash {
+					t.Fatalf("prune changed the deferred Receipt: %v", err)
+				}
+			} else if !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("next turn did not prune the first wide Receipt: %v", err)
+			}
+			return verifyTarpReceiptDeadlines(ctx, view.Generation, view.Snapshot, runtime.receipt.policy, cut, nil)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkCut(1, wideCost, wideHash, true)
+	prune(nil, false)
+	checkCut(0, 0, [sha256.Size]byte{}, false)
+	for i, want := range original {
+		raw, err := pin.Snapshot.Get(key(pin.Generation, i))
+		if err != nil || !bytes.Equal(raw, want) {
+			t.Fatalf("prune changed original pin row %d: %v", i, err)
+		}
+	}
+	if tip, _ := runtime.log.LastSeq(); tip != 1 {
+		t.Fatalf("prune acquired another relay position: %d", tip)
+	}
+	t.Logf("physical receipt widths: accepted %d, deferred %d with %d bytes left", len(narrow), len(wideRaw), tarpReceiptPruneBytes-len(narrow))
 }
 
 func receiptExpiryPutRequest(t *testing.T, rt *ServingRuntime, group byte, issued time.Time, keys []string) *pb.PutVerticesRequest {

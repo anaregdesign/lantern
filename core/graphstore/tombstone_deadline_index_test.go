@@ -15,6 +15,41 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func requireTombstoneDeadlineKey(t *testing.T, id int, gen uint64, primary []byte, deadline time.Time) []byte {
+	t.Helper()
+	key, err := tombstoneDeadlineIndexes[id].key(gen, primary, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestTombstoneDeadlineKeyEnforcesRecordEnvelope(t *testing.T) {
+	const gen = 1
+	const maxPrimaryWidth = maxRecordBytes - stagedInputRecordHeaderBytes - vertexDeadlineTimeBytes
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
+	deadline := time.Unix(-2, 17).UTC()
+	header := deadlineRowPrefix(gen, byte(index.kind))
+	if key, err := index.key(gen, header, deadline); key != nil || !errors.Is(err, ErrInvalidRow) {
+		t.Fatalf("header without a tuple: key width %d, error %v", len(key), err)
+	}
+	primary := bytes.Repeat([]byte{'v'}, maxPrimaryWidth+1)
+	copy(primary, header)
+	if key, err := index.key(gen, primary, deadline); key != nil || !errors.Is(err, tarp.ErrTooLarge) {
+		t.Fatalf("one byte beyond the deadline record limit: key width %d, error %v", len(key), err)
+	}
+	primary = primary[:maxPrimaryWidth]
+	primary[len(primary)-2], primary[len(primary)-1] = 0, 0
+	key := requireTombstoneDeadlineKey(t, vertexDeadlineIndex, gen, primary, deadline)
+	if len(key)+stagedInputRecordHeaderBytes != maxRecordBytes || cap(key) != len(key) {
+		t.Fatalf("deadline at the record limit: key width %d, capacity %d", len(key), cap(key))
+	}
+	prefix := appendDeadlineTime(deadlineRowPrefix(gen, index.family), deadline)
+	if !bytes.HasPrefix(key, prefix) || !bytes.Equal(key[len(prefix):], primary[len(header):]) {
+		t.Fatal("deadline key changed the encoded time or tuple")
+	}
+}
+
 func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	db, err := Open(ctx, dir, hlc.NodeID{1})
@@ -58,7 +93,7 @@ func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 		return encoded
 	}
 	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
-	deadline := index.key(old.Generation, physical(vertex), floor.Expiration)
+	deadline := requireTombstoneDeadlineKey(t, vertexDeadlineIndex, old.Generation, physical(vertex), floor.Expiration)
 	oldest := func(v *ReadView) error {
 		got, certified, err := v.Rows().OldestVertexTombstoneDeadline(ctx)
 		if err == nil && (!certified || !got.Equal(floor.Expiration)) {
@@ -159,6 +194,97 @@ func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 	})
 }
 
+func TestContributionTombstoneMinimumRejectsInvalidSuccessor(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := FloorKey[string]{Kind: ContributionTombstone, Tail: "data:tail", Head: "data:head", ContribID: [24]byte{1}}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Unix(1000, 0).UTC()}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return rows.PutFloor(w, gen, key, floor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
+	earlier := floor.Expiration.Add(-time.Second)
+	t.Run("key width before DATA", func(t *testing.T) {
+		short := appendDeadlineTime(deadlineRowPrefix(old.Generation, index.family), earlier)
+		if err := db.raw.Put(short, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.raw.Delete(short); err != nil {
+				t.Error(err)
+			}
+		})
+		// An attempt to verify DATA for this short key sees Tarp corruption.
+		restore := corruptDATAValue(t, dir, short)
+		defer restore()
+		if err := db.WithReadView(func(view *ReadView) error {
+			got, certified, err := rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), nil)
+			if !errors.Is(err, ErrInvalidRow) || !certified || !got.IsZero() {
+				t.Fatalf("short deadline reached DATA or became an exact minimum: %v/%t/%v", got, certified, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("masked companion mismatch", func(t *testing.T) {
+		primary, err := rows.floorKey(old.Generation, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mismatched := requireTombstoneDeadlineKey(t, contributionDeadlineIndex, old.Generation, primary, earlier)
+		if err := db.raw.Put(mismatched, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.raw.Delete(mismatched); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := db.WithReadView(func(view *ReadView) error {
+			called := false
+			got, certified, err := rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), func(k FloorKey[string]) bool {
+				called = true
+				return k == key
+			})
+			if !errors.Is(err, ErrInvalidRow) || !certified || !got.IsZero() || called {
+				t.Fatalf("inexact companion was masked or selected: %v/%t/%v, called=%t", got, certified, err, called)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	checkMinimum := func(view *ReadView) error {
+		got, certified, err := rows.OldestContributionTombstoneDeadlineExcluding(ctx, view.Rows(), nil)
+		if err != nil || !certified || !got.Equal(floor.Expiration) {
+			t.Fatalf("expected the prior exact minimum: %v/%t/%v", got, certified, err)
+		}
+		return nil
+	}
+	if err := errors.Join(checkMinimum(old), db.WithReadView(checkMinimum)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
 	t.Run("encoded bytes", func(t *testing.T) {
 		testTombstoneDeadlineDiscoveryBudget(t, time.Time{})
@@ -197,7 +323,6 @@ func testTombstoneDeadlineDiscoveryBudget(t *testing.T, deadline time.Time) {
 	}
 	gen := db.head.active
 	cursor := ExpiryCursor{generation: gen, family: slices.Index(expiryFamilies[:], byte(VertexTombstone))}
-	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
 	firstPrimary, err := rows.floorKey(gen, first)
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +331,8 @@ func testTombstoneDeadlineDiscoveryBudget(t *testing.T, deadline time.Time) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstDeadline, secondDeadline := index.key(gen, firstPrimary, at), index.key(gen, secondPrimary, at)
+	firstDeadline := requireTombstoneDeadlineKey(t, vertexDeadlineIndex, gen, firstPrimary, at)
+	secondDeadline := requireTombstoneDeadlineKey(t, vertexDeadlineIndex, gen, secondPrimary, at)
 	firstCost := len(firstDeadline) + len(firstPrimary) + rowcodec.MetadataSize
 	if firstCost+len(secondDeadline)+rowcodec.MetadataSize > expiryChunkBytes ||
 		(firstCost+len(secondDeadline)+len(secondPrimary)+rowcodec.MetadataSize > expiryChunkBytes) != deadline.IsZero() {
@@ -387,13 +513,12 @@ func TestContributionTombstoneDeadlineBuildAndSelectionRequireExactProjection(t 
 	if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
-	index := tombstoneDeadlineIndexes[contributionDeadlineIndex]
 	if err := target.Apply(func(gen uint64, w Writer) error {
 		raw, err := rows.floorKey(gen, key)
 		if err != nil {
 			return err
 		}
-		w.Put(index.key(gen, raw, floor.Expiration.Add(time.Nanosecond)), nil)
+		w.Put(requireTombstoneDeadlineKey(t, contributionDeadlineIndex, gen, raw, floor.Expiration.Add(time.Nanosecond)), nil)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -406,7 +531,7 @@ func TestContributionTombstoneDeadlineBuildAndSelectionRequireExactProjection(t 
 		if err != nil {
 			return err
 		}
-		w.Delete(index.key(gen, raw, floor.Expiration.Add(time.Nanosecond)))
+		w.Delete(requireTombstoneDeadlineKey(t, contributionDeadlineIndex, gen, raw, floor.Expiration.Add(time.Nanosecond)))
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -426,7 +551,8 @@ func TestContributionTombstoneDeadlineBuildAndSelectionRequireExactProjection(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.raw.Delete(index.key(reopened.head.active, raw, floor.Expiration)); err != nil {
+	companion := requireTombstoneDeadlineKey(t, contributionDeadlineIndex, reopened.head.active, raw, floor.Expiration)
+	if err := reopened.raw.Delete(companion); err != nil {
 		t.Fatal(err)
 	}
 	if err := reopened.Close(); err != nil {

@@ -57,6 +57,17 @@ func (tuple ScopedSourceTuple) OrderKey(stamp hlc.Timestamp) ([]byte, error) {
 	return append(key, tuple.Identity[:]...), nil
 }
 
+// SourceOrderKeyFromPrimary derives the companion of a validated primary
+// without encoding or growing the endpoint tuple again.
+func SourceOrderKeyFromPrimary(primary []byte, stamp hlc.Timestamp) []byte {
+	suffix := len(primary) - SourceIdentitySize
+	key := make([]byte, 0, len(primary)+HLCSize)
+	key = append(key, primary[:suffix]...)
+	key[9] = SourceOrderFamily
+	key = AppendSourceOrderStamp(key, stamp)
+	return append(key, primary[suffix:]...)
+}
+
 func AppendSourceOrderStamp(dst []byte, stamp hlc.Timestamp) []byte {
 	stamp.WallNs ^= math.MinInt64 // signed wall time in lexicographic order
 	return AppendHLC(dst, stamp)

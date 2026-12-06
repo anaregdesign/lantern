@@ -85,7 +85,8 @@ func (m *manifest) advance() error {
 // DB owns one private Tarp directory. All changes, including generation
 // install, share its writer gate. Close the DB once the serving runtime stops.
 type DB struct {
-	sourceCandidate *sourceCandidate // guarded by mu
+	sourceCandidate    *sourceCandidate // guarded by mu
+	sourceReclaimHolds int              // guarded by mu
 
 	mu            sync.Mutex
 	raw           *tarp.DB

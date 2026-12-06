@@ -39,6 +39,7 @@ type EdgeCreateTransaction[S comparable, T any] struct {
 	usageBytes uint64
 	highWater  int
 	bytesHigh  uint64
+	release    func()
 	stagedMutationLifecycle
 }
 
@@ -77,27 +78,35 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 	c.mu.Lock()
 	c.publicationGate.Lock()
 	owned := true
+	release := c.releaseStagedEdges
 	var tx *EdgeCreateTransaction[S, T]
 	defer func() {
 		if owned {
+			defer release()
 			if tx != nil {
 				tx.rollbackLocked()
 			}
-			c.publicationGate.Unlock()
-			c.mu.Unlock()
 		}
 	}()
-	now := c.applicationTime()
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
+	stored := c.readsCertifiedServingEdgeFloorsLocked()
+	if stored {
+		resumeReclaim := c.storage.db.DeferSourceReclaim()
+		release = func() {
+			defer c.releaseStagedEdges()
+			resumeReclaim()
+		}
+	}
+	now := c.applicationTime()
 	candidate := &EdgeCreateTransaction[S, T]{
 		cache: c, stage: &stagedEdgeAdd[S, T]{cache: c}, result: make([]CreateOutcome, len(items)),
 		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes,
-		highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater,
+		highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater, release: release,
 	}
 	ctx := context.Background()
-	if c.readsCertifiedServingEdgeFloorsLocked() {
+	if stored {
 		err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 			if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
 				return c.storage.fence(err)
@@ -520,7 +529,7 @@ func (tx *EdgeCreateTransaction[S, T]) Commit() {
 	if tx == nil || tx.closed {
 		panic("graphcache: staged Create committed in invalid state")
 	}
-	tx.stagedMutationLifecycle.commit(tx.cache.releaseStagedEdges)
+	tx.commit(tx.release)
 }
 func (tx *EdgeCreateTransaction[S, T]) rollbackLocked() {
 	tx.stage.rollbackEdgesLocked()
@@ -536,5 +545,5 @@ func (tx *EdgeCreateTransaction[S, T]) Abort() {
 	if tx == nil || tx.closed {
 		return
 	}
-	tx.stagedMutationLifecycle.abort(tx.rollbackLocked, tx.cache.releaseStagedEdges)
+	tx.abort(tx.rollbackLocked, tx.release)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"iter"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -230,7 +231,7 @@ func TestGenerationReclaimKeepsMarkerAtChunkBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const tail = 257
+	const tail = 512
 	key := func(gen uint64, index uint32) []byte {
 		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), index)
 	}
@@ -249,10 +250,10 @@ func TestGenerationReclaimKeepsMarkerAtChunkBoundary(t *testing.T) {
 	if err != nil || done {
 		t.Fatalf("first reclaim chunk = %t, %v", done, err)
 	}
-	if _, err := db.raw.Get(key(target.ID(), tail-1)); !errors.Is(err, tarp.ErrNotFound) {
+	if _, err := db.raw.Get(key(target.ID(), 256)); !errors.Is(err, tarp.ErrNotFound) {
 		t.Fatal("first chunk left its last row", err)
 	}
-	if value, err := db.raw.Get(key(target.ID(), tail)); err != nil || string(value) != "hidden" {
+	if value, err := db.raw.Get(key(target.ID(), 257)); err != nil || string(value) != "hidden" {
 		t.Fatalf("look-ahead row was deleted: %q, %v", value, err)
 	}
 	if _, err := db.raw.Get(generationMarker(target.ID())); err != nil {
@@ -266,14 +267,130 @@ func TestGenerationReclaimKeepsMarkerAtChunkBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = reopened
-	if err := db.Reclaim(ctx); err != nil {
-		t.Fatal(err)
+	db.mu.Lock()
+	done, err = db.reclaimChunk(ctx, target.ID())
+	db.mu.Unlock()
+	if err != nil || !done {
+		t.Fatalf("exactly full final chunk = %t, %v", done, err)
 	}
 	if _, err := db.raw.Get(key(target.ID(), tail)); !errors.Is(err, tarp.ErrNotFound) {
-		t.Fatal("reopened cleanup did not delete the look-ahead row", err)
+		t.Fatal("reopened cleanup did not delete its final row", err)
 	}
 	if _, err := db.raw.Get(generationMarker(target.ID())); !errors.Is(err, tarp.ErrNotFound) {
 		t.Fatal("reopened cleanup left the completed marker", err)
+	}
+}
+
+func TestGenerationReclaimAdmitsWideKeyBeforeReconstruction(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	oldKey := append(ServicePrefix(1), 1)
+	if err := db.UpdateServiceRows(ctx, func(_ uint64, _ *tarp.Snapshot, w Writer) error {
+		w.Put(oldKey, []byte("old"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+
+	abandoned, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := abandoned.ID()
+	wide := make([]byte, (1<<20)+1)
+	copy(wide, append(ServicePrefix(id), 1))
+	last := append(ServicePrefix(id), 2)
+	rows, err := NewRows(tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := abandoned.Apply(func(gen uint64, w Writer) error {
+		w.Put(wide, []byte("wide"))
+		w.Put(last, []byte("last"))
+		return rows.PutVertex(w, gen, "narrow", Vertex[string]{Value: "hidden"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	abandoned.Abort()
+	selected, err := db.BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := selected.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := db.raw.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch tarp.WriteBatch
+	var offered, materialized int
+	probe := func(ctx context.Context, lower, upper []byte, admit func(int) error, opts ...tarp.ScanOption) iter.Seq2[[]byte, error] {
+		return func(yield func([]byte, error) bool) {
+			for key, err := range snapshot.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+				if width == len(wide) {
+					offered++
+				}
+				return admit(width)
+			}, opts...) {
+				if len(key) == len(wide) {
+					materialized++
+				}
+				if !yield(key, err) {
+					return
+				}
+			}
+		}
+	}
+	complete, err := collectGenerationReclaimChunk(ctx, id, &batch, probe)
+	if err := errors.Join(err, snapshot.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if complete || batch.Len() != 2 || offered != 1 || materialized != 0 {
+		t.Fatalf("first page complete=%t deletes=%d wide offered=%d materialized=%d", complete, batch.Len(), offered, materialized)
+	}
+
+	checkRow := func(label string, key []byte, want string) {
+		t.Helper()
+		got, err := db.raw.Get(key)
+		if want == "" && !errors.Is(err, tarp.ErrNotFound) || want != "" && (err != nil || string(got) != want) {
+			t.Fatalf("%s = %q, %v; want %q", label, got, err, want)
+		}
+	}
+	marker := generationMarker(id)
+	reclaimPartial := func() {
+		t.Helper()
+		if err := db.PrepareSnapshotGeneration(ctx); !errors.Is(err, ErrSnapshotReclaimPending) {
+			t.Fatalf("partial reclaim = %v", err)
+		}
+		checkRow("marker", marker, snapshotGenerationMarker)
+	}
+	reclaimPartial()
+	graphPrefix := binary.BigEndian.AppendUint64([]byte{'G'}, id)
+	for _, err := range db.raw.KeysPrefix(ctx, graphPrefix) {
+		t.Fatalf("first page left a Graph row or error: %v", err)
+	}
+	checkRow("wide service row", wide, "wide")
+	reclaimPartial()
+	checkRow("wide service row", wide, "")
+	checkRow("last service row", last, "last")
+	if err := db.PrepareSnapshotGeneration(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkRow("last service row", last, "")
+	checkRow("marker", marker, "")
+	if got, err := old.Snapshot.Get(oldKey); err != nil || string(got) != "old" || db.head.active != selected.ID() {
+		t.Fatalf("reclaim changed the old pin or selection: %q, %v; active=%d", got, err, db.head.active)
 	}
 }
 
@@ -299,6 +416,30 @@ func TestGenerationReclaimRejectsInvalidMarkers(t *testing.T) {
 		if err := db.raw.Delete(key); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestGenerationReclaimRejectsBareRangeKey(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	g, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := ServicePrefix(g.ID())
+	if err := db.raw.Put(prefix, nil); err != nil {
+		t.Fatal(err)
+	}
+	g.Abort()
+	if err := db.PrepareSnapshotGeneration(ctx); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("reclaimed a malformed service key: %v", err)
+	}
+	if marker, err := db.raw.Get(generationMarker(g.ID())); err != nil || string(marker) != snapshotGenerationMarker {
+		t.Fatalf("malformed range lost its marker: %q, %v", marker, err)
 	}
 }
 

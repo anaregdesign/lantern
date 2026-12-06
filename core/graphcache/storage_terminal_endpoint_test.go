@@ -2,11 +2,15 @@ package graphcache
 
 import (
 	"errors"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestTerminalEndpointIncidenceProofStopsAtFirstExtraMembership(t *testing.T) {
@@ -42,25 +46,81 @@ func TestTerminalEndpointIncidenceProofStopsAtFirstExtraMembership(t *testing.T)
 
 func TestReceiptTerminalExpiryReleasesFiniteEndpointFromCertifiedTopology(t *testing.T) {
 	ctx := t.Context()
-	now := time.Now().UTC()
-	at, vertexDeadline := now.Add(time.Minute), now.Add(time.Hour)
-	stamp := hlc.Timestamp{WallNs: 1}
-	prior := graphstore.Source{HLC: stamp, Weight: 1 << 24}
-	elapsed := prior
-	elapsed.Expiration = at
-	retiring := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
-	retained := graphstore.EdgeKey[string]{Tail: "b", Head: "other"}
-	_, db, rows := newStoredEdgeReadTestGraph(t, vertexDeadline, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
-		return errors.Join(
-			rows.ReplaceSource(w, gen, key, graphstore.SourceID{}, &prior, &elapsed),
-			rows.PutVertex(w, gen, "other", graphstore.Vertex[string]{Value: "independent"}),
-			putTestResetEdge(rows, w, gen, retained, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 4}),
-		)
-	})
-	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
-	if _, _, resident, _ := graph.vertices.PeekResident("a"); resident {
-		t.Fatal("certified Receipt restore retained the finite connected endpoint")
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
+	codec := new(expiryRetryKeyCodec)
+	rows, err := graphstore.NewRows[string, string](codec, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(7000, 0).UTC()
+	at, vertexDeadline := now.Add(time.Minute), now.Add(time.Hour)
+	stamp := hlc.Timestamp{WallNs: 3}
+	// Ordered encoding makes this Edge key wider than the discovery target.
+	retiring := graphstore.EdgeKey[string]{Tail: "data:a", Head: "data:wide-" + strings.Repeat("\x00", 1<<19)}
+	vertex := graphstore.Vertex[string]{Value: "original", Expiration: vertexDeadline, HLC: hlc.Timestamp{WallNs: 1}}
+	tombstoneKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: retiring.Tail, Head: retiring.Head}
+	tombstone := graphstore.Floor{HLC: hlc.Timestamp{WallNs: 2}, Expiration: vertexDeadline}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return errors.Join(
+			rows.PutVertex(w, gen, retiring.Tail, vertex),
+			rows.PutVertex(w, gen, retiring.Head, vertex),
+			rows.PutFloor(w, gen, tombstoneKey, tombstone),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rows.EnsureSourceOrder(ctx, db), rows.EnsureIncomingEdgeIndex(ctx, db),
+		db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	if graph.vertices.Count() != 0 {
+		t.Fatal("certified Receipt restore retained isolated finite descriptors")
+	}
+
+	// Receipt Create leaves its promoted cold descriptors on the serving cut.
+	source := graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}
+	tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{
+		{Tail: retiring.Tail, Head: retiring.Head, Weight: source.Weight, Expiration: source.Expiration},
+	}, stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Abort()
+	if result := tx.Result(); !slices.Equal(result, []CreateOutcome{CreateOutcomeCreatedAndLive}) {
+		t.Fatalf("Receipt Create = %v", result)
+	}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{EdgeKey[string](retiring)}, SkipImplicitVertices: true}
+	expected := graph.AppliedTombstoneWitnesses()
+	published, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.StoragePublished(keys)
+	if err := graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.StorageCreateEdgesSettled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	checkDescriptors := func(want bool) {
+		t.Helper()
+		for _, key := range [...]string{retiring.Tail, retiring.Head} {
+			_, expires, resident, cold := graph.vertices.PeekResident(key)
+			if resident != want || resident && (!cold || !expires.Equal(vertexDeadline)) {
+				t.Fatalf("finite endpoint: resident=%t cold=%t expiry=%v, want resident=%t", resident, cold, expires, want)
+			}
+		}
+	}
+	checkDescriptors(true)
+
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -71,31 +131,62 @@ func TestReceiptTerminalExpiryReleasesFiniteEndpointFromCertifiedTopology(t *tes
 		}
 	})
 	now = at
-	owner := storageMaintenance{run: func(commit func() error) error { return commit() }, ownsSettledGraph: true}
-	if _, removed, dangling, err := graph.reclaimOnlineStorageWithOwner(ctx, owner, at); err != nil || removed != 1 || dangling != 0 {
-		t.Fatalf("Receipt terminal Source retirement = %d/%d/%v", removed, dangling, err)
+	refused := &tarp.OpError{Operation: "expiry", Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+	var gates int
+	var before graphstore.ExpiryCursor
+	owner := storageMaintenance{ownsSettledGraph: true, run: func(commit func() error) error {
+		gates++
+		if gates == 2 {
+			before = graph.storage.onlineExpiry.cursor
+			codec.encodeErr = refused
+			defer func() { codec.encodeErr = nil }()
+		}
+		return commit()
+	}}
+	_, _, _, err = graph.reclaimOnlineStorageWithOwner(ctx, owner, at)
+	sweep := graph.storage.onlineExpiry
+	if !errors.Is(err, refused) || graph.StorageError() != nil || db.CommittedRevision() != old.Revision+1 ||
+		sweep == nil || sweep.stats.ExpiredContributions != 1 || sweep.edges != 0 || !reflect.DeepEqual(sweep.cursor, before) ||
+		graph.AppliedTombstoneWitnesses() != published || graph.EdgeCount() != 1 {
+		t.Fatalf("certain refusal changed the terminal Edge cut: %v", err)
 	}
-	if _, _, resident, _ := graph.vertices.PeekResident("a"); resident {
-		t.Fatal("acknowledged Receipt maintenance retained the isolated finite descriptor")
+	checkDescriptors(true)
+
+	now = at.Add(time.Second)
+	owner.run = func(commit func() error) error { return commit() }
+	if turn, err := graph.reclaimOnlineStorageTurn(ctx, owner, now, 1); err != nil || !turn.more || graph.storage.onlineExpiry != sweep ||
+		!sweep.at.Equal(at) || sweep.edges != 1 || db.CommittedRevision() != old.Revision+2 {
+		t.Fatalf("terminal Edge retry = %+v/%v", turn, err)
 	}
-	if graph.EdgeCount() != 1 || graph.VertexCount() != 3 || graph.edges.count() != 0 {
-		t.Fatal("terminal cleanup changed physical Vertex ownership or settled Edge occupancy")
+	checkDescriptors(false)
+	if graph.EdgeCount() != 0 || graph.VertexCount() != 2 {
+		t.Fatal("terminal cleanup changed Vertex ownership or retained the settled Edge")
 	}
-	if _, found, err := graph.ReadVertex("a"); err != nil || !found {
-		t.Fatalf("released descriptor lost its live finite primary: %t/%v", found, err)
-	}
-	if before, found, err := rows.GetSource(old.Snapshot, old.Generation, retiring, graphstore.SourceID{}); err != nil || !found || !before.Equal(elapsed) {
+	if before, found, err := rows.GetSource(old.Snapshot, old.Generation, retiring, graphstore.SourceID{}); err != nil || !found || !before.Equal(source) {
 		t.Fatalf("old pin lost the retired Source: %+v/%t/%v", before, found, err)
 	}
-	if before, found, err := rows.GetVertexMetadata(old.Snapshot, old.Generation, "a"); err != nil || !found || !before.Expiration.Equal(vertexDeadline) {
-		t.Fatalf("old pin lost the finite endpoint: %+v/%t/%v", before, found, err)
+	if degree, err := rows.GetTopologyDegree(old.Snapshot, old.Generation, retiring.Head); err != nil || degree != (graphstore.TopologyDegree{In: 1}) {
+		t.Fatalf("old pin lost the selected incoming degree: %+v/%v", degree, err)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		if _, found, err := rows.GetEdge(view.Snapshot, view.Generation, retiring); err != nil || found {
-			t.Fatalf("selected cut retained an elapsed Edge header: %t/%v", found, err)
+		if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, retiring); err != nil {
+			return err
 		}
-		if keep, found, err := rows.GetSource(view.Snapshot, view.Generation, retained, graphstore.SourceID{}); err != nil || !found || keep.Weight != 4 {
-			t.Fatalf("selected cut changed an independent Source: %+v/%t/%v", keep, found, err)
+		for _, key := range [...]string{retiring.Tail, retiring.Head} {
+			if actual, found, err := rows.GetVertex(view.Snapshot, view.Generation, key); err != nil || !found || actual != vertex {
+				t.Fatalf("released descriptor changed its finite primary: %+v/%t/%v", actual, found, err)
+			}
+			if degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, key); err != nil || degree != (graphstore.TopologyDegree{}) {
+				t.Fatalf("selected degree = %+v/%v", degree, err)
+			}
+		}
+		floors, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), retiring)
+		if err != nil || floors.Barrier != stamp || floors.Tombstone != tombstone {
+			t.Fatalf("selected Edge floors = %+v/%v", floors, err)
+		}
+		witness, err := view.EdgeTombstoneWitness(ctx)
+		if err != nil || witness != graph.AppliedTombstoneWitnesses().Edge || witness == published.Edge {
+			t.Fatalf("selected Edge witness = %+v/%v", witness, err)
 		}
 		return nil
 	}); err != nil {

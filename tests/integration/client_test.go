@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -365,6 +366,66 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	keys, err := fourth.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: "sparse:"}))
 	if err != nil || !slices.Equal(keys.Msg.GetKeys(), []string{"sparse:c", "sparse:new"}) {
 		t.Fatalf("reopened ordered survivors = %v/%v", keys, err)
+	}
+}
+
+func TestGraphOnlyVertexPrefixDeleteFrameAdmissionOverRealConnect(t *testing.T) {
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	t.Setenv("LANTERN_MAX_SEND_MSG_BYTES", "512")
+	cfg, err := provider.NewConfig(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.Enabled = false
+	rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRT)
+	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("provider did not select native GraphOnly staging")
+	}
+	executor := rt.Executor().WithTombstoneTTL(time.Hour)
+	if _, err := provider.NewRuntimeCertified(rt, executor, rt.Replication(), cfg.Net); err != nil {
+		t.Fatal(err)
+	}
+	server := newConnectTestServerWithOptions(t, executor, nil, connect.WithSendMaxBytes(cfg.Net.MaxSendMsgBytes))
+	rpc := graphv1connect.NewLanternServiceClient(h2cClient(), server.url)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	keys := []string{
+		"bounded:a" + strings.Repeat("a", 160),
+		"bounded:b" + strings.Repeat("b", 160),
+		"bounded:c" + strings.Repeat("c", 160),
+		"bounded:d" + strings.Repeat("d", 160),
+	}
+	for _, key := range keys {
+		put, err := rpc.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}))
+		if err != nil || put.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("PutVertex %q = %v/%v", key, put, err)
+		}
+	}
+	before := executor.LocalSeq(rt.NodeID())
+	request := &pb.DeleteVerticesByPrefixRequest{Prefix: "bounded:", Limit: uint32(len(keys))}
+	if reply, err := rpc.DeleteVerticesByPrefix(ctx, connect.NewRequest(request)); reply != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+		executor.LocalSeq(rt.NodeID()) != before {
+		t.Fatalf("oversized prefix changed the committed origin: %v/%v", reply, err)
+	}
+	for _, key := range keys {
+		if _, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: key})); err != nil {
+			t.Fatalf("oversized prefix changed %q: %v", key, err)
+		}
+	}
+	request.Limit = 2
+	if reply, err := rpc.DeleteVerticesByPrefix(ctx, connect.NewRequest(request)); err != nil ||
+		reply.Msg.GetDeleted() != 2 || executor.LocalSeq(rt.NodeID()) != before+1 {
+		t.Fatalf("bounded retry did not commit one exact Delete: %v/%v", reply, err)
+	}
+	remaining, err := rpc.ScanVertexKeys(ctx, connect.NewRequest(&pb.ScanVertexKeysRequest{Prefix: request.GetPrefix()}))
+	if err != nil || !slices.Equal(remaining.Msg.GetKeys(), keys[2:]) {
+		t.Fatalf("ordered survivors = %v/%v", remaining, err)
 	}
 }
 

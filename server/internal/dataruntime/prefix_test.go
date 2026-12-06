@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"strings"
 	"testing"
@@ -18,11 +19,13 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -548,7 +551,7 @@ func TestStagedGraphOnlyPrefixDeleteRollsBackWithoutExactRepairCut(t *testing.T)
 			t.Fatal(err)
 		}
 		var op *pb.MutationOp
-		keys, stage, err := runtime.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "data:p:", 1, stamp, expiration, func(keys []string) error {
+		keys, stage, err := runtime.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "data:p:", 1, stamp, expiration, nil, func(keys []string) error {
 			op = vertexPrefixDeleteOp(keys)
 			return executor.preflightLocalGraphDeleteLocked(op, stamp, expiration)
 		})
@@ -738,6 +741,30 @@ func openNamespacedStoredPrefixRuntime(t *testing.T, dir string) (*ServingRuntim
 		t.Fatal(errors.Join(err, db.Close()))
 	}
 	rt, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	return rt, rt.Executor()
+}
+
+func openNamespacedReceiptPrefixRuntime(t *testing.T, dir string) (*ServingRuntime, *Executor) {
+	t.Helper()
+	ctx := t.Context()
+	cfg := certifiedReceiptOrdinaryAddConfig(dir)
+	db, err := graphstore.Open(ctx, cfg.Path, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	rt, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, true)
 	if err != nil {
 		t.Fatal(errors.Join(err, db.Close()))
 	}
@@ -1765,23 +1792,58 @@ func TestEdgePrefixDeleteUsesAppliedViewWhilePeerDeleteAwaitsWAL(t *testing.T) {
 }
 
 func TestStoredEdgePrefixDeleteCapsCandidatesBeforeCausalFiltering(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		open      func(*testing.T, string) (*ServingRuntime, *Executor)
+		namespace string
+	}{
+		{"embedded", openStoredPrefixRuntime, ""},
+		{"GraphOnly", openNamespacedStoredPrefixRuntime, keyspace.Version},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testStoredEdgePrefixDeleteCausalLimit(t, tc.open, tc.namespace)
+		})
+	}
+}
+
+func testStoredEdgePrefixDeleteCausalLimit(t *testing.T, open func(*testing.T, string) (*ServingRuntime, *Executor), namespace string) {
+	t.Helper()
 	ctx := t.Context()
-	rt, svc := openStoredPrefixRuntime(t, t.TempDir())
+	rt, svc := open(t, t.TempDir())
 	svc.WithTombstoneTTL(time.Hour)
-	if _, err := svc.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
-		{Tail: "tail", Head: "head", Weight: 2},
-		{Tail: "tail", Head: "z", Weight: 4},
-	}}); err != nil {
+	const frameLimit = 512
+	if err := rt.CertifyInstallationWithReplicationSendLimit(svc, rt.Replication(), frameLimit); err != nil {
 		t.Fatal(err)
 	}
-	cut := rt.clock.Now()
+	prefix := ""
+	if namespace == keyspace.Version {
+		prefix = keyspace.DataPrefix
+		if !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+			t.Fatal("fixture did not select native GraphOnly staging")
+		}
+	}
+	newer, head := "a"+strings.Repeat("w", 360), "head"+strings.Repeat("h", 120)
+	for _, edge := range []*pb.Edge{
+		{Tail: "tail", Head: "0", Weight: 5},
+		{Tail: "tail", Head: head, Weight: 2},
+		{Tail: "tail", Head: "z", Weight: 4},
+	} {
+		if _, err := svc.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cut, expiration, err := svc.sampleDeleteStamp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := prefix + "tail"
 	// The newer writes come from a peer so the reserved Delete stamp stays
 	// above the acknowledged local origin frontier.
 	peer := hlc.NodeID{7}
 	put := &pb.Mutation{
-		Origin: peer[:], Seq: 1, Hlc: newHLC(cut.WallNs+1, peer),
+		Origin: peer[:], Seq: 1, Hlc: newHLC(cut.WallNs+1, peer), NamespaceFormat: namespace,
 		Op: &pb.MutationOp{Op: &pb.MutationOp_PutEdge{PutEdge: &pb.PutEdgeRequest{
-			Edge: &pb.Edge{Tail: "tail", Head: "a", Weight: 1},
+			Edge: &pb.Edge{Tail: tail, Head: prefix + newer, Weight: 1},
 		}}},
 	}
 	if err := svc.ApplyMutation(ctx, put); err != nil {
@@ -1789,13 +1851,37 @@ func TestStoredEdgePrefixDeleteCapsCandidatesBeforeCausalFiltering(t *testing.T)
 	}
 	id := graphcache.ContribID{1}
 	add := &pb.Mutation{
-		Origin: peer[:], Seq: 2, Hlc: newHLC(cut.WallNs+2, peer),
+		Origin: peer[:], Seq: 2, Hlc: newHLC(cut.WallNs+2, peer), NamespaceFormat: namespace,
 		Op: &pb.MutationOp{NoEndpointCreation: true, Op: &pb.MutationOp_AddEdge{AddEdge: &pb.AddEdgeRequest{
-			Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 3}, ContribId: id[:],
+			Edge: &pb.Edge{Tail: tail, Head: prefix + head, Weight: 3}, ContribId: id[:],
 		}}},
 	}
-	if err := svc.ApplyMutation(ctx, add); err != nil || svc.LocalSeq(peer) != add.Seq {
-		t.Fatalf("newer peer Add = %v, seq %d", err, svc.LocalSeq(peer))
+	if err := svc.ApplyMutation(ctx, add); err != nil {
+		t.Fatalf("newer peer Add = %v", err)
+	}
+	if got := requireCommittedOriginSequence(t, svc, peer); got != add.Seq {
+		t.Fatalf("newer peer Add committed at seq %d, want %d", got, add.Seq)
+	}
+	both := []graphcache.EdgeKey[string]{{Tail: tail, Head: prefix + newer}, {Tail: tail, Head: prefix + head}}
+	size := func(keys []graphcache.EdgeKey[string]) int {
+		m := svc.newLocalDeleteMutationLocked(edgePrefixDeleteOp(keys), cut, expiration)
+		return proto.Size(&pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{Mutation: m}})
+	}
+	if size(both[:1]) > frameLimit || size(both[1:]) > frameLimit || size(both) <= frameLimit {
+		t.Fatal("fixture requires each key to fit alone but not together")
+	}
+	request := &pb.DeleteEdgesByPrefixRequest{TailPrefix: tail}
+	allow := []graphcache.KeyRange{{Lower: prefix + "a", Upper: prefix + "{"}}
+	scope, err := graphcache.NewQueryView(allow, allow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := graphcache.WithQueryView(ctx, scope)
+	if namespace == keyspace.Version {
+		request.Limit = 1
+		if visited, err := probeStoredEdgePrefixSelection(t, scoped, rt, svc, request, cut, expiration); visited != 1 || err != nil {
+			t.Fatalf("capped skip visited %d candidates: %v", visited, err)
+		}
 	}
 	apply := func(limit uint32) (int, error) {
 		svc.replicationCutMu.Lock()
@@ -1803,18 +1889,19 @@ func TestStoredEdgePrefixDeleteCapsCandidatesBeforeCausalFiltering(t *testing.T)
 		if err := svc.prepareLocalMutationLocked(); err != nil {
 			return 0, err
 		}
-		return svc.commitStoredEdgePrefixDelete(ctx, rt.graph, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail"}, limit, cut, time.Now().Add(time.Hour), edgePrefixPendingOrder{})
+		return svc.commitStoredEdgePrefixDelete(scoped, rt.graph, request, limit, cut, expiration, edgePrefixPendingOrder{})
 	}
 	origin := rt.clock.NodeID()
 	seq := svc.LocalSeq(origin)
 	walSeq, _ := rt.log.LastSeq()
+	revision := rt.GraphStore().CommittedRevision()
 	// The first live key was put after the delete stamp. Do not skip it to
 	// fill the limit, allocate an origin sequence or publish an empty WAL.
 	if deleted, err := apply(1); err != nil || deleted != 0 || svc.LocalSeq(origin) != seq {
 		t.Fatalf("superseded candidate: deleted=%d seq=%d err=%v", deleted, svc.LocalSeq(origin), err)
 	}
-	if got, _ := rt.log.LastSeq(); got != walSeq {
-		t.Fatalf("WAL advanced after superseded candidate: seq=%d, want %d", got, walSeq)
+	if got, _ := rt.log.LastSeq(); got != walSeq || rt.GraphStore().CommittedRevision() != revision {
+		t.Fatalf("superseded candidate changed the selected cut or WAL: seq=%d, want %d", got, walSeq)
 	}
 	if deleted, err := apply(2); err != nil || deleted != 1 {
 		t.Fatalf("staged prefix Delete = %d, %v", deleted, err)
@@ -1824,15 +1911,49 @@ func TestStoredEdgePrefixDeleteCapsCandidatesBeforeCausalFiltering(t *testing.T)
 		t.Fatalf("prefix Delete WAL stamp=%v seq=%d, want %v and %d", got, mutation.GetSeq(), cut, seq+1)
 	}
 	victims := mutation.GetOp().GetDeleteEdges().GetEdges()
-	if len(victims) != 1 || victims[0].Tail != "tail" || victims[0].Head != "head" {
+	if len(victims) != 1 || victims[0].Tail != tail || victims[0].Head != prefix+head {
 		t.Fatalf("accepted WAL victims = %v", victims)
 	}
 	// The reset was old enough to delete. The identified Add is newer and
 	// must survive here just as it does on peers replaying the exact WAL.
-	assertStoredContributionWeight(t, rt, 3)
-	if got, err := svc.GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "z"}); err != nil || got.GetEdge().GetWeight() != 4 {
-		t.Fatalf("candidate beyond limit = %v, %v", got, err)
+	for _, edge := range []*pb.Edge{
+		{Tail: "tail", Head: "0", Weight: 5}, {Tail: "tail", Head: newer, Weight: 1},
+		{Tail: "tail", Head: head, Weight: 3}, {Tail: "tail", Head: "z", Weight: 4},
+	} {
+		if got, err := svc.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}); err != nil || got.GetEdge().GetWeight() != edge.Weight {
+			t.Fatalf("surviving Edge to %q = %v/%v, want weight %v", edge.Head, got, err, edge.Weight)
+		}
 	}
+}
+
+func probeStoredEdgePrefixSelection(t *testing.T, ctx context.Context, rt *ServingRuntime, svc *Executor, request *pb.DeleteEdgesByPrefixRequest, stamp hlc.Timestamp, expiration time.Time) (int, error) {
+	t.Helper()
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	visited := 0
+	scan := func(view *graphstore.ReadView, now time.Time) iter.Seq2[graphstore.FoldedEdge[string], error] {
+		read := graphRead{cut: view, rows: rows, now: now, scope: graphcache.AdmittedQueryView(ctx)}
+		return func(yield func(graphstore.FoldedEdge[string], error) bool) {
+			for edge, err := range read.scopedEdges(ctx, request.GetTailPrefix(), request.GetHeadPrefix(), "", "") {
+				visited++
+				if !yield(edge, err) {
+					return
+				}
+			}
+		}
+	}
+	svc.replicationCutMu.Lock()
+	defer svc.replicationCutMu.Unlock()
+	svc.receiptOriginCutMu.Lock()
+	defer svc.receiptOriginCutMu.Unlock()
+	_, stage, err := rt.graph.PrepareAdmittedStoredEdgePrefixDelete(ctx, request.GetLimit(), stamp, expiration, scan, svc.storedEdgePrefixDeleteAdmission(stamp, expiration))
+	if stage != nil {
+		stage.Abort()
+		t.Fatal("refused or skipped selection constructed a stage")
+	}
+	return visited, err
 }
 
 func latestPrefixMutation(t *testing.T, log *mutationlog.Log) *pb.Mutation {
@@ -2378,6 +2499,169 @@ func TestDeleteVerticesByPrefix_ReplicationFrameRejectedBeforeDelete(t *testing.
 	}
 }
 
+func TestStoredVertexPrefixDeleteStopsAtFirstOversizedVictim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, dir := t.Context(), t.TempDir()
+		rt, svc := openNamespacedStoredPrefixRuntime(t, dir)
+		svc.WithTombstoneTTL(0)
+		const frameLimit = 512
+		if err := rt.CertifyInstallationWithReplicationSendLimit(svc, rt.Replication(), frameLimit); err != nil {
+			t.Fatal(err)
+		}
+		if !rt.graph.UsesSettledUnprojectedEdgeHeaders() {
+			t.Fatal("fixture did not select native GraphOnly staging")
+		}
+		keys := []string{
+			"bounded:a" + strings.Repeat("x", 118),
+			"bounded:b" + strings.Repeat("y", 163),
+			"bounded:c" + strings.Repeat("z", 175),
+			"bounded:d" + strings.Repeat("w", 185),
+		}
+		public := svc.Public()
+		physical := make([]string, len(keys))
+		for i, key := range keys {
+			physical[i] = keyspace.DataPrefix + key
+			if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stamp := rt.clock.Now()
+		size := func(n int) int {
+			m := svc.newLocalMutationLocked(vertexPrefixDeleteOp(physical[:n]), stamp)
+			return proto.Size(&pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{Mutation: m}})
+		}
+		if size(2) > frameLimit || size(3) <= frameLimit {
+			t.Fatalf("fixture needs its third key to exceed %d: sizes are %d and %d", frameLimit, size(2), size(3))
+		}
+		seq, length := requireCommittedOriginSequence(t, svc, rt.NodeID()), rt.log.Len()
+		revision := rt.GraphStore().CommittedRevision()
+		old, err := rt.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = old.Close() }()
+
+		request := &pb.DeleteVerticesByPrefixRequest{Prefix: "bounded:", Limit: uint32(len(keys))}
+		reply, err := public.DeleteVerticesByPrefix(ctx, request)
+		var overflow *replicationFrameSizeError
+		if reply != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.As(err, &overflow) {
+			t.Fatalf("oversized stored prefix = %v/%v", reply, err)
+		}
+		if overflow.size != size(3) {
+			t.Fatalf("first over-limit frame = %d, want %d (all candidates: %d)", overflow.size, size(3), size(4))
+		}
+		if requireCommittedOriginSequence(t, svc, rt.NodeID()) != seq || rt.log.Len() != length ||
+			rt.GraphStore().CommittedRevision() != revision || rt.graph.StorageError() != nil ||
+			svc.pendingLocalMutation != nil || svc.publicationFaultCount != 0 {
+			t.Fatal("size refusal changed the selected cut, origin, relay, or repair state")
+		}
+
+		request.Limit = 2
+		if reply, err := public.DeleteVerticesByPrefix(ctx, request); err != nil || reply.GetDeleted() != 2 {
+			t.Fatalf("bounded retry = %v/%v", reply, err)
+		}
+		m := latestPrefixMutation(t, rt.log)
+		if !slices.Equal(m.GetOp().GetDeleteVertices().GetKeys(), physical[:2]) || m.GetSeq() != seq+1 || rt.log.Len() != length+1 {
+			t.Fatalf("bounded retry published the wrong relay: %v", m)
+		}
+		rows, err := graphstorage.Rows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range physical[:2] {
+			if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, key); !found || err != nil {
+				t.Fatalf("old cut lost %q: %t/%v", key, found, err)
+			}
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, next := openNamespacedStoredPrefixRuntime(t, dir)
+		if requireCommittedOriginSequence(t, next, reopened.NodeID()) != seq+1 ||
+			!proto.Equal(latestPrefixMutation(t, reopened.log), m) {
+			t.Fatal("Full reopen did not recover the single exact publication")
+		}
+		remaining, err := next.Public().ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: request.GetPrefix()})
+		if err != nil || !slices.Equal(remaining.GetKeys(), keys[2:]) {
+			t.Fatalf("Full reopen survivors = %v/%v", remaining, err)
+		}
+	})
+}
+
+func TestStoredVertexPrefixDeleteAdmissionWithoutSendLimit(t *testing.T) {
+	rt, svc := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	if err := rt.CertifyInstallationWithReplicationSendLimit(svc, rt.Replication(), 0); err != nil {
+		t.Fatal(err)
+	}
+	stamp := rt.clock.Now()
+	const width = 1 << 20
+	key := keyspace.DataPrefix + strings.Repeat("x", width-len(keyspace.DataPrefix))
+	keys := slices.Repeat([]string{key}, walwire.MaxRecordBytes/width)
+	m := svc.newLocalDeleteMutationLocked(vertexPrefixDeleteOp(keys), stamp, time.Time{})
+	// Shrink only the last key, without changing any varint widths.
+	fixed := walwire.RecordHeaderSize + walwire.GraphHeaderSize + graphDeleteEffectWALHeaderSize + graphEffectIndexBytes*len(keys)
+	last := width - (proto.Size(m) + fixed - walwire.MaxRecordBytes)
+	for _, extra := range []int{0, 1} {
+		keys[len(keys)-1] = key[:last+extra]
+		admit := svc.storedVertexPrefixDeleteAdmission(stamp, time.Time{})
+		for _, key := range keys[:len(keys)-1] {
+			if err := admit(key); err != nil {
+				t.Fatalf("admissible WAL prefix: %v", err)
+			}
+		}
+		got := admit(keys[len(keys)-1])
+		effect, err := checkGraphEffectPublicationShape(m)
+		if extra == 0 {
+			size, sizeErr := ordinaryGraphEffectRecordSize(effect)
+			if got != nil || err != nil || sizeErr != nil || size != walwire.MaxRecordBytes {
+				t.Fatalf("exact WAL limit: admission=%v, ordinary preflight=%v, size=%d/%v", got, err, size, sizeErr)
+			}
+		} else if !errors.Is(got, walwire.ErrInvalidRecord) || connect.CodeOf(got) != connect.CodeInvalidArgument ||
+			!errors.Is(err, walwire.ErrInvalidRecord) {
+			t.Fatalf("over-limit WAL with unlimited send: admission=%v, ordinary preflight=%v", got, err)
+		}
+	}
+}
+
+func TestStoredEdgePrefixDeleteAdmissionWithoutSendLimit(t *testing.T) {
+	rt, svc := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	if err := rt.CertifyInstallationWithReplicationSendLimit(svc, rt.Replication(), 0); err != nil {
+		t.Fatal(err)
+	}
+	stamp := rt.clock.Now()
+	const width = 1 << 20
+	head := keyspace.DataPrefix + strings.Repeat("x", width-len(keyspace.DataPrefix))
+	key := graphcache.EdgeKey[string]{Tail: keyspace.DataPrefix + "tail", Head: head}
+	keys := slices.Repeat([]graphcache.EdgeKey[string]{key}, walwire.MaxRecordBytes/width)
+	m := svc.newLocalDeleteMutationLocked(edgePrefixDeleteOp(keys), stamp, time.Time{})
+	// Shrink only the last endpoint, without changing any varint widths.
+	fixed := walwire.RecordHeaderSize + walwire.GraphHeaderSize + graphDeleteEffectWALHeaderSize + graphEffectIndexBytes*len(keys)
+	last := width - (proto.Size(m) + fixed - walwire.MaxRecordBytes)
+	for _, extra := range []int{0, 1} {
+		keys[len(keys)-1].Head = head[:last+extra]
+		admit := svc.storedEdgePrefixDeleteAdmission(stamp, time.Time{})
+		for _, key := range keys[:len(keys)-1] {
+			if err := admit(key); err != nil {
+				t.Fatalf("admissible WAL prefix: %v", err)
+			}
+		}
+		got := admit(keys[len(keys)-1])
+		effect, err := checkGraphEffectPublicationShape(svc.newLocalDeleteMutationLocked(edgePrefixDeleteOp(keys), stamp, time.Time{}))
+		if extra == 0 {
+			size, sizeErr := ordinaryGraphEffectRecordSize(effect)
+			if got != nil || err != nil || sizeErr != nil || size != walwire.MaxRecordBytes {
+				t.Fatalf("exact WAL limit: admission=%v, ordinary preflight=%v, size=%d/%v", got, err, size, sizeErr)
+			}
+		} else if !errors.Is(got, walwire.ErrInvalidRecord) || connect.CodeOf(got) != connect.CodeInvalidArgument ||
+			!errors.Is(err, walwire.ErrInvalidRecord) {
+			t.Fatalf("over-limit WAL with unlimited send: admission=%v, ordinary preflight=%v", got, err)
+		}
+	}
+}
+
 func TestDeleteVerticesByPrefix_AtomicVictimSelection(t *testing.T) {
 	for _, tombstone := range []struct {
 		name string
@@ -2726,6 +3010,127 @@ func TestDeleteEdgesByPrefix_ReplicationFrameRejectedBeforeDelete(t *testing.T) 
 	}
 	if seq := svc.LocalSeq(hlc.NodeID{0xC4}); seq != 0 {
 		t.Fatalf("oversized edge prefix delete advanced origin seq to %d", seq)
+	}
+}
+
+func TestStoredEdgePrefixDeleteFrameRefusalPreservesPinnedBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		open     func(*testing.T, string) (*ServingRuntime, *Executor)
+		receipts bool
+	}{
+		{"GraphOnly", openNamespacedStoredPrefixRuntime, false},
+		{"Receipt", openNamespacedReceiptPrefixRuntime, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				rt, svc := tc.open(t, t.TempDir())
+				svc.WithTombstoneTTL(time.Hour)
+				const frameLimit = 512
+				replica := rt.Replication()
+				if err := rt.CertifyInstallationWithReplicationSendLimit(svc, replica, frameLimit); err != nil {
+					t.Fatal(err)
+				}
+				if tc.receipts {
+					if err := rt.CertifyReceiptBackup(svc, replica); err != nil {
+						t.Fatal(err)
+					}
+					if err := rt.ActivatePublicReceipts(svc, replica); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !rt.graph.UsesSettledUnprojectedEdgeHeaders() || rt.ReceiptsEnabled() != tc.receipts {
+					t.Fatal("fixture did not select the intended native staging profile")
+				}
+				public := svc.Public()
+				const tail = "tail"
+				heads := []string{"p:a", "p:b", "p:c"}
+				var physical []graphcache.EdgeKey[string]
+				for i := range heads {
+					heads[i] += strings.Repeat("x", 220)
+					if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: heads[i], Weight: 1}}); err != nil {
+						t.Fatal(err)
+					}
+					physical = append(physical, graphcache.EdgeKey[string]{Tail: keyspace.DataPrefix + tail, Head: keyspace.DataPrefix + heads[i]})
+				}
+				db := rt.GraphStore()
+				seq, rev, length := requireCommittedOriginSequence(t, svc, rt.NodeID()), db.CommittedRevision(), rt.log.Len()
+				stamp, expiration, err := svc.sampleDeleteStamp()
+				if err != nil {
+					t.Fatal(err)
+				}
+				size := func(n int) int {
+					m := svc.newLocalDeleteMutationLocked(edgePrefixDeleteOp(physical[:n]), stamp, expiration)
+					return proto.Size(&pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{Mutation: m}})
+				}
+				if size(1) > frameLimit || size(2) <= frameLimit || size(3) <= size(2) {
+					t.Fatalf("fixture needs only its first victim to fit: sizes %d, %d, %d for limit %d", size(1), size(2), size(3), frameLimit)
+				}
+
+				sender := &recordingSender{}
+				sender.onSend = func(*pb.BackupSnapshotResponse) error {
+					sender.onSend = nil // The Backup has not reached its Edge scan yet.
+					if pins := db.StorageObservation().GraphReadViews; pins != 1 {
+						t.Fatalf("Backup holds %d pins, want one", pins)
+					}
+					request := &pb.DeleteEdgesByPrefixRequest{TailPrefix: tail, HeadPrefix: "p:", Limit: uint32(len(heads))}
+					reply, err := public.DeleteEdgesByPrefix(ctx, request)
+					var overflow *replicationFrameSizeError
+					if reply != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.As(err, &overflow) {
+						t.Fatalf("oversized stored Edge prefix = %v/%v", reply, err)
+					}
+					if overflow.size != size(2) {
+						t.Fatalf("first over-limit frame = %d, want %d (all candidates: %d)", overflow.size, size(2), size(3))
+					}
+					physicalRequest := &pb.DeleteEdgesByPrefixRequest{
+						TailPrefix: keyspace.DataPrefix + request.GetTailPrefix(),
+						HeadPrefix: keyspace.DataPrefix + request.GetHeadPrefix(),
+						Limit:      request.GetLimit(),
+					}
+					if visited, err := probeStoredEdgePrefixSelection(t, ctx, rt, svc, physicalRequest, stamp, expiration); visited != 2 ||
+						!errors.As(err, &overflow) || overflow.size != size(2) {
+						t.Fatalf("first frame refusal visited %d candidates: %v", visited, err)
+					}
+					if requireCommittedOriginSequence(t, svc, rt.NodeID()) != seq || db.CommittedRevision() != rev ||
+						rt.log.Len() != length || rt.graph.StorageError() != nil || svc.pendingLocalMutation != nil ||
+						svc.publicationFaultCount != 0 || svc.receiptCommitFaulted {
+						t.Fatal("frame refusal changed the selected cut, Origin, relay, or repair state")
+					}
+					if pins := db.StorageObservation().GraphReadViews; pins != 1 {
+						t.Fatalf("frame refusal left %d pins, want only the Backup", pins)
+					}
+
+					request.Limit = 1
+					if reply, err := public.DeleteEdgesByPrefix(ctx, request); err != nil || reply.GetDeleted() != 1 {
+						t.Fatalf("bounded retry = %v/%v", reply, err)
+					}
+					return nil
+				}
+				if err := public.BackupSnapshot(ctx, &pb.BackupSnapshotRequest{}, sender); err != nil {
+					t.Fatal(err)
+				}
+				_, snapshotEdges := splitBackupSnapshotResponses(sender.records)
+				for _, head := range heads {
+					if edge := snapshotEdges[tail+"->"+head]; edge.GetWeight() != 1 {
+						t.Fatalf("original Backup lost Edge to %q: %v", head, edge)
+					}
+				}
+				m := latestPrefixMutation(t, rt.log)
+				if m.GetSeq() != seq+1 || !proto.Equal(m.GetOp(), edgePrefixDeleteOp(physical[:1])) || rt.log.Len() != length+1 {
+					t.Fatalf("retry did not publish one exact victim: %v", m)
+				}
+				for i, head := range heads {
+					_, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: tail, Head: head})
+					if i == 0 && connect.CodeOf(err) != connect.CodeNotFound || i != 0 && err != nil {
+						t.Fatalf("selected Edge to %q: %v", head, err)
+					}
+				}
+				if pins := db.StorageObservation().GraphReadViews; pins != 0 {
+					t.Fatalf("Backup completion left %d graph pins", pins)
+				}
+			})
+		})
 	}
 }
 

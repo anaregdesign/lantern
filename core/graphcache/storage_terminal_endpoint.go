@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -99,14 +100,22 @@ func (c *GraphCache[S, T]) planCertifiedTerminalEndpointReleaseLocked(
 	}
 	for _, endpoint := range release {
 		degree := topology[endpoint].removed
-		if err := checkMaintenanceIncidenceCount(store.rows.EdgeHeadsRange(ctx, view.Rows(), endpoint, "", "", nil), degree.Out); err != nil {
+		if err := checkMaintenanceIncidenceCount(store.rows.EdgeHeadsRangeWithReadAdmission(ctx, view.Rows(), endpoint, "", "", nil, admitStoredAdjacencyKey), degree.Out); err != nil {
 			return nil, err
 		}
-		if err := checkMaintenanceIncidenceCount(store.rows.IncomingEdges(ctx, snap, gen, endpoint), degree.In); err != nil {
+		if err := checkMaintenanceIncidenceCount(store.rows.IncomingEdgesWithReadAdmission(ctx, snap, gen, endpoint, admitStoredAdjacencyKey), degree.In); err != nil {
 			return nil, err
 		}
 	}
 	return release, nil
+}
+
+// Admit one indexed key before reconstruction, independently of discovery.
+func admitStoredAdjacencyKey(width int) error {
+	if width > tarpstorage.GraphMaxRecordBytes {
+		return fmt.Errorf("%w: Edge adjacency key width %d exceeds the Graph record envelope", graphstore.ErrInvalidRow, width)
+	}
+	return nil
 }
 
 // A terminal endpoint scan visits only this chunk's retiring memberships and

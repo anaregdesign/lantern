@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -611,9 +612,7 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 				}
 				return fmt.Errorf("%w: expiring Source outside selected incarnation", ErrInvalidRow)
 			}
-			if err := r.StageEdgeSources(ctx, b, key, nil, &selected.header.edge, func(edits *EdgeSourceEdits) error {
-				return edits.Replace(entry.ID, &entry.Source, nil)
-			}); err != nil {
+			if err := r.stageSelectedSourceExpiry(ctx, snap, b, key, selected, row.Key, entry); err != nil {
 				return err
 			}
 			effects.Sources = append(effects.Sources, SourceExpiry[K]{Key: key, Source: entry})
@@ -645,6 +644,50 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 		b.Delete(row.Key)
 		return nil
 	}
+}
+
+func (r *Rows[K, V]) stageSelectedSourceExpiry(ctx context.Context, snap *tarp.Snapshot, b Writer, key EdgeKey[K],
+	selected EdgeSourceSelection, primary []byte, entry SourceEntry,
+) error {
+	gen := selected.pair.Header.Generation
+	certified, err := hasSourceOrder(snap, gen)
+	if err != nil {
+		return err
+	}
+	if certified {
+		certified, err = hasIncomingEdgeIndex(snap, gen)
+		if err != nil {
+			return err
+		}
+	}
+	if !certified {
+		return r.StageEdgeSources(ctx, b, key, nil, &selected.header.edge, func(edits *EdgeSourceEdits) error {
+			return edits.Replace(entry.ID, &entry.Source, nil)
+		})
+	}
+	head, err := readManifest(ctx, snap)
+	if err != nil {
+		return err
+	}
+	if head.active != gen || head.revision == math.MaxUint64 {
+		return ErrGenerationChanged
+	}
+	if selected.header.revision > head.revision {
+		return fmt.Errorf("%w: Source revision is ahead of the writer cut", ErrInvalidRow)
+	}
+	order := rowcodec.SourceOrderKeyFromPrimary(primary, entry.Source.HLC)
+	found, err := rowcodec.ReadEmpty(ctx, snap, order, "Source order row")
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: expiring Source has no matching order row", ErrInvalidRow)
+	}
+	// Source census publishes the new count and revision on the same cut.
+	// Neither the logical Edge header nor its incoming membership changes.
+	b.Delete(primary)
+	b.Delete(order)
+	return nil
 }
 
 // StageExpiredFloor removes a still-expired floor on the writer's cut. The
