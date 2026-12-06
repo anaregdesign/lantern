@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
@@ -154,6 +155,16 @@ func (a *snapshotStageCancelApplier) BeginSnapshotInstallChecked(ctx context.Con
 	return finish, err
 }
 
+type snapshotStageVertexReplayGraph struct {
+	*snapshotLifecycleGraph
+	vertexOpens int
+}
+
+func (g *snapshotStageVertexReplayGraph) BeginStoredSnapshotVertexReplay(context.Context) (*graphcache.StoredSnapshotVertexReplay[string, *pb.Vertex], error) {
+	g.vertexOpens++
+	return nil, nil
+}
+
 func TestGraphSnapshotStagingAdmitsOnlyEdgeFloorsToScopedReplay(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
 		name := "edge_floor"
@@ -176,9 +187,17 @@ func TestGraphSnapshotStagingAdmitsOnlyEdgeFloorsToScopedReplay(t *testing.T) {
 			frames = append(frames, original[len(original)-1])
 			var events []string
 			apply := &snapshotStageCancelApplier{snapshotLifecycleMutationApplier: &snapshotLifecycleMutationApplier{events: &events}}
-			installer := testGraphOnlySnapshotInstaller(t, apply, &snapshotLifecycleGraph{events: &events})
+			graph := &snapshotStageVertexReplayGraph{snapshotLifecycleGraph: &snapshotLifecycleGraph{events: &events}}
+			installer := testGraphOnlySnapshotInstaller(t, apply, graph)
 			if _, err := installSnapshot(t.Context(), installer, &snapshotSliceStream{frames: frames}); err != nil || apply.edgeFloorsOnly == mixed {
 				t.Fatalf("sealed replay scope = %t, mixed = %t, err = %v", apply.edgeFloorsOnly, mixed, err)
+			}
+			wantOpens := 0
+			if mixed {
+				wantOpens = 1
+			}
+			if graph.vertexOpens != wantOpens {
+				t.Fatalf("Vertex replay opens = %d, want %d", graph.vertexOpens, wantOpens)
 			}
 		})
 	}

@@ -786,10 +786,14 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 			if err != nil {
 				return SnapshotInstallResult{}, err
 			}
-			if opener, ok := i.snap.(storedSnapshotVertexReplayOpener); ok && finishInstall != nil {
-				vertexReplay, err = opener.BeginStoredSnapshotVertexReplay(ctx)
-				if err != nil {
-					return SnapshotInstallResult{}, err
+			// The sealed Edge-floor scope has no Vertex rows. Its checked
+			// admission already owns the base needed to replay the floors.
+			if finishInstall != nil && !SnapshotReplayEdgeFloorsOnly(ctx) {
+				if opener, ok := i.snap.(storedSnapshotVertexReplayOpener); ok {
+					vertexReplay, err = opener.BeginStoredSnapshotVertexReplay(ctx)
+					if err != nil {
+						return SnapshotInstallResult{}, err
+					}
 				}
 			}
 			if diagnostic != nil {

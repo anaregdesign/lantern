@@ -511,10 +511,13 @@ D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
-A signed replay containing only Edge D3 and D4 can use an entirely
-durable-only base. It keeps one attempt-owned base pin through refusal,
-streams untouched headers into the replacement and checks changed Source
-bytes against their accepted owner before selecting it.
+A sealed live replay containing only Edge D3 and D4 can use an entirely
+durable-only base. Its checked admission owns that base; replay does not
+open a separate Vertex pin. It keeps the attempt-owned base pin through
+refusal, streams untouched headers into the replacement and checks changed
+Source bytes against their accepted owner before selecting it. Checked
+mutable replay that includes Vertex effects still uses its typed Vertex pin
+when the backend supplies one.
 
 An exact pending Vertex absence is applied before a bounded Edge prefix scan
 selects its candidates. The original prefix Delete owns its accepted Edge keys
