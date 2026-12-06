@@ -4554,18 +4554,24 @@ func TestCertifiedReceiptOrdinaryAddRevivesDormantEdgeEndpoint(t *testing.T) {
 }
 
 func TestCertifiedReceiptPeerBornExpiredAppendStagesEndpoint(t *testing.T) {
-	checkCertifiedPeerBornExpiredAppend(t, true, false)
+	checkCertifiedPeerBornExpiredAppend(t, true, "")
 }
 
 func TestCertifiedPeerBornExpiredAppendBesideNewEdge(t *testing.T) {
-	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, true) })
-	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, true) })
+	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "isolated-tail") })
+	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "isolated-tail") })
 }
 
-func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts, newEdge bool) {
+func TestCertifiedPeerBornExpiredAppendBesideNewEdgeWithSharedHead(t *testing.T) {
+	t.Run("GraphOnly", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, false, "head") })
+	t.Run("Receipt", func(t *testing.T) { checkCertifiedPeerBornExpiredAppend(t, true, "head") })
+}
+
+func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail string) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
+		newEdge := newTail != ""
 		cfg := certifiedReceiptOrdinaryAddConfig(t.TempDir())
 		open := func(fresh bool, wantEdges int) (*ServingRuntime, *Executor) {
 			t.Helper()
@@ -4593,10 +4599,10 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts, newEdge bool) {
 		if _, err := svc.Public().PutVertices(ctx, put); err != nil {
 			t.Fatal(err)
 		}
-		const newTail, newHead = "isolated-tail", "absent-head"
+		const newHead, newTailValue = "absent-head", "selected payload"
 		if newEdge {
 			if _, err := svc.Public().PutVertex(ctx, &pb.PutVertexRequest{
-				Vertex: &pb.Vertex{Key: newTail, Value: &pb.Vertex_String_{String_: "isolated payload"}},
+				Vertex: &pb.Vertex{Key: newTail, Value: &pb.Vertex_String_{String_: newTailValue}},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -4703,7 +4709,7 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts, newEdge bool) {
 		if newEdge {
 			newTailBefore, found, err = rows.GetVertexHeader(ctx, old.Snapshot, old.Generation, newKey.Tail)
 			if err != nil || !found || !newTailBefore.Metadata.Expiration.IsZero() || newTailBefore.PayloadBytes == 0 {
-				t.Fatalf("new Edge needs a selected isolated tail: %+v/%t/%v", newTailBefore, found, err)
+				t.Fatalf("new Edge needs a permanent selected tail: %+v/%t/%v", newTailBefore, found, err)
 			}
 			adds.Edges = append(adds.Edges, &pb.Edge{
 				Tail: newKey.Tail, Head: newKey.Head, Weight: liveWeight, Expiration: timestamppb.New(liveExpiry),
@@ -4731,21 +4737,27 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts, newEdge bool) {
 			t.Helper()
 			gen, snap := view.Generation, view.Snapshot
 			if got, present, err := rows.GetVertexHeader(ctx, snap, gen, newKey.Tail); err != nil || !present || got != newTailBefore {
-				t.Fatalf("first incidence changed the isolated Vertex: %+v/%t/%v, want %+v", got, present, err, newTailBefore)
+				t.Fatalf("added incidence changed the permanent Vertex: %+v/%t/%v, want %+v", got, present, err, newTailBefore)
+			}
+			if got, present, err := rows.GetVertex(snap, gen, newKey.Tail); err != nil || !present || got.Value.GetString_() != newTailValue {
+				t.Fatalf("added incidence changed the permanent Vertex payload: %+v/%t/%v", got, present, err)
 			}
 			if got, present, err := rows.GetVertex(snap, gen, newKey.Head); err != nil || present != selected ||
 				present && (!got.Expiration.Equal(liveExpiry) || got.Value.GetValue() != nil || got.HLC != (hlc.Timestamp{})) {
 				t.Fatalf("implicit head selected=%t: %+v/%t/%v", selected, got, present, err)
 			}
-			wantOut, wantIn := graphstore.TopologyDegree{}, graphstore.TopologyDegree{}
+			wantTail, wantHead := graphstore.TopologyDegree{}, graphstore.TopologyDegree{}
+			if newKey.Tail == key.Head {
+				wantTail.In = 1
+			}
 			if selected {
-				wantOut.Out, wantIn.In = 1, 1
+				wantTail.Out, wantHead.In = 1, 1
 			}
-			if got, err := rows.GetTopologyDegree(snap, gen, newKey.Tail); err != nil || got != wantOut {
-				t.Fatalf("new tail degree = %+v/%v, want %+v", got, err, wantOut)
+			if got, err := rows.GetTopologyDegree(snap, gen, newKey.Tail); err != nil || got != wantTail {
+				t.Fatalf("new tail degree = %+v/%v, want %+v", got, err, wantTail)
 			}
-			if got, err := rows.GetTopologyDegree(snap, gen, newKey.Head); err != nil || got != wantIn {
-				t.Fatalf("new head degree = %+v/%v, want %+v", got, err, wantIn)
+			if got, err := rows.GetTopologyDegree(snap, gen, newKey.Head); err != nil || got != wantHead {
+				t.Fatalf("new head degree = %+v/%v, want %+v", got, err, wantHead)
 			}
 			if !selected {
 				return rows.VerifyNoEdgeRows(ctx, snap, gen, newKey)

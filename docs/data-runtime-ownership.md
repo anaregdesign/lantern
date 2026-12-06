@@ -152,9 +152,12 @@ On a certified GraphOnly cut, a born-expired implicit Append to an
 unprojected Edge can replace an elapsed, omitted finite endpoint without
 writing a Source or changing incidence. A clean batch can combine these
 endpoint edits with Source appends on other selected Edges in one typed
-transaction. A new header can join only when its endpoints are disjoint from
-the endpoint-only Edges; its absence and first-incidence proofs still use the
-same selected cut. Pending Originals do not qualify for this composition.
+transaction. A new header can join with disjoint endpoints or share an
+unchanged permanent omitted endpoint with certified selected incidence. The
+stage retains one exact predecessor for that shared endpoint, leaves its
+Vertex row unchanged, and rechecks the original degree before the new
+incidence is selected. Absence and first-incidence proofs still use the same cut.
+Changing or finite shared endpoints and pending Originals do not qualify.
 The Vertex stage checks the predecessor's payload, deadline,
 HLC, floors and selected degree on one pin, once per shared endpoint, then
 rechecks them before writing. Only the payload identity is retained across
