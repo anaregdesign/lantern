@@ -111,9 +111,31 @@ records retain their existing scan. Backup requires scoped Edge headers for
 its selected Source census; Snapshot can compare both supported header forms.
 The physical hash still receives exact ordered records, including owned
 retirement debt, while logical comparison skips retired Source ranges. This
-bounds individual Graph reads, not the aggregate of reconstructed keys, both
-sides of a comparison, opaque service rows and concurrent pins. It does not
-account for native copy or reopen work.
+bounds individual Graph reads, not the aggregate of reconstructed keys on
+both sides of a comparison or concurrent pins.
+
+**Native Backup opaque service pass.** [`StateDigest`](../core/graphstore/backup.go)
+hashes one owned key and DATA value at a time, without decoding service values
+or keeping a list of rows. The Graph scan has already returned: its Vertex
+iterator is closed and the retirement filter's last scope is no longer
+referenced. The suspended Edge census can still hold one Edge row and its
+encoded Source scope on the same pin. It resumes after hashing the service
+rows, or stops on error. Allow `4R` per active digest for this phase, where
+`R` is the 33 MiB record envelope: one service row and one Edge row each
+fit one record; the Source scope is derived from the Edge key plus eight
+bytes and fits within `R` before slice growth. On the pinned toolchain the
+prefix can grow to `1.25R` plus fixed slack and rounding. The rest of the
+allowance covers rounding, small key-copy buffers, framing and SHA-256 state,
+independently of the number of retained service rows.
+
+One [Backupper attempt](../server/backup/backup.go) covers the digest for
+periodic, manual and shutdown Backup. The digest runs outside the GraphStore
+writer lock. The application witness is read first on that same cut and
+retains only summary fields. [Restore](../server/backup/graph_store_restore.go)
+runs the same digest once on the new staged target before selection, whether
+GraphOnly startup or an explicit witnessed restore. Restore does not take the
+serving Backupper's slot. Other callers, older reader pins, other digest
+phases, and Tarp's internal scan, copy and reopen workspace are separate.
 
 The Snapshot Vertex descriptor planner joins ordered keys and fixed headers
 before reading either attachment. It reads one payload for an eligible
