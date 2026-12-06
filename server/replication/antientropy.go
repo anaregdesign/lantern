@@ -310,7 +310,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		observe.record(func() { a.cfg.Metrics.OnAntiEntropyError(addr, reason) })
 	}
 	log := a.cfg.Logger.With(slog.String("peer", addr))
-	baseURL, msg, err := a.cfg.PeerTransport.peerStatus(ctx, addr, a.cfg.HTTPClient, a.cfg.NamespaceFormat,
+	baseURL, status, err := a.cfg.PeerTransport.peerStatus(ctx, addr, a.cfg.HTTPClient, a.cfg.NamespaceFormat,
 		peerStatusScope{responderOnly: true})
 	if errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
 		log.Warn("anti-entropy: unapproved peer", slog.Any("err", err))
@@ -322,20 +322,20 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		reportError("peerstatus_failed")
 		return
 	}
-	if err := compatibleDataNamespace(a.cfg.NamespaceFormat, msg.GetNamespaceFormat()); err != nil {
+	if err := compatibleDataNamespace(a.cfg.NamespaceFormat, status.namespace); err != nil {
 		log.Error("anti-entropy: peer namespace format is incompatible")
 		reportError("namespace_format_mismatch")
 		return
 	}
-	if !snapshotInstallerCompatible(a.installer, msg.GetRequiredSnapshotFormat()) {
+	if !snapshotInstallerCompatible(a.installer, status.snapshotFormat) {
 		log.Error("anti-entropy: peer Snapshot format is incompatible with installer",
-			slog.String("peer_format", msg.GetRequiredSnapshotFormat().String()),
+			slog.String("peer_format", status.snapshotFormat.String()),
 			slog.String("required_format", requiredSnapshotFormat(a.installer).String()))
 		reportError("snapshot_format_mismatch")
 		return
 	}
 	if a.cfg.SearchConfigFingerprint != "" {
-		remote := msg.GetSearchConfigFingerprint()
+		remote := status.searchFingerprint
 		matched := remote != "" && remote == a.cfg.SearchConfigFingerprint
 		observe.record(func() {
 			a.cfg.Metrics.OnSearchConfig(addr, matched)
@@ -347,11 +347,8 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 				slog.String("peer_fingerprint", remote))
 		}
 	}
-	if len(msg.GetSelfOrigin()) != len(hlc.NodeID{}) {
-		return
-	}
-	peerNID := hlc.NodeID(msg.GetSelfOrigin())
-	if peerNID == (hlc.NodeID{}) {
+	peerNID := status.selfOrigin
+	if !status.hasSelfOrigin || peerNID == (hlc.NodeID{}) {
 		return
 	}
 	// Self-skip: a configured peer pointing back to ourselves (e.g.
@@ -360,39 +357,15 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 
-	// Find the peer's own row in its OriginStates list. That row
-	// is the only one we can repair via this peer — non-self
-	// origins represent mutations the peer learned from elsewhere,
-	// and the peer's mutation log does not contain them (apply
-	// bypasses logMutation), so Subscribe to this peer would not
-	// replay them.
-	var target uint64
-	found := false
-	for _, row := range msg.GetOrigins() {
-		if len(row.GetOrigin()) != len(peerNID) {
-			continue
-		}
-		match := true
-		for i := range peerNID {
-			if row.GetOrigin()[i] != peerNID[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			target = row.GetLastSeq()
-			found = true
-			break
-		}
-	}
 	originHex := hex.EncodeToString(peerNID[:])
-	if !found {
-		if observe != nil && len(msg.GetOrigins()) == 0 {
+	if !status.scopedFound {
+		if observe != nil && status.originsEmpty {
 			// A successful native self-point response proves absence.
 			a.observeCaughtUp(observe, addr, originHex)
 		}
 		return
 	}
+	target := status.scopedSeq
 	if target == 0 {
 		return
 	}
@@ -437,7 +410,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		return
 	}
 
-	applied, err := a.catchUp(ctx, addr, baseURL, peerNID, localSeq+1, target, msg.GetNativeResume())
+	applied, err := a.catchUp(ctx, addr, baseURL, peerNID, localSeq+1, target, status.resume)
 	if err != nil {
 		log.Warn("anti-entropy: catch-up failed", append([]any{
 			slog.Any("err", err), slog.Uint64("applied", applied)}, snapshotFailureAttrs(err)...)...)
@@ -496,7 +469,7 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 // the peer's own origin still resumes from the compared watermark.
 //
 // Returns the number of mutations applied during this call.
-func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID hlc.NodeID, fromSeq, target uint64, caps *pb.NativeResumeLimits) (uint64, error) {
+func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID hlc.NodeID, fromSeq, target uint64, caps nativeResumeCapability) (uint64, error) {
 	tctx, cancel := context.WithTimeout(ctx, a.cfg.SubscribeTimeout)
 	defer cancel()
 	var transport *nativeResumeTransport

@@ -568,6 +568,13 @@ decompressed output from the already bounded compressed body. There is no
 new shared credit or change to the workload's cancellation or body-close
 checks. Count this workspace apart from mutation and Snapshot budgets.
 
+After decoding, the shared transport selects the requested Origin once and
+returns a value containing the responder ID, the scoped sequence and decision
+flags, two status strings, the Snapshot format, and Resume capability values.
+Neither the protobuf nor its Origin slice, rows, or unknown fields survive in
+the observation. A Pump Snapshot and same-responder tail retain only this
+observation from the probe; the decode backing is not a follow-up owner.
+
 An ordinary peer mutation received ahead of its predecessor charges the
 encoded frame and a separate 32 MiB shared logical allowance for retained
 protobuf structure before cloning. Promotion to the frontier keeps that

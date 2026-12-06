@@ -42,6 +42,22 @@ func (f resumeStreamFixture) SubscribeWithResume(ctx context.Context, stream *co
 	return f(ctx, stream)
 }
 
+func TestNativeResumeCaptureDistinguishesAbsentFromInvalidAdvertisement(t *testing.T) {
+	transport := &nativeResumeTransport{}
+	unadvertised := projectPeerStatus(&pb.PeerStatusResponse{}, peerStatusScope{}).resume
+	if resume, err := transport.capture(t.Context(), nil, unadvertised); resume != nil || err != nil {
+		t.Fatalf("missing advertisement did not fall back: %v", err)
+	}
+	invalid := projectPeerStatus(&pb.PeerStatusResponse{NativeResume: &pb.NativeResumeLimits{}}, peerStatusScope{}).resume
+	if resume, err := transport.capture(t.Context(), nil, invalid); resume != nil || connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("empty advertisement on a supported transport = %v, want DataLoss", err)
+	}
+	var unsupported *nativeResumeTransport
+	if resume, err := unsupported.capture(t.Context(), nil, invalid); resume != nil || err != nil {
+		t.Fatalf("unsupported transport did not fall back: %v", err)
+	}
+}
+
 func TestNativeResumeReleasesCaptureBeforeReceivingLiveResponse(t *testing.T) {
 	const frameBytes = 96
 	const total = 12
@@ -101,7 +117,7 @@ func TestNativeResumeReleasesCaptureBeforeReceivingLiveResponse(t *testing.T) {
 	owner := resumeCaptureFixture{directory, total}
 	maxBytes, _ := snapshotorigin.GraphStorageBytes(total)
 	transport := &nativeResumeTransport{client: server.Client(), maxBytes: maxBytes, responseBytes: 128, captures: make(chan struct{}, 1)}
-	caps := &pb.NativeResumeLimits{MaxFrameBytes: frameBytes, MaxOrigins: total + 1}
+	caps := nativeResumeCapability{present: true, maxFrameBytes: frameBytes, maxOrigins: total + 1}
 	resume, err := transport.capture(ctx, owner, caps)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +159,7 @@ func TestNativeResumePreservesEarlyRefusal(t *testing.T) {
 		client: server.Client(), maxBytes: 4096, responseBytes: 128,
 		activeMutationFrames: newPeerMutationReceiveBudget(128), captures: make(chan struct{}, 1),
 	}
-	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10})
+	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, nativeResumeCapability{present: true, maxFrameBytes: 128, maxOrigins: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +193,7 @@ func TestNativeResumeBoundsResponseFrame(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	transport := &nativeResumeTransport{client: server.Client(), maxBytes: 4096, responseBytes: 128, captures: make(chan struct{}, 1)}
-	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10})
+	resume, err := transport.capture(ctx, resumeCaptureFixture{directory, 0}, nativeResumeCapability{present: true, maxFrameBytes: 128, maxOrigins: 10})
 	if err != nil {
 		t.Fatal(err)
 	}

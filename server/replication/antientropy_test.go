@@ -129,7 +129,7 @@ func TestAntiEntropyCatchUpUsesCommittedOriginVector(t *testing.T) {
 	}
 
 	state.err = errors.New("committed cursor unavailable")
-	if _, err := driver.catchUp(ctx, server.URL, server.URL, peerOrigin, 3, 5, nil); !errors.Is(err, state.err) {
+	if _, err := driver.catchUp(ctx, server.URL, server.URL, peerOrigin, 3, 5, nativeResumeCapability{}); !errors.Is(err, state.err) {
 		t.Fatalf("cursor capture error = %v, want %v", err, state.err)
 	}
 	subscribes, snapshots = peer.requests()
@@ -171,31 +171,41 @@ func (s retireDuringProbeSource) ObservePeer(string) PeerObservation {
 }
 
 func TestAntiEntropyPeerRetiredDuringProbeDropsProgress(t *testing.T) {
-	peer := &installerTestPeer{
-		requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-		selfOrigin:     hlc.NodeID{0x4a},
-		originSeq:      6,
-	}
-	server := startInstallerTestPeer(t, peer)
-	var retired atomic.Bool
-	client := defaultH2CClient()
-	next := client.Transport
-	client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		resp, err := next.RoundTrip(req)
-		if req.URL.Path == graphv1connect.LanternReplicationServicePeerStatusProcedure {
-			retired.Store(true)
-		}
-		return resp, err
-	})
-	source := retireDuringProbeSource{StaticSource{Peers: []string{server.URL}}, &retired}
-	pump := &Pump{tracker: newPeerTracker()}
-	driver := NewAntiEntropy(AntiEntropyConfig{Source: source, HTTPClient: client, Pump: pump}, fixedLocalState{}, nil, nil)
-	driver.tickPeer(t.Context(), server.URL)
-	if status := peer.statusRequests(); len(status) != 1 || !retired.Load() {
-		t.Fatalf("retired fixture: PeerStatus calls=%d, retired=%t", len(status), retired.Load())
-	}
-	if subs, snaps := peer.requests(); len(subs) != 0 || len(snaps) != 0 || len(driver.observedSeq) != 0 {
-		t.Fatalf("retired call republished a checkpoint or resumed: observed=%v Subscribe=%d Snapshot=%d", driver.observedSeq, len(subs), len(snaps))
+	for _, retire := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retired=%t", retire), func(t *testing.T) {
+			peer := &installerTestPeer{
+				requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				selfOrigin:     hlc.NodeID{0x4a},
+				originSeq:      6,
+			}
+			server := startInstallerTestPeer(t, peer)
+			var retired atomic.Bool
+			client := defaultH2CClient()
+			next := client.Transport
+			client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp, err := next.RoundTrip(req)
+				if req.URL.Path == graphv1connect.LanternReplicationServicePeerStatusProcedure {
+					retired.Store(retire)
+				}
+				return resp, err
+			})
+			source := retireDuringProbeSource{StaticSource{Peers: []string{server.URL}}, &retired}
+			pump := &Pump{tracker: newPeerTracker()}
+			installer := &scriptedSnapshotInstaller{required: peer.requiredFormat}
+			driver := NewAntiEntropy(AntiEntropyConfig{Source: source, HTTPClient: client, Pump: pump}, fixedLocalState{}, nil, installer)
+			driver.tickPeer(t.Context(), server.URL)
+			if status := peer.statusRequests(); len(status) != 1 || retired.Load() != retire {
+				t.Fatalf("retirement fixture: PeerStatus calls=%d, retired=%t", len(status), retired.Load())
+			}
+			want := 1
+			if retire {
+				want = 0
+			}
+			if subs, snaps := peer.requests(); len(subs) != want || len(snaps) != 0 || len(driver.observedSeq) != want {
+				t.Fatalf("observation fence: observed=%v Subscribe=%d Snapshot=%d; want %d checkpoint(s) and Subscribe(s)",
+					driver.observedSeq, len(subs), len(snaps), want)
+			}
+		})
 	}
 }
 
@@ -220,7 +230,7 @@ func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
 	}, state, state, NewGraphOnlySnapshotInstaller(state, nil))
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	if _, err := driver.catchUp(parent, server.URL, server.URL, peerOrigin, 3, 5, nil); !errors.Is(err, context.DeadlineExceeded) || calls != 1 || parent.Err() != nil {
+	if _, err := driver.catchUp(parent, server.URL, server.URL, peerOrigin, 3, 5, nativeResumeCapability{}); !errors.Is(err, context.DeadlineExceeded) || calls != 1 || parent.Err() != nil {
 		t.Fatalf("catch-up capture = %v, calls=%d parent=%v", err, calls, parent.Err())
 	}
 	if subscribes, snapshots := peer.requests(); len(subscribes) != 0 || len(snapshots) != 0 {

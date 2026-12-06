@@ -1380,17 +1380,17 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	if err != nil {
 		return fmt.Errorf("peer capability status: %w", err)
 	}
-	if err := compatibleDataNamespace(p.cfg.NamespaceFormat, status.GetNamespaceFormat()); err != nil {
+	if err := compatibleDataNamespace(p.cfg.NamespaceFormat, status.namespace); err != nil {
 		return err
 	}
-	if !snapshotInstallerCompatible(p.installer, status.GetRequiredSnapshotFormat()) {
+	if !snapshotInstallerCompatible(p.installer, status.snapshotFormat) {
 		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf(
 			"peer Snapshot format %s is incompatible with installer requiring %s",
-			status.GetRequiredSnapshotFormat(), requiredSnapshotFormat(p.installer),
+			status.snapshotFormat, requiredSnapshotFormat(p.installer),
 		))
 	}
 	if p.cfg.SearchConfigFingerprint != "" {
-		remote := status.GetSearchConfigFingerprint()
+		remote := status.searchFingerprint
 		matched := remote != "" && remote == p.cfg.SearchConfigFingerprint
 		observe.record(func() {
 			p.cfg.Metrics.OnSearchConfig(addr, matched)
@@ -1534,12 +1534,12 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	return disconnect(err)
 }
 
-func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pumpPeerAttempt, status *pb.PeerStatusResponse) (resultErr, preparationErr error) {
+func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pumpPeerAttempt, status peerStatusObservation) (resultErr, preparationErr error) {
 	var transport *nativeResumeTransport
 	if p.cfg.PeerTransport != nil {
 		transport = p.cfg.PeerTransport.resume
 	}
-	resume, err := transport.capture(ctx, p.apply, status.GetNativeResume())
+	resume, err := transport.capture(ctx, p.apply, status.resume)
 	if err != nil {
 		return nil, fmt.Errorf("local counted Resume frontier: %w", err)
 	}
@@ -1594,7 +1594,7 @@ type selfEchoResumePlan struct {
 	needsSnapshot bool
 }
 
-func (p *Pump) checkOwnOriginAfterSnapshot(ctx context.Context, status *pb.PeerStatusResponse) error {
+func (p *Pump) checkOwnOriginAfterSnapshot(ctx context.Context, status peerStatusObservation) error {
 	if p.cfg.NodeID == (hlc.NodeID{}) {
 		return nil
 	}
@@ -1622,35 +1622,25 @@ func (p *Pump) selfResumeNext(cursor map[string]uint64) uint64 {
 	return max(1, cursor[hex.EncodeToString(p.cfg.NodeID[:])])
 }
 
-func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, next uint64) (selfEchoResumePlan, error) {
-	var zero hlc.NodeID
-	if p.cfg.NodeID == zero || len(status.GetSelfOrigin()) != len(p.cfg.NodeID) {
+func (p *Pump) selfEchoResume(status peerStatusObservation, next uint64) (selfEchoResumePlan, error) {
+	if p.cfg.NodeID == (hlc.NodeID{}) || !status.hasSelfOrigin {
 		return selfEchoResumePlan{}, nil
 	}
-	if bytes.Equal(status.GetSelfOrigin(), p.cfg.NodeID[:]) {
+	if status.selfOrigin == p.cfg.NodeID {
 		return selfEchoResumePlan{}, connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("peer and local replica share a NodeID"))
 	}
 	if next == 0 {
 		return selfEchoResumePlan{}, nil
 	}
-	var remoteSeq uint64
-	found := false
-	for _, origin := range status.GetOrigins() {
-		if !bytes.Equal(origin.GetOrigin(), p.cfg.NodeID[:]) {
-			continue
-		}
-		if found {
-			return selfEchoResumePlan{}, connect.NewError(connect.CodeFailedPrecondition,
-				errors.New("peer reported duplicate local-origin watermarks"))
-		}
-		found = true
-		remoteSeq = origin.GetLastSeq()
+	if status.scopedDuplicate {
+		return selfEchoResumePlan{}, connect.NewError(connect.CodeFailedPrecondition,
+			errors.New("peer reported duplicate local-origin watermarks"))
 	}
-	if !found {
+	if !status.scopedFound {
 		return selfEchoResumePlan{}, nil
 	}
-	if remoteSeq >= next {
+	if status.scopedSeq >= next {
 		return selfEchoResumePlan{needsSnapshot: true}, nil
 	}
 	if next == 1 {

@@ -220,7 +220,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	requirePeerMutationReceiveSample(t, transport, 0, 0, charge, 0)
 	openCounted := func() mutationReceiveStream {
 		t.Helper()
-		resume, err := transport.resume.capture(ctx, state, &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 1})
+		resume, err := transport.resume.capture(ctx, state, nativeResumeCapability{present: true, maxFrameBytes: 128, maxOrigins: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
