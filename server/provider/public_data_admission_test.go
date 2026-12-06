@@ -22,12 +22,15 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/service"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -38,6 +41,37 @@ type admittedPublicDataFixture struct {
 
 func (admittedPublicDataFixture) GetVertices(context.Context, *connect.Request[pb.GetVerticesRequest]) (*connect.Response[pb.GetVerticesResponse], error) {
 	return connect.NewResponse(&pb.GetVerticesResponse{}), nil
+}
+
+const testStatusWorkspaceBytes = 2 << 20
+
+func (admittedPublicDataFixture) GetServerStatus(ctx context.Context, _ *connect.Request[pb.GetServerStatusRequest]) (*connect.Response[pb.GetServerStatusResponse], error) {
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	if workspace.Reserve == nil || workspace.Finish == nil {
+		return nil, connect.NewError(connect.CodeInternal, errors.New("status did not receive a workspace"))
+	}
+	if err := workspace.Reserve(testStatusWorkspaceBytes); err != nil {
+		return nil, err
+	}
+	if err := workspace.Finish(0); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&pb.GetServerStatusResponse{}), nil
+}
+
+func TestPublicDataStatusWorkspaceIsReturnedBeforeEncoding(t *testing.T) {
+	admission := newPublicDataAdmission(16 << 10)
+	// Either the probe or the response encoding fits, but not both at once.
+	admission.maxBytes = admission.decodeCharge + testStatusWorkspaceBytes + 64<<10
+	req := httptest.NewRequest(http.MethodPost, graphv1connect.LanternServiceGetServerStatusProcedure, strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	rec := httptest.NewRecorder()
+	admission.handler(admittedPublicDataFixture{}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || admission.active != 0 || admission.bytes != 0 {
+		t.Fatalf("status did not borrow and return shared credit: response=%d/%s active=%d bytes=%d",
+			rec.Code, rec.Body.String(), admission.active, admission.bytes)
+	}
 }
 
 func TestPublicDataAdmissionBeforeBodyAndAcrossRoutes(t *testing.T) {
@@ -811,6 +845,7 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	t.Setenv("LANTERN_DATA_DIR", t.TempDir())
+	t.Setenv("LANTERN_MAX_KEY_LEN", "1048576")
 	config, err := NewConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
@@ -830,11 +865,17 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	}
 	seed, closeSeed := open(false)
 	owned := bytes.Repeat([]byte{0xfe}, 64<<10) // payload is binary, so keys own rank evidence
+	wideCandidate := "discard:" + strings.Repeat("-", 900<<10)
+	widePageKey := "paged:z" + strings.Repeat("-", 96<<10)
 	if _, err := seed.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "huge:alpha", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{0xff}, 400<<10)}},
 		{Key: "held:alpha", Value: &pb.Vertex_Bytes{Bytes: owned}},
 		{Key: "held:bravo", Value: &pb.Vertex_Bytes{Bytes: owned}},
 		{Key: "held:charlie", Value: &pb.Vertex_Bytes{Bytes: owned}},
+		{Key: wideCandidate, Value: &pb.Vertex_String_{String_: "witness"}},
+		{Key: "retained:a", Value: &pb.Vertex_String_{String_: "witness"}},
+		{Key: "paged:a", Value: &pb.Vertex_String_{String_: "pageneedle"}},
+		{Key: widePageKey, Value: &pb.Vertex_String_{String_: "pageneedle"}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -924,6 +965,57 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	final, err := call(request)
 	if err != nil || len(final.Msg.GetHits()) != 1 || final.Msg.GetHits()[0].GetKey() != "held:charlie" || len(final.Msg.GetNextCursor()) != 0 {
 		t.Fatalf("terminal cursor changed: %t/%v", final != nil, err)
+	}
+
+	request = &pb.SearchVerticesRequest{Query: "witness", Prefix: "retained:", Limit: 1, Projection: pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE}
+	// Enough to encode the small result, but not to materialize the wide
+	// stored candidate that must be checked before applying the key prefix.
+	headroom(1280 << 10)
+	if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("wide stored candidate bypassed Search workspace admission: %t/%v", response != nil, err)
+	}
+	headroom(3 << 20)
+	retried, err := call(request)
+	if err != nil || len(retried.Msg.GetHits()) != 1 || retried.Msg.GetHits()[0].GetKey() != "retained:a" || len(retried.Msg.GetNextCursor()) != 0 {
+		t.Fatalf("retry changed the prefix-scoped rank: %t/%v", retried != nil, err)
+	}
+
+	request = &pb.SearchVerticesRequest{Query: "pageneedle", Prefix: "paged:", Limit: 2}
+	ranked, err := call(request)
+	if err != nil || len(ranked.Msg.GetHits()) != 2 || ranked.Msg.GetHits()[0].GetKey() != "paged:a" || ranked.Msg.GetHits()[1].GetKey() != widePageKey {
+		t.Fatalf("wide key was not the second ranked hit: %t/%v", ranked != nil, err)
+	}
+	want := ranked.Msg.GetHits()[1]
+	terminal := &pb.SearchVerticesResponse{Hits: []*pb.SearchHit{want}, EffectiveLimit: 1}
+	encoded, ok := protoschema.ProtoJSONSizeBound(terminal.ProtoReflect(), 1<<20)
+	if !ok {
+		t.Fatal("terminal Search response exceeds the fixture's JSON bound")
+	}
+	for _, projection := range []pb.SearchProjection{
+		pb.SearchProjection_SEARCH_PROJECTION_UNSPECIFIED, pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE,
+	} {
+		headroom(3 << 20)
+		request = &pb.SearchVerticesRequest{Query: "pageneedle", Prefix: "paged:", Limit: 1, Projection: projection}
+		first, err := call(request)
+		if err != nil || len(first.Msg.GetHits()) != 1 || first.Msg.GetHits()[0].GetKey() != "paged:a" || len(first.Msg.GetNextCursor()) == 0 {
+			t.Fatalf("%v did not retain the wide key in its continuation: %t/%v", projection, first != nil, err)
+		}
+		request.Cursor = first.Msg.GetNextCursor()
+		headroom(32 << 10)
+		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+			t.Errorf("%v reached encoding without clone credit: %t/%v", projection, response != nil, err)
+		}
+		// Encoding fits alone, but not while the outgoing key is still owned.
+		headroom(publicDataEncodingScratch + publicDataEncodingMultiplier*uint64(encoded))
+		if response, err := call(request); response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response encoding") {
+			t.Errorf("%v did not retain clone credit through encoding: %t/%v", projection, response != nil, err)
+		}
+		headroom(3 << 20)
+		page, err := call(request)
+		if err != nil || len(page.Msg.GetHits()) != 1 || page.Msg.GetHits()[0].GetKey() != want.GetKey() ||
+			page.Msg.GetHits()[0].GetScore() != want.GetScore() || page.Msg.GetHits()[0].GetVertex() != nil || len(page.Msg.GetNextCursor()) != 0 {
+			t.Fatalf("%v did not return the same ranked hit after refusal: %t/%v", projection, page != nil, err)
+		}
 	}
 }
 
@@ -1093,4 +1185,69 @@ func TestPublicDataStoredDegreeMaterializationSharesHTTPReservation(t *testing.T
 	if len(entries) != 2 || entries[0].GetKey() != "n:a" || entries[1].GetKey() != "n:b" {
 		t.Fatalf("Degree wire ties changed: %v", entries)
 	}
+}
+
+func TestPublicDataStoredReceiptStatusSharesHTTPReservation(t *testing.T) {
+	node := openCountedPumpTestNode(t, t.TempDir(), hlc.NodeID{1}, true, true, NetConfig{})
+	capability, err := node.primary.GetReceiptCapability(t.Context(), &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() {
+		t.Fatal("native Receipt capability", err)
+	}
+	var epoch mutationreceipt.Epoch
+	copy(epoch[:], capability.GetPolicy().GetDeploymentEpoch())
+	id, err := mutationreceipt.NewID(epoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), [24]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(16 << 10)
+	admission.maxBytes = admission.decodeCharge + 1<<20
+	handler := admission.handler(service.NewLanternServiceConnectHandler(node.primary))
+	done := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { done <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL)
+	singular := connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: id.Bytes()})
+	plural := connect.NewRequest(&pb.GetReceiptStatusesRequest{OperationIds: [][]byte{id.Bytes(), id.Bytes()}})
+	waitReleased := func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("receipt status did not release its request", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.bytes != 0 || admission.active != 0 {
+			t.Fatalf("finished receipt status retained %d bytes in %d owners", admission.bytes, admission.active)
+		}
+	}
+	out, err := client.GetReceiptStatus(ctx, singular)
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("singular absence read escaped fixed work admission: %v", err)
+	}
+	waitReleased()
+	many, err := client.GetReceiptStatuses(ctx, plural)
+	if many != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("plural absence read escaped fixed work admission: %v", err)
+	}
+	waitReleased()
+	admission.mu.Lock()
+	admission.maxBytes = publicDataPoolBytes
+	admission.mu.Unlock()
+	many, err = client.GetReceiptStatuses(ctx, plural)
+	if err != nil || len(many.Msg.GetStatuses()) != 2 {
+		t.Fatal("admitted retry lost request-order status", err)
+	}
+	for _, status := range many.Msg.GetStatuses() {
+		if status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED ||
+			!bytes.Equal(status.GetOperationId(), id.Bytes()) {
+			t.Fatalf("admitted absence response = %v", status)
+		}
+	}
+	waitReleased()
 }

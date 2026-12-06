@@ -60,7 +60,12 @@ func (r *Rows[K, V]) walkEdgeCausalRecords(ctx context.Context, cut GenerationRo
 	var cursors [len(families)]edgeCausalCursor
 	for i, family := range families {
 		prefix := deadlineRowPrefix(cut.generation, family)
-		next, stop := iter.Pull2(cut.snapshot.ScanPrefix(ctx, prefix))
+		checkWidth := checkFloorWidth
+		if family == rowcodec.EdgeFamily {
+			checkWidth = checkEdgeValueWidth
+		}
+		keys := cut.snapshot.KeysPrefix(ctx, prefix)
+		next, stop := iter.Pull2(rowcodec.ScanSized(ctx, cut.snapshot, keys, checkWidth))
 		defer stop()
 		cursors[i] = edgeCausalCursor{family: family, prefix: len(prefix), next: next}
 		if err := cursors[i].advance(); err != nil {

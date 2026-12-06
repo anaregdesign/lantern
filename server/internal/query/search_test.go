@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -297,6 +298,61 @@ func TestSearchVerticesCursorGuardPrecedence(t *testing.T) {
 	}
 }
 
+func TestSearchVerticesKeyScoreContinuationAdmitsBeforeClone(t *testing.T) {
+	for _, projection := range []Projection{ProjectionDefault, ProjectionKeyScore} {
+		t.Run(fmt.Sprint(projection), func(t *testing.T) {
+			wide := &pb.SearchHit{Key: strings.Repeat("x", 96<<10), Score: 2}
+			ownership := testSearchHits
+			clones := 0
+			ownership.Clone = func(hit *pb.SearchHit) *pb.SearchHit {
+				clones++
+				return testSearchHits.Clone(hit)
+			}
+			engine := New(Limits{Enabled: true, DefaultLimit: 1, MaxLimit: 1}, ownership)
+			reader := &searchReaderStub{capture: func(_ context.Context, spec Spec) (CaptureResult[*pb.SearchHit], error) {
+				if spec.ReserveOutput != nil {
+					t.Fatal("fresh key/score received the continuation reservation")
+				}
+				return CaptureResult[*pb.SearchHit]{Hits: []*pb.SearchHit{{Key: "a", Score: 3}, wide, {Key: "z", Score: 1}}}, nil
+			}}
+			status := errors.New("shared response credit is saturated")
+			reserves := 0
+			limit := uint64(32 << 10)
+			reserve := func(bytes uint64) error {
+				reserves++
+				if bytes < uint64(len(wide.Key)) || clones != 0 {
+					t.Fatalf("quoted %d bytes after %d clones for a %d-byte key", bytes, clones, len(wide.Key))
+				}
+				if bytes > limit {
+					return &OutputRefusal{Outcome: OutputExhausted, Cause: status, Status: status}
+				}
+				return nil
+			}
+			ctx := t.Context()
+			req := bindSearchTestRequest(Request{Query: "alpha", Projection: projection})
+			first, err := engine.SearchVertices(ctx, req, reader, reserve, nil)
+			if err != nil || len(first.NextCursor) == 0 || reserves != 0 || clones != 0 {
+				t.Fatalf("first page changed: cursor=%d reservations=%d clones=%d err=%v", len(first.NextCursor), reserves, clones, err)
+			}
+			req.Cursor = first.NextCursor
+			var observation Observation
+			refused, err := engine.SearchVertices(ctx, req, reader, reserve, func(o Observation) { observation = o })
+			if err != status || refused.Hits != nil || refused.NextCursor != nil || reserves != 1 || clones != 0 ||
+				observation.Outcome != "resource_exhausted" || observation.Reason != "admission" {
+				t.Errorf("refusal changed the result or cloned the page: reservations=%d clones=%d outcome=%s/%s err=%v",
+					reserves, clones, observation.Outcome, observation.Reason, err)
+			}
+			limit = 1 << 20
+			next, err := engine.SearchVertices(ctx, req, reader, reserve, nil)
+			if err != nil || len(next.Hits) != 1 || next.Hits[0] == wide || next.Hits[0].Key != wide.Key ||
+				next.Hits[0].Score != wide.Score || len(next.NextCursor) == 0 || clones != 1 || reader.captureCalls != 1 || reader.pageCalls != 2 {
+				t.Fatalf("same cursor did not clone the expected rank once: hits=%d clones=%d fresh=%d pages=%d err=%v",
+					len(next.Hits), clones, reader.captureCalls, reader.pageCalls, err)
+			}
+		})
+	}
+}
+
 func TestSearchVerticesExpiredCursorHasTypedStaleError(t *testing.T) {
 	engine := newTestSearchEngine(Limits{Enabled: true, DefaultLimit: 1, MaxLimit: 1, CursorTTL: time.Minute})
 	now := time.Unix(10000, 0)
@@ -312,5 +368,85 @@ func TestSearchVerticesExpiredCursorHasTypedStaleError(t *testing.T) {
 	_, err = runSearchTest(t.Context(), engine, Request{Query: "alpha", Cursor: first.NextCursor}, reader, nil)
 	if searchTestFailureKind(err) != StaleCursor || reader.captureCalls != 1 {
 		t.Fatalf("expired cursor = %v, capture calls:%d", err, reader.captureCalls)
+	}
+}
+
+func TestSearchCaptureSettlementAfterSessionOutcome(t *testing.T) {
+	refused := errors.New("settlement refused")
+	for _, test := range []struct {
+		name            string
+		sessionPressure bool
+		failHash        bool
+		failSettlement  bool
+		backendErr      error
+		viewErr         error
+		wantCalls       []bool
+		wantSessions    int
+	}{
+		{name: "PublishesTail", wantCalls: []bool{true}, wantSessions: 1},
+		{name: "DeclinesCursorAndKeepsPage", sessionPressure: true, wantCalls: []bool{true}},
+		{name: "BackendFailure", backendErr: search.ErrIndexIncomplete, wantCalls: []bool{false}},
+		{name: "ReadCutFailure", viewErr: errors.New("cut moved"), wantCalls: []bool{false}},
+		{name: "CursorHashFailure", failHash: true, wantCalls: []bool{false}},
+		{name: "SettlementFailureRemovesNewCursor", failSettlement: true, wantCalls: []bool{true, false}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			engine := newTestSearchEngine(Limits{Enabled: true, MaxSessionHits: 4, MaxSessionBytes: 1 << 20})
+			if test.sessionPressure {
+				if !engine.sessions.reserveSessionPublication(engine.sessions.maxBytes) {
+					t.Fatal("could not hold the independent session publication budget")
+				}
+				defer engine.sessions.releaseSessionPublication(engine.sessions.maxBytes)
+			}
+			hits := []*pb.SearchHit{{Key: "a"}, {Key: "b"}, {Key: "c"}}
+			var calls []bool
+			reader := &searchReaderStub{capture: func(context.Context, Spec) (CaptureResult[*pb.SearchHit], error) {
+				return CaptureResult[*pb.SearchHit]{Hits: hits, BackendError: test.backendErr, Settle: func(keepPage bool) error {
+					calls = append(calls, keepPage)
+					if keepPage {
+						if hits[0] == nil || hits[1] != nil || hits[2] != nil {
+							t.Fatal("settling before dropping the transferred or discarded tail")
+						}
+						if test.failSettlement {
+							if engine.sessions.sessions.Stats().Entries != 1 {
+								t.Fatal("fixture never published a cursor to roll back")
+							}
+							return refused
+						}
+					} else if hits[0] != nil || hits[1] != nil || hits[2] != nil {
+						t.Fatal("discard returned credit before dropping the attempted capture")
+					}
+					return nil
+				}}, test.viewErr
+			}}
+			req := bindSearchTestRequest(Request{Query: "alpha", Limit: 1})
+			if test.failHash {
+				req.CursorHash = func(uint32, Projection) ([32]byte, error) { return [32]byte{}, refused }
+			}
+			out, err := engine.SearchVertices(t.Context(), req, reader, nil, nil)
+			if !slices.Equal(calls, test.wantCalls) || engine.sessions.sessions.Stats().Entries != test.wantSessions {
+				t.Fatalf("settlement calls = %v, session entries = %d, err = %v", calls, engine.sessions.sessions.Stats().Entries, err)
+			}
+			if test.backendErr != nil || test.viewErr != nil || test.failHash || test.failSettlement {
+				if err == nil || len(out.Hits) != 0 || len(out.NextCursor) != 0 {
+					t.Fatalf("failed attempt exposed a partial response: %+v, %v", out, err)
+				}
+				return
+			}
+			if err != nil || len(out.Hits) != 1 || out.Hits[0].GetKey() != "a" || !out.Truncated {
+				t.Fatalf("settlement lost the first page: %+v, %v", out, err)
+			}
+			if test.sessionPressure {
+				if len(out.NextCursor) != 0 || !out.ContinuationLimited {
+					t.Fatalf("session pressure changed first-page semantics: %+v", out)
+				}
+				return
+			}
+			req.Cursor = out.NextCursor
+			next, err := engine.SearchVertices(t.Context(), req, reader, nil, nil)
+			if err != nil || len(next.Hits) != 1 || next.Hits[0].GetKey() != "b" || len(calls) != 1 {
+				t.Fatalf("settlement dropped held continuation or admitted cursor workspace: %+v, %v", next, err)
+			}
+		})
 	}
 }

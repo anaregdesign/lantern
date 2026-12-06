@@ -49,7 +49,6 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
@@ -211,76 +210,6 @@ func snapshotTransportLimitsFor(
 		return SnapshotTransportLimits{}, false, errors.New("snapshot transport limits are invalid")
 	}
 	return limits, true, nil
-}
-
-type boundedSnapshotProtoCodec struct {
-	mu          sync.Mutex
-	remaining   uint64
-	graphOrigin bool
-}
-
-func (*boundedSnapshotProtoCodec) Name() string { return "proto" }
-
-func (*boundedSnapshotProtoCodec) Marshal(message any) ([]byte, error) {
-	value, ok := message.(proto.Message)
-	if !ok {
-		return nil, fmt.Errorf("snapshot transport: %T is not a protobuf message", message)
-	}
-	return proto.Marshal(value)
-}
-
-func (c *boundedSnapshotProtoCodec) Unmarshal(data []byte, message any) error {
-	value, ok := message.(proto.Message)
-	if !ok {
-		return fmt.Errorf("snapshot transport: %T is not a protobuf message", message)
-	}
-	size := uint64(len(data))
-	c.mu.Lock()
-	if size > c.remaining {
-		remaining := c.remaining
-		c.mu.Unlock()
-		return fmt.Errorf(
-			"snapshot transport: decompressed payload size %d exceeds remaining stream budget %d",
-			size,
-			remaining,
-		)
-	}
-	c.remaining -= size
-	c.mu.Unlock()
-	if err := proto.Unmarshal(data, value); err != nil {
-		return err
-	}
-	if frame, ok := value.(*pb.SnapshotResponse); c.graphOrigin && ok {
-		return validateGraphSnapshotOriginWire(data, frame)
-	}
-	return nil
-}
-
-func newSnapshotClient(
-	httpClient connect.HTTPClient,
-	baseURL string,
-	installer SnapshotInstaller,
-	graphOriginsAllowed bool,
-) (graphv1connect.LanternReplicationServiceClient, SnapshotTransportLimits, error) {
-	limits, bounded, err := snapshotTransportLimitsFor(installer)
-	if err != nil {
-		return nil, SnapshotTransportLimits{}, err
-	}
-	options := make([]connect.ClientOption, 0, 2)
-	if bounded {
-		options = append(
-			options,
-			connect.WithReadMaxBytes(limits.MaxFrameBytes),
-			connect.WithCodec(&boundedSnapshotProtoCodec{
-				remaining: limits.MaxStreamBytes, graphOrigin: graphOriginsAllowed && limits.GraphOriginSection,
-			}),
-		)
-	}
-	return graphv1connect.NewLanternReplicationServiceClient(
-		httpClient,
-		baseURL,
-		options...,
-	), limits, nil
 }
 
 type searchIndexRecovery interface {
@@ -1220,9 +1149,9 @@ type Config struct {
 	// failure does not tear down established subscriptions.
 	DiscoveryInterval time.Duration
 
-	// PeerTransport is the validated HTTPS client and origin policy shared
-	// with anti-entropy when HA peers use bearer authentication. It takes
-	// precedence over HTTPClient and covers PeerStatus, Subscribe and Snapshot.
+	// PeerTransport is the validated HTTPS client and signed origin policy
+	// shared with anti-entropy. It takes precedence over HTTPClient and covers
+	// PeerStatus, Subscribe and Snapshot.
 	PeerTransport *PeerTransport
 
 	// SearchConfigFingerprint is the local search capability fingerprint.
@@ -1234,9 +1163,8 @@ type Config struct {
 	// NamespaceFormat is the exact classified physical-key representation.
 	NamespaceFormat string
 
-	// HTTPClient is the http.Client used to open Connect-Go streams
-	// against each bearer-free peer. When nil, defaultH2CClient() is
-	// used. This client never receives the HA deployment bearer.
+	// HTTPClient is the standalone peer client when PeerTransport is nil.
+	// Defaults to defaultH2CClient() and never receives a public bearer.
 	HTTPClient *http.Client
 
 	// BackoffMin is the initial reconnect delay after a session
@@ -1298,9 +1226,7 @@ func NewPump(cfg Config, apply MutationApplier, installer SnapshotInstaller) *Pu
 	if cfg.Lifecycle == nil {
 		cfg.Lifecycle = nopLifecycle{}
 	}
-	if cfg.PeerTransport != nil {
-		cfg.HTTPClient = cfg.PeerTransport.client
-	} else if cfg.HTTPClient == nil {
+	if cfg.PeerTransport == nil && cfg.HTTPClient == nil {
 		cfg.HTTPClient = defaultH2CClient()
 	}
 	return &Pump{
@@ -1446,40 +1372,25 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	peer := p.beginPeerAttempt(addr)
 	observe := peer.observe
 	log := p.cfg.Logger.With(slog.String("peer", addr))
-	baseURL, err := peerURL(addr, p.cfg.PeerTransport)
-	if err != nil {
+	baseURL, status, err := p.cfg.PeerTransport.peerStatus(ctx, addr, p.cfg.HTTPClient, p.cfg.NamespaceFormat,
+		peerStatusScope{origin: p.cfg.NodeID})
+	if errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
 		return err
 	}
-	// Connect-Go clients are cheap to construct and own no
-	// connection state of their own — the underlying http.Client
-	// pools connections internally. No defer-close needed.
-	//
-	// The default Connect-Go wire protocol is used. Both ends of the
-	// replication channel are Connect handlers in the same process
-	// family, so the gRPC binary framing pin from earlier cutover
-	// builds (§A of #393) is no longer needed.
-	cli := graphv1connect.NewLanternReplicationServiceClient(
-		p.cfg.HTTPClient, baseURL,
-	)
-	statusRequest := &pb.PeerStatusRequest{NamespaceFormat: p.cfg.NamespaceFormat}
-	if p.cfg.NodeID != (hlc.NodeID{}) {
-		statusRequest.OriginScope = &pb.PeerStatusRequest_Origin{Origin: p.cfg.NodeID[:]}
-	}
-	status, err := cli.PeerStatus(ctx, connect.NewRequest(statusRequest))
 	if err != nil {
 		return fmt.Errorf("peer capability status: %w", err)
 	}
-	if err := compatibleDataNamespace(p.cfg.NamespaceFormat, status.Msg.GetNamespaceFormat()); err != nil {
+	if err := compatibleDataNamespace(p.cfg.NamespaceFormat, status.GetNamespaceFormat()); err != nil {
 		return err
 	}
-	if !snapshotInstallerCompatible(p.installer, status.Msg.GetRequiredSnapshotFormat()) {
+	if !snapshotInstallerCompatible(p.installer, status.GetRequiredSnapshotFormat()) {
 		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf(
 			"peer Snapshot format %s is incompatible with installer requiring %s",
-			status.Msg.GetRequiredSnapshotFormat(), requiredSnapshotFormat(p.installer),
+			status.GetRequiredSnapshotFormat(), requiredSnapshotFormat(p.installer),
 		))
 	}
 	if p.cfg.SearchConfigFingerprint != "" {
-		remote := status.Msg.GetSearchConfigFingerprint()
+		remote := status.GetSearchConfigFingerprint()
 		matched := remote != "" && remote == p.cfg.SearchConfigFingerprint
 		observe.record(func() {
 			p.cfg.Metrics.OnSearchConfig(addr, matched)
@@ -1502,7 +1413,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	log.Info("replication pump: peer transition",
 		slog.String("transition", "connect"))
 
-	err, preparationErr := p.subscribeCommitted(ctx, cli, baseURL, peer, status.Msg)
+	err, preparationErr := p.subscribeCommitted(ctx, baseURL, peer, status)
 	if preparationErr != nil {
 		return preparationErr
 	}
@@ -1569,10 +1480,10 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			if from == 0 {
 				return disconnect(connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted")))
 			}
-			if err := p.checkOwnOriginAfterSnapshot(ctx, status.Msg); err != nil {
+			if err := p.checkOwnOriginAfterSnapshot(ctx, status); err != nil {
 				return disconnect(err)
 			}
-			err = p.subscribeWithTail(ctx, cli, peer, nil, from, false, tailToken)
+			err = p.subscribeWithTail(ctx, baseURL, peer, nil, from, false, tailToken)
 		} else {
 			resume := resumeAfterSnapshot(header)
 			skipSelf := false
@@ -1593,7 +1504,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 						resume.origins[origin] = next
 					}
 				}
-				own, planErr := p.selfEchoResume(status.Msg, p.selfResumeNext(fresh))
+				own, planErr := p.selfEchoResume(status, p.selfResumeNext(fresh))
 				if planErr != nil {
 					return disconnect(fmt.Errorf("peer origin status after Snapshot: %w", planErr))
 				}
@@ -1603,7 +1514,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 				}
 				skipSelf = own.skip
 			}
-			err = p.subscribe(ctx, cli, peer, resume.origins, resume.local, skipSelf)
+			err = p.subscribe(ctx, baseURL, peer, resume.origins, resume.local, skipSelf)
 		}
 		if err == nil {
 			disconnectPeer("clean")
@@ -1623,7 +1534,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 	return disconnect(err)
 }
 
-func (p *Pump) subscribeCommitted(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, baseURL string, peer pumpPeerAttempt, status *pb.PeerStatusResponse) (resultErr, preparationErr error) {
+func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pumpPeerAttempt, status *pb.PeerStatusResponse) (resultErr, preparationErr error) {
 	var transport *nativeResumeTransport
 	if p.cfg.PeerTransport != nil {
 		transport = p.cfg.PeerTransport.resume
@@ -1656,7 +1567,7 @@ func (p *Pump) subscribeCommitted(ctx context.Context, cli graphv1connect.Lanter
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: peer has committed local-origin history beyond this replica's cursor")), nil
 	}
 	if resume == nil {
-		return p.subscribe(ctx, cli, peer, cursor, 0, own.skip), nil
+		return p.subscribe(ctx, baseURL, peer, cursor, 0, own.skip), nil
 	}
 	var exclude hlc.NodeID
 	if own.skip {
@@ -1765,31 +1676,24 @@ func (p *Pump) selfEchoResume(status *pb.PeerStatusResponse, next uint64) (selfE
 // retained tail after ring eviction without an unnecessary Snapshot. Snapshot
 // recovery passes the later of the header-derived and committed origin cursors
 // so the live tail starts after the latest verified local cut.
-func (p *Pump) subscribe(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool) error {
-	return p.subscribeWithTail(ctx, cli, peer, cursor, fromLocalSeq, skipSelf, "")
+func (p *Pump) subscribe(ctx context.Context, baseURL string, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool) error {
+	return p.subscribeWithTail(ctx, baseURL, peer, cursor, fromLocalSeq, skipSelf, "")
 }
 
-func (p *Pump) subscribeWithTail(ctx context.Context, cli graphv1connect.LanternReplicationServiceClient, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool, tailToken string) error {
+func (p *Pump) subscribeWithTail(ctx context.Context, baseURL string, peer pumpPeerAttempt, cursor map[string]uint64, fromLocalSeq uint64, skipSelf bool, tailToken string) error {
 	if skipSelf {
 		// The origin cannot advance beyond this cursor; only a proven
 		// locally committed graph-only origin uses the exclusion.
 		cursor = maps.Clone(cursor)
 		cursor[hex.EncodeToString(p.cfg.NodeID[:])] = math.MaxUint64
 	}
-	request := connect.NewRequest(&pb.SubscribeRequest{
-		NamespaceFormat:        p.cfg.NamespaceFormat,
-		FromSeqPerOrigin:       cursor,
-		FromLocalSeq:           fromLocalSeq,
-		AcceptGraphMutations:   true,
-		AcceptReceiptEnvelopes: snapshotAcceptsReceiptEnvelopes(p.installer),
-	})
-	if tailToken != "" {
-		request.Header().Set(snapshotTailHeader, tailToken)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stream, err := p.cfg.PeerTransport.subscribe(ctx, cli, peer.addr, request)
+	stream, err := p.cfg.PeerTransport.subscribe(ctx, baseURL, p.cfg.HTTPClient, peerSubscribeRequest{
+		namespace: p.cfg.NamespaceFormat, fromOrigins: cursor, fromLocalSeq: fromLocalSeq,
+		acceptReceipts: snapshotAcceptsReceiptEnvelopes(p.installer), tailToken: tailToken,
+	})
 	if err != nil {
 		return &peerSubscribeError{err}
 	}

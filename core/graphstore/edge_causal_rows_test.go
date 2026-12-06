@@ -1,18 +1,21 @@
 package graphstore
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
 
 func TestEdgeCausalRecordsJoinAllFamiliesOnOneCut(t *testing.T) {
 	ctx := t.Context()
-	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	dir := t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +64,7 @@ func TestEdgeCausalRecordsJoinAllFamiliesOnOneCut(t *testing.T) {
 		{Key: c, Floors: EdgeCausalFloors{Barrier: stamp(2)}},
 		{Key: d, Floors: EdgeCausalFloors{Tombstone: floor}},
 	}
-	check := func(view *ReadView, expected []EdgeCausalRecord[string]) error {
+	check := func(t *testing.T, view *ReadView, expected []EdgeCausalRecord[string]) error {
 		t.Helper()
 		var records []EdgeCausalRecord[string]
 		for record, err := range rows.EdgeCausalRecords(ctx, view.Rows()) {
@@ -75,15 +78,64 @@ func TestEdgeCausalRecordsJoinAllFamiliesOnOneCut(t *testing.T) {
 		}
 		return nil
 	}
+	for _, family := range []struct {
+		name string
+		key  func() ([]byte, error)
+	}{
+		{"Edge header", func() ([]byte, error) { return rows.edgeKey(old.Generation, rowcodec.EdgeFamily, b) }},
+		{"D3", func() ([]byte, error) { return rows.floorKey(old.Generation, d3(b)) }},
+		{"D4", func() ([]byte, error) { return rows.floorKey(old.Generation, d4(b)) }},
+	} {
+		t.Run(family.name, func(t *testing.T) {
+			key, err := family.key()
+			if err != nil {
+				t.Fatal(err)
+			}
+			valid, err := old.Snapshot.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			invalid := bytes.Repeat([]byte(family.name), 16<<10)
+			if err := db.raw.Put(key, invalid); err != nil {
+				t.Fatal(err)
+			}
+			restore := corruptDATAValue(t, dir, invalid)
+			if err := db.WithReadView(func(view *ReadView) error { return check(t, view, want) }); !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("wrong-width causal row returned %v, want invalid row before DATA", err)
+			}
+			if family.name == "D3" {
+				if err := db.WithReadView(func(view *ReadView) error {
+					for _, err := range rows.VerifiedEdgeBarriers(ctx, view.Rows(), nil) {
+						if err != nil {
+							return err
+						}
+					}
+					return nil
+				}); !errors.Is(err, ErrInvalidRow) {
+					t.Errorf("wrong-width barrier stream returned %v, want invalid row before DATA", err)
+				}
+			}
+			if err := check(t, old, want); err != nil {
+				t.Fatal(err)
+			}
+			restore()
+			if err := db.raw.Put(key, valid); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error { return check(t, view, want) }); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
 		return rows.DeleteFloor(w, gen, d4(d))
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.WithReadView(func(view *ReadView) error { return check(view, want[:3]) }); err != nil {
+	if err := db.WithReadView(func(view *ReadView) error { return check(t, view, want[:3]) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := check(old, want); err != nil {
+	if err := check(t, old, want); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -2,7 +2,6 @@ package graphstore
 
 import (
 	"context"
-	"errors"
 	"iter"
 	"time"
 
@@ -83,7 +82,7 @@ func (r *Rows[K, V]) ReadEdgeCausalFloors(ctx context.Context, cut GenerationRow
 
 func (r *Rows[K, V]) readEdgeCausalFloors(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (EdgeCausalFloors, error) {
 	barrierKey := FloorKey[K]{Kind: EdgeBarrier, Tail: key.Tail, Head: key.Head}
-	barrier, _, err := r.GetFloor(snap, gen, barrierKey)
+	barrier, _, err := r.getFloor(ctx, snap, gen, barrierKey)
 	if err != nil {
 		return EdgeCausalFloors{}, err
 	}
@@ -92,16 +91,12 @@ func (r *Rows[K, V]) readEdgeCausalFloors(ctx context.Context, snap *tarp.Snapsh
 	if err != nil {
 		return EdgeCausalFloors{}, err
 	}
-	raw, err := snap.GetContext(ctx, primary)
-	if errors.Is(err, tarp.ErrNotFound) {
+	tombstone, found, err := readFloor(ctx, snap, primary, EdgeTombstone)
+	if err != nil {
+		return EdgeCausalFloors{}, err
+	}
+	if !found {
 		return EdgeCausalFloors{Barrier: barrier.HLC}, nil
-	}
-	if err != nil {
-		return EdgeCausalFloors{}, err
-	}
-	tombstone, err := decodeFloor(EdgeTombstone, raw)
-	if err != nil {
-		return EdgeCausalFloors{}, err
 	}
 	index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
 	ready, err := index.ready(ctx, snap, gen)

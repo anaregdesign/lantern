@@ -60,6 +60,13 @@ func (r *Rows[K, V]) decodeVertexValue(key K, expiry time.Time, data []byte) (V,
 
 const sourceSize = rowcodec.MetadataSize + 4 + 1
 
+func checkSourceValueWidth(width int64) error {
+	if width != sourceSize {
+		return fmt.Errorf("%w: invalid source", ErrInvalidRow)
+	}
+	return nil
+}
+
 func encodeSource(s Source) []byte {
 	buf := rowcodec.AppendMetadata(make([]byte, 0, sourceSize), s.Expiration, s.HLC)
 	buf = binary.BigEndian.AppendUint32(buf, math.Float32bits(s.Weight))
@@ -108,6 +115,13 @@ type selectedSourceHeader struct {
 
 const logicalEdgeValueBytes = rowcodec.HLCSize + 8
 const scopedEdgeValueBytes = logicalEdgeValueBytes + 24
+
+func checkEdgeValueWidth(width int64) error {
+	if width != logicalEdgeValueBytes && width != scopedEdgeValueBytes {
+		return fmt.Errorf("%w: invalid edge header", ErrInvalidRow)
+	}
+	return nil
+}
 
 func encodeScopedEdge(header selectedSourceHeader) []byte {
 	b := binary.BigEndian.AppendUint64(encodeEdge(header.edge), header.incarnation)

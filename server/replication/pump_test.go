@@ -2650,10 +2650,9 @@ func TestPumpSnapshotTailKeepsStreamAfterCommittedSelfEcho(t *testing.T) {
 	}
 	server := startInstallerTestPeer(t, peer)
 	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, NewGraphOnlySnapshotInstaller(state, nil))
-	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := pump.subscribeWithTail(ctx, cli, pump.beginPeerAttempt(server.URL), map[string]uint64{hex.EncodeToString(own[:]): 2}, 21, false, strings.Repeat("ab", 32)); err != nil {
+	if err := pump.subscribeWithTail(ctx, server.URL, pump.beginPeerAttempt(server.URL), map[string]uint64{hex.EncodeToString(own[:]): 2}, 21, false, strings.Repeat("ab", 32)); err != nil {
 		t.Fatalf("owned tail discarded after self echo: %v", err)
 	}
 	if state.applied.Load() != 0 {
@@ -2687,10 +2686,9 @@ func TestPumpSnapshotTailReturnsUnprovedSelfEchoCut(t *testing.T) {
 	}
 	server := startInstallerTestPeer(t, peer)
 	pump := NewPump(Config{NodeID: own, HTTPClient: defaultH2CClient()}, state, NewGraphOnlySnapshotInstaller(state, nil))
-	cli := graphv1connect.NewLanternReplicationServiceClient(defaultH2CClient(), server.URL)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := pump.subscribeWithTail(ctx, cli, pump.beginPeerAttempt(server.URL), map[string]uint64{hex.EncodeToString(own[:]): 2}, 21, false, strings.Repeat("ab", 32)); !errors.Is(err, state.err) {
+	if err := pump.subscribeWithTail(ctx, server.URL, pump.beginPeerAttempt(server.URL), map[string]uint64{hex.EncodeToString(own[:]): 2}, 21, false, strings.Repeat("ab", 32)); !errors.Is(err, state.err) {
 		t.Fatalf("Subscribe returned %v, want %v", err, state.err)
 	}
 	if state.applied.Load() != 0 {

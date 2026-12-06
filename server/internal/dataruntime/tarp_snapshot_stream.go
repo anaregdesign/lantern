@@ -102,6 +102,18 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		var highWater int64
+		if receipt := s.runtime.receipt; receipt != nil {
+			if err := receipt.store.WithClock(func(ms int64) error {
+				highWater = ms
+				return nil
+			}); err != nil {
+				if errors.Is(err, mutationreceipt.ErrHighWaterRetryable) {
+					return receiptLookupError(err)
+				}
+				return err
+			}
+		}
 		pinned, err := s.runtime.tarp.db.Read()
 		if err != nil {
 			return err
@@ -148,7 +160,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			if err != nil {
 				return err
 			}
-			if !ledger.matchesPublished(s.runtime.receipt) {
+			if !ledger.matchesPublished(s.runtime.receipt) || ledger.highWater != highWater {
 				return errors.New("tarp Snapshot receipt ledger does not match the published identity")
 			}
 			if err = s.clock.RestoreFloor(hlc.Timestamp{WallNs: ledger.highWater * int64(time.Millisecond), NodeID: s.clock.NodeID()}); err != nil {

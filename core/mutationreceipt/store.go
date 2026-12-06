@@ -37,12 +37,15 @@ var (
 	ErrCapacity             = errors.New("mutationreceipt: live receipt capacity exhausted")
 	ErrTransactionState     = errors.New("mutationreceipt: invalid transaction state")
 	ErrHighWaterPersistence = errors.New("mutationreceipt: clock high-water persistence failed")
+	// ErrHighWaterRetryable certifies that the sink did not publish the clock
+	// update and remains healthy enough to retry it.
+	ErrHighWaterRetryable = errors.New("mutationreceipt: clock high-water persistence can be retried")
 )
 
 // ClockHighWaterSink must durably record at least millis before returning
 // nil. It runs while Store.mu is held and must not call back into the Store.
-// An error is indeterminate: the value may already be durable, so the Store
-// faults rather than retrying a receipt decision against an older clock.
+// Only an error matching ErrHighWaterRetryable permits another persistence
+// attempt. Until it succeeds, receipt decisions and captures remain blocked.
 type ClockHighWaterSink func(millis int64) error
 
 // Config is immutable for an epoch. Changing the retention horizon or losing
@@ -170,6 +173,7 @@ type Store struct {
 	unknownLookups           uint64
 	highWaterSink            ClockHighWaterSink
 	highWaterFault           error
+	highWaterRetryMS         int64 // nonzero only for a proved retryable failure
 }
 
 // groupReceiptRows binds every currently retained item position to one
@@ -296,8 +300,7 @@ func (s *Store) PolicyFingerprint() [sha256.Size]byte { return s.fingerprint }
 // Begin takes the receipt lock for one in-memory bookkeeping attempt. The
 // caller must defer Abort and call Commit only after Classify, Reserve, Stage,
 // and a successful external WAL commit. The observed clock high-water
-// advances even when the attempt aborts; a future durable integration must
-// preserve this metadata across restart or rotate the active epoch.
+// advances independently of transaction commit.
 func (s *Store) Begin(now time.Time) (*Tx, error) {
 	s.mu.Lock()
 	effective, err := s.advanceLocked(now)
@@ -360,6 +363,32 @@ func (s *Store) ObserveManyFrom(
 	now time.Time,
 	lookup func(id ID, epoch Epoch, issuedMillis int64, effective time.Time) (Receipt, bool, error),
 ) (time.Time, []Observation, error) {
+	var observations []Observation
+	clock, err := s.VisitObservationsFrom(ids, now, lookup, func(i int, observation Observation) {
+		if observations == nil {
+			observations = make([]Observation, len(ids))
+		}
+		observations[i] = observation
+	})
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	if observations == nil {
+		return clock, []Observation{}, nil
+	}
+	return clock, observations, nil
+}
+
+// VisitObservationsFrom classifies one request on the same clock and cut as
+// ObserveManyFrom. The visitor may keep bounded projections; the request has
+// no successful result until the entire visit completes. Both callbacks run
+// under the Store lock and must not reenter it.
+func (s *Store) VisitObservationsFrom(
+	ids []ID,
+	now time.Time,
+	lookup func(id ID, epoch Epoch, issuedMillis int64, effective time.Time) (Receipt, bool, error),
+	visit func(index int, observation Observation),
+) (time.Time, error) {
 	type identity struct {
 		epoch  Epoch
 		issued int64
@@ -368,7 +397,7 @@ func (s *Store) ObserveManyFrom(
 	for i, id := range ids {
 		epoch, issued, err := id.parts()
 		if err != nil {
-			return time.Time{}, nil, err
+			return time.Time{}, err
 		}
 		identities[i] = identity{epoch: epoch, issued: issued}
 	}
@@ -377,47 +406,47 @@ func (s *Store) ObserveManyFrom(
 	defer s.mu.Unlock()
 	effective, err := s.effectiveHighWaterLocked(now)
 	if err != nil {
-		return time.Time{}, nil, err
+		return time.Time{}, err
 	}
 	for _, identity := range identities {
 		if identity.issued > math.MaxInt64-s.retentionMS ||
 			tooFarFuture(identity.issued, effective) {
-			return time.Time{}, nil, ErrInvalidID
+			return time.Time{}, ErrInvalidID
 		}
 	}
 	if err := s.persistHighWaterLocked(effective); err != nil {
-		return time.Time{}, nil, err
+		return time.Time{}, err
 	}
 	s.expireLocked(effective)
 
 	clock := time.UnixMilli(effective)
-	observations := make([]Observation, len(ids))
 	var unknown uint64
 	for i, id := range ids {
 		identity := identities[i]
 		receipt, found, err := lookup(id, identity.epoch, identity.issued, clock)
 		if err != nil {
-			return time.Time{}, nil, err
+			return time.Time{}, err
 		}
 		// Retained old-epoch evidence is authoritative through its own
 		// original deadline. Absence in an old epoch never permits execution.
 		if found && receipt.DeadlineMillis > effective {
-			observations[i] = Observation{Status: Confirmed, Receipt: receipt}
+			visit(i, Observation{Status: Confirmed, Receipt: receipt})
 			continue
 		}
 		if found || identity.issued+s.retentionMS <= effective || identity.epoch != s.epoch {
 			unknown++
-			observations[i].Status = NoLongerProvable
+			visit(i, Observation{Status: NoLongerProvable})
 			continue
 		}
-		observations[i].Status = NotYetObserved
+		visit(i, Observation{Status: NotYetObserved})
 	}
 	s.unknownLookups += unknown
-	return clock, observations, nil
+	return clock, nil
 }
 
 // WithClock borrows the persisted high-water without advancing it. The caller
-// may pin matching committed evidence while the Store lock is held.
+// may pin matching committed evidence while the Store lock is held. A pending
+// or failed clock write blocks the borrow.
 func (s *Store) WithClock(read func(highWaterMillis int64) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -468,17 +497,14 @@ func (s *Store) advanceLocked(now time.Time) (int64, error) {
 }
 
 func (s *Store) effectiveHighWaterLocked(now time.Time) (int64, error) {
-	if s.highWaterFault != nil {
+	if s.highWaterFault != nil && s.highWaterRetryMS == 0 {
 		return 0, s.highWaterFault
 	}
 	ms := now.UnixMilli()
 	if ms < 0 {
 		return 0, ErrInvalidClock
 	}
-	if ms < s.highWaterMS {
-		return s.highWaterMS, nil
-	}
-	return ms, nil
+	return max(ms, s.highWaterMS, s.highWaterRetryMS), nil
 }
 
 func (s *Store) persistHighWaterLocked(effective int64) error {
@@ -486,10 +512,16 @@ func (s *Store) persistHighWaterLocked(effective int64) error {
 		if s.highWaterSink != nil {
 			if err := s.highWaterSink(effective); err != nil {
 				s.highWaterFault = errors.Join(ErrHighWaterPersistence, err)
+				s.highWaterRetryMS = 0
+				if errors.Is(err, ErrHighWaterRetryable) {
+					s.highWaterRetryMS = effective
+				}
 				return s.highWaterFault
 			}
 		}
 		s.highWaterMS = effective
+		s.highWaterFault = nil
+		s.highWaterRetryMS = 0
 	}
 	return nil
 }

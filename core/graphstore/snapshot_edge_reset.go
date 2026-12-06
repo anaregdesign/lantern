@@ -39,6 +39,7 @@ func (p *SnapshotEdgeResets[K]) Sources(key EdgeKey[K]) (Source, Source, bool) {
 // CompareGraphSourceAppendsAndResets accepts protected appends and exact
 // replacements of permanent Reset Sources in disjoint buckets under one budget.
 // Each replacement must be live at the frozen Snapshot application instant.
+// Wrong indexed widths fail before DATA instead of comparing as differences.
 // The caller certifies protected native input. Only a first changed Edge
 // header opens the Reset comparison, so equal and append-only cuts do no second scan.
 func (r *Rows[K, V]) CompareGraphSourceAppendsAndResets(

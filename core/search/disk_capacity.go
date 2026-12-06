@@ -79,10 +79,13 @@ func (f diskFooter) validateCapacity() error {
 }
 
 func (q *diskQuery) effectiveCapacity() (diskCapacity, error) {
+	return q.effectiveCapacityReading(q.readTerm)
+}
+
+func (q *diskQuery) effectiveCapacityReading(readTerm func(Token) ([]byte, error)) (diskCapacity, error) {
 	result := q.capacity
 	adjust := func(token Token) error {
-		key := diskKey(q.index.base, diskTermRow, uint8(token.Class), token.Term)
-		value, err := q.read(key)
+		value, err := readTerm(token)
 		var stored diskTermValue
 		present := err == nil
 		if !errors.Is(err, tarp.ErrNotFound) {
@@ -158,14 +161,13 @@ func (idx *DiskIndex) PinAdmission(ctx context.Context) (*DiskAdmission, error) 
 	if err != nil {
 		return nil, err
 	}
-	value, err := snapshot.GetContext(ctx, diskKey(idx.base, diskFooterRow))
-	if err != nil {
+	value, err := readDiskFooter(ctx, snapshot, diskKey(idx.base, diskFooterRow))
+	if err != nil || !bytes.Equal(value, idx.seal) {
 		_ = snapshot.Close()
+		if err == nil || errors.Is(err, errDiskFooterWidth) {
+			return nil, ErrIndexIncomplete
+		}
 		return nil, errors.Join(ErrIndexIncomplete, err)
-	}
-	if !bytes.Equal(value, idx.seal) {
-		_ = snapshot.Close()
-		return nil, ErrIndexIncomplete
 	}
 	return &DiskAdmission{index: idx, snapshot: snapshot}, nil
 }
@@ -189,6 +191,40 @@ func (idx *DiskIndex) ValidateAdmission(ctx context.Context, now time.Time, curr
 // Validate evaluates the same exact batch as ValidateAdmission on the
 // already pinned index. It can be called again if Graph repeats preparation.
 func (admission *DiskAdmission) Validate(ctx context.Context, now time.Time, current, proposed iter.Seq2[DiskDocument, error], budget Budget) error {
+	return admission.validate(ctx, now, current, proposed, budget, nil)
+}
+
+// ValidateWithWorkspace combines both live postimages with the capacity
+// overlay. Retained bytes are caller-owned proposal backing that stays live
+// after its stream ends. A nil reserve uses the bounded sources and the
+// existing derived maintenance ceiling without waiting for another owner.
+func (admission *DiskAdmission) ValidateWithWorkspace(ctx context.Context, now time.Time, current, proposed DiskDocumentSource, budget Budget, retained uint64, reserve func(uint64) error) error {
+	workspace, limit := admission.index.capacityWorkspace(retained, reserve, current, proposed)
+	err := admission.validate(ctx, now, workspace.documents(current), workspace.documents(proposed), budget, workspace.quoteConsumer)
+	if errors.Is(err, ErrPreparationScratch) && !errors.Is(err, ErrBudgetExceeded) {
+		return errors.Join(&BudgetExceededError{Kind: WorkDiskReadBytes, Limit: limit}, err)
+	}
+	return err
+}
+
+func (idx *DiskIndex) capacityWorkspace(retained uint64, reserve func(uint64) error, sources ...DiskDocumentSource) (*diskDocumentWorkspace, int64) {
+	limit := min(diskMaintenanceWorkspaceLimit(idx.config.limits.MaxDocumentBytes, 0), uint64(math.MaxInt64))
+	limit += min(retained, math.MaxInt64-limit)
+	for _, source := range sources {
+		limit += min(source.MaxWorkspaceBytes, math.MaxInt64-limit)
+	}
+	return &diskDocumentWorkspace{shared: func(bytes uint64) error {
+		if retained > limit || bytes > limit-retained {
+			return ErrPreparationScratch
+		}
+		if reserve != nil {
+			return reserve(retained + bytes)
+		}
+		return nil
+	}}, int64(limit)
+}
+
+func (admission *DiskAdmission) validate(ctx context.Context, now time.Time, current, proposed iter.Seq2[DiskDocument, error], budget Budget, reserve func(uint64) error) error {
 	idx := admission.index
 	if now.Before(idx.footer.Source.Watermark) {
 		return ErrIndexIncomplete
@@ -202,9 +238,9 @@ func (admission *DiskAdmission) Validate(ctx context.Context, now time.Time, cur
 	}
 	q := diskQuery{
 		index: idx, snap: admission.snapshot, work: work, now: now, stats: idx.footer.Stats,
-		capacity: idx.footer.Capacity, capacityOnly: true,
+		capacity: idx.footer.Capacity, capacityOnly: true, reserveWorkspace: reserve,
 	}
-	if err := q.applyChanges(mergeDiskPostimages(current, proposed)); err != nil {
+	if err := q.applyPostimages(mergeDiskPostimages(current, proposed), true); err != nil {
 		return err
 	}
 	if !idx.config.limits.hasDiskAggregateLimits() {
@@ -227,7 +263,9 @@ func mergeDiskPostimages(current, proposed iter.Seq2[DiskDocument, error]) iter.
 		right := openDiskChangeStream(proposed)
 		defer right.stop()
 		left.advance()
-		right.advance()
+		if left.err == nil {
+			right.advance()
+		}
 		for left.active || right.active {
 			if left.err != nil {
 				yield(DiskDocument{}, left.err)
@@ -238,17 +276,20 @@ func mergeDiskPostimages(current, proposed iter.Seq2[DiskDocument, error]) iter.
 				return
 			}
 			if !right.active || (left.active && left.doc.Key < right.doc.Key) {
-				if !yield(left.doc, nil) {
+				if !yield(*left.doc, nil) {
 					return
 				}
 				left.advance()
 				continue
 			}
-			if !yield(right.doc, nil) {
+			if !yield(*right.doc, nil) {
 				return
 			}
 			if left.active && left.doc.Key == right.doc.Key {
 				left.advance()
+				if left.err != nil {
+					continue
+				}
 			}
 			right.advance()
 		}
@@ -256,10 +297,10 @@ func mergeDiskPostimages(current, proposed iter.Seq2[DiskDocument, error]) iter.
 }
 
 type diskChangeStream struct {
-	next   func() (DiskDocument, error, bool)
+	next   func() (*DiskDocument, error, bool)
 	stop   func()
 	prior  string
-	doc    DiskDocument
+	doc    *DiskDocument
 	err    error
 	active bool
 }
@@ -268,13 +309,27 @@ func openDiskChangeStream(stream iter.Seq2[DiskDocument, error]) diskChangeStrea
 	if stream == nil {
 		stream = func(func(DiskDocument, error) bool) {}
 	}
-	next, stop := iter.Pull2(stream)
+	next, stop := iter.Pull2(func(yield func(*DiskDocument, error) bool) {
+		// Pull2 retains its last result while resuming the producer. Keep
+		// a clearable slot so it does not retain an old projected Vertex
+		// while the source admits and decodes the next one.
+		var slot DiskDocument
+		for doc, err := range stream {
+			slot = doc
+			more := yield(&slot, err)
+			slot = DiskDocument{}
+			if !more {
+				return
+			}
+		}
+	})
 	return diskChangeStream{next: next, stop: stop}
 }
 
 func (s *diskChangeStream) advance() {
 	s.doc, s.err, s.active = s.next()
 	if !s.active || s.err != nil {
+		s.prior = ""
 		return
 	}
 	if s.doc.Key <= s.prior {
@@ -303,6 +358,18 @@ func (q *diskQuery) effectiveDocumentCounts() (uint64, uint64, error) {
 // the physical cardinalities of its materialized base. RAM-only estimates are
 // left unset. Malformed or incomplete views never report healthy.
 func (idx *DiskIndex) InspectAtWithChanges(ctx context.Context, now time.Time, changes iter.Seq2[DiskDocument, error]) (IndexMemoryStats, error) {
+	return idx.inspectAt(ctx, now, changes, nil)
+}
+
+// InspectAtWithWorkspace admits verified source input, preparation and
+// capacity reads together. Without an external owner it uses the same fixed
+// capacity envelope as admission. The reservation owner settles on return.
+func (idx *DiskIndex) InspectAtWithWorkspace(ctx context.Context, now time.Time, source DiskDocumentSource, reserve func(uint64) error) (IndexMemoryStats, error) {
+	workspace, _ := idx.capacityWorkspace(0, reserve, source)
+	return idx.inspectAt(ctx, now, workspace.documents(source), workspace.quoteConsumer)
+}
+
+func (idx *DiskIndex) inspectAt(ctx context.Context, now time.Time, changes iter.Seq2[DiskDocument, error], reserve func(uint64) error) (IndexMemoryStats, error) {
 	if now.Before(idx.footer.Source.Watermark) {
 		return IndexMemoryStats{}, ErrIndexIncomplete
 	}
@@ -314,6 +381,7 @@ func (idx *DiskIndex) InspectAtWithChanges(ctx context.Context, now time.Time, c
 	q := diskQuery{
 		index: idx, snap: view.snapshot, work: newWorkTracker(ctx, diskBoundBudget(Budget{})),
 		now: now, stats: idx.footer.Stats, capacity: idx.footer.Capacity, capacityOnly: true,
+		reserveWorkspace: reserve,
 	}
 	if err := q.applyChanges(changes); err != nil {
 		return IndexMemoryStats{}, err

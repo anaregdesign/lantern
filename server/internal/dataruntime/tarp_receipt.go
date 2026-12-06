@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
@@ -29,6 +30,11 @@ const (
 	tarpRetiredPolicy   byte = 6
 	tarpRetiredRow      byte = 7
 	tarpReceiptBaseline byte = 8
+
+	tarpReceiptManifestBytes = 229
+	// ReceiptPolicy contains a 16-byte epoch, 32-byte fingerprint, and
+	// three single-field unsigned varints.
+	tarpReceiptPolicyBytes = 2 + 16 + 2 + 32 + 3*11
 )
 
 type tarpReceiptCut struct {
@@ -67,15 +73,19 @@ func (c tarpReceiptCut) encode() []byte {
 	return append(out, c.deadlineRoot[:]...)
 }
 func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error) {
+	return readTarpReceiptCutContext(context.Background(), snap, gen)
+}
+
+func readTarpReceiptCutContext(ctx context.Context, snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error) {
 	var c tarpReceiptCut
-	raw, err := snap.Get(tarpServiceKey(gen, tarpReceiptManifest))
+	raw, err := readTarpReceiptValue(ctx, snap, tarpServiceKey(gen, tarpReceiptManifest), tarpReceiptManifestBytes)
 	if err != nil {
 		return c, err
 	}
 	if len(raw) >= 5 && string(raw[:5]) != "LNRC3" {
 		return c, fmt.Errorf("unsupported Tarp receipt manifest format %q", raw[:5])
 	}
-	if len(raw) != 229 {
+	if len(raw) != tarpReceiptManifestBytes {
 		return c, errors.New("invalid Tarp receipt manifest")
 	}
 	copy(c.epoch[:], raw[5:21])
@@ -92,7 +102,7 @@ func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error)
 	if c.epoch == (mutationreceipt.Epoch{}) || c.endpoint == ([16]byte{}) || c.highWater < 0 || c.highWater > math.MaxInt64/int64(time.Millisecond) {
 		return c, errors.New("invalid Tarp receipt binding or high-water")
 	}
-	marker, err := snap.Get(tarpServiceKey(gen, tarpReceiptBaseline))
+	marker, err := readTarpReceiptValue(ctx, snap, tarpServiceKey(gen, tarpReceiptBaseline), receiptBaselineMarkerSize)
 	if c.baselineDigest == ([32]byte{}) && errors.Is(err, tarp.ErrNotFound) {
 		return c, nil
 	}
@@ -104,6 +114,17 @@ func readTarpReceiptCut(snap *tarp.Snapshot, gen uint64) (tarpReceiptCut, error)
 		return c, errors.New("invalid Tarp receipt baseline binding")
 	}
 	return c, nil
+}
+
+// The transport reserves the maximum primary-row workspace before lookup.
+// Admission here verifies the physical shape; it never grows client credit.
+func readTarpReceiptValue(ctx context.Context, snap *tarp.Snapshot, key []byte, maxWidth int) ([]byte, error) {
+	return snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width < 0 || width > int64(maxWidth) {
+			return graphstore.ErrInvalidRow
+		}
+		return nil
+	})
 }
 
 // Each row contributes its canonical hash to the order-independent active
@@ -151,17 +172,19 @@ func decodeTarpReceipt(raw, keyID []byte) (mutationreceipt.Receipt, error) {
 	return receiptFromSnapshotRow(row)
 }
 
-// observeReceiptStatuses pins after clock persistence while the Store still
+// visitReceiptStatuses pins after clock persistence while the Store still
 // owns the clock. The caller holds the shared graph publication cut and the
 // public receipt operation lease, which fence mutation and baseline install.
-func (r *tarpRelay) observeReceiptStatuses(
+func (r *tarpRelay) visitReceiptStatuses(
 	ctx context.Context,
 	runtime *receiptServingRuntime,
 	ids []mutationreceipt.ID,
 	now time.Time,
-) ([]mutationreceipt.Observation, error) {
+	hashProvenance bool,
+	visit func(int, mutationreceipt.Observation, [sha256.Size]byte),
+) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	var view *graphstore.ReadView
 	defer func() {
@@ -170,7 +193,8 @@ func (r *tarpRelay) observeReceiptStatuses(
 		}
 	}()
 	var retiredRetentions map[mutationreceipt.Epoch]int64
-	_, observations, err := runtime.store.ObserveManyFrom(ids, now, func(
+	var provenance [sha256.Size]byte
+	_, err := runtime.store.VisitObservationsFrom(ids, now, func(
 		id mutationreceipt.ID, epoch mutationreceipt.Epoch, issued int64, effective time.Time,
 	) (mutationreceipt.Receipt, bool, error) {
 		var receipt mutationreceipt.Receipt
@@ -183,7 +207,7 @@ func (r *tarpRelay) observeReceiptStatuses(
 			if err != nil {
 				return receipt, false, err
 			}
-			cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+			cut, err := readTarpReceiptCutContext(ctx, view.Snapshot, view.Generation)
 			if err != nil {
 				return receipt, false, err
 			}
@@ -196,7 +220,8 @@ func (r *tarpRelay) observeReceiptStatuses(
 		if retired {
 			key = append(tarpServiceKey(view.Generation, tarpRetiredRow), epoch[:]...)
 		}
-		raw, err := view.Snapshot.Get(append(key, id[:]...))
+		provenance = [sha256.Size]byte{}
+		raw, err := readTarpReceiptValue(ctx, view.Snapshot, append(key, id[:]...), tarpstorage.GraphMaxRecordBytes)
 		if errors.Is(err, tarp.ErrNotFound) {
 			return receipt, false, nil
 		}
@@ -207,12 +232,15 @@ func (r *tarpRelay) observeReceiptStatuses(
 		if err != nil {
 			return receipt, false, err
 		}
+		if hashProvenance && receipt.DeadlineMillis > effective.UnixMilli() {
+			provenance = sha256.Sum256(raw)
+		}
 		retention := runtime.policy.Retention.Milliseconds()
 		if retired {
 			var cached bool
 			retention, cached = retiredRetentions[epoch]
 			if !cached {
-				retention, err = readTarpRetiredReceiptRetention(view, epoch, effective.UnixMilli())
+				retention, err = readTarpRetiredReceiptRetention(ctx, view, epoch, effective.UnixMilli())
 				if err != nil {
 					return receipt, false, err
 				}
@@ -226,12 +254,14 @@ func (r *tarpRelay) observeReceiptStatuses(
 			return receipt, false, errors.New("invalid Tarp receipt deadline for committed epoch policy")
 		}
 		return receipt, true, nil
+	}, func(i int, observation mutationreceipt.Observation) {
+		visit(i, observation, provenance)
 	})
-	return observations, err
+	return err
 }
 
-func readTarpRetiredReceiptRetention(view *graphstore.ReadView, epoch mutationreceipt.Epoch, highWater int64) (int64, error) {
-	raw, err := view.Snapshot.Get(append(tarpServiceKey(view.Generation, tarpRetiredPolicy), epoch[:]...))
+func readTarpRetiredReceiptRetention(ctx context.Context, view *graphstore.ReadView, epoch mutationreceipt.Epoch, highWater int64) (int64, error) {
+	raw, err := readTarpReceiptValue(ctx, view.Snapshot, append(tarpServiceKey(view.Generation, tarpRetiredPolicy), epoch[:]...), tarpReceiptPolicyBytes)
 	if err != nil {
 		return 0, err
 	}

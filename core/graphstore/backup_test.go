@@ -2,10 +2,12 @@ package graphstore
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -307,6 +309,127 @@ func TestNativeBackupAndRestoreRejectIncorrectSelectedSourceCount(t *testing.T) 
 				return bind(view.Generation, view.Revision, view.Snapshot)
 			}); !errors.Is(err, ErrInvalidRow) {
 				t.Fatalf("private restore with the wrong selected count returned %v", err)
+			}
+		})
+	}
+}
+
+func TestStateDigestAdmitsGraphRowsBeforeDATA(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family byte
+	}{
+		{"Vertex attachment", rowcodec.VertexFamily},
+		{"Vertex header", rowcodec.VertexMetadataFamily},
+		{"scoped Edge header", rowcodec.EdgeFamily},
+		{"Source", rowcodec.SourceFamily},
+		{"Source order row", rowcodec.SourceOrderFamily},
+		{"Edge floor census", edgeFloorCensusFamily},
+		{"Vertex tombstone revision", vertexTombstoneRevisionFamily},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, rows := openGraphSealTestStore(t)
+			edge := EdgeKey[string]{Tail: "wide\x00", Head: "target"}
+			source := Source{HLC: hlc.Timestamp{WallNs: 3, NodeID: db.NodeID()}, Weight: -2}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, b Writer) error {
+				b.Put(append(ServicePrefix(gen), 'v'), []byte("opaque service record"))
+				if tc.family == edgeFloorCensusFamily {
+					putEdgeFloorCensus(b, gen, 1, EdgeFloorCensus{})
+				}
+				if tc.family == vertexTombstoneRevisionFamily {
+					b.Put(append(ServicePrefix(gen), tc.family), binary.BigEndian.AppendUint64(nil, 1))
+				}
+				return errors.Join(rows.PutVertex(b, gen, edge.Tail, Vertex[string]{Value: strings.Repeat("wide", 256<<10)}),
+					putResetForTest(rows, b, gen, edge, Edge{}, source), rows.MarkSourceOrder(b, gen))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			want, err := StateDigest(ctx, old.Generation, old.Snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var key []byte
+			switch tc.family {
+			case rowcodec.VertexFamily, rowcodec.VertexMetadataFamily:
+				key, err = rows.vertexKey(old.Generation, tc.family, edge.Tail)
+			case rowcodec.EdgeFamily:
+				key, err = rows.edgeKey(old.Generation, tc.family, edge)
+			case edgeFloorCensusFamily, vertexTombstoneRevisionFamily:
+				key = append(ServicePrefix(old.Generation), tc.family)
+			default:
+				selected, err := rows.SelectedEdgeSources(ctx, old, edge)
+				if err != nil || !selected.found {
+					t.Fatalf("fixture has no selected scope: %v", err)
+				}
+				tuple, err := scopedSourceTuple(selected.pair, selected.header.incarnation, SourceID{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.family == rowcodec.SourceFamily {
+					key, err = tuple.PrimaryKey()
+				} else {
+					key, err = tuple.OrderKey(source.HLC)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			valid, err := old.Snapshot.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := func(value []byte) {
+				t.Helper()
+				if err := db.Update(func(_ uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
+					b.Put(key, value)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			malformed := []byte("not a canonical graph record")
+			if tc.family == rowcodec.EdgeFamily {
+				malformed = []byte("unscoped Edge header has the old logical width")[:logicalEdgeValueBytes]
+			}
+			write(malformed)
+			revision := db.CommittedRevision()
+			restore := corruptDATAValue(t, db.Directory(), malformed)
+			var refusedDigest [32]byte
+			var refused error
+			if err := db.WithReadView(func(view *ReadView) error {
+				refusedDigest, refused = StateDigest(ctx, view.Generation, view.Snapshot)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restore()
+			if !errors.Is(refused, ErrInvalidRow) || refusedDigest != ([32]byte{}) {
+				t.Fatalf("invalid %s width was not rejected before DATA: digest %x, error %v", tc.name, refusedDigest, refused)
+			}
+			if db.CommittedRevision() != revision {
+				t.Fatal("refused digest changed the selected revision")
+			}
+			if digest, err := StateDigest(ctx, old.Generation, old.Snapshot); err != nil || digest != want {
+				t.Fatalf("old pin lost the original digest: %x/%v", digest, err)
+			}
+			write(valid)
+			if err := db.WithReadView(func(view *ReadView) error {
+				digest, err := StateDigest(ctx, view.Generation, view.Snapshot)
+				if err != nil || digest != want {
+					t.Fatalf("corrected row changed the exact physical digest: %x/%v, want %x", digest, err, want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -60,42 +60,101 @@ while Log excludes readers and the outer gates are held. Legacy graph-first
 WAL failures retain the original mutation for append-only repair; indeterminate
 receipt commits remain fail-stop. A closed CDC fault channel is never reused.
 
-On the certified serving cut, ordinary local Vertex Put, Receipt-backed
-Vertex Put, and clean GraphOnly peer Vertex Put share the staged publication
-owner. Core prepares the ordered decisions and keeps a reversible Graph
-stage under the writer cut. The public response keeps every request slot,
-ordinary relay indexes cover the accepted slots, and Receipt evidence
-preserves the original request indexes. A local Receipt call owns one
-immutable Vertex per original slot and shares it with accepted live evidence.
+On the certified serving cut, ordinary local and peer Vertex Put and exact
+Delete in GraphOnly, as well as the staged Receipt-backed Vertex paths,
+share the same publication owner. Local and peer GraphOnly writes can use it
+with other work awaiting repair when every outstanding Original is proved
+disjoint from their Vertex keys and incident Edges. Core prepares the ordered
+decisions and keeps a reversible Graph stage under the writer cut. The public
+response keeps every request slot, ordinary relay indexes cover the accepted
+slots, and Receipt evidence preserves the original request indexes. A local
+Receipt call owns one immutable Vertex per original slot and shares it with
+accepted live evidence.
 Tarp writes Graph, the applicable Receipt rows, Origin/HLC, relay and the
 Search journal on the same cut. Repeated preparation uses the same owned
 decision. Visibility releases after the Log installs the entry.
 
-An admitted GraphOnly Put can retain the exact original for repair after a
-definite WAL refusal. The owner keeps the accepted bytes, HLC and repair
-preimage through TTL changes. Receipt reservations roll back after a definite
-refusal. An indeterminate write fences the runtime for durable recovery, as
-does an interruption between Tarp selection and visibility release. Pending
-GraphOnly effects with overlapping scope still use their ordered repair proof.
+A definitely refused staged GraphOnly local Vertex write rolls back without
+creating a repair owner. Its peer counterpart leaves only the unapplied sender
+Original queued. A disproved staged preimage does not authorize an applied-view
+fallback on those cuts. An already applied Original keeps its accepted bytes,
+HLC and repair preimage through TTL changes. Receipt
+reservations roll back after a definite refusal. An indeterminate write fences
+the runtime for durable recovery, as does an interruption between Tarp
+selection and visibility release. Pending GraphOnly effects with overlapping
+scope still use their ordered repair proof.
+
+On a certified namespaced sparse Receipt cut, an ordinary local or peer Vertex Put
+or exact Delete can also stage while an unrelated Original awaits repair.
+The full fault-owner census must exclude the requested Vertex rows and
+their incident Edge effects. Peer overlap is refused before the durable
+remote clock is observed; admitted operations retain ordinary clock handling.
+A definite WAL refusal leaves Graph, Origin and Relay unselected. The local
+caller can retry as fresh work, and the peer keeps only its immutable delivery
+queued. The earlier Original keeps its proof, and either operation can select
+first. This does not admit shared-endpoint borrowing on Receipt cuts.
+
+A certified ordinary local Vertex Put or exact Delete in GraphOnly or sparse
+Receipt remains cancelable until the WAL attempt begins. Before then,
+cancellation discards the reversible stage without selecting Graph, Origin
+or Relay. An all-skipped conditional Put also observes cancellation. Once the
+attempt begins, the publisher settles it independently of the request, as it
+does for repair of an already applied Original.
 
 Namespaced GraphOnly prefix Delete stages the ordered victims chosen
 from the authorized Graph cut. A qualified overlap masks the earlier owned
-Vertex absences before counting victims. Its Relay mutation contains those
-exact Vertex keys. A peer exact Delete stages the original slots it accepts under
+Vertex absences before counting victims. A definitely refused certified
+prefix stage, including one admitted during an unrelated repair, changes
+neither the earlier Original nor the selected cut. A fresh retry counts its
+own victims; its Relay mutation contains those exact Vertex keys. A peer
+exact Delete stages the original slots it accepts under
 replica ordering, including an empty Graph effect when all slots are
-superseded. Both publish through the same owner as Vertex Put. After a
-definite WAL refusal, repair uses the original keys and floor deadline.
-The prefix victim limit governs accepted work. Expired or unauthorized rows
+superseded. Both publish through the same owner as Vertex Put. Recovery of an
+already applied Delete uses the original keys and floor deadline. The prefix
+victim limit governs accepted work. Expired or unauthorized rows
 visited during selection have their own scan cost.
 
-On certified GraphOnly cuts, an ordinary Add on selected Edge headers with
-stable endpoints can renew a Contribution and retire expired Sources under
-one exact repair owner. The owner captures the original expiry cut and its
-row digest only after a definite WAL refusal. Repair verifies the selected
-rows and preserves the original Source order and deadlines. Receipt-bearing
-peer Add shares the queue-owned original Edge, Contribution IDs and Receipt
-data with its receiver decision. The receiver retains its own accepted
-positions and detaches outward wire messages.
+When a protected Add has an exact applied Original, a certified Vertex cut
+checks its retained Edge rows rather than all sender slots. Rejected slots
+that own no rows do not force a fresh Put or Delete onto Graph-first repair.
+A protected Source-only Original over selected headers leaves Vertex rows and
+incidence unchanged. A point Vertex Put or Delete can stage on that cut
+when dangling history is retained. The Add keeps its exact Source edits;
+an Add that owns a new header or writes endpoint rows does not qualify.
+A retained Contribution Delete proved to own only floors on absent pairs
+does not prevent a staged Vertex Put on either endpoint. The Vertex writer
+still checks the selected preimage and incidence; the C2 owner still holds
+its own floor and repair dependency. A retained Source, terminal Append,
+or pending topology edit does not qualify for this exception.
+
+A singleton peer D3 can also stage a barrier over an earlier applied finite
+Put on a certified isolated Vertex. The stage checks the selected payload
+and zero incidence without adopting the earlier Put's Origin or Relay. A
+definite refusal leaves that Put applied and the barrier delivery unapplied.
+Either the earlier Put or a successful barrier retry can select first.
+
+On certified GraphOnly cuts, a fresh ordinary Add stages its Source and
+implicit endpoint edits against checked selected rows. The same publisher
+handles qualified overlapping and disjoint Adds while other Originals await
+repair. A definite refusal discards the stage without advancing Origin or
+relay or changing the earlier applied effect. A peer retains only its
+unapplied sender delivery. The same rule applies to a staged ordinary Add on a
+certified namespaced Receipt cut, including a disjoint Add while an Original
+remains applied. Receipt peer admission still maintains its separate clock
+high-water. A peer Add without a disjoint endpoint proof on a dirty native
+Receipt cut stays queued without advancing that clock or the selected cut.
+After admission, a refused stage does not publish Graph effects, Origin or
+Relay. An already applied renewal keeps its original expiry cut and row
+digest, and repair verifies the selected rows and preserves Source order and
+deadlines.
+For a staged ordinary Add, cancellation before the WAL attempt releases the
+stage without selecting Graph, Origin or relay. It does not discard an
+already-applied Original, or undo the separate Receipt peer clock write.
+Once the WAL attempt begins, the publisher settles the durable outcome
+independently of request cancellation.
+Receipt-bearing peer Add shares the queue-owned original Edge, Contribution
+IDs and Receipt data with its receiver decision. The receiver retains its own
+accepted positions and detaches outward wire messages.
 
 A disjoint ordinary Add can also revive an expired endpoint for a selected
 Edge. It retains a compact predecessor consisting of the selected Vertex
@@ -106,12 +165,89 @@ operation retains only the checked identity across publication or repair.
 The revived Vertex remains part of that Original if an independent
 Contribution Delete retires its accepted Sources first.
 
+A certified Contribution Delete may borrow the exact Source scope of an
+applied ordinary Append and include disjoint settled victims in the same
+transaction. A definite refusal rolls back its temporary Source fold and
+causal edits, including a terminal fold over a previously acknowledged
+retirement. It does not acquire a second repair owner. The Append can repair
+before or after the Delete's next successful attempt, with its Original
+unchanged in either order.
+
+A GraphOnly Contribution Delete can stage a floor-only edit alongside exact
+applied Vertex Puts or a pending protected Add that owns an unpublished
+header on a different pair. Admission proves the accepted pairs absent from
+both the selected Edge and Source indexes and the applied topology. The
+writer rechecks physical absence before selecting the floors, Origin and
+Relay without borrowing endpoint rows or degree. A definite refusal leaves
+the earlier Originals unchanged. A present bucket alongside an applied
+Vertex Put does not qualify for this path.
+
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
 every touching owner and borrows its incidence on the admitted cut. It keeps
-the selected endpoint payload identity and deadline through WAL refusal and
-independent repair. Each Original can publish its own Source and relay rows
-in either repair order.
+the selected endpoint payload identity and deadline while staging. Refusal
+rolls back the new plan; it does not transfer ownership of a second effect.
+The earlier Original and a successful retry can select their own Source
+and relay rows in either order.
+
+A GraphOnly ordinary Add can also append to a different, already selected
+bucket while a floor-only Contribution Delete or protected Source-only Add
+shares its endpoint. The touching Original must own neither the target bucket
+nor an endpoint edit or unpublished incidence. Core rechecks the selected
+bucket and endpoint preimages in the staged writer. A definite refusal does
+not transfer custody, and either Original can select first.
+
+A certified namespaced GraphOnly Add to a new bucket can also revive an
+elapsed connected Vertex beside a floor-only Contribution Delete on another
+pair. The complete owner census must exclude edits to the new pair, endpoint
+rows and unpublished incidence. When the repair-specific planners decline,
+the selected-row stage owns the new Source and implicit endpoints together.
+Definite refusal leaves the earlier Delete applied, the fresh graph cut
+unchanged and only the peer Add's sender delivery queued. An exact retry can
+publish before or after the earlier Delete selects its floor.
+
+With an exact live pending Source on a selected bucket, a peer Add that
+duplicates that identity is a staged no-row decision even if its HLC is
+below the selected Edge floor. If an implicit Add cannot stage against a
+cold finite endpoint, an exact singleton proof on the original Graph
+revision can still select Origin and Relay without reading or writing
+endpoint rows. A refused relay write leaves the peer delivery unapplied
+and does not acquire a second repair owner.
+
+On a certified namespaced GraphOnly cut, an implicit Add can also stage
+an existing committed duplicate, alone or in a mixed batch, while an
+unrelated Original awaits repair. The complete pending-owner census must
+exclude both endpoints of every requested Edge. The selected planner
+keeps the exact rejected and accepted positions together; definite
+refusal rolls back the fresh stage rather than retaining another Original.
+
+A detached GraphOnly Reset does not block staging an Add to new buckets
+with absent or live selected endpoints outside the detached owner's scope.
+The planner proves Vertex presence, payload identity or paired absence,
+and floors on the selected cut; an omitted live endpoint also requires
+settled incidence. The writer checks those Vertex preimages without
+replacing live values or extending their lifetimes. A definite refusal
+drops the Add projection and leaves only its sender delivery. The Reset
+retains its Original and both operations can select independently.
+
+On a certified namespaced Receipt cut with a detached Reset, an ordinary
+implicit Add can stage when every target bucket is new and each endpoint is
+absent or live with a matching cold descriptor. The complete pending-owner
+census must exclude edits to those endpoints. The writer rechecks paired
+absence or the selected Vertex header and payload identity, causal floors,
+and selected incidence. New Sources and any new implicit Vertices select
+with Origin and Relay; live Vertex values and deadlines are not rewritten.
+A definite refusal leaves the Reset's Original unchanged, and either
+operation can select first. Selected buckets, omitted live descriptors,
+and elapsed endpoints do not qualify for this route.
+The peer's separate retention clock write still precedes the Add stage.
+
+While the Reset is detached, a disjoint ordinary Add that needs to promote
+a selected bucket returns `Unavailable` before applying Graph. The Reset
+keeps its Original; the Add owns no Graph rows, Origin advance or Relay
+entry. A peer retains only its unapplied delivery and may already have
+observed its clock high-water. Retry after the Reset publishes; a failed
+preimage read or pin release is still a fault, not this deferral.
 
 For Edge Put on a certified cut, Core decides each slot in request order and
 prepares one final row plan per changed Edge. The writer streams committed
@@ -119,10 +255,80 @@ Sources, keeping newer survivors and the selected causal floors. The first
 accepted live Put can create or revive an endpoint at that slot's expiration.
 The endpoint retains its Vertex HLC and floors, and the Vertex write joins
 the same Tarp selection and Search journal. GraphCache applies these plans
-after Tarp selects the cut. A definite WAL refusal can transfer the checked
-Edge and endpoint plans to original-owner repair. A changed preimage discards
-the plan, and a failure after selection fences serving until recovery. An
-older peer Put can advance Origin and Relay with no Edge writes.
+after Tarp selects the cut. On a certified GraphOnly cut, a definite WAL
+refusal discards a fresh Put plan from the selected cut. When pending Originals
+are proved disjoint from its endpoints, the same rule covers selected headers
+and batches of only proved absences. A changed preimage also discards the plan,
+and a failure after selection fences serving until recovery. An older peer Put
+can advance Origin and Relay with no Edge writes.
+
+On a certified namespaced Receipt cut, a fresh ordinary local or peer Put
+can use that writer while an unrelated Add awaits WAL repair. Every retained
+Original must be outside the batch's endpoints. An overlapping peer Put is
+refused before persisting its clock high-water. A definite write refusal
+leaves the prior Add's exact repair evidence and the selected Graph, Origin
+and Relay unchanged; only the immutable peer Put delivery remains queued.
+The repaired Add and successful Put retry can select in either order. This
+does not admit shared-endpoint borrowing or detached Reset recovery for
+Receipt Put.
+
+While an Original awaits repair on a certified Receipt cut, an ordinary
+peer Edge or Contribution Delete must also prove its independent preimage
+scope before advancing the durable retention clock. An overlapping delivery
+stays queued without changing the selected cut or the older Original.
+A proved disjoint Delete can still stage and publish; ordinary HLC and
+deadline validation remains in force.
+
+A certified GraphOnly implicit Put can use the selected Vertex rows and
+settled incidence outside an unrelated detached Reset. The writer rechecks
+those rows and the endpoint degree on its cut. It can create a missing
+endpoint without rewriting a live Vertex's value or lifetime. A definite
+refusal leaves only the earlier Reset's repair owner, and either operation
+can select first.
+
+An Edge-disjoint GraphOnly Put can share endpoints with an applied protected
+Add when the Original preserves those Vertex rows. A protected Put verifies
+the rows without needing pending incidence. An implicit Put, including an
+elapsed endpoint revival, can borrow the exact protected header owners that
+qualify the endpoint as connected. Its writer rechecks the selected degree
+and the original Sources without writing their headers or counting them as
+selected. A definite refusal leaves the earlier Original and the selected
+Graph unchanged. The earlier Original and a successful retry can select in
+either order.
+
+For an implicit Edge Put beside a retained floor-only Contribution Delete,
+the same staged owner can borrow the shared endpoint. A Put on a pair
+owned by that Delete does not qualify. The Delete keeps its floor and
+Original, independently of the new Source and any new endpoint.
+
+On a certified GraphOnly cut, a protected peer Put containing only explicit
+causal barriers can stage when every target Edge and its Sources are absent,
+even if exact applied Vertex Puts own shared endpoints. The writer changes
+only Edge floors, Origin and Relay. A definite refusal leaves only the
+queued peer delivery and the earlier Vertex repair owner. Either can select
+first. This scope does not admit a live Put or an Edge retirement.
+
+A fresh GraphOnly Contribution Delete can use the selected Source preimage
+beside a floor-only Original or a protected Source-only Original on a
+different pair, even with a shared endpoint. For a terminal Source removal,
+the selected degree still includes the protected Add's existing header.
+If the Add instead owns an unpublished header, the Delete may remove
+Sources from a different settled, unprojected bucket only when at least
+one physical Source survives. The writer rechecks that survivor and the
+exact selected predecessors without editing endpoint rows or degree.
+Terminal and same-pair edits cannot use this proof. The earlier Original
+keeps its exact pair dependency; the new stage takes no repair ownership
+on definite refusal.
+
+The same staged floor-only path covers ordinary local and peer Contribution
+Delete on a certified GraphOnly cut beside a retained protected single-bucket
+terminal Edge Put on a different pair with a shared endpoint. The stage
+proves its target pair absent in both cuts and rechecks the selected OUT, IN
+and Source absence before publication. Its Contribution floor selects with
+its Origin and Relay evidence; the detached Reset still owns its Source,
+Edge floors and incidence. A definite refusal does not retain a new Original.
+This does not admit a Delete of the Reset's pair or a selected bucket by
+this scope, and does not change the Receipt pre-clock gate.
 
 An eligible singleton Reset or terminal Delete of a large settled Edge
 proves complete masking and exact Source coverage on its admitted pin. The
@@ -135,11 +341,14 @@ debt and when the database reopens with pending debt.
 
 Eligible peer Put and local or peer exact Delete can use that same writer
 while an earlier Edge Add awaits WAL repair. The reset borrows its committed
-predecessor and keeps the Add's original Source owner. An aborted stage leaves
-the Add untouched. An eligible definite refusal retains the accepted reset for
-repair. Each operation publishes its own Origin and Relay record in either
-repair order. Qualified dirty Edge Prefix Delete uses the same writer when
-the ordered victim window and the entire victim bucket are proved.
+predecessor and keeps the Add's original Source owner. On a certified
+namespaced cut, a definite refusal discards the new point plan, leaving the
+earlier Add untouched and any peer input queued but unapplied. The earlier
+Original and a successful retry select their own Origin and Relay records in
+either order. Already applied resets and embedded recovery still keep the
+exact original evidence. Qualified dirty Edge Prefix Delete uses the same
+row writer when the ordered victim window and the entire victim bucket are
+proved.
 
 Baseline installation retains exclusive operation admission. Prepare sidecars
 outside the publication cut and retry drift at most three times. The final cut
@@ -319,11 +528,12 @@ When the donor proof spills, it reserves the sort-run payload from the exact
 retained window and file allowance on the Graph filesystem. It releases that
 charge when the proof closes. Volume refusal returns `ResourceExhausted` so
 the peer can retry the same committed cursor.
-At the end of the captured relay suffix, a stream with at most one ahead
-Origin releases the upload file and member scratch reservation. It keeps a
-single admitted position when needed to suppress earlier live sequences and
-holds its stream slot through handler exit.
-Requests with several ahead Origins retain their charged upload until closing.
+At the end of the captured relay suffix, the full upload is released. Live
+delivery keeps only positions ahead of the same donor: one inline or several
+in a sealed sparse spool. The sparse spool is admitted against both the
+signed scratch pool and the same Graph volume while the original upload
+still exists. It stays bound to the admitted request; its charge and the
+stream slot are released on handler exit.
 Temporary resource pressure leaves the committed positions available for a
 retry. Proven missing history enters the existing Snapshot recovery workflow.
 
@@ -369,6 +579,39 @@ Settled GraphOnly expiry checks Edge headers, Source identities and incoming
 membership on the writer cut. It applies the verified terminal Edge and
 endpoint changes after the physical commit. The bounded proof also covers
 elapsed Sources awaiting reclamation in an acknowledged C2-retired bucket.
+A definitely refused structural write leaves its candidate due. The next
+maintenance tick resumes from the last safe discovery position at the
+original cutoff, keeping the effects and counts of already committed
+chunks. The writer rechecks the candidate's topology and Sources before
+selection; a clock rollback or generation change invalidates the scan cut.
+
+Ordinary expiry discovery admits encoded row keys and values before obtaining
+owned bytes from Tarp. The indexed tombstone scan also admits the projected
+and reconstructed primary keys together; the primary still proves the exact
+deadline. Source discovery shares its 128-item, 1 MiB page between primary
+rows and checked retirement scopes. It admits the descriptor key, record and
+range bounds before reconstructing the descriptor key. Before checking that
+the current Edge no longer selects those Sources, it also reserves the derived
+Edge key and scoped header. A verified skip resumes at the inclusive end of the
+detached range without visiting its Sources; a resumed primary key still
+checks the preceding scope. The first progress item may exceed the byte limit,
+including the bounded descriptor lookahead needed to locate it.
+Ordinary Edge discovery also charges the selected Source prefix and its bounds
+to the page. It proves presence in the index without rebuilding a Source key or
+rereading the Edge header. The writer repeats the presence check using its
+matched header on the writer cut. A deferred item does not move the cursor.
+Online expiry rotates by page among the remaining Vertex, Source and D4
+families at one cutoff. Between pages it keeps one resume position per family and
+does not wait for the large primary scans to finish before reclaiming due
+D4. Empty-Edge discovery still follows both Vertex and Source scans. A
+refused writer retains the original round and candidate position; generation
+change or clock rollback restarts discovery. Startup keeps its sequential
+scan order. The same monotonic turn target gates ordinary and indexed
+discovery inside each page, before admitting the next key or DATA read.
+An entered page permits one progress item even after the target; the
+target does not interrupt a read in progress or a checked writer.
+These charges do not cover cursor and key-decoding workspace, topology probes,
+writer preparation, or Tarp's internal read workspace.
 
 For queued peer Receipt delivery, the typed envelope owns the original intent
 and the queue keeps its admitted HLC. A definite WAL rejection can retain the
@@ -386,9 +629,130 @@ storage and publication faults. A fault that was repaired during ranking still
 refuses the result. A refresh wait releases both Graph latches before selecting
 a new pair.
 
+On the durable public path, built-in query analysis admits its normalization
+and token backing before allocation. The retained tokens share the request
+workspace with the verified change checkpoint and overlay. The term cache
+(including misses), clause plan, dictionary rows and expansion scratch join
+the same live accounting before posting cursors, authorized positions and
+ranked output. Ended scratch is not counted in later quotes; the request
+settles the one high-water reservation after ranking and projection.
+Foreground changed-document projection, analysis and preparation reserve
+their allocations against that same workspace before allocating. The
+prepared position backing transfers to the overlay without a second copy;
+temporary backing is released from the live quote when it is no longer
+needed. Expiry and replacement overlays admit deadline, old-document and
+forward inputs before reading DATA. Outer inputs remain charged through
+nested reads, term decoding and overlay growth. A retained term key transfers
+to the overlay without a second scratch charge.
+
+Public ranking admits stored candidate DATA before reading it, even for
+candidates later excluded by prefix, authorization or rank. A detached
+candidate key stays charged alongside live cursors, positions and rank
+backing until it is dropped or transferred to the rank window. Ranking
+does not retain the encoded document version.
+
+Native public disk Search continuations reserve detached page backing
+before copying hits or promoting the cursor session, for both key/score
+(including the default) and full-Vertex projection. A refused reservation
+leaves the same cursor position available for retry. The existing response
+owner holds the detached backing together with encoding credit through
+handler return: the public Data reservation in OFF and `CurrentOutput` in
+OIDC. Fresh queries keep their existing ranking and projection budgets.
+Paging acquires no additional Graph or Search index pin, and the policy and
+authority checks still apply to the outgoing page.
+
+Native status inspects the committed Search cut with a bounded workspace
+in both OFF and OIDC. It releases that work with `Finish(0)` before encoding
+the fixed-shape counters. A work refusal reports an incomplete view without
+invalidating the selected base. Serialized metrics inspections use the
+same bounded validation without a response reservation.
+
+Write-side capacity validation accounts for current Graph postimages,
+derived overlay and preparation, proposed decoded fields, and already
+held encoded proposal backing together. Both input streams can have one
+postimage live while the overlay is checked. The proposal backing stays
+charged even after a stream ends. The local ceiling adds source allowances
+and retained proposal bytes to the derived maintenance ceiling; an external
+reservation quotes live work, not that full ceiling. The Graph journal
+has its own retained limit and integrity proof. Graph-owned certification
+is separate, as are storage Protobuf decode transients, Graph staging
+outside the captured proposal, and Tarp engine or physical capacity.
+
+The Graph input admits encoded key work, verified postimage DATA and
+overlapping retained decoded Vertex fields before projection. Foreground
+reads share the request quote with the verified change checkpoint. The
+journal verifies its entire bounded suffix even when the borrower refuses
+workspace; a later integrity error takes precedence over that refusal.
+Advance and rebuild can share an explicit quote with derived work. Their
+default limits bound native input separately from the existing derived
+ceiling, so legal Graph values need not fit the searchable document limit.
+
+Search control reads use fixed scratch outside the live query or proposal
+quote. Before reading DATA, they bound footers to 16 KiB, selectors to 8 KiB,
+the LNS2 source cut to its exact encoded width, allocator counters and
+retired floors to eight bytes, and base markers to the supported empty or
+one-byte widths. The existing format and seal comparisons still apply
+within those widths. Lazy startup borrows the existing Graph row allowance
+to check at most the first verified document. A retained expired row is
+not an empty cut, and a legal wide Binary row can defer startup without
+reserving a sidecar base.
+
+GraphStore bounds the fixed-width LGS6 manifest, Vertex expiry watermark
+and each D4 deadline completion marker and revision before reading their
+DATA. The selected generation marker must be empty, and the managed
+Snapshot scan admits only empty or one-byte marker values before checking
+their contents and identity. GraphStore also checks the empty incoming-Edge
+and Source-order markers and exact incoming pair rows, and the 16-byte
+topology totals and degrees.
+Topology verification matches ordered degree keys before reading their
+values directly from DATA. Causal point and deadline preimage reads check
+the fixed D3/D4 payload width, empty deadline companions and the 24-byte
+Edge floor census. Ordered deadline verification and minimum scans read
+admitted DATA on the pinned cut. Only replay scratch floor rows can use an
+empty deletion mask; a projected deadline always needs its full primary.
+Ordered Edge causal and barrier walks and the hidden Source census use the
+same width-first DATA verification. Source scope and writer census probes
+admit the supported logical or scoped Edge header; certified scoped
+selection still requires the scoped header. Exact Source absence probes
+admit the primary width and empty order row without fetching oversized
+values. Width-valid rows still need the same content proof. These bounds
+do not cover aggregate Graph key reconstruction or maintenance work,
+generic Snapshot and Backup scans, or Tarp's verification during open.
+
+Full disk base builds bound document projection and analysis together
+with the queued derived write batch. Variable row keys and encoded values
+are admitted before allocation, including their overlap with that batch.
+The default rebuild ceiling allows one maximum-width escaped output key
+independently of the searchable text limit; the advance ceiling is unchanged.
+Sorted posting input, term decoding and the growing block share the build
+budget with queued Deletes and Puts. After flushing the batch, final
+verification admits each key and DATA value before reading it and checks the
+row count and digest. Footer encoding is bounded separately on that same
+workspace, which must settle before the candidate is sealed. On cold open,
+footer and corpus-statistics widths are checked before reading DATA.
+Incremental advance uses the same maintenance ceiling for live document
+preparation, the TTL overlay, the rewrite plan and queued writes. New posting
+runs borrow the overlay. Tail growth admits both posting arrays while they
+overlap, and packed positions, rewritten blocks and new forward rows reserve
+their encoded buffers before allocation. Ordered predecessor and forward
+scans admit reconstructed keys and verified DATA before reading the values.
+The plan takes ownership of the encoded forward value without copying it.
+Advance admits the initial seal before it consumes the Graph suffix. The
+same budget covers derived document and term reads, the first-deadline scan,
+and existing-row probes as the ordered write batch grows. Advance drops the
+overlay and plan before reserving footer encoding alongside the staged
+writes. A refusal keeps the current footer and selector and leaves the
+accepted Graph suffix available for retry. This Search scope excludes
+Graph certification and writer preparation, transient allocations inside
+storage Protobuf decoding, Tarp internals, and overlapping physical generations.
+
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
-selector reference.
+selector reference. Retirement replaces per-base reservation markers with
+one durable allocation floor, atomically with removing the finished markers.
+Startup processes at most 64 marker-only bases per turn, preserving selected
+and pending bases and the views of old pins. This bounds logical retired-ID
+reservations, not old physical Tarp DATA/INDEX.
 
 Query emits one bounded terminal Search observation. The serving provider
 records it in Prometheus and on the original request trace.

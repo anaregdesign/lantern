@@ -64,6 +64,7 @@ func orderedEdgeSummary[K comparable](edge EdgeEntry[K], live graph.EdgeSummary,
 
 func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, ranges iter.Seq2[scanBounds, error], verify bool) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
+		checkWidth := rowcodec.RequireValueWidth(0, "Source order key")
 		for bounds, err := range ranges {
 			if err != nil {
 				yield(nil, err)
@@ -77,10 +78,8 @@ func scanSourceOrder(ctx context.Context, snap *tarp.Snapshot, ranges iter.Seq2[
 				}
 				continue
 			}
-			for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
-				if err == nil && len(row.Value) != 0 {
-					err = fmt.Errorf("%w: nonempty Source order key", ErrInvalidRow)
-				}
+			keys := snap.KeysRange(ctx, bounds.lower, bounds.upper)
+			for row, err := range rowcodec.ScanSized(ctx, snap, keys, checkWidth) {
 				if !yield(row.Key, err) || err != nil {
 					return
 				}

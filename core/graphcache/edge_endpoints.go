@@ -167,7 +167,8 @@ func (c *GraphCache[S, T]) readOmittedEdgeEndpointForWriteLocked(
 
 func (c *GraphCache[S, T]) omittedFiniteEdgeEndpointDegreeLocked(ctx context.Context, view *graphstore.ReadView, key S, borrowed protectedEdgeHeaderOwners[S]) (graphstore.TopologyDegree, error) {
 	if len(borrowed) != 0 {
-		return c.protectedEdgeWriteEndpointDegreeLocked(ctx, view, key, borrowed)
+		_, degree, err := c.protectedEdgeWriteEndpointDegreesLocked(ctx, view, key, borrowed, nil)
+		return degree, err
 	}
 	degree, err := c.storage.rows.GetTopologyDegree(view.Snapshot, view.Generation, key)
 	if err != nil || degree == (graphstore.TopologyDegree{}) {

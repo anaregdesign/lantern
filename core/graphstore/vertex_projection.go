@@ -124,14 +124,6 @@ func matchVertexAttachment(header VertexHeader, data []byte) (Vertex[[]byte], er
 	return Vertex[[]byte]{Value: payload, Expiration: header.Metadata.Expiration, HLC: header.Metadata.HLC}, nil
 }
 
-func matchVertexPair(attachment, header tarp.Entry, prefixBytes int) (Vertex[[]byte], error) {
-	proof, err := matchVertexHeader(attachment.Key, header, prefixBytes)
-	if err != nil {
-		return Vertex[[]byte]{}, err
-	}
-	return matchVertexAttachment(proof, attachment.Value)
-}
-
 func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int) (VertexHeader, error) {
 	if len(attachmentKey) <= prefixBytes || len(header.Key) <= prefixBytes ||
 		!bytes.Equal(attachmentKey[prefixBytes:], header.Key[prefixBytes:]) {
@@ -140,15 +132,14 @@ func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int)
 	return parseVertexHeader(header.Value)
 }
 
-// projectedEntries walks keys before fetching their narrow headers on the
-// same cut. A budgeted caller admits the key before either is materialized.
-func projectedEntries(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admitKey func(int) error, verifyData bool) iter.Seq2[tarp.Entry, error] {
+// projectedEntries fetches narrow headers on the same cut as the ordered keys.
+func projectedEntries(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], verifyData bool) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
 		read := snap.GetContextWithAdmission
 		if verifyData {
 			read = snap.GetDataWithAdmission
 		}
-		for k, err := range keysInBounds(ctx, snap, bounds, reverse, admitKey) {
+		for k, err := range keys {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
@@ -188,42 +179,81 @@ func (r *Rows[K, V]) VerifiedVertexBytes(ctx context.Context, snap *tarp.Snapsho
 // key set and must keep it stable across both scans. Unselected rows contribute
 // no values or proof of presence to the result.
 func (r *Rows[K, V]) VerifiedVertexBytesMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[VertexEntry[K, []byte], error] {
-	return func(yield func(VertexEntry[K, []byte], error) bool) {
-		for row, err := range r.verifiedVertexRecordsMatching(ctx, snap, gen, includes) {
-			if !yield(row.entry, err) || err != nil {
-				return
-			}
-		}
+	return r.verifiedVertexBytes(ctx, snap, gen, includes, nil, nil)
+}
+
+// VerifiedVertexBytesWithReadCharge is the complete, ordered pair traversal,
+// including elapsed rows. Admit each encoded key before reconstruction and
+// charge the matched attachment before materializing its verified DATA.
+func (r *Rows[K, V]) VerifiedVertexBytesWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, admitKey func(int) error, charge func(K, VertexHeader, int) error) iter.Seq2[VertexEntry[K, []byte], error] {
+	return r.verifiedVertexBytes(ctx, snap, gen, nil, admitKey, charge)
+}
+
+func (r *Rows[K, V]) verifiedVertexBytes(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool, admitKey func(int) error, charge func(K, VertexHeader, int) error) iter.Seq2[VertexEntry[K, []byte], error] {
+	return r.vertexRecordsInBounds(ctx, snap, gen, false, includes, verifiedVertexBounds(ctx, snap, gen), charge, admitKey)
+}
+
+type vertexRecordPair[K comparable] struct {
+	key         K
+	physicalKey []byte
+	header      VertexHeader
+}
+
+func (p vertexRecordPair[K]) encodedKey() []byte {
+	return p.physicalKey[graphImageFamilyOffset+1:]
+}
+
+func (p vertexRecordPair[K]) read(ctx context.Context, snap *tarp.Snapshot) (Vertex[[]byte], error) {
+	value, err := readAdmittedVertexAttachment(ctx, snap, p.physicalKey, p.header.PayloadBytes)
+	if err != nil {
+		return Vertex[[]byte]{}, err
 	}
+	return matchVertexAttachment(p.header, value)
 }
 
-type verifiedVertexRecord[K comparable] struct {
-	encodedKey []byte
-	entry      VertexEntry[K, []byte]
-}
-
-func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[verifiedVertexRecord[K], error] {
-	return r.verifiedVertexRecordsMatching(ctx, snap, gen, nil)
-}
-
-func (r *Rows[K, V]) verifiedVertexRecordsMatching(ctx context.Context, snap *tarp.Snapshot, gen uint64, includes func(K) bool) iter.Seq2[verifiedVertexRecord[K], error] {
-	return r.vertexRecordsInBounds(ctx, snap, gen, false, includes, func(family byte, prefix []byte) (scanBounds, error) {
+func verifiedVertexBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64) func(byte, []byte) (scanBounds, error) {
+	return func(family byte, prefix []byte) (scanBounds, error) {
 		if family == rowcodec.VertexFamily {
 			if err := verifyGraphFamilyBounds(ctx, snap, gen, prefix); err != nil {
 				return scanBounds{}, err
 			}
 		}
 		return prefixBounds(prefix), nil
-	}, nil, nil)
+	}
 }
 
-// Pair ordered keys from each family on the same snapshot. Keeping the header
-// as the pulled iterator avoids holding two large payloads while advancing it.
 func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
 	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), charge func(K, VertexHeader, int) error, admitKey func(int) error,
-) iter.Seq2[verifiedVertexRecord[K], error] {
-	return func(yield func(verifiedVertexRecord[K], error) bool) {
-		var zero verifiedVertexRecord[K]
+) iter.Seq2[VertexEntry[K, []byte], error] {
+	return func(yield func(VertexEntry[K, []byte], error) bool) {
+		var zero VertexEntry[K, []byte]
+		for pair, err := range r.vertexPairsInBounds(ctx, snap, gen, reverse, includes, bounds, admitKey) {
+			if err == nil && charge != nil {
+				err = charge(pair.key, pair.header, len(pair.physicalKey))
+			}
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			vertex, err := pair.read(ctx, snap)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(VertexEntry[K, []byte]{Key: pair.key, Vertex: vertex}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// The complete pair traversal can advance ordered headers without reading
+// attachment DATA. Selective recovery still verifies all physical DATA.
+func (r *Rows[K, V]) vertexPairsInBounds(ctx context.Context, snap *tarp.Snapshot, gen uint64, reverse bool,
+	includes func(K) bool, bounds func(byte, []byte) (scanBounds, error), admitKey func(int) error,
+) iter.Seq2[vertexRecordPair[K], error] {
+	return func(yield func(vertexRecordPair[K], error) bool) {
+		var zero vertexRecordPair[K]
 		first, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexFamily)
 		if err != nil {
 			yield(zero, err)
@@ -244,32 +274,27 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 			yield(zero, err)
 			return
 		}
-		options := scanOptions(reverse)
-		headers := snap.ScanRange(ctx, metadata.lower, metadata.upper, options...)
-		attachments := snap.ScanRange(ctx, vertices.lower, vertices.upper, options...)
-		if charge != nil {
-			headers = projectedEntries(ctx, snap, metadata, reverse, admitKey, true)
-			attachments = func(yield func(tarp.Entry, error) bool) {
-				for key, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
-					if !yield(tarp.Entry{Key: key}, err) || err != nil {
-						return
-					}
-				}
-			}
+		projections := keysInBounds(ctx, snap, metadata, reverse, admitKey)
+		if includes != nil {
+			projections = r.selectVertexProjectionKeys(ctx, snap, projections, includes)
 		}
-		next, stop := iter.Pull2(r.filterVertexRecords(headers, includes))
+		next, stop := iter.Pull2(projectedEntries(ctx, snap, projections, true))
 		defer stop()
-		for row, err := range attachments {
+		for physical, err := range keysInBounds(ctx, snap, vertices, reverse, admitKey) {
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			k, err := r.decodeVertexKey(row.Key)
+			k, err := r.decodeVertexKey(physical)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
 			if includes != nil && !includes(k) {
+				if err := verifyDiscardedVertexDATA(ctx, snap, physical); err != nil {
+					yield(zero, err)
+					return
+				}
 				continue
 			}
 			meta, err, ok := next()
@@ -281,30 +306,12 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 				yield(zero, fmt.Errorf("%w: missing vertex projection", ErrInvalidRow))
 				return
 			}
-			header, err := matchVertexHeader(row.Key, meta, len(first))
+			header, err := matchVertexHeader(physical, meta, len(first))
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			if charge != nil {
-				if err := charge(k, header, len(row.Key)); err != nil {
-					yield(zero, err)
-					return
-				}
-				row.Value, err = readAdmittedVertexAttachment(ctx, snap, row.Key, header.PayloadBytes)
-				if err != nil {
-					yield(zero, err)
-					return
-				}
-			}
-			vertex, err := matchVertexAttachment(header, row.Value)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			if !yield(verifiedVertexRecord[K]{row.Key[len(first):], VertexEntry[K, []byte]{
-				Key: k, Vertex: vertex,
-			}}, nil) {
+			if !yield(vertexRecordPair[K]{key: k, physicalKey: physical, header: header}, nil) {
 				return
 			}
 		}
@@ -316,9 +323,8 @@ func (r *Rows[K, V]) vertexRecordsInBounds(ctx context.Context, snap *tarp.Snaps
 	}
 }
 
-// A charged range validates the actual DATA record just like an uncharged
-// range. Reject an indexed width beyond the header's exact admitted width
-// before allocating the raw record.
+// Reject any indexed width that differs from the header's exact admitted
+// width before allocating and verifying the raw DATA record.
 func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key []byte, payloadBytes uint64) ([]byte, error) {
 	value, err := snap.GetDataWithAdmission(ctx, key, func(bytes int64) error {
 		if bytes < rowcodec.MetadataSize || uint64(bytes-rowcodec.MetadataSize) != payloadBytes {
@@ -332,26 +338,37 @@ func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key 
 	return value, err
 }
 
-func (r *Rows[K, V]) filterVertexRecords(entries iter.Seq2[tarp.Entry, error], includes func(K) bool) iter.Seq2[tarp.Entry, error] {
-	if includes == nil {
-		return entries
-	}
-	return func(yield func(tarp.Entry, error) bool) {
-		for row, err := range entries {
+func (r *Rows[K, V]) selectVertexProjectionKeys(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], includes func(K) bool) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		for physical, err := range keys {
 			if err != nil {
-				yield(tarp.Entry{}, err)
+				yield(nil, err)
 				return
 			}
-			key, err := r.decodeVertexKey(row.Key)
+			key, err := r.decodeVertexKey(physical)
 			if err != nil {
-				yield(tarp.Entry{}, err)
+				yield(nil, err)
 				return
 			}
-			if includes(key) && !yield(row, nil) {
+			if !includes(key) {
+				if err := verifyDiscardedVertexDATA(ctx, snap, physical); err != nil {
+					yield(nil, err)
+					return
+				}
+				continue
+			}
+			if !yield(physical, nil) {
 				return
 			}
 		}
 	}
+}
+
+// The applied overlay owns this identity. Check Tarp's indexed record bounds
+// and physical DATA integrity without requiring a Graph pair or payload shape.
+func verifyDiscardedVertexDATA(ctx context.Context, snap *tarp.Snapshot, key []byte) error {
+	_, err := snap.GetDataWithAdmission(ctx, key, func(int64) error { return nil })
+	return err
 }
 
 // Each declared deadline family owns its full prefix. The watermark owns
@@ -395,7 +412,7 @@ func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint6
 	if err := unknown(lower, retirement); err != nil {
 		return err
 	}
-	head, err := readManifest(snap.Get)
+	head, err := readManifest(ctx, snap)
 	// Standalone Vertex rows have no manifest and own no Source retirement
 	// records. A managed retirement still requires its exact locator.
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) {

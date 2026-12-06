@@ -49,12 +49,17 @@ func (m manifest) encode() []byte {
 	return binary.BigEndian.AppendUint64(b, m.sourceRetirement)
 }
 
-func readManifest(get func([]byte) ([]byte, error)) (manifest, error) {
-	b, err := get([]byte(manifestKey))
+func readManifest(ctx context.Context, snap *tarp.Snapshot) (manifest, error) {
+	b, err := snap.GetContextWithAdmission(ctx, []byte(manifestKey), func(width int64) error {
+		if width != int64(manifestSize) {
+			return ErrInvalidManifest
+		}
+		return nil
+	})
 	if err != nil {
 		return manifest{}, err
 	}
-	if len(b) != manifestSize || string(b[:4]) != manifestFormat {
+	if string(b[:4]) != manifestFormat {
 		return manifest{}, ErrInvalidManifest
 	}
 	m := manifest{
@@ -80,6 +85,8 @@ func (m *manifest) advance() error {
 // DB owns one private Tarp directory. All changes, including generation
 // install, share its writer gate. Close the DB once the serving runtime stops.
 type DB struct {
+	sourceCandidate *sourceCandidate // guarded by mu
+
 	mu            sync.Mutex
 	raw           *tarp.DB
 	btreeBudget   int64
@@ -193,7 +200,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 		return nil, err
 	}
 	defer snap.Close()
-	head, err := readManifest(snap.Get)
+	head, err := readManifest(ctx, snap)
 	recovered := err == nil
 	if errors.Is(err, tarp.ErrNotFound) {
 		// A missing manifest in a database with any committed records is
@@ -217,8 +224,13 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	} else if err != nil {
 		return nil, err
 	} else {
-		marker, err := snap.Get(generationMarker(head.active))
-		if errors.Is(err, tarp.ErrNotFound) || (err == nil && len(marker) != 0) {
+		_, err := snap.GetContextWithAdmission(ctx, generationMarker(head.active), func(width int64) error {
+			if width != 0 {
+				return ErrInvalidManifest
+			}
+			return nil
+		})
+		if errors.Is(err, tarp.ErrNotFound) {
 			return nil, ErrInvalidManifest
 		}
 		if err != nil {
@@ -433,7 +445,7 @@ func (db *DB) UpdateWithLineage(prepare func(generation, lineage uint64, snapsho
 }
 
 func (db *DB) checkWriterManifest(generation uint64, snapshot *tarp.Snapshot) error {
-	cut, err := readManifest(snapshot.Get)
+	cut, err := readManifest(context.Background(), snapshot)
 	if err != nil {
 		return err
 	}
@@ -491,7 +503,7 @@ func (db *DB) read(query bool) (*ReadView, error) {
 	if err != nil {
 		return nil, err
 	}
-	cut, err := readManifest(snap.Get)
+	cut, err := readManifest(context.Background(), snap)
 	if err != nil {
 		snap.Close()
 		return nil, err

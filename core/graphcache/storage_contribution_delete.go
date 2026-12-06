@@ -17,6 +17,9 @@ func (s *stagedEdgeContributionDelete[S, T]) planStoredLocked(ctx context.Contex
 	if c.storage == nil {
 		return errors.New("graphcache: stored contribution Delete requires a storage binding")
 	}
+	if s.preimage.preservesTopology() && !c.usesSettledUnprojectedEdgeHeadersLocked() {
+		return errStoredEdgeAddNeedsOwner
+	}
 	if err := c.StorageError(); err != nil {
 		return err
 	}
@@ -175,6 +178,16 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 				return err
 			}
 			preimage := c.appliedEdgeHeaderLocked(pair, c.edges.bucket(pair.Tail, pair.Head))
+			if s.preimage.preservesTopology() {
+				if preimage.kind != appliedEdgeUnprojected || committed.present && s.preimage == contributionDeleteAbsentEdges {
+					return errStoredEdgeAddNeedsOwner
+				}
+				if !committed.present {
+					if err := storage.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, physical); err != nil {
+						return err
+					}
+				}
+			}
 			if preimage.kind == appliedEdgeOwnedAbsence {
 				return errStoredEdgeAddNeedsOwner
 			}
@@ -243,6 +256,9 @@ func (s *stagedEdgeContributionDelete[S, T]) prepareStoredBuckets(ctx context.Co
 			survives = plan.after != nil
 		}
 		if !survives {
+			if s.preimage.preservesTopology() {
+				return errStoredEdgeAddNeedsOwner
+			}
 			edit.causal = edit.causal.before.retireBucket()
 			if edit.unprojected {
 				s.base.stored.terminalUnprojected = append(s.base.stored.terminalUnprojected, physical)
@@ -328,6 +344,15 @@ func (s *stagedEdgeContributionDelete[S, T]) storeContributionSources(
 		return err
 	}
 	generation := view.Generation
+	if s.preimage.preservesTopology() {
+		for key, edit := range stored.edits {
+			if !edit.causal.before.present {
+				if err := rows.VerifyNoEdgeRows(ctx, view.Snapshot, generation, graphstore.EdgeKey[S](key)); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for _, plan := range s.base.plans {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -427,8 +452,15 @@ type AppliedContributionDeletes[S comparable, T any] struct {
 	settled                     map[EdgeKey[S]]bool // certified omitted buckets, true for a terminal edit
 	edgeFloorsPending           bool
 	ordinaryFolds               bool
+	floorOnly                   bool
 	terminalAppends             map[EdgeKey[S]]*terminalAppendDelete
 	retirements                 map[EdgeKey[S]]edgeCausalOverlay // last complete writer attempt
+}
+
+// FloorOnly reports that the captured Original proved every accepted pair
+// absent in both cuts and cannot remove any Source or change incidence.
+func (p *AppliedContributionDeletes[S, T]) FloorOnly() bool {
+	return p != nil && p.floorOnly
 }
 
 // TouchesEdges reports whether this exact point writer accepted any Source
@@ -481,6 +513,7 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		plan.lineage = view.Lineage()
 		if c.appliedEdgeTombstoneWitness().Certified() {
 			plan.edgeBefore = make(map[EdgeKey[S]]edgeCausalPreimage)
+			plan.floorOnly = c.usesSettledUnprojectedEdgeHeadersLocked() && len(settled) == 0 && !allowRetainedTerminal
 		} else if c.storage.settledEdgeHeaderLineage != 0 {
 			return graphstore.ErrGenerationChanged
 		}
@@ -504,8 +537,12 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 						if !matchesEdgeTopology(before, header, present) {
 							return fmt.Errorf("%w: settled C2 header differs from its causal cut", graphstore.ErrInvalidRow)
 						}
-					} else if err := c.checkAppliedContributionHeaderLocked(view, edge, before); err != nil {
-						return err
+					} else {
+						absent, err := c.checkAppliedContributionHeaderLocked(ctx, view, edge, before)
+						if err != nil {
+							return err
+						}
+						plan.floorOnly = plan.floorOnly && absent
 					}
 					plan.edgeBefore[EdgeKey[S](edge)] = before
 				}
@@ -586,30 +623,33 @@ func (c *GraphCache[S, T]) planSettledContributionRetirementsLocked(
 // The ordinary applied path edits a resident bucket. A selected header
 // alone does not prove which Sources remain logically visible after
 // independent unpublished writes.
-func (c *GraphCache[S, T]) checkAppliedContributionHeaderLocked(view *graphstore.ReadView, edge graphstore.EdgeKey[S], before edgeCausalPreimage) error {
+// Report certified absence only when neither the applied graph nor the
+// selected OUT, IN and Source rows can contribute a topology edit.
+func (c *GraphCache[S, T]) checkAppliedContributionHeaderLocked(ctx context.Context, view *graphstore.ReadView, edge graphstore.EdgeKey[S], before edgeCausalPreimage) (bool, error) {
 	store := c.storage
 	if store.settledEdgeHeaderLineage == 0 {
-		return nil
+		return false, nil
 	}
 	if view.Lineage() != store.settledEdgeHeaderLineage {
-		return graphstore.ErrGenerationChanged
+		return false, graphstore.ErrGenerationChanged
 	}
 	if store.detachedReset(edge) != nil {
-		return ErrStoredContributionDeletePreimage
+		return false, ErrStoredContributionDeletePreimage
 	}
 	bucket := c.edges.bucket(edge.Tail, edge.Head)
 	if bucket == nil {
 		if before.present || store.hasContributionEdgeDependencyLocked(EdgeKey[S](edge)) {
-			return ErrStoredContributionDeletePreimage
+			return false, ErrStoredContributionDeletePreimage
 		}
-		return store.rows.VerifyNoEdgeRows(context.Background(), view.Snapshot, view.Generation, edge)
+		err := store.rows.VerifyNoEdgeRows(ctx, view.Snapshot, view.Generation, edge)
+		return err == nil, err
 	}
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
 	if pending, ok := bucket.reader.(*pendingStoredEdgeReader[S, T]); ok && pending.requiresOwnedStorage() {
-		return ErrStoredContributionDeletePreimage
+		return false, ErrStoredContributionDeletePreimage
 	}
-	return nil
+	return false, nil
 }
 
 func (s *storageResidency[S, T]) hasContributionEdgeDependencyLocked(key EdgeKey[S]) bool {

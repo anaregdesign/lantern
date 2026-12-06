@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/search"
 	v1 "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -51,6 +52,55 @@ func (p vertexSearchProjection) SearchFields() []search.DocumentField {
 	return fields
 }
 
+func (p vertexSearchProjection) SearchFieldsWithWorkspace(reserve func(uint64) error) ([]search.DocumentField, uint64, error) {
+	var values []string
+	var textBytes, temporary uint64
+	var scratch [64]byte
+	var rendered []byte
+	switch value := p.vertex.GetValue().(type) {
+	case *v1.Vertex_String_:
+		var structured bool
+		var err error
+		values, structured, textBytes, err = jsonStringValueNormalizer.ValuesWithWorkspace(value.String_, reserve)
+		if err != nil {
+			return nil, 0, err
+		}
+		temporary = uint64(cap(values)) * uint64(unsafe.Sizeof(""))
+		if !structured && value.String_ != "" {
+			values = []string{value.String_} // Borrow the stored text.
+		}
+	case *v1.Vertex_Bytes:
+		if utf8.Valid(value.Bytes) {
+			rendered = value.Bytes
+		}
+	default:
+		rendered = appendVertexScalarText(scratch[:0], p.vertex)
+	}
+	count := len(values)
+	if p.key != "" {
+		count++
+	}
+	if len(rendered) != 0 {
+		count++
+		textBytes += uint64(len(rendered))
+	}
+	retained := textBytes + uint64(count)*uint64(unsafe.Sizeof(search.DocumentField{}))
+	if err := reserve(retained + temporary); err != nil {
+		return nil, 0, err
+	}
+	fields := make([]search.DocumentField, 0, count)
+	if p.key != "" {
+		fields = append(fields, search.DocumentField{ID: search.FieldKey, Text: p.key})
+	}
+	for _, text := range values {
+		fields = append(fields, search.DocumentField{ID: search.FieldValue, Text: text})
+	}
+	if len(rendered) != 0 {
+		fields = append(fields, search.DocumentField{ID: search.FieldValue, Text: string(rendered)})
+	}
+	return fields, retained, nil
+}
+
 func (p vertexSearchProjection) String() string {
 	var b strings.Builder
 	for _, field := range p.SearchFields() {
@@ -79,9 +129,8 @@ func (p vertexSearchProjection) SizeHint() int {
 			valueBytes = len(value.Bytes)
 		}
 	default:
-		if text, ok := vertexValueText(p.vertex); ok {
-			valueBytes = len(text)
-		}
+		var scratch [64]byte
+		valueBytes = len(appendVertexScalarText(scratch[:0], p.vertex))
 	}
 	if valueBytes > 0 {
 		n += 1 + valueBytes
@@ -95,14 +144,6 @@ func (p vertexSearchProjection) SizeHint() int {
 func (p vertexSearchProjection) PreparationSizeHint() (int, int) {
 	bytes := p.SizeHint()
 	return bytes, bytes + 1
-}
-
-// vertexValueText returns the indexable text form of a vertex's value and
-// whether the value carries any text at all. The unset and explicit-nil
-// variants return ("", false) so callers index the key only.
-func vertexValueText(v *v1.Vertex) (string, bool) {
-	values := vertexValueTexts(v)
-	return strings.Join(values, " "), len(values) > 0
 }
 
 func vertexValueTexts(v *v1.Vertex) []string {
@@ -127,27 +168,38 @@ func vertexValueTexts(v *v1.Vertex) []string {
 			return nil
 		}
 		return []string{string(val.Bytes)}
+	default:
+		var scratch [64]byte
+		if text := appendVertexScalarText(scratch[:0], v); len(text) != 0 {
+			return []string{string(text)}
+		}
+		return nil
+	}
+}
+
+func appendVertexScalarText(dst []byte, v *v1.Vertex) []byte {
+	switch val := v.GetValue().(type) {
 	case *v1.Vertex_Float64:
-		return []string{strconv.FormatFloat(val.Float64, 'g', -1, 64)}
+		return strconv.AppendFloat(dst, val.Float64, 'g', -1, 64)
 	case *v1.Vertex_Float32:
-		return []string{strconv.FormatFloat(float64(val.Float32), 'g', -1, 32)}
+		return strconv.AppendFloat(dst, float64(val.Float32), 'g', -1, 32)
 	case *v1.Vertex_Int32:
-		return []string{strconv.FormatInt(int64(val.Int32), 10)}
+		return strconv.AppendInt(dst, int64(val.Int32), 10)
 	case *v1.Vertex_Int64:
-		return []string{strconv.FormatInt(val.Int64, 10)}
+		return strconv.AppendInt(dst, val.Int64, 10)
 	case *v1.Vertex_Uint32:
-		return []string{strconv.FormatUint(uint64(val.Uint32), 10)}
+		return strconv.AppendUint(dst, uint64(val.Uint32), 10)
 	case *v1.Vertex_Uint64:
-		return []string{strconv.FormatUint(val.Uint64, 10)}
+		return strconv.AppendUint(dst, val.Uint64, 10)
 	case *v1.Vertex_Bool:
-		return []string{strconv.FormatBool(val.Bool)}
+		return strconv.AppendBool(dst, val.Bool)
 	case *v1.Vertex_Timestamp:
-		return []string{val.Timestamp.AsTime().Format(time.RFC3339Nano)}
+		return val.Timestamp.AsTime().AppendFormat(dst, time.RFC3339Nano)
 	case *v1.Vertex_Duration:
-		return []string{val.Duration.AsDuration().String()}
+		return append(dst, val.Duration.AsDuration().String()...)
 	default:
 		// Vertex_Nil and the unset oneof: key-only indexing.
-		return nil
+		return dst
 	}
 }
 

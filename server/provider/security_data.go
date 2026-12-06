@@ -70,7 +70,9 @@ func usesStoredReadMaterialization(procedure string) bool {
 		graphv1connect.LanternServiceGetEdgeProcedure, graphv1connect.LanternServiceGetEdgesProcedure,
 		graphv1connect.LanternServiceScanVerticesProcedure, graphv1connect.LanternServiceScanVertexKeysProcedure,
 		graphv1connect.LanternServiceScanEdgesProcedure, graphv1connect.LanternServiceSearchVerticesProcedure,
-		graphv1connect.LanternServiceIlluminateProcedure, graphv1connect.LanternServiceTopVerticesByDegreeProcedure:
+		graphv1connect.LanternServiceIlluminateProcedure, graphv1connect.LanternServiceTopVerticesByDegreeProcedure,
+		graphv1connect.LanternServiceGetReceiptStatusProcedure, graphv1connect.LanternServiceGetReceiptStatusesProcedure,
+		graphv1connect.LanternServiceGetServerStatusProcedure:
 		return true
 	default:
 		return false

@@ -48,7 +48,8 @@ func NewPeerPlaneServer(config PeerPlaneConfig, peer *PeerIdentityRuntime, repli
 	if !ok || limits.MaxSendMsgBytes <= 0 {
 		return nil, nil, errors.New("private replication requires a finite positive LANTERN_MAX_SEND_MSG_BYTES and a certified native Resume source")
 	}
-	resume := newPeerResumeUploadHandler(limits, namespace, dir, receipts, peer.store.FixedMemberCount(), replication.SubscribeCounted)
+	resume := newPeerResumeUploadHandler(limits, namespace, dir, receipts, peer.store.FixedMemberCount(),
+		certified.runtime.GraphStore().VolumeBudget(), replication.SubscribeCounted)
 	if resume.native == nil {
 		return nil, nil, errors.New("private replication LANTERN_MAX_RECV_MSG_BYTES must fit a native Resume header and Origin row")
 	}

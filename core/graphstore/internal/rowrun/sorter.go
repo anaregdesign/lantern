@@ -303,6 +303,12 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 	return run, nil
 }
 
+// OpenAnonymousRunFile opens unlinked scratch storage using the same
+// directory and platform rules as a sort run. The caller owns its file lease.
+func OpenAnonymousRunFile(directory string) (*os.File, error) {
+	return openRowRunFile(directory, false)
+}
+
 func openUnlinkedRowRunFile(directory string, exact bool) (*os.File, error) {
 	// Filesystems without unnamed files use an unlinked file outside the
 	// sealed Tarp directory. The OS temp directory also supports stores

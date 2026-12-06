@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -459,5 +461,80 @@ func TestGetServerStatusWaitsForSearchOutsideGraphPublication(t *testing.T) {
 				t.Fatalf("status did not recapture a single Graph/Search cut: response=%v err=%v", got.response, got.err)
 			}
 		})
+	}
+}
+
+func TestGetServerStatusReturnsSearchWorkspaceWithoutPoisoningSelectedBase(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := openTarpTestRuntime(t, t.TempDir(), 16)
+	executor.WithSearchLimits(SearchLimits{Enabled: true})
+	put := func(key string, data []byte) {
+		t.Helper()
+		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: data}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("base", []byte("base"))
+	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = derived.Close() }()
+	var projected int
+	if _, err := rt.tarp.openDiskSearch(ctx, derived, tarpSearchStartup{
+		corpus: "docs", fingerprint: "status-workspace/v1",
+		analyzer: search.NewScriptAwareAnalyzer(), maxChangeBytes: searchJournalMaxBytes, maxChangeKeys: searchJournalMaxKeys,
+		project: func(key string, _ *pb.Vertex) search.Document {
+			projected++
+			return search.Text(key)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader := rt.tarp.diskSearch
+	base := reader.base.Load()
+	put("wide", make([]byte, 384<<10))
+	collect := func(limit uint64) (*pb.SearchIndexStats, int) {
+		t.Helper()
+		projected = 0
+		var highWater uint64
+		var finishes int
+		bounded := requestbudget.WithResponseWorkspace(ctx, nil, requestbudget.ResponseWorkspace{
+			Reserve: func(bytes uint64) error {
+				if bytes > limit {
+					return errors.New("test status workspace exhausted")
+				}
+				highWater = max(highWater, bytes)
+				return nil
+			},
+			Finish: func(retained uint64) error {
+				if retained != 0 || highWater == 0 {
+					t.Errorf("unexpected settlement: kept=%d quoted=%d", retained, highWater)
+				}
+				highWater = 0
+				finishes++
+				return nil
+			},
+		})
+		status, err := executor.GetServerStatus(bounded, &pb.GetServerStatusRequest{})
+		if err != nil || status.GetVertexCount() != 2 || finishes != 1 || highWater != 0 ||
+			reader.base.Load() != base || reader.badBase.Load() != nil || rt.GraphStore().StorageObservation().GraphReadViews != 0 {
+			t.Fatalf("status poisoned the selected base, leaked workspace or lost Graph counters: status=%v err=%v finishes=%d", status, err, finishes)
+		}
+		return status.GetSearch().GetIndexStats(), projected
+	}
+	stats, documents := collect(64 << 10)
+	if stats.GetHealth() != pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_INCOMPLETE || documents != 0 {
+		t.Fatalf("status read a wide postimage despite its workspace refusal: stats=%v projections=%d", stats, documents)
+	}
+	if metrics := rt.SearchIndexStats(ctx); metrics.Health != search.IndexHealthy || metrics.Documents != 2 {
+		t.Fatalf("metrics failed to sample the same cut with its own fixed workspace: %+v", metrics)
+	}
+	stats, documents = collect(3 << 20)
+	if stats.GetHealth() != pb.SearchIndexHealth_SEARCH_INDEX_HEALTH_HEALTHY || stats.GetDocuments() != 2 ||
+		stats.GetPhysicalDocuments() != 1 || documents != 1 {
+		t.Fatalf("retry changed the effective or stored cut: stats=%v projections=%d", stats, documents)
 	}
 }

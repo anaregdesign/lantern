@@ -351,7 +351,7 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 		Abort()
 		StoreRows(context.Context, *graphstore.Rows[string, string], *tarp.Snapshot, graphstore.Writer, uint64, StorageKeys[string]) error
 	}
-	for _, kind := range []string{"Add", "Delete"} {
+	for _, kind := range []string{"Add", "Delete", "ContributionDelete"} {
 		for _, phase := range []string{"admission", "publication"} {
 			t.Run(kind+"/"+phase, func(t *testing.T) {
 				ctx := t.Context()
@@ -383,6 +383,11 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 				if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 					t.Fatal(err)
 				}
+				if kind == "ContributionDelete" {
+					if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+						t.Fatal(err)
+					}
+				}
 				oldCut, err := db.Read()
 				if err != nil {
 					t.Fatal(err)
@@ -390,13 +395,38 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 				t.Cleanup(func() { _ = oldCut.Close() })
 				graph := NewGraphCacheWithStaging[string, string](time.Hour)
 				graph.applicationClock = func() time.Time { return now }
-				if err := graph.RestoreStorage(ctx, rows, oldCut); err != nil {
-					t.Fatal(err)
-				}
-				if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
-					t.Fatal(err)
+				if kind == "ContributionDelete" {
+					graph.RetainDanglingEdgeHistory()
+					if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+						t.Fatal(err)
+					}
+					if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, oldCut); err != nil {
+						t.Fatal(err)
+					}
+					if err := graph.CompleteStorageRecovery(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx),
+						graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+						t.Fatal(err)
+					}
+					if !graph.UsesSettledUnprojectedEdgeHeaders() {
+						t.Fatal("Contribution Delete requires the certified Edge cut")
+					}
+				} else {
+					if err := graph.RestoreStorage(ctx, rows, oldCut); err != nil {
+						t.Fatal(err)
+					}
+					if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+						t.Fatal(err)
+					}
 				}
 				orphan := graphstore.SourceID{ContribID: ContribID{1}}
+				contribution := EdgeContributionKey[string]{Tail: key.Tail, Head: key.Head, ContribID: ContribID{2}}
+				keys := StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true}
+				if kind == "ContributionDelete" {
+					keys = StorageKeys[string]{Contributions: []EdgeContributionKey[string]{contribution}}
+				}
 				writeOrphan := func() {
 					t.Helper()
 					if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
@@ -430,6 +460,17 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 						}
 						return tx, err
 					}
+					if kind == "ContributionDelete" {
+						tx, err := graph.TryPrepareStoredContributionDeleteOnAbsentEdges(ctx, keys.Contributions, stamp, now.Add(2*time.Hour), true)
+						if tx == nil {
+							return nil, err
+						}
+						if outcome := tx.Result()[0]; !outcome.Accepted || outcome.Existed {
+							t.Errorf("Contribution Delete result = %+v", outcome)
+						}
+						tx.Apply()
+						return tx, err
+					}
 					tx, err := graph.PrepareStoredEdgeDelete(ctx, []EdgeKey[string]{key}, stamp, now.Add(2*time.Hour), true)
 					if tx == nil {
 						return nil, err
@@ -456,7 +497,7 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 					}
 					writeOrphan()
 					if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
-						return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{Edges: []EdgeKey[string]{key}, SkipImplicitVertices: true})
+						return tx.StoreRows(ctx, rows, snap, w, gen, keys)
 					}); !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "orphan Source rows without an Edge") {
 						t.Fatalf("publication did not reject the orphan Source: %v", err)
 					}
@@ -473,7 +514,11 @@ func TestSettledEdgeWritesCheckAbsentBucketOnBothCuts(t *testing.T) {
 					if err == nil && (before.present || before.barrier != oldFloor.HLC || !before.tombstone.matchesFloor(oldFloor)) {
 						t.Fatalf("failed edit published a primary or floor: %+v", before)
 					}
-					return err
+					_, found, floorErr := rows.GetFloor(current.Snapshot, current.Generation, contributionDeleteFloor(contribution))
+					if found {
+						t.Fatal("failed write published a Contribution floor")
+					}
+					return errors.Join(err, floorErr)
 				}); err != nil {
 					t.Fatal(err)
 				}

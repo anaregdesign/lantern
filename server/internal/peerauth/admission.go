@@ -14,6 +14,7 @@ const MaxRPCLifetime = 30 * time.Second
 type Admission struct {
 	store     *Store
 	member    Member
+	applied   *appliedMember
 	expiresAt time.Time
 	startsAt  time.Time
 	budget    rpcBudget
@@ -22,11 +23,11 @@ type Admission struct {
 func (a *Admission) Member() Member       { return a.member }
 func (a *Admission) ExpiresAt() time.Time { return a.expiresAt }
 
-// SamePeer binds two admissions to the exact workload and membership store.
+// SamePeer binds two admissions to the same uninterrupted workload membership.
 // It grants no authority: callers must still Check both original lifetimes.
 func (a *Admission) SamePeer(other *Admission) bool {
 	return a != nil && other != nil && a.store != nil &&
-		a.store == other.store && a.member == other.member
+		a.store == other.store && a.member == other.member && a.applied == other.applied
 }
 
 func (s *Store) Admit(state *tls.ConnectionState, expectedOrigin string) (*Admission, error) {
@@ -43,8 +44,8 @@ func (s *Store) Admit(state *tls.ConnectionState, expectedOrigin string) (*Admis
 	if !valid || !s.liveLocked(now) {
 		return nil, ErrMembership
 	}
-	member, known := s.current.members[identity]
-	if !known || member.SPKI != sha256.Sum256(leaf.RawSubjectPublicKeyInfo) ||
+	member := s.current.member(identity)
+	if member == (Member{}) || member.SPKI != sha256.Sum256(leaf.RawSubjectPublicKeyInfo) ||
 		expectedOrigin != "" && expectedOrigin != member.Origin {
 		return nil, ErrMembership
 	}
@@ -72,7 +73,7 @@ func (s *Store) Admit(state *tls.ConnectionState, expectedOrigin string) (*Admis
 	if err != nil {
 		return nil, err
 	}
-	return &Admission{store: s, member: member, expiresAt: expiry, startsAt: chainStart, budget: budget}, nil
+	return &Admission{store: s, member: member, applied: s.appliedMemberLocked(member), expiresAt: expiry, startsAt: chainStart, budget: budget}, nil
 }
 
 // AdmissionDiagnostics contains only fixed local categories and the effective
@@ -127,7 +128,8 @@ func (a *Admission) CheckWithDiagnostics(ctx context.Context) (AdmissionDiagnost
 	if !s.liveLocked(now) {
 		return AdmissionDiagnostics{Reason: "membership_not_live"}, ErrMembership
 	}
-	if s.current.members[a.member.Identity] != a.member {
+	if s.current.member(a.member.Identity) != a.member ||
+		s.appliedMemberLocked(a.member) != a.applied {
 		return AdmissionDiagnostics{Reason: "member_changed"}, ErrMembership
 	}
 	return a.budget.remainingWithDiagnostics(s.sample, now, a.expiresAt)
@@ -153,7 +155,7 @@ func (a *Admission) deadline(ctx context.Context) (time.Time, error) {
 
 // Restrict to the earliest request capability, never mint a new response budget.
 func (a *Admission) restrict(prior *Admission) error {
-	if a == nil || prior == nil || a.store != prior.store || a.member != prior.member {
+	if !a.SamePeer(prior) {
 		return ErrMembership
 	}
 	budget, err := a.budget.intersect(prior.budget)
@@ -179,6 +181,14 @@ func WithAdmission(ctx context.Context, admission *Admission) context.Context {
 func AdmissionFromContext(ctx context.Context) (*Admission, bool) {
 	a, ok := ctx.Value(admissionContextKey{}).(*Admission)
 	return a, ok && a != nil
+}
+
+func (s *Store) appliedMemberLocked(member Member) *appliedMember {
+	// Control keeps its original fixed-profile binding and renewal contract.
+	if s.controlBinding != nil {
+		return nil
+	}
+	return s.current.members[member.Identity]
 }
 
 // Capture the outbound lifetime before membership/TLS/response setup. This is
@@ -220,5 +230,5 @@ func (s *Store) admitOrigin(origin string, started time.Time) (*Admission, error
 	if err != nil {
 		return nil, err
 	}
-	return &Admission{store: s, member: member, expiresAt: expiry, startsAt: start, budget: budget}, nil
+	return &Admission{store: s, member: member, applied: s.appliedMemberLocked(member), expiresAt: expiry, startsAt: start, budget: budget}, nil
 }

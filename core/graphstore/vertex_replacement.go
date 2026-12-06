@@ -323,22 +323,25 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 		keyBytes += len(encodedKey)
 		return true
 	}
-	next, stop := iter.Pull2(r.verifiedVertexRecords(ctx, active.snapshot, active.generation))
+	pairs := func(cut GenerationRows) iter.Seq2[vertexRecordPair[K], error] {
+		return r.vertexPairsInBounds(ctx, cut.snapshot, cut.generation, false, nil, verifiedVertexBounds(ctx, cut.snapshot, cut.generation), nil)
+	}
+	next, stop := iter.Pull2(pairs(active))
 	defer stop()
 	old, err, more := next()
 	if err != nil {
 		return nil, err
 	}
 	remove := func() (bool, error) {
-		before := old.entry.Vertex
-		if !cache.IsLiveAt(before.Expiration, at) || !reserve(old.encodedKey) {
+		before := old.header.Metadata
+		if !cache.IsLiveAt(before.Expiration, at) || !reserve(old.encodedKey()) {
 			return false, ctx.Err()
 		}
-		isolated, err := active.isolatedVertex(ctx, old.encodedKey)
+		isolated, err := active.isolatedVertex(ctx, old.encodedKey())
 		if err != nil || !isolated {
 			return false, err
 		}
-		floorKey := FloorKey[K]{Kind: VertexTombstone, Key: old.entry.Key}
+		floorKey := FloorKey[K]{Kind: VertexTombstone, Key: old.key}
 		tombstone, found, err := r.GetFloor(staged.snapshot, staged.generation, floorKey)
 		if err != nil {
 			return false, err
@@ -370,65 +373,75 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 				removalFloors[string(projectionKey)] = struct{}{}
 			}
 		}
+		if _, err := old.read(ctx, active.snapshot); err != nil {
+			return false, err
+		}
 		plan.removals = append(plan.removals, SnapshotVertexRemoval[K]{
-			Key: old.entry.Key, Expiration: before.Expiration, Clocked: before.HLC != (hlc.Timestamp{}), Tombstone: tombstone,
+			Key: old.key, Expiration: before.Expiration, Clocked: before.HLC != (hlc.Timestamp{}), Tombstone: tombstone,
 		})
 		old, err, more = next()
 		return err == nil, err
 	}
-	for replacement, err := range r.verifiedVertexRecords(ctx, staged.snapshot, staged.generation) {
+	for replacement, err := range pairs(staged) {
 		if err != nil {
 			return nil, err
 		}
-		after := replacement.entry.Vertex
+		after := replacement.header.Metadata
 		if !cache.IsLiveAt(after.Expiration, at) {
 			return nil, ctx.Err()
 		}
-		for more && bytes.Compare(old.encodedKey, replacement.encodedKey) < 0 {
+		for more && bytes.Compare(old.encodedKey(), replacement.encodedKey()) < 0 {
 			if ok, err := remove(); !ok {
 				return nil, err
 			}
 		}
-		if !more || !bytes.Equal(replacement.encodedKey, old.encodedKey) {
-			if !reserve(replacement.encodedKey) {
+		if !more || !bytes.Equal(replacement.encodedKey(), old.encodedKey()) {
+			if !reserve(replacement.encodedKey()) {
 				return nil, ctx.Err()
 			}
-			key, err := r.encodeKey(replacement.entry.Key)
+			key, err := r.encodeKey(replacement.key)
 			if err != nil {
 				return nil, err
 			}
-			if !bytes.Equal(rowcodec.AppendKeyString(nil, key), replacement.encodedKey) {
+			if !bytes.Equal(rowcodec.AppendKeyString(nil, key), replacement.encodedKey()) {
 				return nil, ErrInvalidRow
 			}
-			isolated, err := staged.isolatedVertex(ctx, replacement.encodedKey)
+			isolated, err := staged.isolatedVertex(ctx, replacement.encodedKey())
 			if err != nil || !isolated {
 				return nil, err
 			}
-			if _, err := r.decodeVertexValue(replacement.entry.Key, after.Expiration, after.Value); err != nil {
+			value, err := replacement.read(ctx, staged.snapshot)
+			if err != nil {
 				return nil, err
 			}
-			mixed.add(replacement.encodedKey)
+			if _, err := r.decodeVertexValue(replacement.key, after.Expiration, value.Value); err != nil {
+				return nil, err
+			}
+			mixed.add(replacement.encodedKey())
 			plan.insertions = append(plan.insertions, SnapshotVertexInsertion[K]{
-				Key: replacement.entry.Key, Expiration: after.Expiration, Clocked: after.HLC != (hlc.Timestamp{}),
+				Key: replacement.key, Expiration: after.Expiration, Clocked: after.HLC != (hlc.Timestamp{}),
 			})
 			continue
 		}
-		before := old.entry.Vertex
+		before := old.header.Metadata
 		if !cache.IsLiveAt(before.Expiration, at) || (before.HLC == (hlc.Timestamp{})) != (after.HLC == (hlc.Timestamp{})) {
 			return nil, ctx.Err()
 		}
 		expirationChanged := !before.Expiration.Equal(after.Expiration)
 		if expirationChanged {
-			if !reserve(replacement.encodedKey) {
+			if !reserve(replacement.encodedKey()) {
 				return nil, ctx.Err()
 			}
 			plan.expirations = append(plan.expirations, cache.ColdExpirationChange[K]{
-				Key: replacement.entry.Key, Before: before.Expiration, After: after.Expiration,
+				Key: replacement.key, Before: before.Expiration, After: after.Expiration,
 			})
 		}
-		valueChanged := !bytes.Equal(before.Value, after.Value)
+		value, valueChanged, err := compareVertexPairAttachments(ctx, staged.snapshot, old, replacement)
+		if err != nil {
+			return nil, err
+		}
 		if expirationChanged || valueChanged || before.HLC != after.HLC {
-			mixed.add(replacement.encodedKey)
+			mixed.add(replacement.encodedKey())
 			if before.Expiration.IsZero() && after.Expiration.IsZero() {
 				comparison.replacedPermanent = true
 			} else {
@@ -436,7 +449,7 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 			}
 		}
 		if expirationChanged || valueChanged {
-			if _, err := r.decodeVertexValue(replacement.entry.Key, after.Expiration, after.Value); err != nil {
+			if _, err := r.decodeVertexValue(replacement.key, after.Expiration, value); err != nil {
 				return nil, err
 			}
 		}
@@ -458,6 +471,20 @@ func (r *Rows[K, V]) planGraphVertexReplacement(
 	}
 	comparison.removalFloors = removalFloors
 	return &comparison, nil
+}
+
+// Only the selected bytes survive the exact comparison, not the predecessor
+// alongside them during application decoding or the next ordered step.
+func compareVertexPairAttachments[K comparable](ctx context.Context, snap *tarp.Snapshot, before, after vertexRecordPair[K]) ([]byte, bool, error) {
+	previous, err := before.read(ctx, snap)
+	if err != nil {
+		return nil, false, err
+	}
+	selected, err := after.read(ctx, snap)
+	if err != nil {
+		return nil, false, err
+	}
+	return selected.Value, !bytes.Equal(previous.Value, selected.Value), nil
 }
 
 // Check physical adjacency in both directions, including dangling and empty
@@ -482,7 +509,7 @@ func (v GenerationRows) isolatedVertex(ctx context.Context, encodedKey []byte) (
 func (v GenerationRows) nonVertexGraphRecords(ctx context.Context, removalFloors map[string]struct{}) iter.Seq2[tarp.Entry, error] {
 	return v.snapshotGraphRecords(ctx, func(yield func(tarp.Entry, error) bool) {
 		for _, bounds := range v.nonVertexGraphBounds() {
-			for row, err := range v.logicalGraphRange(ctx, bounds) {
+			for row, err := range v.logicalGraphRange(ctx, bounds, false) {
 				if err == nil && len(removalFloors) != 0 {
 					if _, matched := removalFloors[string(row.Key)]; matched {
 						continue

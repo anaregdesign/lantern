@@ -133,5 +133,5 @@ func controlSnapshot(m ControlManifest, raw []byte) *membershipSnapshot {
 	for i, v := range m.Profile.Voters {
 		members[i] = v.Workload
 	}
-	return snapshot(Manifest{Version: m.Version, IssuedAt: m.IssuedAt, ExpiresAt: m.ExpiresAt, Members: members}, raw)
+	return snapshot(Manifest{Version: m.Version, IssuedAt: m.IssuedAt, ExpiresAt: m.ExpiresAt, Members: members}, raw, nil)
 }

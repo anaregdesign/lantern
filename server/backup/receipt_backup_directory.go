@@ -30,12 +30,14 @@ type receiptBackupFS struct {
 	syncDir      func(string) error
 	syncPointDir func(string) error
 	removePoint  func(string) error
+	removeStage  func(string) error
 }
 
 func newReceiptBackupFS() receiptBackupFS {
 	return receiptBackupFS{
 		mkdir: os.Mkdir, openDir: func(path string) (receiptBackupReadDir, error) { return os.Open(path) },
 		lstat: os.Lstat, syncDir: syncReceiptBackupDirectory, syncPointDir: privatefile.SyncDirectory, removePoint: os.RemoveAll,
+		removeStage: os.RemoveAll,
 	}
 }
 

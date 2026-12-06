@@ -288,7 +288,11 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 }
 
 func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], prefix string, limit uint32, ts hlc.Timestamp, expiration time.Time, overPending, exactIncidence bool) (int, error) {
-	publication := stagedPublication{service: s}
+	publication := stagedPublication{
+		service: s,
+		rollbackFreshVertex: !s.runtime.ReceiptsEnabled() &&
+			(!overPending || s.hasCertifiedGraphOnlyVertexOwner(graph)),
+	}
 	defer publication.leave()
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {
@@ -323,8 +327,10 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 	if publication.originHeld {
 		err = publication.publishLocalGraph(ctx, effect, ts, stage)
 	} else {
-		publication.requireExactVertexRepair = true
-		effect.vertexAbsence = stage.StoredAbsence()
+		if !publication.rollbackFreshVertex {
+			publication.requireExactVertexRepair = true
+			effect.vertexAbsence = stage.StoredAbsence()
+		}
 		err = s.publishStagedLocalVertexWALLocked(ctx, effect, overPending, &publication)
 	}
 	if err != nil {
@@ -666,7 +672,7 @@ func (s *Executor) commitStoredEdgePrefixReset(ctx context.Context, graph *graph
 	if err != nil {
 		return 0, err
 	}
-	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts)
+	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true)
 	if err != nil {
 		if len(retained) != 0 {
 			effect.ownedReset = retained

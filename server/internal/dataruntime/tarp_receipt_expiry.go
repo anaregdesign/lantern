@@ -25,7 +25,7 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 	if ms < 0 || ms > math.MaxInt64/int64(time.Millisecond) {
 		return mutationreceipt.ErrInvalidClock
 	}
-	return r.db.UpdateServiceRows(context.Background(), func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+	err := r.db.UpdateServiceRows(context.Background(), func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 		cut, err := readTarpReceiptCut(snap, gen)
 		if err != nil {
 			return err
@@ -39,6 +39,25 @@ func (r *tarpRelay) advanceReceiptClock(ms int64) error {
 		}
 		return nil
 	})
+	return r.receiptClockWriteError(err)
+}
+
+func (r *tarpRelay) receiptClockWriteError(err error) error {
+	op, ok := err.(*tarp.OpError)
+	if !ok || op.Operation != "apply" || op.Outcome != tarp.NotApplied || !errors.Is(err, tarp.ErrNoSpace) ||
+		errors.Is(err, tarp.ErrUnhealthy) || errors.Is(err, tarp.ErrCommitUncertain) || errors.Is(err, tarp.ErrCorrupt) {
+		return err
+	}
+	// A Tarp failure can leave the engine unhealthy even when this Apply was
+	// not selected. A new pin checks both the engine and GraphStore fences.
+	view, healthErr := r.db.Read()
+	if healthErr == nil {
+		healthErr = view.Close()
+	}
+	if healthErr != nil {
+		return errors.Join(err, healthErr)
+	}
+	return errors.Join(mutationreceipt.ErrHighWaterRetryable, err)
 }
 
 // receiptPhysicalLimit caps the count and logical bytes of retained physical

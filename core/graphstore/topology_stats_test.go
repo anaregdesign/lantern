@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -9,6 +10,139 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestVerifyTopologyAdmitsControlWidths(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const gen = 1
+	edge := EdgeKey[string]{Tail: "a", Head: "b"}
+	_, incoming, err := rows.edgeKeys(gen, edge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := func(family byte) []byte {
+		t.Helper()
+		key, err := rowcodec.FamilyPrefix(gen, family)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	incomingMarker := prefix(rowcodec.IncomingEdgeFamily)
+	orderMarker := prefix(rowcodec.SourceOrderFamily)
+	totals := prefix(rowcodec.TopologyFamily)
+	tailDegree, err := topology.Key(gen, edge.Tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headDegree, err := topology.Key(gen, edge.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch tarp.WriteBatch
+	if err := rows.PutEdge(&batch, gen, edge, Edge{}); err != nil {
+		t.Fatal(err)
+	}
+	batch.Put(incomingMarker, nil)
+	batch.Put(orderMarker, nil)
+	batch.Put(totals, topology.EncodeCounts(1, 1))
+	batch.Put(tailDegree, topology.EncodeCounts(0, 1))
+	batch.Put(headDegree, topology.EncodeCounts(1, 0))
+	if err := db.Apply(&batch); err != nil {
+		t.Fatal(err)
+	}
+	pin := func(t *testing.T) GenerationRows {
+		t.Helper()
+		snap, err := db.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = snap.Close() })
+		return GenerationRows{&generationCut{snapshot: snap, generation: gen}}
+	}
+	verify := func(cut GenerationRows) error {
+		_, err := cut.VerifyTopology(ctx)
+		return err
+	}
+	checkHealthy := func(t *testing.T, cut GenerationRows) {
+		t.Helper()
+		if got, err := cut.VerifyTopology(ctx); err != nil || got != (TopologyStats{NonemptyTails: 1, Edges: 1}) {
+			t.Fatalf("retained topology = %+v, %v", got, err)
+		}
+		if ready, err := cut.hasSourceOrder(); err != nil || !ready {
+			t.Fatalf("retained Source order = %t, %v", ready, err)
+		}
+	}
+	old := pin(t)
+	checkHealthy(t, old)
+	pointReads := func() uint64 {
+		s := db.Stats().ValueCache
+		return s.Hits + s.Misses
+	}
+	for _, tc := range []struct {
+		name, widthError string
+		key, valid       []byte
+		check            func(GenerationRows) error
+		beforeWidth      uint64
+	}{
+		{"incoming marker", "", incomingMarker, nil, func(cut GenerationRows) error {
+			_, err := rows.HasIncomingEdgeIndex(cut.snapshot, gen)
+			return err
+		}, 0},
+		{"Source order marker", "", orderMarker, nil, func(cut GenerationRows) error {
+			_, err := cut.hasSourceOrder()
+			return err
+		}, 0},
+		{"incoming pair", "", incoming, nil, func(cut GenerationRows) error {
+			return rows.CheckIncomingEdge(cut.snapshot, gen, edge)
+		}, 0},
+		{"certified incoming pair", "", incoming, nil, verify, 1},
+		{"topology totals", "", totals, topology.EncodeCounts(1, 1), func(cut GenerationRows) error {
+			_, _, err := rows.GetTopologyStats(cut.snapshot, gen)
+			return err
+		}, 0},
+		{"point degree", "", tailDegree, topology.EncodeCounts(0, 1), func(cut GenerationRows) error {
+			_, err := rows.GetTopologyDegree(cut.snapshot, gen, edge.Tail)
+			return err
+		}, 0},
+		{"certified degree", "invalid topology degree size", tailDegree, topology.EncodeCounts(0, 1), verify, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.Put(tc.key, make([]byte, 64<<10)); err != nil {
+				t.Fatal(err)
+			}
+			cut := pin(t)
+			before := pointReads()
+			err := tc.check(cut)
+			if reads := pointReads() - before; !errors.Is(err, ErrInvalidRow) || reads != tc.beforeWidth ||
+				tc.widthError != "" && !strings.Contains(err.Error(), tc.widthError) {
+				t.Errorf("wrong width returned %v after %d DATA lookups, want %q after %d", err, reads, tc.widthError, tc.beforeWidth)
+			}
+			checkHealthy(t, old)
+			if err := db.Put(tc.key, tc.valid); err != nil {
+				t.Fatal(err)
+			}
+			checkHealthy(t, pin(t))
+		})
+	}
+
+	t.Run("same-width incorrect degree", func(t *testing.T) {
+		if err := db.Put(tailDegree, topology.EncodeCounts(0, 2)); err != nil {
+			t.Fatal(err)
+		}
+		if err := verify(pin(t)); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("width-valid but inconsistent degree = %v", err)
+		}
+	})
+}
 
 func TestTopologyStatsCoCommitFinalBucketTransitions(t *testing.T) {
 	ctx := t.Context()

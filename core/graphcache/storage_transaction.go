@@ -16,8 +16,19 @@ func (tx *VertexPutTransaction[S, T]) StoreRows(ctx context.Context, rows *graph
 		return errStorageStageClosed
 	}
 	if tx.peer != nil {
-		if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || tx.peer.plan.stage != nil && !tx.stage.applied {
+		if len(keys.Edges) != 0 || len(keys.Contributions) != 0 || len(tx.peer.accepted) != 0 && !tx.stage.applied {
 			return ErrStoredVertexWriterPreimage
+		}
+		if absence := tx.peer.absence; absence != nil {
+			if !absence.matchesScope(keys) {
+				return ErrStoredVertexWriterPreimage
+			}
+			return absence.storage.withBorrowedRows(snapshot, generation, func(view *graphstore.ReadView) error {
+				if err := tx.stage.cache.checkStoredPeerBarrierIsolation(ctx, view, keys.Vertices[0]); err != nil {
+					return errors.Join(ErrStoredVertexWriterPreimage, err)
+				}
+				return absence.storeExactAbsenceRowsLocked(ctx, view, rows, batch)
+			})
 		}
 		// The Original includes every request slot. The row writer owns only
 		// the keys accepted by this exact prepared decision.
@@ -244,6 +255,10 @@ func (s *stagedEdgeAdd[S, T]) storageFloorReads(keys StorageKeys[S]) (StorageKey
 // after the rows commit and before Commit releases the stage locks.
 func (tx *VertexPutTransaction[S, T]) StorageVerticesPublished(keys StorageKeys[S]) {
 	if tx != nil && !tx.closed {
+		if tx.peer != nil && tx.peer.absence != nil && tx.peer.absence.matchesScope(keys) {
+			tx.peer.absence.acknowledgeSelectedAbsenceLocked()
+			return
+		}
 		tx.stage.storageVerticesPublished(keys)
 	}
 }

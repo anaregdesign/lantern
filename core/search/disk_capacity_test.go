@@ -2,6 +2,7 @@ package search
 
 import (
 	"errors"
+	"iter"
 	"strings"
 	"testing"
 	"time"
@@ -157,5 +158,66 @@ func TestPinnedDiskAdmissionKeepsItsCutAcrossDerivedAdvance(t *testing.T) {
 	}
 	if err := idx.ValidateAdmission(ctx, source.Watermark, nil, diskTestDocuments(proposed), Budget{}); !errors.Is(err, ErrIndexIncomplete) {
 		t.Fatalf("superseded handle recertified without a pin: %v", err)
+	}
+}
+
+func TestPinnedDiskAdmissionWorkspaceJoinsAndReleasesBothSources(t *testing.T) {
+	ctx := t.Context()
+	source := diskTestSource()
+	analyzer := NewScriptAwareAnalyzer()
+	opts := []IndexOption{WithPositions(), WithAnalysisLimits(SearchAnalysisLimits{MaxLiveTerms: 20})}
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	now := source.Watermark.Add(time.Second)
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments([]DiskDocument{
+		{Key: "expiry", Document: Text("expiring"), Expiration: now},
+	}), analyzer, opts...); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := idx.PinAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+
+	const retained, leftBytes, rightBytes = 32 << 10, 64 << 10, 96 << 10
+	var left, right, overlapped, leftReleased, phaseAfterInput bool
+	documents := func(key string, quote uint64, live *bool) DiskDocumentSource {
+		return DiskDocumentSource{
+			MaxWorkspaceBytes: quote,
+			Read: func(reserve func(uint64) error) iter.Seq2[DiskDocument, error] {
+				return func(yield func(DiskDocument, error) bool) {
+					if err := reserve(quote); err != nil {
+						yield(DiskDocument{}, err)
+						return
+					}
+					*live = true
+					defer func() { *live = false }()
+					yield(DiskDocument{Key: key, Document: Text("alpha beta")}, nil)
+				}
+			},
+		}
+	}
+	err = pin.ValidateWithWorkspace(ctx, now, documents("a", leftBytes, &left), documents("z", rightBytes, &right), Budget{}, retained, func(bytes uint64) error {
+		switch {
+		case left && !right && bytes == retained+leftBytes+rightBytes:
+			overlapped = true // right has been quoted, but not materialized
+		case !left && right && bytes < retained+leftBytes+rightBytes:
+			leftReleased = bytes >= retained+rightBytes
+		case !left && !right && bytes < retained+leftBytes:
+			phaseAfterInput = bytes >= retained
+		}
+		return nil
+	})
+	if err != nil || left || right || !overlapped || !leftReleased || !phaseAfterInput {
+		t.Fatalf("capacity workspace did not follow both stream lifetimes and retain the proposal through expiry: overlap=%t release=%t/%t live=%t/%t err=%v",
+			overlapped, leftReleased, phaseAfterInput, left, right, err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"iter"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -13,9 +14,25 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/tarp"
+)
+
+const (
+	searchCensusShellBytes = 512
+	searchCensusEntryBytes = 128
+
+	// One ordered row can overlap the previous logical key, encoded-key
+	// work, the raw attachment read/copy and the retained projected Vertex.
+	// Use independent width bounds so even an invalid header cannot grow the
+	// source partition before its attachment is checked.
+	searchGraphRowWorkspace = 2*vertexPositionBytes +
+		(1+vertexFetchFactor+2+vertexRetainedFactor)*tarpstorage.GraphMaxRecordBytes
+	searchGraphChangeWorkspace = searchGraphRowWorkspace + searchCensusShellBytes +
+		searchCensusEntryBytes*searchJournalMaxKeys + searchJournalMaxBytes
 )
 
 // tarpDiskSearchInput is tied to a pinned graph read. Building or opening a
@@ -73,12 +90,71 @@ func (in tarpDiskSearchInput) documents(ctx context.Context) iter.Seq2[search.Di
 	}
 }
 
-func (in tarpDiskSearchInput) buildDocuments(ctx context.Context) iter.Seq2[search.DiskDocument, error] {
-	return func(yield func(search.DiskDocument, error) bool) {
-		// Close after the source iterator unwinds. The remaining build work
-		// reads only the derived records and the copied source witness.
-		defer func() { _ = in.view.Close() }()
-		in.documents(ctx)(yield)
+func (in tarpDiskSearchInput) requireEmpty(ctx context.Context) error {
+	var result error
+	// Only the first verified input can be live here. Unlike buildDocuments,
+	// this probe leaves the Graph view open for the empty build.
+	in.admittedBuildDocuments(ctx, func(required uint64) error {
+		if required > searchGraphRowWorkspace {
+			return search.ErrPreparationScratch
+		}
+		return nil
+	}, func(_ search.DiskDocument, err error) bool {
+		result = err
+		if err == nil {
+			result = search.ErrIndexIncomplete
+		}
+		return false
+	})
+	return result
+}
+
+func (in tarpDiskSearchInput) buildDocuments(ctx context.Context) search.DiskDocumentSource {
+	return search.DiskDocumentSource{
+		MaxWorkspaceBytes: searchGraphRowWorkspace,
+		Read: func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
+			return func(yield func(search.DiskDocument, error) bool) {
+				// The remaining build work needs only the derived rows and source witness.
+				defer func() { _ = in.view.Close() }()
+				if reserve == nil {
+					in.documents(ctx)(yield)
+					return
+				}
+				in.admittedBuildDocuments(ctx, reserve, yield)
+			}
+		},
+	}
+}
+
+func (in tarpDiskSearchInput) admittedBuildDocuments(ctx context.Context, reserve func(uint64) error, yield func(search.DiskDocument, error) bool) {
+	var previousKey uint64
+	var previousWidth, width int
+	admitKey := func(encoded int) error {
+		width = max(width, encoded)
+		// The pulled header can still hold its previous key while the
+		// attachment iterator reconstructs the next one.
+		return reserve(previousKey + vertexRangeKeyWork(max(previousWidth, width)))
+	}
+	charge := func(_ string, header graphstore.VertexHeader, encoded int) error {
+		if header.PayloadBytes > tarpstorage.GraphMaxRecordBytes {
+			return graphstore.ErrInvalidRow
+		}
+		width = encoded
+		return reserve(previousKey + vertexRangeKeyWork(width) + 2*header.PayloadBytes)
+	}
+	for row, err := range in.rows.VerifiedVertexBytesWithReadCharge(ctx, in.snapshot, in.generation, admitKey, charge) {
+		if err != nil {
+			yield(search.DiskDocument{}, err)
+			return
+		}
+		liveKeys := previousKey + vertexRangeKeyWork(width)
+		doc, _, err := in.decodeDocument(row.Key, row.Vertex, liveKeys, reserve)
+		if !yield(doc, err) || err != nil {
+			return
+		}
+		// The builder keeps the previous logical key to check stream order.
+		previousKey = uint64(len(row.Key))
+		previousWidth, width = width, 0
 	}
 }
 
@@ -90,7 +166,7 @@ func (in tarpDiskSearchInput) build(ctx context.Context, db *tarp.DB, base uint6
 	}
 	// A build can fail before it starts reading documents.
 	defer func() { _ = in.view.Close() }()
-	return search.BuildDiskBase(ctx, db, base, in.source, in.buildDocuments(ctx), analyzer, opts...)
+	return search.BuildDiskBaseWithWorkspace(ctx, db, base, in.source, in.buildDocuments(ctx), analyzer, nil, opts...)
 }
 
 func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.Vertex]) search.DiskDocument {
@@ -99,17 +175,78 @@ func (in tarpDiskSearchInput) document(key string, vertex graphstore.Vertex[*pb.
 	return search.DiskDocument{Key: key, Version: version, Expiration: vertex.Expiration, Document: in.projection(key, vertex.Value)}
 }
 
+// Price the owned decoded fields and the fixed projection descriptor before
+// decoding. The verified raw row still overlaps them. The storage decoder's
+// transient workspace is separate; its wire contract is not the RPC decoder's.
+func (in tarpDiskSearchInput) decodeDocument(key string, row graphstore.Vertex[[]byte], liveKeys uint64, reserve func(uint64) error) (search.DiskDocument, uint64, error) {
+	owned := searchVertexWorkspace(len(row.Value))
+	if err := reserve(liveKeys + uint64(cap(row.Value)) + owned); err != nil {
+		return search.DiskDocument{}, 0, err
+	}
+	vertex, err := in.rows.DecodeVertexBytes(key, row)
+	if err != nil {
+		return search.DiskDocument{}, 0, err
+	}
+	return in.document(key, vertex), owned, nil
+}
+
+func searchVertexWorkspace(payloadBytes int) uint64 {
+	return vertexPositionBytes + vertexRetainedFactor*uint64(payloadBytes)
+}
+
+func (in tarpDiskSearchInput) changeDocuments(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int) search.DiskDocumentSource {
+	return search.DiskDocumentSource{
+		MaxWorkspaceBytes: searchGraphChangeWorkspace,
+		Read: func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
+			return in.changesWithWorkspace(ctx, base, maxBytes, maxKeys, reserve)
+		},
+	}
+}
+
 // changes resolves final postimages from the pinned Graph state only after
 // the retained accepted suffix is verified. Repeated changes use one key.
 func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int) iter.Seq2[search.DiskDocument, error] {
+	return in.changesWithWorkspace(ctx, base, maxBytes, maxKeys, nil)
+}
+
+func (in tarpDiskSearchInput) changesWithWorkspace(ctx context.Context, base search.DiskSource, maxBytes, maxKeys int, reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
 	return func(yield func(search.DiskDocument, error) bool) {
 		if base.Store != in.source.Store || base.Corpus != in.source.Corpus || base.Fingerprint != in.source.Fingerprint || base.Epoch != in.source.Epoch {
 			yield(search.DiskDocument{}, search.ErrIndexIncomplete)
 			return
 		}
-		seen := make(map[string]struct{})
-		err := visitTarpSearchChanges(ctx, in.snapshot, in.generation, in.changeCut, base.Sequence, base.Digest, maxBytes, maxKeys, func(_ uint64, key string) error {
-			seen[key] = struct{}{}
+		var seen map[string]struct{}
+		var retained uint64
+		var refusal error
+		if reserve != nil {
+			defer func() { _ = reserve(0) }()
+		}
+		err := visitTarpSearchChangeKeys(ctx, in.snapshot, in.generation, in.changeCut, base.Sequence, base.Digest, maxBytes, maxKeys, func(_ uint64, key []byte) error {
+			if refusal != nil {
+				return nil
+			}
+			if _, known := seen[string(key)]; known {
+				return nil
+			}
+			if reserve != nil {
+				// The map owns the decoded string, and the sorted vector
+				// later borrows its backing with one slot per unique key.
+				next := retained + searchCensusEntryBytes + uint64(len(key))
+				if seen == nil {
+					next += searchCensusShellBytes
+				}
+				refusal = reserve(next)
+				if refusal != nil {
+					// Continue bounded suffix verification. A refused
+					// borrower cannot mask a broken committed proof.
+					return nil
+				}
+				retained = next
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
+			seen[string(key)] = struct{}{}
 			return nil
 		})
 		if err != nil {
@@ -120,30 +257,83 @@ func (in tarpDiskSearchInput) changes(ctx context.Context, base search.DiskSourc
 			}
 			return
 		}
+		if refusal != nil {
+			yield(search.DiskDocument{}, refusal)
+			return
+		}
 		keys := make([]string, 0, len(seen))
 		for key := range seen {
 			keys = append(keys, key)
 		}
 		slices.Sort(keys)
+		var reserveRow func(uint64) error
+		if reserve != nil {
+			reserveRow = func(bytes uint64) error { return reserve(retained + bytes) }
+		}
 		for _, key := range keys {
 			if err := ctx.Err(); err != nil {
 				yield(search.DiskDocument{}, err)
 				return
 			}
-			vertex, ok, err := in.rows.GetVertex(in.snapshot, in.generation, key)
+			doc, err := in.changedDocument(ctx, key, reserveRow)
 			if err != nil {
-				yield(search.DiskDocument{}, errors.Join(search.ErrIndexIncomplete, err))
+				yield(search.DiskDocument{}, err)
 				return
-			}
-			doc := search.DiskDocument{Key: key}
-			if ok {
-				doc = in.document(key, vertex)
 			}
 			if !yield(doc, nil) {
 				return
 			}
 		}
 	}
+}
+
+func (in tarpDiskSearchInput) changedDocument(ctx context.Context, key string, reserve func(uint64) error) (search.DiskDocument, error) {
+	deleted := search.DiskDocument{Key: key}
+	if reserve == nil {
+		vertex, ok, err := in.rows.GetVertex(in.snapshot, in.generation, key)
+		if err != nil {
+			return search.DiskDocument{}, errors.Join(search.ErrIndexIncomplete, err)
+		}
+		if !ok {
+			return deleted, nil
+		}
+		return in.document(key, vertex), nil
+	}
+	// Ordered strings may escape each NUL into two bytes. The fixed shell
+	// covers tuple framing and the fixed-width metadata probe.
+	keyWork := vertexRangeKeyWork(2 * len(key))
+	if err := reserve(keyWork); err != nil {
+		return search.DiskDocument{}, err
+	}
+	var refusal error
+	row, found, err := in.rows.GetVertexBytesWithReadCharge(ctx, in.snapshot, in.generation, key, func(bytes int) error {
+		if bytes > tarpstorage.GraphMaxRecordBytes {
+			return graphstore.ErrInvalidRow
+		}
+		refusal = reserve(keyWork + 2*uint64(bytes))
+		return refusal
+	})
+	if err != nil {
+		if refusal != nil && errors.Is(err, refusal) {
+			return search.DiskDocument{}, refusal
+		}
+		if ctx.Err() != nil {
+			return search.DiskDocument{}, ctx.Err()
+		}
+		return search.DiskDocument{}, errors.Join(search.ErrIndexIncomplete, err)
+	}
+	if !found {
+		return deleted, reserve(0)
+	}
+	doc, owned, err := in.decodeDocument(key, row, 0, reserve)
+	if errors.Is(err, graphstore.ErrInvalidRow) {
+		err = errors.Join(search.ErrIndexIncomplete, err)
+	}
+	if err != nil {
+		return search.DiskDocument{}, err
+	}
+	// Only the projected Vertex and version survive into the consumer.
+	return doc, reserve(owned)
 }
 
 type tarpDiskSearchReader struct {
@@ -231,16 +421,52 @@ func (pinned *pinnedTarpDiskSearch) close() {
 
 // finish uses the admitted scope and captured time for ranking and detaching
 // full Vertices. It consumes the pin.
-func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) query.CaptureResult[*pb.SearchHit] {
+func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec) (result query.CaptureResult[*pb.SearchHit]) {
 	defer pinned.close()
-	var result query.CaptureResult[*pb.SearchHit]
 	reader, index, input := pinned.reader, pinned.index, pinned.input
 	now := input.source.Watermark
 	scope := graphcache.AdmittedQueryView(ctx)
 	budget := spec.Budget
 	budget.MaxQueryBytes = int64(spec.MaxQueryBytes)
-	ranked, stats, err := index.SearchPrefixAtWithChanges(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
-		spec.Options, spec.Phrase, budget, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
+	var reserveWorkspace, reserveCheckpoint func(uint64) error
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	var usedWorkspace bool
+	var checkpointBytes, searchBytes uint64
+	defer func() {
+		if usedWorkspace && result.Settle == nil {
+			if result.BackendError != nil {
+				result.Hits = nil
+			}
+			if finishErr := workspace.Finish(0); result.BackendError == nil {
+				result.BackendError = finishErr
+			}
+		}
+	}()
+	if workspace.Reserve != nil && workspace.Finish != nil {
+		reserveCheckpoint = func(bytes uint64) error {
+			if bytes == 0 {
+				checkpointBytes = 0
+				return nil
+			}
+			usedWorkspace = true
+			if err := workspace.Reserve(searchBytes + min(bytes, math.MaxUint64-searchBytes)); err != nil {
+				return err
+			}
+			checkpointBytes = bytes
+			return nil
+		}
+		reserveWorkspace = func(bytes uint64) error {
+			usedWorkspace = true
+			if err := workspace.Reserve(checkpointBytes + min(bytes, math.MaxUint64-checkpointBytes)); err != nil {
+				return err
+			}
+			searchBytes = bytes
+			return nil
+		}
+	}
+	changes := input.changesWithWorkspace(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys, reserveCheckpoint)
+	ranked, stats, err := index.SearchPrefixAtWithWorkspace(ctx, spec.Query, spec.Prefix, spec.Limit, scope.Vertex,
+		spec.Options, spec.Phrase, budget, now, changes, reserveWorkspace)
 	var analysisLimit *search.AnalysisLimitError
 	if reader.noteDerivedFault(index, err) || errors.As(err, &analysisLimit) {
 		err = errors.Join(search.ErrIndexIncomplete, err)
@@ -249,7 +475,20 @@ func (pinned *pinnedTarpDiskSearch) finish(ctx context.Context, spec query.Spec)
 	if err != nil {
 		return result
 	}
-	result.BackendError = pinned.projectRanks(ctx, spec, ranked, &result)
+	if len(ranked) == 0 && reserveWorkspace != nil {
+		result.Hits = []*pb.SearchHit{}
+		return result
+	}
+	pageBytes, err := pinned.projectRanks(ctx, spec, ranked, reserveWorkspace, &result)
+	result.BackendError = err
+	if err == nil && usedWorkspace {
+		result.Settle = func(keepPage bool) error {
+			if !keepPage {
+				return workspace.Finish(0)
+			}
+			return workspace.Finish(pageBytes)
+		}
+	}
 	return result
 }
 
@@ -323,7 +562,18 @@ func (reader *tarpDiskSearchReader) tryIndexStats(ctx context.Context, graph *gr
 	if err != nil {
 		return incomplete, nil
 	}
-	stats, err := index.InspectAtWithChanges(ctx, now, input.changes(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys))
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	var reserve func(uint64) error
+	if workspace.Reserve != nil && workspace.Finish != nil {
+		reserve = workspace.Reserve
+	}
+	stats, err := index.InspectAtWithWorkspace(ctx, now, input.changeDocuments(ctx, index.Source(), reader.maxChangeBytes, reader.maxChangeKeys), reserve)
+	if reserve != nil {
+		// The returned counters have fixed shape and borrow none of this work.
+		if finishErr := workspace.Finish(0); err == nil {
+			err = finishErr
+		}
+	}
 	if err != nil {
 		reader.noteDerivedFault(index, err)
 		return incomplete, nil
@@ -391,13 +641,16 @@ func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphsto
 		}
 		ref := tarpSearchBaseRef{ID: id, Source: input.source}
 		lineage := view.Lineage()
-		changes := input.changes(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys)
-		current, err := index.AdvanceDiskBase(ctx, input.source, func(emit func(search.DiskDocument, error) bool) {
-			// Derived preparation and the Graph selector consume the
-			// materialized changes and the source witness, not this view.
-			defer func() { _ = view.Close() }()
-			changes(emit)
-		}, budget)
+		changes := input.changeDocuments(ctx, previous, reader.maxChangeBytes, reader.maxChangeKeys)
+		read := changes.Read
+		changes.Read = func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
+			return func(emit func(search.DiskDocument, error) bool) {
+				// The rewrite and selector need only the resulting overlay and source witness.
+				defer func() { _ = view.Close() }()
+				read(reserve)(emit)
+			}
+		}
+		current, err := index.AdvanceDiskBaseWithWorkspace(ctx, input.source, changes, budget)
 		if err != nil {
 			return err
 		}

@@ -238,7 +238,7 @@ func (o *EdgeFloorReplayOverlay[K, V]) scratchFloor(ctx context.Context, view *R
 	if err != nil {
 		return Floor{}, err
 	}
-	row, err := view.Snapshot.GetContext(ctx, key)
+	row, err := view.Snapshot.GetContextWithAdmission(ctx, key, checkReplayFloorWidth)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return selected, nil
 	}
@@ -333,7 +333,7 @@ func (o *EdgeFloorReplayOverlay[K, V]) putFloor(ctx context.Context, snap *tarp.
 	}
 	if kind == EdgeTombstone {
 		index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
-		previous, err := snap.GetContext(ctx, key)
+		previous, err := snap.GetContextWithAdmission(ctx, key, checkReplayFloorWidth)
 		if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 			return err
 		}

@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
@@ -70,6 +71,53 @@ func TestVerifiedPeerTransportRequiresOwnedClientAndMembership(t *testing.T) {
 	}
 }
 
+func TestVerifiedPeerStatusCallersUseOwnedClientAndScope(t *testing.T) {
+	own := hlc.NodeID{0x45}
+	peer := &installerTestPeer{
+		requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:     hlc.NodeID{0x46},
+		originSeq:      1,
+	}
+	server, transport := startTailMetadataPeer(t, peer)
+	workerClient := &http.Client{Transport: snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("signed status used the worker's stream client: %s", req.URL.Path)
+		return nil, errors.New("unexpected worker HTTP request")
+	})}
+	pump := NewPump(Config{NodeID: own, PeerTransport: transport, NamespaceFormat: keyspace.Version}, nil, nil)
+	anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version}, fixedLocalState{}, nil, nil)
+	pump.cfg.HTTPClient, anti.cfg.HTTPClient = workerClient, workerClient
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	// This fixture replies with the standalone namespace. The workflows must
+	// reject it after the scoped status probe and before opening another RPC.
+	if err := pump.session(ctx, server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		!strings.Contains(err.Error(), "peer namespace format is incompatible") {
+		t.Fatalf("signed Pump accepted incompatible status or bypassed the owned probe: %v", err)
+	}
+	anti.tickPeer(ctx, server.URL)
+	probes := peer.statusRequests()
+	want := []*pb.PeerStatusRequest{
+		{NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_Origin{Origin: own[:]}},
+		{NamespaceFormat: keyspace.Version, OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}},
+	}
+	if len(probes) != len(want) || !proto.Equal(probes[0], want[0]) || !proto.Equal(probes[1], want[1]) {
+		t.Fatalf("signed status requests = %v, want %v", probes, want)
+	}
+	if subscriptions, snapshots := peer.requests(); len(subscriptions) != 0 || len(snapshots) != 0 {
+		t.Fatalf("incompatible status opened Subscribe/Snapshot: %v / %v", subscriptions, snapshots)
+	}
+
+	transport.approvedOrigin = func(string) bool { return false }
+	if err := pump.session(ctx, server.URL); !errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
+		t.Fatalf("retired Pump peer = %v", err)
+	}
+	anti.tickPeer(ctx, server.URL)
+	if probes := peer.statusRequests(); len(probes) != len(want) {
+		t.Fatalf("retired peer was still probed: %v", probes)
+	}
+}
+
 type mutationLimitPeer struct {
 	graphv1connect.UnimplementedLanternReplicationServiceHandler
 	frame *pb.SubscribeResponse
@@ -83,7 +131,10 @@ func (p mutationLimitPeer) PeerStatus(context.Context, *connect.Request[pb.PeerS
 }
 
 func (p mutationLimitPeer) Subscribe(_ context.Context, req *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
-	if strings.HasPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix) {
+	if token, finite := strings.CutPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix); finite {
+		if token == "" {
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("missing finite tail token"))
+		}
 		stream.ResponseHeader().Set(rpcwire.SnapshotTailThroughHeader, "1")
 		stream.ResponseTrailer().Set(rpcwire.SnapshotTailCompleteTrailer, "1")
 	}
@@ -123,7 +174,6 @@ func TestPeerMutationSubscribeUsesCertifiedResponseLimit(t *testing.T) {
 				connect.WithSendMaxBytes(size), connect.WithCompressMinBytes(encoding.compressMin))
 			server := httptest.NewTLSServer(handler)
 			t.Cleanup(server.Close)
-			client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
 			for _, limit := range []struct {
 				name string
 				max  int
@@ -139,30 +189,40 @@ func TestPeerMutationSubscribeUsesCertifiedResponseLimit(t *testing.T) {
 						t.Fatal(err)
 					}
 					installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
-					for _, route := range []string{"legacy", "live tail", "anti-entropy", "finite tail"} {
+					for _, route := range []string{"ordinary", "live tail", "anti-entropy", "finite tail", "missing finite token"} {
 						t.Run(route, func(t *testing.T) {
 							ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 							defer cancel()
 							sink := &mutationLimitApplier{}
 							pump := NewPump(Config{PeerTransport: transport}, sink, installer)
 							anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, SubscribeTimeout: time.Second}, sink, sink, installer)
+							// Even an uncapped verified subscription must use the owned client.
+							worker := &http.Client{Transport: snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+								t.Errorf("verified Subscribe used the worker client: %s", req.URL.Path)
+								return nil, errors.New("unexpected worker HTTP request")
+							})}
+							pump.cfg.HTTPClient, anti.cfg.HTTPClient = worker, worker
 							var err error
+							wantCode := limit.code
 							switch route {
-							case "legacy":
+							case "ordinary":
 								err = pump.session(ctx, server.URL)
 							case "live tail":
-								err = pump.subscribeWithTail(ctx, client, pump.beginPeerAttempt(server.URL), nil, 1, false, "reservation")
+								err = pump.subscribeWithTail(ctx, server.URL, pump.beginPeerAttempt(server.URL), nil, 1, false, "reservation")
 							case "anti-entropy":
-								_, err = anti.catchUp(ctx, server.URL, client, origin, 1, 1, nil)
+								_, err = anti.catchUp(ctx, server.URL, server.URL, origin, 1, 1, nil)
 							case "finite tail":
 								err = anti.catchUpSnapshotTail(ctx, server.URL, 1, "reservation")
+							case "missing finite token":
+								err = anti.catchUpSnapshotTail(ctx, server.URL, 1, "")
+								wantCode = connect.CodeInvalidArgument
 							}
-							if limit.code == 0 {
+							if wantCode == 0 {
 								if err != nil || !proto.Equal(sink.last, m) {
 									t.Fatalf("receive did not apply the exact mutation: %v", err)
 								}
-							} else if connect.CodeOf(err) != limit.code || sink.last != nil {
-								t.Fatalf("receive applied an oversized mutation or returned the wrong status: %v", err)
+							} else if connect.CodeOf(err) != wantCode || sink.last != nil {
+								t.Fatalf("receive applied a mutation or returned the wrong status: %v, want %v", err, wantCode)
 							}
 						})
 					}
@@ -182,7 +242,6 @@ func TestPeerMutationSubscribeRejectsBeforeProtobufDecode(t *testing.T) {
 		_, _ = w.Write(append(frame, badProto...))
 	}))
 	t.Cleanup(server.Close)
-	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
 	for _, test := range []struct {
 		limit int
 		want  connect.Code
@@ -191,12 +250,12 @@ func TestPeerMutationSubscribeRejectsBeforeProtobufDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stream, err := transport.subscribe(t.Context(), client, server.URL, connect.NewRequest(&pb.SubscribeRequest{}))
+		stream, err := transport.subscribe(t.Context(), server.URL, nil, peerSubscribeRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		mutation, err := readTestMutation(stream)
-		_ = stream.Close()
+		_ = stream.close()
 		if mutation != nil || connect.CodeOf(err) != test.want {
 			t.Fatalf("receive limit %d got %v / %v, want %v", test.limit, mutation, err, test.want)
 		}
@@ -213,13 +272,12 @@ func TestPeerMutationSubscribeFiniteRejectsLegacyIdentityEnvelope(t *testing.T) 
 	_, handler := graphv1connect.NewLanternReplicationServiceHandler(mutationLimitPeer{frame: frame})
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
-	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
 	for _, limit := range []int{128, 0} {
 		transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(string) bool { return true }, limit)
 		if err != nil {
 			t.Fatal(err)
 		}
-		stream, err := transport.subscribe(t.Context(), client, server.URL, connect.NewRequest(&pb.SubscribeRequest{}))
+		stream, err := transport.subscribe(t.Context(), server.URL, nil, peerSubscribeRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +292,7 @@ func TestPeerMutationSubscribeFiniteRejectsLegacyIdentityEnvelope(t *testing.T) 
 		} else {
 			requireActivePeerMutations(t, transport.activeMutationFrames, 0)
 		}
-		_ = stream.Close()
+		_ = stream.close()
 	}
 }
 
@@ -248,14 +306,13 @@ func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
 		close(stopped)
 	}))
 	t.Cleanup(server.Close)
-	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
 	transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(string) bool { return true }, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	stream, err := transport.subscribe(ctx, client, server.URL, connect.NewRequest(&pb.SubscribeRequest{}))
+	stream, err := transport.subscribe(ctx, server.URL, nil, peerSubscribeRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +331,7 @@ func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
 	if err := <-result; connect.CodeOf(err) != connect.CodeCanceled {
 		t.Fatalf("canceled receive = %v", err)
 	}
-	_ = stream.Close()
+	_ = stream.close()
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):

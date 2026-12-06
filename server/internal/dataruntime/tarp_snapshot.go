@@ -876,7 +876,7 @@ func (r *tarpRelay) inspectSnapshotGraph(
 	inspect := func(active, staged graphstore.GenerationRows) error {
 		base.generation = active.ID()
 		base.projection.bind(target, active.ID())
-		raw, err := active.ServiceRecord(tarpRelayManifest)
+		raw, err := active.ServiceRecordWithAdmission(ctx, tarpRelayManifest, admitTarpRelayManifest)
 		if err != nil {
 			return err
 		}

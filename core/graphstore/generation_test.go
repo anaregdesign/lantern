@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -477,6 +478,72 @@ func TestManagedSnapshotGenerationRejectsCorruptReservationOnOpen(t *testing.T) 
 				}
 				t.Fatalf("corrupt managed reservation reopened as %v, %v", reopened, err)
 			}
+		})
+	}
+}
+
+func TestGenerationMarkersAdmitValueWidths(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	managed, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.raw.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	checkReservation := func(t *testing.T, snap *tarp.Snapshot) {
+		t.Helper()
+		if id, err := readSnapshotGeneration(ctx, snap, db.head); err != nil || id != managed.ID() {
+			t.Fatalf("managed generation = %d/%v, want %d", id, err, managed.ID())
+		}
+	}
+	for _, marker := range []struct {
+		name string
+		id   uint64
+	}{{"selected", db.head.active}, {"managed", managed.ID()}} {
+		t.Run(marker.name, func(t *testing.T) {
+			key := generationMarker(marker.id)
+			valid, err := old.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			invalid := bytes.Repeat([]byte{byte(marker.id), 0xff, 0x91}, 24<<10)
+			if err := db.raw.Put(key, invalid); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the engine open to isolate GraphStore's checks from Tarp's
+			// own full verification at reopen.
+			if marker.id == db.head.active {
+				before := db.raw.Stats().ValueCache
+				_, err := openDB(ctx, db.raw, dir, node, 0, false)
+				after := db.raw.Stats().ValueCache
+				if reads := after.Hits - before.Hits + after.Misses - before.Misses; !errors.Is(err, ErrInvalidManifest) || reads != 1 {
+					t.Errorf("wrong-width selected marker returned %v after %d DATA lookups, want invalid manifest after manifest lookup only", err, reads)
+				}
+			} else {
+				restore := corruptDATAValue(t, dir, invalid)
+				if _, err := openDB(ctx, db.raw, dir, node, 0, false); !errors.Is(err, ErrInvalidManifest) {
+					t.Fatalf("wrong-width managed marker returned %v, want invalid manifest before DATA", err)
+				}
+				restore()
+			}
+			checkReservation(t, old)
+			if err := db.raw.Put(key, valid); err != nil {
+				t.Fatal(err)
+			}
+			current, err := db.raw.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = current.Close() })
+			checkReservation(t, current)
 		})
 	}
 }

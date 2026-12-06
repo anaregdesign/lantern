@@ -32,7 +32,8 @@ func scanOrderedSources(ctx context.Context, snap *tarp.Snapshot, ranges iter.Se
 				yield(orderedSource{}, err)
 				return
 			}
-			for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+			keys := snap.KeysRange(ctx, bounds.lower, bounds.upper)
+			for row, err := range rowcodec.ScanSized(ctx, snap, keys, checkSourceValueWidth) {
 				if err != nil {
 					yield(orderedSource{}, err)
 					return
@@ -97,7 +98,8 @@ func (r *Rows[K, V]) EdgeBuckets(ctx context.Context, snap *tarp.Snapshot, gen u
 		defer stop()
 		source, scanErr, has := next()
 		var scratch []SourceEntry
-		for row, err := range snap.ScanRange(ctx, edges.lower, edges.upper) {
+		keys := snap.KeysRange(ctx, edges.lower, edges.upper)
+		for row, err := range rowcodec.ScanSized(ctx, snap, keys, checkEdgeValueWidth) {
 			if err != nil {
 				yield(zero, err)
 				return
@@ -241,13 +243,16 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 		return err
 	}
 	decodeHeader := decodeSourceSelectionHeader
+	checkHeaderWidth := checkEdgeValueWidth
 	if recovery {
 		decodeHeader = decodeScopedEdge
+		checkHeaderWidth = rowcodec.RequireValueWidth(scopedEdgeValueBytes, "scoped Edge header")
 	}
 	next, stop := iter.Pull2(scanSourceOrder(ctx, snap, ranges, recovery))
 	defer stop()
 	physical, scanErr, has := next()
-	for row, err := range snap.ScanRange(ctx, e.lower, e.upper) {
+	keys := snap.KeysRange(ctx, e.lower, e.upper)
+	for row, err := range rowcodec.ScanSized(ctx, snap, keys, checkHeaderWidth) {
 		if err != nil {
 			return err
 		}

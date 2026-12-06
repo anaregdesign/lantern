@@ -31,11 +31,98 @@ Expiry and compaction use the physical store, with [expiry discovery and writer-
 
 A Snapshot with the same authenticated Origin count and root can reuse the certified independent image if the selected prior cut still matches at publication. The owner retains the image and its existing bounded delta through the selector and old-reader pins. A different frontier follows the independent image build path.
 
+The fixed 155-byte Relay manifest is admitted against the indexed width on
+startup, writer, Snapshot selection and pinned Origin cuts before reading
+DATA. Origin point proofs likewise admit 98-byte forks and 36-byte leaves;
+an unexpected primary invalidates nonmembership without reading its DATA.
+Namespace, the acknowledged root and the authenticated row contents are still
+verified on the same cut. The ordered Origin scans for startup, the exported
+frontier and native Snapshot selection admit the exact primary key width
+before reconstructing the key, then require 36 bytes before verifying physical
+DATA. Before writing a hidden chunk, the Snapshot union releases the
+iterator and keeps at most 256 decoded Origin rows. Retained relay terminal
+checks and Snapshot causal point reads also admit the 36-byte primary width.
+These are row bounds, not coverage of recovery images, variable relay payloads
+or Tarp internals.
+
 Certified serving cuts keep settled Contribution D4 HLCs and deadlines in Tarp. GraphCache keeps the exact applied count, logical bytes and minimum deadline as scalars. An indexed overlay covers only unpublished edits, and each acknowledged publication releases exact matches from that overlay. The writer verifies the primary row on its current cut and co-publishes the matching ordered deadline row. Startup and normalized native Snapshot recovery stream the floor census. Edge-floor-only Snapshot replay on a certified GraphOnly cut also streams inherited Contribution D4 from the selected cut and keeps its sparse accounting through refusal. An already-pinned view keeps its own floor records. Standalone GraphStore cuts without a certified index use the primary-row expiry scan.
 
 An Edge D4 floor has a certified ordered deadline row. Stored admission reads D3 and D4 on the same cut as the bucket HLC. Expiry revalidates the exact header and floors before committing. Certified namespaced GraphOnly serving and selected replay derive their Edge causal census from ordered durable rows. Detached restoration without the ordered proof can retain the compatibility floor projection.
 
-For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in pages of up to 128 rows plus one look-ahead. Between turns it retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change. Reclamation takes the first scope and deletes up to 128 Source and order pairs or 1 MiB of encoded rows per page, allowing progress for one valid larger pair. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
+Structural expiry discovery admits up to 128 Edge headers per turn. Its 1 MiB and monotonic time targets are shared by the header scan and the synchronous Source checks on an owned, Source-order-verified cut. The charge includes encoded header keys and maximum header widths, the Source scope lookup and seek bounds, ordered Source keys with their canonical key and fixed DATA width, and the local-ordinal lookahead. Admission precedes reconstruction of the next charged input, including after a retirement commit. The first Edge can finish its independently bounded check even if wide. A later refusal leaves that Edge unclassified at the same sweep cutoff, with no retirement or cursor advancement for it. This is not a bound on endpoint or marker probes, compatibility folds, continuation cursor encoding, writer rechecks or WAL, Tarp internals, or RSS.
+
+Ordinary expiry checks each candidate's value width on the writer cut before comparing its captured bytes. A malformed replacement refuses the page; a valid changed preimage is skipped. Startup checks the 20-byte cutoff before reading its DATA.
+
+For an oversized structurally retired Source bucket, expiry advances the ordered proof and verifies primary coverage in separate pages. Each page has its own allowance of up to 128 ordered pairs or primary keys and 1 MiB of their encoded bytes, with progress for one valid wide item. It checks for a continuation without reconstructing the next key. The synchronous one-bucket shortcut still limits the fold to what its writer can check with primary coverage. Between turns the paged proof retains the cursor and fold with no read pin. Smaller buckets continue while the selected large bucket rotates across sweeps. The writer rechecks the selected Source scope, the causal header and the liveness predicate at application time. It removes the selected Edge and publishes its retirement scope in the same commit. The manifest locates one ordered ledger of retirement scopes, including across a generation change.
+
+Reclamation uses fixed row widths to select up to 128 Source pairs before reading them. A partial page stops without reading the next pair. Primary and order reads, including the final order coverage pass, share a limit of 256 Source row visits and 1 MiB of encoded Source keys and values. A single valid wide pair can exceed the byte target to make progress. This is a scan limit, not the reclaim workspace allowance. Each commit atomically updates the remaining scope, pair and byte counts. Full reopen and native Backup/restore certify each descriptor and its remaining rows. Logical Snapshot reads and earlier pinned views use their own selected cuts.
+
+**Retired Source reclaim workspace.** Budget `12R + 1 MiB` of live backing per
+GraphStore, where `R` is its existing 33 MiB record envelope. This is a static
+allowance, not an allocation or a new admission setting. The
+[reclaim page](../core/graphstore/source_retirement_reclaim.go) holds `DB.mu`
+from descriptor discovery through publication; take the maximum with other
+GraphStore preparation under that mutex, not the sum. Reclaim skips an active
+Source candidate. Add independently owned work that can overlap, including
+preparation outside the mutex, caller backing and old readers or pins.
+
+For a descriptor key of `K = EdgeKeyBytes + 8` bytes and `p` admitted pairs,
+the edits occupy at most `2p + 3 <= 259` slots. Their logical key/value payload
+including the descriptor, ledger and manifest is at most
+`P = p(2K + 78) + K + 111`. Multi-pair pages fit the `p(2K + 124)` scan charge
+within 1 MiB. A valid one-pair page has `K <= R - 119` from the primary record
+envelope, so `P <= 3R - 168`. The descriptor key is capped before copying,
+the descriptor and ledger values have fixed widths, and Source reads admit
+the derived exact widths. This also bounds failed preparations: a descriptor
+no wider than `R` can derive a key with a fixed suffix beyond `R`, but it
+cannot grow the page or the number of buffers.
+
+| Phase | Backing charged to the page |
+| --- | --- |
+| Discovery and proof | Allow `2R` for the raw descriptor and decoded endpoint strings. Before scanning pairs, allow another `R` for unescape scratch or `2.25R` for re-encoding the Edge lookup, including growth overlap. During a scan, the two encoded scope prefixes use up to `2.5R`, the one live range's two seek buffers and their iterator copies up to `4R`, the retained edit keys for pairs up to `2R`, and final ordered-coverage lookahead up to `R`. The extra-descriptor check runs after the Source scans and adds at most `3R` for one key and its decoding, even on corruption. |
+| Ordinary writer | Keep up to `2R` for descriptor state held by the pull iterator and `3.25R` for the edit key/value backing (including a grown replacement descriptor key). Add the copying `WriteBatch` arena, including old and new backing during growth: up to `2.25P` plus fixed slack. Do not add discovery seek buffers after their iterators exit. |
+| Staged writer | Keep the descriptor state and the edit backing. Append the manifest in the reserved edit slice and sort it in place. Sizing and staging borrow that slice; there is no second full edit vector. The framed staged input, at most `3R + 72` bytes including record headers, is a separate volume charge. |
+
+The terms are before fixed slack. On the pinned toolchain the capacity of a
+grown wide byte slice is bounded by `1.25` times the requested size plus
+rounding and fixed growth slack. The replaced buffer can overlap the new
+one. The extra 1 MiB covers rounding for the limited number of wide buffers,
+fixed rows and suffixes, and edit and batch slot backing. For multi-pair
+pages, the 1 MiB input bound leaves room within the `R`-based terms for
+per-key rounding even at 128 pairs. Tarp's internal read, commit and cache
+workspace, allocator retention, heap peaks and RSS remain separate. Neither
+this allowance nor the framed input charge proves physical capacity for
+publication or recovery.
+
+Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
+
+Native Graph Backup, restore and Snapshot image reads match each Vertex
+attachment to its ordered header and admit its exact indexed width before
+reading DATA. Complete Vertex pair scans use the same width proof, including
+both cuts of Snapshot descriptor reuse, full recovery, selective recovery and
+full-value Vertex ranges. Rows excluded by the applied overlay still verify
+their physical DATA without needing a matching partner or Graph shape.
+Physical hashing and logical Graph comparison also check the known fixed
+widths of Graph headers, Source, causal floors, adjacency, topology, deadline
+and retirement rows before DATA.
+Physical image readers also admit only the exact GraphStore service keys and
+widths for the three D4 revisions and the Edge floor census; opaque service
+records retain their existing scan. Backup requires scoped Edge headers for
+its selected Source census; Snapshot can compare both supported header forms.
+The physical hash still receives exact ordered records, including owned
+retirement debt, while logical comparison skips retired Source ranges. This
+bounds individual Graph reads, not the aggregate of reconstructed keys, both
+sides of a comparison, opaque service rows and concurrent pins. It does not
+account for native copy or reopen work.
+
+The Snapshot Vertex descriptor planner joins ordered keys and fixed headers
+before reading either attachment. It reads one payload for an eligible
+insertion or removal and at most two for an exact matched-key comparison.
+The predecessor payload is released before decoding the selected payload
+or advancing the join. A successful proof still verifies every attachment
+on both cuts. This bound is specific to raw payloads in the descriptor
+planner; the physical digest pass, keys, decode scratch, retained edit plan
+and Tarp buffers have separate lifetimes.
 
 ## Derived and transient state
 

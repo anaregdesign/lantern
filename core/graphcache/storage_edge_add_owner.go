@@ -74,6 +74,14 @@ func (o *StoredEdgeAddOwner[S, T]) PreservesEndpoints() bool {
 	})
 }
 
+// TouchesEdges includes any retained Source retirement, even if its request
+// slot did not insert a Source.
+func (o *StoredEdgeAddOwner[S, T]) TouchesEdges(match func(EdgeKey[S]) bool) bool {
+	return o != nil && slices.ContainsFunc(o.buckets, func(bucket ownedStoredEdgeAppend[S]) bool {
+		return match(EdgeKey[S](bucket.key))
+	})
+}
+
 // PreservesEndpointIncidence certifies a protected Source-only owner over
 // already selected Edge headers. It cannot create a shared pending header.
 func (o *StoredEdgeAddOwner[S, T]) PreservesEndpointIncidence() bool {
@@ -627,13 +635,15 @@ func (c *GraphCache[S, T]) planScopedEdgeAppendBucket(ctx context.Context, view 
 		if retainedContribution && !retained.expiration.IsZero() && now.Before(retained.expiration) {
 			return nil, nil
 		}
+		if _, pendingDuplicate := changes[id]; pendingDuplicate {
+			// The checked live Source already rejects this Add, even when
+			// the incoming stamp is also below the selected Edge floor.
+			continue
+		}
 		state.contribution = tombstoneEntry{ts: floor.HLC, expiration: floor.Expiration}
 		effect := state.transition(addWrite, stamp, now)
 		if effect != appendSource {
 			return nil, nil
-		}
-		if _, pendingDuplicate := changes[id]; pendingDuplicate {
-			continue
 		}
 		if _, requestDuplicate := selected[id]; requestDuplicate {
 			continue

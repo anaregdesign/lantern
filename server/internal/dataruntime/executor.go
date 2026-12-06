@@ -29,6 +29,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/security"
+	"github.com/anaregdesign/tarp"
 )
 
 // ServiceName is the fully-qualified service name used for per-service
@@ -780,7 +781,7 @@ func (s *Executor) appendLocalGraphWALLocked(effect mutationlog.MutationOp, writ
 		}
 	} else {
 		publication := stagedPublication{service: s}
-		_, err := publication.commitLocalVertexWAL(effect, mutation, ts, writer, nil)
+		_, err := publication.commitLocalVertexWAL(context.Background(), effect, mutation, ts, writer, nil)
 		if err != nil {
 			return err
 		}
@@ -1092,7 +1093,9 @@ func (s *Executor) preflightLocalDeleteLocked(op *pb.MutationOp, ts hlc.Timestam
 	var cut *pendingVertexPutCut
 	var err error
 	if exactVertex {
-		cut, err = s.exactVertexMutationCut(mutation, nil, s.tombstoneTTL > 0)
+		if del := op.GetDeleteVertices(); del == nil || !s.canStageLocalGraphOnlyVertexLocked(s.stagedLocalVertexGraphLocked(), del.GetKeys()) {
+			cut, err = s.exactVertexMutationCut(mutation, nil, s.tombstoneTTL > 0)
+		}
 	} else {
 		err = s.checkUnscopedOwnedEdgeOverlap(mutation)
 	}
@@ -1125,7 +1128,9 @@ func writeError(err error) error {
 		return connect.NewError(connect.CodePermissionDenied, security.ErrPermissionDenied)
 	}
 	var capacity *graphcache.CausalMetadataCapacityError
-	if errors.As(err, &capacity) {
+	var storageOp *tarp.OpError
+	if errors.As(err, &capacity) ||
+		stagedStorageCapacityRefusal(err) && errors.As(err, &storageOp) && storageOp.Outcome == tarp.NotApplied {
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	if errors.Is(err, search.ErrIndexIncomplete) {

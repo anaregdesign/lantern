@@ -66,7 +66,13 @@ const snapshotGenerationMarker = "S"
 
 func readSnapshotGeneration(ctx context.Context, snap *tarp.Snapshot, head manifest) (uint64, error) {
 	var managed uint64
-	for row, err := range snap.ScanPrefix(ctx, []byte{'M'}) {
+	keys := snap.KeysPrefix(ctx, []byte{'M'})
+	for row, err := range rowcodec.ScanSized(ctx, snap, keys, func(width int64) error {
+		if width != 0 && width != int64(len(snapshotGenerationMarker)) {
+			return ErrInvalidManifest
+		}
+		return nil
+	}) {
 		if err != nil {
 			return 0, err
 		}
@@ -121,6 +127,9 @@ func (db *DB) checkGenerationAdmissionLocked(ctx context.Context, managedSnapsho
 	}
 	if db.staging != nil {
 		return ErrGenerationBusy
+	}
+	if db.sourceCandidate != nil {
+		return ErrSourceRetirementPending
 	}
 	if db.head.allocated == math.MaxUint64 {
 		return errors.New("graphstore: exhausted generation IDs")
@@ -390,6 +399,9 @@ func (g *Generation) tombstoneSelection(ctx context.Context,
 
 func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
 	db := g.db
+	if db.sourceCandidate != nil {
+		return ErrSourceRetirementPending
+	}
 	if err := db.available(); err != nil {
 		return err
 	}

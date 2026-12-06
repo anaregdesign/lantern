@@ -16,6 +16,142 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestTarpReceiptClockRetriesDefinitePressureWithoutRewritingOriginal(t *testing.T) {
+	ctx := t.Context()
+	cfg := certifiedReceiptOrdinaryAddConfig(t.TempDir() + "/graph.db")
+	runtime, executor := openTarpReceiptTestRuntime(t, cfg.Path, cfg, true)
+	replication := runtime.Replication()
+	request := &pb.PutVerticesRequest{
+		Vertices:       []*pb.Vertex{{Key: "receipt-clock", Value: &pb.Vertex_String_{String_: "original"}}},
+		IfAbsent:       true,
+		ReceiptContext: publicReceiptContext(t, runtime, 0x62, 1),
+	}
+	response, err := executor.Public().PutVertices(ctx, request)
+	if err != nil || len(response.GetOutcomes()) != 1 || response.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("seed receipt: %v/%v", response, err)
+	}
+	statusRequest := &pb.GetReceiptStatusesRequest{OperationIds: request.GetReceiptContext().GetOperationIds()}
+	snapshotRequest := &pb.SnapshotRequest{
+		RequiredFormat:  pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		NamespaceFormat: cfg.NamespaceFormat,
+	}
+	type selected struct {
+		cut                       tarpReceiptCut
+		generation, rev, sequence uint64
+		receipt, relay            []byte
+	}
+	read := func() (cut selected) {
+		t.Helper()
+		if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			cut.generation, cut.rev = view.Generation, view.Revision
+			cut.sequence = view.Snapshot.Sequence()
+			var err error
+			cut.cut, err = readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil {
+				return err
+			}
+			key := append(tarpServiceKey(view.Generation, tarpReceiptRow), statusRequest.OperationIds[0]...)
+			cut.receipt, err = view.Snapshot.Get(key)
+			if err != nil {
+				return err
+			}
+			cut.relay, err = view.Snapshot.Get(tarpEntryKey(view.Generation, 1))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return cut
+	}
+	before := read()
+	startup := cfg.Receipt
+	startup.ClockHighWater = time.UnixMilli(before.cut.highWater)
+	refusal := &tarp.OpError{Operation: "apply", Phase: "space reserve", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace}
+	for _, err := range []error{
+		&tarp.OpError{Operation: "get", Phase: "read", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace},
+		&tarp.OpError{Operation: "apply", Phase: "commit", Outcome: tarp.Committed, Err: tarp.ErrNoSpace},
+		&tarp.OpError{Operation: "apply", Phase: "commit", Outcome: tarp.Unknown, Err: tarp.ErrNoSpace},
+		&tarp.OpError{Operation: "apply", Phase: "commit", Outcome: tarp.NotApplied, Err: errors.Join(tarp.ErrNoSpace, tarp.ErrCorrupt)},
+		errors.Join(refusal, tarp.ErrUnhealthy),
+	} {
+		if got := runtime.tarp.receiptClockWriteError(err); got != err {
+			t.Fatalf("uncertain or unrelated failure gained retry authority: %v", got)
+		}
+	}
+	var attempted []int64
+	fail := false
+	store, err := mutationreceipt.NewExternalAdmissionStore(startup, func(ms int64) error {
+		attempted = append(attempted, ms)
+		if fail {
+			return runtime.tarp.receiptClockWriteError(refusal)
+		}
+		return runtime.tarp.advanceReceiptClock(ms)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.receipt.store = store
+	future := startup.ClockHighWater.Add(cfg.Receipt.Retention + time.Minute)
+	fail = true
+	if tx, err := store.Begin(future); tx != nil || !errors.Is(err, mutationreceipt.ErrHighWaterRetryable) || !errors.Is(err, refusal) {
+		t.Fatalf("clock refusal = %p/%v", tx, err)
+	}
+	if got, err := executor.GetReceiptStatuses(ctx, statusRequest); got != nil ||
+		connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, refusal) {
+		t.Fatalf("pending clock exposed status: %v/%v", got, err)
+	}
+	if got, err := executor.GetReceiptCapability(ctx, nil); err != nil || got.GetEnabled() || got.GetServerNowUnixMs() != 0 {
+		t.Fatalf("pending clock exposed capability: %v/%v", got, err)
+	}
+	if got, err := executor.Public().PutVertices(ctx, request); got != nil ||
+		connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, refusal) {
+		t.Fatalf("pending clock exposed a durable mutation outcome: %v/%v", got, err)
+	}
+	stream := &snapshotFrameSink{}
+	if err := replication.Snapshot(ctx, snapshotRequest, stream); !errors.Is(err, refusal) || len(stream.frames) != 0 {
+		t.Fatalf("pending clock emitted a Snapshot: %d frames, %v", len(stream.frames), err)
+	}
+	rejected := read()
+	if rejected.rev != before.rev || rejected.sequence != before.sequence || rejected.cut != before.cut || !bytes.Equal(rejected.receipt, before.receipt) ||
+		!bytes.Equal(rejected.relay, before.relay) || executor.LocalSeq(runtime.NodeID()) != 1 {
+		t.Fatalf("clock pressure changed the selected previous publication: %+v", rejected.cut)
+	}
+	fail = false
+	status, err := executor.GetReceiptStatuses(ctx, statusRequest)
+	if err != nil || len(status.GetStatuses()) != 1 ||
+		status.GetStatuses()[0].GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE {
+		t.Fatalf("retry at the rolled-back wall exposed original evidence: %v/%v", status, err)
+	}
+	capability, err := executor.GetReceiptCapability(ctx, nil)
+	if err != nil || !capability.GetEnabled() || capability.GetServerNowUnixMs() != uint64(future.UnixMilli()) {
+		t.Fatalf("capability did not use the recovered floor: %v/%v", capability, err)
+	}
+	if err := replication.Snapshot(ctx, snapshotRequest, stream); err != nil || len(stream.frames) == 0 ||
+		stream.frames[0].GetHeader().GetReceiptMetadata().GetClockHighWaterUnixMs() != uint64(future.UnixMilli()) {
+		t.Fatalf("Snapshot did not use the recovered floor: %d frames, %v", len(stream.frames), err)
+	}
+	for _, frame := range stream.frames {
+		if frame.GetReceipt() != nil {
+			t.Fatal("Snapshot exported expired receipt evidence")
+		}
+	}
+	if len(attempted) != 6 || attempted[0] != before.cut.highWater {
+		t.Fatalf("unexpected clock writes: %v", attempted)
+	}
+	for _, sample := range attempted[1:] {
+		if sample != future.UnixMilli() {
+			t.Fatalf("sample regressed while retrying: %v", attempted)
+		}
+	}
+	after := read()
+	expected := before.cut
+	expected.highWater = future.UnixMilli()
+	// The clock and GraphStore manifest are the only two new Tarp records.
+	if after.cut != expected || after.generation != before.generation || after.rev != before.rev+1 || after.sequence != before.sequence+2 ||
+		!bytes.Equal(after.receipt, before.receipt) || !bytes.Equal(after.relay, before.relay) || executor.LocalSeq(runtime.NodeID()) != 1 {
+		t.Fatalf("retry changed more than the durable Receipt clock: %+v", after.cut)
+	}
+}
+
 func TestTarpReceiptStatusLeavesBoundedMaintenanceDebt(t *testing.T) {
 	cfg := durableRuntimeTestConfig(t.TempDir() + "/graph.db")
 	cfg.Receipt.MaxEntries = tarpReceiptPruneRows + 2

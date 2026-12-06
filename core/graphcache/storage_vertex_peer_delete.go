@@ -18,8 +18,8 @@ type peerVertexDeletePlan[S comparable, T any] struct {
 	appliedAt time.Time
 }
 
-// PeerVertexDeleteTransaction owns the exact accepted replica rows until
-// Commit, Abort, or transfer to the Original's append-only repair.
+// PeerVertexDeleteTransaction owns the replica Delete plan until Commit or
+// Abort. Delivery retains the Original if publication is refused.
 type PeerVertexDeleteTransaction[S comparable, T any] struct {
 	stage      *stagedVertexMutation[S, T]
 	plan       peerVertexDeletePlan[S, T]
@@ -79,7 +79,7 @@ func (tx *PeerVertexDeleteTransaction[S, T]) Result() DeleteOutcomes {
 	return append(DeleteOutcomes{}, tx.plan.outcomes...)
 }
 
-// Commit releases the already applied stage after publication or retention.
+// Commit releases the already applied stage after publication.
 func (tx *PeerVertexDeleteTransaction[S, T]) Commit() {
 	if tx.closed || tx.plan.owner != nil && !tx.stage.applied {
 		panic("graphcache: prepared peer Vertex Delete committed in invalid state")
@@ -110,26 +110,6 @@ func (tx *PeerVertexDeleteTransaction[S, T]) ApplyPreparedPeerDelete() {
 	tx.stage.applyDeleteLocked(tx.keys, tx.plan.indexes, tx.stamp, tx.expiration, tx.plan.before)
 }
 
-// RetainForRepair binds the checked absence to the already-applied Original
-// after a definite WAL refusal. Commit releases the stage locks.
-func (tx *PeerVertexDeleteTransaction[S, T]) RetainForRepair() (*StoredVertexAbsence[S, T], error) {
-	if tx == nil || tx.closed {
-		return nil, ErrStoredVertexPutPreimage
-	}
-	owner := tx.plan.owner
-	if owner == nil {
-		return nil, nil
-	}
-	if !tx.stage.applied {
-		return nil, ErrStoredVertexPutPreimage
-	}
-	if err := owner.registerLocked(); err != nil {
-		return nil, err
-	}
-	tx.stage.absence = owner
-	return owner, nil
-}
-
 // StoreRows uses the prepared accepted keys rather than the Original scope.
 // An all-superseded Delete has no graph rows but still selects Origin and Relay.
 func (tx *PeerVertexDeleteTransaction[S, T]) StoreRows(
@@ -142,7 +122,7 @@ func (tx *PeerVertexDeleteTransaction[S, T]) StoreRows(
 	if owner == nil {
 		return nil
 	}
-	if !tx.stage.applied || tx.stage.absence != nil {
+	if !tx.stage.applied {
 		return ErrStoredVertexWriterPreimage
 	}
 	err := owner.storage.withBorrowedRows(snap, generation, func(view *graphstore.ReadView) error {

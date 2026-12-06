@@ -43,20 +43,20 @@ func (e storedEdgeResetEffect) keeps(id graphstore.SourceID, row graphstore.Sour
 func stageStoredEdgeResetRows[S comparable, T any](
 	ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, batch graphstore.Writer,
 	key graphstore.EdgeKey[S], header graphstore.Edge, before storedResetSource, effect storedEdgeResetEffect,
-	retirement *graphstore.EdgeSourceRetirementCursor[S],
+	retirement *graphstore.MaskedEdgeSourceRetirement[S],
 ) error {
 	resetID := graphstore.SourceID{}
 	if retirement != nil {
 		var after *graphstore.Edge
 		var replacement *graphstore.Source
 		if !effect.removeHeader {
-			after, replacement = &effect.header, &effect.replacement.row
+			after = &effect.header
+		}
+		if effect.replacement.present {
+			replacement = &effect.replacement.row
 		}
 		entry := graphstore.EdgeEntry[S]{Key: key, Edge: header}
-		selected, err := rows.StageFullEdgeSourceRetirement(ctx, batch, entry, retirement, after, replacement)
-		if err != nil || selected {
-			return err
-		}
+		return rows.StageMaskedEdgeSourceRetirement(ctx, batch, entry, retirement, after, replacement)
 	}
 	survivor, changed := false, false
 	for row, err := range rows.Sources(ctx, view.Snapshot, view.Generation, key) {
@@ -132,7 +132,7 @@ type StoredEdgeResetOwner[S comparable, T any] struct {
 	lineage           uint64
 	before, after     ownedEdgeResetCut
 	effect            storedEdgeResetEffect
-	retirement        *graphstore.EdgeSourceRetirementCursor[S]
+	retirement        *graphstore.MaskedEdgeSourceRetirement[S]
 	floorOwner        *edgeFloorPublication
 	unprojected       bool
 	reelideAfterAck   bool
@@ -255,12 +255,9 @@ func (o *StoredEdgeResetOwner[S, T]) hasSurvivingSource(ctx context.Context, vie
 	return false, err
 }
 
-func (o *StoredEdgeResetOwner[S, T]) prepareFullRetirement(ctx context.Context, view *graphstore.ReadView) error {
-	if !o.before.present || !o.effect.removeHeader && !o.effect.replacement.present {
-		return nil
-	}
+func (o *StoredEdgeResetOwner[S, T]) prepareMaskedRetirement(ctx context.Context, view *graphstore.ReadView, budget *graphstore.EdgeSourceRetirementBudget) error {
 	entry := graphstore.EdgeEntry[S]{Key: o.key, Edge: o.before.header}
-	proof, err := o.store.rows.PrepareFullEdgeSourceRetirement(ctx, view, entry, o.effect.pruneThrough, o.effect.dropThrough, o.effect.keeps)
+	proof, err := o.store.rows.PrepareMaskedEdgeSourceRetirement(ctx, view, entry, o.effect.pruneThrough, o.effect.dropThrough, budget)
 	o.retirement = proof
 	return err
 }
@@ -367,7 +364,7 @@ func (o *StoredEdgeResetOwner[S, T]) storeRows(
 			}
 		}
 		if current.present {
-			var retirement *graphstore.EdgeSourceRetirementCursor[S]
+			var retirement *graphstore.MaskedEdgeSourceRetirement[S]
 			if current.equal(o.before) {
 				retirement = o.retirement
 			}
@@ -393,6 +390,16 @@ func (o *StoredEdgeResetOwner[S, T]) storeRows(
 // StoredEdgeResetBatch retains the independently verified reset effects of
 // one WAL operation. It writes all members within the caller's one batch.
 type StoredEdgeResetBatch[S comparable, T any] []*StoredEdgeResetOwner[S, T]
+
+// IsDetachedTerminal reports whether this Original is a single retained
+// bucket retirement with no implicit Vertex write plan.
+func (owners StoredEdgeResetBatch[S, T]) IsDetachedTerminal() bool {
+	if len(owners) != 1 {
+		return false
+	}
+	owner := owners[0]
+	return owner != nil && owner.effect.removeHeader && owner.putEndpoints == nil
+}
 
 // TouchesEdges reports whether an accepted reset owns a matching Edge key.
 func (owners StoredEdgeResetBatch[S, T]) TouchesEdges(match func(EdgeKey[S]) bool) bool {

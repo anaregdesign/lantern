@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -14,7 +15,8 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 	for _, defect := range []string{"missing Source", "extra Source", "orphan Source", "ordinal high-water", "nonempty locator"} {
 		t.Run(defect, func(t *testing.T) {
 			ctx := t.Context()
-			db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+			dir := t.TempDir()
+			db, err := Open(ctx, dir, hlc.NodeID{1})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -26,6 +28,7 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 			key := EdgeKey[string]{Tail: "a", Head: "b"}
 			id := SourceID{Ordinal: 1}
 			source := Source{Weight: 7}
+			invalidLocator := bytes.Repeat([]byte{0xb5, 0xa1, 0xe9}, 24<<10)
 			seed := func(gen uint64, b Writer) error {
 				if defect == "orphan Source" {
 					// Bypass typed writes to exercise recovery of an invalid cut.
@@ -72,7 +75,7 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 					}
 					var value []byte
 					if defect == "nonempty locator" {
-						value = []byte{1}
+						value = invalidLocator
 					}
 					b.Put(order, value)
 				}
@@ -89,6 +92,9 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if defect == "nonempty locator" {
+				defer corruptDATAValue(t, dir, invalidLocator)()
 			}
 			view, err := db.Read()
 			if err != nil {
@@ -109,9 +115,18 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 }
 
 func TestEdgeRecoveryRejectsUnscopedHeaderInNewManifest(t *testing.T) {
-	ctx := t.Context()
-	db, rows := openGraphSealTestStore(t)
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	key := EdgeKey[string]{Tail: "a", Head: "b"}
+	logical := encodeEdge(Edge{HLC: hlc.Timestamp{WallNs: 92_016, NodeID: hlc.NodeID{0xcf, 0x87}}, LastOrdinal: 724})
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, writer *tarp.WriteBatch) error {
 		// Inject historical Edge bytes into a current graph. A valid order
 		// marker is not certification of that header shape.
@@ -119,11 +134,12 @@ func TestEdgeRecoveryRejectsUnscopedHeaderInNewManifest(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		writer.Put(physical, encodeEdge(Edge{}))
+		writer.Put(physical, logical)
 		return rows.MarkSourceOrder(writer, gen)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	defer corruptDATAValue(t, dir, logical)()
 	if err := db.WithReadView(func(view *ReadView) error {
 		for entry, err := range rows.EdgeRecoverySummaries(ctx, view.Snapshot, view.Generation, time.Time{}) {
 			if !errors.Is(err, ErrInvalidRow) {

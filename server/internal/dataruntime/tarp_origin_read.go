@@ -359,9 +359,12 @@ func (cut tarpPublishedOriginCut) close() {
 
 func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, error) {
 	view := cut.view
-	raw, err := view.Snapshot.GetContext(ctx, tarpServiceKey(view.Generation, tarpRelayManifest))
+	raw, err := readTarpRelayManifest(ctx, view.Snapshot, view.Generation)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("missing Tarp relay manifest"))
+	}
+	if errors.Is(err, errInvalidTarpRelayManifestWidth) {
+		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, err)
 	}
 	if err != nil {
 		return tarpRelayCut{}, graphReadError(err)
@@ -408,18 +411,23 @@ func (cut tarpPublishedOriginCut) visit(ctx context.Context, visit func(OriginSt
 
 func (cut tarpPublishedOriginCut) visitRows(ctx context.Context, manifest tarpRelayCut, visit func(OriginState) error) error {
 	view := cut.view
-	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
 	var proof tarpOriginProofBuilder
 	var count uint64
-	for item, scanErr := range view.Snapshot.ScanRange(ctx, lower, upper) {
+	invalidFrontier := func() error {
+		return connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
+	}
+	for primary, scanErr := range scanTarpOriginPrimaries(ctx, view.Snapshot, view.Generation, hlc.NodeID{}) {
 		if scanErr != nil {
+			if errors.Is(scanErr, errInvalidTarpOriginPrimary) {
+				return invalidFrontier()
+			}
 			return graphReadError(scanErr)
 		}
-		row, err := decodeTarpOriginEntry(item, len(lower))
-		if err != nil || (manifest.receipts && row.LastHLC.NodeID != row.Origin) || count == manifest.origins {
-			return connect.NewError(connect.CodeDataLoss, errors.New("invalid stored origin frontier"))
+		row := primary.state
+		if (manifest.receipts && row.LastHLC.NodeID != row.Origin) || count == manifest.origins {
+			return invalidFrontier()
 		}
-		if err := proof.add(row.Origin, item.Value); err != nil {
+		if err := proof.add(row.Origin, primary.raw); err != nil {
 			return connect.NewError(connect.CodeDataLoss, err)
 		}
 		if err := visit(row); err != nil {

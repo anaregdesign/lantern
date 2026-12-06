@@ -88,19 +88,17 @@ type receiptMutationEnvelope interface {
 	GraphMutation() *pb.Mutation
 }
 
-func (s *Executor) preparePendingGraphStructure(m *pb.Mutation, pending *pendingMutation, future bool) error {
-	if future {
-		charge, err := protoschema.RetainedMessageStructureBytes(m, maxPendingFutureStructure-s.pendingFutureStructure)
-		pending.futureStructure = charge
-		return err
-	}
+// Both future mutations and a direct retry can retain their first admitted
+// evidence through graph publication. Keep one reserved direct frontier for a
+// legal predecessor when ordinary structural room is occupied.
+func (s *Executor) preparePendingMutationStructure(m *pb.Mutation, pending *pendingMutation, future bool) error {
 	regular := maxPendingDirectStructure - s.pendingDirectStructure
 	limit := regular
-	if s.pendingDirectFrontier == nil {
-		// Keep one frontier available for a legal dense predecessor. The
-		// byte check bounds size by maxPendingBytes. The certified schema
-		// uses at most one retained structural node per encoded byte plus
-		// the root, including nil message slots. Reuse the wire envelope.
+	if future {
+		limit = maxPendingFutureStructure - s.pendingFutureStructure
+	} else if s.pendingDirectFrontier == nil {
+		// The encoded byte allowance already admits this frame. The checked
+		// schema supplies a ceiling independent of the ordinary direct pool.
 		encoded := uint64(pending.size)
 		var certified bool
 		limit, certified = protoschema.CheckedBinaryDecodeCharge(m, encoded, encoded+1)
@@ -108,12 +106,22 @@ func (s *Executor) preparePendingGraphStructure(m *pb.Mutation, pending *pending
 			return protoschema.ErrUncertifiedRequestSchema
 		}
 	}
-	charge, err := protoschema.RetainedMessageStructureBytes(m, limit)
+	var charge int64
+	var err error
+	if pending.receipt == nil {
+		charge, err = protoschema.RetainedMessageStructureBytes(m, limit)
+	} else {
+		charge, err = pendingReceiptStructureBytes(pending.receipt, limit)
+	}
 	if err != nil {
 		return err
 	}
-	pending.directStructure = charge
-	pending.directFrontier = charge > regular
+	if future {
+		pending.futureStructure = charge
+	} else {
+		pending.directStructure = charge
+		pending.directFrontier = charge > regular
+	}
 	return nil
 }
 
@@ -1378,10 +1386,14 @@ func (s *Executor) publishRemoteMutation(
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
 		pending := &pendingMutation{receipt: receipt, size: size}
-		if receipt == nil {
-			if err := s.preparePendingGraphStructure(m, pending, future); err != nil {
+		// Mixed receipts already own a conservative pending byte charge
+		// for their intent, receiver WAL, and ordinal postimages.
+		if mixed == nil {
+			if err := s.preparePendingMutationStructure(m, pending, future); err != nil {
 				return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation structure: %w", err))
 			}
+		}
+		if receipt == nil {
 			pending.mutation = cloneQueuedMutation(m)
 		} else {
 			// The decoded envelope owns the original Receipt intent. Its
@@ -1469,9 +1481,9 @@ func zeroNodeID(b []byte) bool {
 	return true
 }
 
-// drainRemoteOrigin commits one contiguous prefix. A failed WAL append leaves
-// the already-applied frontier queued and retryable, with no cursor advance.
-// The next delivery (including a duplicate) retries it before later seqs.
+// drainRemoteOrigin commits one contiguous prefix. A definitely refused
+// staged Vertex write leaves the Original unapplied. An already applied
+// effect keeps its repair owner. The next delivery retries that sequence.
 func (s *Executor) drainRemoteOrigin(ctx context.Context, origin hlc.NodeID) error {
 	if len(s.pendingMutations[origin]) == 0 {
 		return nil
@@ -1546,6 +1558,7 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 	defer s.replicationCutMu.closeAdmittedOrigin()
 	m := pending.mutation
 	storedOperation := ""
+	ts := hlcFromProto(m.GetHlc())
 	if !pending.applied {
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
 			return err
@@ -1554,7 +1567,6 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			return err
 		}
 		if s.ledger != nil {
-			ts := hlcFromProto(m.GetHlc())
 			if _, err := s.checkDurableGraphMutationPreflight(m); err != nil {
 				return connect.NewError(connect.CodeInvalidArgument,
 					fmt.Errorf("replication durable queued preflight for origin %x seq %d: %w", origin, seq, err))
@@ -1562,14 +1574,26 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			if err := s.validateDurableRemoteHLC(ts); err != nil {
 				return err
 			}
+			if err := s.checkReceiptEdgeAddCut(m); err != nil {
+				return err
+			}
+			if err := s.checkReceiptEdgeDeleteCut(m); err != nil {
+				return err
+			}
+		}
+		vertexGraph, err := s.replicatedSparseReceiptVertexGraphLocked(m)
+		if err != nil {
+			return err
+		}
+		if s.ledger != nil {
 			if err := s.persistDurableRemoteClockHighWater(ts); err != nil {
 				return err
 			}
 		}
-		var err error
-		storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, pending)
-		if storedOperation == "" && err == nil {
-			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, m)
+		if vertexGraph != nil {
+			storedOperation, err = s.commitReplicatedSparseReceiptVertex(ctx, vertexGraph, m)
+		} else {
+			storedOperation, err = s.commitReplicatedGraphOnlyVertex(ctx, m)
 		}
 		if storedOperation == "" && err == nil {
 			switch m.GetOp().GetOp().(type) {
@@ -1599,13 +1623,13 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 				return err
 			}
 			var err error
-			prepared, err = s.appendGraphLog(pending.walOp, hlcFromProto(m.GetHlc()))
+			prepared, err = s.appendGraphLog(pending.walOp, ts)
 			if err != nil {
 				s.markGraphWALPublicationFault(pending, err)
 				return connect.NewError(connect.CodeUnavailable, fmt.Errorf("replication: relay log append for origin %x seq %d: %w", origin, seq, err))
 			}
 		}
-		if !s.releaseGraphFirstOrigin(origin, seq, hlcFromProto(m.GetHlc()), prepared) {
+		if !s.releaseGraphFirstOrigin(origin, seq, ts, prepared) {
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("replication: noncontiguous publication for origin %x seq %d", origin, seq))
 		}
 	}

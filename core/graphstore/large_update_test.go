@@ -80,7 +80,33 @@ func TestStagedInputBytesRefusesOversizedLease(t *testing.T) {
 				!errors.As(err, &limit) || limit.Kind != test.kind {
 				t.Fatalf("oversized input lease returned %d bytes, %v", got, err)
 			}
+			tagged := classifyStagedSourceCopyLimit(err, true)
+			if !errors.Is(tagged, ErrSourceRetirementStagedLimit) || !errors.Is(tagged, err) {
+				t.Fatalf("exact staged envelope lost its copied Source or Tarp cause: %v", tagged)
+			}
+			if classifyStagedSourceCopyLimit(err, false) != err {
+				t.Fatal("a selector with no copied survivors was allowed to promote")
+			}
 		})
+	}
+}
+
+func TestStagedSourceCopyLimitRejectsInexactOrLateFailures(t *testing.T) {
+	count := &tarp.BatchLimitError{Kind: tarp.BatchInputCountLimit, Limit: tarp.MaxStagedApplyEntries, Actual: tarp.MaxStagedApplyEntries + 1}
+	limit := &tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: count}
+	for _, err := range []error{
+		&tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{Kind: tarp.BatchRecordBytesLimit, Limit: 1024, Actual: 1025}},
+		&tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{Kind: tarp.BatchEntrySizeLimit}},
+		&tarp.OpError{Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrTooLarge},
+		&tarp.OpError{Phase: "data-admission", Outcome: tarp.NotApplied, Err: ErrRowRunScratchBudget},
+		&tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: errors.Join(count, tarp.ErrUnhealthy)},
+		&tarp.OpError{Phase: "input", Outcome: tarp.Unknown, Err: count},
+		&tarp.OpError{Phase: "input", Outcome: tarp.Committed, Err: count},
+		errors.Join(limit, errors.New("sorter close failed")),
+	} {
+		if classifyStagedSourceCopyLimit(err, true) != err {
+			t.Errorf("unsafe Source candidate promotion for %v", err)
+		}
 	}
 }
 

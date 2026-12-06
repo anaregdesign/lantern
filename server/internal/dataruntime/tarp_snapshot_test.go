@@ -698,6 +698,74 @@ func TestTarpReceiptBaselineRejectsIncompleteHiddenGraphBeforeMarker(t *testing.
 	}
 }
 
+func TestTarpReceiptBaselineRejectsMalformedActiveRelayBeforeMarker(t *testing.T) {
+	ctx := t.Context()
+	config := baselineRuntimeTestConfig("")
+	image := newReceiptBaselineTestImage(t, config)
+	config.BaselineCodec = image.codec
+	rt, executor := openTarpReceiptTestRuntime(t, t.TempDir(), config, true)
+	pin, err := executor.pinPublishedOrigins(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.close()
+	cut, err := pin.manifest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(raw []byte) {
+		t.Helper()
+		if err := rt.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			w.Put(tarpServiceKey(gen, tarpRelayManifest), raw)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := cut.encode(rt.tarp.namespace)
+	write(raw[:len(raw)-1])
+	target, err := rt.GraphStore().BeginGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	before, present := rt.log.LastSeq()
+	receiptGeneration := rt.receipt.generation
+	acknowledged := rt.tarp.acknowledgedOrigins.Load()
+	projection := snapshotProjectionSelection{method: snapshotProjectionDetached}
+	projection.bind(target, 0)
+	err = executor.publishTarpReceiptBaseline(ctx, &tarpReceiptInstall{projection: projection}, receiptBaselineMarker{}, nil, nil)
+	if !errors.Is(err, errInvalidTarpRelayManifestWidth) || !receiptBaselineCommitRequiresReopen(err) {
+		t.Fatalf("malformed active relay cut = %v", err)
+	}
+	if after, ok := rt.log.LastSeq(); after != before || ok != present ||
+		rt.receipt.generation != receiptGeneration || rt.tarp.acknowledgedOrigins.Load() != acknowledged {
+		t.Fatal("malformed active relay advanced receipt or Origin publication")
+	}
+	if err := target.Inspect(ctx, func(active, hidden graphstore.GenerationRows) error {
+		if active.ID() != pin.view.Generation {
+			t.Fatalf("refusal selected generation %d instead of %d", active.ID(), pin.view.Generation)
+		}
+		if _, err := hidden.ServiceRecord(tarpReceiptBaseline); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("refusal staged a receipt baseline marker: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target.Abort()
+	write(raw)
+	if err := executor.InstallReceiptBaseline(ctx, image.capture); err != nil {
+		t.Fatalf("valid receipt baseline after correcting the active relay = %v", err)
+	}
+	if last, _ := rt.log.LastSeq(); last != before+1 {
+		t.Fatalf("corrected baseline selected relay position %d, want %d", last, before+1)
+	}
+	if got, err := pin.manifest(ctx); err != nil || got != cut {
+		t.Fatalf("corrected baseline changed the prior pin: %+v/%v", got, err)
+	}
+}
+
 func TestNamespacedTarpReceiptBaselineReusesVerifiedOriginRecovery(t *testing.T) {
 	ctx := t.Context()
 	config := baselineRuntimeTestConfig("")

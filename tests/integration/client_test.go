@@ -19,6 +19,7 @@ import (
 	client "github.com/anaregdesign/lantern/sdks/go"
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/service"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -76,6 +77,116 @@ func TestLantern_PutGetDeleteVertex(t *testing.T) {
 	}
 }
 
+type cancelWireMutationBatch struct {
+	provider.ExecutorObservations
+	armed <-chan context.CancelFunc
+}
+
+func (m cancelWireMutationBatch) OnBatch(op string, size int) {
+	switch op {
+	case "AddEdges", "PutVertices", "DeleteVertices":
+		select {
+		case cancel := <-m.armed:
+			cancel()
+		default:
+		}
+	}
+	m.ExecutorObservations.OnBatch(op, size)
+}
+
+func TestGraphOnlyMutationCancellationOverRealConnect(t *testing.T) {
+	t.Setenv("LANTERN_AUTH_MODE", "off")
+	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
+	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
+	cfg, err := provider.NewConfig(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Search.Enabled = false
+	rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRT)
+	if !rt.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture must use the certified durable Edge writer")
+	}
+
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	armed := make(chan context.CancelFunc, 1)
+	executor := rt.Executor().WithTombstoneTTL(time.Hour).WithHotPathMetrics(cancelWireMutationBatch{
+		ExecutorObservations: provider.ExecutorObservations{DomainMetrics: provider.NewDomainMetrics(prometheus.NewRegistry(), cfg.Observability)},
+		armed:                armed,
+	})
+	peer := rt.Replication()
+	if _, err := provider.NewRuntimeCertified(rt, executor, peer, cfg.Net); err != nil {
+		t.Fatal(err)
+	}
+	capture := connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			if req.Header().Get("X-Test-Cancel-Mutation") != "1" {
+				return next(ctx, req)
+			}
+			requestCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			armed <- cancel
+			return next(requestCtx, req)
+		}
+	})
+	server := newConnectTestServer(t, executor, nil, capture)
+	rpc := graphv1connect.NewLanternServiceClient(h2cClient(), server.url)
+	add := &pb.AddEdgeRequest{Edge: &pb.Edge{Tail: "tail", Head: "head", Weight: 7}}
+	before := executor.LocalSeq(rt.NodeID())
+	request := connect.NewRequest(add)
+	request.Header().Set("X-Test-Cancel-Mutation", "1")
+	if _, err := rpc.AddEdge(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+		t.Fatalf("canceled Add = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+	}
+	key := connect.NewRequest(&pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+	if _, err := rpc.GetEdge(ctx, key); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("canceled Add left an Edge: %v", err)
+	}
+	got, err := rpc.AddEdge(ctx, connect.NewRequest(add))
+	if err != nil || got.Msg.GetEffectiveWeight() != 7 || executor.LocalSeq(rt.NodeID()) != before+1 {
+		t.Fatalf("Add retry = %v/%v, want one committed Source", got, err)
+	}
+	t.Run("conditional Put", func(t *testing.T) {
+		put := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{{Key: "new"}}}
+		before := executor.LocalSeq(rt.NodeID())
+		request := connect.NewRequest(put)
+		request.Header().Set("X-Test-Cancel-Mutation", "1")
+		if _, err := rpc.PutVertices(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+			t.Fatalf("canceled Put = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+		}
+		if _, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "new"})); connect.CodeOf(err) != connect.CodeNotFound {
+			t.Fatalf("canceled Put left a Vertex: %v", err)
+		}
+		got, err := rpc.PutVertices(ctx, connect.NewRequest(put))
+		if err != nil || !slices.Equal(got.Msg.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}) ||
+			executor.LocalSeq(rt.NodeID()) != before+1 {
+			t.Fatalf("Put retry = %v/%v, want one committed Vertex", got, err)
+		}
+	})
+	t.Run("causal Delete", func(t *testing.T) {
+		del := &pb.DeleteVerticesRequest{Keys: []string{"tail", "tail"}}
+		before := executor.LocalSeq(rt.NodeID())
+		request := connect.NewRequest(del)
+		request.Header().Set("X-Test-Cancel-Mutation", "1")
+		if _, err := rpc.DeleteVertices(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+			t.Fatalf("canceled Delete = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+		}
+		if _, err := rpc.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "tail"})); err != nil {
+			t.Fatalf("canceled Delete changed a Vertex: %v", err)
+		}
+		got, err := rpc.DeleteVertices(ctx, connect.NewRequest(del))
+		if err != nil || got.Msg.GetDeleted() != 1 || !slices.Equal(got.Msg.GetExisted(), []bool{true, false}) ||
+			executor.LocalSeq(rt.NodeID()) != before+1 {
+			t.Fatalf("Delete retry = %v/%v, want one committed Delete", got, err)
+		}
+	})
+}
+
 func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	t.Setenv("LANTERN_AUTH_MODE", "off")
 	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
@@ -110,7 +221,7 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	deadline := timestamppb.New(time.Now().UTC().Add(time.Hour))
 	vertex := func(key, value string) *pb.Vertex {
 		v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
-		if key == "sparse:b" {
+		if key == "sparse:a" || key == "sparse:b" {
 			v.Expiration = deadline
 		}
 		return v
@@ -186,9 +297,24 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight || got.Msg.GetEdge().GetExpiration() != nil {
 		t.Fatalf("first retained Edge on isolated endpoints = %v/%v", got, err)
 	}
+	contributionID := graphcache.ContribID{7}
+	adjacent := &pb.Edge{Tail: edge.Tail, Head: "side", Weight: 3}
+	if _, err := second.AddEdge(ctx, connect.NewRequest(&pb.AddEdgeRequest{Edge: adjacent, ContribId: contributionID[:]})); err != nil {
+		t.Fatal(err)
+	}
+	key := wireContributionKey(adjacent.Tail, adjacent.Head, contributionID[:])
+	deleted, err := second.DeleteEdgeContributions(ctx, connect.NewRequest(&pb.DeleteEdgeContributionsRequest{
+		Contributions: []*pb.EdgeContributionKey{key, key, wireContributionKey(adjacent.Tail, "absent", contributionID[:])},
+	}))
+	if err != nil || deleted.Msg.GetDeleted() != 1 || !slices.Equal(deleted.Msg.GetExisted(), []bool{true, false, false}) {
+		t.Fatalf("terminal C2 beside a live Edge = %v/%v", deleted, err)
+	}
 	closeSecond()
 
 	third, closeThird := open()
+	if got, err := third.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: adjacent.Tail, Head: adjacent.Head})); got != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("C2 victim reopened = %v/%v", got, err)
+	}
 	got, err = third.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: edge.Tail, Head: edge.Head}))
 	if err != nil || got.Msg.GetEdge().GetWeight() != edge.Weight {
 		t.Fatalf("Edge with a reopened permanent endpoint = %v/%v", got, err)
@@ -213,9 +339,20 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 	if err != nil || victim.Msg.GetDeleted() != 1 || !slices.Equal(victim.Msg.GetExisted(), []bool{true, false, false}) {
 		t.Fatalf("delete formerly incident Vertex = %v/%v", victim, err)
 	}
+	prefixEdge := &pb.Edge{Tail: "sparse:a", Head: "head", Weight: 2}
+	if _, err := third.AddEdge(ctx, connect.NewRequest(&pb.AddEdgeRequest{Edge: prefixEdge})); err != nil {
+		t.Fatal(err)
+	}
+	prefixEdgeKey := &pb.GetEdgeRequest{Tail: prefixEdge.Tail, Head: prefixEdge.Head}
+	if got, err := third.GetEdge(ctx, connect.NewRequest(prefixEdgeKey)); err != nil || got.Msg.GetEdge().GetWeight() != prefixEdge.Weight {
+		t.Fatalf("connected prefix victim Edge before Delete = %v/%v", got, err)
+	}
 	prefix, err := third.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: "sparse:", Limit: 1}))
 	if err != nil || prefix.Msg.GetDeleted() != 1 {
 		t.Fatalf("ordered prefix Delete = %v/%v", prefix, err)
+	}
+	if got, err := third.GetEdge(ctx, connect.NewRequest(prefixEdgeKey)); got != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("prefix Delete disclosed an Edge with an absent endpoint: %v/%v", got, err)
 	}
 	closeThird()
 

@@ -7,6 +7,7 @@ import (
 	"iter"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -43,6 +44,155 @@ func scanOptions(reverse bool) []tarp.ScanOption {
 	return nil
 }
 
+const graphImageFamilyOffset = 1 + 8
+
+// scanGraphImageRows keeps physical key order for image digests and validates
+// indexed widths before loading DATA. A scan that includes Vertices must cover
+// their complete family so its ordered header proof uses the same cut.
+func scanGraphImageRows(ctx context.Context, snap *tarp.Snapshot, gen uint64, keys iter.Seq2[[]byte, error],
+	includeVertices bool, checkEdgeWidth func(int64) error,
+) iter.Seq2[tarp.Entry, error] {
+	return func(yield func(tarp.Entry, error) bool) {
+		var nextHeader func() (tarp.Entry, error, bool)
+		if includeVertices {
+			prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexMetadataFamily)
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			next, stop := iter.Pull2(projectedEntries(ctx, snap, snap.KeysPrefix(ctx, prefix), true))
+			defer stop()
+			nextHeader = next
+		}
+		readAttachment := func(key []byte) ([]byte, error) {
+			if nextHeader == nil {
+				return nil, ErrInvalidRow
+			}
+			header, err, found := nextHeader()
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("%w: Vertex attachment has no image header", ErrInvalidRow)
+			}
+			proof, err := matchVertexHeader(key, header, graphImageFamilyOffset+1)
+			if err != nil {
+				return nil, err
+			}
+			value, err := readAdmittedVertexAttachment(ctx, snap, key, proof.PayloadBytes)
+			if err != nil {
+				return nil, err
+			}
+			_, err = matchVertexAttachment(proof, value)
+			return value, err
+		}
+		for key, err := range keys {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if len(key) <= graphImageFamilyOffset {
+				yield(tarp.Entry{}, ErrInvalidManifest)
+				return
+			}
+			var value []byte
+			if key[graphImageFamilyOffset] == rowcodec.VertexFamily {
+				value, err = readAttachment(key)
+			} else {
+				value, err = snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+					return checkGraphImageWidth(key, width, checkEdgeWidth)
+				})
+			}
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if !yield(tarp.Entry{Key: key, Value: value}, nil) {
+				return
+			}
+		}
+		if nextHeader != nil {
+			if _, err, more := nextHeader(); err != nil {
+				yield(tarp.Entry{}, err)
+			} else if more {
+				yield(tarp.Entry{}, fmt.Errorf("%w: image Vertex header has no attachment", ErrInvalidRow))
+			}
+		}
+	}
+}
+
+func checkGraphImageWidth(key []byte, width int64, checkEdgeWidth func(int64) error) error {
+	family := key[graphImageFamilyOffset]
+	switch family {
+	case rowcodec.EdgeFamily:
+		return checkEdgeWidth(width)
+	case rowcodec.SourceFamily:
+		return checkSourceValueWidth(width)
+	case byte(VertexBarrier), byte(EdgeBarrier), byte(VertexTombstone), byte(EdgeTombstone), byte(ContributionTombstone):
+		return checkFloorWidth(width)
+	case rowcodec.VertexMetadataFamily:
+		return checkVertexHeaderSize(width)
+	case rowcodec.IncomingEdgeFamily, rowcodec.SourceOrderFamily:
+		return rowcodec.RequireValueWidth(0, "Graph index row")(width)
+	case rowcodec.TopologyFamily:
+		return rowcodec.RequireValueWidth(topology.CountsSize, "topology row")(width)
+	case rowcodec.VertexExpiryFamily:
+		return rowcodec.RequireValueWidth(vertexDeadlineTimeBytes, "Vertex expiry watermark")(width)
+	case rowcodec.VertexTombstoneDeadlineFamily, rowcodec.ContributionTombstoneDeadlineFamily, rowcodec.EdgeTombstoneDeadlineFamily:
+		index := tombstoneDeadlineIndexes[family-rowcodec.VertexTombstoneDeadlineFamily]
+		if len(key) == graphImageFamilyOffset+1 {
+			return rowcodec.RequireValueWidth(int64(len(index.marker)), "tombstone deadline marker")(width)
+		}
+		return index.checkProjectedWidth(width)
+	case rowcodec.SourceRetirementFamily:
+		return retirementRecordAdmission(width)
+	default:
+		return nil
+	}
+}
+
+// GraphStore owns the final four service families. Keep opaque service
+// records on their streaming scan and admit the fixed controls separately.
+func scanGraphImageServices(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[tarp.Entry, error] {
+	prefix := ServicePrefix(gen)
+	lower, upper := tarp.PrefixRange(prefix)
+	controls := append(prefix, edgeFloorCensusFamily)
+	return func(yield func(tarp.Entry, error) bool) {
+		for row, err := range snap.ScanRange(ctx, lower, controls) {
+			if err == nil && len(row.Key) <= len(lower) {
+				err = ErrInvalidManifest
+			}
+			if !yield(row, err) || err != nil {
+				return
+			}
+		}
+		keys := snap.KeysRangeWithAdmission(ctx, controls, upper, func(width int) error {
+			if width != len(controls) {
+				return fmt.Errorf("%w: malformed Graph service control key", ErrInvalidRow)
+			}
+			return nil
+		})
+		for key, err := range keys {
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			width, label := int64(8), "tombstone revision"
+			if key[len(lower)] == edgeFloorCensusFamily {
+				width, label = edgeFloorCensusBytes, "Edge floor census"
+			}
+			value, err := snap.GetDataWithAdmission(ctx, key, rowcodec.RequireValueWidth(width, label))
+			if err != nil {
+				yield(tarp.Entry{}, err)
+				return
+			}
+			if !yield(tarp.Entry{Key: key, Value: value}, nil) {
+				return
+			}
+		}
+	}
+}
+
 // Vertices walks physical Vertex rows. Prefix applies to the key projection
 // before escaping, including embedded NUL. Reverse flips the ordering and
 // direction of the exclusive cursor. The caller evaluates TTL at its read cut.
@@ -65,12 +215,12 @@ func (r *Rows[K, V]) Vertices(ctx context.Context, snap *tarp.Snapshot, gen uint
 				yield(zero, err)
 				return
 			}
-			value, err := r.DecodeVertexBytes(row.entry.Key, row.entry.Vertex)
+			value, err := r.DecodeVertexBytes(row.Key, row.Vertex)
 			if err != nil {
 				yield(zero, err)
 				return
 			}
-			if !yield(VertexEntry[K, V]{row.entry.Key, value}, nil) {
+			if !yield(VertexEntry[K, V]{row.Key, value}, nil) {
 				return
 			}
 		}
@@ -86,9 +236,9 @@ func (r *Rows[K, V]) decodeEdgeKey(k rowcodec.EdgeTuple) (EdgeKey[K], error) {
 	return EdgeKey[K]{Tail: tail, Head: head}, err
 }
 
-func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, opts []tarp.ScanOption, yield func(EdgeEntry[K], error) bool) bool {
+func (r *Rows[K, V]) yieldEdges(rows iter.Seq2[tarp.Entry, error], yield func(EdgeEntry[K], error) bool) bool {
 	var zero EdgeEntry[K]
-	for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper, opts...) {
+	for row, err := range rows {
 		if err != nil {
 			yield(zero, err)
 			return false
@@ -115,29 +265,58 @@ func (r *Rows[K, V]) yieldEdges(ctx context.Context, snap *tarp.Snapshot, bounds
 	return true
 }
 
+func (r *Rows[K, V]) edgeScanBounds(gen uint64, tailPrefix string, after *EdgeKey[K], reverse bool) (scanBounds, error) {
+	prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
+	if err != nil {
+		return scanBounds{}, err
+	}
+	bounds := prefixBounds(append(prefix, tarp.EncodeOrderedStringPrefix(tailPrefix)...))
+	if after != nil {
+		cursor, err := r.edgeKey(gen, rowcodec.EdgeFamily, *after)
+		if err != nil {
+			return scanBounds{}, err
+		}
+		bounds = bounds.after(cursor, reverse)
+	}
+	return bounds, nil
+}
+
+// EdgeHeadersAfterWithReadAdmission reserves the next encoded Edge key and
+// maximum header width before reconstructing the key on the pinned cut.
+func (r *Rows[K, V]) EdgeHeadersAfterWithReadAdmission(ctx context.Context, cut GenerationRows, after *EdgeKey[K],
+	admit func(int) error,
+) iter.Seq2[EdgeEntry[K], error] {
+	return func(yield func(EdgeEntry[K], error) bool) {
+		if cut.generationCut == nil || cut.snapshot == nil {
+			yield(EdgeEntry[K]{}, ErrGenerationChanged)
+			return
+		}
+		bounds, err := r.edgeScanBounds(cut.generation, "", after, false)
+		if err != nil {
+			yield(EdgeEntry[K]{}, err)
+			return
+		}
+		keys := cut.snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+			return admit(width + scopedEdgeValueBytes)
+		})
+		r.yieldEdges(rowcodec.ScanSized(ctx, cut.snapshot, keys, checkEdgeValueWidth), yield)
+	}
+}
+
 // Edges walks physical Edge headers in (tail, head) order. For a partial
 // head it seeks each matching tail once, then reads only the matching head
 // interval. KeysRange avoids loading values to discover the next tail.
 func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64, tailPrefix, headPrefix string, after *EdgeKey[K], reverse bool) iter.Seq2[EdgeEntry[K], error] {
 	return func(yield func(EdgeEntry[K], error) bool) {
 		var zero EdgeEntry[K]
-		p, err := rowcodec.FamilyPrefix(gen, rowcodec.EdgeFamily)
+		bounds, err := r.edgeScanBounds(gen, tailPrefix, after, reverse)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		bounds := prefixBounds(append(p, tarp.EncodeOrderedStringPrefix(tailPrefix)...))
-		if after != nil {
-			cursor, err := r.edgeKey(gen, rowcodec.EdgeFamily, *after)
-			if err != nil {
-				yield(zero, err)
-				return
-			}
-			bounds = bounds.after(cursor, reverse)
-		}
 		opts := scanOptions(reverse)
 		if headPrefix == "" {
-			r.yieldEdges(ctx, snap, bounds, opts, yield)
+			r.yieldEdges(snap.ScanRange(ctx, bounds.lower, bounds.upper, opts...), yield)
 			return
 		}
 		head := tarp.EncodeOrderedStringPrefix(headPrefix)
@@ -166,7 +345,7 @@ func (r *Rows[K, V]) Edges(ctx context.Context, snap *tarp.Snapshot, gen uint64,
 			}
 			tailRange := prefixBounds(tail)
 			match := bounds.intersect(prefixBounds(append(tail, head...)))
-			if !r.yieldEdges(ctx, snap, match, opts, yield) {
+			if !r.yieldEdges(snap.ScanRange(ctx, match.lower, match.upper, opts...), yield) {
 				return
 			}
 			if reverse {

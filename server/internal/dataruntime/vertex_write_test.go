@@ -28,6 +28,342 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestCertifiedGraphOnlyLocalVertexRefusalRollsBackBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		put, d4, overPending bool
+	}{
+		{name: "Put", put: true},
+		{name: "causal Delete", d4: true},
+		{name: "floor-free Delete"},
+		{name: "Put over peer Original", put: true, overPending: true},
+		{name: "causal Delete over peer Original", d4: true, overPending: true},
+		{name: "floor-free Delete over peer Original", overPending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			executor, public := runtime.Executor(), runtime.Executor().Public()
+			if tc.d4 {
+				executor.WithTombstoneTTL(time.Hour)
+			}
+			const key = "vertex"
+			value := func(key, text string) *pb.Vertex {
+				return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: text}}
+			}
+			if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: value(key, "old")}); err != nil {
+				t.Fatal(err)
+			}
+			write := runtime.tarp.stage
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("decline staged local Vertex write")}
+			peer := hlc.NodeID{2}
+			var original *pb.Mutation
+			var held *pendingMutation
+			if tc.overPending {
+				if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: key, Head: "head", Weight: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				original = &pb.Mutation{
+					Origin: peer[:], Seq: 1, Hlc: newHLC(runtime.clock.Now().WallNs, peer), NamespaceFormat: keyspace.Version,
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+						Vertex: value(keyspace.DataPrefix+"held", "peer"),
+					}}},
+				}
+				runtime.tarp.stage = func(context.Context, uint64, *tarp.Snapshot, graphstore.Writer,
+					graphcache.StorageKeys[string], graphcache.StorageRowWriter[string, *pb.Vertex]) error {
+					return refusal
+				}
+				err := retainPeerGraphOriginalForTest(t, executor, original)
+				runtime.tarp.stage = write
+				held = executor.pendingMutations[peer][1]
+				if !errors.Is(err, refusal) || held == nil || !held.applied || !held.faulted || executor.publicationFaultCount != 1 {
+					t.Fatalf("fixture did not retain the applied peer Original: %+v/%v", held, err)
+				}
+			}
+			logLen, localSeq := runtime.log.Len(), requireCommittedOriginSequence(t, executor, runtime.NodeID())
+			faults, pendingCount, pendingBytes := executor.publicationFaultCount, executor.pendingCount, executor.pendingBytes
+			old, err := runtime.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			views := runtime.GraphStore().StorageObservation().GraphReadViews
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkVertex := func(want string) {
+				t.Helper()
+				reply, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+				if executor.publicationFaultCount != 0 {
+					if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+						t.Fatalf("public read crossed the held peer cut: %v/%v", reply, err)
+					}
+					v, found, err := runtime.graph.ReadVertex(keyspace.DataPrefix + key)
+					if err != nil || found != (want != "") || v.GetString_() != want {
+						t.Fatalf("applied Vertex = %v/%t/%v, want %q", v, found, err, want)
+					}
+				} else if want == "" {
+					if connect.CodeOf(err) != connect.CodeNotFound {
+						t.Fatalf("public Vertex = %v/%v, want absent", reply, err)
+					}
+				} else if err != nil || reply.GetVertex().GetString_() != want {
+					t.Fatalf("public Vertex = %v/%v, want %q", reply, err, want)
+				}
+			}
+			var got proto.Message
+			attempt := func() error {
+				if tc.put {
+					response, err := public.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+						value(key, "middle"), value(key, "new"),
+					}})
+					got = response
+					return err
+				}
+				response, err := public.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: []string{key, key, "absent"}})
+				got = response
+				return err
+			}
+			writes := 0
+			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				local, ok := writer.(*localVertexWALWriter)
+				if !ok || local.repairing() {
+					t.Fatalf("fresh local Vertex used %T", writer)
+				}
+				if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				writes++
+				return refusal
+			}
+			err = attempt()
+			runtime.tarp.stage = write
+			if connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, refusal) || writes == 0 ||
+				executor.pendingLocalMutation != nil || executor.publicationFaultCount != faults || executor.receiptCommitFaulted ||
+				executor.pendingCount != pendingCount || executor.pendingBytes != pendingBytes ||
+				runtime.GraphStore().CommittedRevision() != old.Revision || runtime.log.Len() != logLen ||
+				runtime.GraphStore().StorageObservation().GraphReadViews != views ||
+				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != localSeq {
+				t.Fatalf("definite refusal changed the selected cut or left repair work: result %v, error %v", got, err)
+			}
+			checkVertex("old")
+			if err := attempt(); err != nil {
+				t.Fatal(err)
+			}
+			switch reply := got.(type) {
+			case *pb.PutVerticesResponse:
+				if !slices.Equal(reply.GetOutcomes(), []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}) {
+					t.Fatalf("retry lost request-aligned Put outcomes: %v", reply)
+				}
+			case *pb.DeleteVerticesResponse:
+				if reply.GetDeleted() != 1 || !slices.Equal(reply.GetExisted(), []bool{true, false, false}) {
+					t.Fatalf("retry lost request-aligned Delete outcomes: %v", reply)
+				}
+			}
+			if runtime.GraphStore().CommittedRevision() != old.Revision+1 || runtime.log.Len() != logLen+1 ||
+				requireCommittedOriginSequence(t, executor, runtime.NodeID()) != localSeq+1 {
+				t.Fatal("retry did not select a single Graph, relay and Origin cut")
+			}
+			want := ""
+			if tc.put {
+				want = "new"
+			}
+			checkVertex(want)
+			row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+key)
+			if err != nil || !found || row.Value.GetString_() != "old" {
+				t.Fatalf("prior pin lost the preimage: %v/%t/%v", row.Value, found, err)
+			}
+			if held != nil {
+				if executor.pendingMutations[peer][1] != held || executor.publicationFaultCount != faults ||
+					requireCommittedOriginSequence(t, executor, peer) != 0 {
+					t.Fatal("the disjoint retry selected or replaced the held peer Original")
+				}
+				if err := executor.ApplyMutation(ctx, original); err != nil {
+					t.Fatal(err)
+				}
+				retained := mustRetainedPayloads(t, runtime.log)
+				got, ok := graphMutationFromLog(retained[len(retained)-1].Op)
+				if !ok || !proto.Equal(got, original) || executor.pendingCount != 0 || executor.pendingBytes != 0 ||
+					executor.publicationFaultCount != 0 || requireCommittedOriginSequence(t, executor, peer) != 1 {
+					t.Fatalf("the earlier Original did not settle independently: %v", got)
+				}
+				checkVertex(want)
+			}
+		})
+	}
+}
+
+func TestCertifiedLocalVertexCancellationBeforeWAL(t *testing.T) {
+	for _, profile := range []string{"GraphOnly", "Receipt"} {
+		t.Run(profile, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			var rt *ServingRuntime
+			var executor *Executor
+			if profile == "Receipt" {
+				rt, executor = openTarpReceiptTestRuntimeWithStoragePolicy(t, dir, certifiedReceiptOrdinaryAddConfig(dir), true, true)
+				if executor.sparseReceiptVertexGraph() == nil {
+					t.Fatal("expected a certified stored Receipt Vertex cut")
+				}
+			} else {
+				rt = openDurableD3SnapshotTestRuntime(t, dir, 1)
+				executor = rt.Executor()
+				if !executor.hasCertifiedGraphOnlyVertexOwner(rt.graph) {
+					t.Fatal("expected a certified GraphOnly Vertex cut")
+				}
+			}
+			executor.WithTombstoneTTL(time.Hour)
+			api := executor.Public()
+			const floorFreeKey = "floor-free"
+			seed := &pb.Vertex{Key: "seed", Value: &pb.Vertex_String_{String_: "original"}}
+			if _, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{seed, {Key: floorFreeKey}}}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := old.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			type selectedCut struct{ relay, origin, revision uint64 }
+			selected := func(t *testing.T) selectedCut {
+				t.Helper()
+				tip, _ := rt.log.LastSeq()
+				return selectedCut{tip, requireCommittedOriginSequence(t, executor, rt.NodeID()), rt.GraphStore().CommittedRevision()}
+			}
+			checkCanceled := func(t *testing.T, apply func(context.Context, context.CancelFunc) error) selectedCut {
+				t.Helper()
+				before := selected(t)
+				views := rt.GraphStore().StorageObservation().GraphReadViews
+				requestCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				err := apply(requestCtx, cancel)
+				after := selected(t)
+				if connect.CodeOf(err) != connect.CodeCanceled || !errors.Is(err, context.Canceled) ||
+					after != before ||
+					rt.GraphStore().StorageObservation().GraphReadViews != views ||
+					executor.pendingLocalMutation != nil || executor.publicationFaultCount != 0 || executor.receiptCommitFaulted {
+					t.Fatalf("canceled Vertex write = %v; selected cut %+v -> %+v", err, before, after)
+				}
+				return before
+			}
+			checkRetry := func(t *testing.T, before selectedCut, commits uint64) {
+				t.Helper()
+				want := selectedCut{before.relay + commits, before.origin + commits, before.revision + commits}
+				if after := selected(t); after != want {
+					t.Fatalf("retry selected %+v, want %+v", after, want)
+				}
+			}
+			checkCanceledAtBatch := func(t *testing.T, op string, apply func(context.Context) error) selectedCut {
+				t.Helper()
+				return checkCanceled(t, func(ctx context.Context, cancel context.CancelFunc) error {
+					executor.WithHotPathMetrics(cancelOnBatch{operation: op, cancel: cancel})
+					defer executor.WithHotPathMetrics(noopHotPathMetrics{})
+					return apply(ctx)
+				})
+			}
+			for _, tc := range []struct {
+				name    string
+				items   []*pb.Vertex
+				want    []pb.PutOutcome
+				commits uint64
+			}{
+				{"all-skipped Put", []*pb.Vertex{seed}, []pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET}, 0},
+				{"conditional Put", []*pb.Vertex{seed, {Key: "fresh"}},
+					[]pb.PutOutcome{pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE}, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					request := &pb.PutVerticesRequest{IfAbsent: true, Vertices: tc.items}
+					before := checkCanceledAtBatch(t, "PutVertices", func(ctx context.Context) error {
+						_, err := api.PutVertices(ctx, request)
+						return err
+					})
+					reply, err := api.PutVertices(ctx, request)
+					if err != nil || !slices.Equal(reply.GetOutcomes(), tc.want) {
+						t.Fatalf("conditional Put retry = %v/%v", reply, err)
+					}
+					checkRetry(t, before, tc.commits)
+				})
+			}
+			for _, tc := range []struct {
+				name, key string
+				ttl       time.Duration
+			}{{"causal Delete", seed.GetKey(), time.Hour}, {"floor-free Delete", floorFreeKey, 0}} {
+				t.Run(tc.name, func(t *testing.T) {
+					executor.WithTombstoneTTL(tc.ttl)
+					request := &pb.DeleteVerticesRequest{Keys: []string{tc.key, tc.key}}
+					before := checkCanceledAtBatch(t, "DeleteVertices", func(ctx context.Context) error {
+						_, err := api.DeleteVertices(ctx, request)
+						return err
+					})
+					reply, err := api.DeleteVertices(ctx, request)
+					if err != nil || reply.GetDeleted() != 1 || !slices.Equal(reply.GetExisted(), []bool{true, false}) {
+						t.Fatalf("exact Delete retry = %v/%v", reply, err)
+					}
+					checkRetry(t, before, 1)
+				})
+			}
+			if profile == "GraphOnly" {
+				t.Run("after reversible Delete stage", func(t *testing.T) {
+					key := keyspace.DataPrefix + "late"
+					if _, err := api.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "late"}}); err != nil {
+						t.Fatal(err)
+					}
+					before := checkCanceled(t, func(ctx context.Context, cancel context.CancelFunc) error {
+						gate := executor.lockPublicationGate("local_delete", false)
+						defer gate.Unlock()
+						if err := executor.prepareLocalMutationLocked(); err != nil {
+							t.Fatal(err)
+						}
+						keys := []string{key}
+						publication, err := executor.beginLocalVertexPublication(ctx, rt.graph, keys)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer publication.leave()
+						if !publication.rollbackFreshVertex {
+							t.Fatal("Delete did not qualify for certified staging")
+						}
+						stamp := executor.clock.Now()
+						stage, err := rt.graph.BeginGraphOnlyVertexDelete(ctx, keys, stamp, time.Time{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						publication.graph = stage
+						if !slices.Equal(stage.Result().Existed(), []bool{true}) {
+							t.Fatal("stage did not own the live Vertex")
+						}
+						cancel()
+						op := &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: keys}}}
+						_, err = executor.deleteStagedLocalVerticesLocked(ctx, stage, op, stamp, time.Time{}, false, publication)
+						if publication.attempted {
+							t.Fatal("canceled Delete entered the WAL attempt")
+						}
+						return err
+					})
+					reply, err := api.DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "late"})
+					if err != nil || !reply.GetExisted() {
+						t.Fatalf("after-stage Delete retry = %v/%v", reply, err)
+					}
+					checkRetry(t, before, 1)
+				})
+			}
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+seed.GetKey())
+			if err != nil || !found || row.Value.GetString_() != seed.GetString_() {
+				t.Fatalf("old pin after canceled attempts and retries = %v/%t/%v", row.Value, found, err)
+			}
+		})
+	}
+}
+
 func TestVertexPutPublishesOneCutThroughTarpStagedApply(t *testing.T) {
 	for _, receipt := range []bool{false, true} {
 		name := "GraphOnly"
@@ -4620,6 +4956,354 @@ func TestSparseReceiptRuntimePublishesReceiptlessPeerVertexEffects(t *testing.T)
 					t.Fatalf("peer D4 after reopen = %v/%t/%v", d4, found, err)
 				}
 				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCertifiedReceiptDisjointPeerVertexDuringAddRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		delete, floorFree, addFirst bool
+	}{
+		{name: "Put selects first"},
+		{name: "Put selects second", addFirst: true},
+		{name: "causal Delete selects first", delete: true},
+		{name: "causal Delete selects second", delete: true, addFirst: true},
+		{name: "floor-free Delete selects first", delete: true, floorFree: true},
+		{name: "floor-free Delete selects second", delete: true, floorFree: true, addFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openCertifiedReceiptOrdinaryAddRuntime(t)
+			cfg := certifiedReceiptOrdinaryAddConfig(rt.GraphStore().Directory())
+			if tc.floorFree {
+				s.WithTombstoneTTL(0)
+			}
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse peer Vertex WAL")}
+			addPair := graphstore.EdgeKey[string]{Tail: "data:x", Head: "data:y"}
+			add := holdPeerProtectedAddForTest(t, rt, s, addPair, true, refusal)
+			addOrigin := hlc.NodeID(add.GetOrigin())
+			held := s.provedPeerGraphOwner(addOrigin)
+			original, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeTip, _ := rt.log.LastSeq()
+
+			mutation := func(origin hlc.NodeID, key string, wall time.Time) *pb.Mutation {
+				m := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: 1, Hlc: newHLC(wall.UnixNano(), origin)}
+				if tc.delete {
+					if !tc.floorFree {
+						m.TombstoneExpiration = timestamppb.New(wall.Add(time.Hour))
+					}
+					m.Op = &pb.MutationOp{Op: &pb.MutationOp_DeleteVertices{DeleteVertices: &pb.DeleteVerticesRequest{Keys: []string{key, key}}}}
+				} else {
+					v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "selected peer"}, Expiration: timestamppb.New(wall.Add(time.Hour))}
+					m.Op = &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{ReplicatedPutVertices: &pb.ReplicatedPutVertices{
+						Entries: []*pb.ReplicatedPutVertex{{Outcome: &pb.ReplicatedPutVertex_Live{Live: v}}},
+					}}}
+				}
+				return m
+			}
+			overlapOrigin := hlc.NodeID{0xe1}
+			overlap := mutation(overlapOrigin, addPair.Tail, s.remoteValidationWall().Add(hlc.DefaultMaxSkew/2))
+			highWater, revision := rt.ReceiptStats().HighWaterMillis, rt.GraphStore().CommittedRevision()
+			if overlap.GetHlc().GetWallNs()/int64(time.Millisecond) <= highWater {
+				t.Fatal("overlap fixture would not observe a new clock")
+			}
+			if err := s.ApplyMutation(ctx, overlap); connect.CodeOf(err) != connect.CodeUnavailable ||
+				rt.ReceiptStats().HighWaterMillis != highWater || rt.GraphStore().CommittedRevision() != revision ||
+				requireCommittedOriginSequence(t, s, overlapOrigin) != 0 {
+				t.Errorf("overlapping Vertex persisted its clock or acquired publication: %v", err)
+			}
+			queued := s.pendingMutations[overlapOrigin][1]
+			if queued == nil || !proto.Equal(queued.mutation, overlap) || queued.applied || queued.faulted ||
+				queued.walOp != nil || queued.originProof != nil {
+				t.Errorf("overlapping Vertex did not retain only its delivery: %+v", queued)
+			}
+
+			const target = "data:a"
+			vertexOrigin := hlc.NodeID{0xe2}
+			fresh := mutation(vertexOrigin, target, time.Unix(0, add.GetHlc().GetWallNs()))
+			if fresh.GetHlc().GetWallNs()/int64(time.Millisecond) > highWater {
+				t.Fatal("independent Vertex fixture needs an already observed wall time")
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkCut := func(view *graphstore.ReadView, vertexSelected, addSelected bool) {
+				t.Helper()
+				vertex, found, err := rows.GetVertex(view.Snapshot, view.Generation, target)
+				live := fresh.GetOp().GetReplicatedPutVertices().GetEntries()
+				wantPresent := !vertexSelected || !tc.delete
+				if err != nil || found != wantPresent ||
+					vertexSelected && !tc.delete && !proto.Equal(vertex.Value, live[0].GetLive()) ||
+					!vertexSelected && vertex.Value.GetString_() != "" {
+					t.Fatalf("Vertex on selected=%t cut = %+v/%t/%v", vertexSelected, vertex, found, err)
+				}
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: target})
+				if err != nil || found != (vertexSelected && tc.delete && !tc.floorFree) ||
+					found && (floor.HLC != hlcFromProto(fresh.GetHlc()) || !floor.Expiration.Equal(fresh.GetTombstoneExpiration().AsTime())) {
+					t.Fatalf("Vertex D4 on selected=%t cut = %+v/%t/%v", vertexSelected, floor, found, err)
+				}
+				degree, err := rows.GetTopologyDegree(view.Snapshot, view.Generation, target)
+				if err != nil || degree != (graphstore.TopologyDegree{Out: 1}) {
+					t.Fatalf("Vertex incidence on selected=%t cut = %+v/%v", vertexSelected, degree, err)
+				}
+				detail, err := rows.OrderedEdgeAt(ctx, view.Rows(), addPair, time.Unix(0, fresh.GetHlc().GetWallNs()))
+				want := float32(2)
+				if addSelected {
+					want = 5
+				}
+				if err != nil || !detail.Found || detail.Weight != want {
+					t.Fatalf("Add on selected=%t cut = %+v/%v, want %g", addSelected, detail, err, want)
+				}
+			}
+			checkSelected := func(vertexSelected, addSelected bool) {
+				t.Helper()
+				if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+					checkCut(view, vertexSelected, addSelected)
+					_, err := view.Rows().VerifyTopology(ctx)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, pin *tarp.Snapshot, w graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				_, put := writer.(*graphcache.VertexPutTransaction[string, *pb.Vertex])
+				_, del := writer.(*graphcache.VertexDeleteTransaction[string, *pb.Vertex])
+				if put != !tc.delete || del != tc.delete {
+					t.Fatalf("dirty peer Vertex writer = %T, deleting=%t", writer, tc.delete)
+				}
+				if err := stage(ctx, gen, pin, w, keys, writer); err != nil {
+					return err
+				}
+				return refusal
+			}
+			err = s.ApplyMutation(ctx, fresh)
+			rt.tarp.stage = stage
+			pending := s.pendingMutations[vertexOrigin][1]
+			if tip, _ := rt.log.LastSeq(); !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable ||
+				tip != beforeTip || requireCommittedOriginSequence(t, s, vertexOrigin) != 0 || requireCommittedOriginSequence(t, s, addOrigin) != 0 ||
+				rt.GraphStore().CommittedRevision() != revision || rt.ReceiptStats().HighWaterMillis != highWater ||
+				pending == nil || !proto.Equal(pending.mutation, fresh) || pending.applied || pending.faulted || pending.walOp != nil ||
+				pending.originProof != nil || s.publicationFaultCount != 1 || s.receiptCommitFaulted || s.provedPeerGraphOwner(addOrigin) != held {
+				t.Fatalf("disjoint peer Vertex did not refuse as its own staged writer: %v", err)
+			}
+			retained, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil || !bytes.Equal(original, retained) {
+				t.Fatalf("Vertex stage changed earlier Add Original: %v", err)
+			}
+			checkSelected(false, false)
+			apply := func(m *pb.Mutation) {
+				t.Helper()
+				if err := s.ApplyMutation(ctx, m); err != nil || requireCommittedOriginSequence(t, s, hlc.NodeID(m.GetOrigin())) != 1 {
+					t.Fatalf("retry origin %x: %v", m.GetOrigin(), err)
+				}
+			}
+			if tc.addFirst {
+				apply(add)
+				checkSelected(false, true)
+			}
+			apply(fresh)
+			checkSelected(true, tc.addFirst)
+			if !tc.addFirst {
+				apply(add)
+			}
+			checkSelected(true, true)
+			checkCut(old, false, false)
+			checkRelay := func() {
+				t.Helper()
+				entries := mustRetainedPayloads(t, rt.log)
+				vertexEntry, addEntry := entries[len(entries)-2], entries[len(entries)-1]
+				vertexSeq, addSeq := beforeTip+1, beforeTip+2
+				if tc.addFirst {
+					vertexEntry, addEntry = addEntry, vertexEntry
+					vertexSeq, addSeq = addSeq, vertexSeq
+				}
+				m, ok := graphMutationFromLog(vertexEntry.Op)
+				if vertexEntry.Seq != vertexSeq || !ok || !proto.Equal(m, fresh) {
+					t.Fatalf("Vertex retry lost its Original or Relay order: %+v", vertexEntry)
+				}
+				got, err := encodeReceiptWALUnion(addEntry.Op)
+				if addEntry.Seq != addSeq || err != nil || !bytes.Equal(got, original) {
+					t.Fatalf("Add repair lost its Original or Relay order: %+v/%v", addEntry, err)
+				}
+			}
+			checkRelay()
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
+			if tc.floorFree {
+				s.WithTombstoneTTL(0)
+			}
+			checkSelected(true, true)
+			apply(fresh)
+			apply(add)
+			if tip, _ := rt.log.LastSeq(); tip != beforeTip+2 {
+				t.Fatalf("Full reopen or duplicate replay changed Relay: %d, want %d", tip, beforeTip+2)
+			}
+			checkRelay()
+		})
+	}
+}
+
+func TestCertifiedReceiptDisjointLocalVertexDuringAddRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		delete   bool
+		ttl      time.Duration
+		addFirst bool
+	}{
+		{name: "Put selects first"},
+		{name: "causal Delete selects first", delete: true, ttl: time.Hour},
+		{name: "floor-free Delete selects second", delete: true, addFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openCertifiedReceiptOrdinaryAddRuntime(t)
+			cfg := certifiedReceiptOrdinaryAddConfig(rt.GraphStore().Directory())
+			s.WithTombstoneTTL(tc.ttl)
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse local Vertex WAL")}
+			add := holdPeerProtectedAddForTest(t, rt, s, graphstore.EdgeKey[string]{Tail: "data:x", Head: "data:y"}, true, refusal)
+			addOrigin := hlc.NodeID(add.GetOrigin())
+			held := s.provedPeerGraphOwner(addOrigin)
+			original, err := encodeReceiptWALUnion(held.walOp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := rt.GraphStore().Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+
+			write := func(keys ...string) error {
+				t.Helper()
+				api := s.Public()
+				if tc.delete {
+					reply, err := api.DeleteVertices(ctx, &pb.DeleteVerticesRequest{Keys: keys})
+					if err == nil && (reply.GetDeleted() != 1 || !slices.Equal(reply.GetExisted(), []bool{true, false})) {
+						t.Fatalf("local Delete lost request-order outcomes: %v", reply)
+					}
+					return err
+				}
+				vertices := make([]*pb.Vertex, len(keys))
+				for i, key := range keys {
+					vertices[i] = &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: "local"}}
+				}
+				reply, err := api.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: vertices})
+				if err == nil && !slices.Equal(reply.GetOutcomes(), []pb.PutOutcome{
+					pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE,
+				}) {
+					t.Fatalf("local Put lost request-order outcomes: %v", reply)
+				}
+				return err
+			}
+			local := rt.NodeID()
+			beforeOrigin := requireCommittedOriginSequence(t, s, local)
+			beforeTip, _ := rt.log.LastSeq()
+			beforeViews := rt.GraphStore().StorageObservation().GraphReadViews
+			checkRefusal := func(err error) {
+				t.Helper()
+				tip, _ := rt.log.LastSeq()
+				if connect.CodeOf(err) != connect.CodeUnavailable || s.pendingLocalMutation != nil ||
+					s.provedPeerGraphOwner(addOrigin) != held || s.publicationFaultCount != 1 || s.receiptCommitFaulted ||
+					tip != beforeTip || rt.GraphStore().CommittedRevision() != old.Revision ||
+					rt.GraphStore().StorageObservation().GraphReadViews != beforeViews ||
+					requireCommittedOriginSequence(t, s, local) != beforeOrigin || requireCommittedOriginSequence(t, s, addOrigin) != 0 {
+					t.Errorf("local Vertex refusal changed publication or the earlier Original: %v", err)
+				}
+			}
+			checkRefusal(write("a", "x"))
+			stage := rt.tarp.stage
+			rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				vertexWriter, ok := writer.(*localVertexWALWriter)
+				if !ok || vertexWriter.repairing() || vertexWriter.dirtyCut {
+					t.Fatalf("local writer did not own a staged selected cut: %T", writer)
+				}
+				if err := stage(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				return refusal
+			}
+			err = write("a", "a")
+			rt.tarp.stage = stage
+			checkRefusal(err)
+			if !errors.Is(err, refusal) {
+				t.Fatalf("disjoint local Vertex did not reach the selected writer: %v", err)
+			}
+
+			repair := func() {
+				t.Helper()
+				if err := s.ApplyMutation(ctx, add); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.addFirst {
+				repair()
+			}
+			if err := write("a", "a"); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.addFirst {
+				if s.provedPeerGraphOwner(addOrigin) != held || requireCommittedOriginSequence(t, s, addOrigin) != 0 {
+					t.Fatal("selecting the local Vertex consumed the earlier Add")
+				}
+				repair()
+			}
+
+			rows, err := diskRows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior, found, err := rows.GetVertex(old.Snapshot, old.Generation, "data:a")
+			if err != nil || !found || prior.Value.GetString_() != "" {
+				t.Fatalf("old pin lost the original Vertex: %+v/%t/%v", prior, found, err)
+			}
+			if err := errors.Join(old.Close(), rt.Close()); err != nil {
+				t.Fatal(err)
+			}
+			rt, s = reopenCertifiedReceiptOrdinaryAddRuntime(t, cfg, 2)
+			reply, err := s.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "a"})
+			if tc.delete && connect.CodeOf(err) != connect.CodeNotFound || !tc.delete && (err != nil || reply.GetVertex().GetString_() != "local") {
+				t.Fatalf("reopened local Vertex = %v/%v", reply, err)
+			}
+			entries := mustRetainedPayloads(t, rt.log)
+			vertexEntry, addEntry := entries[len(entries)-2], entries[len(entries)-1]
+			if tc.addFirst {
+				vertexEntry, addEntry = addEntry, vertexEntry
+			}
+			got, err := encodeReceiptWALUnion(addEntry.Op)
+			m, ok := graphMutationFromLog(vertexEntry.Op)
+			tip, _ := rt.log.LastSeq()
+			if err != nil || !bytes.Equal(got, original) || !ok || hlc.NodeID(m.GetOrigin()) != local ||
+				m.GetSeq() != beforeOrigin+1 || tip != beforeTip+2 ||
+				requireCommittedOriginSequence(t, s, addOrigin) != 1 || requireCommittedOriginSequence(t, s, local) != beforeOrigin+1 {
+				t.Fatalf("reopened Relay/Origin lost either publication: %v/%v", m, err)
+			}
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				floor, found, err := rows.GetFloor(view.Snapshot, view.Generation, graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "data:a"})
+				if err != nil || found != (tc.delete && tc.ttl > 0) || found && floor.HLC != vertexEntry.HLC {
+					t.Fatalf("reopened local D4 = %+v/%t/%v", floor, found, err)
+				}
+				_, err = view.Rows().VerifyTopology(ctx)
+				return err
 			}); err != nil {
 				t.Fatal(err)
 			}

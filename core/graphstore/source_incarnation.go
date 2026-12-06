@@ -70,41 +70,47 @@ func readEdgeSourceSelection(ctx context.Context, db *DB, snap *tarp.Snapshot, p
 	if err != nil {
 		return EdgeSourceSelection{}, err
 	}
-	selection := EdgeSourceSelection{db: db, pair: pair}
-	value, err := snap.GetContext(ctx, physical)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return selection, nil
-	}
+	header, found, err := readScopedEdgeSourceHeader(ctx, snap, physical)
 	if err != nil {
 		return EdgeSourceSelection{}, err
 	}
-	selection.header, err = decodeScopedEdge(value)
-	selection.found = err == nil
-	return selection, err
+	return EdgeSourceSelection{db: db, pair: pair, header: header, found: found}, nil
+}
+
+func readScopedEdgeSourceHeader(ctx context.Context, snap *tarp.Snapshot, key []byte) (selectedSourceHeader, bool, error) {
+	return rowcodec.ReadSized(ctx, snap, key, decodeScopedEdge, nil, rowcodec.RequireValueWidth(scopedEdgeValueBytes, "scoped Edge header"))
 }
 
 // edgeSourceScopeOnCut accepts both shapes while the isolated format cutover
 // is assembled. The legacy shape is removed when all writers are scoped.
 func (r *Rows[K, V]) edgeSourceScopeOnCut(ctx context.Context, snap *tarp.Snapshot, generation uint64, key EdgeKey[K]) (EdgeSourceSelection, error) {
+	return r.edgeSourceProbeScopeOnCut(ctx, snap, generation, key, nil)
+}
+
+func (r *Rows[K, V]) edgeSourceProbeScopeOnCut(ctx context.Context, snap *tarp.Snapshot, generation uint64, key EdgeKey[K], admit func(int) error) (EdgeSourceSelection, error) {
 	pair, err := r.edgeTuple(generation, rowcodec.EdgeFamily, key)
 	if err != nil {
 		return EdgeSourceSelection{}, err
+	}
+	if admit != nil {
+		width := rowcodec.EdgeKeyBytes(pair)
+		// The header lookup and both seek bounds, including the scoped
+		// incarnation and optional local-ordinal prefix byte.
+		if err := admit(width + scopedEdgeValueBytes + 2*(width+8+1)); err != nil {
+			return EdgeSourceSelection{}, err
+		}
 	}
 	physical, err := rowcodec.EncodeEdgeKey(pair)
 	if err != nil {
 		return EdgeSourceSelection{}, err
 	}
 	selected := EdgeSourceSelection{pair: pair}
-	value, err := snap.GetContext(ctx, physical)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return selected, nil
-	}
-	if err != nil {
-		return EdgeSourceSelection{}, err
-	}
-	selected.header, err = decodeSourceSelectionHeader(value)
-	selected.found = err == nil
+	selected.header, selected.found, err = readEdgeSourceHeader(ctx, snap, physical, nil)
 	return selected, err
+}
+
+func readEdgeSourceHeader(ctx context.Context, snap *tarp.Snapshot, key []byte, charge func(int) error) (selectedSourceHeader, bool, error) {
+	return rowcodec.ReadSized(ctx, snap, key, decodeSourceSelectionHeader, charge, checkEdgeValueWidth)
 }
 
 func decodeSourceSelectionHeader(value []byte) (selectedSourceHeader, error) {
@@ -163,7 +169,17 @@ func oneSourceRange(bounds scanBounds) iter.Seq2[scanBounds, error] {
 // first candidate descriptor and also check its predecessor, which can
 // contain a resumed lower bound inside its Source scope.
 func sourceRanges(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte, bounds scanBounds) (iter.Seq2[scanBounds, error], error) {
-	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	return sourceRangesWithProgress(ctx, snap, gen, family, bounds, nil)
+}
+
+type sourceRangeProgress struct {
+	resumeAfterScope bool
+	admit            func(int64) error
+	skip             func(upper []byte) bool
+}
+
+func sourceRangesWithProgress(ctx context.Context, snap *tarp.Snapshot, gen uint64, family byte, bounds scanBounds, progress *sourceRangeProgress) (iter.Seq2[scanBounds, error], error) {
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return nil, err
 	}
@@ -174,10 +190,10 @@ func sourceRanges(ctx context.Context, snap *tarp.Snapshot, gen uint64, family b
 	if err != nil {
 		return nil, err
 	}
-	return sourcesOutsideRetirement(ctx, snap, ledger, family, bounds)
+	return sourcesOutsideRetirement(ctx, snap, ledger, family, bounds, progress)
 }
 
-func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger sourceRetirementLedger, family byte, bounds scanBounds) (iter.Seq2[scanBounds, error], error) {
+func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger sourceRetirementLedger, family byte, bounds scanBounds, progress *sourceRangeProgress) (iter.Seq2[scanBounds, error], error) {
 	prefix, err := sourceRetirementPrefix(ledger.generation)
 	if err != nil {
 		return nil, err
@@ -187,6 +203,17 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 	start[9] = rowcodec.SourceRetirementFamily
 	if bytes.Equal(start, prefix) {
 		start = append(start, 0)
+	}
+	admit := retireDescriptorKeyAdmission
+	if progress != nil {
+		admit = func(width int) error {
+			if err := retireDescriptorKeyAdmission(width); err != nil {
+				return err
+			}
+			// The descriptor, translated prefix and both range bounds
+			// can coexist with the descriptor value.
+			return progress.admit(4*int64(width) + sourceRetirementFieldsBytes)
+		}
 	}
 	return func(yield func(scanBounds, error) bool) {
 		lower := bounds.lower
@@ -200,21 +227,7 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 			if bytes.Compare(retired.upper, lower) <= 0 {
 				return true
 			}
-			value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
-			if err != nil {
-				yield(scanBounds{}, err)
-				lower = bounds.upper
-				return false
-			}
-			debt, err := decodeSourceRetirementDebt(key, value, ledger.generation)
-			if err == nil {
-				var selected EdgeSourceSelection
-				selected, err = readEdgeSourceSelection(ctx, nil, snap, debt.edge)
-				if err == nil && selected.found && selected.header.incarnation == debt.incarnation {
-					err = fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest)
-				}
-			}
-			if err != nil {
+			if err := checkRetiredSourceScope(ctx, snap, ledger.generation, key, progress); err != nil {
 				yield(scanBounds{}, err)
 				lower = bounds.upper
 				return false
@@ -224,19 +237,27 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 				return false
 			}
 			lower = retired.upper
+			if progress != nil && !progress.skip(lower) {
+				lower = bounds.upper
+				return false
+			}
 			return bytes.Compare(lower, bounds.upper) < 0
 		}
-		for key, err := range snap.KeysRangeWithAdmission(ctx, append(prefix, 0), start, retireDescriptorKeyAdmission, tarp.WithReverse()) {
-			if err != nil {
-				yield(scanBounds{}, err)
-				return
+		// Source scope prefixes are disjoint. An inclusive continuation at
+		// a skipped scope's upper bound is never inside a preceding scope.
+		if progress == nil || !progress.resumeAfterScope {
+			for key, err := range snap.KeysRangeWithAdmission(ctx, append(prefix, 0), start, admit, tarp.WithReverse()) {
+				if err != nil {
+					yield(scanBounds{}, err)
+					return
+				}
+				if !exclude(key) {
+					return
+				}
+				break
 			}
-			if !exclude(key) {
-				return
-			}
-			break
 		}
-		for key, err := range snap.KeysRangeWithAdmission(ctx, start, upper, retireDescriptorKeyAdmission) {
+		for key, err := range snap.KeysRangeWithAdmission(ctx, start, upper, admit) {
 			if err != nil {
 				yield(scanBounds{}, err)
 				return
@@ -249,6 +270,33 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 			yield(scanBounds{lower, bounds.upper}, nil)
 		}
 	}, nil
+}
+
+func checkRetiredSourceScope(ctx context.Context, snap *tarp.Snapshot, generation uint64, key []byte, progress *sourceRangeProgress) error {
+	value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+	if err != nil {
+		return err
+	}
+	debt, err := decodeSourceRetirementDebt(key, value, generation)
+	if err != nil {
+		return err
+	}
+	edgeTuple := key[:len(key)-8]
+	if progress != nil {
+		if err := progress.admit(int64(len(edgeTuple)) + scopedEdgeValueBytes); err != nil {
+			return err
+		}
+	}
+	edgeKey := bytes.Clone(edgeTuple)
+	edgeKey[1+8] = rowcodec.EdgeFamily
+	header, found, err := readScopedEdgeSourceHeader(ctx, snap, edgeKey)
+	if err != nil {
+		return err
+	}
+	if found && header.incarnation == debt.incarnation {
+		return fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest)
+	}
+	return nil
 }
 
 type activeSourceWriter interface {
@@ -305,7 +353,7 @@ func (r *Rows[K, V]) activeSourceRevision(ctx context.Context, writer Writer, ge
 	if err != nil {
 		return EdgeSourceSelection{}, 0, err
 	}
-	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return EdgeSourceSelection{}, 0, err
 	}
@@ -420,7 +468,7 @@ func (r *Rows[K, V]) StageEdgeSources(ctx context.Context, writer Writer, key Ed
 	if expected != nil && selected != *expected {
 		return ErrGenerationChanged
 	}
-	head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return err
 	}

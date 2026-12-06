@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -52,9 +53,13 @@ func (s *tarpSnapshotOriginSection) bounds(ctx context.Context, cutoff hlc.Times
 			return previous.LastHLC, true
 		}
 		view := s.cut.view
-		raw, err := view.Snapshot.GetContext(ctx, tarpOriginKey(view.Generation, id))
+		raw, err := view.Snapshot.GetContextWithAdmission(ctx, tarpOriginKey(view.Generation, id), admitTarpOriginPrimaryWidth)
 		if err != nil {
-			s.lookupErr = graphReadError(err)
+			if errors.Is(err, errInvalidTarpOriginPrimary) {
+				s.lookupErr = err
+			} else {
+				s.lookupErr = graphReadError(err)
+			}
 			return hlc.Timestamp{}, false
 		}
 		row, err := readTarpOrigin(raw, id)

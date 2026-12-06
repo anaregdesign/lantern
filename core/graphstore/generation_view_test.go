@@ -3,8 +3,10 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +30,8 @@ func TestGenerationRowsCompareLogicalSourcesAndVisitPhysicalDebt(t *testing.T) {
 	key := EdgeKey[string]{Tail: "tail\x00", Head: "head"}
 	source := Source{Weight: 13, HLC: hlc.Timestamp{WallNs: 2}}
 	write := func(gen uint64, w Writer) error {
+		putEdgeFloorCensus(w, gen, 1, EdgeFloorCensus{})
+		w.Put(append(ServicePrefix(gen), edgeTombstoneRevisionFamily), binary.BigEndian.AppendUint64(nil, 1))
 		return errors.Join(rows.PutEdge(w, gen, key, Edge{LastOrdinal: 1}),
 			rows.ReplaceSource(w, gen, key, SourceID{Ordinal: 1}, nil, &source), rows.MarkSourceOrder(w, gen))
 	}
@@ -80,11 +84,14 @@ func TestGenerationRowsCompareLogicalSourcesAndVisitPhysicalDebt(t *testing.T) {
 			}
 			for _, cut := range []struct{ raw, other GenerationRows }{{active, staged}, {staged, active}} {
 				var want, got []tarp.Entry
-				for row, err := range cut.raw.Records(ctx) {
-					if err != nil {
-						return err
+				for _, domain := range [...]byte{rowcodec.GraphDomain, 'S'} {
+					prefix := binary.BigEndian.AppendUint64([]byte{domain}, cut.raw.ID())
+					for row, err := range cut.raw.snapshot.ScanPrefix(ctx, prefix) {
+						if err != nil {
+							return err
+						}
+						want = append(want, row)
 					}
-					want = append(want, row)
 				}
 				if cut.raw.ID() == active.ID() && (!slices.ContainsFunc(want, func(row tarp.Entry) bool { return bytes.Equal(row.Key, retired) }) ||
 					!slices.ContainsFunc(want, func(row tarp.Entry) bool { return bytes.Equal(row.Key, descriptor) })) {
@@ -218,6 +225,162 @@ func TestGenerationRowsEqualGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertEqual(false)
+}
+
+func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
+	visit := func(ctx context.Context, active, staged GenerationRows) error {
+		_, err := staged.VisitRecordsComparingGraph(ctx, active, func(tarp.Entry) {})
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		family byte
+		read   func(context.Context, GenerationRows, GenerationRows) error
+	}{
+		{"physical attachment", rowcodec.VertexFamily, func(ctx context.Context, _, staged GenerationRows) error {
+			for _, err := range staged.Records(ctx) {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{"logical predecessor", byte(VertexBarrier), func(ctx context.Context, active, staged GenerationRows) error {
+			_, err := staged.EqualGraph(ctx, active)
+			return err
+		}},
+		{"logical hidden Source", rowcodec.SourceFamily, func(ctx context.Context, active, staged GenerationRows) error {
+			_, err := staged.EqualGraph(ctx, active)
+			return err
+		}},
+		{"physical order row after difference", rowcodec.SourceOrderFamily, visit},
+		{"physical Edge revision after difference", edgeTombstoneRevisionFamily, visit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, rows := openGraphSealTestStore(t)
+			pair := EdgeKey[string]{Tail: "wide\x00", Head: "target"}
+			ts := hlc.Timestamp{WallNs: 3, NodeID: db.NodeID()}
+			seed := func(gen uint64, w Writer, vertex string) error {
+				w.Put(append(ServicePrefix(gen), 'v'), []byte("opaque service record"))
+				if tc.family == edgeTombstoneRevisionFamily {
+					w.Put(append(ServicePrefix(gen), tc.family), binary.BigEndian.AppendUint64(nil, 1))
+				}
+				floor := FloorKey[string]{Kind: VertexBarrier, Key: "retained"}
+				return errors.Join(rows.PutVertex(w, gen, pair.Tail, Vertex[string]{Value: vertex}),
+					rows.PutFloor(w, gen, floor, Floor{HLC: ts}),
+					putResetForTest(rows, w, gen, pair, Edge{}, Source{HLC: ts, Weight: -2}), rows.MarkSourceOrder(w, gen))
+			}
+			vertex := strings.Repeat("wide", 256<<10)
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+				return seed(gen, w, vertex)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			want, err := StateDigest(ctx, old.Generation, old.Snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			if err := target.Apply(func(gen uint64, w Writer) error {
+				if tc.family == rowcodec.SourceOrderFamily || tc.family == edgeTombstoneRevisionFamily {
+					vertex += "changed"
+				}
+				return seed(gen, w, vertex)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			predecessor := tc.family == byte(VertexBarrier)
+			var key, original []byte
+			if err := target.Inspect(ctx, func(active, staged GenerationRows) error {
+				cut := staged
+				if predecessor {
+					cut = active
+				}
+				if tc.family == edgeTombstoneRevisionFamily {
+					key = append(ServicePrefix(cut.ID()), tc.family)
+					original, err = cut.snapshot.Get(key)
+					return err
+				}
+				prefix, err := rowcodec.FamilyPrefix(cut.ID(), tc.family)
+				if err != nil {
+					return err
+				}
+				for k, err := range cut.snapshot.KeysPrefix(ctx, prefix) {
+					if err != nil {
+						return err
+					}
+					if len(k) > len(prefix) {
+						key = k
+						original, err = cut.snapshot.Get(k)
+						return err
+					}
+				}
+				return errors.New("fixture is missing its selected row")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			write := func(value []byte) error {
+				if predecessor {
+					return db.Update(func(_ uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
+						w.Put(key, value)
+						return nil
+					})
+				}
+				return target.Apply(func(_ uint64, w Writer) error {
+					w.Put(key, value)
+					return nil
+				})
+			}
+			malformed := []byte("noncanonical Graph Snapshot row")
+			if err := write(malformed); err != nil {
+				t.Fatal(err)
+			}
+			revision := db.CommittedRevision()
+			restore := corruptDATAValue(t, db.Directory(), malformed)
+			err = target.Inspect(ctx, func(active, staged GenerationRows) error { return tc.read(ctx, active, staged) })
+			restore()
+			if !errors.Is(err, ErrInvalidRow) {
+				t.Fatalf("noncanonical width reached DATA instead of refusing: %v", err)
+			}
+			if db.CommittedRevision() != revision {
+				t.Fatal("refused read changed the selected revision")
+			}
+			if digest, err := StateDigest(ctx, old.Generation, old.Snapshot); err != nil || digest != want {
+				t.Fatalf("old view lost its exact cut: %x/%v, want %x", digest, err, want)
+			}
+			if err := write(original); err != nil {
+				t.Fatal(err)
+			}
+			if err := target.Inspect(ctx, func(active, staged GenerationRows) error { return tc.read(ctx, active, staged) }); err != nil {
+				t.Fatalf("corrected Graph row refused on retry: %v", err)
+			}
+			if tc.family == edgeTombstoneRevisionFamily {
+				value := []byte("malformed revision key must not fetch DATA")
+				if err := target.Apply(func(_ uint64, w Writer) error {
+					w.Put(append(bytes.Clone(key), 1), value)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				restore := corruptDATAValue(t, db.Directory(), value)
+				err := target.Inspect(ctx, func(active, staged GenerationRows) error { return tc.read(ctx, active, staged) })
+				restore()
+				if !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("noncanonical revision key reached DATA instead of refusing: %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestGenerationEmptyGraphAllowsOnlyEmptyIndexesAndService(t *testing.T) {

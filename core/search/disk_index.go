@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"math/bits"
+	"strings"
 	"time"
 
 	"github.com/anaregdesign/tarp"
@@ -34,6 +36,89 @@ type DiskDocument struct {
 	Version    []byte
 	Expiration time.Time
 	Document   Document
+}
+
+// DiskDocumentSource streams documents with an optional absolute quote for
+// source-owned work. The declared ceiling comes from the source's own input
+// limits. A quote stays live across yield and is released on iterator exit.
+type DiskDocumentSource struct {
+	Read              func(reserve func(uint64) error) iter.Seq2[DiskDocument, error]
+	MaxWorkspaceBytes uint64
+}
+
+// StaticDiskDocuments adapts input already owned by the caller.
+func StaticDiskDocuments(documents iter.Seq2[DiskDocument, error]) DiskDocumentSource {
+	if documents == nil {
+		return DiskDocumentSource{}
+	}
+	return DiskDocumentSource{Read: func(func(uint64) error) iter.Seq2[DiskDocument, error] { return documents }}
+}
+
+func (source DiskDocumentSource) withWorkspace(shared, consumerReserve func(uint64) error) (iter.Seq2[DiskDocument, error], func(uint64) error) {
+	if source.Read == nil {
+		if shared != nil {
+			return nil, shared
+		}
+		return nil, consumerReserve
+	}
+	if shared == nil && consumerReserve == nil {
+		return source.Read(nil), nil
+	}
+	work := diskDocumentWorkspace{shared: shared, consumerReserve: consumerReserve}
+	return work.documents(source), work.quoteConsumer
+}
+
+type diskDocumentWorkspace struct {
+	shared, consumerReserve func(uint64) error
+	sourceBytes, consumer   uint64
+}
+
+func (w *diskDocumentWorkspace) admit(input, consumer uint64) error {
+	if input > math.MaxUint64-consumer {
+		return ErrPreparationScratch
+	}
+	if w.shared != nil {
+		return w.shared(input + consumer)
+	}
+	// Native Graph rows may be wider than their searchable text. The
+	// default has fixed input partitions and the original derived limit.
+	return w.consumerReserve(consumer)
+}
+
+func (w *diskDocumentWorkspace) quoteConsumer(bytes uint64) error {
+	if err := w.admit(w.sourceBytes, bytes); err != nil {
+		return err
+	}
+	w.consumer = bytes
+	return nil
+}
+
+func (w *diskDocumentWorkspace) documents(source DiskDocumentSource) iter.Seq2[DiskDocument, error] {
+	if source.Read == nil {
+		return nil
+	}
+	return func(yield func(DiskDocument, error) bool) {
+		var input uint64
+		defer func() { w.sourceBytes -= input }()
+		stream := source.Read(func(bytes uint64) error {
+			other := w.sourceBytes - input
+			if bytes > source.MaxWorkspaceBytes || bytes > math.MaxUint64-other {
+				return ErrPreparationScratch
+			}
+			if bytes != 0 {
+				if err := w.admit(other+bytes, w.consumer); err != nil {
+					return err
+				}
+			}
+			w.sourceBytes, input = other+bytes, bytes
+			return nil
+		})
+		if stream == nil {
+			yield(DiskDocument{}, diskInvalid("missing document stream"))
+			return
+		}
+		stream(yield)
+	}
 }
 
 // ErrDiskIndex identifies missing, incompatible, or invalid immutable index data.
@@ -73,6 +158,8 @@ const (
 	diskPositionChunk    = 1024
 	diskMaxKeyBytes      = 1 << 20
 	diskMaxFooterBytes   = 16 << 10
+	diskStatsRowMaxBytes = 2 * binary.MaxVarintLen64
+	diskTimeBytes        = 12 // Tarp ordered seconds and nanoseconds
 )
 
 type diskFieldStats struct {
@@ -126,6 +213,19 @@ func diskKey(base uint64, family uint8, suffix ...any) []byte {
 	return key
 }
 
+func diskKeySuffixWork(suffix []any) uint64 {
+	var escaped int
+	for _, field := range suffix {
+		switch text := field.(type) {
+		case string:
+			escaped += len(text) + strings.Count(text, "\x00")
+		case []byte:
+			escaped += len(text) + bytes.Count(text, []byte{0})
+		}
+	}
+	return diskEscapedKeyWork(escaped)
+}
+
 func diskBasePrefix(base uint64) []byte {
 	key, err := tarp.EncodeOrderedTuplePrefix(diskDomain, diskLayout, base)
 	if err != nil {
@@ -137,6 +237,46 @@ func diskBasePrefix(base uint64) []byte {
 func diskRange(ctx context.Context, snap *tarp.Snapshot, prefix []byte) iter.Seq2[tarp.Entry, error] {
 	lower, upper := tarp.PrefixRange(prefix)
 	return snap.ScanRange(ctx, lower, upper)
+}
+
+type diskAdmittedInput struct {
+	tarp.Entry
+	keyBytes uint64 // scan bounds and owned row key, excluding ended read scratch
+}
+
+func diskAdmittedInputs(ctx context.Context, snap *tarp.Snapshot, lower, upper []byte, admit func(uint64) error, opts ...tarp.ScanOption) iter.Seq2[diskAdmittedInput, error] {
+	return func(yield func(diskAdmittedInput, error) bool) {
+		bounds := diskSliceBytes(lower) + diskSliceBytes(upper) + uint64(len(lower)+len(upper))
+		if err := admit(bounds); err != nil {
+			yield(diskAdmittedInput{}, err)
+			return
+		}
+		keys := snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+			// Cover key reconstruction and the lookup that precedes value admission.
+			return admit(bounds + 2*uint64(width))
+		}, opts...)
+		for key, err := range keys {
+			if err != nil {
+				yield(diskAdmittedInput{}, err)
+				return
+			}
+			keyBytes := bounds + diskSliceBytes(key)
+			value, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+				// The read holds the lookup string and may verify a separate DATA key.
+				return admit(keyBytes + 2*uint64(len(key)) + 2*uint64(width))
+			})
+			if errors.Is(err, tarp.ErrNotFound) {
+				err = diskInvalid("missing input row from the pinned index")
+			}
+			if err != nil {
+				yield(diskAdmittedInput{}, err)
+				return
+			}
+			if !yield(diskAdmittedInput{Entry: tarp.Entry{Key: key, Value: value}, keyBytes: keyBytes}, nil) {
+				return
+			}
+		}
+	}
 }
 
 func diskInvalid(detail string) error { return fmt.Errorf("%w: %s", ErrDiskIndex, detail) }
@@ -167,6 +307,36 @@ func diskSearchConfig(analyzer Analyzer, scorer Scorer, opts []IndexOption) *ana
 	return &config
 }
 
+// Three source strings of at most 512 bytes can escape to 9,216 bytes.
+// The remaining scalar fields, digests and fixed arrays fit in the rest of
+// the footer limit. Allow the growing JSON buffer and its returned copy.
+const diskFooterEncodeBytes = 3 * diskMaxFooterBytes
+
+func encodeDiskFooter(footer diskFooter) ([]byte, error) {
+	value, err := json.Marshal(footer)
+	if err != nil {
+		return nil, err
+	}
+	if len(value) > diskMaxFooterBytes {
+		return nil, diskInvalid("commit footer exceeds size limit")
+	}
+	return value, nil
+}
+
+var errDiskFooterWidth = diskInvalid("incompatible commit footer")
+
+// The fixed footer read allowance covers one bounded value plus the fixed
+// tuple key and read copies. Query and admission discard this comparison
+// copy; Open keeps it as the seal.
+func readDiskFooter(ctx context.Context, snap *tarp.Snapshot, key []byte) ([]byte, error) {
+	return snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width > diskMaxFooterBytes {
+			return errDiskFooterWidth
+		}
+		return nil
+	})
+}
+
 // OpenDiskIndex opens a completed base at an exact source cut. Query snapshots
 // independently verify the chosen footer before reading other rows.
 func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, analyzer Analyzer, scorer Scorer, opts ...IndexOption) (*DiskIndex, error) {
@@ -179,7 +349,7 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return nil, err
 	}
 	defer snap.Close()
-	value, err := snap.GetContext(ctx, diskKey(base, diskFooterRow))
+	value, err := readDiskFooter(ctx, snap, diskKey(base, diskFooterRow))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil, diskInvalid("missing commit footer")
 	}
@@ -187,7 +357,7 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 		return nil, err
 	}
 	var footer diskFooter
-	if len(value) > diskMaxFooterBytes || json.Unmarshal(value, &footer) != nil ||
+	if json.Unmarshal(value, &footer) != nil ||
 		footer.Layout != diskLayout || footer.Base != base || !sameDiskSource(footer.Source, source) ||
 		footer.Positions != config.positions || footer.Digest == ([32]byte{}) ||
 		(!footer.FirstDeadline.IsZero() && !footer.FirstDeadline.After(source.Watermark)) {
@@ -202,7 +372,13 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 				(field.Count == 0) != (field.Length == 0) {
 				return nil, diskInvalid("invalid corpus statistics")
 			}
-			value, err := snap.GetContext(ctx, diskKey(base, diskStatsRow, uint8(class), uint8(fieldID)))
+			value, err := snap.GetContextWithAdmission(ctx, diskKey(base, diskStatsRow, uint8(class), uint8(fieldID)), func(bytes int64) error {
+				// Even a noncanonical encoding of two uint64 varints fits.
+				if bytes < 2 || bytes > diskStatsRowMaxBytes {
+					return diskInvalid("statistics disagree with commit footer")
+				}
+				return nil
+			})
 			if errors.Is(err, tarp.ErrNotFound) {
 				return nil, diskInvalid("missing corpus statistics")
 			}
@@ -219,6 +395,8 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 }
 
 func appendDiskNumber(buf []byte, value uint64) []byte { return binary.AppendUvarint(buf, value) }
+
+func diskNumberSize(value uint64) int { return max(1, (bits.Len64(value)+6)/7) }
 
 func appendDiskBytes(buf, data []byte) []byte {
 	return append(appendDiskNumber(buf, uint64(len(data))), data...)
@@ -252,8 +430,22 @@ func (d *diskDecoder) bytes(limit int) []byte {
 
 func (d *diskDecoder) success() bool { return !d.bad && len(d.data) == 0 }
 
-func encodeDiskDoc(doc diskDocValue) []byte {
-	buf := appendDiskBytes(nil, []byte(doc.key))
+func diskDocSize(doc diskDocValue) int {
+	size := diskNumberSize(uint64(len(doc.key))) + len(doc.key) +
+		diskNumberSize(uint64(len(doc.version))) + len(doc.version) + 1
+	if !doc.expiration.IsZero() {
+		size += diskTimeBytes
+	}
+	for class, lengths := range doc.lengths {
+		for field, length := range lengths {
+			size += diskNumberSize(uint64(length)) + diskNumberSize(uint64(doc.terms[class][field]))
+		}
+	}
+	return size
+}
+
+func appendDiskDoc(buf []byte, doc diskDocValue) []byte {
+	buf = append(appendDiskNumber(buf, uint64(len(doc.key))), doc.key...)
 	buf = appendDiskBytes(buf, doc.version)
 	if doc.expiration.IsZero() {
 		buf = appendDiskBytes(buf, nil)
@@ -276,36 +468,42 @@ func encodeDiskDoc(doc diskDocValue) []byte {
 // decodeDiskDocWithinPrefix validates the full row and keeps the logical key
 // only when it can match the prefix. Empty key then means a valid filtered row.
 func decodeDiskDocWithinPrefix(value []byte, keyPrefix string) (diskDocValue, error) {
+	doc, key, err := decodeDiskDoc(value)
+	if err == nil && len(key) >= len(keyPrefix) && string(key[:len(keyPrefix)]) == keyPrefix {
+		doc.key = string(key)
+	}
+	return doc, err
+}
+
+// decodeDiskDoc borrows the key and version from the encoded row.
+func decodeDiskDoc(value []byte) (diskDocValue, []byte, error) {
 	d := diskDecoder{data: value}
 	key := d.bytes(diskMaxKeyBytes)
 	doc := diskDocValue{version: d.bytes(diskMaxKeyBytes)}
-	if expiry := d.bytes(12); len(expiry) != 0 {
+	if expiry := d.bytes(diskTimeBytes); len(expiry) != 0 {
 		var err error
 		doc.expiration, err = (tarp.OrderedTimeCodec{}).Decode(expiry)
 		if err != nil || doc.expiration.IsZero() {
-			return diskDocValue{}, diskInvalid("invalid document expiry")
+			return diskDocValue{}, nil, diskInvalid("invalid document expiry")
 		}
 	}
 	for class := range doc.lengths {
 		for field := range doc.lengths[class] {
 			n, terms := d.number(), d.number()
 			if n > math.MaxInt || terms > n || (terms == 0) != (n == 0) {
-				return diskDocValue{}, diskInvalid("invalid document length or term count")
+				return diskDocValue{}, nil, diskInvalid("invalid document length or term count")
 			}
 			doc.lengths[class][field], doc.terms[class][field] = int(n), int(terms)
 		}
 	}
 	if !d.success() || len(key) == 0 {
-		return diskDocValue{}, diskInvalid("malformed document row")
+		return diskDocValue{}, nil, diskInvalid("malformed document row")
 	}
-	if len(key) >= len(keyPrefix) && string(key[:len(keyPrefix)]) == keyPrefix {
-		doc.key = string(key)
-	}
-	return doc, nil
+	return doc, key, nil
 }
 
-func encodeDiskTerm(term diskTermValue) []byte {
-	buf := appendDiskNumber(nil, term.documents)
+func appendDiskTerm(buf []byte, term diskTermValue) []byte {
+	buf = appendDiskNumber(buf, term.documents)
 	buf = appendDiskNumber(buf, term.blocks)
 	for _, df := range term.df {
 		buf = appendDiskNumber(buf, uint64(df))
@@ -341,6 +539,15 @@ func encodeDiskPosting(buf []byte, p diskPosting) []byte {
 	return buf
 }
 
+func diskPostingSize(p diskPosting) int {
+	var size int
+	for field, frequency := range p.frequency {
+		inline := len(p.inline[field])
+		size += diskNumberSize(uint64(frequency)) + diskNumberSize(p.positions[field]) + diskNumberSize(uint64(inline)) + inline
+	}
+	return size
+}
+
 func decodeDiskPosting(d *diskDecoder) diskPosting {
 	var p diskPosting
 	var present bool
@@ -359,10 +566,6 @@ func decodeDiskPosting(d *diskDecoder) diskPosting {
 	}
 	d.bad = d.bad || !present
 	return p
-}
-
-func encodeDiskBlock(count int, payload []byte) []byte {
-	return append(appendDiskNumber(nil, uint64(count)), payload...)
 }
 
 func diskNumberKey(key, prefix []byte) (uint64, error) {

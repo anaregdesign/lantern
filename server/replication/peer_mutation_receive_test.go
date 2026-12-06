@@ -205,13 +205,12 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 0)
-	client := graphv1connect.NewLanternReplicationServiceClient(server.Client(), server.URL)
 	pump := NewPump(Config{PeerTransport: transport}, state, nil)
 	ordinaryCtx, cancelOrdinary := context.WithCancel(ctx)
 	defer cancelOrdinary()
 	ordinaryResult := make(chan error, 1)
 	go func() {
-		ordinaryResult <- pump.subscribe(ordinaryCtx, client, pump.beginPeerAttempt(server.URL), nil, 0, false)
+		ordinaryResult <- pump.subscribe(ordinaryCtx, server.URL, pump.beginPeerAttempt(server.URL), nil, 0, false)
 	}()
 	select {
 	case <-state.started:

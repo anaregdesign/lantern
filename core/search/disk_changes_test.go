@@ -138,7 +138,7 @@ func TestDiskSearchChangedPostimagesMatchDirectIndex(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, stats, err := index.SearchAtWithChanges(ctx, tc.query, 4, accept, tc.opts, tc.phrase, Budget{}, now, diskTestDocuments(changes))
+			got, stats, err := index.SearchPrefixAtWithWorkspace(ctx, tc.query, "", 4, accept, tc.opts, tc.phrase, Budget{}, now, diskTestDocuments(changes), func(uint64) error { return nil })
 			if err != nil || len(got) != len(want) || stats.ChangeVisits != int64(len(changes)) {
 				t.Fatalf("query %q: got %v, %v, changed %d; want %v", tc.query, got, err, stats.ChangeVisits, want)
 			}
@@ -157,5 +157,56 @@ func TestDiskSearchChangedPostimagesMatchDirectIndex(t *testing.T) {
 	got, _, err = index.SearchAtWithChanges(ctx, "engine", 4, nil, MatchOptions{}, false, Budget{}, now, diskTestDocuments(duplicated))
 	if got != nil || !errors.Is(err, ErrDiskIndex) {
 		t.Fatalf("duplicated change returned %v, %v", got, err)
+	}
+}
+
+func TestDiskChangedPositionBackingTransfersIntoOverlay(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewScriptAwareAnalyzer()
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(nil), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	q := diskQuery{index: index, snap: snap, work: newWorkTracker(ctx, Budget{}), now: source.Watermark}
+	var beforePositions, atTransfer, afterPreparation uint64
+	q.reserveWorkspace = func(n uint64) error {
+		switch {
+		case q.overlay.bytes != 0 && q.preparedBytes == 0:
+			afterPreparation = n
+		case q.overlay.bytes != 0 && q.overlay.positionBytes == 0:
+			beforePositions = n
+		case q.overlay.positionBytes != 0 && atTransfer == 0:
+			atTransfer = n
+		}
+		return nil
+	}
+	const count = 4096
+	if err := q.applyChanges(diskTestDocuments([]DiskDocument{{Key: "changed", Document: Text(strings.Repeat("a ", count))}})); err != nil {
+		t.Fatal(err)
+	}
+	entry := q.overlay.terms[Token{Class: ClassWord, Term: "a"}]
+	if entry == nil || len(entry.postings) != 1 || entry.postings[0].overlay == nil || len(entry.postings[0].overlay[FieldDefault]) != count {
+		t.Fatal("prepared positions did not reach the overlay")
+	}
+	if err := q.admitWorkspace(0); err != nil {
+		t.Fatal(err)
+	}
+	if atTransfer == 0 || atTransfer != beforePositions || afterPreparation == 0 || afterPreparation >= atTransfer {
+		t.Fatalf("position ownership was duplicated or preparation outlived its use: before=%d transfer=%d after=%d",
+			beforePositions, atTransfer, afterPreparation)
 	}
 }

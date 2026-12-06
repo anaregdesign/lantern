@@ -173,7 +173,16 @@ func receiptEdgeAddResults(outcomes []graphcache.EdgeAddOutcome) [][]byte {
 }
 
 func edgeAddAcceptedIndexes(outcomes []graphcache.EdgeAddOutcome) []uint32 {
-	var indexes []uint32
+	count := 0
+	for _, outcome := range outcomes {
+		if outcome.Accepted {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	indexes := make([]uint32, 0, count)
 	for i, outcome := range outcomes {
 		if outcome.Accepted {
 			indexes = append(indexes, uint32(i))

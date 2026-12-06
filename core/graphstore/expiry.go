@@ -19,6 +19,11 @@ const (
 	expiryChunkBytes = 1 << 20
 )
 
+var (
+	errExpiryPageFull      = errors.New("graphstore: expiry discovery page full")
+	errExpirySourcePresent = errors.New("graphstore: expiry found a selected Source")
+)
+
 // Visit Sources before Edge headers so finding any remaining Add in a bucket
 // needs just one keys-only seek. Permanent causal barriers have no deadline.
 var expiryFamilies = [...]byte{
@@ -29,12 +34,63 @@ var expiryFamilies = [...]byte{
 // ExpiryCursor resumes an ordered scan. Its zero value starts a pass.
 // A cursor is ephemeral and restarts at the beginning after a generation switch.
 type ExpiryCursor struct {
-	generation uint64
-	family     int
-	after      []byte
+	generation       uint64
+	family           int
+	after            []byte
+	afterSourceScope bool // after is the inclusive upper bound of a checked retired scope.
+	online           *onlineExpiryRound
 }
 
-// Done reports completion of the current pass. Use a zero cursor to start another.
+type onlineExpiryRound struct {
+	completed uint8
+	positions [len(expiryFamilies)]struct {
+		after            []byte
+		afterSourceScope bool
+	}
+}
+
+// NewOnlineExpiryCursor interleaves bounded pages across unfinished families.
+// Startup and standalone scans use the zero cursor's sequential order.
+func NewOnlineExpiryCursor() ExpiryCursor {
+	return ExpiryCursor{online: &onlineExpiryRound{}}
+}
+
+func (c ExpiryCursor) restart(generation uint64) ExpiryCursor {
+	next := ExpiryCursor{generation: generation}
+	if c.online != nil {
+		next.online = &onlineExpiryRound{}
+	}
+	return next
+}
+
+func (c *ExpiryCursor) rotateAfterPage(scanned int) {
+	// A plan may be refused, so never mutate the input cursor's round.
+	round := *c.online
+	position := &round.positions[scanned]
+	position.after, position.afterSourceScope = c.after, c.afterSourceScope
+	if c.family != scanned {
+		round.completed |= 1 << scanned
+		position.after, position.afterSourceScope = nil, false
+	}
+	c.online = &round
+	c.family, c.after, c.afterSourceScope = len(expiryFamilies), nil, false
+	for offset := 1; offset <= len(expiryFamilies); offset++ {
+		family := (scanned + offset) % len(expiryFamilies)
+		if round.completed&(1<<family) != 0 {
+			continue
+		}
+		// Classify empty Edges only after the Vertex and Source passes
+		// finish. Deadline reclamation need not wait for those passes.
+		if prior := uint8(1<<family) - 1; expiryFamilies[family] == rowcodec.EdgeFamily && round.completed&prior != prior {
+			continue
+		}
+		position := round.positions[family]
+		c.family, c.after, c.afterSourceScope = family, position.after, position.afterSourceScope
+		return
+	}
+}
+
+// Done reports completion of the current pass.
 func (c ExpiryCursor) Done() bool { return c.family == len(expiryFamilies) }
 
 // Generation identifies the graph generation visited by this cursor.
@@ -71,6 +127,74 @@ func (p ExpiryPlan) ScannedSources() int {
 		return p.scanned
 	}
 	return 0
+}
+
+type expiryDiscoveryPage struct {
+	plan      *ExpiryPlan
+	remaining int64
+	visited   int
+	deadline  time.Time
+}
+
+func (p *expiryDiscoveryPage) admit(width int64) error {
+	// The first row or scope must make progress even with a wide encoded key.
+	if p.visited != 0 && (width > p.remaining || !p.deadline.IsZero() && !time.Now().Before(p.deadline)) {
+		return errExpiryPageFull
+	}
+	p.remaining -= width
+	return nil
+}
+
+func (p *expiryDiscoveryPage) readValue(ctx context.Context, snap *tarp.Snapshot, key []byte, family byte) ([]byte, error) {
+	checkWidth := expiryValueWidth(family)
+	return snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+		if err := p.admit(width); err != nil {
+			return err
+		}
+		return checkWidth(width)
+	})
+}
+
+func expiryValueWidth(family byte) func(int64) error {
+	switch family {
+	case rowcodec.VertexMetadataFamily:
+		return checkVertexHeaderSize
+	case rowcodec.SourceFamily:
+		return checkSourceValueWidth
+	case rowcodec.EdgeFamily:
+		return checkEdgeValueWidth
+	default:
+		return checkFloorWidth
+	}
+}
+
+func (p *expiryDiscoveryPage) visit(key []byte, row tarp.Entry, due bool) bool {
+	if due {
+		p.plan.rows = append(p.plan.rows, row)
+	}
+	p.plan.next.after = key
+	p.plan.next.afterSourceScope = false
+	p.plan.scanned++
+	p.visited++
+	return p.full()
+}
+
+func (p *expiryDiscoveryPage) skipSourceScope(upper []byte) bool {
+	p.plan.next.after = upper
+	p.plan.next.afterSourceScope = true
+	p.visited++
+	return !p.full()
+}
+
+func (p *expiryDiscoveryPage) full() bool {
+	return p.visited >= expiryChunkRows || (p.visited > 0 && p.remaining <= 0)
+}
+
+func expiryDiscoveryError(ctx context.Context, err error) error {
+	if errors.Is(err, errExpiryPageFull) {
+		return ctx.Err()
+	}
+	return err
 }
 
 // ExpiryEffects describes exact preimages of rows changed by a durable chunk.
@@ -149,18 +273,31 @@ func (r *Rows[K, V]) ReclaimExpiredWithEffects(ctx context.Context, db *DB, now 
 // DiscoverExpiryChunk reads one bounded chunk on the active snapshot without
 // taking the writer gate.
 func (r *Rows[K, V]) DiscoverExpiryChunk(ctx context.Context, db *DB, now time.Time, cursor ExpiryCursor) (ExpiryPlan, error) {
+	return r.DiscoverExpiryChunkUntil(ctx, db, now, cursor, time.Time{})
+}
+
+// DiscoverExpiryChunkUntil cooperatively yields at deadline, after one
+// progress item. It does not cancel a DATA read or the subsequent writer.
+func (r *Rows[K, V]) DiscoverExpiryChunkUntil(ctx context.Context, db *DB, now time.Time, cursor ExpiryCursor, deadline time.Time) (ExpiryPlan, error) {
 	plan := ExpiryPlan{db: db, start: cursor, next: cursor}
 	if err := ctx.Err(); err != nil {
 		return plan, err
 	}
 	err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
 		if cursor.generation != gen {
-			plan.next = ExpiryCursor{generation: gen}
+			plan.next = cursor.restart(gen)
 		}
 		if plan.next.Done() {
 			return nil
 		}
-		return r.discoverExpiryRows(ctx, snap, now, &plan)
+		family := plan.next.family
+		if err := r.discoverExpiryRows(ctx, snap, now, deadline, &plan); err != nil {
+			return err
+		}
+		if plan.next.online != nil {
+			plan.next.rotateAfterPage(family)
+		}
+		return nil
 	})
 	if err != nil {
 		return ExpiryPlan{start: cursor, next: cursor}, err
@@ -168,10 +305,11 @@ func (r *Rows[K, V]) DiscoverExpiryChunk(ctx context.Context, db *DB, now time.T
 	return plan, nil
 }
 
-func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot, now time.Time, plan *ExpiryPlan) error {
+func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot, now, deadline time.Time, plan *ExpiryPlan) error {
 	cursor := &plan.next
 	family := expiryFamilies[cursor.family]
 	plan.family = family
+	page := expiryDiscoveryPage{plan: plan, remaining: expiryChunkBytes, deadline: deadline}
 	if id, indexed := deadlineIndexForPrimary(family); indexed {
 		index := tombstoneDeadlineIndexes[id]
 		ready, err := index.ready(ctx, snap, cursor.generation)
@@ -179,7 +317,7 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 			return err
 		}
 		if ready {
-			return index.discover(ctx, snap, now, plan)
+			return index.discover(ctx, snap, now, &page)
 		}
 	}
 	prefix, err := rowcodec.FamilyPrefix(cursor.generation, family)
@@ -188,50 +326,54 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 	}
 	bounds := prefixBounds(prefix)
 	if cursor.after != nil {
-		bounds = bounds.after(cursor.after, false)
+		if cursor.afterSourceScope {
+			bounds = bounds.intersect(scanBounds{lower: cursor.after})
+		} else {
+			bounds = bounds.after(cursor.after, false)
+		}
 	}
 	ranges := oneSourceRange(bounds)
 	if family == rowcodec.SourceFamily {
-		ranges, err = sourceRanges(ctx, snap, cursor.generation, family, bounds)
+		ranges, err = sourceRangesWithProgress(ctx, snap, cursor.generation, family, bounds,
+			&sourceRangeProgress{resumeAfterScope: cursor.afterSourceScope, admit: page.admit, skip: page.skipSourceScope})
 		if err != nil {
 			return err
 		}
 	}
-	var scannedBytes int
 	for bounds, err := range ranges {
 		if err != nil {
-			return err
+			return expiryDiscoveryError(ctx, err)
 		}
-		for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+		for key, err := range snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+			return page.admit(int64(width))
+		}) {
 			if err != nil {
-				return err
+				return expiryDiscoveryError(ctx, err)
 			}
-			size := len(row.Key) + len(row.Value)
-			// Always admit one record so large but valid keys make progress.
-			if plan.scanned > 0 && scannedBytes+size > expiryChunkBytes {
-				return nil
-			}
-			due, err := r.expiryRowDue(ctx, snap, now, cursor.generation, family, row)
+			value, err := page.readValue(ctx, snap, key, family)
 			if err != nil {
-				return err
+				return expiryDiscoveryError(ctx, err)
 			}
-			if due {
-				plan.rows = append(plan.rows, row)
+			row := tarp.Entry{Key: key, Value: value}
+			due, err := r.expiryRowDue(ctx, snap, now, family, row, page.admit)
+			if err != nil {
+				return expiryDiscoveryError(ctx, err)
 			}
-			cursor.after = row.Key
-			scannedBytes += size
-			plan.scanned++
-			if plan.scanned >= expiryChunkRows || scannedBytes >= expiryChunkBytes {
-				return nil
+			if page.visit(key, row, due) {
+				return ctx.Err()
 			}
 		}
+	}
+	if page.full() {
+		return ctx.Err()
 	}
 	cursor.family++
 	cursor.after = nil
-	return nil
+	cursor.afterSourceScope = false
+	return ctx.Err()
 }
 
-func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now time.Time, gen uint64, family byte, row tarp.Entry) (bool, error) {
+func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now time.Time, family byte, row tarp.Entry, admit func(int64) error) (bool, error) {
 	switch family {
 	case rowcodec.VertexMetadataFamily:
 		expiry, _, err := parseVertexProjection(row.Value)
@@ -240,14 +382,14 @@ func (r *Rows[K, V]) expiryRowDue(ctx context.Context, snap *tarp.Snapshot, now 
 		_, entry, err := decodeSourceRow(row)
 		return !cache.IsLiveAt(entry.Source.Expiration, now), err
 	case rowcodec.EdgeFamily:
-		if _, err := decodeEdge(row.Value); err != nil {
-			return false, err
-		}
-		key, err := r.expiryEdgeKey(row.Key)
+		header, err := decodeSourceSelectionHeader(row.Value)
 		if err != nil {
 			return false, err
 		}
-		hasSources, err := r.expiryEdgeHasSources(ctx, snap, gen, key)
+		if _, err := r.expiryEdgeKey(row.Key); err != nil {
+			return false, err
+		}
+		hasSources, err := expiryEdgeHasSources(ctx, snap, row.Key, header.incarnation, admit)
 		return !hasSources, err
 	default:
 		floor, err := decodeFloor(FloorKind(family), row.Value)
@@ -325,12 +467,13 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 		effects = ExpiryEffects[K]{}
 		next = plan.next
 		if gen != plan.next.generation {
-			next = ExpiryCursor{generation: gen}
+			next = plan.next.restart(gen)
 			return nil
 		}
 		var reclaimedDeadline time.Time
+		checkWidth := expiryValueWidth(plan.family)
 		for _, row := range plan.rows {
-			value, err := snap.GetContext(ctx, row.Key)
+			value, err := snap.GetContextWithAdmission(ctx, row.Key, checkWidth)
 			if errors.Is(err, tarp.ErrNotFound) {
 				continue
 			}
@@ -377,7 +520,10 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 	return next, effects, witness, nil
 }
 
-const startupExpiryCutoffFamily byte = 251
+const (
+	startupExpiryCutoffFamily byte = 251
+	startupExpiryCutoffSize        = 8 + 8 + 4
+)
 
 func startupExpiryCutoffKey(gen uint64) []byte {
 	return append(ServicePrefix(gen), startupExpiryCutoffFamily)
@@ -387,14 +533,15 @@ func startupExpiryCutoffKey(gen uint64) []byte {
 // expiry page. A completed sweep on an unchanged cut can reuse this cutoff.
 // Once a different application write commits, its revision invalidates it.
 func (v *ReadView) StartupExpiryCutoff(ctx context.Context) (time.Time, error) {
-	value, err := v.Snapshot.GetContext(ctx, startupExpiryCutoffKey(v.Generation))
+	value, err := v.Snapshot.GetContextWithAdmission(ctx, startupExpiryCutoffKey(v.Generation),
+		rowcodec.RequireValueWidth(startupExpiryCutoffSize, "startup expiry cutoff"))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	if len(value) != 20 || binary.BigEndian.Uint32(value[16:]) >= 1e9 {
+	if binary.BigEndian.Uint32(value[16:]) >= 1e9 {
 		return time.Time{}, ErrInvalidRow
 	}
 	revision := binary.BigEndian.Uint64(value[:8])
@@ -445,7 +592,7 @@ func (r *Rows[K, V]) reclaimExpiryRow(ctx context.Context, snap *tarp.Snapshot, 
 				return err
 			}
 			if !selected.found || selected.header.incarnation != tuple.Incarnation {
-				head, err := readManifest(func(key []byte) ([]byte, error) { return snap.GetContext(ctx, key) })
+				head, err := readManifest(ctx, snap)
 				if err != nil {
 					return err
 				}
@@ -544,7 +691,7 @@ func (r *Rows[K, V]) expiredFloorEffect(snap *tarp.Snapshot, gen uint64, key Flo
 }
 
 func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot, b Writer, gen uint64, row tarp.Entry, effects *ExpiryEffects[K]) error {
-	edge, err := decodeEdge(row.Value)
+	header, err := decodeSourceSelectionHeader(row.Value)
 	if err != nil {
 		return err
 	}
@@ -552,14 +699,14 @@ func (r *Rows[K, V]) reclaimExpiredEdge(ctx context.Context, snap *tarp.Snapshot
 	if err != nil {
 		return err
 	}
-	hasSources, err := r.expiryEdgeHasSources(ctx, snap, gen, key)
+	hasSources, err := expiryEdgeHasSources(ctx, snap, row.Key, header.incarnation, nil)
 	if err != nil {
 		return err
 	}
 	if hasSources {
 		return nil
 	}
-	effect, err := r.stageEdgeRetirement(ctx, snap, b, gen, key, edge)
+	effect, err := r.stageEdgeRetirement(ctx, snap, b, gen, key, header.edge)
 	if err != nil {
 		return err
 	}
@@ -618,19 +765,35 @@ func (r *Rows[K, V]) expiryEdgeKey(raw []byte) (EdgeKey[K], error) {
 	return r.decodeEdgeKey(tuple)
 }
 
-func (r *Rows[K, V]) expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K]) (bool, error) {
-	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
-	if err != nil || !selected.found {
-		return false, err
+func expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapshot, edgeKey []byte, incarnation uint64, admit func(int64) error) (bool, error) {
+	width := len(edgeKey)
+	if incarnation != 0 {
+		width += 8
 	}
-	prefix, err := selected.prefix(rowcodec.SourceFamily)
-	if err != nil {
-		return false, err
+	if admit != nil {
+		// The candidate is already admitted. Reserve the derived prefix and
+		// both bounds cloned by Tarp before building them.
+		if err := admit(3 * int64(width)); err != nil {
+			return false, err
+		}
 	}
-	for _, err := range snap.KeysPrefix(ctx, prefix) {
-		return err == nil, err
+	prefix := make([]byte, width)
+	copy(prefix, edgeKey)
+	prefix[1+8] = rowcodec.SourceFamily // Change only the family of the validated Edge tuple.
+	if incarnation != 0 {
+		binary.BigEndian.PutUint64(prefix[len(edgeKey):], incarnation)
 	}
-	return false, nil
+	lower, upper := tarp.PrefixRange(prefix)
+	// Indexed presence is enough; do not reconstruct the first Source key.
+	for _, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(int) error {
+		return errExpirySourcePresent
+	}) {
+		if err != nil && !errors.Is(err, errExpirySourcePresent) {
+			return false, err
+		}
+		return true, ctx.Err()
+	}
+	return false, ctx.Err()
 }
 
 func (r *Rows[K, V]) preserveExpiryBarrier(snap *tarp.Snapshot, b Writer, gen uint64, key FloorKey[K], ts hlc.Timestamp) (before, after hlc.Timestamp, err error) {
@@ -652,14 +815,19 @@ func VertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, generation 
 	if err != nil {
 		return time.Time{}, err
 	}
-	value, err := snap.GetContext(ctx, key)
+	value, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+		if width != vertexDeadlineTimeBytes {
+			return ErrInvalidRow
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) {
 		return time.Time{}, nil
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	if len(value) != 12 || binary.BigEndian.Uint32(value[8:]) >= 1e9 {
+	if binary.BigEndian.Uint32(value[8:]) >= 1e9 {
 		return time.Time{}, ErrInvalidRow
 	}
 	return time.Unix(int64(binary.BigEndian.Uint64(value[:8])), int64(binary.BigEndian.Uint32(value[8:]))).UTC(), nil

@@ -41,17 +41,17 @@ func (v GenerationRows) VerifyTopology(ctx context.Context) (TopologyStats, erro
 		return TopologyStats{}, err
 	}
 	bounds := prefixBounds(prefix).after(prefix, false)
-	next, stop := iter.Pull2(snap.ScanRange(ctx, bounds.lower, bounds.upper))
+	next, stop := iter.Pull2(snap.KeysRange(ctx, bounds.lower, bounds.upper))
 	defer stop()
 	want, err := topology.VerifyDegrees(ctx, snap, gen, func(key []byte, degree TopologyDegree) error {
-		row, err, found := next()
+		physical, err, found := next()
 		if err != nil {
 			return err
 		}
-		if !found || !bytes.Equal(row.Key, key) || !bytes.Equal(row.Value, topology.EncodeCounts(degree.In, degree.Out)) {
+		if !found || !bytes.Equal(physical, key) {
 			return fmt.Errorf("%w: incorrect topology degree projection", ErrInvalidRow)
 		}
-		return nil
+		return topology.VerifyDegree(ctx, snap, physical, degree)
 	})
 	if err != nil {
 		return TopologyStats{}, err

@@ -3,12 +3,14 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -505,13 +507,17 @@ func TestEdgeResetTransactionFoldsOrderedSlotsOverSelectedRows(t *testing.T) {
 
 func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		newer  bool
-		second bool
+		name    string
+		newer   bool
+		second  bool
+		ordered bool
+		spill   bool
 	}{
 		{name: "complete mask"},
 		{name: "two complete masks in request order", second: true},
 		{name: "newer Source survives", newer: true},
+		{name: "partial mask retains exact HLC order and TTL", ordered: true},
+		{name: "ordered suffix spills and retries with the same stamp", ordered: true, spill: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -535,9 +541,23 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			base := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 1}
 			older := graphstore.Source{HLC: hlc.Timestamp{WallNs: 2}, Weight: 2}
 			newer := graphstore.Source{HLC: hlc.Timestamp{WallNs: 20}, Weight: 7}
-			const explicitRows = 130
+			explicitRows := 130
+			if tc.spill {
+				explicitRows = 144
+			}
 			oldID := graphstore.SourceID{ContribID: ContribID{1}}
-			newerID := graphstore.SourceID{ContribID: ContribID{explicitRows}}
+			newerID := graphstore.SourceID{ContribID: ContribID{byte(explicitRows)}}
+			var ordered []graphstore.Source
+			if tc.ordered {
+				weights := []float32{1 << 24, 1, -(1 << 24), 7, 0}
+				if tc.spill {
+					weights = append(weights, make([]float32, 128)...)
+				}
+				for index, weight := range append(weights, 50) {
+					ordered = append(ordered, graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(20 + index)}, Weight: weight})
+				}
+				ordered[len(ordered)-1].Expiration = now.Add(time.Second)
+			}
 			if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				for _, key := range keys {
 					for _, end := range []string{key.Tail, key.Head} {
@@ -556,6 +576,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 							if tc.newer && id == newerID {
 								source = &newer
 							}
+							if index := i - (explicitRows - len(ordered) + 1); index >= 0 {
+								source = &ordered[index]
+							}
 							if err := edit.Replace(id, nil, source); err != nil {
 								return err
 							}
@@ -573,11 +596,19 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				t.Fatal(err)
 			}
 			graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+			const scratchBytes = 1 << 20
+			volume := scratch.NewVolumeBudget(scratchBytes)
+			if err := db.SetVolumeBudget(volume); err != nil {
+				t.Fatal(err)
+			}
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = old.Close() })
+			if tc.ordered {
+				now = now.Add(2 * time.Second)
+			}
 			checkSource := func(view *graphstore.ReadView, key graphstore.EdgeKey[string], id graphstore.SourceID, want graphstore.Source, present bool) {
 				t.Helper()
 				got, found, err := rows.GetSelectedSource(ctx, view, key, id)
@@ -586,6 +617,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 				}
 			}
 			replacement := graphstore.Source{HLC: hlc.Timestamp{WallNs: 10}, Weight: 4}
+			if tc.ordered {
+				replacement.Weight = 1
+			}
 			items := make([]EdgeItem[string], 0, len(keys))
 			wantOutcomes := make([]PutOutcome, 0, len(keys))
 			for _, key := range keys {
@@ -602,6 +636,10 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 					t.Fatalf("staged Reset = %+v", tx)
 				}
 				defer tx.Abort()
+				if spilled := tx.retirementBudget.HasSpilled(); spilled != tc.spill ||
+					(volume.Observe().AccountedBytes != 0) != tc.spill {
+					t.Fatalf("Source retirement spool = %t, volume = %+v", spilled, volume.Observe())
+				}
 				proved := len(tx.owners) == len(keys)
 				for _, owner := range tx.owners {
 					proved = proved && owner.retirement != nil
@@ -614,6 +652,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 					return refuse
 				}, nil, expected)
 				if err != nil {
+					if tc.spill && len(tx.RetainForRepair()) != 0 {
+						t.Fatal("a refused spool escaped into the accepted Original owner")
+					}
 					return proved, err
 				}
 				if err := tx.StorageEdgeResetsPublished(expected.Edge, selected.Edge); err != nil {
@@ -624,18 +665,45 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			}
 			refused := errors.New("refuse the prepared replacement")
 			revision := db.CommittedRevision()
-			if proved, err := publish(refused); proved != !tc.newer || !errors.Is(err, refused) ||
-				db.CommittedRevision() != revision || db.StorageObservation().GraphSourceRetirementPendingPairs != 0 {
+			if tc.spill {
+				directory, err := os.Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = directory.Close() })
+				connection, err := directory.SyscallConn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				held, err := volume.ReserveConnection(ctx, connection, scratchBytes, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(held.Release)
+				tx, err := graph.BeginStoredLocalEdgePuts(ctx, items, replacement.HLC, &WriteAdmission{RequireLiveEndpoints: true})
+				var op *tarp.OpError
+				if tx != nil || !errors.Is(err, graphstore.ErrRowRunScratchBudget) ||
+					!errors.As(err, &op) || op.Outcome != tarp.NotApplied || graph.StorageError() != nil ||
+					db.CommittedRevision() != revision || volume.Observe().AccountedBytes != scratchBytes {
+					t.Fatalf("volume refusal = %v/%v, storage=%v, volume=%+v", tx, err, graph.StorageError(), volume.Observe())
+				}
+				held.Release()
+			}
+			if proved, err := publish(refused); !proved || !errors.Is(err, refused) ||
+				db.CommittedRevision() != revision || db.StorageObservation().GraphSourceRetirementPendingPairs != 0 ||
+				volume.Observe().AccountedBytes != 0 {
 				t.Fatalf("refused Reset = proof %t, %v", proved, err)
 			}
-			if proved, err := publish(nil); proved != !tc.newer || err != nil {
+			if proved, err := publish(nil); !proved || err != nil || volume.Observe().AccountedBytes != 0 {
 				t.Fatalf("published Reset = proof %t, %v", proved, err)
 			}
 
 			wantWeight, wantPairs := replacement.Weight, uint64((explicitRows+1)*len(keys))
 			if tc.newer {
 				wantWeight += newer.Weight
-				wantPairs = 0
+			}
+			if tc.ordered {
+				wantWeight = 7
 			}
 			checkCurrent := func(db *graphstore.DB, graph *GraphCache[string, string], pairs uint64) {
 				t.Helper()
@@ -653,6 +721,10 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 						checkSource(view, key, graphstore.SourceID{}, replacement, true)
 						checkSource(view, key, oldID, graphstore.Source{}, false)
 						checkSource(view, key, newerID, newer, tc.newer)
+						for index, want := range ordered {
+							id := graphstore.SourceID{ContribID: ContribID{byte(explicitRows - len(ordered) + 1 + index)}}
+							checkSource(view, key, id, want, index != len(ordered)-1)
+						}
 					}
 					return nil
 				}); err != nil {
@@ -663,6 +735,9 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			for _, key := range keys {
 				checkSource(old, key, graphstore.SourceID{}, base, true)
 				checkSource(old, key, oldID, older, true)
+				if tc.ordered {
+					checkSource(old, key, newerID, ordered[len(ordered)-1], true)
+				}
 			}
 			if err := old.Close(); err != nil {
 				t.Fatal(err)
@@ -682,5 +757,130 @@ func TestEdgeResetTransactionDefersFullSourceRetirement(t *testing.T) {
 			}
 			checkCurrent(reopened, graph, 0)
 		})
+	}
+}
+
+func TestEdgeResetTransactionPublishesPrewrittenSourceCandidate(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+	now := time.Unix(5620, 0).UTC()
+	old := graphstore.Source{HLC: hlc.Timestamp{WallNs: 1}, Weight: 8}
+	later := graphstore.Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 2}
+	const suffix = 130
+	if err := db.UpdateRows(ctx, func(g uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, endpoint := range []string{key.Tail, key.Head} {
+			if err := rows.PutVertex(w, g, endpoint, graphstore.Vertex[string]{Value: endpoint}); err != nil {
+				return err
+			}
+		}
+		header := graphstore.Edge{HLC: old.HLC}
+		if err := rows.StageEdgeSources(ctx, w, key, nil, &header, func(edit *graphstore.EdgeSourceEdits) error {
+			if err := edit.Replace(graphstore.SourceID{}, nil, &old); err != nil {
+				return err
+			}
+			for i := 1; i <= suffix; i++ {
+				if err := edit.Replace(graphstore.SourceID{ContribID: ContribID{byte(i)}}, nil, &later); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return rows.MarkSourceOrder(w, g)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+
+	// Use the production planner after its switch to candidate ownership.
+	// This fixture crosses a candidate chunk boundary without building
+	// enough rows to exceed Tarp's production-wide staged entry limit.
+	graph.mu.Lock()
+	graph.publicationGate.Lock()
+	transferred := false
+	defer func() {
+		if !transferred {
+			graph.releaseStagedEdges()
+		}
+	}()
+	budget, err := db.BeginEdgeSourceCandidate(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: 2}
+	items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 5, NoEndpointCreation: true}}
+	plans, outcomes, err := graph.planStoredSettledEdgePutsLocked(ctx, view, items, stamp, now, true, nil, storedEdgePutSelected, budget)
+	if err != nil || len(plans) != 1 || !slices.Equal(outcomes, []PutOutcome{PutOutcomeAppliedAndLive}) {
+		_ = budget.Close()
+		t.Fatalf("candidate plan = %v/%v, want one applied Reset", outcomes, err)
+	}
+	owner := plans[0].reader.reset
+	owner.cache = graph
+	tx := &EdgeResetTransaction[string, string]{
+		cache: graph, plans: plans, outcomes: outcomes, owners: StoredEdgeResetBatch[string, string]{owner}, retirementBudget: budget,
+	}
+	transferred = true
+	defer tx.Abort()
+	if len(tx.RetainForRepair()) != 0 {
+		t.Fatal("unselected prewritten Sources became an accepted Original")
+	}
+	checkReset := func(cut *graphstore.ReadView, weight float32) {
+		t.Helper()
+		source, found, err := rows.GetSelectedSource(ctx, cut, key, graphstore.SourceID{})
+		if err != nil || !found || source.Weight != weight {
+			t.Fatalf("selected Reset weight = %v/%t/%v, want %v", source.Weight, found, err, weight)
+		}
+	}
+	if err := db.WithReadView(func(cut *graphstore.ReadView) error {
+		checkReset(cut, old.Weight)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != suffix {
+		t.Fatalf("prewritten inactive pairs = %d, want %d", got, suffix)
+	}
+
+	expected := graph.AppliedTombstoneWitnesses()
+	selected, err := db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, StorageKeys[string]{})
+	}, nil, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.StorageEdgeResetsPublished(expected.Edge, selected.Edge); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if got, found := graph.GetWeight(key.Tail, key.Head); !found || got != 5+suffix*later.Weight {
+		t.Fatalf("candidate projection = %v/%t", got, found)
+	}
+	if err := db.WithReadView(func(cut *graphstore.ReadView) error {
+		checkReset(cut, 5)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkReset(view, old.Weight)
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != suffix+1 {
+		t.Fatalf("superseded pairs = %d, want %d", got, suffix+1)
 	}
 }

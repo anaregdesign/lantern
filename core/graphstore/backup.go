@@ -34,7 +34,7 @@ func (db *DB) Backup(ctx context.Context, destination string, bind func(generati
 
 	var sequence uint64
 	inspect := func(s *tarp.Snapshot) error {
-		head, err := readManifest(s.Get)
+		head, err := readManifest(ctx, s)
 		if err != nil {
 			return err
 		}
@@ -90,7 +90,7 @@ func RestoreWithBudgets(ctx context.Context, source, destination string, budgets
 // attachments and selected Edge Source counts on the same cut. Length
 // framing and ordered keys make the digest independent of Tarp compaction.
 func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([32]byte, error) {
-	head, err := readManifest(snap.Get)
+	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -101,18 +101,12 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 	if err != nil {
 		return [32]byte{}, err
 	}
-	vertexHeaders, err := rowcodec.FamilyPrefix(generation, rowcodec.VertexMetadataFamily)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	lower, upper := tarp.PrefixRange(vertexHeaders)
-	nextHeader, stop := iter.Pull2(snap.ScanRange(ctx, lower, upper))
-	defer stop()
 	edgeHeaders, err := rowcodec.FamilyPrefix(generation, rowcodec.EdgeFamily)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	nextEdge, stopEdges := iter.Pull2(snap.ScanPrefix(ctx, edgeHeaders))
+	edgeWidth := rowcodec.RequireValueWidth(scopedEdgeValueBytes, "scoped Edge header")
+	nextEdge, stopEdges := iter.Pull2(rowcodec.ScanSized(ctx, snap, snap.KeysPrefix(ctx, edgeHeaders), edgeWidth))
 	defer stopEdges()
 	census := backupSourceCensus{nextEdge: nextEdge}
 	var retired retiredSourceFilter
@@ -131,46 +125,29 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 		h.Write(row.Key)
 		h.Write(row.Value)
 	}
-	for _, domain := range []byte{'G', 'S'} {
-		prefix := binary.BigEndian.AppendUint64([]byte{domain}, generation)
-		lo, hi := tarp.PrefixRange(prefix)
-		for row, err := range snap.ScanRange(ctx, lo, hi) {
+	graphPrefix := binary.BigEndian.AppendUint64([]byte{rowcodec.GraphDomain}, generation)
+	for row, err := range scanGraphImageRows(ctx, snap, generation, snap.KeysPrefix(ctx, graphPrefix), true, edgeWidth) {
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if row.Key[graphImageFamilyOffset] == rowcodec.SourceFamily {
+			masked, err := retired.matchesSource(ctx, snap, rowcodec.SourceFamily, row.Key)
 			if err != nil {
 				return [32]byte{}, err
 			}
-			if len(row.Key) < 10 {
-				return [32]byte{}, ErrInvalidManifest
-			}
-			switch {
-			case domain == rowcodec.GraphDomain && row.Key[9] == rowcodec.VertexFamily:
-				header, err, found := nextHeader()
-				if err != nil {
+			if !masked {
+				if err := census.visit(row.Key); err != nil {
 					return [32]byte{}, err
-				}
-				if !found {
-					return [32]byte{}, fmt.Errorf("%w: Vertex attachment has no backup header", ErrInvalidRow)
-				}
-				if _, err := matchVertexPair(row, header, len(vertexHeaders)); err != nil {
-					return [32]byte{}, err
-				}
-			case domain == rowcodec.GraphDomain && row.Key[9] == rowcodec.SourceFamily:
-				masked, err := retired.matchesSource(ctx, snap, rowcodec.SourceFamily, row.Key)
-				if err != nil {
-					return [32]byte{}, err
-				}
-				if !masked {
-					if err := census.visit(row.Key); err != nil {
-						return [32]byte{}, err
-					}
 				}
 			}
-			hashRow(row)
 		}
+		hashRow(row)
 	}
-	if _, err, more := nextHeader(); err != nil {
-		return [32]byte{}, err
-	} else if more {
-		return [32]byte{}, fmt.Errorf("%w: backup Vertex header has no attachment", ErrInvalidRow)
+	for row, err := range scanGraphImageServices(ctx, snap, generation) {
+		if err != nil {
+			return [32]byte{}, err
+		}
+		hashRow(row)
 	}
 	if err := census.finish(); err != nil {
 		return [32]byte{}, err

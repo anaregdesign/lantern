@@ -172,7 +172,7 @@ func TestNativeStagedEdgeResetReopensAfterInterruptedSelection(t *testing.T) {
 				panic(interrupt)
 			}
 		}
-		retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp)
+		retained, err := publication.commitEdgeReset(ctx, stage, effect, stamp, true)
 		t.Fatalf("interrupted Edge Reset returned %d owners, %v", len(retained), err)
 	}()
 	if !s.receiptCommitFaulted || s.pendingLocalMutation != nil || s.LocalSeq(rt.NodeID()) != 1 {
@@ -1661,7 +1661,9 @@ func TestStagedPublicationKeepsOriginalAcrossPhysicalSpaceRefusal(t *testing.T) 
 	}
 
 	failure = errors.New("retain this definitely rejected Original for repair")
-	if err := put("original"); connect.CodeOf(err) != connect.CodeUnavailable || executor.pendingLocalMutation == nil {
+	if err := retainLocalVertexOriginalForTest(t, executor, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "original", Value: &pb.Vertex_String_{String_: "original"},
+	}}); connect.CodeOf(err) != connect.CodeUnavailable || executor.pendingLocalMutation == nil {
 		t.Fatalf("expected an exact Original for repair: %v", err)
 	}
 	original := executor.pendingLocalMutation
@@ -2107,7 +2109,7 @@ func testPhysicalENOSPCRetainedPeerOriginal(t *testing.T, volume physicalENOSPCV
 		}
 		return refusal
 	}
-	err := executor.ApplyMutation(ctx, original)
+	err := retainPeerGraphOriginalForTest(t, executor, original)
 	runtime.tarp.stage = write
 	pending := executor.pendingMutations[peer][1]
 	if !errors.Is(err, refusal) || pending == nil || !pending.applied || !pending.faulted ||

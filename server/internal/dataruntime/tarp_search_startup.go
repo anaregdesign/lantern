@@ -55,17 +55,14 @@ func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarp.DB, config
 		if config.lazyBoot {
 			// Only a fresh sidecar can build an empty base before starting
 			// the worker that resolves and retires abandoned bases.
-			if _, err := derived.GetContext(ctx, []byte(diskSearchBaseCounter)); !errors.Is(err, tarp.ErrNotFound) {
+			if _, err := readTarpSearchBaseCounter(ctx, derived); !errors.Is(err, tarp.ErrNotFound) {
 				if err == nil {
 					err = search.ErrIndexIncomplete
 				}
 				return 0, err
 			}
-			for _, err := range source.documents(ctx) {
-				if err != nil {
-					return 0, err
-				}
-				return 0, search.ErrIndexIncomplete
+			if err := source.requireEmpty(ctx); err != nil {
+				return 0, err
 			}
 		}
 		id, base, err = r.buildTarpSearchBase(ctx, source, derived, config, id)
@@ -120,15 +117,8 @@ func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearc
 // reserveTarpSearchBase allocates monotonically within this sidecar. After
 // sidecar loss, only Graph's currently persisted selector reserves an old ID.
 func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB, selectedID uint64) (uint64, error) {
-	key := []byte(diskSearchBaseCounter)
-	raw, err := derived.GetContext(ctx, key)
-	var id uint64
-	if err == nil {
-		if len(raw) != 8 {
-			return 0, errTarpSearchCut
-		}
-		id = binary.BigEndian.Uint64(raw)
-	} else if !errors.Is(err, tarp.ErrNotFound) {
+	id, err := readTarpSearchBaseCounter(ctx, derived)
+	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 		return 0, err
 	}
 	if selectedID != 0 && id == selectedID-1 {
@@ -141,7 +131,28 @@ func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB, selectedID uin
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return id, derived.Put(key, binary.BigEndian.AppendUint64(nil, id))
+	return id, derived.Put([]byte(diskSearchBaseCounter), binary.BigEndian.AppendUint64(nil, id))
+}
+
+func readTarpSearchBaseCounter(ctx context.Context, derived *tarp.DB) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	snap, err := derived.Snapshot()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = snap.Close() }()
+	raw, err := snap.GetContextWithAdmission(ctx, []byte(diskSearchBaseCounter), func(width int64) error {
+		if width != 8 {
+			return errTarpSearchCut
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(raw), nil
 }
 
 // ClearDiskSearchSelection invalidates the last selected base before
@@ -152,7 +163,7 @@ func (r *ServingRuntime) ClearDiskSearchSelection(ctx context.Context) error {
 	}
 	return r.tarp.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
 		key := tarpServiceKey(gen, tarpSearchBase)
-		if _, err := snap.GetContext(ctx, key); err == nil {
+		if _, err := readTarpSearchSelector(ctx, snap, gen); err == nil {
 			batch.Delete(key)
 		} else if !errors.Is(err, tarp.ErrNotFound) {
 			return err

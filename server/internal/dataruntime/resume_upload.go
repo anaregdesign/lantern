@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
@@ -49,14 +50,16 @@ type ResumeUploadSeal struct{}
 func (*ResumeUploadSeal) resumeUploadFrame() {}
 
 // ResumeUploadLimits belong to the native request owner. TryReserveScratch
-// must acquire one upload slot even for an empty frontier, charging the exact
-// scratch file bytes until its returned release runs. Nil means pressure.
+// charges one file slot and its exact bytes, even for an empty upload.
+// A sparse handoff may acquire a second charge before the upload is released.
+// Both files also charge the cooperating volume budget when configured.
 type ResumeUploadLimits struct {
 	NamespaceFormat         string
 	RequireReceiptEnvelopes bool
 	ScratchDirectory        string
 	MaxScratchBytes         uint64
 	MaxChunkBytes           int
+	VolumeBudget            *scratch.VolumeBudget
 	TryReserveScratch       func(bytes uint64) (release func())
 }
 
@@ -67,8 +70,13 @@ type StagedResumeUpload struct {
 	request   context.Context
 	admission *peerauth.Admission
 	options   ResumeUploadOptions
-	spool     *snapshotorigin.Spool
-	release   func()
+	limits    ResumeUploadLimits
+	scratch   resumeUploadScratch
+}
+
+type resumeUploadScratch struct {
+	spool   *snapshotorigin.Spool
+	release func()
 }
 
 type ResumePosition struct {
@@ -110,21 +118,11 @@ func ReceiveResumeUpload(ctx context.Context, limits ResumeUploadLimits, receive
 	if limits.RequireReceiptEnvelopes && (!options.AcceptReceiptEnvelopes || options.ExcludedGraphOrigin != (hlc.NodeID{})) {
 		return nil, invalidResumeUpload("invalid Receipt Resume options")
 	}
-	size, ok := snapshotorigin.GraphStorageBytes(count)
-	if !ok || size > limits.MaxScratchBytes {
-		return nil, resumeUploadPressure()
-	}
-	release := limits.TryReserveScratch(size)
-	if err := checkResumeUploadRequest(ctx, admission); err != nil {
-		if release != nil {
-			release()
-		}
+	upload := &StagedResumeUpload{request: ctx, admission: admission, options: options, limits: limits}
+	upload.scratch, err = upload.openScratch(ctx, count, digest)
+	if err != nil {
 		return nil, err
 	}
-	if release == nil {
-		return nil, resumeUploadPressure()
-	}
-	upload := &StagedResumeUpload{request: ctx, admission: admission, options: options, release: release}
 	ready := false
 	defer func() {
 		if !ready {
@@ -133,15 +131,11 @@ func ReceiveResumeUpload(ctx context.Context, limits ResumeUploadLimits, receive
 			}
 		}
 	}()
-	upload.spool, err = snapshotorigin.NewEphemeralGraphSpool(limits.ScratchDirectory, originRecoveryScratchPrefix, count, digest[:])
-	if err != nil {
-		return nil, graphReadError(err)
-	}
-	if err := receiveResumeUploadRows(ctx, upload.spool, limits.MaxChunkBytes, read); err != nil {
+	if err := receiveResumeUploadRows(ctx, upload.scratch.spool, limits.MaxChunkBytes, read); err != nil {
 		return nil, err
 	}
 	if id := upload.options.ExcludedGraphOrigin; id != (hlc.NodeID{}) {
-		_, found, err := upload.spool.Point(ctx, id)
+		_, found, err := upload.scratch.spool.Point(ctx, id)
 		if err != nil {
 			return nil, resumeUploadScratchReadError(err)
 		}
@@ -154,6 +148,32 @@ func ReceiveResumeUpload(ctx context.Context, limits ResumeUploadLimits, receive
 	}
 	ready = true
 	return upload, nil
+}
+
+func (u *StagedResumeUpload) openScratch(ctx context.Context, count uint64, digest [sha256.Size]byte) (resumeUploadScratch, error) {
+	size, ok := snapshotorigin.GraphStorageBytes(count)
+	if !ok || size > u.limits.MaxScratchBytes {
+		return resumeUploadScratch{}, resumeUploadPressure()
+	}
+	release := u.limits.TryReserveScratch(size)
+	if err := u.checkRequestOwner(ctx); err != nil {
+		if release != nil {
+			release()
+		}
+		return resumeUploadScratch{}, err
+	}
+	if release == nil {
+		return resumeUploadScratch{}, resumeUploadPressure()
+	}
+	spool, err := snapshotorigin.NewEphemeralGraphSpool(ctx, u.limits.ScratchDirectory, originRecoveryScratchPrefix, count, digest[:], u.limits.VolumeBudget)
+	if err != nil {
+		release()
+		if errors.Is(err, scratch.ErrVolumeBudget) {
+			return resumeUploadScratch{}, connect.NewError(connect.CodeResourceExhausted, err)
+		}
+		return resumeUploadScratch{}, graphReadError(err)
+	}
+	return resumeUploadScratch{spool: spool, release: release}, nil
 }
 
 func receiveResumeUploadRows(ctx context.Context, spool *snapshotorigin.Spool, maxChunkBytes int, read func() (ResumeUploadFrame, error)) error {
@@ -208,7 +228,7 @@ func validResumeUploadChunk(rows []byte, maxBytes int) bool {
 // Check revalidates the original request. A new admission, even for the same
 // workload, cannot claim this upload.
 func (u *StagedResumeUpload) Check(ctx context.Context) error {
-	if u.spool != nil {
+	if u.scratch.spool != nil {
 		return u.checkRequestOwner(ctx)
 	}
 	if err := ctx.Err(); err != nil {
@@ -217,8 +237,7 @@ func (u *StagedResumeUpload) Check(ctx context.Context) error {
 	return connect.NewError(connect.CodeUnavailable, errors.New("resume upload has been released"))
 }
 
-// checkRequestOwner also applies after delivery has released the spool and
-// kept only the ahead position proved for this request.
+// checkRequestOwner also applies to live delivery after releasing the upload.
 func (u *StagedResumeUpload) checkRequestOwner(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
@@ -238,14 +257,22 @@ func (u *StagedResumeUpload) Next(ctx context.Context, id hlc.NodeID) (uint64, e
 	if err := u.Check(ctx); err != nil {
 		return 0, err
 	}
-	row, found, err := u.spool.Point(ctx, id)
+	next, err := u.scratch.next(ctx, id)
+	if err == nil && next > 1 && id == u.options.ExcludedGraphOrigin {
+		return math.MaxUint64, nil
+	}
+	return next, err
+}
+
+func (s *resumeUploadScratch) next(ctx context.Context, id hlc.NodeID) (uint64, error) {
+	row, found, err := s.spool.Point(ctx, id)
 	if err != nil {
 		return 0, resumeUploadScratchReadError(err)
 	}
 	if !found {
 		return 1, nil
 	}
-	return u.next(row), nil
+	return row.LastSeq + 1, nil
 }
 
 func (u *StagedResumeUpload) Rows(ctx context.Context) iter.Seq2[ResumePosition, error] {
@@ -254,7 +281,7 @@ func (u *StagedResumeUpload) Rows(ctx context.Context) iter.Seq2[ResumePosition,
 			yield(ResumePosition{}, err)
 			return
 		}
-		for row, err := range u.spool.Rows(ctx) {
+		for row, err := range u.scratch.spool.Rows(ctx) {
 			if requestErr := u.request.Err(); requestErr != nil {
 				yield(ResumePosition{}, rpcwire.ContextError(requestErr))
 				return
@@ -278,15 +305,17 @@ func (u *StagedResumeUpload) next(row snapshotorigin.Row) uint64 {
 	return row.LastSeq + 1
 }
 
-func (u *StagedResumeUpload) Close() error {
+func (u *StagedResumeUpload) Close() error { return u.scratch.close() }
+
+func (s *resumeUploadScratch) close() error {
 	var err error
-	if u.spool != nil {
-		err = u.spool.Close()
-		u.spool = nil
+	if s.spool != nil {
+		err = s.spool.Close()
+		s.spool = nil
 	}
-	if u.release != nil {
-		u.release()
-		u.release = nil
+	if s.release != nil {
+		s.release()
+		s.release = nil
 	}
 	return err
 }

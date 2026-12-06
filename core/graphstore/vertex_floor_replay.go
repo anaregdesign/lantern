@@ -135,24 +135,13 @@ func (o *VertexFloorReplayOverlay[K, V]) getFloor(ctx context.Context, key Floor
 		return floor, err
 	}
 	err = o.read(ctx, func(view *ReadView) error {
-		raw, err := view.Snapshot.GetContext(ctx, overlayKey)
+		raw, err := view.Snapshot.GetContextWithAdmission(ctx, overlayKey, checkReplayFloorWidth)
 		if errors.Is(err, tarp.ErrNotFound) {
 			if key.Kind == VertexTombstone {
 				floor, _, err = o.rows.CertifiedVertexTombstone(ctx, view.Rows(), key.Key)
 				return err
 			}
-			primary, err := o.rows.floorKey(o.barriers.Generation, key)
-			if err != nil {
-				return err
-			}
-			raw, err = o.barriers.Snapshot.GetContext(ctx, primary)
-			if errors.Is(err, tarp.ErrNotFound) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			floor, err = decodeFloor(key.Kind, raw)
+			floor, _, err = o.rows.getFloor(ctx, o.barriers.Snapshot, o.barriers.Generation, key)
 			return err
 		}
 		if err != nil || len(raw) == 0 {
@@ -197,7 +186,7 @@ func (o *VertexFloorReplayOverlay[K, V]) putFloor(ctx context.Context, key Floor
 		encoded = rowcodec.AppendMetadata(nil, floor.Expiration, floor.HLC)
 	}
 	return o.read(ctx, func(view *ReadView) error {
-		previous, err := view.Snapshot.GetContext(ctx, primary)
+		previous, err := view.Snapshot.GetContextWithAdmission(ctx, primary, checkReplayFloorWidth)
 		if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 			return err
 		}
@@ -260,9 +249,9 @@ func checkReplayBarrierPreimage(ctx context.Context, original, current *ReadView
 	}
 	base := vertexDeadlinePrefix(original.Generation, byte(VertexBarrier))
 	active := vertexDeadlinePrefix(current.Generation, byte(VertexBarrier))
-	next, stop := iter.Pull2(current.Snapshot.ScanPrefix(ctx, active))
+	next, stop := iter.Pull2(scanFloorRows(ctx, current.Snapshot, active))
 	defer stop()
-	for old, err := range original.Snapshot.ScanPrefix(ctx, base) {
+	for old, err := range scanFloorRows(ctx, original.Snapshot, base) {
 		if err != nil {
 			return err
 		}

@@ -185,12 +185,15 @@ func retirementRecordAdmission(width int64) error {
 // descriptors added by this writer are remembered. The existing ledger needs
 // one aggregate read and, for each new scope, one exact duplicate check.
 type sourceRetirementPreparation struct {
-	ctx      context.Context
-	snapshot *tarp.Snapshot
-	head     manifest
-	ledger   sourceRetirementLedger
-	loaded   bool
-	seen     map[sourceRetirementIdentity][sha256.Size]byte
+	ctx             context.Context
+	snapshot        *tarp.Snapshot
+	head            manifest
+	ledger          sourceRetirementLedger
+	loaded          bool
+	seen            map[sourceRetirementIdentity][sha256.Size]byte
+	candidate       *sourceCandidate
+	seeds           map[string]sourceRetirementDebt
+	copiesSurvivors bool
 }
 
 type sourceRetirementIdentity struct {
@@ -199,9 +202,12 @@ type sourceRetirementIdentity struct {
 }
 
 type sourceRetirementPostimage struct {
-	ledger sourceRetirementLedger
-	digest [sha256.Size]byte
+	ledger          sourceRetirementLedger
+	digest          [sha256.Size]byte
+	copiesSurvivors bool
 }
+
+func (p *sourceRetirementPreparation) noteCopiedSurvivors() { p.copiesSurvivors = true }
 
 func (p *sourceRetirementPreparation) sourceRetirementRoom() (uint64, error) {
 	if p.snapshot == nil {
@@ -257,16 +263,7 @@ func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (ta
 			return tarp.Entry{}, err
 		}
 	}
-	if p.seen == nil {
-		p.seen = make(map[sourceRetirementIdentity][sha256.Size]byte)
-	}
-	// Values have a fixed width, so the descriptor hash frames the full key.
-	digest := sha256.New()
-	digest.Write(row.Key)
-	digest.Write(row.Value)
-	var fingerprint [sha256.Size]byte
-	digest.Sum(fingerprint[:0])
-	p.seen[identity] = fingerprint
+	p.noteDescriptor(row, identity, 0)
 	p.ledger.generation = p.head.active
 	p.ledger.scopes++
 	p.ledger.pairs += debt.pairs
@@ -274,9 +271,67 @@ func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (ta
 	return row, nil
 }
 
+func (p *sourceRetirementPreparation) noteDescriptor(row tarp.Entry, identity sourceRetirementIdentity, operation byte) {
+	if p.seen == nil {
+		p.seen = make(map[sourceRetirementIdentity][sha256.Size]byte)
+	}
+	// The operation and value have fixed widths and frame the full key.
+	digest := sha256.New()
+	digest.Write([]byte{operation})
+	digest.Write(row.Key)
+	digest.Write(row.Value)
+	var fingerprint [sha256.Size]byte
+	digest.Sum(fingerprint[:0])
+	p.seen[identity] = fingerprint
+}
+
+func (p *sourceRetirementPreparation) prepareCandidateSelection(db *DB, scope *sourceCandidateScope) ([]byte, error) {
+	if scope.owner.db != db || db.sourceCandidate != scope.owner || scope.owner.generation != p.head.active ||
+		p.candidate != nil && p.candidate != scope.owner {
+		return nil, ErrGenerationChanged
+	}
+	if _, err := p.sourceRetirementRoom(); err != nil {
+		return nil, err
+	}
+	debt := scope.debt
+	row, err := debt.descriptor()
+	if err != nil {
+		return nil, err
+	}
+	identity := sourceRetirementIdentity{edge: debt.edge, incarnation: debt.incarnation}
+	if _, duplicate := p.seen[identity]; duplicate || p.ledger.generation != scope.owner.generation ||
+		p.ledger.scopes == 0 || p.ledger.pairs < debt.pairs || p.ledger.encodedBytes < debt.encodedBytes {
+		return nil, ErrInvalidManifest
+	}
+	actual, err := p.snapshot.GetContextWithAdmission(p.ctx, row.Key, retirementRecordAdmission)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(actual, row.Value) {
+		return nil, ErrGenerationChanged
+	}
+	key, err := rowcodec.EncodeEdgeKey(debt.edge)
+	if err != nil {
+		return nil, err
+	}
+	if p.seeds == nil {
+		p.seeds = make(map[string]sourceRetirementDebt)
+	}
+	p.seeds[string(key)] = debt
+	p.candidate = scope.owner
+	p.noteDescriptor(row, identity, 1)
+	p.ledger.scopes--
+	p.ledger.pairs -= debt.pairs
+	p.ledger.encodedBytes -= debt.encodedBytes
+	return row.Key, nil
+}
+
 func (p *sourceRetirementPreparation) finalizeSourceRetirement() (tarp.Entry, sourceRetirementPostimage, error) {
 	if len(p.seen) == 0 {
 		return tarp.Entry{}, sourceRetirementPostimage{}, nil
+	}
+	if p.candidate != nil && uint64(len(p.seeds)) != p.candidate.scopes {
+		return tarp.Entry{}, sourceRetirementPostimage{}, ErrInvalidManifest
 	}
 	key, err := sourceRetirementPrefix(p.ledger.generation)
 	if err != nil {
@@ -294,7 +349,7 @@ func (p *sourceRetirementPreparation) finalizeSourceRetirement() (tarp.Entry, so
 	for _, fingerprint := range fingerprints {
 		digest.Write(fingerprint[:])
 	}
-	postimage := sourceRetirementPostimage{ledger: p.ledger}
+	postimage := sourceRetirementPostimage{ledger: p.ledger, copiesSurvivors: p.copiesSurvivors}
 	digest.Sum(postimage.digest[:0])
 	return tarp.Entry{Key: key, Value: p.ledger.encode()}, postimage, nil
 }
@@ -323,6 +378,28 @@ func (p *rowUpdate) stageSourceRetirementDebt(debt sourceRetirementDebt) error {
 		p.err = err
 		if err == nil {
 			p.setOwned(row.Key, row.Value, false)
+		}
+	}
+	return p.err
+}
+
+func (b *boundedUpdate) consumeSourceCandidate(scope *sourceCandidateScope) error {
+	if b.err == nil {
+		key, err := b.prepareCandidateSelection(b.db, scope)
+		b.err = err
+		if err == nil && b.fits(key, nil) {
+			b.batch.Delete(key)
+		}
+	}
+	return b.err
+}
+
+func (p *rowUpdate) consumeSourceCandidate(scope *sourceCandidateScope) error {
+	if p.err == nil {
+		key, err := p.prepareCandidateSelection(p.db, scope)
+		p.err = err
+		if err == nil {
+			p.setOwned(key, nil, true)
 		}
 	}
 	return p.err
@@ -464,37 +541,61 @@ type retiredSourcePair struct {
 	order   []byte
 }
 
-func (p retiredSourcePair) encodedBytes() uint64 {
-	return uint64(len(p.primary.Key)) + uint64(len(p.primary.Value)) + uint64(len(p.order))
+type retiredSourceRows struct {
+	debt    sourceRetirementDebt
+	primary []byte
+	order   []byte
 }
 
-// pairsAt walks one retired scope in primary order. Each result includes the
-// validated matching order key, with no retained collection of Source rows.
-func (d sourceRetirementDebt) pairsAt(ctx context.Context, snap *tarp.Snapshot) iter.Seq2[retiredSourcePair, error] {
+func (s retiredSourceRows) primaryKeyBytes() int {
+	return len(s.primary) + rowcodec.SourceIdentitySize
+}
+
+func (s retiredSourceRows) orderKeyBytes() int {
+	return len(s.order) + sourceRetirementOrderSuffix
+}
+
+func (s retiredSourceRows) pairBytes() uint64 {
+	return uint64(s.primaryKeyBytes() + sourceSize + s.orderKeyBytes())
+}
+
+func (d sourceRetirementDebt) inactiveRows(ctx context.Context, snap *tarp.Snapshot) (retiredSourceRows, error) {
+	selected, err := readEdgeSourceSelection(ctx, nil, snap, d.edge)
+	if err != nil {
+		return retiredSourceRows{}, err
+	}
+	if selected.found && selected.header.incarnation == d.incarnation {
+		return retiredSourceRows{}, fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest)
+	}
+	primary, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceFamily, d.incarnation)
+	if err != nil {
+		return retiredSourceRows{}, err
+	}
+	order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
+	if err != nil {
+		return retiredSourceRows{}, err
+	}
+	rows := retiredSourceRows{debt: d, primary: primary, order: order}
+	size := rows.pairBytes()
+	if d.encodedBytes/size != d.pairs || d.encodedBytes%size != 0 {
+		return retiredSourceRows{}, fmt.Errorf("%w: retired Source bytes differ from the descriptor", ErrInvalidManifest)
+	}
+	return rows, nil
+}
+
+// pairsAt checks the matching order row for each admitted primary row.
+// A partial turn stops before requesting the next key; a complete turn also
+// checks that there is no excess primary row.
+func (s retiredSourceRows) pairsAt(ctx context.Context, snap *tarp.Snapshot, limit uint64) iter.Seq2[retiredSourcePair, error] {
 	return func(yield func(retiredSourcePair, error) bool) {
 		var zero retiredSourcePair
-		selected, err := readEdgeSourceSelection(ctx, nil, snap, d.edge)
-		if err != nil {
-			yield(zero, err)
-			return
-		}
-		if selected.found && selected.header.incarnation == d.incarnation {
-			yield(zero, fmt.Errorf("%w: Edge still selects its retired Sources", ErrInvalidManifest))
-			return
-		}
-		primary, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceFamily, d.incarnation)
-		if err != nil {
-			yield(zero, err)
-			return
-		}
-		order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
-		if err != nil {
-			yield(zero, err)
-			return
-		}
-		lower, upper := tarp.PrefixRange(primary)
+		var read uint64
+		lower, upper := tarp.PrefixRange(s.primary)
 		for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
-			if width != len(primary)+rowcodec.SourceIdentitySize {
+			if read == s.debt.pairs {
+				return fmt.Errorf("%w: unexpected retired Source primary row", ErrInvalidManifest)
+			}
+			if width != s.primaryKeyBytes() {
 				return fmt.Errorf("%w: invalid retired Source primary width", ErrInvalidManifest)
 			}
 			return nil
@@ -503,20 +604,30 @@ func (d sourceRetirementDebt) pairsAt(ctx context.Context, snap *tarp.Snapshot) 
 				yield(zero, err)
 				return
 			}
-			pair, err := d.readPair(ctx, snap, key, key[len(primary):], order)
+			pair, err := s.readPair(ctx, snap, key)
 			if !yield(pair, err) || err != nil {
 				return
 			}
+			read++
+			if read == limit && limit < s.debt.pairs {
+				return
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			yield(zero, err)
+		} else if read != limit {
+			yield(zero, fmt.Errorf("%w: retired Source primary rows differ from the descriptor", ErrInvalidManifest))
 		}
 	}
 }
 
-func (d sourceRetirementDebt) readPair(ctx context.Context, snap *tarp.Snapshot, key, identity, order []byte) (retiredSourcePair, error) {
+func (s retiredSourceRows) readPair(ctx context.Context, snap *tarp.Snapshot, key []byte) (retiredSourcePair, error) {
+	identity := key[len(s.primary):]
 	id, err := sourceIdentity(identity[0], [24]byte(identity[1:]))
 	if err != nil {
 		return retiredSourcePair{}, err
 	}
-	if id.Ordinal > d.lastOrdinal {
+	if id.Ordinal > s.debt.lastOrdinal {
 		return retiredSourcePair{}, fmt.Errorf("%w: retired Source exceeds the former Edge ordinal", ErrInvalidManifest)
 	}
 	raw, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
@@ -532,8 +643,8 @@ func (d sourceRetirementDebt) readPair(ctx context.Context, snap *tarp.Snapshot,
 	if err != nil {
 		return retiredSourcePair{}, err
 	}
-	orderKey := make([]byte, 0, len(order)+rowcodec.HLCSize+rowcodec.SourceIdentitySize)
-	orderKey = append(orderKey, order...)
+	orderKey := make([]byte, 0, s.orderKeyBytes())
+	orderKey = append(orderKey, s.order...)
 	orderKey = append(rowcodec.AppendSourceOrderStamp(orderKey, source.HLC), identity...)
 	_, err = snap.GetDataWithAdmission(ctx, orderKey, func(width int64) error {
 		if width != 0 {
@@ -554,35 +665,29 @@ func (d sourceRetirementDebt) readPair(ctx context.Context, snap *tarp.Snapshot,
 // The charge describes ordered application key and value bytes. Every primary
 // has a distinct matching order key, so an equal order count rules out extras.
 func (d sourceRetirementDebt) visitRows(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
-	var pairs, encoded uint64
-	for pair, err := range d.pairsAt(ctx, snap) {
+	rows, err := d.inactiveRows(ctx, snap)
+	if err != nil {
+		return err
+	}
+	for pair, err := range rows.pairsAt(ctx, snap, d.pairs) {
 		if err != nil {
 			return err
 		}
-		if pairs == d.pairs || pair.encodedBytes() > d.encodedBytes-encoded {
-			return fmt.Errorf("%w: retired Sources exceed the descriptor", ErrInvalidManifest)
-		}
-		pairs++
-		encoded += pair.encodedBytes()
 		if visit != nil {
 			visit(pair.primary)
 		}
 	}
-	if pairs != d.pairs || encoded != d.encodedBytes {
-		return fmt.Errorf("%w: retired Source totals differ from the descriptor", ErrInvalidManifest)
-	}
-	return d.visitOrder(ctx, snap, visit)
+	return rows.visitOrder(ctx, snap, visit)
 }
 
-func (d sourceRetirementDebt) visitOrder(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
-	order, err := rowcodec.SourceScopePrefix(d.edge, rowcodec.SourceOrderFamily, d.incarnation)
-	if err != nil {
-		return err
-	}
+func (s retiredSourceRows) visitOrder(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
 	var ordered uint64
-	lower, upper := tarp.PrefixRange(order)
+	lower, upper := tarp.PrefixRange(s.order)
 	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
-		if width != len(order)+rowcodec.HLCSize+rowcodec.SourceIdentitySize {
+		if ordered == s.debt.pairs {
+			return fmt.Errorf("%w: unexpected retired Source order row", ErrInvalidManifest)
+		}
+		if width != s.orderKeyBytes() {
 			return fmt.Errorf("%w: invalid retired Source order key width", ErrInvalidManifest)
 		}
 		return nil
@@ -590,15 +695,12 @@ func (d sourceRetirementDebt) visitOrder(ctx context.Context, snap *tarp.Snapsho
 		if err != nil {
 			return err
 		}
-		if ordered == d.pairs {
-			return fmt.Errorf("%w: unexpected retired Source order row", ErrInvalidManifest)
-		}
 		ordered++
 		if visit != nil {
 			visit(tarp.Entry{Key: key})
 		}
 	}
-	if ordered != d.pairs {
+	if ordered != s.debt.pairs {
 		return fmt.Errorf("%w: retired Source order totals differ from the descriptor", ErrInvalidManifest)
 	}
 	return ctx.Err()

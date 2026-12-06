@@ -91,7 +91,9 @@ func sourceHeaderEdits(rows iter.Seq2[rowrun.Edit, error]) iter.Seq2[rowrun.Edit
 
 // countedSourceHeaders merges two views of the same coalesced plan. It retains
 // one Edge header and one Source delta regardless of the number of buckets.
-func countedSourceHeaders(ctx context.Context, snap *tarp.Snapshot, rows func() iter.Seq2[rowrun.Edit, error], nextRevision uint64) iter.Seq2[rowrun.Edit, error] {
+func countedSourceHeaders(ctx context.Context, snap *tarp.Snapshot, rows func() iter.Seq2[rowrun.Edit, error], nextRevision uint64,
+	seeds map[string]sourceRetirementDebt,
+) iter.Seq2[rowrun.Edit, error] {
 	return func(yield func(rowrun.Edit, error) bool) {
 		nextEdit, stopEdits := iter.Pull2(sourceHeaderEdits(rows()))
 		defer stopEdits()
@@ -110,7 +112,7 @@ func countedSourceHeaders(ctx context.Context, snap *tarp.Snapshot, rows func() 
 				key, plan = edit.Key, edit
 				edit, editErr, hasEdit = nextEdit()
 			}
-			before, countErr := edgeHeaderForCensus(ctx, snap, key)
+			before, _, countErr := readEdgeSourceHeader(ctx, snap, []byte(key), nil)
 			if countErr != nil {
 				yield(rowrun.Edit{}, countErr)
 				return
@@ -129,7 +131,13 @@ func countedSourceHeaders(ctx context.Context, snap *tarp.Snapshot, rows func() 
 				return
 			}
 			scopeCount := uint64(0)
-			if after.incarnation == before.incarnation {
+			if seed, found := seeds[key]; found {
+				if after.incarnation != seed.incarnation || after.incarnation == before.incarnation {
+					yield(rowrun.Edit{}, fmt.Errorf("%w: Source candidate census lacks its selector", ErrInvalidRow))
+					return
+				}
+				scopeCount = seed.pairs
+			} else if after.incarnation == before.incarnation {
 				scopeCount = before.sourcePairs
 			}
 			for hasDelta && deltaErr == nil && delta.key == key {
@@ -161,17 +169,6 @@ func countedSourceHeaders(ctx context.Context, snap *tarp.Snapshot, rows func() 
 			}
 		}
 	}
-}
-
-func edgeHeaderForCensus(ctx context.Context, snap *tarp.Snapshot, key string) (selectedSourceHeader, error) {
-	raw, err := snap.GetContext(ctx, []byte(key))
-	if errors.Is(err, tarp.ErrNotFound) {
-		return selectedSourceHeader{}, nil
-	}
-	if err != nil {
-		return selectedSourceHeader{}, err
-	}
-	return decodeSourceSelectionHeader(raw)
 }
 
 func applySourceCount(count uint64, delta sourcePresenceDelta) (uint64, error) {
@@ -212,7 +209,7 @@ func (b *boundedUpdate) finishSourceCensus(nextRevision uint64) error {
 			}
 		}
 	}
-	for edit, err := range countedSourceHeaders(b.ctx, b.snapshot, rows, nextRevision) {
+	for edit, err := range countedSourceHeaders(b.ctx, b.snapshot, rows, nextRevision, b.seeds) {
 		if err != nil {
 			return err
 		}
@@ -225,7 +222,7 @@ func (b *boundedUpdate) finishSourceCensus(nextRevision uint64) error {
 }
 
 func (p *rowUpdate) finishSourceCensus(ctx context.Context, nextRevision uint64) error {
-	rows := countedSourceHeaders(ctx, p.snapshot, p.sorter.Rows, nextRevision)
+	rows := countedSourceHeaders(ctx, p.snapshot, p.sorter.Rows, nextRevision, p.seeds)
 	var small []rowrun.Edit
 	spilled := p.sorter.Spilled()
 	for edit, err := range rows {
@@ -309,7 +306,7 @@ func buildHiddenSourceCensus(ctx context.Context, snap *tarp.Snapshot, gen uint6
 	defer stop()
 	physical, sourceErr, more := next()
 	builder := newGenerationBatch(ctx, gen, 512, 1<<20, apply)
-	for row, err := range snap.ScanPrefix(ctx, edgePrefix) {
+	for row, err := range rowcodec.ScanSized(ctx, snap, snap.KeysPrefix(ctx, edgePrefix), checkEdgeValueWidth) {
 		if err != nil {
 			return err
 		}

@@ -20,8 +20,8 @@ type SearchObservation = query.Observation
 // retains graph publication cuts, namespace handling and authorization scopes.
 func (s *Executor) SearchVertices(ctx context.Context, in *pb.SearchVerticesRequest) (*pb.SearchVerticesResponse, error) {
 	var reserveOutput func(uint64) error
-	if rt := s.runtime; in.GetProjection() == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX &&
-		rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil {
+	if rt := s.runtime; rt != nil && rt.tarp != nil && rt.tarp.diskSearch != nil &&
+		(len(in.GetCursor()) != 0 || in.GetProjection() == pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX) {
 		if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil {
 			reserveOutput = func(bytes uint64) error { return searchOutputRefusal(reserve(bytes)) }
 		}
@@ -147,6 +147,13 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 	// finish closes the pin and releases the disk reader before the Graph
 	// recheck. A Graph writer may be waiting for the Search publisher.
 	captured = pinned.finish(ctx, spec)
+	var handedOff bool
+	defer func() {
+		if !handedOff && captured.Settle != nil {
+			clear(captured.Hits)
+			_ = captured.Settle(false)
+		}
+	}()
 	gate := s.lockPublicationGate("generation_probe", true)
 	defer gate.Unlock()
 	if fault := s.storageFault(); fault != nil {
@@ -163,6 +170,7 @@ func (s *Executor) capturePinnedDiskSearch(ctx context.Context, disk *tarpDiskSe
 	if captured.BackendError == nil && ctx.Err() != nil {
 		return query.CaptureResult[*pb.SearchHit]{BackendError: ctx.Err()}, nil
 	}
+	handedOff = true
 	return captured, nil
 }
 

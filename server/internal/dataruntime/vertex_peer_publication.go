@@ -7,159 +7,146 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
-	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
 // commitReplicatedGraphOnlyVertex selects the shared staged owner on a
-// certified cut. The pending queue owns the immutable Original, and the
-// replication gate excludes another publisher through Origin release.
-func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, pending *pendingMutation) (string, error) {
-	m := pending.mutation
+// certified cut. A dirty cut must prove disjointness or the one supported
+// finite Put overlap. The queue owns the immutable Original through release.
+func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mutation) (string, error) {
 	var deleteName string
-	var deleteKeys []string
+	var keys []string
 	switch op := m.GetOp().GetOp().(type) {
 	case *pb.MutationOp_PutVertex, *pb.MutationOp_PutVertices, *pb.MutationOp_ReplicatedPutVertices:
 	case *pb.MutationOp_DeleteVertex:
-		deleteName, deleteKeys = "DeleteVertex", []string{op.DeleteVertex.GetKey()}
+		deleteName, keys = "DeleteVertex", []string{op.DeleteVertex.GetKey()}
 	case *pb.MutationOp_DeleteVertices:
-		deleteName, deleteKeys = "DeleteVertices", op.DeleteVertices.GetKeys()
+		deleteName, keys = "DeleteVertices", op.DeleteVertices.GetKeys()
 	default:
 		return "", nil
 	}
 	graph := s.cleanStoredGraphLocked()
+	overPending := s.publicationFaultCount != 0
+	if overPending {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	}
 	if graph == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() || !graph.UsesSettledUnprojectedEdgeHeaders() {
 		return "", nil
 	}
+	certified := s.hasCertifiedGraphOnlyVertexOwner(graph)
+	var putName string
+	var items []graphcache.VertexItem[string, *pb.Vertex]
+	var overlappingPut *pendingVertexPutCut
 	if deleteName != "" {
-		if len(deleteKeys) == 0 || s.runtime.namespaceFormat != keyspace.Version {
+		if len(keys) == 0 || !certified {
 			return "", nil
 		}
-		return s.commitReplicatedGraphOnlyVertexDelete(ctx, graph, pending, deleteName, deleteKeys)
+	} else {
+		var err error
+		putName, items, err = replicatedVertexPutItems(m.GetOp())
+		if err != nil || len(items) == 0 {
+			return "", err
+		}
+		if overPending {
+			keys = peerVertexItemKeys(items)
+		}
 	}
-	return s.commitReplicatedGraphOnlyVertexPut(ctx, graph, pending)
-}
-
-func (s *Executor) commitReplicatedGraphOnlyVertexPut(
-	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], pending *pendingMutation,
-) (string, error) {
-	m := pending.mutation
-	name, items, err := replicatedVertexPutItems(m.GetOp())
-	if err != nil || len(items) == 0 {
-		return "", err
+	if overPending {
+		if !certified {
+			return "", nil
+		}
+		if !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
+			if len(items) != 1 || !items[0].CausalBarrier {
+				return "", nil
+			}
+			cut, err := s.pendingVertexPutCut(ctx, m, true)
+			if err != nil || cut == nil || !cut.oneLivePut {
+				return "", err
+			}
+			if _, err := s.exactVertexMutationCut(m, cut, false); err != nil {
+				return "", err
+			}
+			overlappingPut = cut
+		}
 	}
 
 	publication := stagedPublication{service: s}
 	defer publication.leave()
-	if err := publication.enterOrigin(ctx); err != nil {
+	if overPending {
+		// The serving gate preserves the scope proof through release.
+		s.receiptOriginCutMu.Lock()
+		publication.originHeld = true
+	} else if err := publication.enterOrigin(ctx); err != nil {
 		return "", err
 	}
+	if deleteName != "" {
+		return publication.commitGraphOnlyPeerVertexDelete(ctx, graph, m, deleteName, keys)
+	}
+	return publication.commitGraphOnlyPeerVertexPut(ctx, graph, m, putName, items, certified, overlappingPut)
+}
+
+func (p *stagedPublication) commitGraphOnlyPeerVertexPut(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], m *pb.Mutation, name string,
+	items []graphcache.VertexItem[string, *pb.Vertex], certified bool, overlappingPut *pendingVertexPutCut,
+) (string, error) {
 	stamp := hlcFromProto(m.GetHlc())
-	stage, err := graph.BeginStoredGraphOnlyPeerVertexPut(ctx, items, stamp, graphstorage.EqualVertexBytes)
-	if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-		return "", nil // Preserve the existing ordered proof for pending overlap.
+	var stage *graphcache.VertexPutTransaction[string, *pb.Vertex]
+	var err error
+	if overlappingPut != nil {
+		key := items[0].Key
+		stage, err = graph.BeginStoredGraphOnlyPeerVertexBarrierOverLivePut(ctx, key, stamp, overlappingPut.lineage, overlappingPut.owners[key])
+	} else {
+		stage, err = graph.BeginStoredGraphOnlyPeerVertexPut(ctx, items, stamp, graphstorage.EqualVertexBytes)
+	}
+	if !certified && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending)) {
+		return "", nil // Only embedded profiles can fall back after this decline.
 	}
 	if err != nil {
 		return "", localVertexStageWriteError(err)
 	}
-	publication.graph = stage
+	p.graph = stage
 	outcomes := stage.Result().Outcomes
 	effect, err := newOwnedGraphPutEffectEnvelope(m, outcomes)
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Put evidence: %w", err))
 	}
 
-	disposition, err := publication.commitGraph(ctx, effect, m, stamp, stage, stage.ApplyPreparedPeerPut, stage.Commit)
-	if !publication.attempted {
+	if err := p.publishStagedGraph(ctx, effect, stamp, stage, stage.ApplyPreparedPeerPut, stage.Commit); err != nil {
 		return "", err
 	}
-	if disposition == publicationPublished {
-		s.observeReplicatedVertexPut(outcomes)
-		return name, nil
-	}
-
-	if !canRetainStagedGraphWAL(disposition, err) {
-		return "", publicationRPCError(err, disposition)
-	}
-
-	final, repair, retainErr := stage.RetainPeerPutForRepair()
-	if retainErr != nil {
-		return "", publicationRPCError(errors.Join(err, retainErr), disposition)
-	}
-	if repair != nil {
-		owner := &storedVertexEffects{
-			stamp: stamp, lineage: repair.Lineage(), items: make([]storedVertexEffect, len(final)),
-			absence: repair.Absence(), putRepair: repair,
-		}
-		for n, i := range final {
-			item := items[i]
-			owner.items[n].key = item.Key
-			if outcomes[i] == graphcache.PutOutcomeAppliedAndLive {
-				owner.items[n].vertex, owner.items[n].expiration = item.Value, item.Expiration
-			}
-		}
-		effect.ownedVertices = owner
-	}
-	stage.Commit()
-	pending.applied, pending.opName, pending.walOp = true, name, effect
-	s.markGraphWALPublicationFault(pending, err)
-	s.observeReplicatedVertexPut(outcomes)
-	return "", publicationRPCError(err, disposition)
+	p.service.observeReplicatedVertexPut(outcomes)
+	return name, nil
 }
 
-func (s *Executor) commitReplicatedGraphOnlyVertexDelete(
-	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], pending *pendingMutation, name string, keys []string,
+func (p *stagedPublication) commitGraphOnlyPeerVertexDelete(
+	ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], m *pb.Mutation, name string, keys []string,
 ) (string, error) {
-	m := pending.mutation
-	expiration, err := s.validateIncomingTombstoneExpiration(m)
+	expiration, err := p.service.validateIncomingTombstoneExpiration(m)
 	if err != nil {
 		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("replication: %w", err))
 	}
-	publication := stagedPublication{service: s}
-	defer publication.leave()
-	if err := publication.enterOrigin(ctx); err != nil {
-		return "", err
-	}
 	stamp := hlcFromProto(m.GetHlc())
 	stage, err := graph.BeginStoredGraphOnlyPeerVertexDelete(ctx, keys, stamp, expiration)
-	if errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
-		return "", nil
-	}
 	if err != nil {
 		return "", localVertexStageWriteError(err)
 	}
-	publication.graph = stage
+	p.graph = stage
 	outcomes := stage.Result()
 	effect, err := newOwnedGraphDeleteEffectEnvelope(m, outcomes.AcceptedIndexes())
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, fmt.Errorf("replication Delete evidence: %w", err))
 	}
 
-	disposition, err := publication.commitGraph(ctx, effect, m, stamp, stage, stage.ApplyPreparedPeerDelete, stage.Commit)
-	if !publication.attempted {
+	if err := p.publishStagedGraph(ctx, effect, stamp, stage, stage.ApplyPreparedPeerDelete, stage.Commit); err != nil {
 		return "", err
 	}
-	if disposition == publicationPublished {
-		return name, nil
-	}
-	if !canRetainStagedGraphWAL(disposition, err) {
-		return "", publicationRPCError(err, disposition)
-	}
+	return name, nil
+}
 
-	absence, retainErr := stage.RetainForRepair()
-	if retainErr != nil {
-		return "", publicationRPCError(errors.Join(err, retainErr), disposition)
-	}
-	if expiration.IsZero() {
-		effect.vertexAbsence = absence
-	} else if absence != nil {
-		floor := graphstore.Floor{HLC: stamp, Expiration: expiration}
-		effect.ownedVertices = storedVertexTombstoneEffects(vertexDeleteWALKeys(keys, outcomes), floor, absence)
-	}
-	stage.Commit()
-	pending.applied, pending.opName, pending.walOp = true, name, effect
-	s.markGraphWALPublicationFault(pending, err)
-	return "", publicationRPCError(err, disposition)
+func (s *Executor) hasCertifiedGraphOnlyVertexOwner(graph *graphcache.GraphCache[string, *pb.Vertex]) bool {
+	return graph != nil && s.runtime != nil && s.runtime.tarp != nil && !s.runtime.ReceiptsEnabled() &&
+		s.runtime.namespaceFormat == keyspace.Version && graph.StorageBoundTo(s.runtime.GraphStore()) &&
+		graph.UsesSettledUnprojectedEdgeHeaders()
 }

@@ -381,7 +381,7 @@ func TestOrdinarySourceReadersSkipDebtAndUseSelectedIncarnation(t *testing.T) {
 		if view.Generation == old.Generation || db.head.sourceRetirement != old.Generation {
 			t.Fatalf("replacement moved old debt: %+v", db.head)
 		}
-		head, err := readManifest(view.Snapshot.Get)
+		head, err := readManifest(t.Context(), view.Snapshot)
 		if err != nil {
 			return err
 		}

@@ -2,8 +2,10 @@ package graphstore
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -366,5 +368,222 @@ func TestVerifiedVertexBytesChecksExpiryWatermark(t *testing.T) {
 		if err := db.Delete(malformed); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestVerifiedVertexBytesMatchingAdmitsSelectedPairsBeforeDATA(t *testing.T) {
+	for _, tc := range []struct {
+		name, widthError string
+		family           byte
+	}{
+		{"header", "invalid Vertex header size", rowcodec.VertexMetadataFamily},
+		{"attachment", "indexed Vertex attachment size", rowcodec.VertexFamily},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			db, err := tarp.Open(dir, tarp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil && !errors.Is(err, tarp.ErrCorrupt) {
+					t.Error(err)
+				}
+			})
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const gen, key, overlay = 1, "a\x00selected", "z\x00overlay"
+			original := Vertex[string]{Value: strings.Repeat("legal\x00", 128<<10)}
+			physical, err := rows.vertexKey(gen, tc.family, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discarded, err := rows.vertexKey(gen, tc.family, overlay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			discardedValue := []byte("unpaired old row owned by the applied overlay")
+			putSelected := func() {
+				t.Helper()
+				var batch tarp.WriteBatch
+				if err := rows.PutVertex(&batch, gen, key, original); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Apply(&batch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			putSelected()
+			prior, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = prior.Close() })
+			malformed := []byte(strings.Repeat("disallowed indexed width\x00", 16<<10))
+			var batch tarp.WriteBatch
+			batch.Put(physical, malformed)
+			batch.Put(discarded, discardedValue)
+			if err := db.Apply(&batch); err != nil {
+				t.Fatal(err)
+			}
+			verify := func() (count int, err error) {
+				t.Helper()
+				snap, err := db.Snapshot()
+				if err != nil {
+					return 0, err
+				}
+				defer func() { err = errors.Join(err, snap.Close()) }()
+				for row, err := range rows.VerifiedVertexBytesMatching(ctx, snap, gen, func(k string) bool { return k == key }) {
+					if err != nil {
+						return count, err
+					}
+					if row.Key != key || string(row.Vertex.Value) != original.Value {
+						t.Fatalf("unexpected selective result: %q (%d bytes)", row.Key, len(row.Vertex.Value))
+					}
+					count++
+				}
+				return count, nil
+			}
+			restore := corruptDATAValue(t, dir, malformed)
+			count, refused := verify()
+			restore()
+			if count != 0 || !errors.Is(refused, ErrInvalidRow) || !strings.Contains(refused.Error(), tc.widthError) {
+				t.Fatalf("malformed selected row reached DATA: count=%d err=%v", count, refused)
+			}
+
+			putSelected()
+			if count, err := verify(); count != 1 || err != nil {
+				t.Fatalf("corrected selected pair with unpaired overlay = %d/%v", count, err)
+			}
+			if got, found, err := rows.GetVertex(prior, gen, key); err != nil || !found || got != original {
+				t.Fatalf("selected retry changed the prior pin: found=%t err=%v", found, err)
+			}
+			restore = corruptDATAValue(t, dir, discardedValue)
+			count, err = verify()
+			restore()
+			if count != 1 || !errors.Is(err, tarp.ErrCorrupt) {
+				t.Fatalf("selective traversal skipped discarded DATA verification: %d/%v", count, err)
+			}
+		})
+	}
+}
+
+func TestVerifiedVertexBytesAdmitsGraphControlWidths(t *testing.T) {
+	const gen = 1
+	watermark, err := rowcodec.FamilyPrefix(gen, rowcodec.VertexExpiryFamily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
+	marker, revision := deadlineRowPrefix(gen, index.family), index.revisionKey(gen)
+	markerValue, revisionValue := []byte(index.marker), binary.BigEndian.AppendUint64(nil, 1)
+	watermarkValue := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, 100), 123)
+	for _, tc := range []struct {
+		name                       string
+		key, valid, invalidContent []byte
+		prerequisite               tarp.Entry
+		readsBefore                uint64
+		cause                      error
+	}{
+		{
+			name: "manifest", key: []byte(manifestKey), valid: manifest{node: hlc.NodeID{1}, active: gen, allocated: gen}.encode(),
+			invalidContent: make([]byte, manifestSize), cause: ErrInvalidManifest,
+		},
+		{
+			name: "deadline marker", key: marker, valid: markerValue, invalidContent: make([]byte, len(markerValue)),
+			prerequisite: tarp.Entry{Key: revision, Value: revisionValue}, cause: ErrInvalidRow,
+		},
+		{
+			name: "deadline revision", key: revision, valid: revisionValue, invalidContent: make([]byte, len(revisionValue)),
+			prerequisite: tarp.Entry{Key: marker, Value: markerValue}, readsBefore: 1, cause: ErrInvalidRow,
+		},
+		{
+			name: "Vertex expiry watermark", key: watermark, valid: watermarkValue,
+			invalidContent: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, 100), 1e9), cause: ErrInvalidRow,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var batch tarp.WriteBatch
+			batch.Put(tc.key, tc.valid)
+			if tc.prerequisite.Key != nil {
+				batch.Put(tc.prerequisite.Key, tc.prerequisite.Value)
+			}
+			if err := rows.PutVertex(&batch, gen, "retained", Vertex[string]{Value: "before"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Apply(&batch); err != nil {
+				t.Fatal(err)
+			}
+			old, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = old.Close() })
+			verify := func(snap *tarp.Snapshot) (string, int, error) {
+				t.Helper()
+				charged, value := 0, ""
+				charge := func(string, VertexHeader, int) error { charged++; return nil }
+				for row, err := range rows.VerifiedVertexBytesWithReadCharge(ctx, snap, gen, nil, charge) {
+					if err != nil {
+						return value, charged, err
+					}
+					value = string(row.Vertex.Value)
+				}
+				return value, charged, nil
+			}
+			for _, bad := range []struct {
+				value []byte
+				reads uint64
+			}{
+				{make([]byte, 64<<10), tc.readsBefore},
+				{tc.invalidContent, tc.readsBefore + 1},
+			} {
+				if err := db.Put(tc.key, bad.value); err != nil {
+					t.Fatal(err)
+				}
+				cut, err := db.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := db.Stats().ValueCache
+				value, charged, err := verify(cut)
+				after := db.Stats().ValueCache
+				if closeErr := cut.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				if read := after.Hits + after.Misses - before.Hits - before.Misses; !errors.Is(err, tc.cause) ||
+					read != bad.reads || charged != 0 || value != "" {
+					t.Errorf("invalid control (%d bytes) yielded %q after %d DATA reads and %d Graph row charges: %v; want %d DATA reads and %v",
+						len(bad.value), value, read, charged, err, bad.reads, tc.cause)
+				}
+				if v, charged, err := verify(old); err != nil || v != "before" || charged != 1 {
+					t.Fatalf("old pin lost its verified input: %q/%d/%v", v, charged, err)
+				}
+			}
+			if err := db.Put(tc.key, tc.valid); err != nil {
+				t.Fatal(err)
+			}
+			retry, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = retry.Close() }()
+			if v, charged, err := verify(retry); err != nil || v != "before" || charged != 1 {
+				t.Fatalf("corrected cut did not yield the same input: %q/%d/%v", v, charged, err)
+			}
+		})
 	}
 }

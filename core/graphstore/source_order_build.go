@@ -82,10 +82,11 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 // Canonical Source identities are unique. If each expected key is present,
 // the projection is exact when its key count agrees.
 func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64) error {
+	checkWidth := rowcodec.RequireValueWidth(0, "Source order key")
 	want, err := walkExpectedSourceOrder(ctx, snap, gen, func(key []byte) error {
-		value, err := snap.Get(key)
-		if errors.Is(err, tarp.ErrNotFound) || err == nil && len(value) != 0 {
-			return fmt.Errorf("%w: missing or nonempty Source order key", ErrInvalidRow)
+		_, err := snap.GetDataWithAdmission(ctx, key, checkWidth)
+		if errors.Is(err, tarp.ErrNotFound) {
+			return fmt.Errorf("%w: missing Source order key", ErrInvalidRow)
 		}
 		return err
 	})
@@ -119,7 +120,8 @@ func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint6
 	}
 	bounds := prefixBounds(prefix)
 	var count uint64
-	for row, err := range snap.ScanRange(ctx, bounds.lower, bounds.upper) {
+	keys := snap.KeysRange(ctx, bounds.lower, bounds.upper)
+	for row, err := range rowcodec.ScanSized(ctx, snap, keys, checkSourceValueWidth) {
 		if err != nil {
 			return 0, err
 		}

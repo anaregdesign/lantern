@@ -144,6 +144,85 @@ func TestEdgeSourceRetirementResumesOnePinnedCut(t *testing.T) {
 	}
 }
 
+func TestEdgeSourceRetirementBoundsWideFoldAndCoverage(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 53
+	key := EdgeKey[string]{Tail: strings.Repeat("\x00", 10<<10), Head: "head"}
+	entry := EdgeEntry[string]{Key: key, Edge: Edge{LastOrdinal: count}}
+	at := time.Unix(1_000, 0)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		if err := rows.PutEdge(w, gen, key, entry.Edge); err != nil {
+			return err
+		}
+		for ordinal := uint64(1); ordinal <= count; ordinal++ {
+			source := Source{HLC: hlc.Timestamp{WallNs: int64(ordinal)}}
+			switch ordinal {
+			case 1:
+				source.Weight = 1 << 24
+			case 26:
+				source.Weight = 1
+			case count:
+				source.Weight = -(1 << 24)
+			}
+			if err := rows.ReplaceSource(w, gen, key, SourceID{Ordinal: ordinal}, nil, &source); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(w, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertDeferred := func(gen uint64, snap *tarp.Snapshot, w Writer) error {
+		reclaim, more, err := rows.CheckBoundedEdgeSourceRetirement(ctx, snap, gen, entry, at, w, nil)
+		if reclaim || !more || err != nil {
+			t.Fatalf("wide scope fit the single retirement proof: %t/%t/%v", reclaim, more, err)
+		}
+		return nil
+	}
+	revision := db.CommittedRevision()
+	if err := db.UpdateRows(ctx, assertDeferred); err != nil || db.CommittedRevision() != revision {
+		t.Fatalf("deferred writer advanced the cut: %v", err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if err := assertDeferred(view.Generation, view.Snapshot, nil); err != nil {
+			return err
+		}
+		var cursor EdgeSourceRetirementCursor[string]
+		for _, want := range []struct {
+			ordered, primary int
+			complete         bool
+		}{
+			{ordered: 25},
+			{ordered: 50},
+			{ordered: count},
+			{ordered: count, primary: 51},
+			{ordered: count, primary: count, complete: true},
+		} {
+			reclaim, more, err := rows.ScanEdgeSourceRetirementPage(ctx, view, entry, at, &cursor)
+			if err != nil || reclaim != want.complete || more == want.complete ||
+				cursor.ordered != want.ordered || cursor.primary != want.primary {
+				t.Fatalf("bounded proof at %d/%d = %d/%d %t/%t/%v", want.ordered, want.primary,
+					cursor.ordered, cursor.primary, reclaim, more, err)
+			}
+		}
+		if cursor.live.Weight != 0 || !cursor.complete {
+			t.Fatalf("resumed proof changed the canonical fold: %+v", cursor.live)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEdgeSourceRetirementRejectsInconsistentProjection(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string
@@ -560,9 +639,9 @@ func TestWholeScopeRetirementRequiresTheExactSelectedSourceRevision(t *testing.T
 	}
 	t.Cleanup(func() { _ = old.Close() })
 	at := time.Unix(6100, 0)
-	prepare := func(view *ReadView) *EdgeSourceRetirementCursor[string] {
+	prepare := func(view *ReadView) *MaskedEdgeSourceRetirement[string] {
 		t.Helper()
-		proof, err := rows.PrepareFullEdgeSourceRetirement(ctx, view, entry, at, hlc.Timestamp{}, nil)
+		proof, err := rows.prepareWholeEdgeSourceRetirement(ctx, view, entry, at)
 		if err != nil || proof == nil {
 			t.Fatalf("prepare full mask: %v, %v", proof, err)
 		}
@@ -575,14 +654,10 @@ func TestWholeScopeRetirementRequiresTheExactSelectedSourceRevision(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stage := func(proof *EdgeSourceRetirementCursor[string], refuse error) error {
+	stage := func(proof *MaskedEdgeSourceRetirement[string], refuse error) error {
 		return db.UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, writer Writer) error {
-			applied, err := rows.StageFullEdgeSourceRetirement(ctx, writer, entry, proof, nil, nil)
-			if err != nil {
+			if err := rows.StageMaskedEdgeSourceRetirement(ctx, writer, entry, proof, nil, nil); err != nil {
 				return err
-			}
-			if !applied {
-				t.Fatal("whole Scope plan silently declined")
 			}
 			return refuse
 		})

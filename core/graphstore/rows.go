@@ -146,11 +146,13 @@ func (r *Rows[K, V]) GetVertex(snap *tarp.Snapshot, gen uint64, k K) (Vertex[V],
 // GetVertexBytes verifies the attached record against its authoritative
 // header and returns the original application bytes from the same snapshot.
 func (r *Rows[K, V]) GetVertexBytes(snap *tarp.Snapshot, gen uint64, k K) (Vertex[[]byte], bool, error) {
-	return r.readVertexBytes(snap, gen, k, nil)
+	return r.GetVertexBytesWithReadCharge(context.Background(), snap, gen, k, nil)
 }
 
-func (r *Rows[K, V]) readVertexBytes(snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[[]byte], bool, error) {
-	ctx := context.Background()
+// GetVertexBytesWithReadCharge charges the encoded attachment key and the
+// header's proven width before reading the attachment. The caller must admit
+// key construction and the header probe before calling it.
+func (r *Rows[K, V]) GetVertexBytesWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, k K, charge func(int) error) (Vertex[[]byte], bool, error) {
 	header, retained, err := r.readVertexHeader(ctx, snap, gen, k, nil)
 	if err != nil {
 		return Vertex[[]byte]{}, false, err
@@ -247,7 +249,8 @@ func (r *Rows[K, V]) GetEdge(snap *tarp.Snapshot, gen uint64, k EdgeKey[K]) (Edg
 	if err != nil {
 		return Edge{}, false, err
 	}
-	return rowcodec.Read(snap, key, decodeEdge)
+	header, found, err := readEdgeSourceHeader(context.Background(), snap, key, nil)
+	return header.edge, found, err
 }
 
 // VerifyNoEdgeRows proves complete absence of the bucket, including the
@@ -257,8 +260,14 @@ func (r *Rows[K, V]) VerifyNoEdgeRows(ctx context.Context, snap *tarp.Snapshot, 
 	if err != nil {
 		return err
 	}
-	for _, physical := range [][]byte{primary, incoming} {
-		if _, err := snap.Get(physical); err == nil {
+	for _, row := range []struct {
+		key        []byte
+		checkWidth func(int64) error
+	}{
+		{primary, checkEdgeValueWidth},
+		{incoming, rowcodec.RequireValueWidth(0, "incoming Edge row")},
+	} {
+		if _, err := snap.GetContextWithAdmission(ctx, row.key, row.checkWidth); err == nil {
 			return fmt.Errorf("%w: Edge bucket is not absent", ErrInvalidRow)
 		} else if !errors.Is(err, tarp.ErrNotFound) {
 			return err
@@ -373,7 +382,7 @@ func (r *Rows[K, V]) GetSource(snap *tarp.Snapshot, gen uint64, k EdgeKey[K], id
 	if err != nil {
 		return Source{}, false, err
 	}
-	return rowcodec.Read(snap, key, id.decode)
+	return rowcodec.ReadSized(context.Background(), snap, key, id.decode, nil, checkSourceValueWidth)
 }
 
 // PutSource writes a canonical row without a derived

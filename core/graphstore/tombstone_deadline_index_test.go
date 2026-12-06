@@ -1,16 +1,249 @@
 package graphstore
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
+
+func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: time.Unix(1000, 0).UTC()}
+	barrier := FloorKey[string]{Kind: EdgeBarrier, Tail: "a", Head: "b"}
+	vertex := FloorKey[string]{Kind: VertexTombstone, Key: "a"}
+	edge := FloorKey[string]{Kind: EdgeTombstone, Tail: "b", Head: "c"}
+	contribution := FloorKey[string]{Kind: ContributionTombstone, Tail: "c", Head: "b", ContribID: [24]byte{1}}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(
+			rows.PutFloor(w, gen, barrier, Floor{HLC: floor.HLC}),
+			rows.PutFloor(w, gen, vertex, floor),
+			rows.PutFloor(w, gen, edge, floor),
+			rows.PutFloor(w, gen, contribution, floor),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	physical := func(key FloorKey[string]) []byte {
+		t.Helper()
+		encoded, err := rows.floorKey(old.Generation, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
+	deadline := index.key(old.Generation, physical(vertex), floor.Expiration)
+	oldest := func(v *ReadView) error {
+		got, certified, err := v.Rows().OldestVertexTombstoneDeadline(ctx)
+		if err == nil && (!certified || !got.Equal(floor.Expiration)) {
+			return fmt.Errorf("min deadline = %v/%t, want %v", got, certified, floor.Expiration)
+		}
+		return err
+	}
+	pointReads := func() uint64 {
+		s := db.raw.Stats().ValueCache
+		return s.Hits + s.Misses
+	}
+	for _, tc := range []struct {
+		name  string
+		key   []byte
+		reads uint64
+		probe func(*ReadView) error
+	}{
+		{"D3 point", physical(barrier), 0, func(v *ReadView) error {
+			_, _, err := rows.GetFloor(v.Snapshot, v.Generation, barrier)
+			return err
+		}},
+		{"Vertex D4 point", physical(vertex), 2, func(v *ReadView) error {
+			_, _, err := rows.CertifiedVertexTombstone(ctx, v.Rows(), vertex.Key)
+			return err
+		}},
+		{"Edge D4 point", physical(edge), 0, func(v *ReadView) error {
+			_, err := rows.ReadEdgeCausalFloors(ctx, v.Rows(), EdgeKey[string]{Tail: edge.Tail, Head: edge.Head})
+			return err
+		}},
+		{"Contribution D4 point", physical(contribution), 0, func(v *ReadView) error {
+			_, err := rows.CertifiedContributionTombstone(ctx, v.Rows(), contribution)
+			return err
+		}},
+		{"exact deadline companion", deadline, 3, func(v *ReadView) error {
+			_, _, err := rows.CertifiedVertexTombstone(ctx, v.Rows(), vertex.Key)
+			return err
+		}},
+		{"oldest deadline primary", physical(vertex), 2, oldest},
+		{"writer preimage", physical(vertex), 0, func(v *ReadView) error {
+			var edits tarp.WriteBatch
+			_, _, err := index.stage(ctx, v.Snapshot, v.Generation, &edits, physical(vertex), nil, true)
+			if err != nil && edits.Len() != 0 {
+				return fmt.Errorf("refused writer queued %d edits: %v", edits.Len(), err)
+			}
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			valid, err := old.Snapshot.Get(tc.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.raw.Put(tc.key, make([]byte, 64<<10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *ReadView) error {
+				before := pointReads()
+				err := tc.probe(view)
+				if got := pointReads() - before; !errors.Is(err, ErrInvalidRow) || got != tc.reads {
+					t.Errorf("wrong-width probe returned %v after %d DATA lookups, want invalid row after %d", err, got, tc.reads)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.probe(old); err != nil {
+				t.Fatalf("old pin lost its probe: %v", err)
+			}
+			if err := db.raw.Put(tc.key, valid); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(tc.probe); err != nil {
+				t.Fatalf("corrected retry changed the probe: %v", err)
+			}
+		})
+	}
+	t.Run("oldest deadline projection", func(t *testing.T) {
+		invalid := bytes.Repeat([]byte("not an empty projection"), 3072)
+		if err := db.raw.Put(deadline, invalid); err != nil {
+			t.Fatal(err)
+		}
+		// A scan that reads the invalid value before checking width sees
+		// the Tarp checksum failure, not the GraphStore shape error.
+		restore := corruptDATAValue(t, dir, invalid)
+		if err := db.WithReadView(oldest); !errors.Is(err, ErrInvalidRow) {
+			t.Fatalf("wrong-width deadline reached DATA: %v", err)
+		}
+		restore()
+		if err := oldest(old); err != nil {
+			t.Fatalf("old pin lost its minimum: %v", err)
+		}
+		if err := db.raw.Put(deadline, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithReadView(oldest); err != nil {
+			t.Fatalf("corrected retry changed the minimum: %v", err)
+		}
+	})
+}
+
+func TestTombstoneDeadlineDiscoveryAdmitsBothEncodedKeys(t *testing.T) {
+	t.Run("encoded bytes", func(t *testing.T) {
+		testTombstoneDeadlineDiscoveryBudget(t, time.Time{})
+	})
+	t.Run("elapsed turn", func(t *testing.T) {
+		testTombstoneDeadlineDiscoveryBudget(t, time.Unix(1, 0))
+	})
+}
+
+func testTombstoneDeadlineDiscoveryBudget(t *testing.T, deadline time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1000, 0).UTC()
+	first := FloorKey[string]{Kind: VertexTombstone, Key: "a"}
+	second := FloorKey[string]{Kind: VertexTombstone, Key: "z"}
+	if deadline.IsZero() {
+		second.Key = strings.Repeat("z", 768<<10)
+	}
+	floor := Floor{HLC: hlc.Timestamp{WallNs: 1}, Expiration: at}
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		return errors.Join(rows.PutFloor(w, gen, first, floor), rows.PutFloor(w, gen, second, floor))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureVertexTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gen := db.head.active
+	cursor := ExpiryCursor{generation: gen, family: slices.Index(expiryFamilies[:], byte(VertexTombstone))}
+	index := tombstoneDeadlineIndexes[vertexDeadlineIndex]
+	firstPrimary, err := rows.floorKey(gen, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPrimary, err := rows.floorKey(gen, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDeadline, secondDeadline := index.key(gen, firstPrimary, at), index.key(gen, secondPrimary, at)
+	firstCost := len(firstDeadline) + len(firstPrimary) + rowcodec.MetadataSize
+	if firstCost+len(secondDeadline)+rowcodec.MetadataSize > expiryChunkBytes ||
+		(firstCost+len(secondDeadline)+len(secondPrimary)+rowcodec.MetadataSize > expiryChunkBytes) != deadline.IsZero() {
+		t.Fatal("fixture must hit only the selected budget")
+	}
+	// An unread companion may be invalid; it must not affect the current page.
+	if err := db.raw.Put(secondDeadline, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	before := db.CommittedRevision()
+	plan, err := rows.DiscoverExpiryChunkUntil(ctx, db, at, cursor, deadline)
+	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.rows[0].Key, firstPrimary) ||
+		!bytes.Equal(plan.next.after, firstDeadline) || plan.Next().after != nil || db.CommittedRevision() != before {
+		t.Fatalf("discovery read past its admitted projection: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
+	}
+	next, effects, err := rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if err != nil || len(effects.Floors) != 1 || effects.Floors[0].Key != first {
+		t.Fatalf("first deadline page: %d effects, %v", len(effects.Floors), err)
+	}
+	before = db.CommittedRevision()
+	if plan, err := rows.DiscoverExpiryChunk(ctx, db, at, next); !errors.Is(err, ErrInvalidRow) || plan.Pending() ||
+		!bytes.Equal(plan.Next().after, firstDeadline) || db.CommittedRevision() != before {
+		t.Fatalf("unverified first companion moved the cursor or cut: candidates=%d err=%v", len(plan.rows), err)
+	}
+	if err := db.raw.Put(secondDeadline, nil); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = rows.DiscoverExpiryChunk(ctx, db, at, next)
+	if err != nil || plan.scanned != 1 || len(plan.rows) != 1 || !bytes.Equal(plan.rows[0].Key, secondPrimary) ||
+		deadline.IsZero() && !bytes.Equal(plan.next.after, secondDeadline) {
+		t.Fatalf("retry did not admit the remaining deadline: scanned=%d candidates=%d err=%v", plan.scanned, len(plan.rows), err)
+	}
+	_, effects, err = rows.ReclaimExpiredChunk(ctx, db, at, plan)
+	if err != nil || len(effects.Floors) != 1 || effects.Floors[0].Key != second || effects.Floors[0].Floor != floor {
+		t.Fatalf("resumed deadline page: %d effects, %v", len(effects.Floors), err)
+	}
+}
 
 func TestContributionTombstoneDeadlineDiscoveryChecksWriterPreimage(t *testing.T) {
 	ctx := t.Context()

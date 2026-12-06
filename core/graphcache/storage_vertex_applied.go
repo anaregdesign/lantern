@@ -504,6 +504,18 @@ func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(ctx context.Context, 
 		slot.kind == appliedVertexMissing && c.vertexHLC[key] != (hlc.Timestamp{}) {
 		return proof, ErrStoredVertexPutPreimage
 	}
+	disjointReset := incidence == endpointIncidenceDisjointReset
+	if disjointReset {
+		pending := &c.storage.pendingProtectedIncidence
+		pending.mu.RLock()
+		defer pending.mu.RUnlock()
+		if err := c.checkSettledFiniteVertexIncidenceScopeLocked(view, key, len(pending.byEndpoint[key]) != 0, true); err != nil {
+			if errors.Is(err, ErrStoredVertexPutPreimage) {
+				return proof, err
+			}
+			return proof, c.onlineStorageError(ctx, err)
+		}
+	}
 	rows := c.storage.rows
 	meta, present, err := rows.GetVertexMetadata(view.Snapshot, view.Generation, key)
 	if err != nil {
@@ -528,10 +540,13 @@ func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(ctx context.Context, 
 	if !retainDangling && !proof.liveAt(at) {
 		return proof, nil
 	}
-	committed := incidence == endpointIncidenceCommitted && c.readsCommittedEndpointIncidenceLocked()
+	committed := disjointReset || incidence == endpointIncidenceCommitted && c.readsCommittedEndpointIncidenceLocked()
 	var degree graphstore.TopologyDegree
 	if committed {
 		degree, err = c.committedEndpointIncidenceLocked(ctx, view, key)
+		if err == nil && disjointReset {
+			degree, err = c.settledEndpointIncidenceLocked(ctx, view, key, degree, false)
+		}
 	} else {
 		degree, err = c.storedEndpointIncidenceWithPendingLocked(ctx, view, key, nil, false)
 	}
@@ -570,6 +585,8 @@ const (
 	endpointIncidenceApplied endpointIncidenceView = iota
 	// The publication owner has excluded unacknowledged effects at the endpoint.
 	endpointIncidenceCommitted
+	// A certified GraphOnly Put can prove settled incidence outside a detached Reset.
+	endpointIncidenceDisjointReset
 )
 
 func (c *GraphCache[S, T]) readsCommittedEndpointIncidenceLocked() bool {
@@ -712,8 +729,10 @@ func (c *GraphCache[S, T]) settledEndpointIncidenceLocked(ctx context.Context, v
 	if witness != c.appliedEdgeTombstoneWitness() {
 		return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 	}
-	for edge := range store.pendingContributionDeletes {
-		if edge.Tail == key || edge.Head == key {
+	for owner := range store.pendingContributionWriters {
+		if !owner.FloorOnly() && owner.TouchesEdges(func(edge EdgeKey[S]) bool {
+			return edge.Tail == key || edge.Head == key
+		}) {
 			return graphstore.TopologyDegree{}, ErrStoredVertexPutPreimage
 		}
 	}

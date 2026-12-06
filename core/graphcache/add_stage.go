@@ -25,7 +25,8 @@ type stagedEdgeAdd[S comparable, T any] struct {
 	promotedUnprojected int
 	floorReads          AppliedEdgeRemovals[S]
 
-	canWriteDormantEndpoints bool
+	canWriteDormantEndpoints   bool
+	disjointDetachedNewBuckets bool
 }
 
 type stagedEdgeAddPlan[S comparable] struct {

@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -11,8 +12,10 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 // PeerTransport binds a certified workload client to current membership.
@@ -68,19 +71,128 @@ func NewVerifiedPeerTransportWithMutationLimit(client *http.Client, approvedOrig
 	}, nil
 }
 
-func (t *PeerTransport) subscribe(ctx context.Context, client graphv1connect.LanternReplicationServiceClient, baseURL string, request *connect.Request[pb.SubscribeRequest]) (ordinaryMutationStream, error) {
+type peerStatusScope struct {
+	origin        hlc.NodeID
+	responderOnly bool
+}
+
+// peerStatus probes the same origin the workflow can use for follow-up. The
+// owned workload client retains the original TLS admission through the unary
+// response. Only an unsigned peer uses the standalone client and URL policy.
+func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone *http.Client, namespace string, scope peerStatusScope) (string, *pb.PeerStatusResponse, error) {
+	baseURL, err := peerURL(addr, t)
+	if err != nil {
+		return "", nil, err
+	}
+	client := standalone
+	if t != nil {
+		client = t.client
+	}
+	request := &pb.PeerStatusRequest{NamespaceFormat: namespace}
+	switch {
+	case scope.responderOnly:
+		request.OriginScope = &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}
+	case scope.origin != (hlc.NodeID{}):
+		request.OriginScope = &pb.PeerStatusRequest_Origin{Origin: scope.origin[:]}
+	}
+	response, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL).PeerStatus(ctx, connect.NewRequest(request))
+	if err != nil {
+		return "", nil, err
+	}
+	return baseURL, response.Msg, nil
+}
+
+type peerSubscribeRequest struct {
+	namespace      string
+	fromOrigins    map[string]uint64
+	fromLocalSeq   uint64
+	acceptReceipts bool
+	tailToken      string
+	finiteTail     bool
+}
+
+// baseURL is the resolved responder from PeerStatus or Snapshot. The workload
+// client checks membership at send time without re-resolving the responder.
+func (t *PeerTransport) subscribe(ctx context.Context, baseURL string, standalone *http.Client, input peerSubscribeRequest) (ordinaryMutationStream, error) {
+	var client connect.HTTPClient = standalone
 	var codec *peerMutationCodec
 	var wire *peerMutationWireReceive
-	if t != nil && t.maxMutationResponseBytes > 0 {
-		// Only mutation reads use the certified relay frame limit. PeerStatus
-		// and Snapshot use the client selected by their own workflows.
-		codec = &peerMutationCodec{budget: t.activeMutationFrames}
-		wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.maxMutationResponseBytes)}
-		client = graphv1connect.NewLanternReplicationServiceClient(wire, baseURL,
-			connect.WithReadMaxBytes(t.maxMutationResponseBytes), connect.WithCodec(codec))
+	var options []connect.ClientOption
+	if t != nil {
+		client = t.client
+		if t.maxMutationResponseBytes > 0 {
+			codec = &peerMutationCodec{budget: t.activeMutationFrames}
+			wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.maxMutationResponseBytes)}
+			client = wire
+			options = append(options, connect.WithReadMaxBytes(t.maxMutationResponseBytes), connect.WithCodec(codec))
+		}
 	}
-	stream, err := client.Subscribe(ctx, request)
-	return ordinaryMutationStream{ServerStreamForClient: stream, ctx: ctx, codec: codec, wire: wire}, err
+	request := connect.NewRequest(&pb.SubscribeRequest{
+		NamespaceFormat:        input.namespace,
+		FromSeqPerOrigin:       input.fromOrigins,
+		FromLocalSeq:           input.fromLocalSeq,
+		AcceptGraphMutations:   true,
+		AcceptReceiptEnvelopes: input.acceptReceipts,
+	})
+	switch {
+	case input.finiteTail:
+		request.Header().Set(snapshotTailHeader, rpcwire.SnapshotTailFinitePrefix+input.tailToken)
+	case input.tailToken != "":
+		request.Header().Set(snapshotTailHeader, input.tailToken)
+	}
+	stream, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL, options...).Subscribe(ctx, request)
+	return ordinaryMutationStream{stream: stream, ctx: ctx, codec: codec, wire: wire}, err
+}
+
+type ordinaryMutationStream struct {
+	stream *connect.ServerStreamForClient[pb.SubscribeResponse]
+	ctx    context.Context
+	codec  *peerMutationCodec
+	wire   *peerMutationWireReceive
+}
+
+func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
+	if s.codec != nil {
+		conn, err := s.stream.Conn()
+		if err != nil {
+			return peerMutationReceiveError(s.ctx, err), nil
+		}
+		// Both full-mutation protocols carry Mutation in field 1. Decode
+		// the mutation-only envelope so an unrelated identity map cannot
+		// allocate, and keep the message out of ServerStream.Msg.
+		var response pb.SubscribeWithResumeResponse
+		err = conn.Receive(&response)
+		s.wire.release()
+		if err != nil {
+			return peerMutationReceiveError(s.ctx, err), nil
+		}
+		return consumePeerMutation(&response, s.codec, consume)
+	}
+	if s.stream.Receive() {
+		return nil, consume(s.stream.Msg().GetMutation())
+	}
+	if err := s.stream.Err(); err != nil {
+		return peerMutationReceiveError(s.ctx, err), nil
+	}
+	return peerMutationReceiveError(s.ctx, io.EOF), nil
+}
+
+func (s ordinaryMutationStream) close() error { return s.stream.Close() }
+
+func (s ordinaryMutationStream) snapshotTailThrough() (uint64, bool) {
+	return snapshotTailSequence(s.stream.ResponseHeader().Values(rpcwire.SnapshotTailThroughHeader))
+}
+
+func (s ordinaryMutationStream) snapshotTailCompletion() (uint64, bool) {
+	return snapshotTailSequence(s.stream.ResponseTrailer().Values(rpcwire.SnapshotTailCompleteTrailer))
+}
+
+func snapshotTailSequence(values []string) (uint64, bool) {
+	if len(values) != 1 {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(values[0], 10, 64)
+	return seq, err == nil && strconv.FormatUint(seq, 10) == values[0]
 }
 
 func validatePeerDNSName(name string) error {
@@ -136,13 +248,15 @@ func parsePeerOrigin(peer string) (*url.URL, error) {
 	return u, nil
 }
 
+var errUnapprovedWorkloadPeerOrigin = errors.New("unapproved workload peer origin")
+
 // BaseURL admits only strict HTTPS origins in current operator membership.
 func (t *PeerTransport) BaseURL(addr string) (string, error) {
 	if t == nil || t.approvedOrigin == nil {
-		return "", errors.New("unapproved workload peer origin")
+		return "", errUnapprovedWorkloadPeerOrigin
 	}
 	if _, err := parsePeerOrigin(addr); err != nil || !t.approvedOrigin(addr) {
-		return "", errors.New("unapproved workload peer origin")
+		return "", errUnapprovedWorkloadPeerOrigin
 	}
 	return addr, nil
 }

@@ -14,7 +14,10 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-const tarpSearchBase byte = 26
+const (
+	tarpSearchBase         byte = 26
+	searchSelectorMaxBytes      = 8 << 10
+)
 
 var errTarpSearchGraphCommitDeferred = errors.New("Tarp Search Graph commit deferred by publication")
 
@@ -71,15 +74,24 @@ func readTarpSearchBaseRef(ctx context.Context, view *graphstore.ReadView) (tarp
 
 func readTarpSearchBaseRefAt(ctx context.Context, snap *tarp.Snapshot, generation uint64) (tarpSearchBaseRef, error) {
 	var ref tarpSearchBaseRef
-	value, err := snap.GetContext(ctx, tarpServiceKey(generation, tarpSearchBase))
+	value, err := readTarpSearchSelector(ctx, snap, generation)
 	if err != nil {
 		return ref, err
 	}
-	if len(value) > 8<<10 || json.Unmarshal(value, &ref) != nil || ref.ID == 0 ||
+	if json.Unmarshal(value, &ref) != nil || ref.ID == 0 ||
 		ref.Source.Watermark.IsZero() || ref.Source.Digest == ([32]byte{}) {
 		return tarpSearchBaseRef{}, errTarpSearchCut
 	}
 	return ref, nil
+}
+
+func readTarpSearchSelector(ctx context.Context, snap *tarp.Snapshot, generation uint64) ([]byte, error) {
+	return snap.GetContextWithAdmission(ctx, tarpServiceKey(generation, tarpSearchBase), func(width int64) error {
+		if width > searchSelectorMaxBytes {
+			return errTarpSearchCut
+		}
+		return nil
+	})
 }
 
 // selectTarpSearchBase publishes an already durable derived base reference
@@ -123,7 +135,7 @@ func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, de
 	if err != nil {
 		return err
 	}
-	if len(encoded) > 8<<10 {
+	if len(encoded) > searchSelectorMaxBytes {
 		return errTarpSearchCut
 	}
 	prepare := func(gen, lineage uint64, snapshot *tarp.Snapshot, batch graphstore.Writer) error {
@@ -220,7 +232,7 @@ func (reader *tarpDiskSearchReader) reclaimChanges(ctx context.Context, graph *g
 		}
 		done := false
 		prepare := func(gen uint64, snapshot *tarp.Snapshot, batch graphstore.Writer) error {
-			selected, err := snapshot.GetContext(ctx, tarpServiceKey(gen, tarpSearchBase))
+			selected, err := readTarpSearchSelector(ctx, snapshot, gen)
 			if err != nil {
 				return err
 			}

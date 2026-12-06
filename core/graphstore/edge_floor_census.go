@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -31,18 +32,22 @@ func (d *edgeFloorDelta) note(family byte, delta int64) {
 	}
 }
 
-const edgeFloorCensusFamily byte = 252
+const (
+	edgeFloorCensusFamily byte = 252
+	edgeFloorCensusBytes       = 3 * 8
+)
 
 func edgeFloorCensusKey(gen uint64) []byte {
 	return append(ServicePrefix(gen), edgeFloorCensusFamily)
 }
 
 func readEdgeFloorCensus(ctx context.Context, snap *tarp.Snapshot, gen, revision uint64) (EdgeFloorCensus, error) {
-	value, err := snap.GetContext(ctx, edgeFloorCensusKey(gen))
-	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
+	value, err := snap.GetContextWithAdmission(ctx, edgeFloorCensusKey(gen),
+		rowcodec.RequireValueWidth(edgeFloorCensusBytes, "Edge floor census"))
+	if err != nil && !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, ErrInvalidRow) {
 		return EdgeFloorCensus{}, err
 	}
-	if len(value) != 24 || revision == 0 || binary.BigEndian.Uint64(value) != revision {
+	if err != nil || revision == 0 || binary.BigEndian.Uint64(value) != revision {
 		return EdgeFloorCensus{}, fmt.Errorf("%w: Edge floor census differs from its revision", ErrInvalidRow)
 	}
 	return EdgeFloorCensus{Barriers: binary.BigEndian.Uint64(value[8:]), Tombstones: binary.BigEndian.Uint64(value[16:])}, nil
@@ -82,7 +87,7 @@ func stageEdgeFloorCensus(w Writer, gen, revision uint64, before EdgeFloorCensus
 
 func countEdgeBarriers(ctx context.Context, snap *tarp.Snapshot, gen uint64) (uint64, error) {
 	var count uint64
-	for row, err := range snap.ScanPrefix(ctx, deadlineRowPrefix(gen, byte(EdgeBarrier))) {
+	for row, err := range scanFloorRows(ctx, snap, deadlineRowPrefix(gen, byte(EdgeBarrier))) {
 		if err != nil {
 			return 0, err
 		}

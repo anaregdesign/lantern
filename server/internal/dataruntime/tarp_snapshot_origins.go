@@ -13,7 +13,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/server/replication"
-	"github.com/anaregdesign/tarp"
 )
 
 const tarpOriginChunkRows = 256
@@ -211,8 +210,7 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 		return union, err
 	}
 
-	lower, upper := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayOrigin))
-	prefixLen := len(lower)
+	var after hlc.NodeID
 	page := make([]OriginState, 0, tarpOriginChunkRows)
 	activeProof := verifyTarpOriginProofBuilder(ctx, view.Snapshot, view.Generation)
 	staged := newTarpOriginStage(ctx, target)
@@ -244,22 +242,19 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	var activeCount uint64
 	for {
 		page = page[:0]
-		for item, scanErr := range view.Snapshot.ScanRange(ctx, lower, upper) {
+		for primary, scanErr := range scanTarpOriginPrimaries(ctx, view.Snapshot, view.Generation, after) {
 			if scanErr != nil {
 				return union, scanErr
 			}
-			row, err := decodeTarpOriginEntry(item, prefixLen)
-			if err != nil {
-				return union, err
-			}
-			if err := activeProof.add(row.Origin, item.Value); err != nil {
+			row := primary.state
+			if err := activeProof.add(row.Origin, primary.raw); err != nil {
 				return union, err
 			}
 			page = append(page, row)
 			if len(page) == tarpOriginChunkRows {
 				// The next page begins strictly after this key. Release
 				// the scan iterator before writing the hidden chunk.
-				lower = append(tarpOriginKey(view.Generation, row.Origin), 0)
+				after = row.Origin
 				break
 			}
 		}
@@ -305,11 +300,4 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 	}
 	union.seal, err = r.sealStagedOrigins(ctx, target, tarpRelayCut{origins: union.count, originProof: union.proof}, repairingAccepted)
 	return union, err
-}
-
-func decodeTarpOriginEntry(item tarp.Entry, prefixLen int) (OriginState, error) {
-	if len(item.Key) != prefixLen+len(hlc.NodeID{}) {
-		return OriginState{}, errors.New("invalid Tarp origin key")
-	}
-	return readTarpOrigin(item.Value, hlc.NodeID(item.Key[prefixLen:]))
 }

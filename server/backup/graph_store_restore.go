@@ -12,7 +12,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -51,7 +50,7 @@ func RestoreGraphStoreOnStartupWithBudgets(ctx context.Context, target string, e
 		}
 		return nil
 	}
-	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, latest.name), target, cfg.InstanceID, latest.id, cfg.NamespaceFormat, expected, [32]byte{}, budgets)
+	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, latest.name), target, cfg.InstanceID, latest.id, cfg.NamespaceFormat, expected, [32]byte{}, budgets, b.fs)
 }
 
 // RestoreGraphStore restores an explicitly chosen private point into a new
@@ -68,10 +67,10 @@ func RestoreGraphStoreWithBudgets(ctx context.Context, source, target, instance 
 	if !ok || !valid || instance == "" || expectedCut == ([32]byte{}) {
 		return errors.New("backup: expected a canonical point, instance and independent cut digest")
 	}
-	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut, budgets)
+	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut, budgets, newReceiptBackupFS())
 }
 
-func restoreGraphPoint(ctx context.Context, source, target, instance string, id uint64, namespace string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets) error {
+func restoreGraphPoint(ctx context.Context, source, target, instance string, id uint64, namespace string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets, files receiptBackupFS) (err error) {
 	if _, err := os.Lstat(target); err == nil {
 		return fmt.Errorf("backup: %s: %w", target, fs.ErrExist)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -95,7 +94,16 @@ func restoreGraphPoint(ctx context.Context, source, target, instance string, id 
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	var renamed bool
+	defer func() {
+		if renamed {
+			// The image moved out of the staging shell. Its removal must not
+			// change the result of an already selected or uncertain target.
+			_ = files.removeStage(stage)
+			return
+		}
+		err = files.cleanupGraphStage(stage, err)
+	}()
 	restored := filepath.Join(stage, nativeImage)
 	if err := graphstore.RestoreWithBudgets(ctx, filepath.Join(source, nativeImage), restored, budgets); err != nil {
 		return err
@@ -111,10 +119,10 @@ func restoreGraphPoint(ctx context.Context, source, target, instance string, id 
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if _, err = renameReceiptBackupExclusive(restored, target); err != nil {
+	if renamed, err = renameReceiptBackupExclusive(restored, target); err != nil {
 		return err
 	}
-	return privatefile.SyncDirectory(parent)
+	return files.syncPointDir(parent)
 }
 
 func checkRestoredGraph(ctx context.Context, db *graphstore.DB, cut graphStoreCut) error {

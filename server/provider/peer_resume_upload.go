@@ -12,6 +12,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -53,20 +54,21 @@ type peerResumeRequest struct {
 	transport      *http.ResponseController
 	capacity       *peerStreamCapacity
 	releaseDecoder func()
-	hasScratch     bool
+	scratchFiles   int
 }
 
 func (s *peerResumeRequest) reserveScratch(bytes uint64) func() {
-	if s.hasScratch {
+	// At most the sealed upload and its sparse handoff may coexist.
+	if s.scratchFiles == 2 {
 		return nil
 	}
 	release := s.capacity.reserveScratch(bytes)
 	if release == nil {
 		return nil
 	}
-	s.hasScratch = true
+	s.scratchFiles++
 	return func() {
-		s.hasScratch = false
+		s.scratchFiles--
 		release()
 	}
 }
@@ -123,7 +125,7 @@ func (c *peerStreamCapacity) reserveScratch(size uint64) func() {
 
 // The caller must mount this route behind the same signed private workload
 // handler as ordinary Subscribe.
-func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipts bool, fixedMembers int, consume peerResumeConsumer) *peerResumeUploadHandler {
+func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipts bool, fixedMembers int, volume *scratch.VolumeBudget, consume peerResumeConsumer) *peerResumeUploadHandler {
 	h := &peerResumeUploadHandler{errorWriter: connect.NewErrorWriter()}
 	frameBytes, scratchBytes, ok := peerResumeUploadBounds(config.MaxRecvMsgBytes, namespace, receipts)
 	if !ok || dir == "" || consume == nil {
@@ -146,6 +148,7 @@ func newPeerResumeUploadHandler(config NetConfig, namespace, dir string, receipt
 	h.limits = dataruntime.ResumeUploadLimits{
 		NamespaceFormat: namespace, ScratchDirectory: dir,
 		RequireReceiptEnvelopes: receipts, MaxChunkBytes: frameBytes, MaxScratchBytes: scratchBytes,
+		VolumeBudget: volume,
 	}
 	h.consume = consume
 	_, h.native = graphv1connect.NewLanternNativeResumeServiceHandler(h,

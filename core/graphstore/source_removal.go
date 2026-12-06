@@ -14,7 +14,7 @@ import (
 )
 
 // SourceRemoval is the postimage of filtering one committed bucket. It keeps
-// a header, a summary and the selection predicate, regardless of bucket size.
+// a header, a summary and a predicate or a bounded set of admitted survivors.
 // The caller serializes graph changes from planning through publication.
 type SourceRemoval[K comparable] struct {
 	key        EdgeKey[K]
@@ -24,7 +24,7 @@ type SourceRemoval[K comparable] struct {
 	keep       func(SourceID, Source) bool
 	total      int
 	remaining  graph.EdgeSummary
-	retirement *EdgeSourceRetirementCursor[K]
+	retirement *MaskedEdgeSourceRetirement[K]
 }
 
 func (p SourceRemoval[K]) Header() Edge { return p.after }
@@ -33,6 +33,21 @@ func (p SourceRemoval[K]) Remaining() graph.EdgeSummary { return p.remaining }
 
 // RetiresScope reports whether the selected commit requires a retirement slot.
 func (p SourceRemoval[K]) RetiresScope() bool { return p.retirement != nil }
+
+// CopiesSurvivors reports whether the selected mask still has to write these
+// survivor rows in the final publication.
+func (p *SourceRemoval[K]) CopiesSurvivors() bool {
+	return p != nil && p.retirement.CopiesSurvivors()
+}
+
+// PromoteSourceRemoval prewrites the same survivors without changing the
+// prepared Delete postimage or its sampled application time.
+func (r *Rows[K, V]) PromoteSourceRemoval(ctx context.Context, budget *EdgeSourceRetirementBudget, plan *SourceRemoval[K]) error {
+	if plan == nil {
+		return nil
+	}
+	return r.PromoteMaskedEdgeSourceRetirement(ctx, budget, plan.retirement)
+}
 
 // PlanSourceRemoval folds the selected survivors in the canonical float32
 // order. The supplied headers and predicate belong to this pinned edit. Keep
@@ -44,24 +59,39 @@ func (r *Rows[K, V]) PlanSourceRemoval(ctx context.Context, view *ReadView, key 
 	return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
 }
 
-// PlanSourceRemovalWithRetirement stages terminal masks as durable scope
-// retirement. Small buckets and masks with survivors use the ordered plan.
+// PlanSourceRemovalWithRetirement stages a whole bucket or an admitted Source
+// suffix by replacing its incarnation. The keep predicate for the streaming
+// fallback must match the selected mask: no Sources for wholeScope, otherwise
+// only live explicit Sources strictly newer than through.
 func (r *Rows[K, V]) PlanSourceRemovalWithRetirement(ctx context.Context, view *ReadView, key EdgeKey[K], before, after Edge, now time.Time,
-	through hlc.Timestamp, wholeScope bool, keep func(SourceID, Source) bool,
+	through hlc.Timestamp, wholeScope bool, budget *EdgeSourceRetirementBudget, keep func(SourceID, Source) bool,
 ) (SourceRemoval[K], error) {
-	suffix := keep
-	if wholeScope {
-		suffix = nil
+	if keep == nil {
+		return SourceRemoval[K]{}, fmt.Errorf("%w: missing source retention rule", ErrInvalidRow)
 	}
-	proof, err := r.PrepareFullEdgeSourceRetirement(ctx, view, EdgeEntry[K]{Key: key, Edge: before}, now, through, suffix)
+	if budget == nil {
+		return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
+	}
+	entry := EdgeEntry[K]{Key: key, Edge: before}
+	var retirement *MaskedEdgeSourceRetirement[K]
+	var err error
+	if wholeScope {
+		retirement, err = r.prepareWholeEdgeSourceRetirement(ctx, view, entry, now)
+	} else {
+		retirement, err = r.PrepareMaskedEdgeSourceRetirement(ctx, view, entry, now, through, budget)
+	}
 	if err != nil {
 		return SourceRemoval[K]{}, err
 	}
-	if proof == nil {
-		return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
+	if retirement != nil {
+		remaining, err := retirement.Summary(ctx, nil)
+		if err != nil {
+			return SourceRemoval[K]{}, err
+		}
+		return SourceRemoval[K]{key: key, generation: view.Generation, before: before, after: after,
+			keep: keep, remaining: remaining, retirement: retirement}, nil
 	}
-	return SourceRemoval[K]{key: key, generation: view.Generation, before: before, after: after, keep: keep,
-		total: proof.ordered, retirement: proof}, nil
+	return r.planSourceRemoval(ctx, view, key, before, after, now, keep)
 }
 
 func (r *Rows[K, V]) planSourceRemoval(ctx context.Context, view *ReadView, key EdgeKey[K], before, after Edge, now time.Time,
@@ -94,10 +124,11 @@ func (r *Rows[K, V]) StageSourceRemoval(ctx context.Context, snap *tarp.Snapshot
 	}
 	if plan.retirement != nil {
 		entry := EdgeEntry[K]{Key: plan.key, Edge: header}
-		selected, err := r.StageFullEdgeSourceRetirement(ctx, b, entry, plan.retirement, nil, nil)
-		if err != nil || selected {
-			return err
+		var after *Edge
+		if plan.remaining.Count != 0 {
+			after = &plan.after
 		}
+		return r.StageMaskedEdgeSourceRetirement(ctx, b, entry, plan.retirement, after, nil)
 	}
 	var total, kept int
 	for entry, err := range r.Sources(ctx, snap, gen, plan.key) {
