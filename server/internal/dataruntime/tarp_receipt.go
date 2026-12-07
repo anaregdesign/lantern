@@ -470,9 +470,8 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		return tarpReceiptCut{}, errors.New("receipt ledger differs from committed witness")
 	}
 	maxRetiredRows := min(uint64(retiredConfig.MaxEntries), t.cut.retiredCount-policies)
-	// Small histories use an explicit, fixed bound without requiring scratch
-	// beside the database. Larger histories use private runs without fresh
-	// volume admission because this cut has already been accepted.
+	// Small histories need no sorter. Larger histories prepare the private
+	// workspace only if their proof spills, without fresh volume admission.
 	const maxInMemoryRetiredRelationships = 256
 	if maxRetiredRows <= maxInMemoryRetiredRelationships {
 		retiredConfig.MaxEntries = int(max(1, maxRetiredRows))
@@ -482,11 +481,23 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		}
 		return t.cut, t.validateStartupRows(ctx, retired)
 	}
-	if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
-		return tarpReceiptCut{}, err
+	var prepared bool
+	defer func() {
+		if prepared {
+			err = errors.Join(err, os.RemoveAll(scratchDir))
+		}
+	}()
+	prepare := func() error {
+		if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
+			return err
+		}
+		prepared = true
+		return nil
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratchDir)) }()
-	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch, nil,
+	verify := func(ctx context.Context, width int, maxKeys uint64, build func(func([]byte) error) error, visit func(string) error) error {
+		return graphstore.VerifyOrderedScratchKeysWithSpillDirectory(ctx, scratchDir, prepare, width, maxKeys, build, visit)
+	}
+	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch, verify,
 		func(record func(mutationreceipt.SnapshotRelationship) error) error {
 			retired, err := mutationreceipt.NewRetiredSnapshotValidatorRecordingRelationships(retiredConfig, record)
 			if err != nil {

@@ -121,10 +121,13 @@ another archive file.
 Active staging can overlap two bounded generation arenas (primary/bindings
 and deadline projection) with one current row and the fixed-depth deadline
 builder. Group staging and the later retired generation writer are separate.
-Full reopen of accepted retired rows still uses separate verification scratch
-without fresh quota admission. A Tarp row returned to the caller is a raw
-input; engine iterator, cache and Apply backing and independent old pins
-remain separate.
+Full reopen still checks for and reclaims interrupted owned Receipt workspaces.
+A resident retired relationship proof does not create a workspace. Just before
+the first spill, startup prepares the marked sibling directory. The verifier
+closes its runs before startup removes that directory. An accepted proof does
+not take fresh quota admission, but a spill still needs writable space.
+A Tarp row returned to the caller is a raw input; engine iterator, cache and
+Apply backing and independent old pins remain separate.
 
 In [native Graph staging](../server/backup/receipt_native_stage.go), the
 ordered Vertex D3/D4 joins pull only signals and release matched floor

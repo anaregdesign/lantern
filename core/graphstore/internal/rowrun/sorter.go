@@ -43,16 +43,17 @@ type rowChange struct {
 // in favor of the newer run. Binary merges retain only a logarithmic number
 // of open runs and never materialize the complete distinct key set.
 type Sorter struct {
-	ctx            context.Context
-	maxRecordBytes int64
-	dir            string
-	exactDirectory bool
-	workspace      *Workspace
-	byteLease      *ByteLease
-	pending        map[string]rowChange
-	bytes          int
-	levels         []*rowRun
-	run            *rowRun
+	ctx              context.Context
+	maxRecordBytes   int64
+	dir              string
+	exactDirectory   bool
+	prepareDirectory func() error
+	workspace        *Workspace
+	byteLease        *ByteLease
+	pending          map[string]rowChange
+	bytes            int
+	levels           []*rowRun
+	run              *rowRun
 }
 
 // New uses directory for temporary runs and bounds each scratch record.
@@ -67,8 +68,12 @@ func (s *Sorter) UseByteLease(lease *ByteLease) {
 }
 
 // NewInDirectory keeps every run in the explicitly supplied scratch directory.
-func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
-	return &Sorter{ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace, exactDirectory: true}
+// An optional preparation callback runs before the first file open.
+func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace, prepareDirectory func() error) *Sorter {
+	return &Sorter{
+		ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace,
+		exactDirectory: true, prepareDirectory: prepareDirectory,
+	}
 }
 
 // Set adds the next edit for a byte key. The sorter retains its own value.
@@ -257,7 +262,7 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 			return nil, err
 		}
 	}
-	file, err := openRowRunFile(s.dir, s.exactDirectory)
+	file, err := s.openRunFile()
 	if s.workspace != nil {
 		s.workspace.finishOpen(err == nil)
 	}
@@ -301,6 +306,16 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 		return nil, err
 	}
 	return run, nil
+}
+
+func (s *Sorter) openRunFile() (*os.File, error) {
+	if s.prepareDirectory != nil {
+		if err := s.prepareDirectory(); err != nil {
+			return nil, err
+		}
+		s.prepareDirectory = nil
+	}
+	return openRowRunFile(s.dir, s.exactDirectory)
 }
 
 // OpenAnonymousRunFile opens unlinked scratch storage using the same
