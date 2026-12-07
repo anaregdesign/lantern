@@ -144,12 +144,12 @@ func TestChangeProjectionUsesCommittedTarpRows(t *testing.T) {
 	if err != nil || item.GetVertexKey() != "public:expired" || item.GetCurrentImage() != nil {
 		t.Fatalf("expired Tarp Vertex = %v/%v", item, err)
 	}
-	item, err = p.edge(ctx, &pb.EdgeKey{Tail: tail, Head: head})
+	item, err = p.edge(ctx, &pb.EdgeKey{Tail: tail, Head: head}, nil)
 	wantEdge := &pb.Edge{Tail: "public:tail", Head: "public:head", Weight: 7, Expiration: timestamppb.New(deadline)}
 	if err != nil || !proto.Equal(item.GetEdge(), wantEdge) {
 		t.Fatalf("current Tarp Edge = %v/%v, want %v", item, err, wantEdge)
 	}
-	item, err = p.edge(ctx, &pb.EdgeKey{Tail: tail, Head: expired})
+	item, err = p.edge(ctx, &pb.EdgeKey{Tail: tail, Head: expired}, nil)
 	if err != nil || item.GetEdgeKey().GetHead() != "public:expired" || item.GetCurrentImage() != nil {
 		t.Fatalf("Edge with an expired endpoint = %v/%v", item, err)
 	}
@@ -174,6 +174,20 @@ func TestChangeProjectionUsesCommittedTarpRows(t *testing.T) {
 	}
 	if item, err := p.vertex(ctx, "data:private:other", nil); err != nil || item != nil {
 		t.Fatalf("hidden identity reached the publication cut: %v/%v", item, err)
+	}
+	key := &pb.EdgeKey{Tail: tail, Head: head}
+	noReserve := func(uint64) error {
+		t.Fatal("faulted or IDENTITY Edge reached image admission")
+		return nil
+	}
+	if item, err := p.edge(ctx, key, noReserve); item != nil || connect.CodeOf(err) != connect.CodeUnavailable || err.Error() != changeSourceError(nil).Error() {
+		t.Fatalf("faulted Edge image = %v/%v, want a redacted retryable status", item, err)
+	}
+	identity := newChangeProjection(executor, &pb.WatchChangesRequest{
+		Prefix: "public:", Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY,
+	}, nil)
+	if item, err := identity.edge(ctx, key, noReserve); err != nil || item.GetEdgeKey().GetTail() != "public:tail" || item.GetCurrentImage() != nil {
+		t.Fatalf("IDENTITY Edge read the faulted cut: %v/%v", item, err)
 	}
 }
 
@@ -214,6 +228,59 @@ func TestChangeProjectionChargesStoredAttachmentsAcrossPendingFrames(t *testing.
 				t.Fatal("stored image changed during budgeted projection")
 			}
 		}
+	}
+}
+
+func TestChangeProjectionChargesStoredEdgeFoldAcrossPendingFrame(t *testing.T) {
+	ctx := t.Context()
+	_, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+	tail := "data:watch:" + strings.Repeat("t", 512)
+	edges := []*pb.Edge{
+		{Tail: tail, Head: "data:watch:" + strings.Repeat("a", 512), Weight: 1},
+		{Tail: tail, Head: "data:watch:" + strings.Repeat("b", 512), Weight: 2},
+	}
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: edges}); err != nil {
+		t.Fatal(err)
+	}
+	p := newChangeProjection(executor, &pb.WatchChangesRequest{
+		Prefix: "watch:", Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
+	}, nil)
+	mutation := func(edges []*pb.Edge) *pb.Mutation {
+		return testIdentityMutation(1, &pb.MutationOp{Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{Edges: edges}}})
+	}
+	var initial, peak uint64
+	observe := requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
+		if initial == 0 {
+			initial = n
+		}
+		peak = max(peak, n)
+		return nil
+	})
+	image := func(frame *pb.WatchChangesResponse) error {
+		items := frame.GetInvalidations()
+		if len(items) != 1 || items[0].GetEdge().GetWeight() != 1 {
+			t.Fatal("admitted fold changed the current Edge", frame)
+		}
+		return nil
+	}
+	if err := p.project(observe, mutation(edges[:1]), func(bool) ([]byte, error) { return []byte("cursor"), nil }, image); err != nil || initial == 0 || peak <= initial {
+		t.Fatalf("single image did not admit key work and row overlap: first=%d peak=%d err=%v", initial, peak, err)
+	}
+	refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("image workspace"))
+	limited := requestbudget.WithResponseMaterialization(ctx, func(n uint64) error {
+		if n > peak {
+			return refusal
+		}
+		return nil
+	})
+	if err := p.project(limited, mutation(edges), func(bool) ([]byte, error) {
+		t.Fatal("refused Edge fold advanced its event cursor")
+		return nil, nil
+	}, func(*pb.WatchChangesResponse) error {
+		t.Fatal("refused Edge fold sent a partial pending frame")
+		return nil
+	}); !errors.Is(err, refusal) {
+		t.Fatalf("second Edge was admitted without its pending frame: %v", err)
 	}
 }
 
@@ -275,7 +342,10 @@ func TestChangeProjectionUsesTypedReadOnBothEndpoints(t *testing.T) {
 				{"users:1", "outside:1", false},
 			} {
 				cache.AddEdge("data:"+test.tail, "data:"+test.head, 7)
-				item, err := p.edge(ctx, &pb.EdgeKey{Tail: "data:" + test.tail, Head: "data:" + test.head})
+				item, err := p.edge(ctx, &pb.EdgeKey{Tail: "data:" + test.tail, Head: "data:" + test.head}, func(uint64) error {
+					t.Fatal("standalone projection reached stored read admission")
+					return nil
+				})
 				if err != nil || (item != nil) != (test.allowed && readable) || item != nil && (item.GetCurrentImage() != nil) != value {
 					t.Fatal("CDC did not intersect both endpoint reads and independent capabilities", value, readable, test, item, err)
 				}

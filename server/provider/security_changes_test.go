@@ -18,6 +18,8 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/service"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type changeDeadlineWriter struct {
@@ -459,4 +461,169 @@ func TestSecurityChangesNativeLiveLossPreservesOpaqueResumeOverHTTP2(t *testing.
 			}
 		})
 	}
+}
+
+func TestSecurityChangesStoredEdgeImagesUseHTTPWorkspace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	config, err := NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=true", "LANTERN_DATA_DIR=" + t.TempDir(),
+		"LANTERN_MAX_KEY_LEN=65536", "LANTERN_SEARCH_ENABLED=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, closeData, err := NewServingRuntime(config.Receipts, config.Cache, config.Search,
+		config.MutationLog, config.Replication, config.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeData)
+	primary := data.Executor()
+	if _, err := NewRuntimeCertified(data, primary, data.Replication(), config.Net); err != nil {
+		t.Fatal(err)
+	}
+	public := primary.Public()
+	db := data.GraphStore()
+	origin := data.NodeID()
+
+	baseDeadline := time.Now().Add(time.Hour).Truncate(time.Second)
+	deadline := timestamppb.New(baseDeadline.Add(time.Hour))
+	narrow := &pb.Edge{Tail: "watch:a", Head: "watch:b", Weight: 3, Expiration: timestamppb.New(baseDeadline)}
+	wide := &pb.Edge{
+		Tail:   "watch:left:" + strings.Repeat("segment\x00", 6<<10),
+		Head:   "watch:right:" + strings.Repeat("segment\x00", 6<<10),
+		Weight: 5, Expiration: timestamppb.New(baseDeadline),
+	}
+	// Seed through ordinary namespaced writes, outside the Watch transport allowance.
+	if _, err := public.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: narrow.GetTail()}, {Key: narrow.GetHead()}, {Key: wide.GetTail()}, {Key: wide.GetHead()},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: wide}); err != nil {
+		t.Fatal(err)
+	}
+
+	security, closeSecurity, err := NewSecurityRuntime(ctx, config.Security, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeSecurity)
+	logOptions := mutationlog.Options{SubscriberBuffer: config.MutationLog.SubscriberBuffer}
+	queue, err := mutationlog.LiveQueueBytes(logOptions.EffectiveSubscriberBuffer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(watchChangesReadBytes)
+	const headroom = 2 << 20
+	admission.maxBytes = 2*publicDataDecodeCharge(watchChangesReadBytes) + publicDataEncodingScratch + queue + headroom
+	path, handler, err := security.changeHTTPHandler(primary, service.ChangeServiceOptions{
+		CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{7}}}, CurrentKeyVersion: 1,
+	}, admission, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		mux.ServeHTTP(w, req)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client := graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL)
+	watch := func(cursor []byte) *connect.ServerStreamForClient[pb.WatchChangesResponse] {
+		t.Helper()
+		stream, err := client.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{
+			Prefix: "watch:", Bootstrap: cursor == nil, Cursor: cursor, Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream
+	}
+	nextVisible := func(stream *connect.ServerStreamForClient[pb.WatchChangesResponse]) *pb.WatchChangesResponse {
+		for stream.Receive() {
+			if len(stream.Msg().GetInvalidations()) != 0 {
+				return stream.Msg()
+			}
+		}
+		return nil
+	}
+	checkClosed := func(revision, seq uint64) {
+		t.Helper()
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("Watch did not return its workspace and live queue", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.bytes != 0 || admission.active != 0 {
+			t.Fatalf("Watch left %d bytes and %d requests", admission.bytes, admission.active)
+		}
+		if gotRev, gotSeq, views := db.CommittedRevision(), primary.LocalSeq(origin), db.StorageObservation().GraphReadViews; gotRev != revision || gotSeq != seq || views != 0 {
+			t.Fatalf("Watch changed revision/Origin or left a read pin: %d/%d/%d, want %d/%d/0", gotRev, gotSeq, views, revision, seq)
+		}
+	}
+	limited := watch(nil)
+	if !limited.Receive() || !limited.Msg().GetBootstrap() || len(limited.Msg().GetCursor()) == 0 {
+		t.Fatal("bootstrap did not fit the Watch allowance", limited.Err())
+	}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: narrow}); err != nil {
+		t.Fatal(err)
+	}
+	control := nextVisible(limited)
+	if items := control.GetInvalidations(); len(items) != 1 || !proto.Equal(items[0].GetEdge(), narrow) || len(control.GetCursor()) == 0 {
+		t.Fatal("narrow Edge did not fit the Watch allowance", limited.Err())
+	}
+	cursor := bytes.Clone(control.GetCursor())
+	// The first item is held in the pending frame while the second is read.
+	if _, err := public.AddEdges(ctx, &pb.AddEdgesRequest{Edges: []*pb.Edge{
+		{Tail: narrow.GetTail(), Head: narrow.GetHead(), Weight: 2, Expiration: deadline},
+		{Tail: wide.GetTail(), Head: wide.GetHead(), Weight: 7, Expiration: deadline},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	revision, seq := db.CommittedRevision(), primary.LocalSeq(origin)
+	wantNarrow := &pb.Edge{Tail: narrow.GetTail(), Head: narrow.GetHead(), Weight: 5, Expiration: deadline}
+	wantWide := &pb.Edge{Tail: wide.GetTail(), Head: wide.GetHead(), Weight: 12, Expiration: deadline}
+	exact := func(frame *pb.WatchChangesResponse) bool {
+		items := frame.GetInvalidations()
+		if frame.GetBootstrap() || len(frame.GetCursor()) == 0 || len(items) != 2 {
+			return false
+		}
+		for i, want := range []*pb.Edge{wantNarrow, wantWide} {
+			if !proto.Equal(items[i].GetEdge(), want) || items[i].GetEdgeKey().GetTail() != want.GetTail() || items[i].GetEdgeKey().GetHead() != want.GetHead() {
+				return false
+			}
+		}
+		return true
+	}
+	if frame := nextVisible(limited); frame != nil {
+		t.Fatalf("wide VALUE Edge bypassed read admission: exact=%t keys=%d binary encoding growth=%d allowance=%d",
+			exact(frame), len(wide.GetTail())+len(wide.GetHead()), publicDataEncodingMultiplier*proto.Size(frame), headroom)
+	}
+	if err := limited.Err(); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+		t.Fatalf("wide Edge was not refused before encoding: %v", err)
+	}
+	checkClosed(revision, seq)
+
+	admission.mu.Lock()
+	admission.maxBytes = publicDataPoolBytes
+	admission.mu.Unlock()
+	resumed := watch(cursor)
+	frame := nextVisible(resumed)
+	if !exact(frame) || bytes.Equal(frame.GetCursor(), cursor) {
+		t.Fatal("same opaque cursor lost Edge identities, folded values, TTL or progress", resumed.Err())
+	}
+	if growth := publicDataEncodingMultiplier * proto.Size(frame); growth > headroom {
+		t.Fatalf("wide frame encoding alone would not fit the original allowance: %d > %d", growth, headroom)
+	}
+	_ = resumed.Close()
+	checkClosed(revision, seq)
 }

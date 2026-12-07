@@ -1262,6 +1262,10 @@ func (s *Executor) GetEdge(ctx context.Context, request *pb.GetEdgeRequest) (*pb
 	return &pb.GetEdgeResponse{Edge: resp.GetEdges()[0]}, nil
 }
 
+// An ordered point fold can hold six endpoint-width buffers (probe/Source
+// keys and both seek bounds and their copies). Tuple escaping doubles widths.
+const edgeFoldKeyCopies = 12
+
 // GetEdges reads several edges in one round trip. Pairs present at call time
 // are returned in Edges; missing (or expired) pairs are reported in Missing.
 // Order within either slice is not guaranteed to follow request order.
@@ -1281,8 +1285,7 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 			longestPair = max(longestPair, uint64(len(key.GetTail()))+uint64(len(key.GetHead())))
 		}
 		const edgePositionBytes = 1 << 10
-		const foldKeyCopies = 12
-		charge := edgePositionBytes*(1+uint64(len(in))) + foldKeyCopies*longestPair
+		charge := edgePositionBytes*(1+uint64(len(in))) + edgeFoldKeyCopies*longestPair
 		if err := s.captureGraphStorage(func() error { return reserve(charge) }); err != nil {
 			return nil, err
 		}

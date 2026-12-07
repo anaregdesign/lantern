@@ -6,6 +6,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -89,7 +90,7 @@ func (p *changeProjection) vertex(ctx context.Context, physical string, charge f
 	return item, ctx.Err()
 }
 
-func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.ChangeInvalidation, error) {
+func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey, reserve func(uint64) error) (*pb.ChangeInvalidation, error) {
 	tail, tailAllowed := changeLogicalKey(physical.GetTail(), p.prefix, p.edges)
 	head, headAllowed := changeLogicalKey(physical.GetHead(), p.prefix, p.edges)
 	if !tailAllowed || !headAllowed {
@@ -103,18 +104,38 @@ func (p *changeProjection) edge(ctx context.Context, physical *pb.EdgeKey) (*pb.
 	if p.value {
 		if err := p.withCommittedRows(ctx, func(read graphRead) error {
 			physicalKey := graphcache.EdgeKey[string]{Tail: physical.GetTail(), Head: physical.GetHead()}
-			count, err := read.visitEdgePositions(ctx, []graphcache.EdgeKey[string]{physicalKey},
-				func(_ graphcache.EdgeKey[string], detail graphcache.EdgeDetail) {
-					if detail.Found {
-						logicalKey := graphcache.EdgeKey[string]{Tail: tail, Head: head}
-						item.CurrentImage = &pb.ChangeInvalidation_Edge{Edge: edgeReadResult(logicalKey, detail)}
+			var detail graphcache.EdgeDetail
+			if read.cut == nil {
+				details := read.backend.GetEdgeDetails([]graphcache.EdgeKey[string]{physicalKey})
+				if len(details) != 1 {
+					return changeInvalidSource()
+				}
+				detail = details[0]
+			} else {
+				var charge func(int) error
+				if reserve != nil {
+					if err := ctx.Err(); err != nil {
+						return rpcwire.ContextError(err)
 					}
-				})
-			if err != nil {
-				return err
+					// Quote the probe and seek backing before encoding either endpoint.
+					// Each admitted row overlaps that workspace, not other Sources.
+					foldKeys := edgeFoldKeyCopies * (uint64(len(physicalKey.Tail)) + uint64(len(physicalKey.Head)))
+					if err := reserve(foldKeys); err != nil {
+						return err
+					}
+					charge = func(n int) error {
+						return reserve(foldKeys + vertexFetchFactor*uint64(n))
+					}
+				}
+				var err error
+				detail, err = read.rows.OrderedEdgeAtWithReadCharge(ctx, read.cut.Rows(), graphstore.EdgeKey[string](physicalKey), read.now, charge)
+				if err != nil {
+					return projectedReadError(err)
+				}
 			}
-			if count != 1 {
-				return changeInvalidSource()
+			if detail.Found {
+				logicalKey := graphcache.EdgeKey[string]{Tail: tail, Head: head}
+				item.CurrentImage = &pb.ChangeInvalidation_Edge{Edge: edgeReadResult(logicalKey, detail)}
 			}
 			return nil
 		}); err != nil {
@@ -146,14 +167,18 @@ func changeFrameError() error {
 func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error) error {
 	var pending *pb.WatchChangesResponse
 	frameSize := 0
-	var charge func(int) error
+	var reserveImage func(uint64) error
+	var chargeVertex func(int) error
 	if reserve := requestbudget.ResponseMaterializationFrom(ctx); p.value && reserve != nil {
-		charge = func(n int) error {
-			// A new attachment can overlap the currently pending frame. The
+		reserveImage = func(work uint64) error {
+			// A current-image read can overlap the pending frame. The
 			// renderer drops that frame after sending, so each lookup only
 			// borrows space for the frame it can still retain.
 			retained := vertexRetainedFactor*uint64(frameSize) + vertexPositionBytes*uint64(len(pending.GetInvalidations()))
-			return reserve(retained + vertexPositionBytes + vertexFetchFactor*uint64(n))
+			return reserve(retained + vertexPositionBytes + work)
+		}
+		chargeVertex = func(n int) error {
+			return reserveImage(vertexFetchFactor * uint64(n))
 		}
 	}
 	add := func(item *pb.ChangeInvalidation) error {
@@ -183,7 +208,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 		}
 		chunk := frame.GetIdentityChunk()
 		for _, key := range chunk.GetVertexKeys() {
-			item, err := p.vertex(ctx, key, charge)
+			item, err := p.vertex(ctx, key, chargeVertex)
 			if err != nil {
 				return err
 			}
@@ -192,7 +217,7 @@ func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, a
 			}
 		}
 		for _, key := range chunk.GetEdgeKeys() {
-			item, err := p.edge(ctx, key)
+			item, err := p.edge(ctx, key, reserveImage)
 			if err != nil {
 				return err
 			}
