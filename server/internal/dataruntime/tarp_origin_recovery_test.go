@@ -399,7 +399,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 	}
 	replaced := make(chan *originRecoveryImage, 1)
 	workers.Go(func() {
-		old, ok := state.replace(next, after)
+		old, ok := state.replace(next, nil, after)
 		if !ok {
 			t.Error("replacement lost its sealed image")
 		}

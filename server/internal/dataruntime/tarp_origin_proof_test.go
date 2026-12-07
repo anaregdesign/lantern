@@ -442,6 +442,54 @@ func damageOriginTestDATA(t *testing.T, dir string, value []byte) func() {
 	return nil
 }
 
+func TestTarpSealedResidentOriginsRejectInvalidProof(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rows, count int
+		wrongRoot   bool
+	}{
+		{name: "extra primary beyond the resident limit", rows: tarpOriginChunkRows + 1, count: tarpOriginChunkRows},
+		{name: "missing primary", rows: 1, count: 2},
+		{name: "wrong root", rows: 1, count: 1, wrongRoot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			rt := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			db, owner := rt.GraphStore(), &rt.tarp.recoveryOrigins
+			revision, before := db.CommittedRevision(), rt.tarp.acknowledgedOrigins.Load()
+			target, err := db.BeginGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Abort()
+			stamp := rt.clock.Now()
+			root, err := stageTarpOrigins(ctx, target, func(yield func(OriginState, error) bool) {
+				for i := range tc.rows {
+					id := hlc.NodeID{1 + byte(i/256), byte(i % 256)}
+					if !yield(OriginState{Origin: id, LastSeq: 5, LastHLC: stamp}, nil) {
+						return
+					}
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wrongRoot {
+				root = tarpOriginProofRef{}
+			}
+			seal, err := rt.tarp.sealStagedOrigins(ctx, target, tarpRelayCut{origins: uint64(tc.count), originProof: root}, false)
+			defer seal.closeRecovery()
+			if !errors.Is(err, errInvalidTarpOriginProof) || seal.recovery != nil || seal.delta != nil {
+				t.Fatalf("invalid pinned frontier = %v; want no certified candidate", err)
+			}
+			if db.CommittedRevision() != revision || rt.tarp.acknowledgedOrigins.Load() != before ||
+				owner.snapshotActive || owner.snapshotCleanup.image != nil || rt.OriginRecoveryScratchBytes() != 0 {
+				t.Fatal("proof failure advanced selection or retained candidate custody")
+			}
+		})
+	}
+}
+
 func TestTarpOriginProofRequiresTheAcknowledgedRoot(t *testing.T) {
 	ctx := t.Context()
 	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)

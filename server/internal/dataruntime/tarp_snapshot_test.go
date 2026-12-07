@@ -332,6 +332,17 @@ func TestTarpGraphSnapshotSelectorRequiresCertifiedOrigins(t *testing.T) {
 	}
 }
 
+func snapshotTestOriginCutoffs(peer hlc.NodeID, seq uint64, count int) map[string]uint64 {
+	cutoffs := make(map[string]uint64, count)
+	cutoffs[hex.EncodeToString(peer[:])] = seq
+	for i := 1; i < count; i++ {
+		id := hlc.NodeID{0x80}
+		binary.BigEndian.PutUint16(id[1:], uint16(i))
+		cutoffs[hex.EncodeToString(id[:])] = 1
+	}
+	return cutoffs
+}
+
 func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -353,7 +364,7 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = finish(false) }()
-	if err := executor.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): 2}, rt.clock.Now()); err != nil {
+	if err := executor.ApplySnapshotWatermarks(snapshotTestOriginCutoffs(peer, 2, tarpOriginChunkRows), rt.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	const capacity = 32 << 20
@@ -388,8 +399,30 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 		budget.Observe() != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) {
 		t.Fatal("refused image changed the selected proof or leaked custody")
 	}
+	func() {
+		// Isolate the same file-backed staging under the accepted-repair
+		// admission class. The covered-Add tests exercise its real caller.
+		target, err := db.BeginGeneration()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Abort()
+		union, err := rt.tarp.stageGraphOriginUnion(ctx, target, executor.activeSnapshotInstall.Load().watermarks, nil, true)
+		defer union.seal.closeRecovery()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if image := union.seal.recovery; image == nil || image.file == nil ||
+			rt.OriginRecoveryScratchBytes() != priorBytes+(tarpOriginChunkRows+1)*originRecoveryRecordBytes ||
+			budget.Observe() != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) {
+			t.Fatal("accepted-repair staging did not retain the file without fresh volume")
+		}
+	}()
 	full.Release()
 
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
 	prepared, err := executor.prepareTarpGraphSnapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -403,6 +436,14 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 		return err
 	}
 	image := prepared.origins.seal.recovery
+	if image == nil || image.file == nil {
+		t.Fatal("expected a file-backed replacement above the resident limit")
+	}
+	const candidateBytes = (tarpOriginChunkRows + 1) * originRecoveryRecordBytes
+	info, err := image.file.Stat()
+	if err != nil || info.Size() != int64(candidateBytes) || rt.OriginRecoveryScratchBytes() != priorBytes+candidateBytes {
+		t.Fatalf("257-row image: stat=%v err=%v owned=%d B", info, err, rt.OriginRecoveryScratchBytes())
+	}
 	charge := budget.Observe()
 	if charge.AccountedBytes == 0 || charge.Refusals != 1 || !owner.snapshotActive || owner.snapshotCleanup.image != image {
 		t.Fatalf("staged candidate lost its overlap charge: %+v", charge)
@@ -433,14 +474,14 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	if err := os.Remove(child); err != nil {
 		t.Fatal(err)
 	}
-	next, err := owner.beginSnapshotImage(ctx, dir, image.witness, budget)
+	_, next, err := owner.beginSnapshotRecovery(ctx, dir, image.witness, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if owner.snapshotCleanup.image != next.image || base.scratch != nil {
 		t.Fatal("retry retained the previous cleanup owner")
 	}
-	owner.finishSnapshotImage()
+	owner.finishSnapshotRecovery()
 	if budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) || owner.snapshotActive {
 		t.Fatal("finished retry retained the overlap charge")
 	}
@@ -492,20 +533,39 @@ func testUnbudgetedSnapshotOriginCleanup(t *testing.T, cancelCandidate bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	count := tarpOriginChunkRows
+	if cancelCandidate {
+		count++ // Only a genuinely file-backed candidate can leave name debt.
+	}
 	begin := func(seq uint64) (*initialTarpGraphSnapshot, func(bool) error) {
 		t.Helper()
+		// Larger aborted generations outlast the one admission-time chunk.
+		// Join GraphStore reclaim without releasing the old pin or Origin debt.
+		if err := db.Reclaim(ctx); err != nil {
+			t.Fatal(err)
+		}
 		header := &pb.SnapshotHeader{
 			Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
-			CutoffSeqPerOrigin: map[string]uint64{hex.EncodeToString(peer[:]): seq},
+			CutoffSeqPerOrigin: snapshotTestOriginCutoffs(peer, seq, count-1),
 		}
 		initial := &initialTarpGraphSnapshot{rows: rows, seededMerge: true, recaptureSeed: true, header: header}
 		if err := initial.certifyColdBase(ctx, db, rt.graph); err != nil {
 			t.Fatal(err)
 		}
-		finish, err := executor.beginSnapshotInstallChecked(ctx, func() error { return nil }, initial)
+		admitted := false
+		finish, err := executor.beginSnapshotInstallChecked(ctx, func() error {
+			if admitted && !cancelCandidate && executor.snapshotGenerationAttempted {
+				candidate := owner.snapshotCleanup.image
+				if !owner.snapshotActive || candidate == nil || candidate.file != nil || candidate == owner.base {
+					t.Error("256-row replacement did not hold a separate fileless candidate at the selector")
+				}
+			}
+			return nil
+		}, initial)
 		if err != nil {
 			t.Fatalf("begin checked Snapshot: %v", err)
 		}
+		admitted = true
 		done := false
 		complete := func(verified bool) error {
 			done = true
@@ -622,8 +682,12 @@ func testUnbudgetedSnapshotOriginCleanup(t *testing.T, cancelCandidate bool) {
 	if _, err := os.Stat(blocked); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retry left the retired name: %v", err)
 	}
+	var selectedBytes uint64
+	if cancelCandidate {
+		selectedBytes = uint64(count) * originRecoveryRecordBytes
+	}
 	if owner.snapshotCleanup.image != nil || owner.snapshotActive || image.scratch != nil ||
-		rt.OriginRecoveryScratchBytes() != 2*originRecoveryRecordBytes {
+		rt.OriginRecoveryScratchBytes() != selectedBytes {
 		t.Fatal("retry did not retire exactly the old charge")
 	}
 	if got, err := prior.view.Snapshot.Get(originalKey); err != nil || !bytes.Equal(got, original) {
@@ -642,25 +706,43 @@ func testUnbudgetedSnapshotOriginCleanup(t *testing.T, cancelCandidate bool) {
 		t.Fatalf("retry did not select exactly one boundary: %+v revision=%d", want, db.CommittedRevision())
 	}
 	t.Logf("reclaimed old name; selected %d B at revision=%d tip=%d peer seq=%d", rt.OriginRecoveryScratchBytes(), revision+1, wantTip, nextSeq)
-	check := func(runtime *ServingRuntime) {
+	wantRows := []OriginState{{Origin: rt.NodeID(), LastSeq: local.seq, LastHLC: local.hlc}}
+	for encoded, seq := range snapshotTestOriginCutoffs(peer, nextSeq, count-1) {
+		id, err := hex.DecodeString(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRows = append(wantRows, OriginState{Origin: hlc.NodeID(id), LastSeq: seq, LastHLC: stamp})
+	}
+	slices.SortFunc(wantRows, func(a, b OriginState) int { return bytes.Compare(a.Origin[:], b.Origin[:]) })
+	checkOrigins := func(runtime *ServingRuntime) {
 		t.Helper()
 		ack := runtime.tarp.acknowledgedOrigins.Load()
 		recovery := &runtime.tarp.recoveryOrigins
-		if tip, _ := runtime.log.LastSeq(); tip != wantTip || runtime.log.Len() != 0 || ack.tarpOriginWitness != want.cut.originWitness() ||
-			runtime.GraphStore().CommittedRevision() != revision+1 {
-			t.Fatalf("published Relay or witness differs: tip=%d witness=%+v", tip, ack)
+		if ack.tarpOriginWitness != want.cut.originWitness() || ack.count != uint64(count) || ack.localSeq != local.seq ||
+			(recovery.base.file != nil) != cancelCandidate || runtime.OriginRecoveryScratchBytes() != selectedBytes {
+			t.Fatalf("wrong recovery custody for %d rows: witness=%+v bytes=%d", count, ack, runtime.OriginRecoveryScratchBytes())
 		}
-		wantRows := []OriginState{{Origin: runtime.NodeID(), LastSeq: local.seq, LastHLC: local.hlc},
-			{Origin: peer, LastSeq: nextSeq, LastHLC: stamp}}
+		if !cancelCandidate && (len(recovery.delta) != count || cap(recovery.delta) != tarpOriginChunkRows || recovery.base.witness != (tarpOriginWitness{})) {
+			t.Fatal("resident frontier is not the fixed delta and empty base")
+		}
 		var gotRows []OriginState
 		if owned, err := recovery.visit(ctx, ack, func(row OriginState) error {
 			gotRows = append(gotRows, row)
 			return nil
 		}); !owned || err != nil || !slices.Equal(gotRows, wantRows) {
-			t.Fatalf("independent Origin visit = %+v/%t/%v, want %+v", gotRows, owned, err, wantRows)
+			t.Fatalf("independent ordered Origin visit = %t/%v (%d rows; want %d exact rows)", owned, err, len(gotRows), count)
 		}
 		if owned, seq, err := recovery.point(ctx, ack, peer); !owned || seq != nextSeq || err != nil {
 			t.Fatalf("independent Origin point = %t/%d/%v", owned, seq, err)
+		}
+	}
+	check := func(runtime *ServingRuntime) {
+		t.Helper()
+		checkOrigins(runtime)
+		if tip, _ := runtime.log.LastSeq(); tip != wantTip || runtime.log.Len() != 0 ||
+			runtime.GraphStore().CommittedRevision() != revision+1 {
+			t.Fatalf("published Relay differs: tip=%d", tip)
 		}
 		if got, err := runtime.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil || got.GetVertex().GetString_() != value {
 			t.Fatalf("selected Graph = %v/%v", got, err)
@@ -668,6 +750,15 @@ func testUnbudgetedSnapshotOriginCleanup(t *testing.T, cancelCandidate bool) {
 	}
 	check(rt)
 	prior.close()
+	if !cancelCandidate {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Read(); err == nil {
+			t.Fatal("GraphStore still provides a read pin")
+		}
+		checkOrigins(rt)
+	}
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -748,13 +839,18 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			}
 			defer func() { _ = finish(false) }()
 			wantSeq := uint64(2)
-			differentProof := name == "different proof" || name == "indeterminate with charged image"
+			fileBacked := name == "indeterminate with charged image"
+			differentProof := name == "different proof" || fileBacked
 			if differentProof {
 				wantSeq = 3
 			}
+			incoming := 1
+			if fileBacked {
+				incoming = tarpOriginChunkRows + 1
+			}
 			// A different donor's cutoff stamp is not an advance of an
 			// already acknowledged Origin at the same sequence.
-			if err := executor.ApplySnapshotWatermarks(map[string]uint64{hex.EncodeToString(peer[:]): wantSeq}, hlc.Timestamp{NodeID: hlc.NodeID{0x43}, WallNs: 500}); err != nil {
+			if err := executor.ApplySnapshotWatermarks(snapshotTestOriginCutoffs(peer, wantSeq, incoming), hlc.Timestamp{NodeID: hlc.NodeID{0x43}, WallNs: 500}); err != nil {
 				t.Fatal(err)
 			}
 			prepared, err := executor.prepareTarpGraphSnapshot(ctx)
@@ -766,12 +862,19 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			canReuse := name != "corrupt image" && !differentProof
 			wantBytes, selectedBytes := priorBytes, priorBytes
 			if !canReuse {
-				wantBytes += originRecoveryRecordBytes
-				selectedBytes = originRecoveryRecordBytes
+				selectedBytes = 0
+				if fileBacked {
+					selectedBytes = uint64(incoming) * originRecoveryRecordBytes
+					wantBytes += selectedBytes
+				}
 			}
 			seal := &prepared.origins.seal
 			if (seal.reuse.base == base) != canReuse || (seal.recovery != nil) == canReuse || rt.OriginRecoveryScratchBytes() != wantBytes {
 				t.Fatalf("staged independent recovery image: reuse=%v fresh=%v bytes=%d", seal.reuse.base == base, seal.recovery != nil, rt.OriginRecoveryScratchBytes())
+			}
+			candidateDelta := seal.delta
+			if !canReuse && !fileBacked && (len(candidateDelta) != 1 || &candidateDelta[0] == &owner.delta[0]) {
+				t.Fatal("changed frontier did not stage its own ordered delta")
 			}
 			publish := func(check func() error) error {
 				executor.replicationCutMu.Lock()
@@ -817,7 +920,7 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				canReuse = false
-				selectedBytes = originRecoveryRecordBytes
+				selectedBytes = 0
 			}
 			if err := publish(func() error { return nil }); err != nil {
 				t.Fatal(err)
@@ -829,6 +932,9 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			selected := rt.tarp.acknowledgedOrigins.Load()
 			if selected.tip != prior.tip+1 || (owner.base == base) != canReuse || rt.OriginRecoveryScratchBytes() != selectedBytes {
 				t.Fatal("confirmed selector did not publish the expected image with the new tip")
+			}
+			if len(candidateDelta) != 0 && (len(owner.delta) != len(candidateDelta) || &owner.delta[0] != &candidateDelta[0] || seal.delta != nil) {
+				t.Fatal("selection did not transfer the candidate backing to the acknowledged delta")
 			}
 			if owned, seq, err := owner.point(ctx, selected, peer); !owned || seq != wantSeq || err != nil {
 				t.Fatalf("selected independent recovery image: %t/%d/%v", owned, seq, err)
@@ -1020,20 +1126,44 @@ func TestNamespacedTarpReceiptBaselineReusesVerifiedOriginRecovery(t *testing.T)
 		return candidate, nil
 	}
 	config.BaselineCodec = image.codec
-	runtime, executor := openTarpReceiptTestRuntime(t, t.TempDir(), config, true)
+	dir := t.TempDir()
+	runtime, executor := openTarpReceiptTestRuntime(t, dir, config, true)
+	owner := &runtime.tarp.recoveryOrigins
+	revision, before := runtime.GraphStore().CommittedRevision(), runtime.tarp.acknowledgedOrigins.Load()
+	beforeEndpoint := runtime.receipt.generation
+	staged := false
+	runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+		if point != receiptBaselineAfterStageBeforeFinalCut {
+			return nil
+		}
+		staged = true
+		base := owner.snapshotCleanup.image
+		if !owner.snapshotActive || base == nil || base.file != nil || runtime.OriginRecoveryScratchBytes() != 0 ||
+			runtime.tarp.acknowledgedOrigins.Load() != before || runtime.receipt.generation != beforeEndpoint {
+			t.Error("initial baseline staged an Origin file or advanced the selection")
+		}
+		return context.Canceled
+	}
+	if err := executor.InstallReceiptBaseline(ctx, image.capture); !errors.Is(err, context.Canceled) || !staged {
+		t.Fatalf("canceling non-reuse baseline = %v (staged=%t)", err, staged)
+	}
+	if runtime.GraphStore().CommittedRevision() != revision || runtime.tarp.acknowledgedOrigins.Load() != before ||
+		runtime.receipt.generation != beforeEndpoint || owner.snapshotActive || owner.snapshotCleanup.image != nil {
+		t.Fatal("canceled candidate changed the selected baseline or retained custody")
+	}
+	runtime.receipt.installFault = nil
 	if err := executor.InstallReceiptBaseline(ctx, image.capture); err != nil {
 		t.Fatal(err)
 	}
-	owner := &runtime.tarp.recoveryOrigins
 	base := owner.base
 	prior := runtime.tarp.acknowledgedOrigins.Load()
 	endpoint := runtime.receipt.generation
-	if base == nil || runtime.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
-		t.Fatal("first install did not establish an independent Origin image")
+	if base == nil || base.file != nil || runtime.OriginRecoveryScratchBytes() != 0 || !slices.Equal(owner.delta, image.capture.Origins) {
+		t.Fatal("first install did not establish the exact fileless Origin frontier")
 	}
 	runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
 		if point == receiptBaselineAfterStageBeforeFinalCut || point == receiptBaselineAfterMarkerBeforePublish {
-			if runtime.OriginRecoveryScratchBytes() != originRecoveryRecordBytes || runtime.tarp.acknowledgedOrigins.Load() != prior {
+			if owner.snapshotActive || runtime.OriginRecoveryScratchBytes() != 0 || runtime.tarp.acknowledgedOrigins.Load() != prior {
 				t.Error("repeated install duplicated Origin scratch or transferred its witness before publication")
 			}
 		}
@@ -1048,6 +1178,20 @@ func TestNamespacedTarpReceiptBaselineReusesVerifiedOriginRecovery(t *testing.T)
 	}
 	if owned, seq, err := owner.point(ctx, selected, image.origin); !owned || seq != 1 || err != nil {
 		t.Fatalf("selected Receipt independent recovery image: %t/%d/%v", owned, seq, err)
+	}
+	want := readTestRelayRetention(t, runtime)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, _ := openTarpReceiptTestRuntime(t, dir, config, false)
+	if got := readTestRelayRetention(t, reopened); got != want || *reopened.tarp.acknowledgedOrigins.Load() != *selected ||
+		reopened.OriginRecoveryScratchBytes() != 0 || !slices.Equal(reopened.tarp.recoveryOrigins.delta, image.capture.Origins) {
+		t.Fatalf("Full reopen changed the fileless Receipt cut: %+v, want %+v", got, want)
+	}
+	active, err := captureTestActiveReceipts(reopened)
+	if err != nil || len(active.Receipts) != 1 || active.Receipts[0].ID != image.id ||
+		!bytes.Equal(active.Receipts[0].Result, image.capture.Receipts.Receipts[0].Result) {
+		t.Fatalf("Full reopen changed the baseline Original receipt: %+v/%v", active, err)
 	}
 }
 

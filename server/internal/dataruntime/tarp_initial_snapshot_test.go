@@ -3536,6 +3536,12 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	if volumeBudget != nil && volumeBudget.Observe() != (storagescratch.VolumeObservation{AccountedBytes: competingScratchBytes}) {
 		t.Fatal("covering accepted-owner Snapshot left a reservation or refused under pressure")
 	}
+	if volumeBudget != nil {
+		ack, recovery := target.tarp.acknowledgedOrigins.Load(), &target.tarp.recoveryOrigins
+		if recovery.base.file != nil || uint64(len(recovery.delta)) != ack.count || ack.count == 0 || target.OriginRecoveryScratchBytes() != 0 {
+			t.Fatal("covering accepted-owner Snapshot did not publish the resident Origin cut")
+		}
+	}
 	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
 		t.Fatalf("descriptor reuse = %t wanted, events: %s", wantReuse, &events)
 	}

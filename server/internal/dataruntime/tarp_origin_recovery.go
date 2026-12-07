@@ -355,8 +355,8 @@ func (image *originRecoveryImage) mergeRecords(ctx context.Context, count uint64
 }
 
 // tarpOriginRecovery holds a bounded sorted delta above an independently
-// readable base. A small certified startup frontier fits entirely in the
-// delta. Certified serving requires an exact acknowledged witness match.
+// readable base. A small certified startup or Snapshot frontier fits entirely
+// in the delta. Certified serving requires an exact acknowledged witness match.
 // A matched file reports its own proof and I/O errors.
 // Callers serialize publication on the GraphStore publication cut. The lock
 // also keeps file access and the shutdown lifetime independent of that cut.
@@ -372,7 +372,7 @@ type tarpOriginRecovery struct {
 	closed          bool
 }
 
-// originOverlapCleanup owns the candidate or replaced file, and any extra
+// originOverlapCleanup owns a candidate base or replaced file, and any extra
 // volume charge, until the file has closed and its private name is gone.
 type originOverlapCleanup struct {
 	image *originRecoveryImage
@@ -390,33 +390,57 @@ func (cleanup *originOverlapCleanup) close() error {
 	return nil
 }
 
-// Begin while the candidate is still empty. A failed cleanup remains in the
-// single Snapshot slot until a later attempt can remove it.
-func (state *tarpOriginRecovery) beginSnapshotImage(ctx context.Context, dir string, witness tarpOriginWitness, volume *scratch.VolumeBudget) (*originRecoveryImageBuilder, error) {
+// Claim the same slot for the empty base of a resident candidate or a file
+// builder. A failed cleanup blocks either replacement.
+func (state *tarpOriginRecovery) beginSnapshotRecovery(
+	ctx context.Context, dir string, witness tarpOriginWitness, volume *scratch.VolumeBudget,
+) (*originRecoveryImage, *originRecoveryImageBuilder, error) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.closed || state.snapshotActive {
-		return nil, errOriginRecoveryUnavailable
+		return nil, nil, errOriginRecoveryUnavailable
 	}
 	if err := state.snapshotCleanup.close(); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if witness.count <= tarpOriginChunkRows {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		base := new(originRecoveryImage)
+		state.snapshotCleanup.image = base
+		state.snapshotActive = true
+		return base, nil, nil
 	}
 	builder, err := state.scratch.newBuilder(ctx, dir, witness)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	state.snapshotCleanup.image = builder.image
 	if volume != nil {
 		state.snapshotCleanup.lease, err = volume.Reserve(ctx, builder.image.file, builder.image.scratchBytes, 1)
 		if err != nil {
-			return nil, errors.Join(err, state.snapshotCleanup.close())
+			return nil, nil, errors.Join(err, state.snapshotCleanup.close())
 		}
 	}
 	state.snapshotActive = true
-	return builder, nil
+	return nil, builder, nil
 }
 
-func (state *tarpOriginRecovery) finishSnapshotImage() {
+func (state *tarpOriginRecovery) ownsSnapshotDeltaLocked(base *originRecoveryImage) bool {
+	return !state.closed && state.snapshotActive && base != nil && state.snapshotCleanup.image == base && base.file == nil
+}
+
+func (state *tarpOriginRecovery) checkSnapshotDelta(base *originRecoveryImage) error {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if !state.ownsSnapshotDeltaLocked(base) {
+		return errOriginRecoveryUnavailable
+	}
+	return base.check(tarpOriginWitness{})
+}
+
+func (state *tarpOriginRecovery) finishSnapshotRecovery() {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	state.snapshotActive = false
@@ -492,20 +516,26 @@ func (state *tarpOriginRecovery) adoptInitial(base *originRecoveryImage, delta [
 	state.base, state.delta, state.acknowledged = base, delta, witness
 }
 
-// Replace a fully prepared image only after the selected marker and its
-// owners release. Bind its already proved count and root to that relay tip.
-// The caller closes the replaced file after leaving the publication callback.
-func (state *tarpOriginRecovery) replace(base *originRecoveryImage, next tarpAcknowledgedOrigins) (*originRecoveryImage, bool) {
+// Replace the proved frontier only after the selected marker and its owners
+// release. The native slot keeps the old base until cleanup can finish.
+func (state *tarpOriginRecovery) replace(base *originRecoveryImage, delta []OriginState, next tarpAcknowledgedOrigins) (*originRecoveryImage, bool) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if base == nil || base.scratch != &state.scratch || state.closed || base.witness.count != next.count || base.witness.root != next.root {
-		return nil, false
+	if delta != nil {
+		if !state.ownsSnapshotDeltaLocked(base) || uint64(len(delta)) != next.count || cap(delta) != tarpOriginChunkRows {
+			return nil, false
+		}
+		state.delta = delta
+	} else {
+		if base == nil || base.scratch != &state.scratch || state.closed || base.witness.count != next.count || base.witness.root != next.root {
+			return nil, false
+		}
+		base.witness = next.tarpOriginWitness
+		state.delta = state.delta[:0]
 	}
 	old := state.base
-	base.witness = next.tarpOriginWitness
 	state.base = base
 	state.acknowledged = next.tarpOriginWitness
-	state.delta = state.delta[:0]
 	if state.snapshotActive && state.snapshotCleanup.image == base {
 		state.snapshotCleanup.image = old
 		old = nil
