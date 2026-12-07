@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,8 +20,10 @@ import (
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -646,10 +649,25 @@ func TestTarpSearchRebuildReleasesGraphPinBeforeSelectorAdmission(t *testing.T) 
 	}
 }
 
+type searchRetirementContext struct {
+	context.Context
+	check func()
+}
+
+func (c searchRetirementContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
 func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) {
 	ctx := t.Context()
-	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	executor, graph := runtime.Executor(), runtime.GraphStore()
+	executor.WithSearchLimits(SearchLimits{Enabled: true})
+	derived, err := tarp.OpenContext(ctx, t.TempDir(), tarp.Options{
+		IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed,
+		MaxRecordBytes: 2 << 10, TargetSegmentBytes: 4 << 10,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,19 +676,38 @@ func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) 
 		corpus: "test", fingerprint: "v1",
 		project:        func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) },
 		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
+		scorer:         search.DefaultLexicalScorer(),
+		options:        []search.IndexOption{search.WithPositions()},
 		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
+	}
+	// Keep enough legal keys to require multiple sidecar deletion pages.
+	docs := make([]*pb.Vertex, 24)
+	suffix := strings.Repeat("x", 900)
+	for i := range docs {
+		docs[i] = &pb.Vertex{Key: fmt.Sprintf("docs:prior:%02d:%s", i, suffix), Value: &pb.Vertex_String_{String_: "alpha beta"}}
+	}
+	if _, err := executor.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: docs}); err != nil {
+		t.Fatal(err)
 	}
 	id, err := runtime.tarp.openDiskSearch(ctx, derived, config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := runtime.tarp.diskSearch.base.Load()
-	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+	reader := runtime.tarp.diskSearch
+	reader.commitGraph = executor.commitTarpSearchGraphRows
+	old := reader.base.Load()
+	initial := derived.Stats()
+	independent, err := graph.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = independent.Close() }()
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
 		Key: "docs:new", Value: &pb.Vertex_String_{String_: "selected"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	cut, err := runtime.GraphStore().Read()
+	cut, err := graph.Read()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -687,23 +724,131 @@ func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) 
 	worker.derived.Store(derived)
 	// This is the durable state after a selector commit whose outcome was
 	// not delivered to the worker. Resolve from Graph before deleting rows.
+	before := derived.Stats()
 	if err := worker.refreshWithin(ctx, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if worker.active != newID || worker.pending != id || runtime.tarp.diskSearch.base.Load().BaseID() != newID {
+	if worker.active != newID || worker.pending != id || reader.base.Load().BaseID() != newID ||
+		derived.Stats().WriteCommits != before.WriteCommits {
 		t.Fatal("pending resolution did not adopt Graph's proven selected base")
 	}
-	if err := worker.refreshWithin(ctx, ctx); err != nil {
+	afterCommit := func(ctx context.Context, commits uint64, observe func()) context.Context {
+		once := sync.OnceFunc(observe)
+		return searchRetirementContext{ctx, func() {
+			if derived.Stats().WriteCommits >= commits {
+				once()
+			}
+		}}
+	}
+	// Stop after the footer and one delete page commit, at the next
+	// production retirement context check. Only the caller's pin may remain.
+	revision := graph.CommittedRevision()
+	interrupt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var pins uint64
+	stop := afterCommit(interrupt, before.WriteCommits+2, func() {
+		pins = graph.StorageObservation().GraphReadViews
+		cancel()
+	})
+	if err := worker.refreshWithin(stop, stop); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted pending retirement = %v", err)
+	}
+	partial := derived.Stats()
+	replacementRows := before.LiveKeys - initial.LiveKeys
+	// The replacement's rows, the shared allocator counter and the first
+	// base's marker alone cannot account for all remaining keys.
+	t.Logf("after first retirement page: graph pins=%d sidecar commits=%d live rows=%d->%d replacement rows=%d",
+		pins, partial.WriteCommits-before.WriteCommits, before.LiveKeys, partial.LiveKeys, replacementRows)
+	if worker.pending != id || partial.WriteCommits != before.WriteCommits+2 ||
+		partial.LiveKeys <= replacementRows+2 || partial.LiveKeys >= before.LiveKeys ||
+		graph.CommittedRevision() != revision {
+		t.Fatalf("interruption did not leave only partially retired debt: pending=%d stats=%+v", worker.pending, partial)
+	}
+	if pins != 1 {
+		t.Fatalf("obsolete Search retirement held %d Graph views, want only the independent reader", pins)
+	}
+	if _, err := search.OpenDiskIndex(ctx, derived, id, old.Source(), config.analyzer, config.scorer, config.options...); !errors.Is(err, search.ErrDiskIndex) {
+		t.Fatalf("obsolete base still opens after withdrawing its footer: %v", err)
+	}
+	if _, err := search.OpenDiskIndex(ctx, derived, newID, input.source, config.analyzer, config.scorer, config.options...); err != nil {
+		t.Fatalf("worker damaged Graph's selected base: %v", err)
+	}
+
+	donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+	incoming := &pb.Vertex{Key: "docs:incoming", Value: &pb.Vertex_String_{String_: "recaptured"}}
+	if _, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: incoming}); err != nil {
 		t.Fatal(err)
 	}
-	if worker.pending != 0 {
-		t.Fatal("obsolete base retained after its selector changed")
+	sink := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, sink); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := search.OpenDiskIndex(ctx, derived, id, old.Source(), config.analyzer, nil); !errors.Is(err, search.ErrDiskIndex) {
-		t.Fatalf("obsolete base reopened after retirement: %v", err)
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := search.OpenDiskIndex(ctx, derived, newID, input.source, config.analyzer, nil); err != nil {
-		t.Fatalf("worker retired Graph's selected base: %v", err)
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(executor, replication.GraphSnapshotSpoolConfig{
+		Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20,
+	}, nil)
+	var epoch uint64
+	// Change the selected source after retry admission but before the old
+	// base is gone. The same refresh must rebuild from this new generation.
+	retry := afterCommit(ctx, partial.WriteCommits+1, func() {
+		page := derived.Stats()
+		if page.WriteCommits != partial.WriteCommits+1 || page.LiveKeys <= replacementRows+2 {
+			t.Fatalf("retry did not stop at another partial retirement page: %+v", page)
+		}
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.WithReadView(func(view *graphstore.ReadView) error {
+			if _, err := readTarpSearchBaseRef(ctx, view); !errors.Is(err, tarp.ErrNotFound) {
+				return fmt.Errorf("new Graph generation retained a Search selector: %v", err)
+			}
+			epoch = view.Generation
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := graph.StorageObservation()
+		t.Logf("Graph replaced during retry: generation=%d retired read views=%d sidecar live rows=%d",
+			epoch, got.GraphRetiredReadViews, page.LiveKeys)
+		if epoch == independent.Generation || got.GraphRetiredReadViews != 1 || got.GraphReadViews != 1 {
+			t.Fatalf("only the independent reader should pin the replaced Graph: %+v", got)
+		}
+	})
+	if err := worker.refreshWithin(retry, retry); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := search.NextDiskBase(ctx, derived, 0); err != nil || next != newID {
+		t.Fatalf("retry left the obsolete base or retired the next pending base: next=%d err=%v", next, err)
+	}
+	current := reader.base.Load()
+	if epoch == 0 || current == nil || worker.active <= newID || worker.pending != newID ||
+		current.BaseID() != worker.active || current.Source().Epoch != epoch {
+		t.Fatalf("retry did not select the fresh Graph cut: epoch=%d active=%d pending=%d", epoch, worker.active, worker.pending)
+	}
+	if got, err := readTarpSearchBaseRef(ctx, independent); err != nil || got.ID != id || !sameTarpDiskSource(got.Source, old.Source()) {
+		t.Fatalf("retirement changed the independent reader's selector: %+v/%v", got, err)
+	}
+	result, err := executor.Public().SearchVertices(ctx, &pb.SearchVerticesRequest{
+		Query: "recaptured", Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+	})
+	hits := result.GetHits()
+	if err != nil || len(hits) != 1 || hits[0].GetKey() != incoming.GetKey() ||
+		hits[0].GetVertex().GetString_() != incoming.GetString_() {
+		t.Fatalf("retry did not index the newly selected Graph value: %v/%v", result, err)
+	}
+	if err := independent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := graph.StorageObservation(); got.GraphReadViews != 0 || got.GraphRetiredReadViews != 0 {
+		t.Fatalf("Graph views did not drain: %+v", got)
 	}
 }
 

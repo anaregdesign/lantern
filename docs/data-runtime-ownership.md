@@ -835,8 +835,13 @@ physical generations. Decoder scratch has the separate allowance below.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
-selector reference. Retirement replaces per-base reservation markers with
-one durable allocation floor, atomically with removing the finished markers.
+selector reference. Refresh proves whether the pending base is still selected
+on a pinned Graph cut. It adopts a proven selection on that cut. If the cut
+proves the base is unselected, refresh releases its Graph pin before retiring
+the obsolete sidecar base and captures the current Graph cut before resuming.
+An interrupted retirement keeps the pending ID for retry. Retirement replaces
+per-base reservation markers with one durable allocation floor, atomically
+with removing the finished markers.
 Startup processes at most 64 marker-only bases per turn, preserving selected
 and pending bases. After withdrawing a base's footer, the exclusive writer
 collects one sized key-only delete batch at a time. It closes the iterator
