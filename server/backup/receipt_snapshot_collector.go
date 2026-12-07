@@ -308,15 +308,19 @@ func (c *ReceiptSnapshotCollector) collect(
 		if recordBytes > available {
 			return nil, receiptSnapshotCollectError("stream exceeds canonical spool byte limit")
 		}
+		if nativeInstall && frameCount == 0 && frame.GetHeader() != nil {
+			envelope[0], err = decodeReceiptSnapshotSpoolFrame(raw)
+			if err != nil {
+				return nil, err
+			}
+			// The policy cursor borrows this owned header, not stream.Msg().
+			frame = envelope[0]
+		}
 		if err := c.acceptReceiptSnapshotFrame(ctx, frame, frameCount, nativeInstall, available-recordBytes, spool, &state); err != nil {
 			return nil, err
 		}
-		if nativeInstall && (frame.GetHeader() != nil || frame.GetFooter() != nil) {
-			slot := 0
-			if frame.GetFooter() != nil {
-				slot = 1
-			}
-			envelope[slot], err = decodeReceiptSnapshotSpoolFrame(raw)
+		if nativeInstall && frame.GetFooter() != nil {
+			envelope[1], err = decodeReceiptSnapshotSpoolFrame(raw)
 			if err != nil {
 				return nil, err
 			}
@@ -537,7 +541,6 @@ type receiptSnapshotCollectState struct {
 	sawFooter       bool
 	graphStarted    bool
 	activeEpoch     mutationreceipt.Epoch
-	retiredEpochs   map[mutationreceipt.Epoch]struct{}
 	activeReceipts  uint64
 	retiredReceipts uint64
 	originSpool     *snapshotorigin.Spool
@@ -547,6 +550,22 @@ type receiptSnapshotCollectState struct {
 	graphFrames     uint64
 	previousReceipt mutationreceipt.ID
 	havePreviousRow bool
+
+	remainingRetiredPolicies  []*pb.ReceiptPolicy
+	materializedRetiredEpochs map[mutationreceipt.Epoch]struct{}
+}
+
+func (s *receiptSnapshotCollectState) declaresRetiredEpoch(epoch mutationreceipt.Epoch) bool {
+	if s.materializedRetiredEpochs != nil {
+		_, declared := s.materializedRetiredEpochs[epoch]
+		return declared
+	}
+	for len(s.remainingRetiredPolicies) != 0 &&
+		bytes.Compare(s.remainingRetiredPolicies[0].GetDeploymentEpoch(), epoch[:]) < 0 {
+		s.remainingRetiredPolicies = s.remainingRetiredPolicies[1:]
+	}
+	return len(s.remainingRetiredPolicies) != 0 &&
+		bytes.Equal(s.remainingRetiredPolicies[0].GetDeploymentEpoch(), epoch[:])
 }
 
 func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
@@ -582,23 +601,41 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 		} else if uint64(len(metadata.GetOriginCutoffs())) > c.config.Limits.MaxOrigins {
 			return receiptSnapshotCollectError("origin count exceeds limit")
 		}
-		if uint64(len(metadata.GetRetiredPolicies())) > c.config.Limits.MaxRetiredEpochs {
+		policies := metadata.GetRetiredPolicies()
+		if uint64(len(policies)) > c.config.Limits.MaxRetiredEpochs {
 			return receiptSnapshotCollectError("retired epoch count exceeds limit")
 		}
 		if !snapshotCollectorEpoch(metadata.GetActivePolicy().GetDeploymentEpoch(), &state.activeEpoch) {
 			return receiptSnapshotCollectError("active receipt epoch is invalid")
 		}
-		state.retiredEpochs = make(map[mutationreceipt.Epoch]struct{}, len(metadata.GetRetiredPolicies()))
-		for _, policy := range metadata.GetRetiredPolicies() {
+		if nativeInstall {
+			state.remainingRetiredPolicies = policies
+		} else {
+			state.materializedRetiredEpochs = make(map[mutationreceipt.Epoch]struct{}, len(policies))
+		}
+		var previous mutationreceipt.Epoch
+		for i, policy := range policies {
 			var epoch mutationreceipt.Epoch
 			if !snapshotCollectorEpoch(policy.GetDeploymentEpoch(), &epoch) ||
 				epoch == state.activeEpoch {
 				return receiptSnapshotCollectError("retired receipt epoch is invalid")
 			}
-			if _, duplicate := state.retiredEpochs[epoch]; duplicate {
-				return receiptSnapshotCollectError("duplicate retired receipt epoch")
+			if nativeInstall {
+				if i != 0 {
+					switch bytes.Compare(previous[:], epoch[:]) {
+					case 0:
+						return receiptSnapshotCollectError("duplicate retired receipt epoch")
+					case 1:
+						return receiptSnapshotCollectError("retired receipt epochs are not in strict order")
+					}
+				}
+				previous = epoch
+			} else {
+				if _, duplicate := state.materializedRetiredEpochs[epoch]; duplicate {
+					return receiptSnapshotCollectError("duplicate retired receipt epoch")
+				}
+				state.materializedRetiredEpochs[epoch] = struct{}{}
 			}
-			state.retiredEpochs[epoch] = struct{}{}
 		}
 		state.sawHeader = true
 		return nil
@@ -648,7 +685,7 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 			state.activeReceipts++
 			return nil
 		}
-		if _, declared := state.retiredEpochs[epoch]; !declared {
+		if !state.declaresRetiredEpoch(epoch) {
 			return receiptSnapshotCollectError("receipt row belongs to an undeclared epoch")
 		}
 		if state.retiredReceipts == c.config.Limits.MaxRetiredReceipts {

@@ -522,7 +522,7 @@ func decodeReceiptSnapshotFrames(
 		)
 	}
 	retiredConfig.ClockHighWater = state.ClockHighWater()
-	retiredState, retiredEpochs, err := receiptSnapshotRetiredState(
+	retiredState, err := receiptSnapshotRetiredState(
 		metadata,
 		config.Epoch,
 		retiredConfig,
@@ -567,6 +567,7 @@ func decodeReceiptSnapshotFrames(
 	bodyStart := len(frames) - 1
 	var previousID mutationreceipt.ID
 	havePreviousID := false
+	retiredIndex := 0
 	appendReceipt := func(row *pb.SnapshotReceipt) error {
 		receipt, err := receiptFromSnapshotRow(row)
 		if err != nil {
@@ -596,20 +597,27 @@ func decodeReceiptSnapshotFrames(
 				state.Receipts = append(state.Receipts, receipt)
 			}
 			activeReceiptCount++
-		} else if index, exists := retiredEpochs[epoch]; exists {
-			member := &retiredState.Epochs[index]
-			if retiredValidator != nil {
-				if err := retiredValidator.Add(member.Policy, receipt); err != nil {
-					return fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
-				}
-				retiredCounts[index]++
-			} else {
-				member.State.Receipts = append(member.State.Receipts, receipt)
-			}
-			retiredReceiptCount++
-		} else {
+			return nil
+		}
+		// Both sequences are strictly ordered; leave the cursor on a match
+		// until the next retired epoch. The active epoch has its own rows.
+		for retiredIndex < len(retiredState.Epochs) &&
+			bytes.Compare(retiredState.Epochs[retiredIndex].Policy.Epoch[:], epoch[:]) < 0 {
+			retiredIndex++
+		}
+		if retiredIndex == len(retiredState.Epochs) || retiredState.Epochs[retiredIndex].Policy.Epoch != epoch {
 			return fmt.Errorf("receipt Snapshot row belongs to an undeclared epoch")
 		}
+		member := &retiredState.Epochs[retiredIndex]
+		if retiredValidator != nil {
+			if err := retiredValidator.Add(member.Policy, receipt); err != nil {
+				return fmt.Errorf("receipt Snapshot retired rows are invalid: %w", err)
+			}
+			retiredCounts[retiredIndex]++
+		} else {
+			member.State.Receipts = append(member.State.Receipts, receipt)
+		}
+		retiredReceiptCount++
 		return nil
 	}
 	var source ReceiptBaselineGraphSource
@@ -841,17 +849,16 @@ func receiptSnapshotRetiredState(
 	metadata *pb.SnapshotReceiptMetadata,
 	active mutationreceipt.Epoch,
 	retiredConfig mutationreceipt.RetiredCatalogConfig,
-) (mutationreceipt.RetiredCatalogSnapshot, map[mutationreceipt.Epoch]int, error) {
+) (mutationreceipt.RetiredCatalogSnapshot, error) {
 	empty, err := mutationreceipt.NewRetiredCatalog(retiredConfig)
 	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, nil, err
+		return mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
 	state, err := empty.Snapshot(retiredConfig.ClockHighWater)
 	if err != nil {
-		return mutationreceipt.RetiredCatalogSnapshot{}, nil, err
+		return mutationreceipt.RetiredCatalogSnapshot{}, err
 	}
 	state.Epochs = make([]mutationreceipt.RetiredEpochSnapshot, 0, len(metadata.GetRetiredPolicies()))
-	byEpoch := make(map[mutationreceipt.Epoch]int, len(metadata.GetRetiredPolicies()))
 	var previous mutationreceipt.Epoch
 	for i, wirePolicy := range metadata.GetRetiredPolicies() {
 		config, memberState, err := receiptSnapshotStoreState(
@@ -859,15 +866,14 @@ func receiptSnapshotRetiredState(
 			metadata.GetClockHighWaterUnixMs(),
 		)
 		if err != nil {
-			return mutationreceipt.RetiredCatalogSnapshot{}, nil, err
+			return mutationreceipt.RetiredCatalogSnapshot{}, err
 		}
 		if config.Epoch == active ||
 			(i != 0 && bytes.Compare(previous[:], config.Epoch[:]) >= 0) {
-			return mutationreceipt.RetiredCatalogSnapshot{}, nil,
+			return mutationreceipt.RetiredCatalogSnapshot{},
 				fmt.Errorf("receipt Snapshot retired policies are invalid or unordered")
 		}
 		previous = config.Epoch
-		byEpoch[config.Epoch] = len(state.Epochs)
 		state.Epochs = append(state.Epochs, mutationreceipt.RetiredEpochSnapshot{
 			Policy: mutationreceipt.RetiredEpochPolicy{
 				Epoch:      config.Epoch,
@@ -878,7 +884,7 @@ func receiptSnapshotRetiredState(
 			State: memberState,
 		})
 	}
-	return state, byEpoch, nil
+	return state, nil
 }
 
 func receiptSnapshotReceiptEpoch(id mutationreceipt.ID) mutationreceipt.Epoch {

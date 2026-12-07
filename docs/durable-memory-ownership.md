@@ -215,6 +215,12 @@ nothing. A later retention failure leaves the published point in place.
 
 The native Receipt Snapshot receiver reserves the combined canonical stream and counted Origin payload once. An inline cut needs one file allowance; a counted header needs a second allowance on the same filesystem before Origin rows are accepted. With shared admission, both files are unlinked before data is written, and their reservations follow their open descriptors through collection and candidate use. This does not account for a restart-persistent index.
 
+Native retired Receipt membership walks the strictly ordered policies already
+owned by the receive header and, independently, the sealed verifier's decoded
+policy vector. Each pass uses one forward cursor over existing backing, even
+when active rows sort between retired epochs. The bounded header, normalized
+policy metadata and per-epoch row counts for archive replay remain required.
+
 An Origin rotation streams the old base and its sorted, at most 256-row
 delta into a buffered file builder with a fixed proof stack, not a second
 resident vector. Overlapping files reserve 84 logical bytes per row of
