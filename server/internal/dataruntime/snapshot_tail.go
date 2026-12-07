@@ -60,11 +60,24 @@ const (
 )
 
 type snapshotTailManager struct {
-	mu           sync.Mutex
-	active       map[string]*snapshotTail
-	totalBytes   int
-	totalEntries int
-	closed       bool
+	mu               sync.Mutex
+	active           map[string]*snapshotTail
+	totalBytes       int
+	totalEntries     int
+	capacityRefusals uint64
+	closed           bool
+}
+
+// SnapshotTailSample reads the reserved tail owner's occupancy, encoded-frame
+// credits and capacity refusals together, including owners awaiting final release.
+func (s *Replication) SnapshotTailSample() (occupiedSlots, chargedEntries, reservedEncodedBytes int, capacityRefusals uint64) {
+	m := s.snapshotTails
+	if m == nil {
+		return 0, 0, 0, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.active), m.totalEntries, m.totalBytes, m.capacityRefusals
 }
 
 type snapshotTail struct {
@@ -254,11 +267,15 @@ func (s *Replication) openSnapshotTail(ctx context.Context, local uint64, fault 
 	tail.updated = make(chan struct{}, 1)
 	m.mu.Lock()
 	if m.closed || len(m.active) >= maxSnapshotTails {
+		if !m.closed {
+			m.capacityRefusals++
+		}
 		m.mu.Unlock()
 		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("Snapshot tail reservation limit"))
 	}
 	for _, current := range m.active {
 		if current.admission.Member().Identity == admission.Member().Identity {
+			m.capacityRefusals++
 			m.mu.Unlock()
 			return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("peer already owns a Snapshot tail"))
 		}
@@ -285,10 +302,13 @@ func (t *snapshotTail) project(entry mutationlog.Entry) (mutationlog.Entry, erro
 	}
 	m := t.manager
 	m.mu.Lock()
+	if t.closed {
+		t.rememberTerminalLocked("owner_closed")
+		m.mu.Unlock()
+		return mutationlog.Entry{}, mutationlog.ErrSubscriptionLost
+	}
 	var reason snapshotTailReason
 	switch {
-	case t.closed:
-		reason = "owner_closed"
 	case charge > maxSnapshotTailBytes-t.bytes:
 		reason = "tail_bytes"
 	case charge > maxSnapshotTotalBytes-m.totalBytes:
@@ -299,6 +319,7 @@ func (t *snapshotTail) project(entry mutationlog.Entry) (mutationlog.Entry, erro
 		reason = "total_entries"
 	}
 	if reason != "" {
+		m.capacityRefusals++
 		t.rememberTerminalLocked(reason)
 		m.mu.Unlock()
 		return mutationlog.Entry{}, mutationlog.ErrSubscriptionLost

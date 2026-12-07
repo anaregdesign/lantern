@@ -138,6 +138,7 @@ func TestSnapshotTailReservationAndOwnedStorageBounds(t *testing.T) {
 				if connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
 					t.Fatalf("second owner for one peer = %v, frames=%d", err, len(recorder.frames))
 				}
+				assertSnapshotTailSample(t, f.replica, 1, 0, 0, 1)
 			}
 		}
 		ctx, _ := auth.context(t, maxSnapshotTails, 5*time.Second)
@@ -145,27 +146,37 @@ func TestSnapshotTailReservationAndOwnedStorageBounds(t *testing.T) {
 		if connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("global reservation bound = %v", err)
 		}
+		assertSnapshotTailSample(t, f.replica, maxSnapshotTails, 0, 0, 2)
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		err = f.replica.Snapshot(WithReplicationTailMetadata(canceled, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("canceled Snapshot did not stop before capacity admission: %v", err)
+		}
+		assertSnapshotTailSample(t, f.replica, maxSnapshotTails, 0, 0, 2)
 		f.replica.CloseSnapshotTails()
-		assertSnapshotTailEmpty(t, f.replica)
+		assertSnapshotTailSample(t, f.replica, 0, 0, 0, 2)
 	})
 	t.Run("byte and entry credits before allocation", func(t *testing.T) {
 		m := &snapshotTailManager{}
 		tail := &snapshotTail{manager: m}
+		m.active = map[string]*snapshotTail{"owner": tail}
+		replica := &Replication{snapshotTails: m}
 		mutation := &pb.Mutation{Seq: 1, Origin: make([]byte, 16), Op: &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "key"}}}}
 		frame, err := subscribeMutationFrame(mutation)
 		if err != nil {
 			t.Fatal(err)
 		}
 		size := proto.Size(frame)
-		for _, tc := range []struct {
+		for i, tc := range []struct {
 			name                     string
 			bytes, entries           int
 			totalBytes, totalEntries int
 			reason                   snapshotTailReason
 		}{
-			{"tail bytes", maxSnapshotTailBytes - size + 1, 0, 0, 0, "tail_bytes"},
+			{"tail bytes", maxSnapshotTailBytes - size + 1, 0, maxSnapshotTailBytes - size + 1, 0, "tail_bytes"},
 			{"global bytes", 0, 0, maxSnapshotTotalBytes - size + 1, 0, "total_bytes"},
-			{"tail entries", 0, maxSnapshotTailEntries, 0, 0, "tail_entries"},
+			{"tail entries", 0, maxSnapshotTailEntries, 0, maxSnapshotTailEntries, "tail_entries"},
 			{"global entries", 0, 0, 0, maxSnapshotTotalEntries, "total_entries"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -179,30 +190,46 @@ func TestSnapshotTailReservationAndOwnedStorageBounds(t *testing.T) {
 				if tail.terminal != tc.reason {
 					t.Fatalf("projection terminal category = %q, want %q", tail.terminal, tc.reason)
 				}
-				if tail.bytes != tc.bytes || tail.entries != tc.entries || m.totalBytes != tc.totalBytes || m.totalEntries != tc.totalEntries {
+				if tail.bytes != tc.bytes || tail.entries != tc.entries {
 					t.Fatal("rejected projection consumed credits")
 				}
+				assertSnapshotTailSample(t, replica, 1, tc.totalEntries, tc.totalBytes, uint64(i+1))
 			})
 		}
+		if _, err := tail.project(mutationlog.Entry{}); err == nil || errors.Is(err, mutationlog.ErrSubscriptionLost) {
+			t.Fatalf("unsupported projection did not fail before capacity admission: %v", err)
+		}
+		assertSnapshotTailSample(t, replica, 1, maxSnapshotTotalEntries, 0, 4)
 		tail.bytes, tail.entries, m.totalBytes, m.totalEntries = 0, 0, 0, 0
 		entry, err := tail.project(mutationlog.Entry{Seq: 1, Op: mutation})
 		if err != nil {
 			t.Fatal(err)
 		}
 		data, ok := entry.Op.(snapshotTailFrame)
-		if !ok || len(data) != size || tail.bytes != size || tail.entries != 1 || m.totalBytes != size || m.totalEntries != 1 {
+		if !ok || len(data) != size || tail.bytes != size || tail.entries != 1 {
 			t.Fatal("owned projection failed to charge exact encoded storage")
 		}
+		assertSnapshotTailSample(t, replica, 1, 1, size, 4)
 		mutation.Op.GetDeleteVertex().Key = "changed after projection"
 		var detached pb.SubscribeResponse
 		if err := proto.Unmarshal(data, &detached); err != nil || detached.GetMutation().GetOp().GetDeleteVertex().GetKey() != "key" {
 			t.Fatalf("projection retained original protobuf references: %v", err)
 		}
 		tail.release(size)
-		if tail.bytes != 0 || tail.entries != 0 || m.totalBytes != 0 || m.totalEntries != 0 {
+		if tail.bytes != 0 || tail.entries != 0 {
 			t.Fatal("delivered projection retained credits")
 		}
+		assertSnapshotTailSample(t, replica, 1, 0, 0, 4)
 	})
+}
+
+func assertSnapshotTailSample(t *testing.T, replica *Replication, slots, entries, bytes int, refusals uint64) {
+	t.Helper()
+	gotSlots, gotEntries, gotBytes, gotRefusals := replica.SnapshotTailSample()
+	if gotSlots != slots || gotEntries != entries || gotBytes != bytes || gotRefusals != refusals {
+		t.Fatalf("tail sample (slots, entries, bytes, refusals) = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			gotSlots, gotEntries, gotBytes, gotRefusals, slots, entries, bytes, refusals)
+	}
 }
 
 func TestSnapshotTailFailureExpiryAndShutdownReleaseOwners(t *testing.T) {
@@ -303,12 +330,16 @@ type snapshotTailHeldSender struct {
 	entered     chan struct{}
 	release     chan struct{}
 	interrupted chan struct{}
+	frameBytes  int
 	sendOnce    sync.Once
 	abortOnce   sync.Once
 }
 
-func (s *snapshotTailHeldSender) Send(*pb.SubscribeResponse) error {
-	s.sendOnce.Do(func() { close(s.entered) })
+func (s *snapshotTailHeldSender) Send(frame *pb.SubscribeResponse) error {
+	s.sendOnce.Do(func() {
+		s.frameBytes = proto.Size(frame)
+		close(s.entered)
+	})
 	<-s.release
 	return nil
 }
@@ -357,12 +388,12 @@ func TestSnapshotTailClaimedSendRetainsCreditsAndSlotUntilOwnerExit(t *testing.T
 	}
 	m := f.replica.snapshotTails
 	m.mu.Lock()
-	heldBytes, heldEntries := m.totalBytes, m.totalEntries
 	claimed := tail.claimed
 	m.mu.Unlock()
-	if !claimed || heldBytes == 0 || heldEntries != 1 {
-		t.Fatalf("held Send accounting: claimed=%t bytes=%d entries=%d", claimed, heldBytes, heldEntries)
+	if !claimed || sender.frameBytes == 0 {
+		t.Fatalf("held Send was not a claimed mutation frame: claimed=%t bytes=%d", claimed, sender.frameBytes)
 	}
+	assertSnapshotTailSample(t, f.replica, 1, 1, sender.frameBytes, 0)
 	tail.closeResources()
 	waitSnapshotTailStopped(t, tail)
 	select {
@@ -371,18 +402,20 @@ func TestSnapshotTailClaimedSendRetainsCreditsAndSlotUntilOwnerExit(t *testing.T
 		t.Fatal("terminal tail did not interrupt its synchronous transport owner")
 	}
 	// A release raced with invalidation cannot refund an in-flight holder.
-	tail.release(heldBytes)
+	tail.release(sender.frameBytes)
 	m.mu.Lock()
-	stillOwned := m.active[token] == tail && tail.closed && m.totalBytes == heldBytes && m.totalEntries == heldEntries
+	stillOwned := m.active[token] == tail && tail.closed
 	m.mu.Unlock()
 	if !stillOwned {
-		t.Fatal("invalidating a claimed tail refunded storage or its peer slot before Send exited")
+		t.Fatal("invalidating a claimed tail returned its peer slot before Send exited")
 	}
+	assertSnapshotTailSample(t, f.replica, 1, 1, sender.frameBytes, 0)
 	newContext, _ := auth.context(t, 0, 5*time.Second)
 	recorder := &replicationSnapshotRecorder{}
 	if err := f.replica.Snapshot(WithReplicationTailMetadata(newContext, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, recorder); connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
 		t.Fatalf("new reservation reused a still-owned peer slot: err=%v frames=%d", err, len(recorder.frames))
 	}
+	assertSnapshotTailSample(t, f.replica, 1, 1, sender.frameBytes, 1)
 	shutdownDone := make(chan struct{})
 	go func() {
 		f.replica.CloseSnapshotTails()
@@ -410,6 +443,11 @@ func TestSnapshotTailClaimedSendRetainsCreditsAndSlotUntilOwnerExit(t *testing.T
 		t.Fatal("manager shutdown completed while Send still owned its frame")
 	default:
 	}
+	err := f.replica.Snapshot(WithReplicationTailMetadata(newContext, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, recorder)
+	if connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
+		t.Fatalf("shutdown admitted a tail: err=%v frames=%d", err, len(recorder.frames))
+	}
+	assertSnapshotTailSample(t, f.replica, 1, 1, sender.frameBytes, 1)
 	unblock()
 	select {
 	case <-tail.released:
@@ -421,7 +459,8 @@ func TestSnapshotTailClaimedSendRetainsCreditsAndSlotUntilOwnerExit(t *testing.T
 	case <-time.After(time.Second):
 		t.Fatal("manager shutdown did not join after the owner acknowledged exit")
 	}
-	assertSnapshotTailEmpty(t, f.replica)
+	assertSnapshotTailSample(t, f.replica, 0, 0, 0, 1)
+	t.Logf("claimed closing Send retained one slot, one entry and %d encoded bytes; one peer refusal counted, shutdown excluded, all credits drained", sender.frameBytes)
 }
 
 func TestSnapshotTailClaimRejectsTerminalSubscriptionBeforeWatcherCleanup(t *testing.T) {

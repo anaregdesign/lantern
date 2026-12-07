@@ -290,6 +290,21 @@ a leader. Grouped by concern:
   failures are not counted. A Graph read pin may be closed while the request
   still owns its export credit through transport cleanup, so even zero
   Graph pin counts do not imply zero export reservations.
+- **Reserved Snapshot tails.** One unlabeled scrape sample reports
+  `lantern_snapshot_tail_occupied_slots`,
+  `lantern_snapshot_tail_charged_entries`,
+  `lantern_snapshot_tail_reserved_encoded_bytes` and
+  `lantern_snapshot_tail_capacity_refusals_total`. Slots include claimed and
+  closing owners until their final release. Entry and byte credits cover
+  projection (including reserved space before encoding), queued frames and
+  frames held by a synchronous send after dequeue. A tail can remain charged
+  after its Snapshot export releases its Graph pin and workspace. These are
+  encoded payload credits, not export workspace, raw Relay replay, peer receive
+  credits, decoded objects, transport buffers, measured heap or Tarp DATA.
+  The counter counts only refusals at the manager's global or per-peer slot
+  limit or its per-tail or shared entry and byte limits. It excludes shutdown,
+  invalid or canceled requests, publication and authority failures, and core
+  channel overflow or replay outcomes.
 - **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
   counts the logical bytes reserved by active, staged, and retiring recovery
   files until cleanup is confirmed. It excludes the bounded in-memory delta.
