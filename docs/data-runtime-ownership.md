@@ -32,6 +32,13 @@ production dataruntime. It also verifies that Core graph rules and the Server
 graphread application depend only on logical graph and collection code plus the
 standard library. Dataruntime's external tests can use Backup for fixtures.
 
+The [Go module boundary gate](../tests/integration/module_boundary_gate_test.go)
+rejects direct production `server/replication` imports of `core/graphstore`,
+`core/storage/tarp`, and `github.com/anaregdesign/tarp`, including subpackages.
+The peer workflow uses runtime and transport contracts for physical storage
+work. Generic `core/storage/scratch`, explicit GraphCache Snapshot compatibility,
+and test fixtures remain outside this guard.
+
 ## Identity and publication
 
 Opening the Tarp database recovers the graph, relay, HLC, origin tracker and
