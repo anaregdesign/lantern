@@ -838,8 +838,13 @@ the writer's Snapshot. Both checks share the cut that can install the next
 selector reference. Retirement replaces per-base reservation markers with
 one durable allocation floor, atomically with removing the finished markers.
 Startup processes at most 64 marker-only bases per turn, preserving selected
-and pending bases and the views of old pins. This bounds logical retired-ID
-reservations, not old physical Tarp DATA/INDEX.
+and pending bases. After withdrawing a base's footer, the exclusive writer
+collects one sized key-only delete batch at a time. It closes the iterator
+and its Snapshot before applying the batch, then seeks to the remaining
+rows. The marker stays discoverable until all rows are gone. The cleanup
+does not defer reuse of B+tree pages across batches with its own scan pin;
+independent readers keep their old roots. This does not bound old physical
+Tarp DATA/INDEX or guarantee a reduction in filesystem allocation.
 
 Query emits one bounded terminal Search observation. The serving provider
 records it in Prometheus and on the original request trace.
