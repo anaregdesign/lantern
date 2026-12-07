@@ -1046,7 +1046,7 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	before := cut.acknowledged.tarpOriginWitness
 	imageDir := t.TempDir()
 	var scratch originRecoveryScratch
-	base, err := scratch.build(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
+	base, err := buildTestOriginRecovery(ctx, &scratch, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1074,7 +1074,7 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 		t.Fatalf("old image admitted a newer acknowledgment: %v", err)
 	}
 	rotate := func(delta []OriginState) (*originRecoveryImage, error) {
-		return scratch.build(ctx, imageDir, after, func(emit func(OriginState) error) error {
+		return buildTestOriginRecovery(ctx, &scratch, imageDir, after, func(emit func(OriginState) error) error {
 			return base.visitMerged(ctx, delta, emit)
 		})
 	}

@@ -26,9 +26,9 @@ import (
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
-// An Origin recovery image is scratch derived from an already certified
-// frontier. Its local MACs bind each record to a verified image and ordinal.
-// Only the GraphStore witness can authorize a new independently read image.
+// Origin recovery is derived from an already certified frontier. File-backed
+// images bind each record to the image and ordinal with a local MAC.
+// Only the GraphStore witness authorizes a new independently read frontier.
 var errOriginRecoveryUnavailable = errors.New("acknowledged Origin recovery image unavailable")
 
 const originRecoveryScratchPrefix = ".lantern-origin-recovery-"
@@ -194,18 +194,6 @@ func (builder *originRecoveryImageBuilder) close() {
 	}
 }
 
-func (scratch *originRecoveryScratch) build(ctx context.Context, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
-	builder, err := scratch.newBuilder(ctx, dir, witness)
-	if err != nil {
-		return nil, err
-	}
-	defer builder.close()
-	if err := source(func(row OriginState) error { return builder.add(ctx, row) }); err != nil {
-		return nil, err
-	}
-	return builder.finish(ctx)
-}
-
 // close has exclusive custody either before publication or after the last
 // reader has left the retired image.
 func (image *originRecoveryImage) close() error {
@@ -247,7 +235,18 @@ func (image *originRecoveryImage) tag(index uint64, body []byte) [32]byte {
 }
 
 func (image *originRecoveryImage) check(witness tarpOriginWitness) error {
-	if image.witness != witness || image.scratch == nil {
+	if image.witness != witness {
+		return errInvalidTarpOriginProof
+	}
+	if image.file == nil {
+		// A resident frontier uses only the acknowledged delta; the empty
+		// merge base has no records, witness tip, or scratch ownership.
+		if witness != (tarpOriginWitness{}) || image.scratch != nil {
+			return errInvalidTarpOriginProof
+		}
+		return nil
+	}
+	if image.scratch == nil {
 		return errInvalidTarpOriginProof
 	}
 	info, err := image.file.Stat()
@@ -355,10 +354,10 @@ func (image *originRecoveryImage) mergeRecords(ctx context.Context, count uint64
 	return nil
 }
 
-// tarpOriginRecovery holds the latest independently readable base and a
-// bounded sorted union of acknowledged point changes. Certified serving
-// requires an exact witness match. Only the separate in-process profile has
-// a resident projection. A matched image reports its own proof and I/O errors.
+// tarpOriginRecovery holds a bounded sorted delta above an independently
+// readable base. A small certified startup frontier fits entirely in the
+// delta. Certified serving requires an exact acknowledged witness match.
+// A matched file reports its own proof and I/O errors.
 // Callers serialize publication on the GraphStore publication cut. The lock
 // also keeps file access and the shutdown lifetime independent of that cut.
 type tarpOriginRecovery struct {
@@ -484,12 +483,11 @@ func (state *tarpOriginRecovery) rebind(reuse tarpOriginRecoveryReuse, next tarp
 	}
 }
 
-func (state *tarpOriginRecovery) adoptInitial(base *originRecoveryImage) {
-	state.delta = make([]OriginState, 0, tarpOriginChunkRows)
-	if base != nil {
-		state.base = base
-		state.acknowledged = base.witness
+func (state *tarpOriginRecovery) adoptInitial(base *originRecoveryImage, delta []OriginState, witness tarpOriginWitness) {
+	if delta == nil {
+		delta = make([]OriginState, 0, tarpOriginChunkRows)
 	}
+	state.base, state.delta, state.acknowledged = base, delta, witness
 }
 
 // Replace a fully prepared image only after the selected marker and its

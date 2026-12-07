@@ -298,6 +298,38 @@ func requireTarpPeerOriginFrontier(t *testing.T, runtime *ServingRuntime) []*pb.
 	return status.GetOrigins()
 }
 
+func foldTestOriginRecovery(t *testing.T, rt *ServingRuntime) {
+	t.Helper()
+	owner := &rt.tarp.recoveryOrigins
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if err := owner.rotate(t.Context(), rt.tarp.db.Directory(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildTestOriginRecovery(ctx context.Context, scratch *originRecoveryScratch, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
+	builder, err := scratch.newBuilder(ctx, dir, witness)
+	if err != nil {
+		return nil, err
+	}
+	defer builder.close()
+	if err := source(func(row OriginState) error { return builder.add(ctx, row) }); err != nil {
+		return nil, err
+	}
+	return builder.finish(ctx)
+}
+
+func testStartupPeerOrigin(i int, wall int64, key string) *pb.Mutation {
+	id := hlc.NodeID{0x42, byte(i >> 8), byte(i)}
+	return &pb.Mutation{
+		NamespaceFormat: keyspace.Version, Origin: id[:], Seq: 1, Hlc: newHLC(wall+int64(i), id),
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: keyspace.DataPrefix + key, Value: &pb.Vertex_Int64{Int64: int64(i)}},
+		}}},
+	}
+}
+
 func openCertifiedReceiptGraph(t *testing.T, cfg ReceiptDatabaseConfig) (*ServingRuntime, *Executor) {
 	t.Helper()
 	ctx := t.Context()

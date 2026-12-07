@@ -16,10 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -946,6 +948,7 @@ func TestNamespacedTarpReopensCertifiedOriginsWithoutResidentProjection(t *testi
 	if err != nil || seq != 2 {
 		t.Fatalf("checked point after reopen = %d/%v", seq, err)
 	}
+	foldTestOriginRecovery(t, runtime)
 	image := &runtime.tarp.recoveryOrigins
 	image.mu.Lock()
 	truncateErr := image.base.file.Truncate(0)
@@ -1002,5 +1005,189 @@ func TestNamespacedTarpRestoresSingleOriginWithoutRetainedRelay(t *testing.T) {
 		!slices.EqualFunc(got, frontier, func(a, b *pb.OriginState) bool { return proto.Equal(a, b) }) ||
 		requireCommittedOriginSequence(t, executor, donor.NodeID()) != 1 {
 		t.Fatalf("Full reopen lost the Snapshot-only certified Origin: %v", got)
+	}
+	if err := rt.GraphStore().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.GraphStore().Read(); err == nil {
+		t.Fatal("test still has a readable GraphStore")
+	}
+	owner, ack := &rt.tarp.recoveryOrigins, rt.tarp.acknowledgedOrigins.Load()
+	if owned, seq, err := owner.point(ctx, ack, donor.NodeID()); !owned || seq != 1 || err != nil {
+		t.Fatalf("independent resident point = %t/%d/%v", owned, seq, err)
+	}
+	var rows []OriginState
+	if owned, err := owner.visit(ctx, ack, func(row OriginState) error {
+		rows = append(rows, row)
+		return nil
+	}); !owned || err != nil || len(rows) != 1 ||
+		rows[0] != (OriginState{Origin: donor.NodeID(), LastSeq: 1, LastHLC: hlcFromProto(frontier[0].GetLastHlc())}) {
+		t.Fatalf("independent resident stream = %t/%v/%v", owned, rows, err)
+	}
+}
+
+func TestNamespacedTarpOriginRecoveryFullReopen(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	opts := mutationlog.Options{Capacity: 16}
+	t.Log("case=fresh-empty")
+	rt, executor := openByteBoundRelayGraph(t, dir, opts)
+	const key = "retained"
+	assertOwner := func(ack tarpAcknowledgedOrigins) {
+		t.Helper()
+		owner := &rt.tarp.recoveryOrigins
+		if !owner.matches(&ack) || cap(owner.delta) != tarpOriginChunkRows || executor.origins.m != nil {
+			t.Fatal("missing exact acknowledged owner or unexpected recovery backing")
+		}
+		if ack.count <= tarpOriginChunkRows {
+			if owner.base.file != nil || owner.base.witness != (tarpOriginWitness{}) ||
+				uint64(len(owner.delta)) != ack.count || rt.OriginRecoveryScratchBytes() != 0 {
+				t.Fatal("bounded startup frontier did not fit in the original fileless delta")
+			}
+		} else {
+			wantBytes := ack.count * originRecoveryRecordBytes
+			if owner.base.file == nil || owner.base.witness != ack.tarpOriginWitness ||
+				len(owner.delta) != 0 || rt.OriginRecoveryScratchBytes() != wantBytes {
+				t.Fatal("larger startup frontier did not use the separately charged image")
+			}
+			if info, err := owner.base.file.Stat(); err != nil || info.Size() != int64(wantBytes) {
+				t.Fatalf("larger startup image has wrong size: %v/%v", info, err)
+			}
+		}
+		t.Logf("verified rows=%d tip=%d delta=%d/%d file=%t logical=%d", ack.count, ack.tip,
+			len(owner.delta), cap(owner.delta), owner.base.file != nil, rt.OriginRecoveryScratchBytes())
+	}
+	graphAndOriginal := func(tip uint64) (*pb.Vertex, []byte) {
+		t.Helper()
+		if tip == 0 {
+			return nil, nil
+		}
+		got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encodeRelayRecord(mustMutationLogEntry(t, rt.log, tip).Op, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.GetVertex(), raw
+	}
+	reopen := func(label string) {
+		t.Helper()
+		cut := readTestRelayRetention(t, rt)
+		ack := *rt.tarp.acknowledgedOrigins.Load()
+		revision := rt.GraphStore().CommittedRevision()
+		refs := rt.log.RetainedEntries()
+		vertex, original := graphAndOriginal(ack.tip)
+		pin, err := executor.pinPublishedOrigins(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []OriginState
+		err = pin.visit(ctx, func(row OriginState) error {
+			want = append(want, row)
+			return nil
+		})
+		pin.close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(); err != nil || rt.OriginRecoveryScratchBytes() != 0 {
+			t.Fatalf("close retained Origin scratch: %d/%v", rt.OriginRecoveryScratchBytes(), err)
+		}
+		t.Logf("case=%s", label)
+		rt, executor = openByteBoundRelayGraph(t, dir, opts)
+		assertOwner(ack)
+		actual, replay := graphAndOriginal(ack.tip)
+		if got := rt.tarp.acknowledgedOrigins.Load(); *got != ack ||
+			readTestRelayRetention(t, rt) != cut || !slices.Equal(refs, rt.log.RetainedEntries()) ||
+			rt.GraphStore().CommittedRevision() != revision || !proto.Equal(actual, vertex) || !bytes.Equal(replay, original) {
+			t.Fatalf("reopened cut changed: %+v", got)
+		}
+		owner := &rt.tarp.recoveryOrigins
+		index := 0
+		owned, err := owner.visit(ctx, &ack, func(row OriginState) error {
+			if index >= len(want) || row != want[index] {
+				t.Fatalf("independent row %d = %+v", index, row)
+			}
+			index++
+			return nil
+		})
+		if !owned || err != nil || index != len(want) {
+			t.Fatalf("independent frontier = %t/%d/%v; want %d", owned, index, err, len(want))
+		}
+		if owned, seq, err := owner.point(ctx, &ack, rt.NodeID()); !owned || err != nil || seq != ack.localSeq {
+			t.Fatalf("independent local point = %t/%d/%v", owned, seq, err)
+		}
+	}
+	assertOwner(tarpAcknowledgedOrigins{})
+	reopen("full-empty")
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+		t.Fatal(err)
+	}
+	reopen("full-one")
+	wall := rt.clock.Now().WallNs
+	for i := 1; i < tarpOriginChunkRows; i++ {
+		if err := executor.ApplyMutation(ctx, testStartupPeerOrigin(i, wall, key)); err != nil {
+			t.Fatalf("prepare Origin %d: %v", i, err)
+		}
+	}
+	reopen("full-limit")
+
+	next := testStartupPeerOrigin(tarpOriginChunkRows, wall, key)
+	id := hlc.NodeID(next.GetOrigin())
+	owner, db := &rt.tarp.recoveryOrigins, rt.GraphStore()
+	prior, revision := rt.tarp.acknowledgedOrigins.Load(), db.CommittedRevision()
+	base := owner.base
+	budget, fill := configureOriginRotationVolume(t, db)
+	full := fill()
+	if err := executor.ApplyMutation(ctx, next); connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("first rotation under full volume = %v", err)
+	}
+	pending := executor.pendingMutations[id][1]
+	if pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, next) ||
+		rt.tarp.acknowledgedOrigins.Load() != prior || db.CommittedRevision() != revision || owner.base != base ||
+		owner.rotationCleanup.image != nil || rt.OriginRecoveryScratchBytes() != 0 ||
+		budget.Observe() != (scratch.VolumeObservation{AccountedBytes: originRotationTestVolumeBytes, Refusals: 1}) {
+		t.Fatal("first rotation refusal changed the cut or retained an image")
+	}
+	full.Release()
+	for range 2 {
+		if err := executor.ApplyMutation(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tip, _ := rt.log.LastSeq(); tip != prior.tip+1 || db.CommittedRevision() != revision+1 ||
+		owner.base.witness != prior.tarpOriginWitness || len(owner.delta) != 1 || owner.delta[0].Origin != id ||
+		rt.OriginRecoveryScratchBytes() != prior.count*originRecoveryRecordBytes ||
+		budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatal("next Origin did not rotate the exact base and select the original once")
+	}
+	reopen("full-above")
+
+	// Keep the real primaries and proof but claim that one fewer row exists.
+	// Startup must not accept extra rows or grow the resident backing.
+	if err := rt.GraphStore().UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+		cut, err := rt.tarp.readCut(snap, gen)
+		if err != nil {
+			return err
+		}
+		cut.origins--
+		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(keyspace.Version))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	node := rt.NodeID()
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("case=miscount")
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	rejected, err := OpenGraphDatabase(ctx, dir, node, graph, opts, keyspace.Version)
+	if rejected != nil {
+		_ = rejected.Close()
+	}
+	if rejected != nil || !errors.Is(err, errInvalidTarpOriginProof) {
+		t.Fatalf("startup with 257 real rows and a claimed 256 = %v", err)
 	}
 }

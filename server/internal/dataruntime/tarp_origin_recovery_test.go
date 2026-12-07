@@ -67,6 +67,7 @@ func TestOriginRecoveryScratchReservesBeforeBuildAndRefundsAfterCleanup(t *testi
 func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	foldTestOriginRecovery(t, rt) // Exercise named retirement of a file-backed base below.
 	state := &rt.tarp.recoveryOrigins
 	// One distinct committed Origin fills the otherwise production-shaped
 	// delta. A fresh local write will need to build a successor image.
@@ -168,6 +169,7 @@ func TestNativeOriginRotationKeepsUnbudgetedRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	foldTestOriginRecovery(t, rt)
 	state, db := &rt.tarp.recoveryOrigins, rt.GraphStore()
 	base := state.base
 	const slots = tarpOriginChunkRows
@@ -353,7 +355,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 			t.Fatal(err)
 		}
 		witness := tarpOriginWitness{tip: seq, count: 1, root: root}
-		image, err := state.scratch.build(ctx, dir, witness, func(accept func(OriginState) error) error { return accept(row) })
+		image, err := buildTestOriginRecovery(ctx, &state.scratch, dir, witness, func(accept func(OriginState) error) error { return accept(row) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -361,7 +363,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 		return image, tarpAcknowledgedOrigins{tarpOriginWitness: witness}, row
 	}
 	base, prior, previous := build(1)
-	state.adoptInitial(base)
+	state.adoptInitial(base, nil, base.witness)
 	next, after, current := build(2)
 	entered, release := make(chan struct{}), make(chan struct{})
 	finishRead := sync.OnceFunc(func() { close(release) })

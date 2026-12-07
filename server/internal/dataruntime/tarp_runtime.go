@@ -121,7 +121,7 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		return nil, errors.Join(err, log.Close())
 	}
 	rt.origins = resumed.origins
-	relay.recoveryOrigins.adoptInitial(resumed.recovery)
+	relay.recoveryOrigins.adoptInitial(resumed.recovery, resumed.recoveryDelta, acknowledged.tarpOriginWitness)
 	resumed.recovery = nil
 	rt.tarp = relay
 	rt.owner = &tarpGraphOwner{log: log, db: db, origins: &relay.recoveryOrigins}
@@ -226,11 +226,12 @@ func ReadTarpBackupWitness(node hlc.NodeID, gen uint64, snapshot *tarp.Snapshot,
 }
 
 type tarpRelayStartup struct {
-	cut      tarpRelayCut
-	origins  *originStateTracker
-	recovery *originRecoveryImage
-	localSeq uint64
-	retiring bool
+	cut           tarpRelayCut
+	origins       *originStateTracker
+	recovery      *originRecoveryImage
+	recoveryDelta []OriginState
+	localSeq      uint64
+	retiring      bool
 }
 
 var errInvalidTarpRelayEntry = errors.New("invalid or noncontiguous Tarp relay entry")
@@ -250,21 +251,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			_ = view.Close()
 		}
 	}()
-	var initialImage *originRecoveryImage
-	defer func() {
-		if initialImage != nil {
-			_ = initialImage.close()
-		}
-	}()
 	if view.Revision == 0 {
-		if r.requiresOriginRecovery() {
-			initialImage, err = r.recoveryOrigins.scratch.build(ctx, r.db.Directory(), tarpOriginWitness{}, func(func(OriginState) error) error {
-				return nil
-			})
-			if err != nil {
-				return tarpRelayStartup{}, fmt.Errorf("build initial Origin recovery image: %w", err)
-			}
-		}
 		if err = r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
 			for _, domain := range []byte{'G', 'S'} {
 				prefix := binary.BigEndian.AppendUint64([]byte{domain}, gen)
@@ -441,13 +428,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	local := r.db.NodeID()
 	var builder *originRecoveryImageBuilder
 	var scratchErr error
-	if initialImage == nil {
+	if nativeOrigins && cut.origins <= tarpOriginChunkRows {
+		restored.recoveryDelta = make([]OriginState, 0, tarpOriginChunkRows)
+	} else {
 		builder, scratchErr = r.recoveryOrigins.scratch.newBuilder(ctx, r.db.Directory(), cut.originWitness())
 		if builder != nil {
 			defer builder.close()
 		}
-	} else if initialImage.witness != cut.originWitness() {
-		return tarpRelayStartup{}, errInvalidTarpOriginProof
 	}
 	var frontierErr error
 	if err := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, func(row OriginState) {
@@ -466,8 +453,17 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		if row.Origin == local {
 			restored.localSeq = row.LastSeq
 		}
-		if builder != nil && scratchErr == nil {
-			scratchErr = builder.add(ctx, row)
+		if scratchErr == nil {
+			switch {
+			case restored.recoveryDelta != nil:
+				if uint64(len(restored.recoveryDelta)) == cut.origins {
+					scratchErr = errInvalidTarpOriginProof
+				} else {
+					restored.recoveryDelta = append(restored.recoveryDelta, row)
+				}
+			case builder != nil:
+				scratchErr = builder.add(ctx, row)
+			}
 		}
 	}); err != nil {
 		return tarpRelayStartup{}, err
@@ -478,10 +474,12 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	if terminal.LastSeq != 0 || unmatchedRelayOrigins != 0 {
 		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
 	}
-	if initialImage != nil {
-		restored.recovery, initialImage = initialImage, nil
-	} else if scratchErr == nil {
-		restored.recovery, scratchErr = builder.finish(ctx)
+	if scratchErr == nil {
+		if restored.recoveryDelta != nil {
+			restored.recovery = new(originRecoveryImage)
+		} else {
+			restored.recovery, scratchErr = builder.finish(ctx)
+		}
 	}
 	if scratchErr != nil && nativeOrigins {
 		return tarpRelayStartup{}, fmt.Errorf("build acknowledged Origin recovery image: %w", scratchErr)

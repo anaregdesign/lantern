@@ -280,8 +280,8 @@ a leader. Grouped by concern:
   counts admission denials by that budget.
 - **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
   counts the logical bytes reserved by active, staged, and retiring recovery
-  files until cleanup is confirmed. Disk allocation and peer transfer scratch
-  have separate lifetimes.
+  files until cleanup is confirmed. It excludes the bounded in-memory delta.
+  Disk allocation and peer transfer scratch have separate lifetimes.
 
 Publication timing separates queueing from owner work. The histogram
 `lantern_publication_gate_seconds{category,phase}` records four monotonic

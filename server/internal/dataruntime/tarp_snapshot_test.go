@@ -338,6 +338,7 @@ func TestNamespacedGraphSnapshotRequiresAnIndependentOriginImage(t *testing.T) {
 	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "prior"}}); err != nil {
 		t.Fatal(err)
 	}
+	foldTestOriginRecovery(t, rt) // Keep a real predecessor for the retirement failure.
 	peer := hlc.NodeID{0x42}
 	before, err := rt.GraphStore().Read()
 	if err != nil {
@@ -470,6 +471,9 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt = openSparseTarpGraphOnlyTestRuntime(t, dir, 1, keyspace.Version)
+			if name == "corrupt image" || name == "lost image after staging" {
+				foldTestOriginRecovery(t, rt)
+			}
 			apply(2)
 			executor := rt.Executor()
 			owner := &rt.tarp.recoveryOrigins
@@ -488,7 +492,8 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if len(owner.delta) != 1 || prior.count != 1 || rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+			priorBytes := base.scratchBytes
+			if len(owner.delta) != 1 || prior.count != 1 || rt.OriginRecoveryScratchBytes() != priorBytes {
 				t.Fatal("test requires a selected base and an acknowledged update")
 			}
 			before, err := rt.GraphStore().Read()
@@ -531,9 +536,10 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 			defer prepared.projection.target.Abort()
 			defer prepared.origins.seal.closeRecovery()
 			canReuse := name != "corrupt image" && !differentProof
-			wantBytes := originRecoveryRecordBytes
+			wantBytes, selectedBytes := priorBytes, priorBytes
 			if !canReuse {
-				wantBytes *= 2
+				wantBytes += originRecoveryRecordBytes
+				selectedBytes = originRecoveryRecordBytes
 			}
 			seal := &prepared.origins.seal
 			if (seal.reuse.base == base) != canReuse || (seal.recovery != nil) == canReuse || rt.OriginRecoveryScratchBytes() != wantBytes {
@@ -571,7 +577,7 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 						}
 						seal.closeRecovery()
 						if budget.Observe() != (scratch.VolumeObservation{}) || owner.base != base ||
-							rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+							rt.OriginRecoveryScratchBytes() != priorBytes {
 							t.Fatal("candidate cleanup changed the independent acknowledged image")
 						}
 					}
@@ -583,6 +589,7 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				canReuse = false
+				selectedBytes = originRecoveryRecordBytes
 			}
 			if err := publish(func() error { return nil }); err != nil {
 				t.Fatal(err)
@@ -591,7 +598,7 @@ func TestNamespacedGraphSnapshotReusesOnlyVerifiedOriginRecovery(t *testing.T) {
 				t.Fatal("equivalent proof consumed a volume reservation")
 			}
 			selected := rt.tarp.acknowledgedOrigins.Load()
-			if selected.tip != prior.tip+1 || (owner.base == base) != canReuse || rt.OriginRecoveryScratchBytes() != originRecoveryRecordBytes {
+			if selected.tip != prior.tip+1 || (owner.base == base) != canReuse || rt.OriginRecoveryScratchBytes() != selectedBytes {
 				t.Fatal("confirmed selector did not publish the expected image with the new tip")
 			}
 			if owned, seq, err := owner.point(ctx, selected, peer); !owned || seq != wantSeq || err != nil {
