@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -560,6 +561,231 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	target.close()
 	check(open(directory, config.Replication.NodeID, ReceiptModeRestart))
 	t.Logf("same counted cut selected at revision %d; old pin, reopened Vertex/Receipt/Origin and released scratch verified", revision)
+}
+
+func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
+	ctx := t.Context()
+	const canonical = receiptSnapshotInstallerMaxCanonicalSpoolBytes
+	const margin = 16 << 20
+	const capacity = canonical + margin
+	dir := t.TempDir()
+	config, err := NewConfig([]string{
+		"LANTERN_DATA_DIR=" + dir,
+		"LANTERN_NODE_ID=61000000000000000000000000000000",
+		"LANTERN_RECEIPT_MODE=fresh",
+		"LANTERN_RECEIPT_EPOCH=42000000000000000000000000000000",
+		"LANTERN_RECEIPT_RETENTION=1h",
+		"LANTERN_RECEIPT_MAX_ENTRIES=16",
+		"LANTERN_RECEIPT_MAX_BYTES=8388608",
+		fmt.Sprintf("LANTERN_STORAGE_VOLUME_BUDGET_BYTES=%d", capacity),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Search.Enabled = false
+	cache := NewCacheConfig(config)
+	target := openReceiptSnapshotInstallerTestNode(t, config, cache, config.Replication.NodeID, ReceiptModeFresh)
+	donorCache := cache
+	donorCache.DataDir = t.TempDir()
+	donor := openReceiptSnapshotInstallerTestNode(t, config, donorCache, hlc.NodeID{0x62}, ReceiptModeFresh)
+	retiredConfig := *config
+	retiredConfig.Receipts.Epoch = mutationreceipt.Epoch{0x11}
+	donorCache.DataDir = t.TempDir()
+	original := openReceiptSnapshotInstallerTestNode(t, &retiredConfig, donorCache, hlc.NodeID{0x63}, ReceiptModeFresh)
+	policy := config.Receipts.receiptConfig(time.Time{})
+	retiredPolicy := retiredConfig.Receipts.receiptConfig(time.Time{})
+
+	receiptContext := func(node countedPumpTestNode, epoch mutationreceipt.Epoch, group byte, count int) *pb.MutationReceiptContext {
+		t.Helper()
+		capability, err := node.primary.Public().GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+		if err != nil || !capability.GetEnabled() {
+			t.Fatalf("Receipt capability = %v/%v", capability, err)
+		}
+		groupID := mutationreceipt.GroupID{group}
+		request := &pb.MutationReceiptContext{Endpoint: capability.GetEndpoint(), LogicalCallId: groupID[:]}
+		for i := range count {
+			id, err := mutationreceipt.NewID(epoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), [24]byte{group, byte(i + 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.OperationIds = append(request.OperationIds, id.Bytes())
+		}
+		return request
+	}
+	capture := func(node countedPumpTestNode, p mutationreceipt.Config) dataruntime.ReceiptWholeStateCapture {
+		t.Helper()
+		stream := new(providerReceiptSnapshotStream)
+		if err := node.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		}, stream); err != nil {
+			t.Fatal(err)
+		}
+		cut, err := dataruntime.DecodeReceiptSnapshotFrames(stream.frames, p, mutationreceipt.RetiredCatalogConfig{
+			ActiveEpoch: p.Epoch, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cut
+	}
+	keys := []string{"shared", strings.Repeat("w", 4<<20), "target-only"}
+	deleted, err := original.primary.Public().DeleteVertices(ctx, &pb.DeleteVerticesRequest{
+		Keys: keys, ReceiptContext: receiptContext(original, retiredPolicy.Epoch, 0x22, len(keys)),
+	})
+	if err != nil || !reflect.DeepEqual(deleted.GetExisted(), []bool{false, false, false}) {
+		t.Fatalf("original plural Delete = %v/%v", deleted, err)
+	}
+	retired := capture(original, retiredPolicy).Receipts
+	if len(retired.Receipts) != 3 || retired.Receipts[1].Resource.Key != keys[1] {
+		t.Fatal("wide retired Original missing from the donor cut")
+	}
+	withRetired := func(cut dataruntime.ReceiptWholeStateCapture, rows []mutationreceipt.Receipt) dataruntime.ReceiptWholeStateCapture {
+		member := mutationreceipt.RetiredEpochSnapshot{
+			Policy: mutationreceipt.RetiredEpochPolicy{
+				Epoch: retiredPolicy.Epoch, Retention: retiredPolicy.Retention,
+				MaxEntries: retiredPolicy.MaxEntries, MaxBytes: retiredPolicy.MaxBytes,
+			},
+			State: retired,
+		}
+		member.State.ClockHighWaterMillis = cut.Receipts.ClockHighWaterMillis
+		member.State.Receipts = rows
+		cut.Retired = mutationreceipt.RetiredCatalogSnapshot{
+			Version: 1, ClockHighWaterMillis: cut.Receipts.ClockHighWaterMillis, Epochs: []mutationreceipt.RetiredEpochSnapshot{member},
+		}
+		return cut
+	}
+	snapshot := func(cut dataruntime.ReceiptWholeStateCapture) []*pb.SnapshotResponse {
+		t.Helper()
+		frames, err := dataruntime.PrepareReceiptSnapshotFrames(cut, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frames
+	}
+	put := func(value string, group byte) dataruntime.ReceiptWholeStateCapture {
+		t.Helper()
+		response, err := donor.primary.Public().PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex:         &pb.Vertex{Key: "visible", Value: &pb.Vertex_String_{String_: value}},
+			ReceiptContext: receiptContext(donor, policy.Epoch, group, 1),
+		})
+		if err != nil || response.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("donor Put = %v/%v", response, err)
+		}
+		return capture(donor, policy)
+	}
+	seed := snapshot(withRetired(put("prior", 1), []mutationreceipt.Receipt{retired.Receipts[0], retired.Receipts[2]}))
+	donorCut := put("selected", 2)
+	incoming := snapshot(withRetired(donorCut, retired.Receipts[:2]))
+	want := withRetired(donorCut, retired.Receipts)
+	wantDigest, _, err := (backup.ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
+		cache, config.Search, target.data, target.primary, nil, target.certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: seed}); err != nil {
+		t.Fatalf("select prior cut: %v", err)
+	}
+	db := target.data.GraphStore()
+	budget := db.VolumeBudget()
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	readWitness := func(node countedPumpTestNode, view *graphstore.ReadView) dataruntime.TarpBackupWitness {
+		t.Helper()
+		w, err := node.data.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	current := func(node countedPumpTestNode) dataruntime.TarpBackupWitness {
+		t.Helper()
+		view, err := node.data.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+		return readWitness(node, view)
+	}
+	old := readWitness(target, pin)
+	anchor, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = anchor.Close() }()
+	lease, err := budget.Reserve(ctx, anchor, canonical, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive := budget.Observe().AccountedBytes
+	lease.Release()
+	blocker, err := budget.Reserve(ctx, anchor, margin-(1<<20), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Release()
+	before := budget.Observe()
+	if available := capacity - before.AccountedBytes; available < receive || available-receive >= 4<<20 {
+		t.Fatalf("budget fixture does not fit receive alone: receive=%d available=%d", receive, available)
+	}
+	tight := &providerReceiptSnapshotStream{frames: incoming, beforeReceive: func(n int) {
+		if n == len(incoming) && budget.Observe().AccountedBytes != before.AccountedBytes+receive {
+			t.Fatalf("canonical receive lease not held at EOF: %+v", budget.Observe())
+		}
+	}}
+	result, err := selection.selected().Install(ctx, tight)
+	after := budget.Observe()
+	if !errors.Is(err, scratch.ErrVolumeBudget) || result.Header != nil || tight.index != len(incoming)+1 ||
+		current(target) != old || after.AccountedBytes != before.AccountedBytes || after.Refusals != before.Refusals+1 {
+		t.Fatalf("retired union refusal after %d receives: %+v/%v, volume %+v -> %+v", tight.index, result, err, before, after)
+	}
+	blocker.Release()
+	if result, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: incoming}); err != nil ||
+		result.Graph.Vertices != 1 || budget.Observe().AccountedBytes != 0 {
+		t.Fatalf("retired union retry = %+v/%v; volume %+v", result, err, budget.Observe())
+	}
+	next := current(target)
+	if next.Generation != old.Generation+1 || next.LocalSeq != old.LocalSeq+1 ||
+		next.ReceiptBaselineDigest != wantDigest || readWitness(target, pin) != old {
+		t.Fatalf("retry selected a different combined cut: prior=%+v next=%+v want digest=%x", old, next, wantDigest)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := rows.GetVertex(pin.Snapshot, pin.Generation, keyspace.DataPrefix+"visible"); err != nil ||
+		!ok || row.Value.GetString_() != "prior" {
+		t.Fatalf("independent old Graph pin = %v/%t/%v", row, ok, err)
+	}
+	if err := pin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target.close()
+	reopened := openReceiptSnapshotInstallerTestNode(t, config, cache, config.Replication.NodeID, ReceiptModeRestart)
+	recovered := current(reopened)
+	if recovered.ReceiptHighWaterMillis < next.ReceiptHighWaterMillis {
+		t.Fatalf("startup clock regressed: %d -> %d", next.ReceiptHighWaterMillis, recovered.ReceiptHighWaterMillis)
+	}
+	// Startup persists its new clock sample; the selected witness is otherwise exact.
+	next.ReceiptHighWaterMillis = recovered.ReceiptHighWaterMillis
+	if recovered != next {
+		t.Fatalf("Full reopen changed the committed witness: selected=%+v reopened=%+v", next, recovered)
+	}
+	got := capture(reopened, policy)
+	v, err := reopened.primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "visible"})
+	// Export can advance the live clock without changing any Original.
+	want.Retired.Epochs[0].State.ClockHighWaterMillis = got.Receipts.ClockHighWaterMillis
+	if err != nil || v.GetVertex().GetString_() != "selected" ||
+		!reflect.DeepEqual(got.Receipts.Receipts, want.Receipts.Receipts) ||
+		!reflect.DeepEqual(got.Retired.Epochs, want.Retired.Epochs) || !reflect.DeepEqual(got.Origins, want.Origins) {
+		t.Fatalf("Full reopen differs from the selected Graph/Receipt/Origin: Vertex=%v/%v", v, err)
+	}
 }
 
 func TestSnapshotInstallerSelectionChargesSpilledReceiptRelationships(t *testing.T) {

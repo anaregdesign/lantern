@@ -471,6 +471,8 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 		archive.Receipts.ClockHighWaterMillis,
 		0x75,
 	)
+	secondEpoch := producerRetiredSnapshot(t, archive.Policy, archive.Receipts.ClockHighWaterMillis, 0x76)
+	capture.Retired.Epochs = append(capture.Retired.Epochs, secondEpoch.Epochs...)
 	checkedSpoolDigest := false
 	codec := receiptBaselineArchiveCheckingCodec{
 		check: func(ctx context.Context, prepared dataruntime.ReceiptWholeStateCapture, digest [32]byte, size uint64) {

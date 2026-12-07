@@ -956,8 +956,16 @@ func TestInstallReceiptBaselineRetiredStateSurvivesProcessExit(t *testing.T) {
 			}
 
 			spool := path + retiredBaselineSpoolSuffix
-			if info, err := os.Stat(spool); err != nil || !info.IsDir() {
-				t.Fatalf("interrupted baseline lost its scratch fixture: %v", err)
+			if _, err := os.Lstat(spool); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("interrupted baseline left a named spool: %v", err)
+			}
+			// Accepted state must also reopen with a marked workspace left
+			// by an older attempt or an exit before the new file was unlinked.
+			if err := prepareRetiredBaselineSpoolDirectory(spool); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(spool, "abandoned-attempt"), nil, 0o600); err != nil {
+				t.Fatal(err)
 			}
 			reopened, err := OpenReceiptDatabase(t.Context(), config, false)
 			if err != nil {

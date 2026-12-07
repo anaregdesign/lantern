@@ -152,12 +152,10 @@ func (s *Executor) installReceiptBaseline(
 		if err != nil {
 			return err
 		}
+		spool := prepared.capture.RetiredSpool
+		var cleanupErr error
 		err = func() error {
-			defer func() {
-				if err := prepared.capture.RetiredSpool.close(); err != nil {
-					slog.Default().Warn("remove retired receipt baseline spool", "error", err)
-				}
-			}()
+			defer func() { cleanupErr = spool.close() }()
 			digest, size, err := receiptRuntime.baselineCodec.DigestCombinedReceiptBaseline(ctx, prepared.capture)
 			if err != nil {
 				return fmt.Errorf("service: identify combined receipt baseline: %w", err)
@@ -168,11 +166,18 @@ func (s *Executor) installReceiptBaseline(
 			}
 			defer stage.projection.target.Abort()
 			defer stage.origins.closeRecovery()
+			// Only the retired witness is needed for the final cut.
+			if err := spool.close(); err != nil {
+				return fmt.Errorf("service: close retired Receipt spool: %w", err)
+			}
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}
 			return s.commitReceiptBaselineAttempt(ctx, receiptRuntime, policyStore.PolicyFingerprint(), observed, prepared, size, digest, stage)
 		}()
+		if cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("service: close retired Receipt spool: %w", cleanupErr))
+		}
 		if err == nil {
 			return nil
 		}
@@ -354,7 +359,7 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		Version: 1, ClockHighWaterMillis: effectiveHighWater, Epochs: []mutationreceipt.RetiredEpochSnapshot{},
 	}
 	if observed.hasRetired || incoming.RetiredSource != nil || len(incoming.Retired.Epochs) != 0 {
-		retiredSpool, err = spoolRetiredBaselineUnion(ctx, receiptRuntime.retiredSpoolPath, receiptRuntime.policy, effectiveHighWater, incoming.Retired, incoming.RetiredSource, table)
+		retiredSpool, err = spoolRetiredBaselineUnion(ctx, s.runtime.tarp.db, receiptRuntime.policy, effectiveHighWater, incoming.Retired, incoming.RetiredSource, table)
 	} else {
 		err = validateTarpRetiredReceiptState(receiptRuntime.policy, incoming.Retired)
 	}

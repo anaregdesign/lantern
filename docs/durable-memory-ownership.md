@@ -96,26 +96,35 @@ Count the next decoded row and the opposite unconsumed row, if any. The native
 probe saw three distinct 4 MiB keys during decode before the change and two
 after it. Neither duplicate key survives into the incoming terminal check.
 The receive spool still reuses its peak raw frame capacity separately.
-Writing adds the current re-encoding and a copied page, not a collection of
-Originals. Ordinary pages target 128 edits and 1 MiB and clear their pending
-relationships at Apply. A legal wide Original can carry its own relationship
-edits; that arena drops before the next input. Active staging can overlap
-two such bounded generation arenas (primary/bindings and deadline projection)
-with one current row and the fixed-depth deadline builder. Group staging and the
-later retired generation writer are separate. Incoming relationship verification
-sorts bounded fixed-width postings, not decoded Receipts. On a certified
-namespaced receiver, add the sort's lease to the still-live receive lease:
+Incoming and union relationship verification sort bounded fixed-width
+postings, not decoded Receipts. Union verification checks distinct rows
+before expiry pruning. On a certified namespaced receiver, add each sort's
+lease to the still-live receive lease, but the two sorts do not overlap:
 no additional reservation if resident, otherwise up to two copies of
-`2 × received Receipt rows` at 62 encoded bytes per posting, rounded with
+`2 × the proof's Receipt bound` at 62 encoded bytes per posting, rounded with
 the existing ten-file allowance. Merge inputs can coexist with one output.
-The anonymous runs close and return their lease before hidden staging;
-the canonical and counted Origin spool still own their original combined
-reservation. Full reopen of previously accepted retired rows uses separate
-verification scratch without fresh quota admission. Retired policy and
-count metadata are per epoch, not per Original. Count the retired union
-spool files and the canonical archive separately. A Tarp row
-returned to the caller is a raw input; the engine's own iterator, cache
-and Apply backing and independent old pins are separate.
+After those runs close, the same selected pin and sealed input are replayed
+into one unlinked file, with one current encoding and no copied write page or
+temporary Tarp database. The pre-write charge is the rounded sum of
+`4 + encoded Receipt bytes` per surviving row and `12 + encoded policy bytes`
+per nonempty epoch, plus one file allowance. It is not Receipt `LogicalBytes`.
+The empty name is created in the marked sibling outside Tarp's strict
+directory and unlinked before any payload is written. The attempt removes
+the workspace after closing the descriptor. The charge follows the actual
+file's filesystem. There is no file for an empty union. The pin ends before
+archive digest and hidden staging; the receive and replay leases can
+coexist with applicable hidden staging scratch. The replay FD closes
+after staging and before final
+selection. The install streams the canonical archive digest without creating
+another archive file.
+
+Active staging can overlap two bounded generation arenas (primary/bindings
+and deadline projection) with one current row and the fixed-depth deadline
+builder. Group staging and the later retired generation writer are separate.
+Full reopen of accepted retired rows still uses separate verification scratch
+without fresh quota admission. A Tarp row returned to the caller is a raw
+input; engine iterator, cache and Apply backing and independent old pins
+remain separate.
 
 In [native Graph staging](../server/backup/receipt_native_stage.go), the
 ordered Vertex D3/D4 joins pull only signals and release matched floor
